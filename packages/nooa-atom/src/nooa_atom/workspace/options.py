@@ -41,6 +41,11 @@ class AtomOptions(BaseModel):
     ``{live_context: {kind: off}}`` to change how the live ``<context>`` reaches the
     model; ``None`` keeps the agent class's default. A session's
     ``SessionOptions.render_config`` overrides it."""
+    preload: list[str] | dict[str, str] | None = None
+    """Libraries every ``python_cell`` sees and its "Already in scope" block lists
+    (``atom.preload`` in settings.yaml): import statements such as
+    ``["import numpy as np", "from pxr import Usd"]`` or ``{cell name: dotted path}``.
+    See ``nooa_atom.agent.preload``. A session's ``SessionOptions.preload`` overrides it."""
 
     @classmethod
     def load(cls, workspace: str | Path, **overrides: Any) -> AtomOptions:

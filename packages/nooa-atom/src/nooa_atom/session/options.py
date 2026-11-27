@@ -80,6 +80,9 @@ class SessionOptions(BaseModel):
     """The agent's ``RenderConfig`` for this run (for example a live-context policy):
     ``None`` keeps the workspace's ``atom.render_config``, else the agent class's
     default. A mapping is accepted. Children inherit it."""
+    preload: list[str] | dict[str, str] | None = None
+    """Libraries preloaded into ``python_cell`` for this run (``AtomAgent(preload=...)``):
+    ``None`` keeps the workspace's ``atom.preload``. Children inherit it."""
 
     @field_validator("experimental_reflection_min_turns", mode="before")
     @classmethod

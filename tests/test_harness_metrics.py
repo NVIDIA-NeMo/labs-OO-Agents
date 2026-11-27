@@ -1122,6 +1122,7 @@ _ATOM_ONLY_FIELDS = (
     "name_error_hints",
     "mcp_tool_name_hints",
     "module_not_found_hints",
+    "preload_failures",
 )
 
 
