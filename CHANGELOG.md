@@ -6,6 +6,13 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- A provider refusal (`content_filter`, or a raw `refusal` finish reason) now
+  raises `nooa.errors.ProviderRefusalError`, a `GenerationError` subclass,
+  saying the history has to change before the session can continue, instead
+  of the generic "The model returned an incomplete response." `LLMResponse`
+  keeps the provider's raw stop reason in `provider_finish_reason` and has a
+  `refused` property; `finish_reason` is still `"error"`. A raw `refusal`
+  finish reason used to be read as `"stop"`.
 - The NeMo Relay middleware works with nemo-relay 0.9: the `nemo-relay` extra
   requires `>=0.9.3,<0.10` (was `>=0.6,<0.7`). Code cells run through Relay
   again (0.9 failed every one), with the model's `tool_call_id`.
