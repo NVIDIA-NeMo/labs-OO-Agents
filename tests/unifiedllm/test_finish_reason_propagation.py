@@ -96,6 +96,27 @@ class TestMapCompletionFinishReason:
         assert _raw_completion_finish_reason(SimpleNamespace()) is None
         assert _raw_completion_finish_reason(None) is None
 
+    @pytest.mark.parametrize(
+        "message",
+        [
+            SimpleNamespace(refusal="I can't help with that."),
+            SimpleNamespace(provider_specific_fields={"refusal": "I can't help with that."}),
+            {"role": "assistant", "content": None, "refusal": "I can't help with that."},
+        ],
+    )
+    def test_message_refusal_with_stop_is_a_refusal(self, message):
+        # OpenAI reports a refusal as finish_reason="stop" plus message.refusal.
+        resp = SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=message)])
+        assert _raw_completion_finish_reason(resp) == "refusal"
+        assert _map_completion_finish_reason(resp) == "error"
+
+    @pytest.mark.parametrize("refusal", [None, ""])
+    def test_empty_message_refusal_is_not_a_refusal(self, refusal):
+        message = SimpleNamespace(refusal=refusal, provider_specific_fields={"refusal": None})
+        resp = SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=message)])
+        assert _raw_completion_finish_reason(resp) == "stop"
+        assert _map_completion_finish_reason(resp) == "stop"
+
 
 class TestMapResponsesFinishReason:
     """Unit tests for the Responses-API finish_reason mapper."""
@@ -146,6 +167,26 @@ class TestMapResponsesFinishReason:
         resp = SimpleNamespace(status=status, incomplete_details=details)
         assert _raw_responses_finish_reason(resp) == expected
 
+    @pytest.mark.parametrize(
+        "message",
+        [
+            {"type": "message", "content": [{"type": "refusal", "refusal": "No."}]},
+            SimpleNamespace(
+                type="message", content=[SimpleNamespace(type="refusal", refusal="No.")]
+            ),
+        ],
+    )
+    def test_completed_refusal_block_is_a_refusal(self, message):
+        resp = SimpleNamespace(status="completed", incomplete_details=None, output=[message])
+        assert _raw_responses_finish_reason(resp) == "refusal"
+        assert _map_responses_finish_reason(resp) == "error"
+
+    def test_completed_text_message_is_not_a_refusal(self):
+        message = {"type": "message", "content": [{"type": "output_text", "text": "Hi"}]}
+        resp = SimpleNamespace(status="completed", incomplete_details=None, output=[message])
+        assert _raw_responses_finish_reason(resp) is None
+        assert _map_responses_finish_reason(resp) == "stop"
+
 
 class TestCompletionClientPropagation:
     """The real CompletionClient return path surfaces the provider finish_reason."""
@@ -179,6 +220,16 @@ class TestCompletionClientPropagation:
             out = client.call([{"role": "user", "content": "Hi"}])
         assert out.finish_reason == "error"
         assert out.provider_finish_reason == "content_filter"
+        assert out.refused
+
+    def test_openai_message_refusal_is_a_refusal(self, client):
+        # LiteLLM keeps OpenAI's message.refusal in provider_specific_fields.
+        resp = make_mock_response(content=None, finish_reason="stop")
+        resp.choices[0].message.provider_specific_fields = {"refusal": "I can't help with that."}
+        with patch("litellm.completion", return_value=resp):
+            out = client.call([{"role": "user", "content": "Hi"}])
+        assert out.finish_reason == "error"
+        assert out.provider_finish_reason == "refusal"
         assert out.refused
 
     def test_stop_is_not_a_refusal(self, client):
@@ -296,6 +347,21 @@ def _make_responses_tool_response(text: str):
     )
 
 
+def _make_responses_refusal_response():
+    return SimpleNamespace(
+        output=[
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "refusal", "refusal": "I can't help with that."}],
+            }
+        ],
+        usage=None,
+        status="completed",
+        incomplete_details=None,
+    )
+
+
 class TestResponsesClientPropagation:
     """The real ResponsesClient return path surfaces the derived finish_reason."""
 
@@ -329,6 +395,15 @@ class TestResponsesClientPropagation:
         assert out.finish_reason == "error"
         assert out.provider_finish_reason == "failed"
         assert not out.refused
+
+    def test_sync_completed_refusal_block_is_a_refusal(self, client):
+        resp = _make_responses_refusal_response()
+        with patch("litellm.responses", return_value=resp):
+            out = client.call([{"role": "user", "content": "Hi"}])
+        assert out.finish_reason == "error"
+        assert out.provider_finish_reason == "refusal"
+        assert out.refused
+        assert out.content == "I can't help with that."  # refusal text stays visible
 
     def test_sync_content_filter_is_a_refusal(self, client):
         resp = _make_responses_api_response("incomplete", "content_filter")
@@ -487,6 +562,28 @@ class TestCodeActProviderRefusal:
         assert "change the history" in str(info.value)
         assert isinstance(info.value, GenerationError)  # existing handlers still catch it
         assert mock_acompletion.call_count == 1  # resending the same history is pointless
+
+    @pytest.mark.asyncio
+    async def test_completed_responses_refusal_raises_refusal_error(self):
+        real_llm = ResponsesClient(model="test-model")
+
+        class TestAgent(Agent, llm=real_llm):
+            @strategy(CodeActStrategy(config=CodeActConfig(max_retries=3, max_iterations=10)))
+            async def my_task(self) -> str:
+                """A task."""
+                ...
+
+        agent_instance = TestAgent(llm=real_llm)
+        with patch(
+            "litellm.aresponses",
+            new_callable=AsyncMock,
+            return_value=_make_responses_refusal_response(),
+        ) as mock_aresponses:
+            with pytest.raises(ProviderRefusalError) as info:
+                await agent_instance.my_task()
+
+        assert info.value.provider_finish_reason == "refusal"
+        assert mock_aresponses.call_count == 1
 
     @pytest.mark.asyncio
     async def test_other_provider_error_keeps_incomplete_message(self):

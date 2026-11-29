@@ -6,7 +6,8 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
-- A provider refusal (`content_filter`, or a raw `refusal` finish reason) now
+- A provider refusal (`content_filter`, a raw `refusal` finish reason, an
+  OpenAI chat `message.refusal`, or a Responses `refusal` content block) now
   raises `nooa.errors.ProviderRefusalError`, a `GenerationError` subclass,
   saying the history has to change before the session can continue, instead
   of the generic "The model returned an incomplete response." `LLMResponse`

@@ -1950,12 +1950,33 @@ def _map_completion_finish_reason(
 
 
 def _raw_completion_finish_reason(raw_response: Any) -> str | None:
-    """The provider's own Chat-Completions finish_reason, or None if absent."""
+    """The provider's own Chat-Completions finish_reason, or None if absent.
+
+    OpenAI reports a refusal as ``finish_reason="stop"`` with the refusal text in
+    ``message.refusal`` (LiteLLM keeps it in ``provider_specific_fields``); that
+    is reported as ``"refusal"``.
+    """
     try:
-        raw = raw_response.choices[0].finish_reason
+        choice = raw_response.choices[0]
     except (AttributeError, IndexError, TypeError):
         return None
+    if _chat_message_refusal(getattr(choice, "message", None)):
+        return "refusal"
+    raw = getattr(choice, "finish_reason", None)
     return raw if isinstance(raw, str) else None
+
+
+def _chat_message_refusal(message: Any) -> str | None:
+    """The refusal text of a Chat-Completions message, or None if it has none."""
+    if isinstance(message, dict):
+        refusal = message.get("refusal")
+        fields = message.get("provider_specific_fields")
+    else:
+        refusal = getattr(message, "refusal", None)
+        fields = getattr(message, "provider_specific_fields", None)
+    if not refusal and isinstance(fields, dict):
+        refusal = fields.get("refusal")
+    return refusal if isinstance(refusal, str) and refusal else None
 
 
 def _raw_responses_finish_reason(raw_response: Any) -> str | None:
@@ -1964,8 +1985,12 @@ def _raw_responses_finish_reason(raw_response: Any) -> str | None:
     An incomplete response reports why in ``incomplete_details.reason``
     (e.g. ``max_output_tokens``, ``content_filter``); otherwise a status other
     than ``completed`` (e.g. ``failed``) is the most specific reason available.
+    A ``completed`` response whose message holds a ``refusal`` content block is
+    reported as ``"refusal"``.
     """
     status = getattr(raw_response, "status", None)
+    if _responses_output_has_refusal(raw_response):
+        return "refusal"
     if status == "incomplete":
         details = getattr(raw_response, "incomplete_details", None)
         reason = getattr(details, "reason", None)
@@ -1985,11 +2010,13 @@ def _map_responses_finish_reason(
 
     The Responses API reports truncation via ``status == "incomplete"`` with
     ``incomplete_details.reason == "max_output_tokens"`` (rather than a
-    per-choice finish_reason). A ``status == "failed"`` response is surfaced as
-    ``"error"``.
+    per-choice finish_reason). A ``status == "failed"`` response, or a message
+    holding a ``refusal`` content block, is surfaced as ``"error"``.
     """
     status = getattr(raw_response, "status", None)
 
+    if _responses_output_has_refusal(raw_response):
+        return "error"
     if status == "incomplete":
         details = getattr(raw_response, "incomplete_details", None)
         reason = getattr(details, "reason", None)
@@ -2001,6 +2028,22 @@ def _map_responses_finish_reason(
     if status == "failed":
         return "error"
     return "stop"
+
+
+def _responses_output_has_refusal(raw_response: Any) -> bool:
+    """True when a Responses-API output message contains a ``refusal`` content block."""
+    output = getattr(raw_response, "output", None)
+    if not isinstance(output, (list, tuple)):
+        return False
+    for item in output:
+        if replay_state.response_item_type(item) != "message":
+            continue
+        content = item.get("content") if isinstance(item, dict) else getattr(item, "content", None)
+        if isinstance(content, (list, tuple)) and any(
+            replay_state.response_item_type(block) == "refusal" for block in content
+        ):
+            return True
+    return False
 
 
 def _finish_reason_for_tool_calls(
