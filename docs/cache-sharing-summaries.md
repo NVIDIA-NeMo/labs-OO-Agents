@@ -36,12 +36,18 @@ original event IDs still match.
 
 ## If a summary fails
 
-The summary can be plain text or one `return_result` call containing a nonempty
-string. That call is read as data, never executed. Empty, malformed, truncated,
-errored or executable-tool replies leave the history unchanged and log a warning.
-After two consecutive failures, automatic summaries stop, with another warning,
-to avoid repeatedly paying for unusable summaries.
-Fix the reported cause before reinstalling the summarizer.
+The summary can be plain text, one `return_result` call containing a nonempty
+string, or, for CodeAct v2 agents such as Atom, one `python_cell` (or
+`execute_python`) call whose code is only `return_result(Done(message="..."))`
+or `return_result("...")` with a string literal. Such calls are parsed as data,
+never executed. If the reply is any other tool call, the summary is asked once
+more with the same messages and tools but `tool_choice="none"`, so the cached
+prefix still applies. Empty, malformed, truncated, errored or executable-tool
+replies leave the history unchanged and log a warning.
+After two consecutive failures, automatic summaries pause, with another warning,
+to avoid repeatedly paying for unusable summaries. The pause counts calls that
+would have summarized: 2 after the second failure, then 4, 8 and so on up to 32.
+A successful summary resets it.
 
 A summary failure does not itself truncate history. If a later main model call
 exceeds the context window, the agent's existing overflow recovery can archive older
