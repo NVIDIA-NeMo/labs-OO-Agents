@@ -61,6 +61,24 @@ async def test_default_guidance_matches_render_config(formatter_type):
         await agent.aclose()
 
 
+async def test_failed_default_prompt_stays_uncached_without_formatter_guidance(monkeypatch):
+    from nooa import default_context_view
+
+    async def broken_prompt(owner, call):
+        raise RuntimeError("broken prompt")
+
+    monkeypatch.setattr(default_context_view, "system_prompt_block", broken_prompt)
+    agent = Agent(llm=object())
+    try:
+        items = await collect_context_items(ManagedContextView(), agent, call_for(agent))
+        prompt = next(item for item in items if getattr(item, "key", None) == "system_prompt")
+        assert prompt.content == "RuntimeError: broken prompt"
+        assert not prompt.metadata.static
+        assert any(getattr(item, "key", None) == "self" for item in items)
+    finally:
+        await agent.aclose()
+
+
 @pytest.mark.parametrize("source", ["manager", "view", "decorator", "scoped", "disable", "class"])
 async def test_default_guidance_respects_prompt_ownership(source):
     class CustomPrompt(Agent):
