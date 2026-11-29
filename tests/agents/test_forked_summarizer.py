@@ -223,6 +223,104 @@ async def test_return_result_is_read_as_data_never_executed(result, valid):
     summarizer._uninstall()
 
 
+def python_cell(code):
+    import json
+
+    return ToolCall(id="c", name="python_cell", arguments=json.dumps({"code": code}))
+
+
+@pytest.mark.parametrize(
+    "code,expected",
+    [
+        ("return_result(Done(message='''## Summary\\nkept'''))", "## Summary\nkept"),
+        ('return_result(Done(message="s", explanation="short"))', "s"),
+        ('return_result(Done("s"))', "s"),
+        ('return_result("s")', "s"),
+        ('return_result(value="s")', "s"),
+        ("print(states)\nreturn_result(Done(message='s'))", None),
+        ("return_result(Done(message=summary))", None),
+        ("return_result(Done(message=f'{x}'))", None),
+        ("return_result(Done(message=open('f').read()))", None),
+        ("return_result(Done(**kw))", None),
+        ("self.v.x = 1", None),
+        ("return_result(", None),
+    ],
+)
+def test_codeact_v2_final_answer_is_parsed_never_executed(code, expected):
+    from nooa.agents.summarization import _final_text_from_tool_calls
+
+    assert _final_text_from_tool_calls([python_cell(code)]) == expected
+
+
+def test_only_code_tools_and_single_calls_carry_a_final_answer():
+    from nooa.agents.summarization import _final_text_from_tool_calls
+
+    code = "return_result('s')"
+    other = ToolCall(id="o", name="shell", arguments='{"code": "return_result(1)"}')
+    assert _final_text_from_tool_calls([other]) is None
+    assert _final_text_from_tool_calls([python_cell(code), python_cell(code)]) is None
+    assert (
+        _final_text_from_tool_calls([ToolCall(id="b", name="python_cell", arguments="{")]) is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_codeact_v2_done_reply_becomes_the_summary_in_one_call():
+    agent, summarizer, ctx = setup()
+    ctx.params["tools"] = [{"type": "function", "name": "python_cell"}]
+    agent.llm.acall = AsyncMock(
+        return_value=response(
+            "", tool_calls=[python_cell("return_result(Done(message='''the summary'''))")]
+        )
+    )
+
+    async def core(request):
+        request.response = response("parent")
+        return request
+
+    await agent.event_manager.run_middleware("llm_call", ctx, core)
+    await summarizer._pending_task
+    assert summarizer._pending_summary == "the summary"
+    agent.llm.acall.assert_awaited_once()
+    await summarizer.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retry_reply,expected",
+    [
+        (response("retried summary"), "retried summary"),
+        (response("", tool_calls=[python_cell("print(1)")]), None),
+    ],
+)
+async def test_rejected_tool_reply_retries_once_without_tool_calls(retry_reply, expected):
+    agent, summarizer, ctx = setup()
+    tools = [{"type": "function", "name": "python_cell"}]
+    ctx.params["tools"] = tools
+    agent.llm.acall = AsyncMock(
+        side_effect=[
+            response("", tool_calls=[python_cell("print(states)\nreturn_result('s')")]),
+            retry_reply,
+        ]
+    )
+
+    async def core(request):
+        request.response = response("parent")
+        return request
+
+    await agent.event_manager.run_middleware("llm_call", ctx, core)
+    await summarizer._pending_task
+    assert summarizer._pending_summary == expected
+    assert agent.llm.acall.await_count == 2
+    first, second = agent.llm.acall.call_args_list
+    assert first.args == second.args  # same messages: the cached prefix is reused
+    assert first.kwargs["tool_choice"] == "auto"
+    assert second.kwargs["tool_choice"] == "none"
+    assert second.kwargs["tools"] == tools
+    assert ctx.params["tool_choice"] == "auto"  # parent request untouched
+    await summarizer.aclose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("missing", ["history", "client"])
 async def test_unavailable_fork_preserves_history_without_fallback(missing, caplog):
@@ -451,7 +549,37 @@ async def test_repeated_failures_stop_spending_without_collapsing(caplog, finish
         summarizer._apply_pending_summary()
     assert agent.llm.acall.await_count == 2
     assert agent.event_manager.keys() == ["1", "2", "3", "4"]
-    assert "disabled" in caplog.text.lower()
+    assert "paused for 2 eligible calls" in caplog.text
+    await summarizer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_forks_pause_then_resume_with_growing_pause(caplog):
+    agent, summarizer, ctx = setup()
+    agent.llm.acall = AsyncMock(
+        side_effect=[response(""), response(""), response(""), response("ok")]
+    )
+
+    async def core(request):
+        request.response = response("parent")
+        return request
+
+    forked = []
+    for _ in range(10):
+        before = agent.llm.acall.await_count
+        await agent.event_manager.run_middleware("llm_call", ctx, core)
+        forked.append(agent.llm.acall.await_count > before)
+        if summarizer._pending_task:
+            await summarizer._pending_task
+            if forked[-1] and summarizer._pending_summary == "ok":
+                break
+            summarizer._apply_pending_summary()
+    # Fail, fail, pause 2, fail, pause 4, then a successful summary.
+    assert forked == [True, True, False, False, True, False, False, False, False, True]
+    assert summarizer._pending_summary == "ok"
+    assert summarizer._failed_forks == 0
+    assert summarizer._unsub_llm is not None
+    assert "paused for 4 eligible calls" in caplog.text
     await summarizer.aclose()
 
 
