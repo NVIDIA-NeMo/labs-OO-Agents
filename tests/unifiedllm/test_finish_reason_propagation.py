@@ -17,12 +17,20 @@ from litellm.types.utils import ChatCompletionMessageToolCall, Function
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
-from nooa.errors import GenerationError
+from nooa.errors import GenerationError, ProviderRefusalError
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm import CompletionClient, ResponsesClient, create_tool_from_callable
+from nooa.unifiedllm import (
+    CompletionClient,
+    FakeLLMClient,
+    LLMResponse,
+    ResponsesClient,
+    create_tool_from_callable,
+)
 from nooa.unifiedllm.unifiedllm import (
     _map_completion_finish_reason,
     _map_responses_finish_reason,
+    _raw_completion_finish_reason,
+    _raw_responses_finish_reason,
 )
 
 
@@ -65,6 +73,7 @@ class TestMapCompletionFinishReason:
             ("length", "length"),
             ("tool_calls", "tool_calls"),
             ("content_filter", "error"),
+            ("refusal", "error"),
             ("error", "error"),
             (None, "stop"),
             ("something_new", "stop"),
@@ -77,6 +86,15 @@ class TestMapCompletionFinishReason:
     def test_malformed_response_defaults_to_stop(self):
         assert _map_completion_finish_reason(SimpleNamespace()) == "stop"
         assert _map_completion_finish_reason(None) == "stop"
+
+    @pytest.mark.parametrize("raw", ["stop", "content_filter", "refusal", "something_new", None])
+    def test_raw_reason_is_kept(self, raw):
+        resp = SimpleNamespace(choices=[SimpleNamespace(finish_reason=raw)])
+        assert _raw_completion_finish_reason(resp) == raw
+
+    def test_raw_reason_of_malformed_response_is_none(self):
+        assert _raw_completion_finish_reason(SimpleNamespace()) is None
+        assert _raw_completion_finish_reason(None) is None
 
 
 class TestMapResponsesFinishReason:
@@ -113,6 +131,21 @@ class TestMapResponsesFinishReason:
     def test_missing_status_defaults_to_stop(self):
         assert _map_responses_finish_reason(SimpleNamespace()) == "stop"
 
+    @pytest.mark.parametrize(
+        ("status", "details", "expected"),
+        [
+            ("completed", None, None),
+            ("incomplete", SimpleNamespace(reason="content_filter"), "content_filter"),
+            ("incomplete", {"reason": "max_output_tokens"}, "max_output_tokens"),
+            ("incomplete", None, "incomplete"),
+            ("failed", None, "failed"),
+            (None, None, None),
+        ],
+    )
+    def test_raw_reason(self, status, details, expected):
+        resp = SimpleNamespace(status=status, incomplete_details=details)
+        assert _raw_responses_finish_reason(resp) == expected
+
 
 class TestCompletionClientPropagation:
     """The real CompletionClient return path surfaces the provider finish_reason."""
@@ -145,6 +178,15 @@ class TestCompletionClientPropagation:
         with patch("litellm.completion", return_value=resp):
             out = client.call([{"role": "user", "content": "Hi"}])
         assert out.finish_reason == "error"
+        assert out.provider_finish_reason == "content_filter"
+        assert out.refused
+
+    def test_stop_is_not_a_refusal(self, client):
+        resp = make_mock_response(content="done", finish_reason="stop")
+        with patch("litellm.completion", return_value=resp):
+            out = client.call([{"role": "user", "content": "Hi"}])
+        assert out.provider_finish_reason == "stop"
+        assert not out.refused
 
     def test_sync_length_takes_precedence_over_parsed_tool_calls(self, client):
         tc = make_tool_call("call_1", "do_thing", "{}")
@@ -285,6 +327,16 @@ class TestResponsesClientPropagation:
         with patch("litellm.responses", return_value=resp):
             out = client.call([{"role": "user", "content": "Hi"}])
         assert out.finish_reason == "error"
+        assert out.provider_finish_reason == "failed"
+        assert not out.refused
+
+    def test_sync_content_filter_is_a_refusal(self, client):
+        resp = _make_responses_api_response("incomplete", "content_filter")
+        with patch("litellm.responses", return_value=resp):
+            out = client.call([{"role": "user", "content": "Hi"}])
+        assert out.finish_reason == "error"
+        assert out.provider_finish_reason == "content_filter"
+        assert out.refused
 
     def test_sync_length_takes_precedence_over_parsed_tool_calls(self, client):
         resp = _make_incomplete_responses_tool_response()
@@ -399,7 +451,6 @@ class TestCodeActAbortOnRealLengthPath:
 
         events = agent_instance.event_manager.values()
         from nooa.context_blocks.events import ToolCallEvent
-        from nooa.unifiedllm import LLMResponse
 
         first_output = next(event for event in events if isinstance(event, LLMResponse))
         execution = next(
@@ -409,3 +460,49 @@ class TestCodeActAbortOnRealLengthPath:
         )
         assert first_output.content == "I will calculate this."
         assert execution.arguments == {"code": "x = 42"}
+
+
+class TestCodeActProviderRefusal:
+    """End-to-end: a provider refusal raises a clear ProviderRefusalError (#672)."""
+
+    @pytest.mark.asyncio
+    async def test_content_filter_from_real_client_raises_refusal_error(self):
+        refused = make_mock_response(content="", finish_reason="content_filter")
+        real_llm = CompletionClient(model="test-model")
+
+        class TestAgent(Agent, llm=real_llm):
+            @strategy(CodeActStrategy(config=CodeActConfig(max_retries=3, max_iterations=10)))
+            async def my_task(self) -> str:
+                """A task."""
+                ...
+
+        agent_instance = TestAgent(llm=real_llm)
+        with patch(
+            "litellm.acompletion", new_callable=AsyncMock, return_value=refused
+        ) as mock_acompletion:
+            with pytest.raises(ProviderRefusalError, match="refused this request") as info:
+                await agent_instance.my_task()
+
+        assert info.value.provider_finish_reason == "content_filter"
+        assert "change the history" in str(info.value)
+        assert isinstance(info.value, GenerationError)  # existing handlers still catch it
+        assert mock_acompletion.call_count == 1  # resending the same history is pointless
+
+    @pytest.mark.asyncio
+    async def test_other_provider_error_keeps_incomplete_message(self):
+        failed = LLMResponse(
+            raw_response=None, content="", finish_reason="error", provider_finish_reason="failed"
+        )
+        fake_llm = FakeLLMClient(scripted_responses=[failed])
+
+        class TestAgent(Agent, llm=fake_llm):
+            @strategy(CodeActStrategy(config=CodeActConfig(max_retries=3, max_iterations=10)))
+            async def my_task(self) -> str:
+                """A task."""
+                ...
+
+        agent_instance = TestAgent(llm=fake_llm)
+        with pytest.raises(GenerationError, match="incomplete response") as info:
+            await agent_instance.my_task()
+
+        assert not isinstance(info.value, ProviderRefusalError)

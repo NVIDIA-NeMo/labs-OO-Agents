@@ -19,6 +19,7 @@ import litellm
 from pydantic import BaseModel, RootModel
 
 from nooa.llm_types import (
+    REFUSAL_FINISH_REASONS,
     AssistantReasoning,
     AssistantText,
     CacheBoundary,
@@ -1935,22 +1936,46 @@ def _map_completion_finish_reason(
 
     litellm/OpenAI report the provider's stop condition on
     ``raw_response.choices[0].finish_reason``. We surface ``"length"`` (output
-    tokens exhausted) and ``"error"`` (e.g. ``content_filter``) so downstream
-    logic (e.g. CodeAct's max-tokens abort) can react.
+    tokens exhausted) and ``"error"`` (e.g. ``content_filter``, ``refusal``) so
+    downstream logic (e.g. CodeAct's max-tokens abort) can react.
     """
-    raw = None
-    try:
-        raw = raw_response.choices[0].finish_reason
-    except (AttributeError, IndexError, TypeError):
-        raw = None
-
+    raw = _raw_completion_finish_reason(raw_response)
     if raw == "length":
         return "length"
     if raw == "tool_calls":
         return "tool_calls"
-    if raw in ("content_filter", "error"):
+    if raw == "error" or raw in REFUSAL_FINISH_REASONS:
         return "error"
     return "stop"
+
+
+def _raw_completion_finish_reason(raw_response: Any) -> str | None:
+    """The provider's own Chat-Completions finish_reason, or None if absent."""
+    try:
+        raw = raw_response.choices[0].finish_reason
+    except (AttributeError, IndexError, TypeError):
+        return None
+    return raw if isinstance(raw, str) else None
+
+
+def _raw_responses_finish_reason(raw_response: Any) -> str | None:
+    """The provider's own Responses-API stop reason, or None for a normal completion.
+
+    An incomplete response reports why in ``incomplete_details.reason``
+    (e.g. ``max_output_tokens``, ``content_filter``); otherwise a status other
+    than ``completed`` (e.g. ``failed``) is the most specific reason available.
+    """
+    status = getattr(raw_response, "status", None)
+    if status == "incomplete":
+        details = getattr(raw_response, "incomplete_details", None)
+        reason = getattr(details, "reason", None)
+        if reason is None and isinstance(details, dict):
+            reason = details.get("reason")
+        if isinstance(reason, str):
+            return reason
+    if isinstance(status, str) and status != "completed":
+        return status
+    return None
 
 
 def _map_responses_finish_reason(
@@ -2457,6 +2482,7 @@ class CompletionClient(UnifiedLLM):
             parts=capture_chat_parts(raw_response.choices[0].message, scope),
             replay_scope=scope,
             finish_reason=_map_completion_finish_reason(raw_response),
+            provider_finish_reason=_raw_completion_finish_reason(raw_response),
             usage=usage,
         )
         if native_output and output_model is not None:
@@ -3247,6 +3273,7 @@ class ResponsesClient(UnifiedLLM):
             replay_scope=scope if any(part.native for part in parts) else None,
             usage=usage,
             finish_reason=_map_responses_finish_reason(raw_response),
+            provider_finish_reason=_raw_responses_finish_reason(raw_response),
         )
         if response.tool_calls:
             response.finish_reason = _finish_reason_for_tool_calls(response.finish_reason)
