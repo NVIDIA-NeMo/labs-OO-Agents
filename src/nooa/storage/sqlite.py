@@ -555,14 +555,25 @@ class SQLiteEventBackend:
     def insert_active_tag(self, tag: str, index: int) -> None:
         with self._lock:
             with self._conn:
-                # Shift existing positions >= index up by 1
-                self._conn.execute(
-                    "UPDATE active_tags SET position = position + 1 WHERE position >= ?",
-                    (index,),
-                )
+                # ``index`` is a list index into active_tags(), but stored positions
+                # have gaps once tags are removed (collapse never renumbers). Insert
+                # at the position of the tag now at ``index``, or append past the end.
+                row = self._conn.execute(
+                    "SELECT position FROM active_tags ORDER BY position LIMIT 1 OFFSET ?",
+                    (max(index, 0),),
+                ).fetchone()
+                if row is None:
+                    max_row = self._conn.execute("SELECT MAX(position) FROM active_tags").fetchone()
+                    position = 0 if max_row[0] is None else max_row[0] + 1
+                else:
+                    position = row[0]
+                    self._conn.execute(
+                        "UPDATE active_tags SET position = position + 1 WHERE position >= ?",
+                        (position,),
+                    )
                 self._conn.execute(
                     "INSERT INTO active_tags (position, tag) VALUES (?, ?)",
-                    (index, tag),
+                    (position, tag),
                 )
 
     def remove_active_tag(self, tag: str) -> bool:
