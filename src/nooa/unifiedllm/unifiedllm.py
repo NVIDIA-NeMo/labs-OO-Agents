@@ -19,6 +19,7 @@ import litellm
 from pydantic import BaseModel, RootModel
 
 from nooa.llm_types import (
+    REFUSAL_FINISH_REASONS,
     AssistantReasoning,
     AssistantText,
     CacheBoundary,
@@ -1935,22 +1936,60 @@ def _map_completion_finish_reason(
 
     litellm/OpenAI report the provider's stop condition on
     ``raw_response.choices[0].finish_reason``. We surface ``"length"`` (output
-    tokens exhausted) and ``"error"`` (e.g. ``content_filter``) so downstream
-    logic (e.g. CodeAct's max-tokens abort) can react.
+    tokens exhausted) and ``"error"`` (e.g. ``content_filter``, ``refusal``) so
+    downstream logic (e.g. CodeAct's max-tokens abort) can react.
     """
-    raw = None
-    try:
-        raw = raw_response.choices[0].finish_reason
-    except (AttributeError, IndexError, TypeError):
-        raw = None
-
+    raw = _raw_completion_finish_reason(raw_response)
     if raw == "length":
         return "length"
     if raw == "tool_calls":
         return "tool_calls"
-    if raw in ("content_filter", "error"):
+    if raw == "error" or raw in REFUSAL_FINISH_REASONS:
         return "error"
     return "stop"
+
+
+def _raw_completion_finish_reason(raw_response: Any) -> str | None:
+    """The provider's own Chat-Completions finish_reason, or None if absent.
+
+    OpenAI reports a refusal as ``finish_reason="stop"`` with the refusal text in
+    ``message.refusal`` (LiteLLM keeps it in ``provider_specific_fields``); that
+    is reported as ``"refusal"``.
+    """
+    from .chat_parts import chat_message_refusal
+
+    try:
+        choice = raw_response.choices[0]
+    except (AttributeError, IndexError, TypeError):
+        return None
+    if chat_message_refusal(getattr(choice, "message", None)):
+        return "refusal"
+    raw = getattr(choice, "finish_reason", None)
+    return raw if isinstance(raw, str) else None
+
+
+def _raw_responses_finish_reason(raw_response: Any) -> str | None:
+    """The provider's own Responses-API stop reason, or None for a normal completion.
+
+    An incomplete response reports why in ``incomplete_details.reason``
+    (e.g. ``max_output_tokens``, ``content_filter``); otherwise a status other
+    than ``completed`` (e.g. ``failed``) is the most specific reason available.
+    A ``completed`` response whose message holds a ``refusal`` content block is
+    reported as ``"refusal"``.
+    """
+    status = getattr(raw_response, "status", None)
+    if _responses_output_has_refusal(raw_response):
+        return "refusal"
+    if status == "incomplete":
+        details = getattr(raw_response, "incomplete_details", None)
+        reason = getattr(details, "reason", None)
+        if reason is None and isinstance(details, dict):
+            reason = details.get("reason")
+        if isinstance(reason, str):
+            return reason
+    if isinstance(status, str) and status != "completed":
+        return status
+    return None
 
 
 def _map_responses_finish_reason(
@@ -1960,11 +1999,13 @@ def _map_responses_finish_reason(
 
     The Responses API reports truncation via ``status == "incomplete"`` with
     ``incomplete_details.reason == "max_output_tokens"`` (rather than a
-    per-choice finish_reason). A ``status == "failed"`` response is surfaced as
-    ``"error"``.
+    per-choice finish_reason). A ``status == "failed"`` response, or a message
+    holding a ``refusal`` content block, is surfaced as ``"error"``.
     """
     status = getattr(raw_response, "status", None)
 
+    if _responses_output_has_refusal(raw_response):
+        return "error"
     if status == "incomplete":
         details = getattr(raw_response, "incomplete_details", None)
         reason = getattr(details, "reason", None)
@@ -1976,6 +2017,22 @@ def _map_responses_finish_reason(
     if status == "failed":
         return "error"
     return "stop"
+
+
+def _responses_output_has_refusal(raw_response: Any) -> bool:
+    """True when a Responses-API output message contains a ``refusal`` content block."""
+    output = getattr(raw_response, "output", None)
+    if not isinstance(output, (list, tuple)):
+        return False
+    for item in output:
+        if replay_state.response_item_type(item) != "message":
+            continue
+        content = item.get("content") if isinstance(item, dict) else getattr(item, "content", None)
+        if isinstance(content, (list, tuple)) and any(
+            replay_state.response_item_type(block) == "refusal" for block in content
+        ):
+            return True
+    return False
 
 
 def _finish_reason_for_tool_calls(
@@ -2457,8 +2514,13 @@ class CompletionClient(UnifiedLLM):
             parts=capture_chat_parts(raw_response.choices[0].message, scope),
             replay_scope=scope,
             finish_reason=_map_completion_finish_reason(raw_response),
+            provider_finish_reason=_raw_completion_finish_reason(raw_response),
             usage=usage,
         )
+        if turn.refused:
+            # A refusal is not JSON: return it so callers see the refusal
+            # instead of a structured-output parse error.
+            return turn
         if native_output and output_model is not None:
             if turn.finish_reason != "stop" or turn.tool_calls or not turn.content.strip():
                 raise ValueError(
@@ -2698,8 +2760,14 @@ class CompletionClient(UnifiedLLM):
             reasoning, _ = _extract_reasoning_and_usage(raw_response)
             text_content = raw_response.choices[0].message.content or ""  # type: ignore[union-attr]
 
-            # Raise EmptyContentError to trigger retry if configured
-            if not text_content and reasoning and retry_on_empty:
+            # Raise EmptyContentError to trigger retry if configured. A refusal
+            # is not retried: resending it is refused again.
+            if (
+                not text_content
+                and reasoning
+                and retry_on_empty
+                and _raw_completion_finish_reason(raw_response) not in REFUSAL_FINISH_REASONS
+            ):
                 raise EmptyContentError(reasoning)
 
             return raw_response
@@ -2826,8 +2894,14 @@ class CompletionClient(UnifiedLLM):
             reasoning, _ = _extract_reasoning_and_usage(raw_response)
             text_content = raw_response.choices[0].message.content or ""  # type: ignore[union-attr]
 
-            # Raise EmptyContentError to trigger retry if configured
-            if not text_content and reasoning and retry_on_empty:
+            # Raise EmptyContentError to trigger retry if configured. A refusal
+            # is not retried: resending it is refused again.
+            if (
+                not text_content
+                and reasoning
+                and retry_on_empty
+                and _raw_completion_finish_reason(raw_response) not in REFUSAL_FINISH_REASONS
+            ):
                 raise EmptyContentError(reasoning)
 
             return raw_response
@@ -3247,7 +3321,12 @@ class ResponsesClient(UnifiedLLM):
             replay_scope=scope if any(part.native for part in parts) else None,
             usage=usage,
             finish_reason=_map_responses_finish_reason(raw_response),
+            provider_finish_reason=_raw_responses_finish_reason(raw_response),
         )
+        if response.refused:
+            # A refusal is not JSON: return it so callers see the refusal
+            # instead of a structured-output parse error.
+            return response
         if response.tool_calls:
             response.finish_reason = _finish_reason_for_tool_calls(response.finish_reason)
         elif output_model:

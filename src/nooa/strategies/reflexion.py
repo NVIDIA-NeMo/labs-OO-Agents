@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 
 from nooa.agentdoc import truncating_pformat
 from nooa.decorators import strategy
-from nooa.errors import GenerationError
+from nooa.errors import GenerationError, ProviderRefusalError
 from nooa.events import Feedback
 from nooa.strategies.base import (
     GenerationStrategy,
@@ -159,6 +159,8 @@ class ReflexionStrategy(GenerationStrategy):
 
         Raises:
             GenerationError: If base strategy fails on all attempts.
+            ProviderRefusalError: If the provider refuses the base strategy or
+                the reflection; it is not retried.
         """
         result = None
         last_error: Exception | None = None
@@ -194,6 +196,9 @@ class ReflexionStrategy(GenerationStrategy):
                     runtime.event_manager.add(Feedback(content=feedback))
                     logger.debug("[REFLEXION] Added feedback, continuing to next iteration")
 
+            except ProviderRefusalError:
+                # Rerunning sends the same history and is refused again.
+                raise
             except GenerationError as e:
                 # Base strategy failed - track error but try again if iterations remain
                 last_error = e
@@ -270,6 +275,14 @@ class ReflexionStrategy(GenerationStrategy):
             output_model=ReflectionOutput,
             **self._build_sampling_kwargs(),
         )
+
+        if getattr(response, "refused", False) is True:
+            # A refused review is not a verdict on the result; don't retry it.
+            reason = response.provider_finish_reason
+            raise ProviderRefusalError(
+                f"The model provider refused the reflection request (finish reason {reason!r}).",
+                provider_finish_reason=reason,
+            )
 
         # Parse response
         if isinstance(response.parsed, ReflectionOutput):
