@@ -8,6 +8,7 @@ last release; the command warns on standard error and keeps working.
 
 import asyncio
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import click
@@ -67,7 +68,11 @@ def command(model: str, client_type: str | None) -> None:
         from nooa.llm_config import llm_config_chain
         from nooa.unifiedllm.registry import reload_registry
 
-        reload_registry(*llm_config_chain(include_project=False))
+        # An empty chain must stay empty: reload_registry() with no paths
+        # rediscovers the chain, project layer included. os.devnull reads
+        # as a file with no models.
+        chain = llm_config_chain(include_project=False)
+        reload_registry(*(chain or [Path(os.devnull)]))
     nvidia_api_key = os.getenv("NVIDIA_API_KEY") if model.startswith("nvidia_nim/") else None
 
     def llm_factory() -> "UnifiedLLM":
