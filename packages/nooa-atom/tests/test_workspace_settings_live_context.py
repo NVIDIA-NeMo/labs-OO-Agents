@@ -147,3 +147,26 @@ def test_switching_kind_over_an_inherited_cadence_is_valid_in_later_sessions(
     reloaded = AtomOptions.load(workspace)
     assert reloaded.render_config.live_context == NoLiveContext()
     assert reloaded.default_model == "my-model"
+
+
+def test_an_excluded_launch_project_does_not_replace_the_user_live_context(tmp_path, monkeypatch):
+    from nooa_atom.workspace.settings import load_settings_data
+
+    user = tmp_path / "user"
+    launch = tmp_path / "launch" / ".nooa"
+    user.mkdir()
+    launch.mkdir(parents=True)
+    (user / "settings.yaml").write_text(
+        "atom:\n  render_config:\n    live_context: {kind: append, every_n_turns: 3}\n",
+        encoding="utf-8",
+    )
+    (launch / "settings.yaml").write_text(
+        "atom:\n  render_config:\n    live_context: {kind: 'off'}\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(user))
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(launch))
+    monkeypatch.delenv("NEMO_OO_SETTINGS", raising=False)
+
+    data = load_settings_data(include_project=False)
+
+    assert data["atom"]["render_config"]["live_context"] == {"kind": "append", "every_n_turns": 3}

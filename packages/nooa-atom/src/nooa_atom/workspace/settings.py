@@ -247,14 +247,16 @@ def load_settings_data(
     copy_coding_settings(project)
     data = load_settings_layers(project, include_project=include_project)
     # An untrusted project's layer is skipped here as well.
-    _replace_live_context_whole(data, project if include_project else None)
+    _replace_live_context_whole(data, project, include_project=include_project)
     return data
 
 
 _LIVE_CONTEXT_PATH = (SETTINGS_SECTION, "render_config", "live_context")
 
 
-def _replace_live_context_whole(data: dict[str, Any], project: Path | None) -> None:
+def _replace_live_context_whole(
+    data: dict[str, Any], project: Path | None, *, include_project: bool = True
+) -> None:
     """The live-context policy is one value, not a mapping to merge field by field.
 
     The layered deep merge would combine a user-scope ``{kind: append,
@@ -267,7 +269,9 @@ def _replace_live_context_whole(data: dict[str, Any], project: Path | None) -> N
     from nooa.layered_config import layered_paths
 
     chosen: Any = _MISSING
-    for path in layered_paths(SETTINGS_FILENAME, SETTINGS_ENV_VAR, project_dir=project):
+    for path in layered_paths(
+        SETTINGS_FILENAME, SETTINGS_ENV_VAR, project_dir=project, include_project=include_project
+    ):
         try:
             layer = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except (OSError, UnicodeError, yaml.YAMLError):
