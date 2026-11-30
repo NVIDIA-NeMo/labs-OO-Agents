@@ -470,7 +470,8 @@ def write_settings_updates(
     # The same lock nooa.workspace_trust.trust() holds on the user file, so
     # neither writer drops the other's change.
     with file_write_lock(path) as locked:
-        _copy_coding_section(locked)
+        # The coding-to-atom copy happens in the data, so the one
+        # os.replace below is the only write readers can see.
         data = _apply_settings_updates(locked, updates)
         fd, temporary = tempfile.mkstemp(
             dir=locked.parent, prefix=f".{locked.name}.", suffix=".tmp"
@@ -495,6 +496,8 @@ def _apply_settings_updates(path: Path, updates: dict[tuple[str, ...], Any]) -> 
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             data = loaded
+    if SETTINGS_SECTION not in data and isinstance(data.get(CODING_SECTION), dict):
+        data[SETTINGS_SECTION] = deepcopy(data[CODING_SECTION])  # as copy_coding_settings does
 
     for setting_path, value in updates.items():
         canonical = canonical_setting_path(setting_path)
