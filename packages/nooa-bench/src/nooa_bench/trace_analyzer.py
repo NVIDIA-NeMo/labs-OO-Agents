@@ -178,7 +178,7 @@ class TraceAnalyzer:
         # Resolve ownership before counting: OTLP/exported spans may be
         # duplicated or arrive children-first. Unmarked files retain heuristics.
         docs = []
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             for line in f:
                 try:
                     docs.append(json.loads(line))
