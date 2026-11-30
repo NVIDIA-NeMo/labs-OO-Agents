@@ -14,11 +14,13 @@ from unittest.mock import AsyncMock, patch
 import litellm
 import pytest
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
+from pydantic import BaseModel
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.errors import GenerationError, ProviderRefusalError
 from nooa.strategies.codeact import CodeActStrategy
+from nooa.strategies.predict import PredictStrategy
 from nooa.unifiedllm import (
     CompletionClient,
     FakeLLMClient,
@@ -61,6 +63,10 @@ def make_tool_call(id: str, name: str, arguments: str) -> ChatCompletionMessageT
 
 def do_thing() -> None:
     """A test tool."""
+
+
+class _Answer(BaseModel):
+    answer: str
 
 
 class TestMapCompletionFinishReason:
@@ -231,6 +237,38 @@ class TestCompletionClientPropagation:
         assert out.finish_reason == "error"
         assert out.provider_finish_reason == "refusal"
         assert out.refused
+        assert out.content == "I can't help with that."  # refusal text stays visible
+
+    def test_message_refusal_is_not_an_unknown_provider_field(self, client, caplog):
+        resp = make_mock_response(content=None, finish_reason="stop")
+        resp.choices[0].message.provider_specific_fields = {"refusal": "I can't help with that."}
+        with patch("litellm.completion", return_value=resp):
+            client.call([{"role": "user", "content": "Hi"}])
+        assert "unrecognized provider field" not in caplog.text
+
+    def test_message_refusal_does_not_replace_real_content(self, client):
+        resp = make_mock_response(content="Partial answer.", finish_reason="stop")
+        resp.choices[0].message.provider_specific_fields = {"refusal": "I can't help with that."}
+        with patch("litellm.completion", return_value=resp):
+            out = client.call([{"role": "user", "content": "Hi"}])
+        assert out.refused
+        assert out.content == "Partial answer."
+
+    @pytest.mark.parametrize("content", [None, "Sorry, I can't help with that."])
+    def test_refusal_with_output_model_is_returned_unparsed(self, client, content):
+        resp = make_mock_response(content=content, finish_reason="stop")
+        resp.choices[0].message.provider_specific_fields = {"refusal": "I can't help with that."}
+        with patch("litellm.completion", return_value=resp):
+            out = client.call([{"role": "user", "content": "Hi"}], output_model=_Answer)
+        assert out.refused
+        assert out.parsed is None
+
+    def test_content_filter_with_output_model_is_returned_unparsed(self, client):
+        resp = make_mock_response(content="", finish_reason="content_filter")
+        with patch("litellm.completion", return_value=resp):
+            out = client.call([{"role": "user", "content": "Hi"}], output_model=_Answer)
+        assert out.provider_finish_reason == "content_filter"
+        assert out.parsed is None
 
     def test_stop_is_not_a_refusal(self, client):
         resp = make_mock_response(content="done", finish_reason="stop")
@@ -404,6 +442,13 @@ class TestResponsesClientPropagation:
         assert out.provider_finish_reason == "refusal"
         assert out.refused
         assert out.content == "I can't help with that."  # refusal text stays visible
+
+    def test_refusal_block_with_output_model_is_returned_unparsed(self, client):
+        resp = _make_responses_refusal_response()
+        with patch("litellm.responses", return_value=resp):
+            out = client.call([{"role": "user", "content": "Hi"}], output_model=_Answer)
+        assert out.refused
+        assert out.parsed is None
 
     def test_sync_content_filter_is_a_refusal(self, client):
         resp = _make_responses_api_response("incomplete", "content_filter")
@@ -603,3 +648,29 @@ class TestCodeActProviderRefusal:
             await agent_instance.my_task()
 
         assert not isinstance(info.value, ProviderRefusalError)
+
+
+class TestPredictProviderRefusal:
+    """Predict fails fast on a refusal instead of retrying it as a parse error."""
+
+    @pytest.mark.asyncio
+    async def test_refusal_raises_refusal_error_without_retry(self):
+        resp = make_mock_response(content=None, finish_reason="stop")
+        resp.choices[0].message.provider_specific_fields = {"refusal": "I can't help with that."}
+        real_llm = CompletionClient(model="test-model")
+
+        class TestAgent(Agent, llm=real_llm):
+            @strategy(PredictStrategy())
+            async def answer(self, question: str) -> _Answer:
+                """Answer the question."""
+                ...
+
+        agent_instance = TestAgent(llm=real_llm)
+        with patch(
+            "litellm.acompletion", new_callable=AsyncMock, return_value=resp
+        ) as mock_acompletion:
+            with pytest.raises(ProviderRefusalError, match="refused this request") as info:
+                await agent_instance.answer("Hi")
+
+        assert info.value.provider_finish_reason == "refusal"
+        assert mock_acompletion.call_count == 1

@@ -1956,27 +1956,16 @@ def _raw_completion_finish_reason(raw_response: Any) -> str | None:
     ``message.refusal`` (LiteLLM keeps it in ``provider_specific_fields``); that
     is reported as ``"refusal"``.
     """
+    from .chat_parts import chat_message_refusal
+
     try:
         choice = raw_response.choices[0]
     except (AttributeError, IndexError, TypeError):
         return None
-    if _chat_message_refusal(getattr(choice, "message", None)):
+    if chat_message_refusal(getattr(choice, "message", None)):
         return "refusal"
     raw = getattr(choice, "finish_reason", None)
     return raw if isinstance(raw, str) else None
-
-
-def _chat_message_refusal(message: Any) -> str | None:
-    """The refusal text of a Chat-Completions message, or None if it has none."""
-    if isinstance(message, dict):
-        refusal = message.get("refusal")
-        fields = message.get("provider_specific_fields")
-    else:
-        refusal = getattr(message, "refusal", None)
-        fields = getattr(message, "provider_specific_fields", None)
-    if not refusal and isinstance(fields, dict):
-        refusal = fields.get("refusal")
-    return refusal if isinstance(refusal, str) and refusal else None
 
 
 def _raw_responses_finish_reason(raw_response: Any) -> str | None:
@@ -2528,6 +2517,10 @@ class CompletionClient(UnifiedLLM):
             provider_finish_reason=_raw_completion_finish_reason(raw_response),
             usage=usage,
         )
+        if turn.refused:
+            # A refusal is not JSON: return it so callers see the refusal
+            # instead of a structured-output parse error.
+            return turn
         if native_output and output_model is not None:
             if turn.finish_reason != "stop" or turn.tool_calls or not turn.content.strip():
                 raise ValueError(
@@ -3318,6 +3311,10 @@ class ResponsesClient(UnifiedLLM):
             finish_reason=_map_responses_finish_reason(raw_response),
             provider_finish_reason=_raw_responses_finish_reason(raw_response),
         )
+        if response.refused:
+            # A refusal is not JSON: return it so callers see the refusal
+            # instead of a structured-output parse error.
+            return response
         if response.tool_calls:
             response.finish_reason = _finish_reason_for_tool_calls(response.finish_reason)
         elif output_model:
