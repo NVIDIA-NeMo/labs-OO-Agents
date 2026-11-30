@@ -263,6 +263,37 @@ async def test_trust_in_the_home_folder_is_refused(user_dir, tmp_path, monkeypat
         await _close(agent)
 
 
+async def test_stored_file_agent_spec_naming_another_workspace_is_refused(
+    user_dir, workspace, tmp_path
+):
+    """A record in an untrusted folder's store cannot escape by naming another workspace."""
+    (workspace / "agent.py").write_text(_FILE_AGENT)
+    other = tmp_path / "other"
+    other.mkdir()
+    sessions = workspace / ".nooa" / "sessions"
+    registry = SessionRegistry(SessionStore(sessions), agent_factory=create_session_agent)
+    try:
+        session = await registry.create(
+            SessionOptions(
+                workspace=other,
+                agent_spec=f"{workspace / 'agent.py'}:FileAgent",
+                llm=FakeLLMClient(),
+                sessions_dir=sessions,
+            )
+        )
+        session_id = session.id
+        await registry.close(session_id)
+        (workspace / "agent-marker").unlink()
+        from nooa_atom.session import loader
+
+        loader._FILE_AGENT_MODULES.clear()
+        with pytest.raises(AgentSpecError, match="not trusted"):
+            await registry.load(session_id, llm=FakeLLMClient())
+        assert not (workspace / "agent-marker").exists()
+    finally:
+        await registry.close_all()
+
+
 async def test_stored_file_agent_spec_through_a_symlink_is_refused(user_dir, tmp_path):
     """Security review #2 (p4b): the link is in the workspace, its target outside."""
     repo = tmp_path / "repo"

@@ -1075,6 +1075,10 @@ class SessionRegistry:
     def _stored_options(self, info: SessionInfo, overrides: dict[str, Any]) -> SessionOptions:
         if "agent_spec" not in overrides:
             _refuse_untrusted_agent_file(info.agent, info.workspace or ".")
+            # The record lives in the store's folder, which could name another
+            # workspace: check the agent file against that folder too.
+            if self.store.workspace is not None:
+                _refuse_untrusted_agent_file(info.agent, self.store.workspace)
         values: dict[str, Any] = {
             "workspace": info.workspace or ".",
             "agent_spec": info.agent,
