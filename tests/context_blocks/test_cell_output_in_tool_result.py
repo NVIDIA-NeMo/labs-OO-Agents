@@ -247,12 +247,13 @@ def test_a_reused_tool_call_id_keeps_each_output_with_its_own_call():
 # -- The strategy sets the mark -----------------------------------------------
 
 
-def _record(*before: object, output: PythonOutput) -> PythonOutput:
-    """Record *before* and then *output* the way the strategy does; return the stored output."""
+def _record(call: ToolCallEvent, *after: object, output: PythonOutput) -> PythonOutput:
+    """Record *call*, the events *after* it, and its *output* the way the strategy does."""
     manager = EventManager()
-    for event in before:
+    call_tag = manager.add(call)
+    for event in after:
         manager.add(event)
-    CodeActStrategy._add_cell_output(SimpleNamespace(event_manager=manager), output)
+    CodeActStrategy._add_cell_output(SimpleNamespace(event_manager=manager), call_tag, output)
     return manager.values()[-1]
 
 
@@ -275,13 +276,16 @@ def test_the_strategy_does_not_mark_after_a_nested_generation():
     assert stored.result_of is None
 
 
+def test_a_nested_call_that_reuses_the_tool_call_id_is_not_mistaken_for_the_cell():
+    """A provider may give a nested call the same id as the enclosing cell's call."""
+    call = _call_event("c1")
+    stored = _record(call, _turn("c1"), _call_event("c1"), output=_output("c1"))
+    assert stored.result_of is None
+
+
 def test_the_strategy_does_not_mark_an_output_with_images():
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
     assert _record(_call_event("c1"), output=_output("c1", images=[image])).result_of is None
-
-
-def test_the_strategy_does_not_mark_an_output_of_another_call():
-    assert _record(_call_event("c1"), output=_output("c2")).result_of is None
 
 
 # -- Above the formatter: the real event order of a nested generation ---------

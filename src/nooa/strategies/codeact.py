@@ -2296,6 +2296,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             )
             self._add_cell_output(
                 runtime,
+                tool_call_event_id,
                 PythonOutput(
                     tool_call_id=tool_call.id,
                     execution_count=execution_count,
@@ -2409,6 +2410,7 @@ Standard Python builtins and agent instance (`self`) are available."""
 
             self._add_cell_output(
                 runtime,
+                tool_call_event_id,
                 PythonOutput(
                     tool_call_id=tool_call.id,
                     execution_count=execution_count,
@@ -2454,6 +2456,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                     # Add execution output event
                     self._add_cell_output(
                         runtime,
+                        tool_call_event_id,
                         PythonOutput(
                             tool_call_id=tool_call.id,
                             execution_count=execution_count,
@@ -2492,6 +2495,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         # Add PythonOutput with actual output and value
         self._add_cell_output(
             runtime,
+            tool_call_event_id,
             PythonOutput(
                 tool_call_id=tool_call.id,
                 execution_count=execution_count,
@@ -2515,22 +2519,25 @@ Standard Python builtins and agent instance (`self`) are available."""
         return result
 
     @staticmethod
-    def _add_cell_output(runtime: RuntimeServices, output: PythonOutput) -> None:
+    def _add_cell_output(
+        runtime: RuntimeServices, call_tag: str | None, output: PythonOutput
+    ) -> None:
         """Record a cell's output, marked as its call's tool result when possible.
 
-        The output can replace the receipt when the model has not seen the
-        receipt: nothing the model sees was recorded since the call. A
-        generation method of the same agent that ran in the cell records its
-        events there, so the output then stays a message of its own. Outputs
-        with images stay messages too.
+        ``call_tag`` is the tag of the cell's tool-call event. The output can
+        replace the receipt when the model has not seen the receipt: nothing
+        the model sees was recorded since the call. A generation method of the
+        same agent that ran in the cell records its events there, so the
+        output then stays a message of its own. Outputs with images stay
+        messages too. The call is found by its event tag, not by the
+        tool-call id, which a provider may reuse.
         """
         manager = runtime.event_manager
-        if not output.images:
+        if call_tag is not None and not output.images:
             for tag in reversed(manager.keys()):
                 event = manager.get(tag)
-                if isinstance(event, ToolCallEvent):
-                    if event.tool_call_id == output.tool_call_id:
-                        output.result_of = event.id
+                if event is not None and tag == call_tag:
+                    output.result_of = event.id
                     break
                 if event is None or event.event_role != Role.METADATA:
                     break
@@ -2566,8 +2573,10 @@ Standard Python builtins and agent instance (`self`) are available."""
         """
         results = getattr(cancel, "execution_results", None)
         partial = results.pop() if results else None
+        cell = _current_cell.get()
         CodeActStrategy._add_cell_output(
             runtime,
+            cell[1] if cell is not None else None,
             PythonOutput(
                 tool_call_id=tool_call_id,
                 execution_count=execution_count,
@@ -3547,6 +3556,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         # Add execution output as a user message with this cell's unique count.
         self._add_cell_output(
             runtime,
+            prefill_event_id,
             PythonOutput(
                 tool_call_id=prefill_id,
                 execution_count=execution_count,
