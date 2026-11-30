@@ -6,6 +6,11 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `ExecutionResult.model_dump(mode="json")` no longer raises: a result without
+  a return value dumps `returned_value` as `None`, a return value JSON cannot
+  encode (such as a user class instance) dumps as a bounded `pformat` string,
+  as `PythonOutput.value` does, and `error` dumps as `"Type: message"`.
+  Python-mode `model_dump()` is unchanged.
 - A `BashSession` dropped without `close()` now reliably ends its bash when it
   is garbage collected or the interpreter exits, honouring
   `keep_background_on_close` (now also a settable property). One internal
