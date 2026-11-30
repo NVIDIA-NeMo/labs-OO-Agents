@@ -29,7 +29,10 @@ def ignore_in_git(root: Path) -> None:
     write never leaves an incomplete ``.gitignore`` behind.
     """
     ignore = root / ".gitignore"
-    if ignore.exists():
+    try:
+        if ignore.exists():
+            return
+    except OSError:  # e.g. PermissionError on an inaccessible target
         return
     tmp = root / f".gitignore.{uuid.uuid4().hex}.tmp"
     try:

@@ -313,3 +313,20 @@ def test_failed_gitignore_write_leaves_nothing_and_retries(tmp_path, monkeypatch
     monkeypatch.undo()
     store.create(model="m").close()
     assert (root / ".gitignore").read_text() == SessionStore.GITIGNORE
+
+
+def test_unreadable_gitignore_check_does_not_block_create(tmp_path, monkeypatch):
+    def denied(self):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(git_ignore_module.Path, "exists", denied)
+    git_ignore_module.ignore_in_git(tmp_path)  # must not raise
+
+
+def test_failed_tmp_cleanup_does_not_block_create(tmp_path, monkeypatch):
+    def failing_unlink(self, missing_ok=False):
+        raise OSError("busy")
+
+    monkeypatch.setattr(git_ignore_module.Path, "unlink", failing_unlink)
+    git_ignore_module.ignore_in_git(tmp_path)  # must not raise
+    assert (tmp_path / ".gitignore").exists()
