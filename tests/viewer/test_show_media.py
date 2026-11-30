@@ -202,7 +202,6 @@ def test_media_revalidates_by_hash_etag(client):
     assert other.status_code == 200 and other.content == PNG
 
 
-
 def test_remote_conditional_request_still_needs_auth(client, monkeypatch):
     """A matching If-None-Match never answers 304 without valid viewer auth."""
     hashes = _seed(otlp_store._db, [PNG_BLOCK])
@@ -215,6 +214,7 @@ def test_remote_conditional_request_still_needs_auth(client, monkeypatch):
         assert remote.get(url, headers={"If-None-Match": etag}).status_code == 401
         remote.cookies.set(main_module.SESSION_COOKIE, "test-viewer-token")
         assert remote.get(url, headers={"If-None-Match": etag}).status_code == 304
+
 
 def test_code_execution_output_lists_media_refs_without_payload():
     result = SimpleNamespace(
