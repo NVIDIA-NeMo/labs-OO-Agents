@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Agent base class."""
 
+import inspect
 import logging
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Any, cast
 from uuid import uuid4
 
@@ -25,6 +27,7 @@ if TYPE_CHECKING:
     from nooa.runtime.event_manager import EventManager
     from nooa.runtime.event_query import EventQuery
     from nooa.runtime.events import EventsApi
+    from nooa.runtime.execution_namespace import ExecutionNamespace
     from nooa.storage.manager import StorageManager
     from nooa.unifiedllm import UnifiedLLM
 
@@ -92,7 +95,7 @@ class Agent(metaclass=AgentMeta):
     - Structured instances (dataclasses, Pydantic, custom classes) render as `ClassName(field=value, ...)`; a trailing `...` means fields were elided:
         Config(name='foo', enabled=True, ...)
     - The variable itself is **not** truncated — index/iterate it directly to operate on the full data.
-    - `<truncated>...</truncated>` in captured stdout/stderr is **not recoverable**.
+    - Output cut to fit is wrapped in `<truncated-output>`...`</truncated-output>`: it says the cut part is **not recoverable**, or, when file-backed capture is on, names the file with the full output.
     """
 
     # Agent instances should never be serialized as nested values inside other objects.
@@ -191,7 +194,7 @@ class Agent(metaclass=AgentMeta):
         *,
         decision_model: "UnifiedDecisionModel | str | None | _InheritSentinel" = INHERIT,
         truncation: "TruncationConfig | None" = None,
-        render_config: "RenderConfig | None" = None,
+        render_config: "RenderConfig | Mapping[str, Any] | None" = None,
         context: "dict[str, str | DynamicContext | None] | None" = None,
         event_query: "EventQuery | None" = None,
         storage: "StorageManager | None" = None,
@@ -205,7 +208,10 @@ class Agent(metaclass=AgentMeta):
                 from the class or parent agent. Pass ``None`` to disable an
                 inherited decision model.
             truncation: Optional truncation configuration.
-            render_config: RenderConfig for block/provider formatter selection.
+            render_config: RenderConfig for block/provider formatter selection and
+                the live-context policy, or its mapping form (for example
+                ``{"live_context": {"kind": "off"}}``), validated with
+                ``RenderConfig.model_validate``.
             context: Instance-level context block overrides.
                 - str: Static content
                 - DynamicContext("expr"): DynamicContext expression, re-evaluated each turn
@@ -255,7 +261,9 @@ class Agent(metaclass=AgentMeta):
         # Resolve render config (instance overrides class default)
         from nooa.context_blocks.render_config import RenderConfig as _RC
 
-        self.render_config = render_config or _RC()
+        self.render_config = (
+            _RC.model_validate(render_config) if render_config is not None else _RC()
+        )
 
         # Resolve and store event query (instance overrides class-level)
         self.event_query = self._resolve_event_query(event_query)
@@ -535,6 +543,25 @@ class Agent(metaclass=AgentMeta):
 
     @no_trace
     @hidden
+    def execution_namespace_for(self, call: Any) -> "ExecutionNamespace":
+        """Hook: the owned namespace this method call's cells run in.
+
+        Only CodeAct's in-process backend calls it, once per call (``call`` is
+        the :class:`~nooa.strategies.current_call.CurrentCall`); PurePython always
+        runs in a fresh namespace per call. The default is a fresh
+        :class:`~nooa.runtime.execution_namespace.ExecutionNamespace` per call
+        (the call's arguments and the runtime names are reserved); override it
+        to share one namespace across calls. A shared namespace holds one call
+        at a time: a call that enters it while another call (or a cell nested
+        in one) occupies it raises. Seeding and write-back: "session_locals
+        seeding and write-back" in ``nooa/runtime/README.md``.
+        """
+        from nooa.runtime.execution_namespace import default_execution_namespace
+
+        return default_execution_namespace(call)
+
+    @no_trace
+    @hidden
     def _events_api_prompt(self) -> str:
         """Expose event guidance only when the instance exposes its events API."""
         from nooa.agentdoc.visibility import is_hidden_field
@@ -560,11 +587,14 @@ Inspect in REPL: print(doc(self.events))
         """
         import string
 
-        # Walk MRO to find nearest docstring (Python doesn't inherit __doc__)
+        # Walk MRO to find nearest docstring (Python doesn't inherit __doc__).
+        # cleandoc: Python 3.13+ strips docstring indentation at compile time
+        # and 3.12 keeps it, so the raw ``__doc__`` would make the prompt
+        # depend on the interpreter version.
         doc = ""
         for cls in type(self).__mro__:
             if cls.__doc__:
-                doc = cls.__doc__
+                doc = inspect.cleandoc(cls.__doc__)
                 break
         if not doc or "{" not in doc:
             return doc

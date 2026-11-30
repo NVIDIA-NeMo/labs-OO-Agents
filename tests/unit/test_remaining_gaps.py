@@ -53,7 +53,7 @@ async def _invoke_wrapper_for_llm(*args, **kwargs):
     await wrapper(request)
 
 
-async def _invoke_wrapper_for_tools(tool_name, args, wrapper):
+async def _invoke_wrapper_for_tools(tool_name, args, wrapper, **kwargs):
     """Default: call the wrapper with the args to simulate NeMo Relay invoking it."""
     await wrapper(args)
 
@@ -334,7 +334,7 @@ class TestNemoRelayToolMiddleware:
         """When nemo_relay.tools.execute() never invokes _wrapper, raise RuntimeError."""
         with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
 
-            async def blocking_execute(tool_name, args, wrapper):
+            async def blocking_execute(tool_name, args, wrapper, **kwargs):
                 pass  # don't call wrapper
 
             fake_nemo_relay.tools.execute.side_effect = blocking_execute
@@ -418,7 +418,7 @@ class TestNemoRelayToolMiddleware:
         """NeMo Relay intercept can rewrite code; it propagates to ctx."""
         with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
 
-            async def intercepting_execute(tool_name, args, wrapper):
+            async def intercepting_execute(tool_name, args, wrapper, **kwargs):
                 modified_args = {"code": "print('intercepted')", "timeout": 5}
                 await wrapper(modified_args)
 
@@ -1130,8 +1130,6 @@ class TestMediaCapturePILAndMatplotlib:
 
     def test_try_pil_to_content_block_with_pil_image(self):
         """When PIL is available and obj is a PIL Image, returns image_url block."""
-        import importlib
-
         import nooa.runtime.media_capture as mc
 
         # Create a mock PIL Image class and instance
@@ -1148,12 +1146,13 @@ class TestMediaCapturePILAndMatplotlib:
         mock_pil_module = MagicMock()
         mock_pil_module.Image.Image = pil_cls
 
+        # The function imports PIL when called, so patching sys.modules is
+        # enough. Do not importlib.reload(mc): that makes a new
+        # _media_buffer_var and show(), while capture_scope and the actor keep
+        # the old ContextVar, so later show() calls in the same process print
+        # "called outside execution context" and capture nothing.
         with patch.dict(sys.modules, {"PIL": mock_pil_module, "PIL.Image": mock_pil_module.Image}):
-            importlib.reload(mc)
             result = mc._try_pil_to_content_block(obj)
-
-        # Reload to restore unpatched module state
-        importlib.reload(mc)
 
         assert result is not None
         assert result["type"] == "image_url"

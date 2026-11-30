@@ -23,7 +23,6 @@ inside each agent class, not here.
 from __future__ import annotations
 
 import asyncio
-import importlib
 import inspect
 import json
 import logging
@@ -112,16 +111,10 @@ def _setup_tracing(model: str, agent_type: str) -> None:
 
 
 def _import_agent_class(agent_type: str) -> type:
-    from nooa_bench import AGENT_CLASSES
+    """The agent class for ``agent_type``: built in, or from a ``nooa_bench.agents`` entry point."""
+    from nooa_bench.agents import load_agent
 
-    entry = AGENT_CLASSES.get(agent_type)
-    if entry is None:
-        raise ValueError(
-            f"Unknown agent_type: {agent_type!r}.  Must be one of: {sorted(AGENT_CLASSES)}"
-        )
-    module_path, class_name = entry.rsplit(":", 1)
-    mod = importlib.import_module(module_path)
-    return getattr(mod, class_name)
+    return load_agent(agent_type)
 
 
 def _write_result(result: dict[str, Any], model: str, agent_type: str) -> None:
@@ -137,7 +130,7 @@ def _write_result(result: dict[str, Any], model: str, agent_type: str) -> None:
         "n_output_tokens": result.get("n_output_tokens"),
     }
     out = LOGS_DIR / "result.json"
-    out.write_text(json.dumps(payload, indent=2))
+    out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     logger.info("Result written → %s", out)
 
 
@@ -206,7 +199,7 @@ def _write_trajectory(agent: Any, *, filename: str = "trajectory.json") -> bool:
         return False
 
     try:
-        out.write_text(json.dumps(events, indent=2, default=_public_json_default))
+        out.write_text(json.dumps(events, indent=2, default=_public_json_default), encoding="utf-8")
     except Exception as e:  # debug serialization must not invalidate a completed task
         logger.warning("Could not write %s: %s", out, e)
         return False
@@ -235,7 +228,7 @@ def _write_behavior_report(
             task_id=os.environ.get("NOOA_TASK_ID"),
         )
         out = LOGS_DIR / "behavior.json"
-        out.write_text(json.dumps(report.to_dict(), indent=2))
+        out.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
     except Exception as e:  # noqa: BLE001 - analysis must not fail the benchmark
         logger.warning("Could not write interface behavior report: %s", e)
         return
@@ -250,7 +243,7 @@ def _write_answer(result: dict[str, Any]) -> None:
         return
     try:
         ANSWER_FILE.parent.mkdir(parents=True, exist_ok=True)
-        ANSWER_FILE.write_text(str(answer))
+        ANSWER_FILE.write_text(str(answer), encoding="utf-8")
         logger.info("Answer written → %s", ANSWER_FILE)
     except OSError as e:
         logger.warning("Could not write answer file %s: %s", ANSWER_FILE, e)
@@ -315,7 +308,9 @@ async def _run(
                 result = await agent._run_evaluation(task_input)
         else:
             result = await agent._run_evaluation(task_input)
-        result.update(get_task_tokens())
+        # Counts an agent reports win: turns run in a session's own context
+        # (the Atom agent) are invisible to this task's token counter.
+        result = {**get_task_tokens(), **result}
         _write_result(result, model, agent_type)
         nooa_trajectory_filename = "trajectory.nooa.json" if enable_atif else "trajectory.json"
         if _write_trajectory(agent, filename=nooa_trajectory_filename):
@@ -376,12 +371,10 @@ def main(
         logger.info("  api_base:   %s", api_base)
 
     # Validate agent_type early so we get a clean error before any heavy imports.
-    from nooa_bench import AGENT_CLASSES
+    from nooa_bench.agents import available_agents, missing_agent_message
 
-    if agent_type not in AGENT_CLASSES:
-        logger.error(
-            "Unknown agent_type: %r.  Must be one of: %s", agent_type, sorted(AGENT_CLASSES)
-        )
+    if agent_type not in available_agents():
+        logger.error("%s", missing_agent_message(agent_type))
         sys.exit(1)
 
     _setup_tracing(model=model, agent_type=agent_type)

@@ -60,7 +60,12 @@ GATE_MODELS = [
 GATE_RUNS = 3
 GATE_PARALLEL = 40
 CAPABILITY_CONFIG = Path("tests/capability/config.yaml")
-PACKAGES = ["nooa", "nooa-cli", "nooa-acp", "nooa-memory", "nooa-bench"]
+PACKAGES = ["nooa", "nooa-cli", "nooa-acp", "nooa-memory", "nooa-bench", "nooa-atom"]
+QUICKSTART_EXAMPLES = [
+    "01_first_generation_method.py",
+    "02_structured_outputs.py",
+    "03_codeact_tools.py",
+]
 REPORT_PATH = REPO / "tmp" / "release-check" / "capability-report.md"
 GITHUB_REPO = "NVIDIA-NeMo/labs-OO-Agents"
 TAG_RE = re.compile(r"^v(?P<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$")
@@ -141,8 +146,12 @@ def run(
         )
     except FileNotFoundError as exc:
         die(f"required executable is unavailable: {cmd[0]} ({exc})")
-    except subprocess.TimeoutExpired:
-        die(f"command timed out after {timeout}s: {' '.join(cmd)}")
+    except subprocess.TimeoutExpired as exc:
+        output = "".join(
+            value.decode(errors="replace") if isinstance(value, bytes) else value or ""
+            for value in (exc.stdout, exc.stderr)
+        )
+        die(f"command timed out after {timeout}s: {' '.join(cmd)}\n{output}")
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip() if capture else ""
         die(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{detail}")
@@ -285,7 +294,7 @@ class ReleaseManifest:
     def write(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.data, indent=2, sort_keys=True) + "\n")
+        tmp.write_text(json.dumps(self.data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         tmp.replace(self.path)
 
     def update(self, **values: Any) -> None:
@@ -648,9 +657,164 @@ def temporary_tag(tag: str, sha: str):
             git("tag", "-d", tag, check=False)
 
 
+def quickstart_api_key() -> str:
+    """Require an exported inference credential before expensive release checks."""
+    key = os.getenv("NVIDIA_INFERENCE_API_KEY") or os.getenv("NVIDIA_INTERNAL_API_KEY")
+    if not key:
+        die("fresh-wheel quickstarts require NVIDIA_INFERENCE_API_KEY or NVIDIA_INTERNAL_API_KEY")
+    return key
+
+
+def fresh_wheel_quickstarts(wheel: Path, manifest: ReleaseManifest | None = None) -> None:
+    """Exercise customer installs, independently of the lock and workspace extras."""
+    step("Run quickstarts against a fresh core-wheel install (live LLM)")
+    evidence = (
+        manifest.path.parent / "quickstart-smoke"
+        if manifest
+        else REPO / "tmp" / "release-check" / "quickstart-smoke"
+    )
+    evidence.mkdir(parents=True, exist_ok=True)
+    result: dict[str, Any] = {
+        "outcome": "running",
+        "examples": [{"example": name, "outcome": "not_run"} for name in QUICKSTART_EXAMPLES],
+    }
+
+    def record() -> None:
+        """Checkpoint quickstart outcomes in the private evidence and manifest."""
+        (evidence / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        if manifest:
+            manifest.update(quickstart_smoke=result)
+
+    record()
+    key = ""
+    try:
+        key = quickstart_api_key()
+        with tempfile.TemporaryDirectory(prefix="nooa-quickstarts-") as directory:
+            work = Path(directory)
+            # Keep transport/tool settings, but no ambient Python paths, uv constraints,
+            # provider selection, registry configuration, or release-management tokens.
+            keep = {
+                "PATH",
+                "SYSTEMROOT",
+                "TMPDIR",
+                "TEMP",
+                "TMP",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+                "REQUESTS_CA_BUNDLE",
+                "CURL_CA_BUNDLE",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "no_proxy",
+                "UV_CACHE_DIR",
+                "UV_NATIVE_TLS",
+                "UV_SYSTEM_CERTS",
+            }
+            env = {name: value for name, value in os.environ.items() if name in keep}
+            env.update(
+                XDG_CONFIG_HOME=str(work / "config"),
+                PYTHON_DOTENV_DISABLED="1",
+                PYTHONNOUSERSITE="1",
+            )
+
+            def command(
+                cmd: list[str], log: str, timeout: int, *, live: bool = False
+            ) -> subprocess.CompletedProcess:
+                """Run a bounded smoke command and retain redacted failure output."""
+                try:
+                    child_env = env | {"NVIDIA_INFERENCE_API_KEY": key} if live else env
+                    proc = run(cmd, cwd=work, env=child_env, check=False, timeout=timeout)
+                except ReleaseError as exc:
+                    output = str(exc).replace(key, "[REDACTED]")
+                    (evidence / log).write_text(output, encoding="utf-8")
+                    raise ReleaseError(output) from None
+                output = (proc.stdout + proc.stderr).replace(key, "[REDACTED]")
+                (evidence / log).write_text(output, encoding="utf-8")
+                if proc.returncode:
+                    die(f"fresh-wheel quickstart command failed ({log}):\n{output[-2000:]}")
+                return proc
+
+            python = work / "venv" / "bin" / "python"
+            command(
+                ["uv", "--no-config", "venv", str(work / "venv"), "--python", "3.12"],
+                "venv.log",
+                180,
+            )
+            command(
+                [
+                    "uv",
+                    "--no-config",
+                    "pip",
+                    "install",
+                    "--python",
+                    str(python),
+                    "--index-url",
+                    "https://pypi.org/simple",
+                    str(wheel.resolve()),
+                ],
+                "install.log",
+                300,
+            )
+            metadata = work / "environment.json"
+            command(
+                [
+                    str(python),
+                    "-I",
+                    "-c",
+                    "import importlib.metadata as m, json, nooa, sys; from pathlib import Path; "
+                    "Path(sys.argv[1]).write_text(json.dumps({'python': sys.version, 'nooa_path': nooa.__file__, "
+                    "'packages': dict(sorted((d.metadata['Name'], d.version) "
+                    "for d in m.distributions()))}))",
+                    str(metadata),
+                ],
+                "environment.log",
+                60,
+            )
+            result["environment"] = json.loads(metadata.read_text(encoding="utf-8"))
+            validator_source = REPO / "scripts" / "quickstart_smoke.py"
+            validator = work / validator_source.name
+            shutil.copy2(validator_source, validator)
+            result["validator_sha256"] = sha256(validator_source)
+            record()
+            for case in result["examples"]:
+                name = case["example"]
+                source = REPO / "examples" / "quickstart" / name
+                example = work / name
+                shutil.copy2(source, example)
+                case.update(sha256=sha256(source), outcome="running")
+                record()
+                command(
+                    [str(python), "-I", "-u", str(validator), str(example)],
+                    f"{name}.log",
+                    180,
+                    live=True,
+                )
+                case["outcome"] = "passed"
+                record()
+                ok(f"fresh-wheel quickstart {name}")
+        result["outcome"] = "passed"
+        record()
+    except Exception as exc:
+        result["outcome"] = "failed"
+        result["error"] = str(exc).replace(key, "[REDACTED]") if key else str(exc)
+        for case in result["examples"]:
+            if case["outcome"] == "running":
+                case["outcome"] = "failed"
+        record()
+        if isinstance(exc, ReleaseError):
+            raise
+        raise ReleaseError(f"fresh-wheel quickstart failed: {result['error']}") from None
+
+
 def build_and_smoke(
     tag: str, sha: str, manifest: ReleaseManifest | None = None
 ) -> list[dict[str, str]]:
+    """Build versioned artifacts and require fresh-wheel and CLI smoke checks."""
     step("Build wheels and smoke test")
     expected = tag.lstrip("v")
     dist = REPO / "dist"
@@ -680,6 +844,9 @@ def build_and_smoke(
                 die(f"{wheel.name} is a dev version — the tag was not reachable")
         ok(f"all wheels at version {expected}")
 
+        core_wheel = next(wheel for wheel in wheels if wheel.name.startswith("nooa-"))
+        fresh_wheel_quickstarts(core_wheel, manifest)
+
         with tempfile.TemporaryDirectory() as tmp:
             venv = Path(tmp) / "smoke"
             python = venv / "bin" / "python"
@@ -696,7 +863,7 @@ def build_and_smoke(
                 [
                     str(python),
                     "-c",
-                    "import nooa, nooa_acp, nooa_cli, nooa_memory, nooa_bench; print(nooa.__version__)",
+                    "import nooa, nooa_acp, nooa_cli, nooa_memory, nooa_bench, nooa_atom; print(nooa.__version__)",
                 ],
                 text=True,
                 capture_output=True,
@@ -789,7 +956,7 @@ class ArmResults:
 
 def parse_results(path: Path, label: str) -> ArmResults:
     arm = ArmResults(label=label)
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         try:
@@ -824,7 +991,9 @@ def env_extras() -> list[str]:
     """
     locked = {
         name.lower()
-        for name in re.findall(r'^name = "([^"]+)"', (REPO / "uv.lock").read_text(), re.MULTILINE)
+        for name in re.findall(
+            r'^name = "([^"]+)"', (REPO / "uv.lock").read_text(encoding="utf-8"), re.MULTILINE
+        )
     }
     extras: list[str] = []
     for raw in run(["uv", "pip", "freeze"]).stdout.splitlines():
@@ -899,7 +1068,7 @@ def run_capability_arm(
         not strict_ci
         and existing
         and marker.exists()
-        and json.loads(marker.read_text()) == signature
+        and json.loads(marker.read_text(encoding="utf-8")) == signature
     ):
         ok(f"{label}: reusing cached results ({existing.name})")
         return parse_results(existing, label)
@@ -1045,7 +1214,7 @@ def run_capability_arm(
             f"{label}: {arm.error_rate():.0%} of samples errored{detail} — "
             f"this is an infrastructure failure, not a capability result"
         )
-    marker.write_text(json.dumps(signature))
+    marker.write_text(json.dumps(signature), encoding="utf-8")
     return arm
 
 
@@ -1429,7 +1598,7 @@ def capability_diff(
     diff = compare(base_arm, head_arm, prev_tag, sha, runs)
     report_path = artifact_dir / "capability-report.md" if artifact_dir else REPORT_PATH
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(diff.markdown)
+    report_path.write_text(diff.markdown, encoding="utf-8")
     print(f"\n  {DIM}markdown report: {report_path}{RESET}")
     return diff, base_arm, head_arm
 
@@ -1635,7 +1804,8 @@ def _copy_distributions(artifact_dir: Path) -> list[dict[str, str]]:
         records.append({"path": str(destination), "sha256": sha256(destination)})
     checksum_file = artifact_dir / "CHECKSUMS.sha256"
     checksum_file.write_text(
-        "".join(f"{item['sha256']}  {Path(item['path']).name}\n" for item in records)
+        "".join(f"{item['sha256']}  {Path(item['path']).name}\n" for item in records),
+        encoding="utf-8",
     )
     return records
 
@@ -1657,7 +1827,7 @@ def _write_job_summary(artifact_dir: Path, manifest: ReleaseManifest) -> None:
         lines.append(f"- GitHub draft: {data['github_draft_url']}")
     if data.get("failure"):
         lines.append(f"- Failure: {data['failure']}")
-    (artifact_dir / "job-summary.md").write_text("\n".join(lines) + "\n")
+    (artifact_dir / "job-summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def ci_main(args: argparse.Namespace) -> int:
@@ -1823,7 +1993,7 @@ def ci_main(args: argparse.Namespace) -> int:
             change_notes=change_notes,
         )
         notes_path = artifact_dir / "public-release-notes.md"
-        notes_path.write_text(notes)
+        notes_path.write_text(notes, encoding="utf-8")
         manifest.update(public_release_notes_sha256=sha256(notes_path))
 
         if args.create_draft:
@@ -1849,6 +2019,7 @@ def ci_main(args: argparse.Namespace) -> int:
 
 
 def local_main(args: argparse.Namespace) -> int:
+    """Run the local release gate and optionally prepare a reviewable draft."""
     if (
         args.create_draft
         or args.candidate_sha
@@ -1865,6 +2036,7 @@ def local_main(args: argparse.Namespace) -> int:
     if rehearsal and not args.checks_only and not args.dry_run:
         die("--models/--runs/--limit reduce the gate's power; pair them with --checks-only")
 
+    quickstart_api_key()
     head_sha, prev_tag, _prev_sha, existing = preflight(args.tag, args.allow_dirty)
     if not args.skip_capability:
         provider_preflight(None)
@@ -1910,7 +2082,7 @@ def local_main(args: argparse.Namespace) -> int:
         diff=diff,
         change_notes=change_notes,
     )
-    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as fh:
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as fh:
         fh.write(notes)
         notes_path = Path(fh.name)
     try:

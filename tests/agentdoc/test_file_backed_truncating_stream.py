@@ -104,13 +104,13 @@ class TestFileBackedFileOutput:
         content = "A" * 5 + "B" * 90 + "C" * 5
         small_buf.write(content)
         assert small_buf.was_truncated
-        with open(small_buf.file_path) as f:
+        with open(small_buf.file_path, encoding="utf-8") as f:
             assert f.read() == content
 
     def test_file_contains_full_output_when_not_truncated(self, buf):
         """Temp file contains the output even when truncation was not triggered."""
         buf.write("hello world")
-        with open(buf.file_path) as f:
+        with open(buf.file_path, encoding="utf-8") as f:
             assert f.read() == "hello world"
 
     def test_file_contains_multiple_writes(self, small_buf):
@@ -118,7 +118,7 @@ class TestFileBackedFileOutput:
         small_buf.write("hello ")
         small_buf.write("world ")
         small_buf.write("this is a long string")
-        with open(small_buf.file_path) as f:
+        with open(small_buf.file_path, encoding="utf-8") as f:
             assert f.read() == "hello world this is a long string"
 
     def test_custom_dir(self):
@@ -160,7 +160,7 @@ class TestFileBackedFileOutput:
             content = "x" * 50_000
             buf.write(content)
             assert buf.was_truncated
-            with open(buf.file_path) as f:
+            with open(buf.file_path, encoding="utf-8") as f:
                 assert f.read() == content
         finally:
             buf.cleanup()
@@ -299,3 +299,21 @@ class TestFileBackedExport:
         from nooa.agentdoc import FileBackedTruncatingStringIO as FB
 
         assert FB is FileBackedTruncatingStringIO
+
+
+class TestTailOnly:
+    def test_tail_only_notice_names_the_file(self):
+        buf = FileBackedTruncatingStringIO(limit=4, tail_chars=4)
+        try:
+            buf.write("abcdefgh")
+            buf.close()
+            assert buf.getvalue() == f"[... 4 chars omitted; full output: {buf.file_path}]\nefgh"
+            with open(buf.file_path, encoding="utf-8") as f:
+                assert f.read() == "abcdefgh"
+        finally:
+            buf.cleanup()
+
+    def test_unwritable_dir_falls_back_to_memory(self):
+        buf = FileBackedTruncatingStringIO(limit=4, tail_chars=4, dir="/nonexistent/path/xyz")
+        buf.write("abcdefgh")
+        assert buf.getvalue() == "[... 4 chars omitted]\nefgh"

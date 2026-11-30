@@ -507,7 +507,7 @@ def _load_spans(trace_path: str | Path) -> list[dict[str, Any]]:
     """
     spans = []
     parse_errors = 0
-    with open(trace_path) as f:
+    with open(trace_path, encoding="utf-8") as f:
         for line_num, line in enumerate(f, 1):
             line = line.strip()
             if line:
@@ -4303,6 +4303,16 @@ class TraceExplorer:
                 lines.append(f"  {cat_name}")
                 lines.extend(cat_lines)
                 lines.append("")
+
+        # Attributes of an extension this process has not imported (e.g. Atom's
+        # counters read by a fresh trace-explorer): shown by key, not dropped.
+        known = {entry.key for entry in schema}
+        unknown = [(k, v) for k, v in metrics.items() if k not in known and v]
+        if unknown:
+            lines.append("  Other")
+            for key, value in sorted(unknown):
+                lines.append(f"  {key.removeprefix('harness.') + ':':<35} {value}")
+            lines.append("")
 
         prefill = data.get("prefill_type", "")
         if prefill:
