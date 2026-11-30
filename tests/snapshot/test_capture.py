@@ -599,21 +599,40 @@ def test_dataclass_hints_that_fail_are_retried_by_the_next_capture(monkeypatch) 
 
 
 class _Unhashable(type):
+    """A class that fails when hashed or compared, once ``armed`` is set.
+
+    Not armed while the class is being defined: ``@dataclass`` itself compares
+    the class on some Python versions (3.12.3: ``inspect.signature`` runs
+    ``cls in (type, object)``), and that is not the code under test.
+    """
+
+    armed = False
+
     def __hash__(cls) -> int:
-        raise RuntimeError("class hashed")
+        if _Unhashable.armed:
+            raise RuntimeError("class hashed")
+        return id(cls)
 
     def __eq__(cls, other: object) -> bool:
-        raise RuntimeError("class compared")
+        if _Unhashable.armed:
+            raise RuntimeError("class compared")
+        return cls is other
 
 
-def test_dataclass_hint_cache_never_hashes_or_compares_the_class() -> None:
+def test_dataclass_hint_cache_never_hashes_or_compares_the_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     @dataclass
     class Guarded(metaclass=_Unhashable):
         token: Annotated[str, hidden] = "s3cret"
         name: str = "n"
 
+    instance = Guarded()
+    monkeypatch.setattr(_Unhashable, "armed", True)
+    with pytest.raises(RuntimeError, match="class hashed"):
+        hash(Guarded)  # the guard is live for the captures below
     for _ in range(2):
-        snapshot = capture(Guarded())
+        snapshot = capture(instance)
         assert isinstance(snapshot, Object) and snapshot.complete
         assert [name for name, _ in snapshot.fields] == ["name"]
 

@@ -146,6 +146,10 @@ def _error_stream() -> TextStream:
     return text_stream(_ERROR_MESSAGE_LIMIT)
 
 
+# show() media refs per code-execution span; extras are counted.
+_TRACE_MAX_MEDIA_REFS = 64
+
+
 def _error_message(exception: BaseException) -> str:
     """Return str(exception), its head and tail kept when longer than ``_ERROR_MESSAGE_LIMIT``.
 
@@ -221,11 +225,24 @@ def _code_result_snapshot(result: Any) -> tuple[Snapshot, int]:
     if type(result) is not ExecutionResult:
         return capture(result, _PREVIEW_LIMITS), _PREVIEW_LIMITS.max_chars
     returned = result.returned_value
-    return _fields_preview(
-        stdout=result.stdout,
-        stderr=result.stderr,
-        returned_value=None if returned is _NO_RETURN else returned,
-    )
+    fields: dict[str, Any] = {
+        "stdout": result.stdout,
+        "stderr": result.stderr,
+        "returned_value": None if returned is _NO_RETURN else returned,
+    }
+    if result.images:
+        # Payload-free references to show() media. The blocks themselves
+        # reach the viewer through the message journal (same hash), so the
+        # span stays small and the viewer serves them from its store.
+        from nooa.tracing._media_parts import media_summary
+
+        kept = result.images[:_TRACE_MAX_MEDIA_REFS]
+        refs = [ref for ref in (media_summary(b) for b in kept) if ref is not None]
+        if refs:
+            fields["media"] = refs
+        if len(result.images) > len(kept):
+            fields["media_omitted"] = len(result.images) - len(kept)
+    return _fields_preview(**fields)
 
 
 def _record_error(span: Span, exception: BaseException) -> None:
