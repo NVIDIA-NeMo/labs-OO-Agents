@@ -113,7 +113,7 @@ def test_a_write_while_another_opens_the_file_waits_for_it(tmp_path, monkeypatch
         first.join(timeout=5)
         second.join(timeout=5)
         text = stream.close()
-        contents = Path(text.full_path).read_text()
+        contents = Path(text.full_path).read_text(encoding="utf-8")
         assert contents == "seed" + "A" * 100 + "B" * 100
         assert text.full is not None and text.full.kept == text.full.total == 204
 
@@ -418,7 +418,7 @@ def test_many_threads_lose_nothing(tmp_path, monkeypatch) -> None:
             thread.join()
         text = stream.close()
         assert text.length == 8 * 500 * 7
-        contents = Path(text.full_path).read_text()
+        contents = Path(text.full_path).read_text(encoding="utf-8")
         assert sorted(contents) == sorted("".join(c * 3500 for c in "abcdefgh"))
         assert all(len(run) % 7 == 0 for run in _runs(contents))  # no write split by another
 

@@ -809,7 +809,7 @@ class JobsApi(Skill):
                 size = _file_size(job.log_path)
                 if size is not None:
                     text = dataclasses.replace(text, full=Overflow(job.log_path, size, size))
-                return name_job_log(render_output(text), job.log_path)
+                return name_job_log(render_output(text), job.log_path, size_unknown=size is None)
             return render_output(text)
 
         def finish() -> dict[str, Any]:

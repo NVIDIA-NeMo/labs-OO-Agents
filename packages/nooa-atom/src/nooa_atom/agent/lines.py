@@ -24,12 +24,18 @@ JOB_LOG_LABEL = "full output (stdout and stderr together, in arrival order)"
 """What a cut line calls a job's ``log_path=`` log: one file, both streams as they arrived."""
 
 
-def name_job_log(rendered: str, path: str) -> str:
+def name_job_log(rendered: str, path: str, *, size_unknown: bool = False) -> str:
     """``rendered`` (``render_output`` of a ``Text`` whose ``full`` is the job log at ``path``) with its cut line saying what the log holds.
 
     ``[... N chars omitted; full output: PATH]`` becomes
     ``[... N chars omitted; full output (stdout and stderr together, in arrival order): PATH]``.
+    With ``size_unknown=True``, the caller has a log path but could not stat
+    it: name that log without claiming its size or that its contents are complete.
     """
+    if size_unknown:
+        return rendered.replace(
+            "; full output not kept]", f"; job log (size unavailable): {path}]", 1
+        )
     return rendered.replace(f"; full output: {path}]", f"; {JOB_LOG_LABEL}: {path}]", 1)
 
 

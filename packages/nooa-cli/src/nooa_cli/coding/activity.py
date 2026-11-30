@@ -16,7 +16,6 @@ from uuid import uuid4
 
 from pydantic import Field
 
-from nooa._bounded_text import cut_halves, text_stream
 from nooa.agentdoc import hidden, spec
 from nooa.config.effective import effective
 from nooa.config.truncation_config import TruncationConfig
@@ -24,7 +23,7 @@ from nooa.context_blocks import EventBase
 from nooa.context_blocks.roles import Role
 from nooa.runtime.event_manager import EventManager
 from nooa.skill import Skill
-from nooa.snapshot import TextStream, render_output, render_python
+from nooa.snapshot import TextStream, cut, render_output, render_python
 from nooa.tools._bash_session import BashSession
 from nooa.tools._results import StreamDone, StreamEvent
 from nooa.tools.shell_tools import (
@@ -45,7 +44,8 @@ def _event_text(text: str) -> str:
     """``text`` itself, or past ``_MAX_EVENT_TEXT_CHARS`` its ``str(len=N, [:h]=..., [-t:]=...)`` cut."""
     if len(text) <= _MAX_EVENT_TEXT_CHARS:
         return text
-    return render_python(cut_halves(text, _MAX_EVENT_TEXT_CHARS))
+    tail = _MAX_EVENT_TEXT_CHARS // 2
+    return render_python(cut(text, head=_MAX_EVENT_TEXT_CHARS - tail, tail=tail))
 
 
 def _output_stream() -> TextStream:
@@ -54,7 +54,9 @@ def _output_stream() -> TextStream:
     The shell's per-stream limit of the config in force
     (``nooa.config.effective(TruncationConfig)``).
     """
-    return text_stream(effective(TruncationConfig).capture.max_shell_output // 2)
+    limit = effective(TruncationConfig).capture.max_shell_output // 2
+    tail = limit // 2
+    return TextStream(unit="chars", head=limit - tail, tail=tail)
 
 
 def _command_output(
@@ -122,7 +124,8 @@ def _edit_diff(
     if _diff_input_is_too_large(old_text) or _diff_input_is_too_large(new_text):
         return _omitted_diff(path, "file content exceeds the safe diff preview limit")
 
-    output = text_stream(_MAX_EVENT_TEXT_CHARS)
+    tail = _MAX_EVENT_TEXT_CHARS // 2
+    output = TextStream(unit="chars", head=_MAX_EVENT_TEXT_CHARS - tail, tail=tail)
     # A region diff is generated in region coordinates; every hunk shifts by the
     # same amount to reach file coordinates. Rewriting only the first one, with
     # the whole region's counts, left later hunks region-relative — able to point

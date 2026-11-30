@@ -16,7 +16,6 @@ from uuid import uuid4
 
 from pydantic import Field
 
-from nooa._bounded_text import cut_halves, text_stream
 from nooa.agentdoc import hidden, spec
 from nooa.config.effective import effective
 from nooa.config.truncation_config import TruncationConfig
@@ -24,7 +23,7 @@ from nooa.context_blocks import EventBase
 from nooa.context_blocks.roles import Role
 from nooa.runtime.event_manager import EventManager
 from nooa.skill import Skill
-from nooa.snapshot import TextStream, render_output, render_python
+from nooa.snapshot import TextStream, cut, render_output, render_python
 from nooa.tools import BashSession, StreamDone, StreamEvent
 from nooa.tools.shell_tools import (
     FileWrite,
@@ -44,7 +43,8 @@ def _event_text(text: str) -> str:
     """``text`` itself, or past ``_MAX_EVENT_TEXT_CHARS`` its ``str(len=N, [:h]=..., [-t:]=...)`` cut."""
     if len(text) <= _MAX_EVENT_TEXT_CHARS:
         return text
-    return render_python(cut_halves(text, _MAX_EVENT_TEXT_CHARS))
+    tail = _MAX_EVENT_TEXT_CHARS // 2
+    return render_python(cut(text, head=_MAX_EVENT_TEXT_CHARS - tail, tail=tail))
 
 
 def _output_stream() -> TextStream:
@@ -53,7 +53,9 @@ def _output_stream() -> TextStream:
     The shell's own per-stream limit (``nooa.config.effective(TruncationConfig)``),
     so the card shows what the model got.
     """
-    return text_stream(effective(TruncationConfig).capture.max_shell_output)
+    limit = effective(TruncationConfig).capture.max_shell_output
+    tail = limit // 2
+    return TextStream(unit="chars", head=limit - tail, tail=tail)
 
 
 def _command_output(
