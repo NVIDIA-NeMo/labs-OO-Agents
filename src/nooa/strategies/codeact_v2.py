@@ -233,7 +233,8 @@ finish the task. In particular, a trailing string is not shown; use `print(text)
 when you want to inspect prose before submitting it.
 
 Use Python for arithmetic, iteration, transforms, and batches rather than manually
-constructing large outputs. Define reusable helpers at the top of a cell. Existing
+constructing large outputs. Define reusable helpers at the top of a cell, each with
+a one-line docstring: what it returns, what it changes in place. Existing
 methods on `self` may be called with `await` when async.
 
 If `self` exposes delegation, inspect its documentation with `print(doc(self.delegate))`.
