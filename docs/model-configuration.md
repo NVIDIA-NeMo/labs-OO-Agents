@@ -59,6 +59,36 @@ This keeps the model's reasoning between turns. If the endpoint rejects
 To add reasoning levels, see [reasoning levels](reasoning-levels.md). Only add
 request settings whose exact form you know.
 
+### Select a native SDK with `adapter:`
+
+Use `adapter:` in a model entry loaded through `load_llm()`. Choose the value
+that matches the endpoint's API.
+
+| Endpoint API | Adapter |
+|---|---|
+| OpenAI-compatible Chat Completions | `openai-chat` |
+| OpenAI Responses | `openai-responses` |
+| Anthropic Messages | `anthropic-messages` |
+| LiteLLM | `litellm` (the default when omitted) |
+
+If your entry came from the earlier direct-SDK draft, remove `direct: true`
+and set the appropriate `adapter:`. For example:
+
+```yaml
+models:
+  my-native-model:
+    adapter: openai-chat
+    model_name: your-model
+    api_base: https://gateway.example/v1
+    api_key_env: MY_MODEL_KEY
+```
+
+For a native adapter, use the exact model ID expected by the endpoint. Remove
+any prefix added for LiteLLM routing and omit Connect metadata such as
+`transport`, `api_style`, and `checks` from the native entry. Native loading
+rejects unsupported fields. LiteLLM registry loading logs a warning for
+unrecognized keys and continues, including when it sees the old `direct` key.
+
 ### Decision models
 
 Decision models go in the same `models:` list, with `client_type: decision`:

@@ -405,6 +405,49 @@ def test_route_metadata_is_not_blindly_forwarded(field):
     assert field not in c.config
 
 
+@pytest.mark.parametrize("load", [registry.load_llm_from_config, registry.client_from_config])
+def test_litellm_warns_about_ignored_config_keys(load, caplog):
+    config = entry(
+        adapter="litellm",
+        api_style="chat",
+        transport="direct",
+        checks={"routing": "fixture"},
+        provenance={},
+        media_inputs=[],
+        direct=True,
+        temprature="fixture-private-value",
+    )
+    client = load("local", config)
+    client.close()
+
+    warnings = [record.message for record in caplog.records if "ignores unknown" in record.message]
+    assert warnings == [
+        "Model 'local' ignores unknown config keys: 'direct', 'temprature'. "
+        "Use adapter: openai-chat, openai-responses, or anthropic-messages "
+        "with load_llm() to select a native SDK."
+    ]
+    assert "fixture-private-value" not in caplog.text
+
+
+async def test_decision_loader_warns_about_ignored_config_keys(caplog):
+    client = registry.client_from_config(
+        "decision",
+        {
+            "client_type": "decision",
+            "api_style": "systemone",
+            "endpoint": "https://decision.test/decisions",
+            "decision_image_transport": "json",
+            "checks": {},
+            "typo": False,
+        },
+        api_key="fixture-key",
+    )
+    await client.aclose()
+
+    warnings = [record.message for record in caplog.records if "ignores unknown" in record.message]
+    assert warnings == ["Model 'decision' ignores unknown config keys: 'typo'."]
+
+
 def test_concurrent_direct_context_lookup_during_reload(tmp_path):
     import threading
     from concurrent.futures import ThreadPoolExecutor

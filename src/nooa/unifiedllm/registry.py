@@ -559,6 +559,70 @@ def _construct_llm_client(params, config, selected_client_type):
     return client
 
 
+_LITELLM_ENTRY_SETTINGS = (
+    "temperature",
+    "top_p",
+    "timeout",
+    "chat_template_kwargs",
+    "base_url",
+    "custom_llm_provider",
+    "max_tokens",
+    "max_output_tokens",
+    "max_completion_tokens",
+    "reasoning",
+    "thinking",
+    "reasoning_effort",
+    "reasoning_levels",
+    "reasoning_default",
+    "reasoning_level",
+    "allowed_openai_params",
+    "additional_drop_params",
+    "extra_body",
+    "store",
+    "include",
+    "cache_breakpoint",
+    "structured_output_mode",
+    "output_config",
+    "media_inputs",
+    "media_capabilities",
+    *CAPABILITY_KEYS,
+)
+# Connect keeps diagnostics and interface metadata alongside model settings.
+_CONNECT_ENTRY_METADATA = {"api_style", "transport", "checks", "provenance", "replay_vendor"}
+_REGISTRY_ENTRY_KEYS = {"adapter", "api_key_env", "client_type", "model_name", "retry_config"}
+_DECISION_ROUTE_SETTINGS = (
+    "media_inputs",
+    "media_capabilities",
+    "decision_image_transport",
+    "typesafe_danger_zone_images",
+)
+_DECISION_ENTRY_KEYS = (
+    _REGISTRY_ENTRY_KEYS
+    | _CONNECT_ENTRY_METADATA
+    | set(_DECISION_ROUTE_SETTINGS)
+    | {"endpoint", "structured_output_mode", "timeout"}
+)
+_LITELLM_ENTRY_KEYS = (
+    _REGISTRY_ENTRY_KEYS
+    | _CONNECT_ENTRY_METADATA
+    | set(_LITELLM_ENTRY_SETTINGS)
+    | {"api_base", "context_window", "drop_params"}
+)
+
+
+def _warn_ignored_entry_keys(name: str, config: dict[str, Any], recognized: set[str]) -> None:
+    ignored = config.keys() - recognized
+    if ignored:
+        keys = sorted(repr(key) if isinstance(key, str) else "<non-string key>" for key in ignored)
+        hint = (
+            " Use adapter: openai-chat, openai-responses, or anthropic-messages "
+            "with load_llm() to select a native SDK."
+            if "direct" in ignored
+            else ""
+        )
+        logger.warning("Model %r ignores unknown config keys: %s.%s", name, ", ".join(keys), hint)
+
+
 def _resolve_client_config(
     name: str, config: dict[str, Any], *, client_type: str | None = None, **overrides
 ) -> UnifiedLLM | UnifiedDecisionModel:
@@ -584,6 +648,7 @@ def _resolve_client_config(
     if selected_client_type == "decision":
         from nooa.decisions import DecisionClient
 
+        _warn_ignored_entry_keys(name, config, _DECISION_ENTRY_KEYS)
         if (
             overrides.get("structured_output_mode", config.get("structured_output_mode"))
             is not None
@@ -620,12 +685,7 @@ def _resolve_client_config(
             )
             or (client_type is not None and client_type != config.get("client_type", "completion"))
         )
-        for key in (
-            "media_inputs",
-            "media_capabilities",
-            "decision_image_transport",
-            "typesafe_danger_zone_images",
-        ):
+        for key in _DECISION_ROUTE_SETTINGS:
             if not route_changed and key in config and key not in overrides:
                 params[key] = config[key]
         if "api_key" not in overrides:
@@ -654,6 +714,7 @@ def _resolve_client_config(
             f"Model alias {name!r} has unsupported client_type {selected_client_type!r}"
         )
 
+    _warn_ignored_entry_keys(name, config, _LITELLM_ENTRY_KEYS)
     params = {
         "model": model,
         "drop_params": config.get("drop_params", True),
@@ -691,34 +752,7 @@ def _resolve_client_config(
     # Copy model-specific defaults from config (overrides win).  Keep LiteLLM
     # pass-through controls here too: OpenAI-compatible gateways drop unknown
     # params unless aliases explicitly whitelist them.
-    for key in (
-        "temperature",
-        "top_p",
-        "timeout",
-        "chat_template_kwargs",
-        "base_url",
-        "custom_llm_provider",
-        "max_tokens",
-        "max_output_tokens",
-        "max_completion_tokens",
-        "reasoning",
-        "thinking",
-        "reasoning_effort",
-        "reasoning_levels",
-        "reasoning_default",
-        "reasoning_level",
-        "allowed_openai_params",
-        "additional_drop_params",
-        "extra_body",
-        "store",
-        "include",
-        "cache_breakpoint",
-        "structured_output_mode",
-        "output_config",
-        "media_inputs",
-        "media_capabilities",
-        *CAPABILITY_KEYS,
-    ):
+    for key in _LITELLM_ENTRY_SETTINGS:
         if key == "base_url" and endpoint_override is not None:
             continue
         if key in config and key not in overrides:
