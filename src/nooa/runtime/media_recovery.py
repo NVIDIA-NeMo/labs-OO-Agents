@@ -51,6 +51,10 @@ class MediaHarnessMetrics(HarnessMetricsExtension):
     recovery_probes: list[str] = Field(default_factory=list)
     image_limit_collapses: list[int] = Field(default_factory=list)  # limit M per recovery
     image_limit_events_collapsed: int = 0
+    # Totals of the three lists above: the lists keep only a bounded sample.
+    rejected_retry_total: int = 0
+    unsendable_total: int = 0
+    recovery_probe_total: int = 0
 
     span_schema: ClassVar[tuple[SchemaEntry, ...]] = (
         SchemaEntry(
@@ -76,13 +80,13 @@ class MediaHarnessMetrics(HarnessMetricsExtension):
             "rejected_retry.count",
             "Rejected attachments retried without them",
             "Media Recovery",
-            lambda m: len(m.rejected_retries),
+            lambda m: m.rejected_retry_total,
         ),
         SchemaEntry(
             "unsendable_replaced.count",
             "Attachments replaced by a note before sending (format)",
             "Media Recovery",
-            lambda m: len(m.unsendable_replaced),
+            lambda m: m.unsendable_total,
         ),
         SchemaEntry(
             "unsendable_replaced.reasons",
@@ -95,7 +99,7 @@ class MediaHarnessMetrics(HarnessMetricsExtension):
             "recovery_probes.count",
             "Requests media recovery added to find a bad attachment",
             "Media Recovery",
-            lambda m: len(m.recovery_probes),
+            lambda m: m.recovery_probe_total,
         ),
         SchemaEntry(
             "rejected_retry.kinds",
@@ -114,14 +118,17 @@ class MediaHarnessMetrics(HarnessMetricsExtension):
     def rejected_retry(self, kind: Any) -> None:
         """The provider rejected an attachment; the request was retried without it."""
         self._append(self.rejected_retries, str(kind or "unknown"))
+        self.rejected_retry_total += 1
 
     def unsendable(self, reason: Any) -> None:
         """The filter replaced an attachment it cannot send (``image:image/svg+xml``)."""
         self._append(self.unsendable_replaced, str(reason or "unknown"))
+        self.unsendable_total += 1
 
     def recovery_probe(self, mode: Any) -> None:
         """Media recovery sent one more request to find the attachment at fault."""
         self._append(self.recovery_probes, str(mode or "unknown"))
+        self.recovery_probe_total += 1
 
 
 def _record_unsendable(metrics: HarnessMetrics, reason: Any) -> None:

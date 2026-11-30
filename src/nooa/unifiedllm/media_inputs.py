@@ -380,7 +380,8 @@ def _unsupported_format_text(text: str, kind, narrow: bool = False) -> bool:
     if narrow and kind == "pdf":
         if re.search(
             r"\bunsupported (?:file|document) (?:format|type)s?\b[^\n]{0,120}?"
-            r"\b(?:supported|allowed|accepted) (?:formats|types)\b[^\n]{0,40}?\bpdf\b",
+            # "pdf" must be inside the list: not past its "]" or its sentence.
+            r"\b(?:supported|allowed|accepted) (?:formats|types)\b(?:[^\]\n.]|\.(?=\w)){0,40}?\bpdf\b",
             text,
         ):
             return True
@@ -432,7 +433,9 @@ def _size_rejected(text: str, kind, narrow: bool = False) -> bool:
     return kind == "pdf" and bool(
         re.search(
             r"\bpdf (?:pages?|page count)\b.{0,40}?\b(?:exceed|maximum|limit|too many)"
-            r"|\bmaximum of \d+ pdf pages\b|\btoo many (?:pdf )?pages\b",
+            r"|\bmaximum of \d+ pdf pages\b"
+            # A 500 "Too many pages requested from KV cache" is the server's own.
+            + (r"|\btoo many pdf pages\b" if narrow else r"|\btoo many (?:pdf )?pages\b"),
             text,
         )
     )
@@ -467,7 +470,11 @@ def _processing_failed(text: str, kind, narrow: bool = False) -> bool:
     """The server could not read the attachment's bytes ("Could not process image")."""
     names = _kind_names(kind, narrow)
     docs = "pdf" if narrow else "(?:pdf|document|file)"
-    noun = rf"(?:{names}|media)(?: (?:input|content|format|type|data|url|attachment|file)s?)?"
+    # The generic noun "media" fits every kind, so it counts only on a 4xx: a
+    # 500 "Failed to load media cache" (or a gateway's "Media could not be
+    # processed") is not evidence against any one kind of attachment.
+    generic = "" if narrow else "|media"
+    noun = rf"(?:{names}{generic})(?: (?:input|content|format|type|data|url|attachment|file)s?)?"
     return bool(
         re.search(
             r"\b(?:does not|doesn't|cannot|can't|could not|couldn't|unable to|failed to) "
@@ -726,6 +733,12 @@ def explicitly_rejected(exc, kind):
     return kind in rejected_media_kinds(exc)
 
 
+def _block_digest(block: Mapping[str, Any]) -> str:
+    """The content digest of an attachment occurrence key; ``cache_control`` does not count."""
+    payload = {k: v for k, v in block.items() if k != "cache_control"}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=repr).encode()).hexdigest()
+
+
 def _occurrences(messages, enabled: tuple[MediaInput, ...], audio_formats=INPUT_AUDIO_FORMATS):
     """Yield (message index, block index, kind, key) for each attachment a request sends.
 
@@ -746,10 +759,7 @@ def _occurrences(messages, enabled: tuple[MediaInput, ...], audio_formats=INPUT_
             or _unsendable(kind, block, audio_formats) is not None
         ):
             return None
-        payload = {k: v for k, v in block.items() if k != "cache_control"}
-        digest = hashlib.sha256(
-            json.dumps(payload, sort_keys=True, default=repr).encode()
-        ).hexdigest()
+        digest = _block_digest(block)
         count = seen.get((kind, digest), 0)
         seen[(kind, digest)] = count + 1
         return index, position, kind, (kind, digest, count)
@@ -837,9 +847,7 @@ def unsendable_occurrences(
             )
             if reason is None:
                 continue
-            digest = hashlib.sha256(
-                json.dumps(dict(block), sort_keys=True, default=repr).encode()
-            ).hexdigest()
+            digest = _block_digest(block)
             count = seen.get((kind, digest), 0)
             seen[(kind, digest)] = count + 1
             found.append((f"{kind}:{reason}", (kind, digest, count)))

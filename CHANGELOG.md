@@ -44,7 +44,11 @@ to follow semantic versioning.
   `show()` says at once when an attachment cannot be sent. New harness
   counters: `media.unsendable_replaced`, `media.recovery_probes` (one per
   recovery request); `media.rejected_retry` now counts only exclusions that
-  were kept.
+  were kept. Counters are totals, not the length of their bounded sample
+  lists. A retried recovery request waits the `RetryConfig` backoff and
+  calls `on_retry`; a reply with `finish_reason="error"` never counts as a
+  successful recovery request; when the budget runs out after a recovery
+  request succeeded, that reply is returned and nothing is excluded.
 - API change: `Image.from_url(url)` without `media_type` now leaves
   `media_type` as `""` when the URL is not a `data:` URL and has no known
   image file extension (it used to claim `image/jpeg`). Code that reads

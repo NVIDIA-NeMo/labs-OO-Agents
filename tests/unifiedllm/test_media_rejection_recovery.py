@@ -30,6 +30,7 @@ GLM = (
     'is truncated\\" }",\n\t\t"type": "Bad Request"\n\t}\n}'
 )
 GENERIC = "OpenAIException - Invalid value for 'temperature': expected a number."
+UNNAMED = "OpenAIException - Invalid request"
 IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
 OTHER = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgp="}}
 NOTE = "[An image was removed here because the model provider could not read it.]"
@@ -187,7 +188,7 @@ def numbered_images(count):
 
 @pytest.mark.parametrize("max_retries", [1, 3])
 async def test_an_unnamed_bad_older_image_never_costs_good_images_on_failure(max_retries):
-    """Bedrock names no image. The bad one is the oldest of six."""
+    """The error names no image (general fallback). The bad one is the oldest of six."""
     from nooa.unifiedllm import RetryConfig
 
     bad, *good = numbered_images(6)
@@ -196,7 +197,7 @@ async def test_an_unnamed_bad_older_image_never_costs_good_images_on_failure(max
     def wire_reply(*args, **kwargs):
         sent = [b for m in kwargs["messages"] for b in m["content"]]
         if bad in sent:
-            raise bad_request(BEDROCK)
+            raise bad_request(UNNAMED)
         return ok(False)
 
     with CompletionClient(
@@ -208,21 +209,27 @@ async def test_an_unnamed_bad_older_image_never_costs_good_images_on_failure(max
         with patch("litellm.acompletion", new_callable=AsyncMock) as wire:
             wire.side_effect = wire_reply
             if max_retries == 1:
-                # A budget of 4 recovery requests is not enough to find the
-                # oldest of six: the request fails and no good image stays
-                # replaced for later requests.
-                with pytest.raises(litellm.BadRequestError):
-                    await client.acall(messages)
-                assert wire.call_count == 5
+                # A budget of 4 recovery requests (one kept for the
+                # confirmation) is not enough to find the oldest of six: the
+                # reply of the probe that excluded all of them is returned,
+                # and no good image stays replaced for later requests.
+                assert (await client.acall(messages)).content == "UNREADABLE"
+                sent = [sent_blocks(call, False) for call in wire.call_args_list]
+                assert [len(images(blocks)) for blocks in sent] == [6, 0, 5, 3]
                 view = client._prepare_media_messages(messages, client._prepare_call_config({}))
                 assert NOTE not in texts([b for m in view for b in m["content"]])
             else:
-                # Newest first, then all, then bisect: only the bad image goes.
+                # The probe without images first, then the newest alone, then
+                # bisect; the found set, then the unchanged original once
+                # (confirmation): only the bad image goes.
                 assert (await client.acall(messages)).content == "UNREADABLE"
                 sent = [sent_blocks(call, False) for call in wire.call_args_list]
-                assert [len(images(blocks)) for blocks in sent] == [6, 5, 0, 3, 2, 1, 5]
-                assert texts(sent[-1]).count(NOTE) == 1
-                assert bad not in sent[-1] and all(g in sent[-1] for g in good)
+                assert [len(images(blocks)) for blocks in sent] == [6, 0, 5, 3, 2, 1, 5, 6]
+                assert sent[-1] == sent[0]  # the confirmation is the original request
+                assert texts(sent[-2]).count(NOTE) == 1
+                assert bad not in sent[-2] and all(g in sent[-2] for g in good)
+                view = client._prepare_media_messages(messages, client._prepare_call_config({}))
+                assert texts([b for m in view for b in m["content"]]).count(NOTE) == 1
 
 
 def test_a_still_failing_sync_request_undoes_its_exclusions():
@@ -338,6 +345,10 @@ async def test_unsupported_format_500_is_confirmed_then_a_note(client_type, asyn
             # is re-sent once before the exclusion is kept.
             assert wire.call_count == 3
             first, note, confirm = (sent_blocks(c, responses) for c in wire.call_args_list)
+            # The confirmation re-sends the original conversation unchanged.
+            payload = "input" if responses else "messages"
+            original, _, again = (c.kwargs[payload] for c in wire.call_args_list)
+            assert again == original
             assert images(first) and images(confirm)
             assert images(note) == [] and NOTE in texts(note)
             # Kept: the next call sends the note at once.

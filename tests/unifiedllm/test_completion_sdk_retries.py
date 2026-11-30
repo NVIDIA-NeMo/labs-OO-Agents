@@ -296,7 +296,10 @@ def _image_count(request: httpx.Request) -> int:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("sdk_client", [False, True], ids=["owned-client", "caller-client"])
-async def test_media_recovery_requests_get_no_sdk_retries(monkeypatch, is_async, sdk_client):
+@pytest.mark.parametrize("retry_key", ["max_retries", "num_retries"])
+async def test_media_recovery_requests_get_no_sdk_retries(
+    monkeypatch, is_async, sdk_client, retry_key
+):
     """#597 re-review: an explicit SDK retry override must not multiply the recovery budget.
 
     Every request body the endpoint has not seen three times gets a generic
@@ -305,6 +308,9 @@ async def test_media_recovery_requests_get_no_sdk_retries(monkeypatch, is_async,
     """
     import openai
 
+    if retry_key == "num_retries" and not is_async:
+        # LiteLLM's sync completion sends num_retries through tenacity.
+        pytest.importorskip("tenacity")
     images = [
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,aW1n{i:04d}"}}
         for i in range(8)
@@ -343,9 +349,9 @@ async def test_media_recovery_requests_get_no_sdk_retries(monkeypatch, is_async,
     messages = [{"role": "user", "content": images}]
     try:
         if is_async:
-            await client.acall(messages, max_retries=3)
+            await client.acall(messages, **{retry_key: 3})
         else:
-            client.call(messages, max_retries=3)
+            client.call(messages, **{retry_key: 3})
     except litellm.BadRequestError:
         pass  # the budget may end before the search does; the bound is what matters
     finally:
@@ -356,5 +362,6 @@ async def test_media_recovery_requests_get_no_sdk_retries(monkeypatch, is_async,
     original = first_rejection[0]
     assert counts[:original] == [8] * original
     print("wire image counts:", counts)
-    assert len(counts) - original <= budget, counts
+    # At least one recovery request was sent, and no more than the budget.
+    assert 1 <= len(counts) - original <= budget, counts
     assert all(count < 8 for count in counts[original:])

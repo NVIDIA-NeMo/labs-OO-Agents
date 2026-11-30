@@ -153,13 +153,13 @@ async def test_a_failed_probe_raises_the_original_error_and_excludes_nothing():
         assert NOTE not in str(view)
 
 
-async def test_the_probe_has_no_endpoint_retries_and_its_reply_is_discarded():
+async def test_the_probe_retries_from_the_budget_and_its_reply_is_discarded():
     images = numbered_images(2)
     calls = []
 
     def wire_reply(**kwargs):
         calls.append(len(sent_images(kwargs)))
-        if len(calls) == 2:  # the probe: a retryable 500 must not be retried
+        if len(calls) == 2:  # the probe: a retryable 500 is re-sent from the budget
             raise litellm.InternalServerError(message="boom", model="m", llm_provider="openai")
         raise bad_request(UNNAMED)
 
@@ -167,7 +167,9 @@ async def test_the_probe_has_no_endpoint_retries_and_its_reply_is_discarded():
         wire.side_effect = wire_reply
         with pytest.raises(litellm.BadRequestError):
             await c.acall(messages_with(images))
-    assert calls == [2, 0]  # the request, then the probe (not retried)
+    # The request, the probe, then the probe once more (no endpoint retries:
+    # the 500 is re-sent from the recovery budget); its 400 ends the search.
+    assert calls == [2, 0, 0]
 
     # When the probe succeeds its reply ("PROBE") is never returned.
     def probe_ok(**kwargs):
@@ -231,11 +233,11 @@ async def test_only_kept_exclusions_are_counted():
     metrics = HarnessMetrics()
     token = _llm_metrics_callback.set(_make_llm_metrics_bridge(metrics))
     try:
-        # Budget 4 (max_retries=1) is too small to find the oldest of six: nothing kept.
+        # Budget 4 (max_retries=1) is too small to find the oldest of six:
+        # the reply of a successful search request is returned, nothing kept.
         with client(max_retries=1) as c, patch("litellm.acompletion", new_callable=AsyncMock) as w:
             w.side_effect = fake_provider([images[0]])
-            with pytest.raises(litellm.BadRequestError):
-                await c.acall(messages_with(images))
+            await c.acall(messages_with(images))
         assert metrics.to_span_attributes().get("harness.media.rejected_retry.count", 0) == 0
         with client() as c, patch("litellm.acompletion", new_callable=AsyncMock) as w:
             w.side_effect = fake_provider([images[0]])

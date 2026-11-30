@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import re
+import time
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Mapping, Sequence
@@ -39,6 +40,7 @@ from nooa.unifiedllm.cache_policy import (
 )
 from nooa.unifiedllm.media_inputs import (
     _CONTEXT_LENGTH_RE,
+    _TRANSIENT_RE,
     INPUT_AUDIO_FORMATS,
     MediaInput,
     _error_param,
@@ -62,7 +64,7 @@ from .errors import EmptyContentError
 from .http_config import HttpConfig
 from .limits import REPLY_CAP_KEYS, ContextLimits
 from .reasoning import ReasoningConfig, apply_reasoning_level
-from .retry import _is_retryable_error, sync_retry, with_retry
+from .retry import _calculate_delay, _is_retryable_error, sync_retry, with_retry
 from .retry_config import RetryConfig
 from .structured_output import (
     StructuredOutputMode,
@@ -83,6 +85,16 @@ _media_probe: ContextVar[bool] = ContextVar("media_probe", default=False)
 # where the connection's committed set applies. A concurrent call on the same
 # client keeps its attachments.
 _media_trial: ContextVar[frozenset | None] = ContextVar("media_trial", default=None)
+# Holds the committed exclusions the call's original request was built with
+# (set by ``_prepare_media_messages``), so a recovery searches from what that
+# request really sent, not from what a concurrent call committed meanwhile.
+_media_request_baseline: ContextVar[list[frozenset] | None] = ContextVar(
+    "media_request_baseline", default=None
+)
+
+
+class _MediaBudgetSpent(Exception):
+    """Raised inside ``_media_search`` when the recovery budget is used up."""
 
 
 def _error_preview(exc: BaseException) -> str:
@@ -132,7 +144,9 @@ def _media_fallback_eligible(exc: BaseException) -> bool:
     named = re.search(r"\binvalid (?:value|type) for ['\"`]?([\w.\[\]]+)", text)
     if named and _param_kind(named.group(1)) is None:
         return False  # "Invalid value for 'temperature'": not an attachment
-    return not (_CONTEXT_LENGTH_RE.search(text) or _NOT_MEDIA_RE.search(text))
+    return not (
+        _CONTEXT_LENGTH_RE.search(text) or _NOT_MEDIA_RE.search(text) or _TRANSIENT_RE.search(text)
+    )
 
 
 # Bedrock/Anthropic reject requests where messages contain tool_call blocks but
@@ -1477,6 +1491,9 @@ class UnifiedLLM(ABC):
         # trial set (see _media_attempt), never what another call commits meanwhile.
         trial = _media_trial.get()
         excluded = self._rejected_media(call_config) if trial is None else trial
+        holder = _media_request_baseline.get()
+        if trial is None and holder is not None:
+            holder[:] = [frozenset(excluded)]  # what the call's original request sends
         # The retry layer reads which kinds this request really sends.
         sent = media_occurrences(messages, enabled, audio_formats)
         sent_media_kinds.set(frozenset(kind for kind, key in sent if key not in excluded))
@@ -1490,8 +1507,8 @@ class UnifiedLLM(ABC):
         The filter runs on every request and history repeats, so each
         occurrence (``unsendable_occurrences`` key) is counted once per client.
         """
-        if not enabled:
-            return
+        if not enabled or _llm_metrics_callback.get() is None:
+            return  # nothing would be counted: do not mark the occurrence as reported
         reported = self._unsendable_reported
         for reason, key in unsendable_occurrences(messages, enabled, audio_formats):
             if key not in reported:
@@ -1533,10 +1550,14 @@ class UnifiedLLM(ABC):
         except Exception:
             return None  # The request itself is invalid; re-raise the original error.
         rejected = self._rejected_media(call_config)
+        # The exclusions the failed request was built with: a concurrent call
+        # may have committed more since then.
+        holder = _media_request_baseline.get()
+        baseline = holder[0] if holder else frozenset(rejected)
         enabled = self._request_media_inputs(call_config)
         audio_formats = self._input_audio_formats(call_config) if "audio" in enabled else None
         sent = media_occurrences(messages, enabled, audio_formats)
-        newest_first = [(kind, key) for kind, key in reversed(sent) if key not in rejected]
+        newest_first = [(kind, key) for kind, key in reversed(sent) if key not in baseline]
         kinds = rejected_media_kinds(exc)
         if kinds:
             candidates = [(kind, key) for kind, key in newest_first if kind in kinds]
@@ -1549,7 +1570,7 @@ class UnifiedLLM(ABC):
         if not candidates:
             return None
         return self._media_search(
-            candidates, exc, mode, rejected, budget, newest_first, baseline=frozenset(rejected)
+            candidates, exc, mode, rejected, budget, newest_first, baseline=baseline
         )
 
     def _media_search(
@@ -1565,9 +1586,10 @@ class UnifiedLLM(ABC):
     ):
         """Find the fewest attachments to exclude for the request to succeed.
 
-        A generator: it yields the ``excluded_keys`` of each request to try
-        (sent by ``_media_attempt``, without endpoint retries) and is sent
-        back ``(response, error)``. It returns the response of
+        A generator: it yields ``(excluded_keys, delay)`` for each request to
+        try (sent by ``_media_attempt`` after ``delay`` seconds, without
+        endpoint retries) and is sent back ``(response, error)``; a reply with
+        ``finish_reason="error"`` counts as a failure. It returns the response of
         the final request, or raises (the original error when the search
         fails), so a failed search changes nothing.
 
@@ -1604,7 +1626,11 @@ class UnifiedLLM(ABC):
         At most ``budget`` requests are made after the original one, counted
         as endpoint requests (``media_recovery_probes``): a recovery request
         gets no endpoint or SDK retries, and a retryable error (a plain 5xx, a
-        429) re-sends the same request from this budget. Only the
+        429) re-sends the same request from this budget, after the
+        ``RetryConfig`` backoff delay (``on_retry`` is called first). If the
+        budget runs out after a request succeeded, the reply of the
+        successful request that replaced the fewest attachments is returned
+        and nothing is excluded. Only the
         exclusions of a final request that succeeded are kept (added to
         ``rejected``, the connection's set) and counted as
         ``media_rejected_retry``; the reply of that final request is returned.
@@ -1631,22 +1657,38 @@ class UnifiedLLM(ABC):
         def _retryable(err: BaseException, excluded: frozenset) -> bool:
             return not still_media(err, excluded) and _is_retryable_error(err, config)[0]
 
+        def _failed(response) -> bool:
+            # A reply with status "failed" (finish_reason "error") is no success.
+            return getattr(response, "finish_reason", None) == "error"
+
         used = 0
         # The outcome of every request sent, by its exclusion set.
         replies: dict[frozenset, Any] = {}
         failures: dict[frozenset, BaseException] = {frozenset(): original}
 
-        def still_media(err: BaseException, excluded: frozenset) -> bool:
-            # ``excluded``: the trial set of the request that failed with ``err``.
+        def still_media(err: BaseException, excluded: frozenset, *, trial: bool = True) -> bool:
+            # ``excluded``: the trial set of the request that failed with ``err``;
+            # ``trial=False``: the confirmation (the unchanged original request).
+            refused = rejected_media_kinds(err)
+            status = _http_status(err)
+            # Like retry.py: a 5xx counts only if this request sent that kind.
+            sent = {kind for key, kind in kinds.items() if key not in excluded}
             if mode == "rejected":
-                refused = rejected_media_kinds(err)
-                status = _http_status(err)
                 if refused and status is not None and status >= 500:
-                    # Like retry.py: a 5xx counts only if this request sent that kind.
-                    sent = {kind for key, kind in kinds.items() if key not in excluded}
                     return bool(refused & sent)
                 return bool(refused)
-            return _media_fallback_eligible(err) and _http_status(err) == _http_status(original)
+            if _media_fallback_eligible(err) and status == _http_status(original):
+                return True
+            # A search trial may fail on a named rejection of media it still sends.
+            return trial and bool(refused & sent)
+
+        def confirmed(err: BaseException) -> bool:
+            # The confirmation reproduced the failure the found attachments explain.
+            if not still_media(err, frozenset(), trial=False):
+                return False
+            return mode != "rejected" or bool(
+                rejected_media_kinds(err) & {kinds[key] for key in found}
+            )
 
         status = _http_status(original)
         # Only a 4xx naming a media kind (or a local adapter error) is
@@ -1655,26 +1697,44 @@ class UnifiedLLM(ABC):
         confirm = mode == "fallback" or (status is not None and status >= 500)
         limit = budget - 1 if confirm else budget  # keep one request for the confirmation
 
+        def send(excluded: frozenset, what: str):
+            # One request and its retries, each from the budget: (response, error).
+            # A retryable error (a plain 5xx, a 429) waits like an endpoint retry.
+            nonlocal used
+            if used >= limit:
+                raise _MediaBudgetSpent
+            used += 1
+            _record_llm_metric("media_recovery_probe", what)
+            response, error = yield baseline | excluded, 0.0
+            retry = 0
+            while error is not None and _retryable(error, excluded) and used < limit:
+                delay = _calculate_delay(retry, config, _is_retryable_error(error, config)[1])
+                if config.on_retry:
+                    config.on_retry(retry + 1, error, delay)
+                retry += 1
+                used += 1  # an endpoint retry of the same request, from the budget
+                _record_llm_metric("media_recovery_probe", what)
+                response, error = yield baseline | excluded, delay
+            return response, error
+
         if mode == "fallback":
             # The error names no attachment: probe once with every candidate
             # excluded (no endpoint retries). If that fails too, the media is
             # not the problem: raise the original, one extra request in all.
-            if used + 1 > limit:
+            if limit < 1:
                 raise original
-            used += 1
-            _record_llm_metric("media_recovery_probe", "fallback")
             logger.warning(
                 "Request failed (%s); probing once with every attachment replaced by a note: %s",
                 type(original).__name__,
                 _error_preview(original),
             )
-            response, error = yield baseline | frozenset(keys)
-            if error is None:
+            response, error = yield from send(frozenset(keys), "fallback")
+            if error is None and not _failed(response):
                 replies[frozenset(keys)] = response  # a valid reply to exactly this request
             else:
                 logger.warning(
                     "The probe without attachments failed too; giving up: %s",
-                    _error_preview(error),
+                    _error_preview(error) if error is not None else "failed reply",
                 )
                 raise original
             logger.warning(
@@ -1683,26 +1743,27 @@ class UnifiedLLM(ABC):
 
         def attempt(excluded):
             # A helper generator for one request of the search: (ok, error).
-            nonlocal used
             excluded = frozenset(excluded)
             # Never send the same request twice: reuse its stored outcome.
             if excluded in replies:
                 return True, None
             if excluded in failures:
                 return False, failures[excluded]
-            if used >= limit:
-                logger.warning(
-                    "Media recovery stopped after %d requests without finding the attachment(s)",
-                    used,
-                )
+            response, error = yield from send(excluded, mode)
+            if (
+                error is not None
+                and not confirm
+                and (err_status := _http_status(error)) is not None
+                and err_status >= 500
+                and still_media(error, excluded)
+            ):
+                # The original was a definitive 4xx, but this media-worded 5xx
+                # may be a one-off, and no confirmation follows: re-send it once
+                # before it counts (out of budget: nothing is excluded).
+                response, error = yield from send(excluded, mode)
+            if error is None and _failed(response):
+                logger.warning("A media recovery request returned a failed reply; giving up")
                 raise original
-            used += 1
-            _record_llm_metric("media_recovery_probe", mode)
-            response, error = yield baseline | excluded
-            while error is not None and _retryable(error, excluded) and used < limit:
-                used += 1  # an endpoint retry of the same request, from the budget
-                _record_llm_metric("media_recovery_probe", mode)
-                response, error = yield baseline | excluded
             if error is None:
                 replies[excluded] = response
                 return True, None
@@ -1720,66 +1781,80 @@ class UnifiedLLM(ABC):
         found: list[Any] = []
         pool = list(keys)
         top_ok = mode == "fallback"  # excluding every candidate is known to succeed
-        while True:
-            widened.clear()
-            if found:
-                ok, _ = yield from attempt(found)
+        spent = False
+        try:
+            while True:
+                widened.clear()
+                if found:
+                    ok, _ = yield from attempt(found)
+                    if ok:
+                        break
+                    if widened:
+                        top_ok = False
+                        continue
+                if not pool:
+                    raise original
+                low, high = 0, len(pool)  # excluding pool[:low] fails
+                ok, _ = yield from attempt([*found, pool[0]])
+                if widened:
+                    top_ok = False
+                    continue  # another kind is refused too: search the larger pool
                 if ok:
-                    break
+                    high = 1
+                elif high > 1 and not top_ok:
+                    ok, _ = yield from attempt([*found, *pool])
+                    if widened:
+                        continue
+                    if not ok:
+                        raise original  # even without all of them it fails: not these attachments
+                if high > 1:
+                    low = 1
+                while high - low > 1:
+                    mid = (low + high) // 2
+                    ok, _ = yield from attempt([*found, *pool[:mid]])
+                    if widened:
+                        break
+                    if ok:
+                        high = mid
+                    else:
+                        low = mid
                 if widened:
                     top_ok = False
                     continue
-            if not pool:
+                found.append(pool[high - 1])
+                pool = pool[: high - 1]  # older candidates are fine
+                top_ok = True
+        except _MediaBudgetSpent:
+            spent = True
+        if spent:
+            logger.warning(
+                "Media recovery stopped after %d requests without finding the attachment(s)",
+                used,
+            )
+            if not replies:
                 raise original
-            low, high = 0, len(pool)  # excluding pool[:low] fails
-            ok, _ = yield from attempt([*found, pool[0]])
-            if widened:
-                top_ok = False
-                continue  # another kind is refused too: search the larger pool
-            if ok:
-                high = 1
-            elif high > 1 and not top_ok:
-                ok, _ = yield from attempt([*found, *pool])
-                if widened:
-                    continue
-                if not ok:
-                    raise original  # even without all of them it fails: not these attachments
-            if high > 1:
-                low = 1
-            while high - low > 1:
-                mid = (low + high) // 2
-                ok, _ = yield from attempt([*found, *pool[:mid]])
-                if widened:
-                    break
-                if ok:
-                    high = mid
-                else:
-                    low = mid
-            if widened:
-                top_ok = False
-                continue
-            found.append(pool[high - 1])
-            pool = pool[: high - 1]  # older candidates are fine
-            top_ok = True
+            # A request of the search succeeded: return its reply (the one that
+            # replaced the fewest attachments), but keep no exclusion.
+            return replies[min(replies, key=len)]
         final = frozenset(found)
         if confirm:
             # The first failure may have been a one-off: re-send the original
             # unchanged once (no endpoint retries) before keeping anything.
             used += 1
             _record_llm_metric("media_recovery_probe", "confirm")
-            response, error = yield baseline
-            if error is None:
+            response, error = yield baseline, 0.0
+            if error is None and not _failed(response):
                 logger.warning(
                     "Request failed once (%s) and succeeded when re-sent; nothing excluded",
                     type(original).__name__,
                 )
                 return response
-            if not still_media(error, frozenset()):
+            if error is None or not confirmed(error):
                 # Not the same failure again: the found set's reply is valid,
                 # but nothing proves the attachments are bad, so keep none.
                 logger.warning(
                     "Confirmation request failed differently (%s); nothing excluded",
-                    type(error).__name__,
+                    "failed reply" if error is None else type(error).__name__,
                 )
                 return replies[final]
         for key in found:
@@ -2151,6 +2226,14 @@ class UnifiedLLM(ABC):
         - Other exceptions for API errors
         """
         token = sent_media_kinds.set(frozenset())  # this call's own; see retry.py
+        # A public call starts outside any recovery: a call made from inside a
+        # recovery request (a metric callback, say) keeps its own exclusions and
+        # endpoint retries.
+        tokens = (
+            _media_trial.set(None),
+            _media_probe.set(False),
+            _media_request_baseline.set([]),
+        )
         try:
             try:
                 return self._call_once(messages, tools, output_model, **kwargs)
@@ -2161,15 +2244,20 @@ class UnifiedLLM(ABC):
             outcome = None
             while True:
                 try:
-                    excluded = search.send(outcome)
+                    excluded, delay = search.send(outcome)
                 except StopIteration as done:
                     return done.value
+                if delay:
+                    time.sleep(delay)
                 try:
                     with self._media_attempt(excluded):
                         outcome = (self._call_once(messages, tools, output_model, **kwargs), None)
                 except Exception as error:
                     outcome = (None, error)
         finally:
+            _media_request_baseline.reset(tokens[2])
+            _media_probe.reset(tokens[1])
+            _media_trial.reset(tokens[0])
             sent_media_kinds.reset(token)
 
     async def acall(
@@ -2181,6 +2269,11 @@ class UnifiedLLM(ABC):
     ) -> LLMResponse:
         """Async version of call"""
         token = sent_media_kinds.set(frozenset())  # this call's own; see retry.py
+        tokens = (
+            _media_trial.set(None),
+            _media_probe.set(False),
+            _media_request_baseline.set([]),
+        )
         try:
             try:
                 return await self._acall_once(messages, tools, output_model, **kwargs)
@@ -2191,9 +2284,11 @@ class UnifiedLLM(ABC):
             outcome = None
             while True:
                 try:
-                    excluded = search.send(outcome)
+                    excluded, delay = search.send(outcome)
                 except StopIteration as done:
                     return done.value
+                if delay:
+                    await asyncio.sleep(delay)
                 try:
                     with self._media_attempt(excluded):
                         outcome = (
@@ -2203,6 +2298,9 @@ class UnifiedLLM(ABC):
                 except Exception as error:
                     outcome = (None, error)
         finally:
+            _media_request_baseline.reset(tokens[2])
+            _media_probe.reset(tokens[1])
+            _media_trial.reset(tokens[0])
             sent_media_kinds.reset(token)
 
     @abstractmethod
@@ -3088,6 +3186,8 @@ class CompletionClient(UnifiedLLM):
         api_params.setdefault("max_retries", 0)
         if _media_probe.get():
             api_params["max_retries"] = 0
+            # LiteLLM's ``num_retries`` alias wins over ``max_retries``.
+            api_params.pop("num_retries", None)
 
         retry_on_empty = self.retry_config.retry_on_empty_content if self.retry_config else False
 
@@ -3213,6 +3313,8 @@ class CompletionClient(UnifiedLLM):
         api_params.setdefault("max_retries", 0)
         if _media_probe.get():
             api_params["max_retries"] = 0
+            # LiteLLM's ``num_retries`` alias wins over ``max_retries``.
+            api_params.pop("num_retries", None)
 
         retry_on_empty = self.retry_config.retry_on_empty_content if self.retry_config else False
 
@@ -3518,8 +3620,12 @@ class ResponsesClient(UnifiedLLM):
         assert http_client is not None
         if http_client.sync_client is not None:
             api_params.setdefault("client", http_client.sync_client)
-        if _media_probe.get() and "max_retries" in api_params:
-            api_params["max_retries"] = 0  # a media recovery request: no SDK retries
+        if _media_probe.get():
+            # A media recovery request: no SDK retries, also when the caller set
+            # none (the Chat Completions bridge would use its default of 2) and
+            # not through LiteLLM's ``num_retries`` alias.
+            api_params["max_retries"] = 0
+            api_params.pop("num_retries", None)
         if _media_probe.get() and "client" in api_params:
             api_params["client"] = _with_sdk_retries(api_params["client"], 0)
 
@@ -3611,8 +3717,12 @@ class ResponsesClient(UnifiedLLM):
         assert http_client is not None
         if http_client.async_client is not None:
             api_params.setdefault("client", http_client.async_client)
-        if _media_probe.get() and "max_retries" in api_params:
-            api_params["max_retries"] = 0  # a media recovery request: no SDK retries
+        if _media_probe.get():
+            # A media recovery request: no SDK retries, also when the caller set
+            # none (the Chat Completions bridge would use its default of 2) and
+            # not through LiteLLM's ``num_retries`` alias.
+            api_params["max_retries"] = 0
+            api_params.pop("num_retries", None)
         if _media_probe.get() and "client" in api_params:
             api_params["client"] = _with_sdk_retries(api_params["client"], 0)
 
