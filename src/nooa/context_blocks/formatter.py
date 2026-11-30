@@ -336,10 +336,10 @@ def _event_blocks_to_messages(
     remain independently renderable. Linked executions are only projected as
     part of a complete canonical response/result batch.
 
-    A Python cell's output that is the next block the model sees after its
-    call becomes that call's tool result and is not shown again. A cell that ran a generation method of the same
-    agent has that method's events in between: a request already showed its
-    receipt, so it keeps it and the output follows as its own message.
+    A ``PythonOutput`` that the strategy marked with ``result_of`` is rendered
+    as that call's tool result, in place of the receipt, and is not shown
+    again. An unmarked output, or one whose call is not rendered, stays a
+    message of its own.
     """
     from nooa.events import PythonOutput
 
@@ -358,23 +358,13 @@ def _event_blocks_to_messages(
         ):
             executions.setdefault(event.llm_response_id, {})[event.tool_call_id] = event
 
-    # Call event id -> index of the output block shown as its tool result.
-    # Keyed by the event, not the tool-call id, which a provider may reuse.
-    # Blocks the model never sees do not count as in between.
-    cell_outputs: dict[str, int] = {}
-    previous: Any = None
-    for index, block in enumerate(blocks):
-        if block.role in (Role.RUNTIME_EVENT, Role.METADATA):
-            continue
-        output = block.event
-        if (
-            isinstance(previous, ToolCallEvent)
-            and isinstance(output, PythonOutput)
-            and output.tool_call_id == previous.tool_call_id
-            and not output.images
-        ):
-            cell_outputs[previous.id] = index
-        previous = output
+    # Call event id -> index of the output block the strategy marked as that
+    # call's tool result.
+    cell_outputs = {
+        block.event.result_of: index
+        for index, block in enumerate(blocks)
+        if isinstance(block.event, PythonOutput) and block.event.result_of
+    }
     moved: set[int] = set()
 
     def tool_result(event: ToolCallEvent) -> RenderedMessage:

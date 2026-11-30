@@ -262,9 +262,10 @@ class PythonOutput(EventBase):  # type: ignore[misc]
     This event captures the actual output from code execution, separate from
     the tool result status. It allows nested agent calls without breaking
     message ordering requirements (tool results must immediately follow tool calls).
-    When it is rendered, the output is shown as the cell's tool result, unless
-    events the model sees came between the call and the output (a nested
-    generation method ran in the cell); then it is shown as a user message.
+    ``result_of`` says how it is shown: when the strategy sets it, the output
+    is rendered as the tool result of that call, in place of the receipt;
+    otherwise (a generation method of the same agent ran in the cell and saw
+    the receipt) it is rendered as a user message after the receipt.
     """
 
     _role: ClassVar[Role] = Role.USER
@@ -297,6 +298,11 @@ class PythonOutput(EventBase):  # type: ignore[misc]
         default_factory=list,
         repr=False,
         description="Image content blocks captured via show() during execution",
+    )
+    result_of: str | None = Field(
+        default=None,
+        repr=False,
+        description="Id of the tool-call event whose tool result shows this output",
     )
 
     model_config = {"arbitrary_types_allowed": True}

@@ -46,6 +46,7 @@ from nooa.agentdoc._structured import format_type as _format_type
 from nooa.context_blocks import DynamicContext, EventBase, ResultStatus, ToolCallEvent, ToolResult
 from nooa.context_blocks.events import CODEACT_INLINE_RETURN
 from nooa.context_blocks.exceptions import BlockSyntaxError
+from nooa.context_blocks.roles import Role
 from nooa.decorators import strategy
 from nooa.errors import (
     GenerationError,
@@ -2262,10 +2263,9 @@ Standard Python builtins and agent instance (`self`) are available."""
         Rewriting it from "executing" to "complete" would invalidate the
         provider's cached prompt prefix containing the nested trajectory.
 
-        The events are always recorded this way. When rendered, the
-        PythonOutput is shown as the cell's tool result in place of the
-        receipt, unless events the model sees came between the call and the
-        output (see ``_event_blocks_to_messages``).
+        ``_add_cell_output`` marks the PythonOutput as the cell's tool result
+        when no nested generation saw the receipt; it is then rendered in
+        place of the receipt.
 
         Returns the execution result, a tuple ("TASK_COMPLETE", result) if return_result()
         was called inline, or None if an error occurred.
@@ -2294,7 +2294,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                     result_status=ResultStatus.ERROR,
                 ),
             )
-            runtime.event_manager.add(
+            self._add_cell_output(
+                runtime,
                 PythonOutput(
                     tool_call_id=tool_call.id,
                     execution_count=execution_count,
@@ -2304,7 +2305,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                     value=None,
                     explicit_return=False,
                     execution_status=ResultStatus.ERROR,
-                )
+                ),
             )
             return None
 
@@ -2406,7 +2407,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                     else f"return_result validation error: {validation_error}"
                 )
 
-            runtime.event_manager.add(
+            self._add_cell_output(
+                runtime,
                 PythonOutput(
                     tool_call_id=tool_call.id,
                     execution_count=execution_count,
@@ -2419,7 +2421,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                     explicit_return=result.explicit_return,
                     execution_status=ResultStatus.ERROR if validation_error else final_status,
                     images=result.images,
-                )
+                ),
             )
 
             if validation_error is None:
@@ -2450,7 +2452,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                 )
                 if success:
                     # Add execution output event
-                    runtime.event_manager.add(
+                    self._add_cell_output(
+                        runtime,
                         PythonOutput(
                             tool_call_id=tool_call.id,
                             execution_count=execution_count,
@@ -2460,7 +2463,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                             explicit_return=result.explicit_return,
                             execution_status=ResultStatus.COMPLETE,
                             images=result.images,
-                        )
+                        ),
                     )
                     get_harness_metrics().explicit_return_completed()
                     # Record a trace-only completion marker. Both CodeAct variants
@@ -2487,7 +2490,8 @@ Standard Python builtins and agent instance (`self`) are available."""
         )
 
         # Add PythonOutput with actual output and value
-        runtime.event_manager.add(
+        self._add_cell_output(
+            runtime,
             PythonOutput(
                 tool_call_id=tool_call.id,
                 execution_count=execution_count,
@@ -2498,7 +2502,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 explicit_return=result.explicit_return if result.has_return else False,
                 execution_status=final_status,
                 images=result.images,
-            )
+            ),
         )
 
         logger.debug(
@@ -2509,6 +2513,28 @@ Standard Python builtins and agent instance (`self`) are available."""
         )
 
         return result
+
+    @staticmethod
+    def _add_cell_output(runtime: RuntimeServices, output: PythonOutput) -> None:
+        """Record a cell's output, marked as its call's tool result when possible.
+
+        The output can replace the receipt when the model has not seen the
+        receipt: nothing the model sees was recorded since the call. A
+        generation method of the same agent that ran in the cell records its
+        events there, so the output then stays a message of its own. Outputs
+        with images stay messages too.
+        """
+        manager = runtime.event_manager
+        if not output.images:
+            for tag in reversed(manager.keys()):
+                event = manager.get(tag)
+                if isinstance(event, ToolCallEvent):
+                    if event.tool_call_id == output.tool_call_id:
+                        output.result_of = event.id
+                    break
+                if event is None or event.event_role != Role.METADATA:
+                    break
+        manager.add(output)
 
     @staticmethod
     def _record_cancelled_cell(
@@ -2540,7 +2566,8 @@ Standard Python builtins and agent instance (`self`) are available."""
         """
         results = getattr(cancel, "execution_results", None)
         partial = results.pop() if results else None
-        runtime.event_manager.add(
+        CodeActStrategy._add_cell_output(
+            runtime,
             PythonOutput(
                 tool_call_id=tool_call_id,
                 execution_count=execution_count,
@@ -2549,7 +2576,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 execution_status=ResultStatus.CANCELLED,
                 images=partial.images if partial is not None else [],
                 metadata=metadata,
-            )
+            ),
         )
 
     def _handle_return_result(
@@ -3518,7 +3545,8 @@ Standard Python builtins and agent instance (`self`) are available."""
         error_text = self._format_execution_error(runtime, result, code)
 
         # Add execution output as a user message with this cell's unique count.
-        runtime.event_manager.add(
+        self._add_cell_output(
+            runtime,
             PythonOutput(
                 tool_call_id=prefill_id,
                 execution_count=execution_count,
@@ -3534,7 +3562,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                     "prefill_type": prefill_type,
                     **({"execution_error": True} if result.error else {}),
                 },
-            )
+            ),
         )
 
         if result.error:
