@@ -281,7 +281,7 @@ class PredictStrategy(GenerationStrategy):
             try:
                 # Step 1: Call LLM (this doesn't parse, so it won't throw parse errors)
                 llm_response, _event_id = await self._call_llm_raw(runtime, response_model)
-                if getattr(llm_response, "refused", False):
+                if getattr(llm_response, "refused", False) is True:
                     # Retrying the same prompt is refused again, so fail now
                     # instead of feeding the refusal back as a parse error.
                     reason = llm_response.provider_finish_reason

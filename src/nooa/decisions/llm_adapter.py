@@ -113,7 +113,7 @@ class LLMDecisionModel(DecisionModel):
                 # that as an invalid reply. Other client errors propagate.
                 error = exc
                 continue
-            if getattr(response, "refused", False):
+            if getattr(response, "refused", False) is True:
                 # Retrying is refused again, and text sent with a refusal is
                 # not an answer even when it matches the schema.
                 reason = response.provider_finish_reason

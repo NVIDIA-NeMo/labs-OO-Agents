@@ -716,3 +716,53 @@ def mock_runtime():
             return None
 
     return MockRuntime()
+
+
+class TestReflexionProviderRefusal:
+    """A provider refusal stops Reflexion instead of being retried (#672)."""
+
+    @pytest.mark.asyncio
+    async def test_refused_reflection_raises_without_rerun(self, mock_runtime):
+        from nooa.errors import ProviderRefusalError
+        from nooa.strategies.current_call import CurrentCall
+        from nooa.strategies.reflexion import ReflexionStrategy
+        from nooa.unifiedllm import AssistantText, LLMResponse
+
+        mock_runtime.execute_nested = AsyncMock(
+            side_effect=make_smart_execute_nested(mock_runtime, [42, 43, 44])
+        )
+        refused = LLMResponse(
+            parts=(AssistantText(text="I can't help with that."),),
+            finish_reason="error",
+            provider_finish_reason="content_filter",
+        )
+        mock_runtime.generate = AsyncMock(return_value=(refused, "event_1"))
+
+        strategy = ReflexionStrategy(config=ReflexionConfig(max_iterations=3))
+        call = CurrentCall(id="call_1", method_name="get_answer", decorator="plan")
+
+        with pytest.raises(ProviderRefusalError, match="reflection request") as info:
+            await strategy.execute(mock_runtime, call)
+
+        assert info.value.provider_finish_reason == "content_filter"
+        assert mock_runtime.generate.call_count == 1  # no rerun after the refusal
+
+    @pytest.mark.asyncio
+    async def test_base_strategy_refusal_is_not_retried(self, mock_runtime):
+        from nooa.errors import ProviderRefusalError
+        from nooa.strategies.current_call import CurrentCall
+        from nooa.strategies.reflexion import ReflexionStrategy
+
+        refusal = ProviderRefusalError("refused", provider_finish_reason="content_filter")
+        mock_runtime.execute_nested = AsyncMock(
+            side_effect=make_smart_execute_nested(mock_runtime, [refusal, 42])
+        )
+        mock_runtime.generate = AsyncMock()
+
+        strategy = ReflexionStrategy(config=ReflexionConfig(max_iterations=3))
+        call = CurrentCall(id="call_1", method_name="get_answer", decorator="plan")
+
+        with pytest.raises(ProviderRefusalError):
+            await strategy.execute(mock_runtime, call)
+
+        mock_runtime.generate.assert_not_called()
