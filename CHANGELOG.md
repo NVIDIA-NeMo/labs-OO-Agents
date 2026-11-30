@@ -73,7 +73,7 @@ to follow semantic versioning.
     the other behaviour settings. For nooa-acp, only
     `additional_skills_dirs` has a `coding:` equivalent; configure MCP servers
     in the ACP client, and `default_model` and `active_skills` do not apply.
-    `nooa config set tui.<key>` now writes a `tui` key that nothing reads.
+    Edit `settings.yaml` directly to move the keys.
   - `.nooa/config.toml` (`[tui].libs_dirs`) is no longer read; use
     `additional_skills_dirs` in `.nooa/settings.yaml`.
   - Sessions written by the old TUI are no longer listed or resumable:
