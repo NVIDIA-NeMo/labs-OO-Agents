@@ -199,6 +199,7 @@ def test_untrusted_notice_is_for_the_user(user_dir, tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Path.home() on Windows
     assert untrusted_notice(home / "p") == (
         "This folder isn't trusted, so its skills are off. Type /trust to allow."
     )
@@ -209,6 +210,7 @@ def test_trust_refuses_the_home_folder_and_filesystem_roots(user_dir, tmp_path, 
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Path.home() on Windows
     for folder in (home, Path("/")):
         with pytest.raises(WorkspaceTrustError, match="home folder"):
             trust(folder)
