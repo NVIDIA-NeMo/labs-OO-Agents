@@ -157,6 +157,8 @@ _IMAGE_LIMIT_RES = (
         r"(?:limit|maximum|max)\s*(?:is|of|=|:)?\s*(\d+)\b"
     ),
     re.compile(r"\bexceeds? the (?:maximum|max|limit) of (\d+) images?\b"),
+    # "Exceeded maximum number of images (50) allowed in the request." (Azure OpenAI).
+    re.compile(r"\bmax(?:imum)?(?:\s+number\s+of)?\s+images?\s*\(\s*(\d+)\s*\)"),
 )
 
 
@@ -188,6 +190,54 @@ def image_limit(exc: BaseException) -> int | None:
     return None
 
 
+_FORMAT_NOUN = {
+    "image": "image",
+    "audio": "audio",
+    "video": "video",
+    "pdf": "(?:pdf|file|document)",
+}
+
+
+def _error_message(exc) -> str:
+    """The provider's error message in lower case: ``body.error.message`` if set, else ``str(exc)``."""
+    body = getattr(exc, "body", None)
+    error = body.get("error", body) if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        return str(error.get("message", str(exc))).lower()
+    return str(exc).lower()
+
+
+def _unsupported_format(exc, kind) -> bool:
+    """True if ``exc`` says the attachment's format is unsupported.
+
+    The NVIDIA Inference Hub (a LiteLLM proxy) returns this as HTTP 500:
+    "Unsupported image format: svg+xml. Supported formats: [...]". The error
+    is about the request, so retrying it unchanged fails every time. The
+    phrase must name a format value (after a colon, ``=`` or a quote) or be
+    followed by the formats that are supported, so "unsupported image format
+    conversion plugin" does not count.
+    """
+    noun = _FORMAT_NOUN.get(kind, "file")
+    return bool(
+        re.search(
+            rf"\bunsupported {noun} (?:format|type)s?"
+            r"(?:\s*[:=]|\s+['\"`]|\b[^.]{0,80}\b(?:supported|allowed|accepted) (?:formats|types)\b)",
+            _error_message(exc),
+        )
+    )
+
+
+def unsupported_attachment_format(exc) -> bool:
+    """True if ``exc`` is an HTTP 500 that says an attachment's format is unsupported.
+
+    Such an error is about the request, not the server: the retry layer must
+    not resend it unchanged, so the client's media recovery can replace the
+    attachment with a note at once.
+    """
+    status = getattr(exc, "_connect_http_status", getattr(exc, "status_code", None))
+    return status == 500 and any(_unsupported_format(exc, kind) for kind in _FORMAT_NOUN)
+
+
 def explicitly_rejected(exc, kind):
     """Return True if ``exc`` is the provider refusing this kind of media.
 
@@ -199,16 +249,14 @@ def explicitly_rejected(exc, kind):
     of one image: the runtime collapses the oldest images instead.
     """
     status = getattr(exc, "_connect_http_status", getattr(exc, "status_code", None))
-    if status not in {400, 415, 422}:
+    if status not in {400, 415, 422} and not (status == 500 and _unsupported_format(exc, kind)):
         return False
     if image_limit(exc) is not None:
         return False
     body = getattr(exc, "body", None)
     error = body.get("error", body) if isinstance(body, dict) else {}
     param = error.get("param") if isinstance(error, dict) else None
-    text = (
-        str(error.get("message", str(exc))).lower() if isinstance(error, dict) else str(exc).lower()
-    )
+    text = _error_message(exc)
     if isinstance(param, str) and param.split(".")[0] in {
         "model",
         "include",
