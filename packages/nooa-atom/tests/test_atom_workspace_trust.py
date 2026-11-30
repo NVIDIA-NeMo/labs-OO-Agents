@@ -148,6 +148,23 @@ def test_the_user_notice(user_dir, workspace, tmp_path):
     assert untrusted_workspace_notice(workspace) is None
 
 
+def test_the_user_notice_survives_an_unreadable_skills_dir(user_dir, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from nooa_atom.workspace.settings import untrusted_workspace_notice
+
+    workspace = tmp_path / "bare"
+    (workspace / ".nooa" / "skills").mkdir(parents=True)
+
+    def refuse(self):
+        raise PermissionError(self)
+
+    monkeypatch.setattr(Path, "iterdir", refuse)
+    assert untrusted_workspace_notice(workspace).startswith(
+        "This folder isn't trusted, so its skills"
+    )
+
+
 async def test_untrusted_session_logs_a_warning(user_dir, workspace, caplog):
     """Headless hosts: the notice is a logging warning."""
     options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=FakeLLMClient())

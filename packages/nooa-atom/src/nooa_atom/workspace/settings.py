@@ -123,8 +123,12 @@ def untrusted_workspace_notice(workspace: str | Path) -> str | None:
         return None
     off = set(load_skills_dirs(root, trusted=True)) - set(load_skills_dirs(root, trusted=False))
     saved = root / ".nooa" / "skills"
+    try:
+        has_saved = saved.is_dir() and any(saved.iterdir())
+    except OSError:
+        has_saved = True  # unreadable: say skills are off rather than fail the session
     parts = []
-    if off or (saved.is_dir() and any(saved.iterdir())):
+    if off or has_saved:
         parts.append("skills")
     if (root / _LLM_CONFIG).is_file():
         parts.append("model settings")
