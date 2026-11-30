@@ -402,3 +402,14 @@ def test_sdk_length_finish_is_trusted_at_wire_or_parse_boundary(phase):
     failure = normalize(error, phase)
     assert failure.kind == K.OUTPUT_LIMIT
     assert failure.status_code is None and failure.__cause__ is error
+
+
+def test_hub_500_unsupported_format_is_media_rejection_not_transient():
+    """Main's #595 fix at the strict boundary: never retried, recovered as media."""
+    body = {"error": {"message": "Unsupported image format: svg+xml. Supported formats: [png]"}}
+    message = "Unsupported image format: svg+xml"
+    error = openai.APIStatusError(message, response=response(500), body=body)
+    failure = normalize(error)
+    assert failure.kind == K.MEDIA_REJECTED and failure.media_kind == "image"
+    plain = openai.APIStatusError("Internal Server Error", response=response(500), body=None)
+    assert normalize(plain).kind == K.TRANSIENT

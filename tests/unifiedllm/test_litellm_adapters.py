@@ -15,6 +15,7 @@ from nooa.unifiedllm.adapters import Adapter, Capabilities
 from nooa.unifiedllm.adapters.legacy import configure_legacy_adapter
 from nooa.unifiedllm.adapters.litellm_chat import LiteLLMChatAdapter
 from nooa.unifiedllm.adapters.litellm_responses import LiteLLMResponsesAdapter
+from nooa.unifiedllm.cache_policy import SESSION_AFFINITY_HEADER
 from nooa.unifiedllm.errors import FailureKind, LLMFailure
 from nooa.unifiedllm.retry_config import RetryConfig
 
@@ -505,7 +506,11 @@ async def test_litellm_call_local_options_are_isolated(monkeypatch, make):
         assert client.config == config
         assert client._adapter is adapter and adapter._legacy_options is None
         assert client._http is owned_http
-        by_key = {body["prompt_cache_key"]: body for body in seen}
+        # Chat Completions leaves prompt_cache_key out (LiteLLM 1.100 would send
+        # or reject it); the session-affinity header still carries it.
+        by_key = {body["extra_headers"][SESSION_AFFINITY_HEADER]: body for body in seen}
+        for key, body in by_key.items():
+            assert body.get("prompt_cache_key") == (None if make is chat_client else key)
         assert [
             (by_key[k]["temperature"], by_key[k]["top_p"], by_key[k]["timeout"])
             for k in ("one", "two")
@@ -589,7 +594,9 @@ async def test_legacy_sync_async_preserve_constructor_and_call_options(calls, ma
         assert body.get("max_completion_tokens", body.get("max_output_tokens")) == 80
     for body in bodies[2:]:
         assert (body["temperature"], body["top_p"], body["timeout"]) == (0.1, 0.2, 3)
-        assert body["prompt_cache_key"] == "session" and body["tool_choice"] == "none"
+        # Chat Completions leaves prompt_cache_key out of the wire body.
+        expected_key = None if make is chat_client else "session"
+        assert body.get("prompt_cache_key") == expected_key and body["tool_choice"] == "none"
         assert body.get("max_tokens", body.get("max_output_tokens")) == 20
     await client.aclose()
 
