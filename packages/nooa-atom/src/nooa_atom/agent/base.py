@@ -327,10 +327,11 @@ class AtomAgentBase(InteractiveAgent):
             trust(self.cwd)
         except WorkspaceTrustError as exc:
             return str(exc)
-        self._workspace_trusted = True
         self.skill_writing._load_existing()
         for path in load_skills_dirs(self.cwd, trusted=True):
             self.slash_commands.add_skills_dir(path)
+        # Only once the skills loaded: after a failure, /trust tries again.
+        self._workspace_trusted = True
         return (
             f"Trusted {self.cwd}. Its skills are loaded (skills in .nooa/skills are active; "
             "others: /skills activate). Its model settings (.nooa/llm_config.yaml) apply "

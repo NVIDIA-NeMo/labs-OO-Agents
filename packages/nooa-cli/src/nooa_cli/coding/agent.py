@@ -172,12 +172,13 @@ class CodingAgent(InteractiveAgent):
             trust(self.cwd)
         except WorkspaceTrustError as exc:
             return str(exc)
-        self._workspace_trusted = True
         self.skill_writing._load_existing()
         self.skills.discover_skills_dirs(load_coding_skills_dirs(self.cwd, trusted=True))
         registry = getattr(self, "_command_registry", None)
         if registry is not None:
             registry.refresh_skill_commands()
+        # Only once the skills loaded: after a failure, /trust tries again.
+        self._workspace_trusted = True
         return f"Trusted {self.cwd}. Its skills are loaded now."
 
     def get_summarization_status(self) -> dict[str, Any]:

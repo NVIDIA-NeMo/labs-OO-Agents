@@ -100,6 +100,31 @@ async def test_stop_during_the_trust_form_cancels_the_prompt(
     assert not untrusted.exists()
 
 
+async def test_a_trust_whose_skill_load_failed_can_be_retried(
+    make_adapter, workspace, client, untrusted, monkeypatch
+):
+    from nooa.tools.library_writing_lib import SkillWriting
+
+    adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC)
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    original = SkillWriting._load_existing
+    calls = []
+
+    def flaky(self):
+        calls.append(None)
+        if len(calls) == 1:
+            raise OSError("disk full")
+        return original(self)
+
+    monkeypatch.setattr(SkillWriting, "_load_existing", flaky)
+    await adapter.prompt(session_id, [text_block("/trust")])
+    assert not untrusted.exists()
+    await adapter.prompt(session_id, [text_block("/trust")])
+    assert len(calls) == 2
+    assert untrusted.exists()
+    assert "Trusted" in client.texts(AgentMessageChunk, session_id)[-1]
+
+
 async def test_no_trust_form_in_the_home_folder(
     make_adapter, client, tmp_path, monkeypatch, untrusted_folders
 ):
