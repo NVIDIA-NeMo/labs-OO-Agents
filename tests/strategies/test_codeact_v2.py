@@ -10,7 +10,11 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
-from nooa.context_blocks import ToolCallEvent
+from nooa.context_blocks import (
+    DynamicLiveContext,
+    RenderConfig,
+    ToolCallEvent,
+)
 from nooa.events import PythonOutput, Task
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.codeact_v2 import CodeActV2
@@ -77,6 +81,51 @@ async def test_current_call_id_matches_events(strategy_type, tool_name):
         assert task.metadata["call_id"] == result["id"]
         assert task.tag == result["tag"]
         assert result["id"] != result["tag"]
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "strategy_type,tool_name", [(CodeActStrategy, "execute_python"), (CodeActV2, "python_cell")]
+)
+async def test_helper_from_an_ended_call_prints_into_the_next_calls_cell(strategy_type, tool_name):
+    define = (
+        "def helper():\n"
+        "    print('from helper')\n"
+        "    return self is not None\n"
+        "self.saved['helper'] = helper\n"
+        "return_result(1)"
+    )
+    use = "return_result(self.saved['helper']())"
+
+    def cell(code: str, call_id: str) -> LLMResponse:
+        arguments = json.dumps({"code": code})
+        return LLMResponse(
+            tool_calls=[ToolCall(id=call_id, name=tool_name, arguments=arguments)],
+            finish_reason="tool_calls",
+        )
+
+    llm = FakeLLMClient(scripted_responses=[cell(define, "a"), cell(use, "b")])
+
+    class TestAgent(Agent, llm=llm):
+        @strategy(strategy_type(config=CodeActConfig(prefill=None)))
+        async def define(self) -> int:
+            """Define the helper."""
+            ...
+
+        @strategy(strategy_type(config=CodeActConfig(prefill=None)))
+        async def use(self) -> bool:
+            """Use the helper."""
+            ...
+
+    agent = TestAgent()
+    agent.saved = {}
+    try:
+        assert await agent.define() == 1
+        assert await agent.use() is True
+        outputs = [event.stdout for event in agent.events.query(type="PythonOutput")]
+        assert outputs[-1] == "from helper\n", outputs
     finally:
         await agent.aclose()
 
@@ -193,7 +242,7 @@ async def test_a_real_return_result_tool_error_gets_the_tool_form_and_no_old_tip
         'JSON arguments: {"result": {"explanation": ...}} or {"result": {"question": ...}}.'
     ) in bad
     assert bad.endswith(
-        "The turn goes on: fix the value and call return_result again (attempt 1 of 3)."
+        "The turn goes on: fix the value and call return_result again (retry 1 of 2)."
     )
     assert "Tip:" not in bad and "Please call return_result again" not in bad
 
@@ -231,7 +280,7 @@ async def test_invalid_results_have_their_own_budget_and_say_the_attempt():
         rendered = str(llm.last_messages)
     finally:
         await agent.aclose()
-    attempt = "The turn goes on: fix the value and call return_result again (attempt {} of 3)."
+    attempt = "The turn goes on: fix the value and call return_result again (retry {} of 2)."
     assert attempt.format(1) in rendered and attempt.format(2) in rendered
 
 
@@ -374,8 +423,9 @@ async def test_aliased_return_result_says_how_it_was_taken_and_shows_the_cell_fo
     assert bad.splitlines()[-2:] == [
         "To finish, call python_cell with one of: "
         "return_result(Done(explanation=...)), return_result(NeedInput(question=...)).",
-        # One budget for every agent (H3): max_retries (3) when max_result_retries is unset.
-        "The turn goes on (attempt 1 of 3).",
+        # One budget for every agent (H3): max_retries (3 errors, so 2 retries) when
+        # max_result_retries is unset.
+        "The turn goes on (retry 1 of 2).",
     ]
     # Done and NeedInput are not bound in this cell namespace: no doc() line.
     assert "Fields: print(doc(" not in bad
@@ -512,7 +562,8 @@ async def test_text_only_retry_preserves_response_and_uses_python_cell():
             """Calculate the result."""
             ...
 
-    agent = TestAgent()
+    # The state block after the boundary is inspected on the retry request.
+    agent = TestAgent(render_config=RenderConfig(live_context=DynamicLiveContext()))
     assert await agent.answer() == 42
     assert agent.event_manager[original.id] is original
     assert any(message is original for message in llm.request_messages)
@@ -936,7 +987,8 @@ async def test_python_cell_state_lists_user_created_locals():
             """Uppercase the question."""
             ...
 
-    agent = TestAgent()
+    # The state block of the last request is inspected: regenerate it every request.
+    agent = TestAgent(render_config=RenderConfig(live_context=DynamicLiveContext()))
     assert await agent.answer("hello") == "HELLO"
     rendered_context = "\n".join(
         str(message.get("content", "")) for message in fake_llm.last_messages
@@ -1265,5 +1317,39 @@ async def test_max_result_retries_zero_fails_on_the_first_invalid_result():
     try:
         with pytest.raises(GenerationError, match="after 1 attempts"):
             await agent.answer()
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("invalid", "succeeds"),
+    [(1, True), (2, False)],
+)
+async def test_max_result_retries_counts_retries_after_the_first(invalid, succeeds):
+    """max_result_retries=1 is one retry: one invalid value is recoverable, two are not."""
+    from nooa.errors import GenerationError
+
+    llm = FakeLLMClient(
+        scripted_responses=[
+            *[_response(f'return_result("bad {i}")', f"bad{i}") for i in range(invalid)],
+            _response("return_result(42)", "ok"),
+        ]
+    )
+
+    class TestAgent(Agent, llm=llm):
+        @strategy(CodeActV2(config=CodeActConfig(prefill=None, max_result_retries=1)))
+        async def answer(self) -> int:
+            """Return the answer."""
+            ...
+
+    agent = TestAgent()
+    try:
+        if succeeds:
+            assert await agent.answer() == 42
+            assert "(retry 1 of 1)" in str(llm.last_messages)
+        else:
+            with pytest.raises(GenerationError, match=r"after 2 attempts \(1 retries allowed\)"):
+                await agent.answer()
     finally:
         await agent.aclose()

@@ -28,10 +28,10 @@ class _FakeShell:
         from nooa.tools._results import EditResult
 
         p = Path(path)
-        content = p.read_text()
+        content = p.read_text(encoding="utf-8")
         if content.count(old_str) != 1:
             return EditResult(path=path, diff="", success=False, error="not unique")
-        p.write_text(content.replace(old_str, new_str, 1))
+        p.write_text(content.replace(old_str, new_str, 1), encoding="utf-8")
         return EditResult(path=path, diff=f"-{old_str}\n+{new_str}", success=True)
 
     async def grep(self, pattern, path=".", **kwargs):
@@ -354,6 +354,28 @@ async def test_run_tests_passes(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_run_tests_uses_a_given_shell_and_then_requires_no_shell_skill(tmp_path: Path):
+    class _NoShellAgent:
+        runtime = SimpleNamespace()
+
+    class _RecordingShell:
+        def __init__(self) -> None:
+            self.commands: list[str] = []
+
+        async def run(self, cmd: str, timeout: float = 30) -> str:
+            self.commands.append(cmd)
+            return "1 passed"
+
+    shell = _RecordingShell()
+    libs = SkillWriting(_NoShellAgent(), path=tmp_path, shell=shell)
+    assert libs.requires == ()
+    assert SkillWriting.requires == ("nemo.shell",)
+    await libs.create("rt_given", DESCRIPTION)
+    assert await libs.run_tests("rt_given") == "1 passed"
+    assert len(shell.commands) == 1 and "pytest" in shell.commands[0]
+
+
+@pytest.mark.asyncio
 async def test_run_tests_passes_when_pythonpath_is_unset_and_shell_uses_nounset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -409,7 +431,7 @@ async def test_reload_reports_registry_failure(tmp_path: Path):
     """A reload that the registry rejects must NOT be reported as loaded."""
 
     class _FailingSkills:
-        def discover_libs(self, path, *, agent_written=False):
+        def discover_libs(self, path):
             pass
 
         def activate(self, patterns):
@@ -439,7 +461,7 @@ async def test_reload_reports_success(tmp_path: Path):
     """A reload the registry accepts is reported as loaded."""
 
     class _OkSkills:
-        def discover_libs(self, path, *, agent_written=False):
+        def discover_libs(self, path):
             pass
 
         def activate(self, patterns):
@@ -632,3 +654,31 @@ def test_a_saved_skill_whose_name_is_taken_is_skipped_with_a_visible_line(tmp_pa
     assert all(line in status for line in expected)
     warned = [r.getMessage() for r in caplog.records if "not loaded" in r.getMessage()]
     assert len(warned) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_older_libs_dir_is_not_loaded_and_the_status_says_so(tmp_path: Path):
+    from nooa.skill_registry import SkillRegistry
+    from nooa.tools.library_writing_lib import LEGACY_LIBS_NOTICE
+
+    (tmp_path / "libs").mkdir()
+    _make_lib_dir(tmp_path / "libs", "old_lib", SIMPLE_SOURCE)
+    agent = _make_agent()
+    agent.skills = SkillRegistry(agent)
+    libs = SkillWriting(agent, path=tmp_path / "skills")
+    assert await libs.list() == []
+    assert "local.old_lib" not in agent.skills.loaded()
+    assert agent.skills.status().splitlines().count(LEGACY_LIBS_NOTICE) == 1
+    assert LEGACY_LIBS_NOTICE == (
+        "Skills in .nooa/libs are no longer loaded; move them to .nooa/skills."
+    )
+
+
+@pytest.mark.asyncio
+async def test_no_libs_notice_without_an_older_libs_dir(tmp_path: Path):
+    from nooa.skill_registry import SkillRegistry
+
+    agent = _make_agent()
+    agent.skills = SkillRegistry(agent)
+    SkillWriting(agent, path=tmp_path / "skills")
+    assert ".nooa/libs" not in agent.skills.status()

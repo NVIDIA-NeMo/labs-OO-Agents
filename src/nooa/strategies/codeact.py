@@ -18,6 +18,7 @@ Reference: "Executable Code Actions Elicit Better LLM Agents" (Wang et al.)
 
 import ast
 import asyncio
+import contextlib
 import contextvars
 import inspect
 import json
@@ -32,7 +33,6 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
-    ClassVar,
     Literal,
     get_args,
     get_origin,
@@ -59,10 +59,16 @@ from nooa.events import (
     DebugTrace,
     Error,
     ExecutionSignal,
+    Feedback,
     LoopGuardTriggered,
     PythonOutput,
     Task,
     TextOnlyReply,
+)
+from nooa.runtime.execution_namespace import (
+    ExecutionNamespace,
+    enter_call_namespace,
+    write_back_session_locals,
 )
 from nooa.runtime.harness_metrics import get_harness_metrics
 from nooa.runtime.hooks import call_after_hook, call_before_hook
@@ -79,9 +85,7 @@ from nooa.strategies.codeact_errors import (
 )
 from nooa.strategies.composite import CompositeStrategy
 from nooa.strategies.generated_code import (
-    ExecutionNamespaceBuilder,
     GeneratedCodeValidator,
-    HelperFunctionManager,
 )
 from nooa.strategies.loop_guard import LoopGuard, action_fingerprint, mentions_return_result
 from nooa.strategies.template import TemplateStrategy
@@ -131,11 +135,21 @@ MAX_LENGTH_RECOVERIES = 2
 """Cut-off replies per call that get a recovery nudge before the call fails."""
 
 OUTPUT_LIMIT_NUDGE = (
-    "Your last reply was cut off at the output-token limit before it finished, so "
-    "nothing ran. Reply again more briefly: keep reasoning short and call the "
-    "tool with the next step now."
+    "Your last reply was cut off at the output-token limit while you were still "
+    "writing the tool call, so none of its code ran. Write it again in smaller "
+    "steps: keep reasoning short and split long code, or a long result, over "
+    "several cells (for example, build the result in a variable first, then "
+    "return it)."
 )
-"""Feedback after a reply stopped at its output-token limit (finish_reason=length)."""
+"""Feedback after a tool call (code cell or ``return_result``) was cut off at its
+output-token limit (finish_reason=length). The half-written call never runs."""
+
+LENGTH_CONTINUATION_NUDGE = (
+    "Your last reply was cut off at the output-token limit. Continue exactly "
+    "where you left off; do not restart or repeat what you already wrote."
+)
+"""Feedback after plain text or reasoning (no tool call) was cut off at its
+output-token limit. The partial reply stays in history and the model continues it."""
 
 MAX_ITERATIONS_MESSAGE = (
     "Generation failed after {iterations} iterations (max_iterations={max_iterations}). "
@@ -201,7 +215,15 @@ type TextOnlyResponseHandler = Callable[
 
 
 def return_text_as_result(context: TextOnlyResponseContext) -> TextOnlyResponseAction:
-    """Opt-in handler that validates non-empty text (or ``None``) as the result."""
+    """Opt-in handler that validates non-empty text (or ``None``) as the result.
+
+    A reply that finishes text cut off at the output-token limit is only the
+    tail of the answer (the earlier parts are in history, not joined), so it is
+    not accepted: the model is asked to return the whole answer with
+    ``return_result`` instead (CONTINUED_TEXT_NOTE).
+    """
+    if (getattr(context.response, "metadata", None) or {}).get("output_continued"):
+        return TextOnlyResponseAction.retry(_text_only_correction(context))
     value = context.content if context.content.strip() else None
     return TextOnlyResponseAction.return_result(value)
 
@@ -330,17 +352,28 @@ def _text_only_correction(
     function inside it), as in CodeActV2; else the two-tool form.
     """
     method = context.call.method_name
+    continued = bool((getattr(context.response, "metadata", None) or {}).get("output_continued"))
     if python_tool is None:
         how = (
             f"To finish `{method}`, call `return_result(value)`. "
             "To do more work, call `execute_python(code)`. "
             "Re-issue your response now as one of those tool calls."
         )
+        if continued:
+            # The text was cut off and continued (CONTINUED_TEXT_NOTE): asking
+            # for it again in one call would hit the same output limit.
+            how = (
+                f"To finish `{method}`, call `return_result(value)`. "
+                "To do more work, call `execute_python(code)`. "
+                f"{CONTINUED_TEXT_NOTE}"
+            )
     else:
         how = (
             f"To finish `{method}`, call `{python_tool}` with `return_result(value)` inside "
             f"the cell. To continue working, call `{python_tool}` with the next computation."
         )
+        if continued:
+            how = f"{how} {CONTINUED_TEXT_NOTE}"
     validation_feedback = (
         f"\n\nThe attempted result was invalid:\n{validation_error}" if validation_error else ""
     )
@@ -352,6 +385,15 @@ def _text_only_correction(
             f"{how}{validation_feedback}"
         )
     )
+
+
+CONTINUED_TEXT_NOTE = (
+    "Your reply was cut off at the output-token limit and then continued; all of "
+    "its parts are kept above. Do not re-send it in a single call: build a long "
+    "value over several cells (for example, append the parts to a variable), then "
+    "return it."
+)
+"""Added to the text-only correction when the plain-text reply was continued."""
 
 
 def _handler_name(handler: TextOnlyResponseHandler) -> str:
@@ -444,10 +486,14 @@ class CodeActSession:
     consecutive_api_errors: int = 0
     consecutive_text_only: int = 0
     length_recoveries: int = 0  # Cut-off (finish_reason=length) replies nudged so far
+    # A cut-off text-only reply is being continued; the reply that finishes it is
+    # marked output_continued for the text-only handler (all parts stay in history).
+    length_text_continued: bool = False
     session_locals: dict[str, Any] = field(default_factory=dict)
     out_accessor: Any = field(default=None)  # OutAccessor instance, created lazily
     sandbox_executor: Any = field(default=None)  # SandboxedExecutor when backend="sandbox"
-    execution_namespace: Any = field(default=None)  # explicit experimental owner
+    # The namespace the cells run in (CurrentCall.execution_namespace), else None.
+    execution_namespace: ExecutionNamespace | None = field(default=None)
     execution_count: int = 0
     loop_guard: LoopGuard | None = None
 
@@ -870,18 +916,19 @@ Standard Python builtins and agent instance (`self`) are available."""
         except Exception:
             return ", ".join(name for name, _ in ordered)
 
-    # show() is in every cell's namespace, for both CodeAct strategies.
-    SHOW_NOTE_LINES: ClassVar[tuple[str, ...]] = (
-        "show(obj) attaches a nooa.media.Image/Audio/Video/File so you can see or hear it;",
-        "here `Image` is nooa.media.Image (e.g. Image.from_file(path)), not PIL.Image.",
-    )
+    @staticmethod
+    def _namespace_note_lines() -> tuple[str, ...]:
+        """Prompt notes of the cell-namespace providers (e.g. media's ``show()``)."""
+        from nooa.runtime.namespace_providers import namespace_prompt_notes
+
+        return namespace_prompt_notes()
 
     def _always_available_text(self) -> str:
         names = ", ".join(f"`{name}`" for name in self._always_available_builtins())
         return (
             f"Always available without import: {names}, plus stdlib `asyncio` and `typing`. "
             "`print(doc(x))` explains any object, function or skill: its signature, docs and methods (`doc()` returns text, so print it). "
-            + " ".join(self.SHOW_NOTE_LINES)
+            + " ".join(self._namespace_note_lines())
         )
 
     def _always_available_builtins(self) -> tuple[str, ...]:
@@ -1021,22 +1068,6 @@ Standard Python builtins and agent instance (`self`) are available."""
         """
         ...
 
-    # Keys added by the session itself that should not leak to the caller.
-    _SESSION_INTERNAL_KEYS = frozenset({"Out", "__repl_captured_locals__"})
-
-    @staticmethod
-    def _sync_session_locals(call: "CurrentCall", session: "CodeActSession") -> None:
-        """Write back session_locals to caller's dict, filtering session internals."""
-        if call.session_locals is None or session.execution_namespace is not None:
-            return
-        filtered = {
-            k: v
-            for k, v in session.session_locals.items()
-            if k not in CodeActStrategy._SESSION_INTERNAL_KEYS
-        }
-        call.session_locals.clear()
-        call.session_locals.update(filtered)
-
     def _create_sandbox_executor(
         self, runtime: RuntimeServices, call: "CurrentCall", builtins: dict[str, Any]
     ) -> Any:
@@ -1046,6 +1077,11 @@ Standard Python builtins and agent instance (`self`) are available."""
         # ``_call`` is referenced by prefill/introspection cells (doc(_call.return_type));
         # inject it alongside the framework builtins so the worker namespace has it.
         framework_builtins = {**builtins, "_call": call}
+        max_media = getattr(
+            getattr(runtime.truncation_config, "media_capture", None),
+            "max_attachments_per_execution",
+            None,
+        )
         return SandboxedExecutor(
             runtime.agent,
             self.config.sandbox,
@@ -1054,6 +1090,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             restrictions=self.config.restrictions,
             max_error=runtime.truncation_config.capture.max_error,
             error_tail=runtime.truncation_config.capture.tail,
+            max_media_attachments=max_media,
         )
 
     async def _close_sandbox(self, session: "CodeActSession") -> None:
@@ -1084,25 +1121,24 @@ Standard Python builtins and agent instance (`self`) are available."""
         Raises:
             GenerationError: If generation fails after max retries/iterations.
 
-        Execution namespace hook: if the agent defines
-        ``_execution_namespace_for(call)``, it is called once per call. A
-        returned :class:`~nooa.runtime.execution_namespace.ExecutionNamespace`
-        runs this call's cells in that namespace (in-process backend only);
-        ``None``, or no hook, keeps the default cell execution. Atom defines
-        the hook and always returns a namespace.
+        Execution namespace: the in-process backend runs every cell in an
+        owned :class:`~nooa.runtime.execution_namespace.ExecutionNamespace`
+        from :meth:`Agent.execution_namespace_for(call)
+        <nooa.agent.Agent.execution_namespace_for>` (called once per call; a
+        fresh namespace per call by default). The sandbox backend keeps its
+        worker's namespace.
         """
         # Guarantee the sandbox worker is torn down on EVERY exit — including the
         # GenerationError paths inside the loop — not just the success returns.
         session_holder: dict[str, Any] = {}
-        selector = getattr(runtime.agent, "_execution_namespace_for", None)
-        namespace = selector(call) if selector is not None else None
-        call.execution_namespace = namespace
+        # The sandbox backend keeps its worker's namespace.
+        inprocess = self.config.execution_backend == "inprocess"
+        call.execution_namespace = None
         try:
-            if namespace is None:
-                return await self._run_generation(runtime, call, session_holder)
-            if self.config.execution_backend != "inprocess":
-                raise ValueError("Experimental namespaces support only inprocess execution")
-            with namespace.enter({}):
+            with (
+                enter_call_namespace(runtime.agent, call) if inprocess else contextlib.nullcontext()
+            ) as namespace:
+                call.execution_namespace = namespace
                 return await self._run_generation(runtime, call, session_holder)
         finally:
             session = session_holder.get("session")
@@ -1139,12 +1175,11 @@ Standard Python builtins and agent instance (`self`) are available."""
 
         session.execution_namespace = call.execution_namespace
         if session.execution_namespace is not None:
-            if call.session_locals is not None:
-                raise ValueError("Owned namespaces cannot be combined with legacy session_locals")
+            # The cells' globals (seeded with the caller's session_locals).
             session.session_locals = session.execution_namespace.globals
-
-        # Seed session_locals from caller-provided dict (persistent stack)
-        if call.session_locals is not None:
+        elif call.session_locals is not None:
+            # Sandbox: the worker owns the cells' namespace; the parent-side
+            # lookups (tool names, a return_result variable name) read the seed.
             session.session_locals.update(call.session_locals)
         # Expose this live dictionary to dynamic context renderers. Unlike
         # call.session_locals, this also receives names defined by model cells.
@@ -1238,6 +1273,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                     # Raised while building the prompt, before any LLM request,
                     # so it neither counts as nor clears an API error.
                     self._handle_block_syntax_error(e, session, runtime)
+                    # The model answers the correction, not the cut-off text.
+                    session.length_text_continued = False
                     continue
 
                 except Exception as e:
@@ -1284,11 +1321,13 @@ Standard Python builtins and agent instance (`self`) are available."""
                 session.reset_api_errors()
 
                 # Output-limit responses are incomplete even when they carry
-                # partial text. Preserve the exact LLMResponse for diagnostics,
-                # but never let a text-only handler accept it as a successful
-                # result. Empty turns are filtered from provider projection.
+                # partial text. Preserve the exact LLMResponse in history, but
+                # never run a cut-off tool call or let a text-only handler
+                # accept cut-off text as a result. Empty turns are filtered
+                # from provider projection.
                 if response.finish_reason == "length":
                     session.record_error()
+                    get_harness_metrics().length_continuation(response.model_name)
                     if not response.content and not response.tool_calls:
                         get_harness_metrics().empty_response()
                     runtime.event_manager.add(
@@ -1296,15 +1335,22 @@ Standard Python builtins and agent instance (`self`) are available."""
                             content=f"Truncated response: {_response_debug_details(response)}"
                         )
                     )
-                    # A cut-off reply ran nothing. Give the model a bounded number
-                    # of chances to answer briefly before failing the call.
+                    # A cut-off tool call (code cell or return_result) is never
+                    # executed: ask for it again in smaller steps. Cut-off text
+                    # or reasoning stays in history and the model continues it.
+                    cut_off_call = bool(response.tool_calls)
+                    if cut_off_call:
+                        session.length_text_continued = False
+                    elif response.content.strip():
+                        session.length_text_continued = True
                     if (
                         session.length_recoveries < MAX_LENGTH_RECOVERIES
                         and not session.is_exhausted()
                     ):
                         session.length_recoveries += 1
                         session.record_iteration()
-                        runtime.event_manager.add(Error(content=OUTPUT_LIMIT_NUDGE))
+                        nudge = OUTPUT_LIMIT_NUDGE if cut_off_call else LENGTH_CONTINUATION_NUDGE
+                        runtime.event_manager.add(Feedback(content=nudge))
                         continue
                     turn_state.is_final = True
                     raise GenerationError(OUTPUT_TOKENS_EXHAUSTED_MESSAGE)
@@ -1321,6 +1367,17 @@ Standard Python builtins and agent instance (`self`) are available."""
                     )
                     turn_state.is_final = True
                     raise GenerationError("The model returned an incomplete response.")
+
+                # A plain-text reply that finishes cut-off text is marked, so the
+                # text-only handler knows the earlier parts are in history (they
+                # are not joined). A tool call moves on: the text stays in history.
+                if session.length_text_continued:
+                    session.length_text_continued = False
+                    if not response.tool_calls:
+                        metadata = {"output_continued": True}
+                        response.metadata.update(metadata)
+                        if event_id:
+                            runtime.event_manager.update(event_id, metadata=metadata)
 
                 # ── Post-response cleanup (CodeAct) ──────────────────────
                 # Intercept point: strategy-specific response transforms.
@@ -1344,7 +1401,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                     if result.completed:
                         turn_state.success = True
                         turn_state.is_final = True
-                        self._sync_session_locals(call, session)
+                        write_back_session_locals(call)
                         return result.final_value
                     continue
 
@@ -1399,7 +1456,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         if validation_error is None:
                             turn_state.success = True
                             turn_state.is_final = True
-                            self._sync_session_locals(call, session)
+                            write_back_session_locals(call)
                             return validated
                         runtime.event_manager.add(_text_only_correction(context, validation_error))
                     elif action.kind == "retry":
@@ -1421,7 +1478,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         if result.completed:
                             turn_state.success = True
                             turn_state.is_final = True
-                            self._sync_session_locals(call, session)
+                            write_back_session_locals(call)
                             return result.final_value
                     else:
                         raise ValueError(f"Unknown text-only action: {action.kind!r}")
@@ -1468,7 +1525,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             ),
             record=False,
         )
-        self._sync_session_locals(call, session)
+        write_back_session_locals(call)
         raise session.build_failure_error()
 
     def _translate_tool_call_to_code(
@@ -2280,25 +2337,6 @@ Standard Python builtins and agent instance (`self`) are available."""
             ),
         )
 
-        # Merge captured locals into session for REPL-style persistence
-        if result.captured_locals:
-            session.session_locals.update(result.captured_locals)
-            logger.debug(f"[CODEACT] Captured locals: {list(result.captured_locals.keys())}")
-
-        # Re-inject return type names into session_locals if the model clobbered them.
-        # Defense-in-depth: even if the E501 validator misses an assignment that
-        # shadows the return type, this ensures they're always fresh for the next cell.
-        # Handles complex types like Optional[Answer], list[Answer] by extracting
-        # all protected names and re-injecting from the execution builtins.
-        if return_type is not None and session.execution_namespace is None:
-            from nooa.runtime.code_validator import _collect_type_names
-
-            protected_names = _collect_type_names(return_type, builtins)
-            for name in protected_names:
-                original = builtins.get(name)
-                if original is not None and session.session_locals.get(name) is not original:
-                    session.session_locals[name] = original
-
         # Check if return_result() was called inline (signals task completion)
         if result.signal and isinstance(result.signal, _ReturnResultSignal):
             logger.debug("[CODEACT] Detected inline return_result() call")
@@ -2674,14 +2712,18 @@ Standard Python builtins and agent instance (`self`) are available."""
 
             # Invalid results have their own budget; they are retryable cell
             # errors, so they do not count toward the session's error_count.
+            # The budget counts retries after the first invalid value: 0 ends
+            # the run on the first one, N allows N more tries.
             session.result_error_count += 1
             attempts = session.result_error_count
             budget = self.config.max_result_retries
             if budget is None:
-                budget = session.max_retries
-            if attempts >= budget:
+                # max_retries counts errors (N of them end the run): N-1 retries.
+                budget = max(session.max_retries - 1, 0)
+            if attempts > budget:
                 raise GenerationError(
-                    f"return_result validation failed after {attempts} attempts.\n"
+                    f"return_result validation failed after {attempts} attempts "
+                    f"({budget} retries allowed).\n"
                     f"Last error:\n{error_msg}"
                 ) from e
 
@@ -2689,7 +2731,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             metrics.return_result_invalid(type(e).__name__)
             # The alias form's hint already says how to finish (in the cell).
             fix = "" if form == "alias" else ": fix the value and call return_result again"
-            return (None, f"{error_msg}\nThe turn goes on{fix} (attempt {attempts} of {budget}).")
+            return (None, f"{error_msg}\nThe turn goes on{fix} (retry {attempts} of {budget}).")
 
         except BaseException as error:
             exception = error
@@ -3440,14 +3482,6 @@ Standard Python builtins and agent instance (`self`) are available."""
         finally:
             _current_cell.reset(token)
 
-        # Merge captured locals into session (persists for next steps and LLM turns)
-        if result.captured_locals:
-            session.session_locals.update(result.captured_locals)
-            logger.debug(
-                f"[CODEACT] Prefill ({prefill_type}) captured locals: "
-                f"{list(result.captured_locals.keys())}"
-            )
-
         # Preserve the receipt text; only observability status changes.
         final_status = ResultStatus.ERROR if result.error else ResultStatus.COMPLETE
         runtime.event_manager.update(
@@ -3537,60 +3571,20 @@ Standard Python builtins and agent instance (`self`) are available."""
             return ExecutionResult(stdout="", error=Exception(error_msg), defined_methods={})
 
         # Sandbox backend: the worker owns the persistent namespace and compiles
-        # its own helpers, so we skip the parent-side namespace/helper build and
-        # delegate the cell to the guarded worker process. Routing through
-        # execute_code (rather than the executor directly) keeps the execute_python
-        # middleware, before/after_code_execution hooks and events firing.
+        # its own helpers, so the cell goes to the guarded worker process. Routing
+        # through execute_code (rather than the executor directly) keeps the
+        # execute_python middleware, before/after_code_execution hooks and events.
         run_kwargs: dict[str, Any]
-        if session.execution_namespace is not None:
-            # One compiler executes definitions once. No predefinition, copying,
-            # captured-local merge or helper-global repair on this engine.
+        if session.sandbox_executor is not None:
+            # Validation of restrictions and the cell guard still runs on the parent.
+            run_kwargs = {"sandbox_executor": session.sandbox_executor}
+        else:
+            # One compiler executes definitions once in the owned namespace.
             run_kwargs = {
                 "builtins": builtins,
                 "execution_namespace": session.execution_namespace,
                 "framework_bindings": self._framework_bindings(runtime),
             }
-        elif session.sandbox_executor is not None:
-            # Validation of restrictions and the cell guard still runs on the parent.
-            run_kwargs = {"sandbox_executor": session.sandbox_executor}
-        else:
-            # Build execution namespace
-            strategy_extras: dict[str, Any] = {
-                "CodeActStrategy": type(self),
-            }
-            try:
-                from nooa.strategies.predict import PredictStrategy
-
-                strategy_extras["PredictStrategy"] = PredictStrategy
-            except ImportError:
-                pass
-
-            namespace = ExecutionNamespaceBuilder.build(
-                runtime.agent, extra={**builtins, **session.session_locals, **strategy_extras}
-            )
-
-            # Pre-compile helper function defs so @strategy decorators can see
-            # _generated_source at decoration time. Helpers are never attached to the agent.
-            helper_compiler = HelperFunctionManager()
-            helper_result = helper_compiler.apply(
-                code,
-                runtime.agent,
-                session.session_locals,
-                namespace=namespace,
-            )
-
-            if helper_result.errors:
-                error_msg = "Failed to define helper function(s):\n" + "\n".join(
-                    f"- {e}" for e in helper_result.errors
-                )
-                logger.warning(f"[CODEACT] Helper compile errors: {helper_result.errors}")
-                return ExecutionResult(stdout="", error=Exception(error_msg), defined_methods={})
-
-            if helper_result.installed:
-                logger.debug(f"[CODEACT] Compiled helpers: {helper_result.installed}")
-
-            # Execute with session locals
-            run_kwargs = {"builtins": {**builtins, **session.session_locals}}
 
         # Track this execution so the /activity slash command can report that
         # the agent is currently running a code cell (vs blocked on an LLM call).
@@ -3773,7 +3767,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         from nooa.agentdoc.visibility import filter_mro_module_globals
 
         # Include inherited module exports as static too, even for an owned
-        # nested method using ordinary CodeActV2 rather than AtomCodeAct.
+        # nested method using ordinary CodeActV2 rather than a subclass of it.
         static_names = set(filter_mro_module_globals(type(runtime.agent)))
         static_names.update(self._extract_module_context(module, agent=None))
         context = self._extract_module_context(module, agent=runtime.agent)
@@ -3802,7 +3796,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             call = getattr(getattr(agent, "runtime", None), "current_call", None)
             reserved = RUNTIME_NAMES | frozenset(getattr(call, "kwargs", {}))
             if call is None:
-                # Out-of-call discovery (e.g. an Atom context preview) uses the
+                # Out-of-call discovery (e.g. a host's context preview) uses the
                 # agent's declared turn entry when one exists. No method runs.
                 entry = getattr(agent, "turn_entry", None)
                 method = getattr(type(agent), entry, None) if isinstance(entry, str) else None

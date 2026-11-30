@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from nooa.agentdoc import hidden, spec
+from nooa.errors.hints import RUN_COMMAND, has_own_hint, register_hint
 from nooa.skill import Skill
 from nooa.tools._bash_session import BashSession
 from nooa.tools._bounded_io import (
@@ -815,6 +816,13 @@ _REPLACE_OVERSIZE_HINT = (
 )
 
 
+# The RUN_COMMAND fix hint (nooa.errors.hints) of an agent that holds ShellTools as self.shell.
+SHELL_RUN_HINT = (
+    'run the command with `await self.shell.run("...")` '
+    "(result has .stdout, .stderr and .returncode)"
+)
+
+
 class ShellTools(Skill):
     """
     Persistent shell + file ops, with grep that hands you editable Match objects.
@@ -933,6 +941,13 @@ class ShellTools(Skill):
     async def _get_session(self) -> BashSession:
         await self._session.start()  # returns at once when already started
         return self._session
+
+    @hidden
+    def attach(self, agent: Any) -> None:
+        """Installed on an agent: its class gets :data:`SHELL_RUN_HINT`, unless it has a hint."""
+        super().attach(agent)
+        if agent is not None and not has_own_hint(RUN_COMMAND, agent):
+            register_hint(RUN_COMMAND, SHELL_RUN_HINT, owner=type(agent))
 
     @hidden
     async def close(self) -> None:
@@ -1494,7 +1509,7 @@ class ShellTools(Skill):
             ):
                 new_text += "\n"
             new_content = "".join(before) + new_text + "".join(after)
-            resolved.write_text(new_content)
+            resolved.write_text(new_content, encoding="utf-8")
 
             diff = f"--- a/{target.path}\n+++ b/{target.path}\n"
             diff += f"@@ -{target.start},{target.end - target.start + 1} @@\n"
@@ -1529,7 +1544,7 @@ class ShellTools(Skill):
                 raise ValueError(_ambiguous_replace_message(target, content, old_text, count))
 
             new_content = content.replace(old_text, new, 1)
-            resolved.write_text(new_content)
+            resolved.write_text(new_content, encoding="utf-8")
 
             return FileWrite(
                 path=target,
@@ -1554,7 +1569,7 @@ class ShellTools(Skill):
         """
         resolved = self._resolve_path(path)
         resolved.parent.mkdir(parents=True, exist_ok=True)
-        resolved.write_text(content)
+        resolved.write_text(content, encoding="utf-8")
         line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
         return FileWrite(
             path=path,

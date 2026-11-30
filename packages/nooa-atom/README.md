@@ -101,29 +101,10 @@ workspace `.nooa/`). The TUI and `nooa-acp` read `coding`; the first time
 Atom reads a settings file that has `coding` and no `atom`, it adds an `atom`
 copy, and the two sections change independently from then on.
 
-Settings layers, lowest priority first: bundled defaults, the user's
+Settings layers, lowest priority first: the user's
 `~/.config/nooa/settings.yaml`, the workspace's `.nooa/settings.yaml`, then
-the files `NEMO_OO_SETTINGS` names. A package supplies bundled defaults
-through the `nooa.bundled_settings` entry-point group, as
-`nooa.bundled_configs` does for `llm_config.yaml`: each entry point is a
-zero-argument callable returning the path of a settings YAML (or `None`),
-or the path itself.
-
-```toml
-[project.entry-points."nooa.bundled_settings"]
-nvidia = "nooa_atom_nvidia:get_default_settings_path"
-```
-
-Every higher layer overrides a bundled value, and `null` deletes it. Two
-lists are different: a user, workspace or `NEMO_OO_SETTINGS` value of
-`atom.active_skills` or `atom.additional_skills_dirs` *extends* the bundled
-list (bundled entries first, without duplicates) instead of replacing it.
-Among the user, workspace and environment layers a list still replaces the
-one below it. To turn off a bundled skill, list it in `atom.inactive_skills`
-(which wins over `active_skills`); setting the key to `null` drops all the
-bundled entries. A relative `additional_skills_dirs` entry in a bundled file
-is relative to that file's directory, so a package can ship skills beside
-it. `nooa config show` lists the bundled settings files.
+the files `NEMO_OO_SETTINGS` names. A higher layer overrides a value of a
+lower one, and `null` deletes it.
 
 Status: pre-release. The package is part of the workspace but is not published
 yet, and its API may change until the hosts switch over to it. The ACP
@@ -253,6 +234,27 @@ level, the adapter shows `Usage: /verbosity silent|concise|verbose`. If Pool
 fails the request, the picker falls back to that text for the rest of the
 connection. Stop cancels an open picker.
 
+### Capturing ACP sessions with NeMo Relay
+
+With `NEMO_RELAY_PLUGIN_CONFIG_PATH` naming a NeMo Relay `plugins.toml` (the
+variable the `nemo-relay` CLI reads), `nooa atom` holds Relay's plugin host
+while it serves and sends each ACP session's turns through NOOA's Relay
+middleware (`nooa[nemo-relay]`). Each turn is one trace, as each run is in
+Relay's own integrations: an `invoke_agent atom` span from the turn's start
+until it settles, over a `chat` span (with the model's output and usage) for
+each model call and an `execute_tool execute_python` span for each cell; a
+session's turns share its `session_id`. Each turn of a child that a traced turn
+delegates to is an `invoke_agent atom` span inside the caller's turn running
+then; a child that ACP loads directly is traced on its own. Every event carries
+`session_id`, `agent_kind: "atom"` and the flat JSON object in
+`NEMO_RELAY_SESSION_METADATA`, which cannot override those two; its keys are
+dot-separated segments of ASCII letters, digits, `_` or `-`, as Relay requires,
+or the server does not start. A delegated child's events also carry its own id
+as `subagent_session_id`. A turn still running when the server stops (end of
+input or SIGTERM) is closed and exported then; a host that kills the server
+with SIGKILL loses that turn. Unset, neither Relay nor
+`nooa_atom/session/relay.py` is imported.
+
 ## Todo lookup and cell inspection
 
 `self.todo.get(id_or_title)` looks up an exact ID or a unique exact current title;
@@ -365,6 +367,31 @@ the window even on timeout, error or no-op. The already-delivered result is unch
 Reflection may summarize only captured completed evidence, preserve archival
 originals, update its own notes block, and conservatively propose obsolete primitive
 bindings for deletion. It is not an automatic background expiry service.
+
+## Reflection
+
+Now and then a root session asks its agent to tidy up: an ordinary message on
+the agent's `system_messages` queue (source `reflection`) that the agent
+handles in a normal turn. It is independent of `experimental_done_reflection`.
+The `nemo.reflection` skill (`nooa_atom.skills.reflection`) owns it. After a
+turn ends with `Done` or `Waiting`, a reflection is due once both
+`min_cells` code cells ran and `min_minutes` minutes passed since the last
+one. Counting starts again after the turn that answers a reflection, and a
+due reflection waits while a prompt is still waiting on work. The message reports the agent's state: the
+context fill, the retained Python variables, the open todos and `self.v`.
+`/reflection` shows the state, `/reflection on|off` turns it on or off (and
+clears a `SessionOptions(reflection=...)` override), `/reflection config
+[BLOCK on|off]` lists or switches the blocks (`rename`, `compact`,
+`variables`, `todo`, `vars`). Changes are saved in `.nooa/settings.yaml`:
+
+```yaml
+atom:
+  reflection:
+    enabled: null          # null: on for ACP hosts, off elsewhere (Gym, nooa-bench)
+    min_cells: 50          # code cells since the last reflection
+    min_minutes: 60        # minutes since the last reflection; both must pass
+    blocks: {}             # name: false switches a block off
+```
 
 ### Native Gym benchmark policy (separate prerequisite)
 

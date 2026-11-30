@@ -195,7 +195,7 @@ def _alive(pid: int) -> bool:
         return False
     # A zombie is dead for our purposes.
     try:
-        return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
+        return Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()[2] != "Z"
     except OSError:
         return True
 
@@ -583,25 +583,6 @@ async def test_a_cancelled_job_has_nothing_pending(agent):
     await _until(lambda: agent.jobs.get("tick").pending >= 2)
     assert await agent.jobs.cancel("tick") is True
     assert agent.jobs.get("tick").pending == 0
-
-
-async def test_a_finished_job_leaves_no_stream_end_in_the_models_history(tmp_path):
-    from nooa.runtime.channels import StreamEnd
-    from nooa.runtime.event_manager import EventManager
-
-    events = EventManager()
-    ended: list = []
-    events.on("StreamEnd", ended.append)
-    agent = _Agent(tmp_path, shell=False)
-    agent.queue_manager = QueueManager(event_manager=events)
-    agent.queue_manager.queue("jobs")
-    agent.jobs = JobsApi(agent)
-    agent.jobs.after(0, name="t")
-    assert (await _next(agent)).done
-    await _until(lambda: ended)
-    assert ended[0].channel_name == "jobs"  # subscribers still get it
-    assert not [tag for tag in events.keys() if isinstance(events[tag], StreamEnd)]
-    await agent.queue_manager.shutdown()
 
 
 # ---- process isolation (ported from the removed monitor() tests) ----
@@ -1081,13 +1062,18 @@ async def test_spawn_rejections_close_the_coroutine(agent):
         lambda: agent.jobs.spawn(work(), name="w", seconds=1),
         lambda: agent.jobs.spawn(work(), name="w", description=5),
     ]
+    gc.collect()  # coroutines other tests left behind warn now, not below
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         for reject in rejections:
             with pytest.raises((TypeError, ValueError)):
                 reject()
         gc.collect()
-    never_awaited = [w for w in caught if "was never awaited" in str(w.message)]
+    never_awaited = [
+        w
+        for w in caught
+        if "was never awaited" in str(w.message) and f"{work.__qualname__}'" in str(w.message)
+    ]
     assert never_awaited == []
     assert agent.jobs.get("w") is None
 

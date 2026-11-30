@@ -78,32 +78,9 @@ _PLAIN_DICT = "plain_dict"
 # Keys that make a dict look like an envelope; plain dicts carrying them are escaped.
 _ENVELOPE_KEYS = ("__type__", "__class__")
 _ENVELOPE_TYPES = frozenset({_PYDANTIC, _DATACLASS, _DICT_CLASS, _TUPLE})
-# Module prefixes of renamed packages: a class path recorded under the old
-# prefix is also tried under the new one. Core holds only its own rename;
-# other packages add theirs with ``register_legacy_module_prefix``.
-_LEGACY_CLASS_PREFIXES: dict[str, str] = {
-    "nemo_oo_agents.": "nooa.",
-}
-
-
-def register_legacy_module_prefix(old: str, new: str) -> None:
-    """Load class paths recorded under module prefix ``old`` from ``new`` instead.
-
-    For a package that was renamed or moved: snapshots that recorded
-    ``old.<rest>`` restore ``new.<rest>`` (the recorded path is tried first).
-    Both prefixes end with ``"."``. When several registered prefixes match,
-    the longest is tried first. Registering the same pair again is a no-op.
-
-    Raises:
-        ValueError: If a prefix does not end with ``"."``, or ``old`` is
-            already registered with a different ``new``.
-    """
-    if not old.endswith(".") or not new.endswith("."):
-        raise ValueError(f"legacy module prefixes must end with '.': {old!r} -> {new!r}")
-    existing = _LEGACY_CLASS_PREFIXES.get(old)
-    if existing is not None and existing != new:
-        raise ValueError(f"legacy module prefix {old!r} is already mapped to {existing!r}")
-    _LEGACY_CLASS_PREFIXES[old] = new
+# Core's own rename: a class path recorded under ``nemo_oo_agents.`` is also
+# tried under ``nooa.``. Other packages' old class paths are not mapped.
+_LEGACY_CORE_PREFIX = ("nemo_oo_agents.", "nooa.")
 
 
 # Maximum nesting depth of a snapshot value, enforced by both ``serialize()``
@@ -685,7 +662,18 @@ def _deserialize_envelope(blob: dict[str, Any], allowlist: set[str], depth: int)
 
     if envelope_type == _DICT_CLASS:
         # @snapshotable: deserialize data, filter extra keys to __init__ params
-        deserialized_data = _deserialize_fields(data, allowlist, depth)
+        lenient = getattr(cls, "__snapshot_lenient_dict__", None)
+        if isinstance(data.get(lenient), dict):
+            data = dict(data)
+            entries = data.pop(lenient)
+            if entries.get("__type__") == _PLAIN_DICT and isinstance(entries.get("data"), dict):
+                entries = entries["data"]  # escaped: its keys look like an envelope
+            deserialized_data = _deserialize_fields(data, allowlist, depth)
+            deserialized_data[lenient] = _deserialize_lenient_dict(
+                cls.__name__, lenient, entries, allowlist, depth + 1
+            )
+        else:
+            deserialized_data = _deserialize_fields(data, allowlist, depth)
         accepted = {p.name for p in inspect.signature(cls.__init__).parameters.values()} - {"self"}
         filtered = {k: v for k, v in deserialized_data.items() if k in accepted}
         obj = cls(**filtered)
@@ -696,6 +684,30 @@ def _deserialize_envelope(blob: dict[str, Any], allowlist: set[str], depth: int)
         return obj
 
     raise DeserializationError(f"Unknown envelope type: {envelope_type!r}")
+
+
+def _deserialize_lenient_dict(
+    owner: str, name: str, entries: dict[str, Any], allowlist: set[str], depth: int
+) -> dict[str, Any]:
+    """Restore a ``__snapshot_lenient_dict__`` attribute entry by entry.
+
+    The restore half of :func:`_serialize_lenient_dict`: an entry that cannot
+    be restored (its class is gone, e.g. one a cell defined in an earlier
+    process) is skipped with a warning naming its key; the others survive.
+    """
+    result = {}
+    for k, v in entries.items():
+        try:
+            result[k] = v if type(v) in _PRIMITIVE_TYPES else _deserialize(v, allowlist, depth)
+        except (_PathError, DeserializationError, TypeError, ValueError, RecursionError) as exc:
+            logger.warning(
+                "%s.%s: value for %r could not be restored and is dropped: %s",
+                owner,
+                name,
+                k,
+                exc,
+            )
+    return result
 
 
 def _validate_model_snapshot(cls: type[BaseModel], data: dict[str, Any]) -> BaseModel:
@@ -730,11 +742,9 @@ def _import_class(fqn: str) -> type:
         DeserializationError: If the module or class cannot be found.
     """
     candidates = [fqn]
-    for old_prefix, new_prefix in sorted(
-        _LEGACY_CLASS_PREFIXES.items(), key=lambda item: len(item[0]), reverse=True
-    ):
-        if fqn.startswith(old_prefix):
-            candidates.append(new_prefix + fqn.removeprefix(old_prefix))
+    old_prefix, new_prefix = _LEGACY_CORE_PREFIX
+    if fqn.startswith(old_prefix):
+        candidates.append(new_prefix + fqn.removeprefix(old_prefix))
 
     for candidate in candidates:
         parts = candidate.split(".")

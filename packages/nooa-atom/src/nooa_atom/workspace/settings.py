@@ -3,8 +3,7 @@
 """The workspace's settings: behaviour settings, skill directories, and persistence.
 
 One layered ``settings.yaml`` holds them for every interactive host:
-bundled defaults (the ``nooa.bundled_settings`` entry points), then the
-user file, the project ``.nooa/`` file and the files ``NEMO_OO_SETTINGS``
+the user file, the project ``.nooa/`` file and the files ``NEMO_OO_SETTINGS``
 names, highest priority last (``load_settings_layers``). Atom reads and
 writes its ``atom`` section. The TUI and ``nooa-acp`` keep using
 ``coding``, the section Atom used to share with them: the first time Atom
@@ -23,7 +22,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
-from nooa.layered_config import bundled_settings_paths, load_layered_yaml
+from nooa.layered_config import load_layered_yaml
 
 SETTINGS_FILENAME = "settings.yaml"
 SETTINGS_ENV_VAR = "NEMO_OO_SETTINGS"
@@ -109,90 +108,13 @@ def load_skills_dirs(
     return result
 
 
-EXTENDED_LIST_SETTINGS = ("active_skills", "additional_skills_dirs")
-"""Lists that a higher settings layer adds to the bundled defaults instead of replacing.
-
-Within the user, project and ``NEMO_OO_SETTINGS`` layers a list replaces
-the one below it, as every other value does. The bundled defaults are
-different: a bundled ``atom.active_skills`` or ``atom.additional_skills_dirs``
-is the base the merged list starts from, and the other layers' list
-(already merged among themselves) is added after it, without duplicates.
-A user turns a bundled skill off with ``inactive_skills``, which wins over
-``active_skills``, and drops every bundled entry by setting the key to
-``null`` (in the highest layer that sets it).
-"""
-
-_SKILL_SECTIONS = (SETTINGS_SECTION, "tui", CODING_SECTION)
-
-
 def load_settings_layers(project_dir: Path | None = None) -> dict[str, Any]:
     """Merge every ``settings.yaml`` layer for the project ``.nooa`` directory *project_dir*.
 
-    The bundled defaults (``nooa.bundled_settings`` entry points) are the
-    lowest layer; the user file, the project file and ``NEMO_OO_SETTINGS``
-    override them (``nooa.layered_config.load_layered_yaml``), except for
-    the lists in ``EXTENDED_LIST_SETTINGS``, which extend the bundled ones.
-    A relative ``additional_skills_dirs`` entry in a bundled file is relative
-    to that file's directory, so a package can ship its skills beside it.
+    The user file, the project file and ``NEMO_OO_SETTINGS``, highest
+    priority last (``nooa.layered_config.load_layered_yaml``).
     """
-    from nooa.layered_config import _deep_merge
-
-    bundled: dict[str, Any] = {}
-    for path in bundled_settings_paths():
-        bundled = _deep_merge(bundled, _read_bundled_settings(path))
-    layered = load_layered_yaml(SETTINGS_FILENAME, SETTINGS_ENV_VAR, project_dir=project_dir)
-    if not bundled:
-        return layered
-    # Merged file by file, so a ``null`` in a higher layer deletes a bundled key.
-    merged = load_layered_yaml(
-        SETTINGS_FILENAME, SETTINGS_ENV_VAR, project_dir=project_dir, base=bundled
-    )
-    for name, section in bundled.items():
-        target = merged.get(name)
-        override = layered.get(name)
-        if not isinstance(section, Mapping) or not isinstance(target, dict):
-            continue
-        if not isinstance(override, Mapping):
-            continue
-        for key in EXTENDED_LIST_SETTINGS:
-            base, extra = section.get(key), override.get(key)
-            if isinstance(base, list) and isinstance(extra, list):
-                # Order-preserving and by equality, so an unhashable (invalid)
-                # entry still reaches settings validation instead of raising here.
-                combined: list[Any] = []
-                for item in [*base, *extra]:
-                    if item not in combined:
-                        combined.append(item)
-                target[key] = combined
-    return merged
-
-
-def _read_bundled_settings(path: Path) -> dict[str, Any]:
-    """One bundled settings file, its relative skill directories made absolute."""
-    import yaml
-
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        logger.warning("Failed to load bundled settings %s: %s", path, exc)
-        return {}
-    if data is None:
-        return {}
-    if not isinstance(data, dict):
-        logger.warning("Bundled settings %s is not a YAML mapping; skipping", path)
-        return {}
-    base = path.expanduser().resolve().parent
-    for name in _SKILL_SECTIONS:
-        section = data.get(name)
-        if not isinstance(section, dict):
-            continue
-        dirs = section.get("additional_skills_dirs")
-        if isinstance(dirs, (str, list)):
-            section["additional_skills_dirs"] = [
-                str(_resolve_configured(entry, base)) if isinstance(entry, str) else entry
-                for entry in ([dirs] if isinstance(dirs, str) else dirs)
-            ]
-    return data
+    return load_layered_yaml(SETTINGS_FILENAME, SETTINGS_ENV_VAR, project_dir=project_dir)
 
 
 def _setting_paths(settings: Mapping[str, Any], section: str) -> list[str | Path]:
@@ -274,7 +196,50 @@ def behavior_fields() -> frozenset[str]:
 def load_settings_data(workspace: str | Path | None = None) -> dict[str, Any]:
     project = Path(workspace).expanduser().resolve() / ".nooa" if workspace is not None else None
     copy_coding_settings(project)
-    return load_settings_layers(project)
+    data = load_settings_layers(project)
+    _replace_live_context_whole(data, project)
+    return data
+
+
+_LIVE_CONTEXT_PATH = (SETTINGS_SECTION, "render_config", "live_context")
+
+
+def _replace_live_context_whole(data: dict[str, Any], project: Path | None) -> None:
+    """The live-context policy is one value, not a mapping to merge field by field.
+
+    The layered deep merge would combine a user-scope ``{kind: append,
+    every_n_turns: 3}`` with a project-scope ``{kind: off}`` into a policy no
+    kind accepts (``NoLiveContext`` forbids ``every_n_turns``). The highest
+    layer that sets ``atom.render_config.live_context`` wins as a whole.
+    """
+    import yaml
+
+    from nooa.layered_config import layered_paths
+
+    chosen: Any = _MISSING
+    for path in layered_paths(SETTINGS_FILENAME, SETTINGS_ENV_VAR, project_dir=project):
+        try:
+            layer = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except (OSError, UnicodeError, yaml.YAMLError):
+            continue  # load_layered_yaml already skipped and reported it
+        value: Any = layer
+        for key in _LIVE_CONTEXT_PATH:
+            value = value.get(key, _MISSING) if isinstance(value, Mapping) else _MISSING
+            if value is _MISSING:
+                break
+        if value is not _MISSING:
+            chosen = value
+    if chosen is _MISSING:
+        return
+    render_config = data.get(SETTINGS_SECTION, {}).get("render_config")
+    if isinstance(render_config, dict):
+        if chosen is None:
+            render_config.pop("live_context", None)
+        else:
+            render_config["live_context"] = deepcopy(chosen)
+
+
+_MISSING = object()
 
 
 def load_acp_verbosity(workspace: str | Path) -> Literal["silent", "concise", "verbose"]:
@@ -297,14 +262,29 @@ def load_behavior_settings(workspace: str | Path) -> dict[str, Any]:
     """
     from pydantic import ValidationError
 
+    data = load_settings_data(workspace)
     try:
-        return resolve_behavior_settings(load_settings_data(workspace))
+        return resolve_behavior_settings(data)
     except ValidationError as exc:
         errors = "; ".join(
             f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
             for error in exc.errors()
         )
         files = ", ".join(_invalid_settings_files(workspace)) or "the merged settings"
+        if all(error["loc"] and error["loc"][0] == "render_config" for error in exc.errors()):
+            # Only the render config is wrong: keep every other saved setting.
+            logger.warning(
+                "Invalid Atom render_config in %s (%s); ignoring it and keeping the other settings",
+                files,
+                errors,
+            )
+            for section in ("tui", SETTINGS_SECTION):
+                if isinstance(data.get(section), dict):
+                    data[section].pop("render_config", None)
+            try:
+                return resolve_behavior_settings(data)
+            except ValidationError:
+                pass
         logger.warning("Invalid Atom settings in %s (%s); using the defaults", files, errors)
         return {}
 
@@ -321,11 +301,10 @@ def _invalid_settings_files(workspace: str | Path) -> list[str]:
     for path in layered_paths(
         SETTINGS_FILENAME,
         SETTINGS_ENV_VAR,
-        prepend=bundled_settings_paths(),
         project_dir=project,
     ):
         try:
-            data = yaml.safe_load(path.read_text())
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, yaml.YAMLError):
             continue  # load_layered_yaml already skipped and reported it
         if not isinstance(data, dict):
@@ -361,9 +340,15 @@ def resolve_behavior_settings(data: dict[str, Any]) -> dict[str, Any]:
                 if name == SETTINGS_SECTION and key != "agent_spec":
                     logger.warning("Ignoring unsupported Atom setting %r", key)
                 continue
-            if key == "summarization" and isinstance(value, dict):
-                values.setdefault(key, {}).update(value)
+            current = values.get(key)
+            if (
+                key in ("summarization", "reflection", "render_config")
+                and isinstance(value, dict)
+                and isinstance(current, dict)
+            ):
+                current.update(value)
             else:
+                # A nested override replaces a layer that set the key to null.
                 values[key] = deepcopy(value)
     servers = values.get("mcp_servers")
     if isinstance(servers, dict):
@@ -419,7 +404,7 @@ def write_settings_updates(
         _copy_coding_section(path)
     data: dict[str, Any] = {}
     if path.exists():
-        loaded = yaml.safe_load(path.read_text())
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             data = loaded
 
@@ -437,7 +422,7 @@ def write_settings_updates(
 
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(yaml.safe_dump(data, sort_keys=False))
+        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     return path, data
 
 
