@@ -977,6 +977,22 @@ class SessionStore:
             return None
         return pid, host
 
+    def claim_owner(self, session_id: str) -> int | None:
+        """The pid of a live process claiming the session through ``<id>.active/``, else None."""
+        claim_dir = self.path_for(session_id).with_suffix(".active")
+        try:
+            owners = list(claim_dir.glob("owner-*.json"))
+        except OSError:
+            return None
+        for owner_path in owners:
+            try:
+                pid = json.loads(owner_path.read_text(encoding="utf-8")).get("pid")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if isinstance(pid, int) and pid > 0 and _pid_alive(pid):
+                return pid
+        return None
+
     def delete(self, session_id: str) -> bool:
         """Delete an inactive session database and its SQLite sidecars."""
         return delete_sqlite_database(self.path_for(session_id))

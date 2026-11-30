@@ -14,6 +14,10 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   `NEMO_RELAY_SESSION_METADATA` on every event (and a delegated child's own id
   as `subagent_session_id`); see the README.
   Unset, nothing changes.
+- `nooa-atom`: text files are now read and written as UTF-8 regardless of the
+  locale: the workspace settings file, `self.repo` search and file reads, and
+  the Shell's state files. Before, they used the locale default encoding.
+
 - `nooa-atom`: compatibility with the removed native TUI is deleted. Atom no
   longer reads the `tui:` settings section (`tui.additional_skills_dirs`,
   `tui.mcp_servers`, the behaviour settings; move them to `atom:`), the
