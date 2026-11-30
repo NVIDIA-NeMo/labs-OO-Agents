@@ -320,7 +320,6 @@ async def test_reasoning_and_prompt_cache_survive_sqlite_resume(
         json.dumps(
             {
                 "family": family,
-                "model": model_name,
                 "sqlite_events_equal": True,
                 "stable_wire_equal": True,
                 "opaque_state_equal": True,

@@ -49,9 +49,20 @@ def test_openai_key_uses_openai_without_a_hint(monkeypatch, capsys):
     assert "nooa connect" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("env", [{}, {"NVIDIA_INFERENCE_API_KEY": "k"}])
-def test_unconfigured_model_points_to_nooa_connect(monkeypatch, capsys, env):
-    module, _client = _load(monkeypatch, **env)
+@pytest.mark.parametrize("key", ["NVIDIA_INFERENCE_API_KEY", "NVIDIA_INTERNAL_API_KEY"])
+def test_internal_key_uses_the_internal_gateway(monkeypatch, capsys, key):
+    module, client = _load(monkeypatch, **{key: "k"})
+    assert module.MODEL == "openai/azure/openai/gpt-5-mini"
+    client.assert_called_once_with(
+        "openai/azure/openai/gpt-5-mini",
+        api_base="https://inference-api.nvidia.com/v1",
+        api_key="k",
+    )
+    assert "nooa connect" not in capsys.readouterr().err
+
+
+def test_unconfigured_model_points_to_nooa_connect(monkeypatch, capsys):
+    module, _client = _load(monkeypatch)
     assert module.MODEL == "gpt-5-mini"
     err = capsys.readouterr().err
     assert "nooa connect" in err
