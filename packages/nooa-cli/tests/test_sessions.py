@@ -13,6 +13,7 @@ import nooa_cli.sessions.store as store_module
 import pytest
 from nooa_cli.sessions import InvalidSessionIdError, SessionNotFoundError, SessionStore
 
+import nooa.storage.git_ignore as git_ignore_module
 from nooa.interactive import AgentMessage
 from nooa.storage import SessionAlreadyActiveError
 
@@ -268,3 +269,64 @@ def test_reads_legacy_tui_session_events(tmp_path):
         ("user", "old user"),
         ("agent", "old agent"),
     ]
+
+
+def test_store_is_ignored_by_git_and_keeps_an_existing_gitignore(tmp_path):
+    root = tmp_path / ".nooa" / "sessions"
+    store = SessionStore(root)
+    store.create(model="m").close()
+    ignore = root / ".gitignore"
+    assert ignore.read_text() == SessionStore.GITIGNORE
+    assert ignore.read_text().splitlines()[-1] == "*"
+
+    ignore.write_text("custom\n")
+    store.create(model="m").close()
+    assert ignore.read_text() == "custom\n"
+
+
+def test_gitignore_written_concurrently_is_not_overwritten(tmp_path, monkeypatch):
+    root = tmp_path / "sessions"
+    root.mkdir()
+    real_link = git_ignore_module.os.link
+
+    def racing_link(src, dst):
+        (root / ".gitignore").write_text("theirs\n")  # another process wins the race
+        real_link(src, dst)
+
+    monkeypatch.setattr(git_ignore_module.os, "link", racing_link)
+    SessionStore(root).create(model="m").close()
+    assert (root / ".gitignore").read_text() == "theirs\n"
+    assert [p.name for p in root.iterdir() if p.name.startswith(".gitignore")] == [".gitignore"]
+
+
+def test_failed_gitignore_write_leaves_nothing_and_retries(tmp_path, monkeypatch):
+    root = tmp_path / "sessions"
+    store = SessionStore(root)
+
+    def failing_link(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(git_ignore_module.os, "link", failing_link)
+    store.create(model="m").close()
+    assert not [p for p in root.iterdir() if p.name.startswith(".gitignore")]
+
+    monkeypatch.undo()
+    store.create(model="m").close()
+    assert (root / ".gitignore").read_text() == SessionStore.GITIGNORE
+
+
+def test_unreadable_gitignore_check_does_not_block_create(tmp_path, monkeypatch):
+    def denied(self):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(git_ignore_module.Path, "exists", denied)
+    git_ignore_module.ignore_in_git(tmp_path)  # must not raise
+
+
+def test_failed_tmp_cleanup_does_not_block_create(tmp_path, monkeypatch):
+    def failing_unlink(self, missing_ok=False):
+        raise OSError("busy")
+
+    monkeypatch.setattr(git_ignore_module.Path, "unlink", failing_unlink)
+    git_ignore_module.ignore_in_git(tmp_path)  # must not raise
+    assert (tmp_path / ".gitignore").exists()
