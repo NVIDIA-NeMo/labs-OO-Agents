@@ -1075,6 +1075,8 @@ class AtomAgent(
                 cell_timeout=1800.0,
                 max_result_retries=_MAX_RESULT_RETRIES,
                 postconditions=[require_role],
+                # handle() runs once per turn; show its task text once, not every turn.
+                repeat_task_prompt=False,
             )
         ),
         context=_CONTEXT,

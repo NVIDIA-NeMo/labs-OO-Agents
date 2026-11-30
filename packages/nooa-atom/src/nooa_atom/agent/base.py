@@ -661,7 +661,14 @@ class AtomAgentBase(InteractiveAgent):
 
     @hidden
     @strategy(
-        CodeActV2(config=CodeActConfig(cell_timeout=1800.0, postconditions=[require_running_wait])),
+        CodeActV2(
+            config=CodeActConfig(
+                cell_timeout=1800.0,
+                postconditions=[require_running_wait],
+                # handle() runs once per turn; show its task text once, not every turn.
+                repeat_task_prompt=False,
+            )
+        ),
         context=_V2_CONTEXT,
     )
     async def handle(

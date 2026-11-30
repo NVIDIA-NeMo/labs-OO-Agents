@@ -1070,6 +1070,31 @@ Standard Python builtins and agent instance (`self`) are available."""
         """
         ...
 
+    @strategy(TemplateStrategy())
+    async def _build_repeated_task_message(
+        self, runtime: RuntimeServices, original_call: "CurrentCall"
+    ) -> str:
+        """
+        ## Task: {original_call.method_name} (the same task as above, for the new input below)
+        """
+        ...
+
+    async def _task_message(self, runtime: RuntimeServices, call: "CurrentCall") -> str:
+        """The task prompt to record for *call*.
+
+        With ``repeat_task_prompt=False``, a prompt that is still in the
+        transcript word for word is replaced by a one-line reminder.
+        """
+        task_content = await self._build_task_message(runtime, original_call=call)
+        if self.config.repeat_task_prompt:
+            return task_content
+        manager = runtime.event_manager
+        for tag in manager.keys():
+            event = manager.get(tag)
+            if isinstance(event, Task) and event.prompt == task_content:
+                return await self._build_repeated_task_message(runtime, original_call=call)
+        return task_content
+
     def _create_sandbox_executor(
         self, runtime: RuntimeServices, call: "CurrentCall", builtins: dict[str, Any]
     ) -> Any:
@@ -1204,7 +1229,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             tools = self._build_tools(return_type, call.method_name)
 
             # Keep the display tag separate from the event-correlation call ID.
-            task_content = await self._build_task_message(runtime, original_call=call)
+            task_content = await self._task_message(runtime, call)
             call.task_tag = runtime.event_manager.add(Task(prompt=task_content))
             # Method-local preconditions run before generation and fail fast
             # (raise to abort the call); see nooa.strategy_validation.
