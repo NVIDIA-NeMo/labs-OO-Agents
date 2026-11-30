@@ -14,6 +14,9 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   `NEMO_RELAY_SESSION_METADATA` on every event (and a delegated child's own id
   as `subagent_session_id`); see the README.
   Unset, nothing changes.
+- `nooa-atom`: text files are now read and written as UTF-8 regardless of the
+  locale: the workspace settings file, `self.repo` search and file reads, and
+  the Shell's state files. Before, they used the locale default encoding.
 - Workspace trust (#231). In a folder you have not trusted, Atom loads no
   skills from it (nothing from `.nooa/skills`, the workspace's
   `.agents`/`.cursor`/`.claude` skill directories or the skill directories of
