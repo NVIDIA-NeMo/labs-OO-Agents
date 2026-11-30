@@ -9,7 +9,7 @@ no publication operation: a reviewer publishes only in the GitHub UI.
     uv run python scripts/make_release.py v0.0.9
 
 Strict ``--ci`` mode is noninteractive, freezes an explicit candidate SHA,
-requires an explicit model-alias wheel, writes private evidence/manifests, and
+requires an explicit gate llm_config.yaml (loaded through NEMO_OO_LLM_CONFIG), writes private evidence/manifests, and
 creates a draft only after deterministic, infrastructure, and hard capability
 gates pass. Advisory capability findings remain visible for human review.
 
@@ -338,6 +338,9 @@ def tool_versions(image_digest: str | None) -> dict[str, str]:
     return versions
 
 
+# Registry override variable that carries the gate's llm_config.yaml in CI.
+GATE_CONFIG_ENV = "NEMO_OO_LLM_CONFIG"
+
 # Release-gate provider tests and the families each is parametrized over.
 # tests/test_make_release.py collects these tests and checks that pytest reports
 # exactly these case identities, so a renamed test or family fails offline.
@@ -366,7 +369,19 @@ def provider_cases() -> set[tuple[str, str]]:
     return cases
 
 
-def provider_preflight(internal_wheel: Path | None) -> None:
+def gate_env(gate_config: Path | None, base: dict[str, str] | None = None) -> dict[str, str]:
+    """Child environment whose ``NEMO_OO_LLM_CONFIG`` names only the gate config.
+
+    Without a gate config (local releases) the inherited environment is kept,
+    so the developer's own registry files supply the aliases.
+    """
+    env = dict(os.environ if base is None else base)
+    if gate_config is not None:
+        env[GATE_CONFIG_ENV] = str(gate_config)
+    return env
+
+
+def provider_preflight(gate_config: Path | None) -> None:
     """Fail before the build if the provider gate cannot run.
 
     Resolves every release-gate alias the way the provider tests will, and
@@ -375,15 +390,8 @@ def provider_preflight(internal_wheel: Path | None) -> None:
     """
     step("Provider gate setup (aliases and credential variables)")
     run(
-        [
-            "uv",
-            "run",
-            "--frozen",
-            *(["--with", str(internal_wheel)] if internal_wheel else []),
-            "python",
-            "-m",
-            "tests.integration._release_gate",
-        ]
+        ["uv", "run", "--frozen", "python", "-m", "tests.integration._release_gate"],
+        env=gate_env(gate_config),
     )
     ok("release-gate aliases resolved and their credential variables are set")
 
@@ -392,18 +400,18 @@ def provider_checks(
     artifact_dir: Path,
     manifest: ReleaseManifest | None = None,
     *,
-    internal_wheel: Path | None = None,
+    gate_config: Path | None = None,
 ) -> None:
     """Check replay and cache behavior on the candidate before creating a draft.
 
     Use the existing opt-in provider tests, not the much larger integration suite.
-    Their model routes and credentials come from registry aliases installed with
-    a bundled-config package, so a runner without that package fails this gate
-    (the cases skip, and skips are rejected below).
-    In CI the supplied alias wheel is loaded in uv's temporary environment, since
-    the locked project sync removes packages outside the lockfile. Local releases
-    use the aliases installed in the developer's environment, as the local
-    capability diff does.
+    Their model routes and credentials come from ``release-gate-<family>``
+    registry aliases defined in the llm_config.yaml supplied for the gate
+    through ``NEMO_OO_LLM_CONFIG``, so a runner without that file fails this
+    gate (the cases skip, and skips are rejected below).
+    In CI ``--gate-config`` names that file. Local releases use the
+    ``NEMO_OO_LLM_CONFIG`` already set in the developer's environment, as the
+    local capability diff does.
     Seven cases make at most 17 capped calls without retries. A fresh report
     directory and exact case identities prevent stale or skipped evidence from
     satisfying the gate. Session databases and reports stay in private artifacts.
@@ -412,7 +420,7 @@ def provider_checks(
     # variable, and the private controller provides it. provider_preflight()
     # checks those variables before the build; a credential that is set but
     # rejected fails the cases, which the check below rejects.
-    env = os.environ.copy()
+    env = gate_env(gate_config)
     env.update(NOOA_RUN_OPEN_MODEL_REPLAY="1", NOOA_RUN_CACHE_RESUME_LIVE="1")
     env.pop(
         "NOOA_TEST_OMITTED_REASONING", None
@@ -433,7 +441,6 @@ def provider_checks(
                 "uv",
                 "run",
                 "--frozen",
-                *(["--with", str(internal_wheel)] if internal_wheel else []),
                 "pytest",
                 "-q",
                 "-m",
@@ -982,12 +989,11 @@ def parse_results(path: Path, label: str) -> ArmResults:
 def env_extras() -> list[str]:
     """Install specs present in this venv but absent from `uv.lock`.
 
-    The NVIDIA model aliases the gate resolves through (`claude-haiku`,
-    `nemotron3-nano-30b`, …) ship in `nemo-oo-agents-nvidia`, which is installed
-    from a local path and deliberately not in the lock. A freshly synced
-    worktree would not have it, so those models would fail to resolve on the
-    baseline arm and the two sides would not be comparable. Mirroring whatever
-    the current env carries keeps both arms resolving the same aliases.
+    A developer's env can carry packages installed from a local path that are
+    deliberately not in the lock. A freshly synced worktree would not have
+    them, so the baseline arm could behave differently from the HEAD arm and
+    the two sides would not be comparable. Mirroring whatever the current env
+    carries keeps both arms on the same packages.
     """
     locked = {
         name.lower()
@@ -1046,7 +1052,7 @@ def run_capability_arm(
     limit: int | None,
     *,
     strict_ci: bool = False,
-    internal_wheel: Path | None = None,
+    gate_config: Path | None = None,
     output_root: Path | None = None,
     sample_timeout: float | None = None,
     hang_timeout: float | None = None,
@@ -1077,35 +1083,24 @@ def run_capability_arm(
     print(f"  {DIM}{label}: full suite × {scope}{RESET}")
 
     if strict_ci:
-        if internal_wheel is None:
-            die(f"{label}: strict CI requires an explicit internal model wheel")
+        if gate_config is None:
+            die(f"{label}: strict CI requires an explicit gate config")
         print(f"  {DIM}syncing a fresh locked environment for {label}...{RESET}")
         run(
             ["uv", "sync", "--frozen", "--all-extras", "--no-extra", "sandbox"],
             cwd=tree,
         )
         venv_python = tree / ".venv" / "bin" / "python"
-        run(
-            [
-                "uv",
-                "pip",
-                "install",
-                "--python",
-                str(venv_python),
-                "--no-deps",
-                str(internal_wheel),
-            ],
-            cwd=tree,
-        )
-        # Resolve every alias through the entry-point registry. This fails
-        # before any paid call and does not print model endpoints or secrets.
+        # Resolve every alias through the registry with the gate config loaded.
+        # This fails before any paid call and does not print model endpoints or
+        # secrets.
         alias_check = (
             "from nooa.unifiedllm.registry import get_registry_config; "
             f"names={models!r}; missing=[n for n in names if not get_registry_config(n)]; "
             "assert not missing, 'missing model aliases: '+','.join(missing)"
         )
-        run([str(venv_python), "-c", alias_check], cwd=tree)
-        ok(f"{label}: explicit internal wheel installed and all model aliases resolved")
+        run([str(venv_python), "-c", alias_check], cwd=tree, env=gate_env(gate_config))
+        ok(f"{label}: all model aliases resolved from the gate config")
     elif tree != REPO:
         # A worktree is a clean git checkout, so gitignored local config does
         # not come with it. Without .env the baseline arm has no credentials and
@@ -1134,7 +1129,7 @@ def run_capability_arm(
             # interface command that honours VIRTUAL_ENV — which this script
             # inherits from its own `uv run`, pointing at the MAIN repo venv.
             # Without --python the packages land back in the developer's env and
-            # the worktree silently has no model aliases.
+            # the worktree silently lacks them.
             venv_python = tree / ".venv" / "bin" / "python"
             run(
                 ["uv", "pip", "install", "--python", str(venv_python), *extras],
@@ -1180,7 +1175,7 @@ def run_capability_arm(
         cmd += ["--hang-timeout", str(hang_timeout)]
     if limit:
         cmd += ["--limit", str(limit)]
-    child_env = os.environ.copy()
+    child_env = gate_env(gate_config if strict_ci else None)
     if strict_ci:
         # The evaluator always starts its own headless backend. Prevent an
         # inherited endpoint from duplicating private traces externally.
@@ -1545,7 +1540,7 @@ def capability_diff(
     limit: int | None,
     *,
     strict_ci: bool = False,
-    internal_wheel: Path | None = None,
+    gate_config: Path | None = None,
     artifact_dir: Path | None = None,
     sample_timeout: float | None = None,
     hang_timeout: float | None = None,
@@ -1558,7 +1553,7 @@ def capability_diff(
     output_root = (artifact_dir / "capability") if artifact_dir else None
     common = {
         "strict_ci": strict_ci,
-        "internal_wheel": internal_wheel,
+        "gate_config": gate_config,
         "output_root": output_root,
         "sample_timeout": sample_timeout,
         "hang_timeout": hang_timeout,
@@ -1566,7 +1561,7 @@ def capability_diff(
     }
     if strict_ci:
         # Run both sides from disposable worktrees so neither arm can inherit a
-        # project environment. They receive the same explicit adapter wheel.
+        # project environment. They load the same explicit gate config.
         with worktree_at(sha) as head_tree:
             head_arm = run_capability_arm(
                 head_tree,
@@ -1770,9 +1765,12 @@ def _parser() -> argparse.ArgumentParser:
         help="canonical refs/pull/<number>/head ref authenticated by the private controller",
     )
     parser.add_argument(
-        "--internal-wheel", type=Path, help="explicit internal model-alias wheel (--ci only)"
+        "--gate-config",
+        type=Path,
+        help="llm_config.yaml with the release-gate model aliases, loaded via "
+        "NEMO_OO_LLM_CONFIG (--ci only)",
     )
-    parser.add_argument("--controller-sha", help="exact nooa-dev commit that built the wheel")
+    parser.add_argument("--controller-sha", help="exact nooa-dev commit that runs the release job")
     parser.add_argument("--artifact-dir", type=Path, help="private CI evidence output directory")
     parser.add_argument(
         "--create-draft",
@@ -1837,11 +1835,11 @@ def ci_main(args: argparse.Namespace) -> int:
         die("--ci requires --candidate-sha and --controller-sha")
     candidate_sha = validate_candidate_sha(args.candidate_sha)
     controller_sha = validate_candidate_sha(args.controller_sha)
-    if args.internal_wheel is None or not args.internal_wheel.is_file():
-        die("--ci requires an existing --internal-wheel")
-    internal_wheel = args.internal_wheel.resolve()
-    if internal_wheel.suffix != ".whl" or "nemo_oo_agents_nvidia" not in internal_wheel.name:
-        die("--internal-wheel must be the nemo-oo-agents-nvidia wheel")
+    if args.gate_config is None or not args.gate_config.is_file():
+        die("--ci requires an existing --gate-config")
+    gate_config = args.gate_config.resolve()
+    if gate_config.suffix not in {".yaml", ".yml"}:
+        die("--gate-config must be an llm_config.yaml file")
     if args.artifact_dir is None:
         die("--ci requires --artifact-dir")
     candidate_ref = validate_candidate_ref(args.candidate_ref) if args.candidate_ref else None
@@ -1888,9 +1886,9 @@ def ci_main(args: argparse.Namespace) -> int:
                 "canonical_github_pull_ref" if unmerged_candidate else "github_main"
             ),
             "nooa_dev_sha": controller_sha,
-            "internal_model_wheel": {
-                "filename": internal_wheel.name,
-                "sha256": sha256(internal_wheel),
+            "gate_config": {
+                "filename": gate_config.name,
+                "sha256": sha256(gate_config),
             },
             "pipeline_url": args.pipeline_url,
             "job_url": args.job_url,
@@ -1910,7 +1908,7 @@ def ci_main(args: argparse.Namespace) -> int:
             ci=True,
             allow_unmerged_candidate=unmerged_candidate,
         )
-        provider_preflight(internal_wheel)
+        provider_preflight(gate_config)
         manifest.update(
             previous_release_tag=prev_tag,
             previous_release_sha=prev_sha,
@@ -1934,7 +1932,7 @@ def ci_main(args: argparse.Namespace) -> int:
         distributions = _copy_distributions(artifact_dir)
         manifest.update(distributions=distributions)
 
-        provider_checks(artifact_dir, manifest, internal_wheel=internal_wheel)
+        provider_checks(artifact_dir, manifest, gate_config=gate_config)
 
         manifest.update(capability={"hard_gate_outcome": "running"})
         try:
@@ -1945,7 +1943,7 @@ def ci_main(args: argparse.Namespace) -> int:
                 args.runs,
                 args.limit,
                 strict_ci=True,
-                internal_wheel=internal_wheel,
+                gate_config=gate_config,
                 artifact_dir=artifact_dir,
                 sample_timeout=args.sample_timeout,
                 hang_timeout=args.hang_timeout,
@@ -2025,7 +2023,7 @@ def local_main(args: argparse.Namespace) -> int:
         or args.candidate_sha
         or args.candidate_ref
         or args.artifact_dir
-        or args.internal_wheel
+        or args.gate_config
     ):
         # Locally, the provider checks and the capability diff both resolve
         # model aliases from the developer's environment, so they agree.

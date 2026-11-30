@@ -20,13 +20,17 @@ not run on pull requests.
 The test code is public: `tests/integration/test_cache_resume_live.py` and
 `tests/integration/test_open_model_tool_reasoning_live.py`. The model routes and
 credentials are not. Each case uses the registry alias `release-gate-<family>`,
-which comes from the private model-alias package. In CI, the release runner
-receives that package with `--internal-wheel`. A local release uses the aliases
-installed in the developer's environment, as its capability comparison does.
+which comes from a private `llm_config.yaml` loaded through
+`NEMO_OO_LLM_CONFIG` (see [model configuration](model-configuration.md)). In
+CI, the release runner receives that file with `--gate-config` and sets
+`NEMO_OO_LLM_CONFIG` to it for the setup check, the provider checks and both
+capability arms. A local release uses the `NEMO_OO_LLM_CONFIG` set in the
+developer's environment, as its capability comparison does.
 
-The aliases must come from that package. If a user, project or
-`NEMO_OO_LLM_CONFIG` registry file defines one of them, the gate fails instead
-of testing a different route.
+The aliases must come from the `NEMO_OO_LLM_CONFIG` file supplied for the gate.
+If a user or project `llm_config.yaml` defines one of them and the effective
+registry entry differs from the supplied one, the gate fails instead of testing
+a different route.
 
 ## When the gate fails
 

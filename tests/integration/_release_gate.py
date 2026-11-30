@@ -1,28 +1,31 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Resolve the live release-gate models from the installed registry.
+"""Resolve the live release-gate models from the supplied gate config.
 
 The gate logic lives in this public repository; the routes it exercises do not.
 Each gate case names a family such as ``"openai"`` and resolves the registry
 alias ``release-gate-<family>``. The alias, with its model route, endpoint and
-credential variable, is provided by a separately installed bundled-config
-package (the ``nooa.bundled_configs`` entry-point group). When that package is
-absent the case is skipped, which the release runner treats as a failure, so a
-release can never be drafted without the gate having actually run.
+credential variable, comes from the ``llm_config.yaml`` file that the release
+job supplies through ``NEMO_OO_LLM_CONFIG`` (comma-separated paths; see
+docs/model-configuration.md). When no supplied file defines the alias the case
+is skipped, which the release runner treats as a failure, so a release can
+never be drafted without the gate having actually run.
 
-User, project and ``NEMO_OO_LLM_CONFIG`` registry files normally override
-bundled entries. For these aliases an override would silently test a different
-route, so a gate alias that differs from the bundled-config definition fails.
+The registry also loads user and project ``llm_config.yaml`` files. For these
+aliases an entry there would silently test a different route, so a gate alias
+whose effective registry entry differs from the entry in the
+``NEMO_OO_LLM_CONFIG`` file supplied for the gate fails.
 """
 
 from __future__ import annotations
 
+import os
 import sys
+from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
 
-from nooa import llm_config
 from nooa.unifiedllm.registry import (
     _load_models_from_yaml,
     get_llm_client,
@@ -31,6 +34,7 @@ from nooa.unifiedllm.registry import (
 )
 
 ALIAS_PREFIX = "release-gate-"
+CONFIG_ENV_VAR = "NEMO_OO_LLM_CONFIG"
 
 # Families run by the release gate. scripts/make_release.py lists the same
 # families in PROVIDER_TESTS; tests/test_make_release.py checks they match.
@@ -40,17 +44,27 @@ GATE_FAMILIES = CACHE_RESUME_FAMILIES + OPEN_MODEL_FAMILIES
 
 
 class GateAliasError(Exception):
-    """A gate alias exists but does not come from the bundled-config package."""
+    """A gate alias differs from the NEMO_OO_LLM_CONFIG file supplied for the gate."""
 
 
 def gate_alias(family: str) -> str:
     return f"{ALIAS_PREFIX}{family}"
 
 
-def _bundled_models() -> dict[str, dict]:
-    """Merge only the bundled-config layer, with the registry's last-wins rules."""
+def _supplied_paths() -> list[Path]:
+    """Existing files listed in ``NEMO_OO_LLM_CONFIG``, in priority order."""
+    paths = []
+    for entry in os.environ.get(CONFIG_ENV_VAR, "").split(","):
+        path = Path(entry.strip()).expanduser()
+        if entry.strip() and path.is_file():
+            paths.append(path)
+    return paths
+
+
+def _supplied_models() -> dict[str, dict]:
+    """Merge only the NEMO_OO_LLM_CONFIG files, with the registry's last-wins rules."""
     merged: dict[str, dict] = {}
-    for path in llm_config.bundled_config_paths():
+    for path in _supplied_paths():
         for name, config in _load_models_from_yaml(path).items():
             if isinstance(config, dict):
                 merged[name] = config
@@ -63,11 +77,11 @@ def gate_config(family: str) -> dict:
     """Effective registry entry for the family's alias; empty when absent."""
     alias = gate_alias(family)
     config = get_registry_config(alias)
-    if config and config != _bundled_models().get(alias):
+    if config and config != _supplied_models().get(alias):
         raise GateAliasError(
             f"registry alias {alias!r} is defined or overridden outside the "
-            "bundled-config package (a user, project or NEMO_OO_LLM_CONFIG file); "
-            "remove that entry so the gate uses the supplied route"
+            f"{CONFIG_ENV_VAR} file supplied for the gate (in a user or project "
+            "llm_config.yaml); remove that entry so the gate uses the supplied route"
         )
     return config
 
@@ -83,8 +97,8 @@ def _entry(family: str) -> dict:
         pytest.fail(str(exc))
     if not config:
         pytest.skip(
-            f"registry alias {gate_alias(family)!r} is not installed; the private "
-            "bundled-config package provides the release-gate routes"
+            f"registry alias {gate_alias(family)!r} is not defined; the "
+            f"{CONFIG_ENV_VAR} file supplied for the gate provides the release-gate routes"
         )
     return config
 
@@ -116,7 +130,7 @@ def gate_problems(families: tuple[str, ...] = GATE_FAMILIES) -> list[str]:
     """Setup problems that would fail the gate, found without any provider call.
 
     The release runner calls this (via ``python -m``) before building, so a
-    missing alias package, a shadowed alias or an unset credential variable
+    missing gate config, a shadowed alias or an unset credential variable
     fails in seconds rather than after the build and smoke steps.
     """
     problems = []
@@ -128,7 +142,7 @@ def gate_problems(families: tuple[str, ...] = GATE_FAMILIES) -> list[str]:
             problems.append(str(exc))
             continue
         if not config:
-            problems.append(f"registry alias {alias!r} is not installed")
+            problems.append(f"registry alias {alias!r} is not defined in {CONFIG_ENV_VAR}")
             continue
         if not _host(config):
             problems.append(f"registry alias {alias!r} has no api_base")

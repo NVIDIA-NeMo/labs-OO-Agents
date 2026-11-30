@@ -14,15 +14,16 @@ private `interactive-agents/nooa-dev` GitLab project. Supply both:
   from public GitHub `main`.
 
 The controller freezes that SHA. A later push to `main` does not change the
-candidate under test. The job builds the internal NVIDIA model-alias wheel from
-the controller commit, clones this repository at the candidate, and calls
-`scripts/make_release.py --ci`. The public runner remains the implementation of
+candidate under test. The job supplies the release-gate model aliases as an
+`llm_config.yaml` from the controller commit, clones this repository at the
+candidate, and calls `scripts/make_release.py --ci --gate-config <file>`. The
+runner loads that file through `NEMO_OO_LLM_CONFIG`. The public runner remains the implementation of
 the gate; GitLab YAML only provisions and invokes it.
 
 The strict gate performs:
 
 1. Checks, without provider calls, that every provider-check model alias
-   resolves from that wheel and that its credential variable is set.
+   resolves from that gate config and that its credential variable is set.
 2. Ruff lint and formatting, SPDX checks, unit tests, and explicit OS sandbox
    containment tests.
 3. Builds all six wheels and source distributions under a temporary local tag,
@@ -47,8 +48,9 @@ The strict gate performs:
 7. After every hard gate passes, creates or safely updates one GitHub **draft**
    targeting the exact tested SHA.
 
-The candidate and baseline environments receive the same explicit
-`nemo-oo-agents-nvidia` wheel. Strict CI never copies `.env`, discovers ambient
+The candidate and baseline environments load the same explicit gate config
+through `NEMO_OO_LLM_CONFIG`; its filename and SHA-256 are recorded in the
+manifest. Strict CI never copies `.env`, discovers ambient
 packages, or reuses capability results from another candidate. Each sample,
 stalled run, and complete arm has a timeout; completed JSONL evidence remains
 available when a later sample fails.
