@@ -34,6 +34,7 @@ from typing import (
     Annotated,
     Any,
     Literal,
+    NoReturn,
     get_args,
     get_origin,
 )
@@ -2249,16 +2250,54 @@ Standard Python builtins and agent instance (`self`) are available."""
         Rewriting it from "executing" to "complete" would invalidate the
         provider's cached prompt prefix containing the nested trajectory.
 
-        ``_add_cell_output`` marks the PythonOutput as the cell's tool result
-        when no nested generation saw the receipt; it is then rendered in
-        place of the receipt.
+        ``_run_model_cell`` does steps 1 to 3 and returns the cell's output;
+        this method records it, the one place a model cell's output is
+        recorded (a cancelled cell's through ``_add_cancelled_cell_output``,
+        which re-raises the cancel). ``_add_cell_output`` marks it as
+        the cell's tool result when no nested generation saw the receipt; it
+        is then rendered in place of the receipt.
 
         Returns the execution result, a tuple ("TASK_COMPLETE", result) if return_result()
         was called inline, or None if an error occurred.
         """
+        output, outcome = await self._run_model_cell(
+            runtime, tool_call, args, builtins, session, call, return_type, tool_call_event_id
+        )
+        if isinstance(outcome, asyncio.CancelledError):
+            self._add_cancelled_cell_output(runtime, tool_call_event_id, output, outcome)
+        self._add_cell_output(runtime, tool_call_event_id, output)
+        if isinstance(outcome, tuple) and outcome[0] == "TASK_COMPLETE":
+            # A trace-only completion marker, after the output it completes.
+            # Both CodeAct variants omit it from provider replay: it was not an
+            # LLM call.
+            self._emit_synthetic_inline_return(runtime, outcome[1])
+        return outcome
+
+    async def _run_model_cell(
+        self,
+        runtime: RuntimeServices,
+        tool_call: Any,
+        args: dict[str, Any],
+        builtins: dict[str, Any],
+        session: CodeActSession,
+        call: Any,
+        return_type: Any,
+        tool_call_event_id: str,
+    ) -> tuple[PythonOutput, Any | None]:
+        """Run a model-written cell: its output, and what the cell handler returns.
+
+        The output is not recorded here; ``_handle_execute_python`` records it.
+        A cancel while the code runs returns the cancelled output with the
+        ``CancelledError`` in place of the result, for the caller to re-raise.
+        """
         method_name = call.method_name
         code = args.get("code", "")
         execution_count = session.record_execution()
+
+        def output(**fields: Any) -> PythonOutput:
+            return PythonOutput(
+                tool_call_id=tool_call.id, execution_count=execution_count, **fields
+            )
 
         # Strip markdown fences early — validator and helper binding below
         # run ast.parse() which fails on fenced input. (runtime.execute_code
@@ -2280,21 +2319,15 @@ Standard Python builtins and agent instance (`self`) are available."""
                     result_status=ResultStatus.ERROR,
                 ),
             )
-            self._add_cell_output(
-                runtime,
-                tool_call_event_id,
-                PythonOutput(
-                    tool_call_id=tool_call.id,
-                    execution_count=execution_count,
-                    stdout="",
-                    stderr="",
-                    error=self._empty_code_error(args),
-                    value=None,
-                    explicit_return=False,
-                    execution_status=ResultStatus.ERROR,
-                ),
+            empty = output(
+                stdout="",
+                stderr="",
+                error=self._empty_code_error(args),
+                value=None,
+                explicit_return=False,
+                execution_status=ResultStatus.ERROR,
             )
-            return None
+            return empty, None
 
         # Install a stable protocol receipt BEFORE code execution. Nested agent
         # generations can observe this message, so its provider-visible content
@@ -2316,6 +2349,13 @@ Standard Python builtins and agent instance (`self`) are available."""
                 result = await self._execute_code(
                     runtime, code, builtins, session, method_name, tool_call_id=tool_call.id
                 )
+            except asyncio.CancelledError as cancel:
+                # Only a cancel while the code runs is a cancelled cell; the
+                # caller records this output and re-raises ``cancel``.
+                cancelled = self._cancelled_output(
+                    tool_call.id, session.execution_count, cancel, {}
+                )
+                return cancelled, cancel
             finally:
                 _current_cell.reset(token)
 
@@ -2392,36 +2432,29 @@ Standard Python builtins and agent instance (`self`) are available."""
                     else f"return_result validation error: {validation_error}"
                 )
 
-            self._add_cell_output(
-                runtime,
-                tool_call_event_id,
-                PythonOutput(
-                    tool_call_id=tool_call.id,
-                    execution_count=execution_count,
-                    stdout=result.stdout,
-                    stderr=stderr,
-                    error=error_text,
-                    # The trace-only completion marker is not replayed. Keep the
-                    # accepted value on this real execution output for later turns.
-                    value=validated if validation_error is None else None,
-                    explicit_return=result.explicit_return,
-                    execution_status=ResultStatus.ERROR if validation_error else final_status,
-                    images=result.images,
-                ),
+            returned = output(
+                stdout=result.stdout,
+                stderr=stderr,
+                error=error_text,
+                # The trace-only completion marker is not replayed. Keep the
+                # accepted value on this real execution output for later turns.
+                value=validated if validation_error is None else None,
+                explicit_return=result.explicit_return,
+                execution_status=ResultStatus.ERROR if validation_error else final_status,
+                images=result.images,
             )
 
             if validation_error is None:
-                # Success! Return special tuple to signal completion.
-                # Emit a synthetic return_result ToolCallEvent so the final
-                # answer appears in the trajectory (otherwise the inline
-                # path leaves no trace of the value).  Mirrors PredictStrategy's
+                # Success! Return special tuple to signal completion. The
+                # caller emits a synthetic return_result ToolCallEvent so the
+                # final answer appears in the trajectory (otherwise the inline
+                # path leaves no trace of the value). Mirrors PredictStrategy's
                 # append-only synthetic tool-call pattern.
-                self._emit_synthetic_inline_return(runtime, validated)
                 logger.info("[CODEACT] Task completed successfully via inline return_result()")
-                return ("TASK_COMPLETE", validated)
+                return returned, ("TASK_COMPLETE", validated)
 
             # Validation failed - error included in PythonOutput
-            return None
+            return returned, None
 
         # Check if code used an explicit Python `return` statement with a value that matches
         # expected type. This handles the case where the LLM uses `return {...}` instead of
@@ -2437,27 +2470,17 @@ Standard Python builtins and agent instance (`self`) are available."""
                     method_name,
                 )
                 if success:
-                    # Add execution output event
-                    self._add_cell_output(
-                        runtime,
-                        tool_call_event_id,
-                        PythonOutput(
-                            tool_call_id=tool_call.id,
-                            execution_count=execution_count,
-                            stdout=result.stdout,
-                            stderr=result.stderr,
-                            value=result.returned_value,
-                            explicit_return=result.explicit_return,
-                            execution_status=ResultStatus.COMPLETE,
-                            images=result.images,
-                        ),
+                    returned = output(
+                        stdout=result.stdout,
+                        stderr=result.stderr,
+                        value=result.returned_value,
+                        explicit_return=result.explicit_return,
+                        execution_status=ResultStatus.COMPLETE,
+                        images=result.images,
                     )
                     get_harness_metrics().explicit_return_completed()
-                    # Record a trace-only completion marker. Both CodeAct variants
-                    # omit this marker from provider replay: it was not an LLM call.
-                    self._emit_synthetic_inline_return(runtime, validated)
                     logger.info("[CODEACT] Auto-completed task from explicit return statement")
-                    return ("TASK_COMPLETE", validated)
+                    return returned, ("TASK_COMPLETE", validated)
                 # Validation failed - continue with normal flow
                 logger.debug(
                     "[CODEACT] Auto-completion validation failed (type mismatch), continuing loop"
@@ -2476,23 +2499,6 @@ Standard Python builtins and agent instance (`self`) are available."""
             return_type=return_type,
         )
 
-        # Add PythonOutput with actual output and value
-        self._add_cell_output(
-            runtime,
-            tool_call_event_id,
-            PythonOutput(
-                tool_call_id=tool_call.id,
-                execution_count=execution_count,
-                stdout=result.stdout,
-                stderr=result.stderr,
-                error=error_text,
-                value=self._python_output_value(result),
-                explicit_return=result.explicit_return if result.has_return else False,
-                execution_status=final_status,
-                images=result.images,
-            ),
-        )
-
         logger.debug(
             f"[CODEACT] execute_python complete. "
             f"stdout_len={len(result.stdout)}, "
@@ -2500,7 +2506,17 @@ Standard Python builtins and agent instance (`self`) are available."""
             f"error={result.error is not None}"
         )
 
-        return result
+        # PythonOutput with actual output and value
+        returned = output(
+            stdout=result.stdout,
+            stderr=result.stderr,
+            error=error_text,
+            value=self._python_output_value(result),
+            explicit_return=result.explicit_return if result.has_return else False,
+            execution_status=final_status,
+            images=result.images,
+        )
+        return returned, result
 
     @staticmethod
     def _add_cell_output(
@@ -2528,16 +2544,35 @@ Standard Python builtins and agent instance (`self`) are available."""
         manager.add(output)
 
     @staticmethod
-    def _record_cancelled_cell(
+    def _add_cancelled_cell_output(
         runtime: RuntimeServices,
+        call_tag: str | None,
+        output: PythonOutput,
+        cancel: asyncio.CancelledError,
+    ) -> NoReturn:
+        """Record a cancelled cell's output, then re-raise ``cancel``.
+
+        A failure to store the record (SQLite, serialization) must not replace
+        the cancellation, so it is logged instead.
+        """
+        try:
+            CodeActStrategy._add_cell_output(runtime, call_tag, output)
+        except Exception:
+            logger.exception(
+                "Could not record cancelled cell %s; re-raising the cancel", output.tool_call_id
+            )
+        raise cancel
+
+    @staticmethod
+    def _cancelled_output(
         tool_call_id: str,
         execution_count: int,
         cancel: asyncio.CancelledError,
         metadata: dict[str, Any],
-    ) -> None:
-        """Record a cell interrupted by cancellation so the model can see it.
+    ) -> PythonOutput:
+        """The output of a cell interrupted by cancellation, so the model can see it.
 
-        Appends a ``PythonOutput`` with ``ResultStatus.CANCELLED`` and the
+        A ``PythonOutput`` with ``ResultStatus.CANCELLED`` and the
         stdout/stderr the cell produced before the cancel. ``execute_code``
         appends that partial output to the exception's ``execution_results``
         list; when it is absent (the cancel landed before capture started) the
@@ -2545,31 +2580,25 @@ Standard Python builtins and agent instance (`self`) are available."""
         a cancel is a later fact about the turn, recorded by appending, not by
         rewriting an earlier event (which would also invalidate cached prompt
         prefixes). ``metadata`` is the tag the cell's normal ``PythonOutput``
-        would carry (the prefill tag for a prefill step). ``_execute_code``
-        calls this and re-raises the cancellation.
+        would carry (the prefill tag for a prefill step).
 
         The same exception passes through every enclosing cell of a nested
         call, and each ``execute_code`` frame appends its own result, innermost
-        first. This is called right after this cell's frame unwound, so its
+        first. This is called right after this cell's code unwound, so its
         result is the last entry; it is removed so an enclosing cell takes its
         own. Results left by inner cells that record nothing (other strategies)
         stay earlier in the list and are never mistaken for this cell's output.
         """
         results = getattr(cancel, "execution_results", None)
         partial = results.pop() if results else None
-        cell = _current_cell.get()
-        CodeActStrategy._add_cell_output(
-            runtime,
-            cell[1] if cell is not None else None,
-            PythonOutput(
-                tool_call_id=tool_call_id,
-                execution_count=execution_count,
-                stdout=partial.stdout if partial is not None else "",
-                stderr=partial.stderr if partial is not None else "",
-                execution_status=ResultStatus.CANCELLED,
-                images=partial.images if partial is not None else [],
-                metadata=metadata,
-            ),
+        return PythonOutput(
+            tool_call_id=tool_call_id,
+            execution_count=execution_count,
+            stdout=partial.stdout if partial is not None else "",
+            stderr=partial.stderr if partial is not None else "",
+            execution_status=ResultStatus.CANCELLED,
+            images=partial.images if partial is not None else [],
+            metadata=metadata,
         )
 
     def _handle_return_result(
@@ -3512,14 +3541,12 @@ Standard Python builtins and agent instance (`self`) are available."""
         token = _current_cell.set((runtime.agent, prefill_event_id))
         try:
             result = await self._execute_code(
-                runtime,
-                code,
-                builtins,
-                session,
-                method_name,
-                tool_call_id=prefill_id,
-                output_metadata={"prefill": True, "prefill_type": prefill_type},
+                runtime, code, builtins, session, method_name, tool_call_id=prefill_id
             )
+        except asyncio.CancelledError as cancel:
+            metadata = {"prefill": True, "prefill_type": prefill_type}
+            output = self._cancelled_output(prefill_id, session.execution_count, cancel, metadata)
+            self._add_cancelled_cell_output(runtime, prefill_event_id, output, cancel)
         finally:
             _current_cell.reset(token)
 
@@ -3570,13 +3597,11 @@ Standard Python builtins and agent instance (`self`) are available."""
         session: CodeActSession,
         target_method_name: str,
         tool_call_id: str | None = None,
-        output_metadata: dict[str, Any] | None = None,
     ) -> Any:
         """Execute Python code via the runtime.
 
-        If the cell is cancelled while it runs, the cancel is recorded with
-        ``_record_cancelled_cell`` (tagged with ``output_metadata``) under
-        ``tool_call_id`` and the current execution count, then re-raised.
+        A cancel propagates; the caller records the cancelled cell's output
+        (``_cancelled_output``).
         """
         from nooa.events import ExecutionResult
 
@@ -3634,35 +3659,16 @@ Standard Python builtins and agent instance (`self`) are available."""
         from nooa.runtime.debug_handler import code_exec_context
 
         with code_exec_context(code):
-            try:
-                return await runtime.execute_code(
-                    code,
-                    validate=True,
-                    wrap_in_function=True,
-                    timeout=self.config.cell_timeout,
-                    tool_call_id=tool_call_id,
-                    execution_count=session.execution_count,
-                    restrictions=self.config.restrictions,
-                    **run_kwargs,
-                )
-            except asyncio.CancelledError as cancel:
-                if tool_call_id is not None:
-                    # A failure to store the record (SQLite, serialization) must
-                    # not replace the cancellation, so it is logged instead.
-                    try:
-                        self._record_cancelled_cell(
-                            runtime,
-                            tool_call_id,
-                            session.execution_count,
-                            cancel,
-                            output_metadata or {},
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Could not record cancelled cell %s; re-raising the cancel",
-                            tool_call_id,
-                        )
-                raise
+            return await runtime.execute_code(
+                code,
+                validate=True,
+                wrap_in_function=True,
+                timeout=self.config.cell_timeout,
+                tool_call_id=tool_call_id,
+                execution_count=session.execution_count,
+                restrictions=self.config.restrictions,
+                **run_kwargs,
+            )
 
     def _format_execution_error(
         self,
