@@ -1133,8 +1133,8 @@ class SessionRegistry:
     def _requeue(self, session: Session) -> None:
         """Put back items admitted before the last close that no turn consumed.
 
-        That includes steers no model call saw (on ``user_messages``); a
-        steer a model call saw was marked consumed.
+        That includes steers no prefill cell or agent code took (they are
+        on their own channel); a steer that was taken is marked consumed.
         """
         rows = self.store.load_rows(
             session.id,
@@ -1146,8 +1146,8 @@ class SessionRegistry:
             item_id = str(raw.get("item_id", ""))
             if event_type == "ItemAdmitted":
                 if raw.get("channel") == "steer":
-                    # A steer still buffered when the process stopped: no model
-                    # call saw it, so it comes back as the message it is.
+                    # An older session's steer still buffered when the process
+                    # stopped: no model call saw it, so it comes back as the message it is.
                     admitted[item_id] = {**raw, "channel": "user_messages"}
                 elif raw.get("channel") in _REQUEUED_CHANNELS:
                     admitted[item_id] = raw

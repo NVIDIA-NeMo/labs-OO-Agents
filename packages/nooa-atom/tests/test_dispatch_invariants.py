@@ -189,7 +189,7 @@ async def test_preparation_steer_is_queued_not_stranded(make_session):
     release.set()
     assert await asyncio.wait_for(first, TIMEOUT) == Done(explanation="prepared")
     assert await session.outcome(receipt.item_id) == Done(explanation="prepared")
-    assert session._pending_steers == []
+    assert session._agent.queue_manager.notify_pending() == []
 
 
 async def test_model_swap_attempt_once_retains_old_cleanup_on_cancel(make_session):
@@ -272,8 +272,32 @@ async def test_model_metadata_failure_retains_client_and_prior_pending(make_sess
     assert client.closed and prior.closed
 
 
-@pytest.mark.parametrize("failure", ["consumed", "leftover"])
-async def test_steer_record_failure_retains_buffer_and_fails_relevant_prompt(make_session, failure):
+async def test_steer_admission_failure_raises_and_queues_nothing(make_session):
+    from nooa_atom.session.events import ItemAdmitted
+
+    started, block = agents.fresh_events()
+    session, _ = make_session(cell(agents.BLOCKING_CELL), done("finished"))
+    first = asyncio.ensure_future(session.prompt("first"))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    add = session.handle.events.add
+
+    def fail(event, **kwargs):
+        if isinstance(event, ItemAdmitted):
+            raise OSError("admission record failed")
+        return add(event, **kwargs)
+
+    session.handle.events.add = fail
+    with pytest.raises(OSError, match="admission record failed"):
+        await session.steer("never-admitted")
+    session.handle.events.add = add
+    queues = session._agent.queue_manager
+    assert queues.get_channel("user_messages").snapshot() == []
+    assert queues.notify_pending() == []
+    block.set()
+    assert await asyncio.wait_for(first, TIMEOUT) == Done(explanation="finished")
+
+
+async def test_steer_consumption_record_failure_fails_its_prompt(make_session):
     started, block = agents.fresh_events()
     session, _ = make_session(cell(agents.BLOCKING_CELL), done("finished"))
     first = asyncio.ensure_future(session.prompt("first"))
@@ -281,114 +305,40 @@ async def test_steer_record_failure_retains_buffer_and_fails_relevant_prompt(mak
     receipts = [await session.steer("steer-a"), await session.steer("steer-b")]
     pending = [asyncio.ensure_future(session.outcome(r.item_id)) for r in receipts]
     add = session.handle.events.add
-    from nooa_atom.session.events import ItemAdmitted
 
     def fail(event, **kwargs):
-        if (
-            failure == "consumed"
-            and isinstance(event, ItemConsumed)
-            and event.item_id == receipts[0].item_id
-        ):
-            raise OSError("steer record failed")
-        if (
-            failure == "leftover"
-            and isinstance(event, ItemAdmitted)
-            and event.item_id == receipts[0].item_id
-        ):
+        if isinstance(event, ItemConsumed) and event.item_id == receipts[0].item_id:
             raise OSError("steer record failed")
         return add(event, **kwargs)
 
     session.handle.events.add = fail
-    if failure == "consumed":
-        block.set()  # next model call attempts to flush both steers
-    else:
-        cancelling = asyncio.create_task(session.cancel())  # settling requeues leftovers
-        await asyncio.wait_for(cancelling, TIMEOUT)
-    for outcome in [first, *pending]:
-        with pytest.raises(TurnFailedError):
-            await asyncio.wait_for(outcome, TIMEOUT)
-    assert session._agent.turns.paused
-    assert [item_id for item_id, _, _ in session._pending_steers] == [r.item_id for r in receipts]
-    assert not any(
-        raw["item_id"] in {r.item_id for r in receipts} for _, raw in rows(session, "ItemConsumed")
-    )
-    session.handle.events.add = add
-
-
-async def test_failed_steer_notification_retains_unconsumed_recovery(make_session, monkeypatch):
-    from nooa.events import Notification
-
-    started, block = agents.fresh_events()
-    session, _ = make_session(cell(agents.BLOCKING_CELL), done("finished"))
-    first = asyncio.ensure_future(session.prompt("first"))
-    await asyncio.wait_for(started.wait(), TIMEOUT)
-    receipts = [await session.steer("steer-a"), await session.steer("steer-b")]
-    updates = []
-    session.subscribe(updates.append)
-    add = session._agent.event_manager.add
-
-    def fail(event, **kwargs):
-        if isinstance(event, Notification):
-            raise OSError("notification unavailable")
-        return add(event, **kwargs)
-
-    monkeypatch.setattr(session._agent.event_manager, "add", fail)
-    block.set()
+    block.set()  # the notify prefill cell takes both steers
     with pytest.raises(TurnFailedError):
-        await asyncio.wait_for(first, TIMEOUT)
+        await asyncio.wait_for(pending[0], TIMEOUT)
     assert session._agent.turns.paused
-    ids = [r.item_id for r in receipts]
-    assert [item_id for item_id, _, _ in session._pending_steers] == ids
-    assert not any(raw["item_id"] in ids for _, raw in rows(session, "ItemConsumed"))
-    assert not any(e.kind == "item_consumed" and e.item_id in ids for e in updates)
-    for receipt in receipts:
-        with pytest.raises(TurnFailedError):
-            await session.outcome(receipt.item_id)
-    monkeypatch.setattr(session._agent.event_manager, "add", add)
-    session.resume_dispatch()
-    await agents.until(
-        lambda: all(
-            any(raw["item_id"] == item_id for _, raw in rows(session, "ItemConsumed"))
-            for item_id in ids
-        ),
-        TIMEOUT,
-    )
-    assert session._pending_steers == []
+    consumed = [raw["item_id"] for _, raw in rows(session, "ItemConsumed")]
+    assert receipts[0].item_id not in consumed
+    assert receipts[1].item_id in consumed  # the cell's second get() is recorded as usual
+    session.handle.events.add = add
+    with pytest.raises(TurnFailedError):  # as for a get() in agent code
+        await asyncio.wait_for(first, TIMEOUT)
 
 
-@pytest.mark.parametrize("failure", ["before_delivery", "after_delivery"])
-async def test_failed_steer_notification_replays_on_load(
-    registry, root_options, models, sessions_dir, monkeypatch, failure
+async def test_a_steer_still_queued_at_close_replays_on_load(
+    registry, root_options, models, sessions_dir
 ):
     from nooa_atom.session.registry import SessionRegistry
     from nooa_atom.session.store import SessionStore
 
-    from nooa.events import Notification
-
-    started, block = agents.fresh_events()
+    started, _block = agents.fresh_events()
     models.scripts[None] = [cell(agents.BLOCKING_CELL), done("finished")]
     root = await registry.create(root_options)
     first = asyncio.ensure_future(root.prompt("first"))
     await asyncio.wait_for(started.wait(), TIMEOUT)
     receipt = await root.steer("recover-this-steer")
-    add = root._agent.event_manager.add
-    delivered = []
-    root._agent.event_manager.on("Notification", delivered.append)
-
-    def fail(event, **kwargs):
-        if isinstance(event, Notification):
-            if failure == "after_delivery":
-                add(event, **kwargs)
-            raise OSError("notification delivery ambiguous")
-        return add(event, **kwargs)
-
-    monkeypatch.setattr(root._agent.event_manager, "add", fail)
-    block.set()
-    with pytest.raises(TurnFailedError):
-        await asyncio.wait_for(first, TIMEOUT)
+    await registry.close_all()  # no model call saw it
+    first.cancel()
     assert not any(raw["item_id"] == receipt.item_id for _, raw in rows(root, "ItemConsumed"))
-    assert bool(delivered) == (failure == "after_delivery")
-    await registry.close_all()
     later = agents.ScriptedModels({None: [done("replayed")]})
     fresh = SessionRegistry(SessionStore(sessions_dir), agent_factory=later)
     try:

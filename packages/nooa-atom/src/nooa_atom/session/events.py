@@ -84,8 +84,9 @@ class ItemAdmitted(Metadata):
     ``item_id`` identifies the item for its whole life (receipt, consumed,
     withdrawn, re-queued). ``item_type`` is ``module:qualname`` of the
     item's class so a re-queued pydantic item comes back typed. A steer is
-    admitted on channel ``"steer"``; if no model call sees it, it is
-    admitted again on ``user_messages`` with the same ``item_id``.
+    admitted on its own channel, like any item. Sessions stored before
+    ``notify`` cells admitted a steer on channel ``"steer"`` and, if no
+    model call saw it, again on ``user_messages`` with the same ``item_id``.
     """
 
     _role: ClassVar[Role] = Role.METADATA

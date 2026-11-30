@@ -29,6 +29,7 @@ from nooa_atom.session.session import (
     TurnFailedError,
 )
 from nooa_atom.session.store import SessionStore
+from pydantic import BaseModel
 
 from nooa.context_blocks.roles import Role
 from nooa.events import Notification, PythonOutput, ResultStatus
@@ -273,6 +274,23 @@ async def test_idle_cancel_while_waiting_closes_the_prompt_without_an_event(make
     assert await session.cancel() is False
 
 
+def _admission_tag(session, item_id):
+    [admitted] = [
+        e
+        for e in session.handle.events.values()
+        if e.event_type == "ItemAdmitted" and e.item_id == item_id
+    ]
+    return admitted.tag
+
+
+def _notify_cells(session):
+    return [
+        e
+        for e in session._agent.event_manager.values()
+        if e.event_type == "ToolCallEvent" and (e.metadata or {}).get("prefill_type") == "notify"
+    ]
+
+
 async def test_steer_during_a_turn_reaches_the_next_model_call(make_session):
     started, block = agents.fresh_events()
     session, llm = make_session(cell(agents.BLOCKING_CELL), done("steered"))
@@ -280,57 +298,152 @@ async def test_steer_during_a_turn_reaches_the_next_model_call(make_session):
     await asyncio.wait_for(started.wait(), TIMEOUT)
 
     receipt = await session.steer("STEER-focus-on-tests")
-    assert (receipt.channel, receipt.delivered) == ("steer", "steered")
+    assert (receipt.channel, receipt.delivered) == ("user_messages", "steered")
+    # On its queue at once: counted as unread, visible to qsize().
+    queue = session._agent.queue_manager.get_channel("user_messages")
+    assert queue.snapshot() == ["STEER-focus-on-tests"]
+    assert "user_messages: 1" in session._agent.queue_manager.status()
     block.set()
     assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="steered")
 
     assert len(llm.calls) == 2
     assert "STEER-focus-on-tests" not in str(llm.calls[0].messages)
     assert "STEER-focus-on-tests" in str(llm.calls[1].messages)
-    [note] = [e for e in session._agent.event_manager.values() if isinstance(e, Notification)]
-    assert note.value == {"user_messages": ["STEER-focus-on-tests"]}
-    assert session._agent.events[note.tag].value == note.value
+    assert queue.snapshot() == []
+    assert not [e for e in session._agent.event_manager.values() if isinstance(e, Notification)]
+    name = f"user_message_{_admission_tag(session, receipt.item_id)}"
+    [prefill] = _notify_cells(session)
+    assert prefill.arguments["code"] == (f"{name} = await self.user_messages.get()\npprint({name})")
+    assert [raw["item_id"] for _, raw in _rows(session, "ItemConsumed")][-1] == receipt.item_id
     user_lines = [e.content for e in session.transcript() if e.role == "user"]
     assert user_lines == ["write the parser", "STEER-focus-on-tests"]
 
 
-STEER_EVENT = (
-    '<sys tag="{tag}">\n'
-    "Notification(source='New message on user_messages from the user while you were working.', "
-    "description='Sent during this turn. The value has the form of the notification argument "
-    'of handle(); reach it as self.events["N"].value, where N is the tag of this event.\', '
-    "value={{'user_messages': ['STEER-focus-on-tests']}})\n"
-    "</sys>"
-)
-
-
-async def test_a_steer_is_shown_to_the_model_like_a_turn_input(make_session):
+async def test_a_steer_is_shown_to_the_model_as_a_prefill_cell(make_session):
     started, block = agents.fresh_events()
     session, llm = make_session(cell(agents.BLOCKING_CELL), done("steered"))
     pending = asyncio.ensure_future(session.prompt("write the parser"))
     await asyncio.wait_for(started.wait(), TIMEOUT)
-    await session.steer("STEER-focus-on-tests")
+    receipt = await session.steer("STEER-focus-on-tests")
     block.set()
     await asyncio.wait_for(pending, TIMEOUT)
 
-    [note] = [e for e in session._agent.event_manager.values() if isinstance(e, Notification)]
-    rendered = [m["content"] for m in llm.calls[1].messages if "STEER-focus-on-tests" in str(m)]
-    assert rendered == [STEER_EVENT.format(tag=note.tag)]
+    name = f"user_message_{_admission_tag(session, receipt.item_id)}"
+    call, result = llm.calls[1].messages[-2:]
+    [tool_call] = call["tool_calls"]
+    assert json.loads(tool_call["function"]["arguments"]) == {
+        "code": f"{name} = await self.user_messages.get()\npprint({name})"
+    }
+    # The cell's output is its tool result (#689), and nothing else shows the steer.
+    assert result["role"] == "tool" and result["tool_call_id"] == tool_call["id"]
+    assert "stdout=''''STEER-focus-on-tests'\n''')" in result["content"]
+    assert str(llm.calls[1].messages).count("STEER-focus-on-tests") == 1
+    assert "Notification(" not in str(llm.calls[1].messages)
 
 
-@pytest.mark.parametrize(
-    ("source", "sender"),
-    [
-        ("user", "the user"),
-        ("acp", "the user"),
-        ("parent:reviewer", "your parent agent reviewer"),
-        ("host", "host"),
-    ],
-)
-def test_a_steer_notification_names_its_channel_and_sender(source, sender):
-    assert session_module._steer_source(source) == (
-        f"New message on user_messages from {sender} while you were working."
+async def test_a_steer_taken_by_agent_code_gets_no_prefill_cell(make_session):
+    started, block = agents.fresh_events()
+    session, llm = make_session(
+        cell(agents.BLOCKING_CELL + "extra = await self.user_messages.get()\nprint('took', extra)"),
+        done("took it"),
     )
+    pending = asyncio.ensure_future(session.prompt("start"))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    receipt = await session.steer("STEER-taken")
+    block.set()
+    assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="took it")
+
+    assert not _notify_cells(session)
+    assert session._agent.queue_manager.notify_pending() == []
+    assert "took STEER-taken" in str(llm.calls[1].messages)
+    assert str(llm.calls[1].messages).count("STEER-taken") == 1
+    assert await session.outcome(receipt.item_id) == Done(explanation="took it")
+
+
+async def test_two_steers_are_taken_in_order_by_one_cell(make_session):
+    started, block = agents.fresh_events()
+    session, llm = make_session(cell(agents.BLOCKING_CELL), done("both"), done("later"))
+    pending = asyncio.ensure_future(session.prompt("start"))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    later = await session.submit("LATER-queued")
+    first = await session.steer("STEER-one")
+    second = await session.steer("STEER-two")
+    queue = session._agent.queue_manager.get_channel("user_messages")
+    assert queue.snapshot() == ["STEER-one", "STEER-two", "LATER-queued"]
+    block.set()
+    assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="both")
+
+    one, two = (f"user_message_{_admission_tag(session, r.item_id)}" for r in (first, second))
+    [prefill] = _notify_cells(session)
+    assert prefill.arguments["code"] == (
+        f"{one} = await self.user_messages.get()\npprint({one})\n"
+        f"{two} = await self.user_messages.get()\npprint({two})"
+    )
+    rendered = str(llm.calls[1].messages)
+    assert rendered.index("STEER-one") < rendered.index("STEER-two")
+    assert "LATER-queued" not in rendered  # a queued item waits for its own turn
+    assert later.delivered == "queued"
+    assert await asyncio.wait_for(session.outcome(later.item_id), TIMEOUT) == Done(
+        explanation="later"
+    )
+
+
+class Order(BaseModel):
+    order_id: int
+    item: str
+
+
+async def test_a_typed_steer_on_another_queue(make_session):
+    started, block = agents.fresh_events()
+    session, llm = make_session(cell(agents.BLOCKING_CELL), done("ordered"))
+    orders = session._agent.queue_manager.queue("orders")
+    session._agent.orders = orders.reader
+    pending = asyncio.ensure_future(session.prompt("start"))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    receipt = await session.steer(Order(order_id=97, item="bolts"), channel="orders")
+    assert (receipt.channel, receipt.delivered) == ("orders", "steered")
+    assert orders.qsize() == 1
+    block.set()
+    assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="ordered")
+
+    name = f"order_{_admission_tag(session, receipt.item_id)}"
+    [prefill] = _notify_cells(session)
+    assert prefill.arguments["code"] == f"{name} = await self.orders.get()\npprint({name})"
+    assert "Order(order_id=97, item=" in str(llm.calls[1].messages)
+    assert orders.qsize() == 0
+
+
+async def test_a_stored_notification_still_loads_and_renders(make_session, sessions_dir):
+    from atom_test_agents import ScriptedModels
+    from nooa_atom.session.registry import SessionRegistry
+
+    started, block = agents.fresh_events()
+    session, _ = make_session(cell(agents.BLOCKING_CELL), done("first"))
+    pending = asyncio.ensure_future(session.prompt("start"))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    # What a steer wrote before notify cells: a Notification during the turn.
+    session._agent.event_manager.add(
+        Notification(
+            source="New message on user_messages from the user while you were working.",
+            description="Sent during this turn.",
+            value={"user_messages": ["OLD-STEER"]},
+        )
+    )
+    block.set()
+    assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="first")
+    await session.close()
+
+    later = ScriptedModels({None: [done("second")]})
+    fresh = SessionRegistry(SessionStore(sessions_dir), agent_factory=later)
+    try:
+        loaded = await fresh.load(session.id)
+        [note] = [e for e in loaded._agent.event_manager.values() if isinstance(e, Notification)]
+        assert note.value == {"user_messages": ["OLD-STEER"]}
+        # The model-facing text of the event; a later turn's history shows it this way.
+        assert repr(note).startswith("Notification(source='New message on user_messages")
+        assert await asyncio.wait_for(loaded.prompt("again"), TIMEOUT) == Done(explanation="second")
+    finally:
+        await fresh.close_all()
 
 
 async def test_steer_after_the_last_model_call_becomes_the_next_message(make_session):
@@ -354,10 +467,11 @@ async def test_steer_after_the_last_model_call_becomes_the_next_message(make_ses
     assert "STEER-late" not in str(llm.calls[0].messages)
     assert str(llm.calls[1].messages).count("STEER-late") == 1
     assert not [e for e in session._agent.event_manager.values() if isinstance(e, Notification)]
+    assert not _notify_cells(session)  # no model call came: the next turn took it
     admitted = [
         raw for _, raw in _rows(session, "ItemAdmitted") if raw["item_id"] == receipt.item_id
     ]
-    assert [raw["channel"] for raw in admitted] == ["steer", "user_messages"]
+    assert [raw["channel"] for raw in admitted] == ["user_messages"]
     assert [e.content for e in session.transcript() if e.role == "user"] == ["start", "STEER-late"]
 
 
@@ -385,11 +499,7 @@ async def test_a_steer_left_by_a_cancel_is_admitted_after_the_cancel(make_sessio
         for event_type, raw in _rows(session, "TurnCancelled", "ItemAdmitted")
         if event_type == "TurnCancelled" or raw["item_id"] == receipt.item_id
     ]
-    assert order == [
-        ("ItemAdmitted", "steer"),
-        ("TurnCancelled", None),
-        ("ItemAdmitted", "user_messages"),
-    ]
+    assert order == [("ItemAdmitted", "user_messages"), ("TurnCancelled", None)]
     assert "STEER-then-stop" in str(llm.calls[1].messages)
 
 
@@ -495,7 +605,7 @@ async def test_a_loop_with_no_channels_left_closes_the_session(make_session):
         await session.submit("late")
 
 
-async def test_withdraw_a_steer_that_became_a_message(make_session):
+async def test_withdraw_a_steer_left_queued_after_its_turn(make_session):
     session, _ = make_session(start=False)
     turns = session._agent.turns
     turns._turn = asyncio.ensure_future(asyncio.sleep(10))  # a turn is running
@@ -510,7 +620,7 @@ async def test_withdraw_a_steer_that_became_a_message(make_session):
         turns._settled.set()
         session.info.status = "idle"
     pending = asyncio.ensure_future(session.outcome(receipt.item_id))
-    session._admit_leftover_steers()  # the turn settled before any model call saw it
+    # The turn settled before any model call saw it: it is still queued.
     channel = session._agent.queue_manager.get_channel("user_messages")
     assert channel.snapshot() == ["TOO-LATE"]
     assert session.withdraw(receipt) is True

@@ -569,8 +569,9 @@ class AtomACPAgent:
     async def _inject(self, params: dict[str, Any]) -> dict[str, Any]:
         """``_nooa/session/inject``: ``{sessionId, mode: "queue"|"steer", prompt|text}``.
 
-        ``queue`` submits the message; ``steer`` hands it to the running
-        turn's next model call (queued when there is none). Answers
+        ``queue`` submits the message; ``steer`` puts it on the running
+        turn's queue as a ``notify`` item that a prefill cell shows before the
+        turn's next model call (a plain submit when no turn runs). Answers
         ``{messageId, delivered: "queued"|"steered"}`` at once. An injected
         message is not a prompt request: Stop leaves it queued.
         """

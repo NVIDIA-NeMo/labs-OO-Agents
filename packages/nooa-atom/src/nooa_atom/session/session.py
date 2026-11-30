@@ -24,7 +24,6 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from nooa.context_blocks.roles import Role
-from nooa.events import Notification
 from nooa.interactive import (
     AgentMessage,
     Done,
@@ -178,7 +177,6 @@ class _CleanupErrors:
             "closing the pending model client",
             "waiting for the checkpoint",
             "unsubscribing from agent events",
-            "unsubscribing the steer flush",
             "stopping the agent's jobs",
             "closing the agent",
             "unsubscribing from its queues",
@@ -328,11 +326,9 @@ class Session:
         self._closed = False
         self._before_close = before_close
         self._loop_context_hooks: list[Callable[[], object]] = []
-        self._pending_steers: list[tuple[str, str, str]] = []  # (item_id, text, source)
         self._snapshot_digest: str | None = None
         self._checkpoint_task: asyncio.Task[None] | None = None
         self._unsubscribe_agent = agent.event_manager.on("*", self._on_agent_event)
-        self._unsubscribe_steers = agent.event_manager.on("BeforeTurn", self._flush_steers)
         # The agent's queue channels publish every item they hand to a consumer
         # (the loop's race and drain, agent get()) and every item they drop
         # unconsumed (flush, clear, channel removed).
@@ -472,7 +468,6 @@ class Session:
             await self._close_step("closing the pending model client", lambda: _aclose(pending[1]))
         await self._close_step("waiting for the checkpoint", self.wait_for_checkpoint)
         await self._close_step("unsubscribing from agent events", self._unsubscribe_agent)
-        await self._close_step("unsubscribing the steer flush", self._unsubscribe_steers)
         await self._close_step("stopping the agent's jobs", self._agent.queue_manager.shutdown)
         await self._close_step("closing the agent", self._agent.aclose)
         for unsubscribe in self._unsubscribe_items:
@@ -564,7 +559,6 @@ class Session:
         observe updates for retries. Crash replay remains never-consumed only.
         """
         self._ensure_open()
-        self._admit_leftover_steers()  # repaired ledger: explicit buffered-steer retry
         self._recording_error = None
         self._agent.turns.resume()
 
@@ -575,81 +569,29 @@ class Session:
         self._ensure_external_admission()
         return self.admit(item, channel=channel, source=source)
 
-    async def steer(self, text: str, *, source: str = "user") -> Receipt:
-        """Give the running turn extra text; while idle this is ``submit(text)``.
+    async def steer(
+        self, item: Any, *, channel: str = "user_messages", source: str = "user"
+    ) -> Receipt:
+        """Give the running turn an input now; while idle this is ``submit(item)``.
 
-        During a turn the text waits in a buffer that is flushed into a
-        ``Notification`` right before the turn's next model call, so the
-        model reads it in order with its own cell output. The event has the
-        shape of a turn's input: its ``value`` is ``{"user_messages":
-        [text]}``, its ``source`` names the channel and the sender, and its
-        ``description`` says how to reach the items. If no model call comes (the turn was already
-        finishing), the text is admitted on ``user_messages`` when the turn
-        settles, with the same ``item_id``, and the next turn handles it.
-        A steer is never lost.
+        During a turn the item goes on ``channel`` at once as a ``notify``
+        item: "Unread" counts it and agent code can take it with ``get()``.
+        Before the turn's next model call the runtime takes it with a
+        prefill cell that binds it to a variable named by the channel and
+        the tag of its ``ItemAdmitted`` record (``user_message_12``) and
+        prints it, so the model reads it in order with its own cell output.
+        If agent code took it first, no cell shows it again. If no model
+        call comes (the turn was already finishing), it stays queued and
+        the next turn takes it. A steer is never lost.
         """
         self._ensure_external_admission()
         if not self._agent.turns.running or self.info.status != "running":
-            return self.admit(text, channel="user_messages", source=source)
-        event = ItemAdmitted(
-            channel="steer", item_json=item_to_json(text), item_type=type_name(text), source=source
-        )
-        event.item_id = str(event.id)
-        self.handle.events.add(event)
-        self._pending_steers.append((event.item_id, text, source))
-        self._emit(
-            ItemAdmittedUpdate(
-                session_id=self.id,
-                channel="steer",
-                item_id=event.item_id,
-                source=source,
-                preview=_preview(text),
-                text=text,
-            )
-        )
-        return Receipt(
-            session_id=self.id, channel="steer", item_id=event.item_id, delivered="steered"
-        )
-
-    def _flush_steers(self, _event: Any) -> None:
-        """``BeforeTurn`` handler: hand buffered steers to the coming model call."""
-        if not self._pending_steers or not self._agent.turns.running:
-            return
-        while self._pending_steers:
-            item_id, text, source = self._pending_steers[0]
-            try:
-                # Ordinary event add may fail before storage/delivery. Retain
-                # the admission until it succeeds; failure after observer delivery
-                # is ambiguous and can replay, not silently lose the instruction.
-                self._agent.event_manager.add(
-                    Notification(
-                        source=_steer_source(source),
-                        description=_STEER_HINT,
-                        value={"user_messages": [text]},
-                    )
-                )
-                self.handle.events.add(ItemConsumed(item_id=item_id))
-                self._consumed.append(item_id)
-                self._user_items.add(item_id)
-                self._pending_steers.pop(0)
-                self._emit(ItemConsumedUpdate(session_id=self.id, channel="steer", item_id=item_id))
-            except (Exception, asyncio.CancelledError) as exc:
-                self._record_failure(exc, [item_id])
-                return
-
-    def _admit_leftover_steers(self) -> None:
-        """Transfer one at a time; a write failure retains remaining ownership."""
-        while self._pending_steers:
-            item_id, text, source = self._pending_steers[0]
-            self._admit(
-                text, channel="user_messages", source=source, item_id=item_id, internal=True
-            )
-            self._pending_steers.pop(0)
+            return self.admit(item, channel=channel, source=source)
+        receipt = self._admit(item, channel=channel, source=source, notify=True)
+        return receipt.model_copy(update={"delivered": "steered"})
 
     def has_queued_input(self) -> bool:
-        """Whether an item waits on one of the agent's queue channels or as a steer."""
-        if self._pending_steers:
-            return True
+        """Whether an item waits on one of the agent's queue channels."""
         return any(
             channel.mode == "queue" and channel.qsize() > 0
             for channel in self._agent.queue_manager.channels().values()
@@ -658,20 +600,14 @@ class Session:
     def withdraw(self, receipt: Receipt) -> bool:
         """Take back an item nothing has consumed yet; return whether it was withdrawn.
 
-        Works for queued items and for steers still in the buffer. Writes
+        Works for queued items, steers included. Writes
         ``ItemWithdrawn`` so a later load does not re-queue it; a
         ``prompt()`` waiting on it raises ``ItemWithdrawnError``.
         """
         if self._closed:
             return False
         item_id = receipt.item_id
-        steer = next((s for s in self._pending_steers if s[0] == item_id), None)
-        # A steer no model call saw was admitted again on user_messages
-        # with the same id: look for it there too.
-        channels = [receipt.channel] + (["user_messages"] if receipt.channel == "steer" else [])
-        if steer is not None:
-            self._pending_steers.remove(steer)
-        elif not any(self._remove_queued(name, item_id) for name in channels):
+        if not self._remove_queued(receipt.channel, item_id):
             return False
         self.handle.events.add(ItemWithdrawn(item_id=item_id))
         self._resolve(item_id, ItemWithdrawnError(f"Item {item_id!r} was withdrawn"))
@@ -733,7 +669,6 @@ class Session:
         return (
             item_id in self._consumed
             or item_id in self._waiting
-            or any(known == item_id for known, _, _ in self._pending_steers)
             or any(known == item_id for entries in self._ids.values() for _, known in entries)
         )
 
@@ -746,12 +681,15 @@ class Session:
         item_id: str | None = None,
         internal: bool = False,
         record: bool = True,
+        notify: bool = False,
     ) -> Receipt:
         """Record the item, then put it. Synchronous so sync listeners can admit.
 
-        ``internal`` admissions (steer leftovers) are allowed while the
-        session is closing, so they are recorded and re-queued on a later load.
+        ``internal`` admissions are allowed while the session is closing, so
+        they are recorded and re-queued on a later load.
         ``record=False`` puts an item that is already recorded (a re-queue).
+        ``notify=True`` (a steer) puts it as a ``notify`` item named by the
+        channel and the tag of its ``ItemAdmitted`` record (``user_message_12``).
         """
         if self._closed or (self._closing and not internal):
             raise SessionClosedError(f"Session {self.id!r} is closed")
@@ -765,12 +703,13 @@ class Session:
             source=source,
         )
         event.item_id = item_id or str(event.id)
+        tag = None
         if record:
-            self.handle.events.add(event)
+            tag = self.handle.events.add(event)
             if channel == "user_messages":
                 self.info.turn_count += 1  # as the store counts it
         self._ids.setdefault(channel, deque()).append((item, event.item_id))
-        target.put(item)
+        target.put(item, notify=_notify_name(channel, tag) if notify and tag else None)
         self._emit(
             ItemAdmittedUpdate(
                 session_id=self.id,
@@ -790,7 +729,7 @@ class Session:
         self._agent.turns.dispatch_error = exc
         self._agent.turns.pause()
         error = TurnFailedError(f"consumption recording failed: {type(exc).__name__}: {exc}", exc)
-        for item_id in [*item_ids, *(identity for identity, _, _ in self._pending_steers)]:
+        for item_id in item_ids:
             self._resolve(item_id, error)
 
     def _on_consumed(self, channel: str, item: Any) -> None:
@@ -931,12 +870,10 @@ class Session:
 
     def _fail_turn(self, exc: BaseException) -> None:
         """Settle a turn whose own settling failed: its prompts get ``TurnFailedError``."""
-        owed = self._waiting + self._consumed + [item_id for item_id, _, _ in self._pending_steers]
+        owed = self._waiting + self._consumed
         self._waiting, self._consumed = [], []
         self._user_items.clear()
         self._replied = False
-        if self._pending_steers:
-            self._record_failure(exc, owed)
         error = TurnFailedError(f"{type(exc).__name__}: {exc}", exc)
         for item_id in owed:
             self._resolve(item_id, error)
@@ -1004,9 +941,6 @@ class Session:
             outcome = event.result
         self._send_result_message(outcome)
         consumed = list(self._consumed)
-        if self._recording_error is None:
-            self._admit_leftover_steers()
-        # A failed steer delivery retains its buffer/ledger ownership for recovery.
         usage = _usage_delta(self._usage_before, self.info.usage)
         data, result_type = _outcome_data(outcome, kind)
         if kind == "need_input":
@@ -1130,7 +1064,6 @@ class Session:
     def _resolve_all(self, outcome: Outcome) -> None:
         pending = set(self._futures) | set(self._waiting) | set(self._consumed)
         pending.update(item_id for entries in self._ids.values() for _, item_id in entries)
-        pending.update(item_id for item_id, _, _ in self._pending_steers)
         self._waiting = []
         for item_id in pending:
             self._resolve(item_id, outcome)
@@ -1467,25 +1400,14 @@ class Session:
         return entries if limit is None else entries[-limit:]
 
 
-_STEER_HINT = (
-    "Sent during this turn. The value has the form of the notification argument of "
-    'handle(); reach it as self.events["N"].value, where N is the tag of this event.'
-)
-"""The ``Notification.description`` of a steer: when it came and how to reach it."""
+def _notify_name(channel: str, tag: str) -> str:
+    """The variable a steered item is bound to: ``user_message_12``, ``order_97``.
 
-_PERSON_SOURCES = ("user", "acp")
-"""Item sources that are the person: ``acp`` is a person typing in an ACP client."""
-
-
-def _steer_source(source: str) -> str:
-    """The ``Notification.source`` sentence for a steer: its channel and who sent it."""
-    if source in _PERSON_SOURCES:
-        sender = "the user"
-    elif source.startswith("parent:"):
-        sender = "your parent agent " + source.removeprefix("parent:")
-    else:
-        sender = source
-    return f"New message on user_messages from {sender} while you were working."
+    The channel's name in the singular (a trailing ``s`` dropped), then the
+    tag of the item's ``ItemAdmitted`` record, unique within the session.
+    """
+    stem = channel[:-1] if channel.endswith("s") and not channel.endswith("ss") else channel
+    return f"{stem}_{tag}"
 
 
 def _outcome_data(outcome: Any, kind: OutcomeKind) -> tuple[dict[str, Any], str | None]:

@@ -749,9 +749,9 @@ class SessionStore:
     def load_transcript(self, session_id: str) -> list[TranscriptEntry]:
         """What a person would see: their messages, replies, questions and cancels.
 
-        User messages are the items admitted on ``user_messages`` (and
-        steers), each shown once even when a steer was admitted again as a
-        message. Questions come from turns that ended with ``NeedInput``.
+        User messages are the items admitted on ``user_messages`` (and, in
+        older sessions, on ``steer``), each shown once even when an old steer
+        was admitted again as a message. Questions come from turns that ended with ``NeedInput``.
         A ``note`` says a load could not restore the saved agent state.
         """
         rows = self.load_rows(session_id, _TRANSCRIPT_EVENT_TYPES | _START_EVENT_TYPES)

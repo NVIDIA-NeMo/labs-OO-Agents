@@ -1252,6 +1252,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                 parent_generation_id,
                 turn_number,
             ) as turn_state:
+                # Inputs sent in ``notify`` mode during the turn: a prefill
+                # cell takes them off their queues before the model call.
+                await self._run_notify_prefill(runtime, call, builtins, session)
+
                 # Use "auto" for tool_choice - "required" can cause 500 errors
                 # on some models (e.g., Nemotron) when there's conversation events
                 tool_choice = "auto"
@@ -3499,6 +3503,48 @@ Standard Python builtins and agent instance (`self`) are available."""
                 call.method_name,
                 prefill_type="pre_ellipsis",
             )
+
+    async def _run_notify_prefill(
+        self,
+        runtime: RuntimeServices,
+        call: "CurrentCall",
+        builtins: dict[str, Any],
+        session: CodeActSession,
+    ) -> None:
+        """Show the queued ``notify`` items in one runtime-written cell.
+
+        The cell takes each item with a real ``get()`` and prints it, one
+        variable per item, in arrival order (``QueueManager.notify_pending``)::
+
+            user_message_12 = await self.user_messages.get()
+            pprint(user_message_12)
+
+        Nothing is written when no ``notify`` item waits, for example
+        because agent code already took it. It is recorded like the other
+        prefill cells (``_execute_prefill_step``).
+        """
+        queue_manager = getattr(runtime.agent, "queue_manager", None)
+        pending = queue_manager.notify_pending() if queue_manager is not None else []
+        if not pending:
+            return
+        code = "\n".join(
+            f"{item.name} = await self.{item.channel}.get()\npprint({item.name})"
+            for item in pending
+        )
+        try:
+            await self._execute_prefill_step(
+                runtime,
+                code,
+                {**builtins, "_call": call},
+                session,
+                call.method_name,
+                prefill_type="notify",
+            )
+        except ReasoningReplayError:
+            raise
+        except Exception as e:
+            logger.warning(f"[CODEACT] Notify prefill error (continuing): {e}")
+            runtime.event_manager.add(Error(content=f"Notify prefill error: {e}"))
 
     async def _execute_prefill_step(
         self,

@@ -371,7 +371,7 @@ class ACPEventBridge:
         self._mirrors: dict[str, list[Callable[[], None]]] = {}
         # Keep the association through send failure until the request forgets it.
         self._client_inputs: dict[str, _ClientInput] = {}
-        # Live admission dedup, including a steer's same-ID queued fallback.
+        # Live admission dedup (a steer and a queued message alike).
         # Replay deliberately goes through publish(), not this set.
         self._echoed_items: set[str] = set()
         # Recently taken item ids, for a steer registered after its item was taken.

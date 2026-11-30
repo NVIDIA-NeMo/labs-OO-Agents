@@ -43,8 +43,8 @@ class Receipt(BaseModel):
     """Returned by ``submit()``, ``steer()`` and ``ChildRef.send()``: where an item went and its id.
 
     ``delivered`` is ``queued`` when the item waits on a channel for a
-    turn, ``steered`` when it was handed to the running turn's next model
-    call.
+    turn, ``steered`` when it went on its queue for the running turn,
+    whose next model call is shown it by a prefill cell.
     """
 
     session_id: str
