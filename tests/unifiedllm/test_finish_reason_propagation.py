@@ -26,6 +26,7 @@ from nooa.unifiedllm import (
     FakeLLMClient,
     LLMResponse,
     ResponsesClient,
+    RetryConfig,
     create_tool_from_callable,
 )
 from nooa.unifiedllm.unifiedllm import (
@@ -262,6 +263,40 @@ class TestCompletionClientPropagation:
             out = client.call([{"role": "user", "content": "Hi"}], output_model=_Answer)
         assert out.refused
         assert out.parsed is None
+
+    @pytest.fixture
+    def empty_retry_client(self):
+        return CompletionClient(
+            model="test-model",
+            retry_config=RetryConfig(max_retries=2, base_delay=0, retry_on_empty_content=True),
+        )
+
+    def test_reasoning_only_refusal_is_not_retried_as_empty_content(self, empty_retry_client):
+        resp = make_mock_response(content="", reasoning="thinking", finish_reason="content_filter")
+        with patch("litellm.completion", return_value=resp) as mock_completion:
+            out = empty_retry_client.call([{"role": "user", "content": "Hi"}])
+        assert out.refused
+        assert mock_completion.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_async_reasoning_only_refusal_is_not_retried_as_empty_content(
+        self, empty_retry_client
+    ):
+        resp = make_mock_response(content="", reasoning="thinking", finish_reason="content_filter")
+        with patch(
+            "litellm.acompletion", new_callable=AsyncMock, return_value=resp
+        ) as mock_acompletion:
+            out = await empty_retry_client.acall([{"role": "user", "content": "Hi"}])
+        assert out.refused
+        assert mock_acompletion.call_count == 1
+
+    def test_reasoning_only_stop_is_still_retried_as_empty_content(self, empty_retry_client):
+        empty = make_mock_response(content="", reasoning="thinking", finish_reason="stop")
+        done = make_mock_response(content="done", finish_reason="stop")
+        with patch("litellm.completion", side_effect=[empty, done]) as mock_completion:
+            out = empty_retry_client.call([{"role": "user", "content": "Hi"}])
+        assert out.content == "done"
+        assert mock_completion.call_count == 2
 
     def test_content_filter_with_output_model_is_returned_unparsed(self, client):
         resp = make_mock_response(content="", finish_reason="content_filter")

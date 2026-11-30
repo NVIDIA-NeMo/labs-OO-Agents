@@ -2760,8 +2760,14 @@ class CompletionClient(UnifiedLLM):
             reasoning, _ = _extract_reasoning_and_usage(raw_response)
             text_content = raw_response.choices[0].message.content or ""  # type: ignore[union-attr]
 
-            # Raise EmptyContentError to trigger retry if configured
-            if not text_content and reasoning and retry_on_empty:
+            # Raise EmptyContentError to trigger retry if configured. A refusal
+            # is not retried: resending it is refused again.
+            if (
+                not text_content
+                and reasoning
+                and retry_on_empty
+                and _raw_completion_finish_reason(raw_response) not in REFUSAL_FINISH_REASONS
+            ):
                 raise EmptyContentError(reasoning)
 
             return raw_response
@@ -2888,8 +2894,14 @@ class CompletionClient(UnifiedLLM):
             reasoning, _ = _extract_reasoning_and_usage(raw_response)
             text_content = raw_response.choices[0].message.content or ""  # type: ignore[union-attr]
 
-            # Raise EmptyContentError to trigger retry if configured
-            if not text_content and reasoning and retry_on_empty:
+            # Raise EmptyContentError to trigger retry if configured. A refusal
+            # is not retried: resending it is refused again.
+            if (
+                not text_content
+                and reasoning
+                and retry_on_empty
+                and _raw_completion_finish_reason(raw_response) not in REFUSAL_FINISH_REASONS
+            ):
                 raise EmptyContentError(reasoning)
 
             return raw_response
