@@ -51,25 +51,23 @@ def _registry(tmp_path, body):
     reload_registry(path)
 
 
-@pytest.mark.parametrize("adapter", [None, "litellm"])
-def test_loads_public_llm(tmp_path, adapter):
-    line = f"adapter: {adapter}" if adapter else ""
+def test_loads_public_llm(tmp_path):
     _registry(
         tmp_path,
-        f"""
+        """
         models:
           chat:
             model_name: openai/chat-model
             api_base: https://gw.example.com/v1
             api_key: test
             media_inputs: []
-            {line}
+            adapter: litellm
           resp:
             model_name: openai/resp-model
             client_type: responses
             api_key: test
             media_inputs: []
-            {line}
+            adapter: litellm
         """,
     )
     chat = load_llm("chat", temperature=0.1)
@@ -102,8 +100,19 @@ def test_unknown_adapter_is_rejected(tmp_path):
         load_llm("odd")
 
 
-def test_plain_model_name_passes_through():
-    client = load_llm("openai/gpt-4o-mini", api_key="test")
+@pytest.mark.parametrize("config", [{}, {"adapter": None}, {"adapter": ""}, {"direct": True}])
+def test_missing_adapter_is_rejected_for_alias_and_supplied_config(config):
+    registry.MODELS["alias"] = config
+    with pytest.raises(ValueError, match="requires an explicit adapter.*adapter: litellm"):
+        load_llm("alias")
+    with pytest.raises(ValueError, match="requires an explicit adapter"):
+        registry.load_llm_from_config("alias", config)
+
+
+def test_plain_model_name_requires_an_explicit_adapter():
+    with pytest.raises(ValueError, match="requires an explicit adapter"):
+        load_llm("openai/gpt-4o-mini", api_key="test")
+    client = load_llm("openai/gpt-4o-mini", api_key="test", adapter="litellm")
     assert type(client) is LLM and client.adapter._client.model == "openai/gpt-4o-mini"
     client.close()
 
@@ -147,6 +156,7 @@ MESSAGES = [{"role": "system", "content": "instructions"}, {"role": "user", "con
 
 def _entry(tmp_path, family, **defaults):
     config = {
+        "adapter": "litellm",
         "model_name": "openai/gpt-4o-mini",
         "client_type": family,
         "api_base": "https://endpoint.test/v1",

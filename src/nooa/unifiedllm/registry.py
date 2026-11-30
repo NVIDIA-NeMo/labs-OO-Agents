@@ -403,13 +403,14 @@ def get_llm_client(name: str, *, client_type: str | None = None, **overrides) ->
     return cast("UnifiedLLM", client)
 
 
-# Adapters a registry entry may name with ``adapter:``. Omitted means litellm.
+# Adapters supported by the public loader.
 SUPPORTED_ADAPTERS = ("litellm", "openai-chat", "openai-responses", "anthropic-messages")
 
 
 def load_llm(name, *, require=None, on_unsupported_media="note", **overrides):
     """Load a public LLM with immutable settings, without provider I/O.
 
+    A new route requires an adapter in its entry or an explicit adapter keyword.
     Sampling, reasoning_level, max_output_tokens and timeout belong here, not
     on LLMRequest. Omitted settings inherit registry defaults; explicit None
     clears them. Explicit same-route loads share leased pools, facts and EMA.
@@ -472,25 +473,30 @@ def _load_llm_entry(name, config, require, on_unsupported_media, overrides):
     from .adapters._loader import _load_public
 
     overrides = {key: value for key, value in overrides.items() if value is not _UNSET}
-    explicit_adapter = overrides.pop("adapter", None)
-    adapter = explicit_adapter or config.get("adapter") or "litellm"
+    client_type = overrides.pop("client_type", None)
+    if (client_type or config.get("client_type", "completion")) == "decision":
+        raise TypeError("Decision aliases cannot be used as an LLM; use get_decision_model")
+    has_adapter_override = "adapter" in overrides
+    adapter = overrides.pop("adapter", config.get("adapter"))
+    if adapter is None or adapter == "":
+        raise ValueError(
+            f"Model alias {name!r} requires an explicit adapter. "
+            "Set adapter: litellm in the model entry to keep using LiteLLM, "
+            "or pass adapter= when loading the model."
+        )
     if adapter not in SUPPORTED_ADAPTERS:
         raise ValueError(
             f"Model alias {name!r} has unsupported adapter {adapter!r}; "
             f"supported: {', '.join(SUPPORTED_ADAPTERS)}"
         )
-    client_type = overrides.pop("client_type", None)
-    if (client_type or config.get("client_type", "completion")) == "decision":
-        raise TypeError("Decision aliases cannot be used as an LLM; use get_decision_model")
     if adapter != "litellm":
         from .adapters._native_loader import _load_native
 
         if client_type is not None:
             overrides["client_type"] = client_type
-        if explicit_adapter:
-            # Keep the original declaration for changed-family fact invalidation,
-            # but preserve the genuine public selector in the effective layer.
-            overrides["adapter"] = explicit_adapter
+        if has_adapter_override:
+            # Preserve the declared family for route fact invalidation.
+            overrides["adapter"] = adapter
         return _load_native(name, config, adapter, on_unsupported_media, overrides, require)
     params, config, selected = _resolve_client_config(
         name, config, client_type=client_type, **overrides

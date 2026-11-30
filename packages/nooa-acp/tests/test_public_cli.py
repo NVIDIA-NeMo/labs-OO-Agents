@@ -29,14 +29,18 @@ async def test_cli_factory_native_wire_uses_pinned_client_type(native_models, mo
     monkeypatch.setattr("nooa_acp.cli.asyncio.run", lambda value: value)
     monkeypatch.setattr("nooa.unifiedllm.load_llm", loader)
     result = click.testing.CliRunner().invoke(
-        command, ["--model", "configured", "--client-type", "completion"]
+        command,
+        ["--model", "configured", "--client-type", "completion", "--adapter", "openai-chat"],
     )
     assert result.exit_code == 0, result.output
     view = captured["factory"]()
     agent = Agent(llm=view)
     try:
         await generate(agent, max_tokens=250)
-        assert captured["load"] == ("configured", {"client_type": "completion"})
+        assert captured["load"] == (
+            "configured",
+            {"client_type": "completion", "adapter": "openai-chat"},
+        )
         assert captured["model_alias"] == "configured"
         assert native_models.seen[0][1]["max_completion_tokens"] == 250
     finally:

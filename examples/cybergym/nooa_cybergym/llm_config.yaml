@@ -3,6 +3,7 @@
 # util.make_llm supplies that endpoint and OPENAI_API_KEY to each client.
 models:
   glm-5.2:
+    adapter: litellm
     model_name: openai/nvidia/zai-org/glm-5.2
     api_base: https://inference-api.nvidia.com/v1
     api_key_env: OPENAI_API_KEY
@@ -10,6 +11,7 @@ models:
     max_tokens: 32768
 
   nvidia/nemotron-3-ultra:
+    adapter: litellm
     model_name: openai/nvidia/nvidia/nemotron-3-ultra
     api_base: https://inference-api.nvidia.com/v1
     api_key_env: OPENAI_API_KEY
@@ -17,6 +19,7 @@ models:
     max_tokens: 32768
 
   deepseek-v4-flash:
+    adapter: litellm
     model_name: openai/nvidia/deepseek-ai/deepseek-v4-flash
     api_base: https://inference-api.nvidia.com/v1
     api_key_env: OPENAI_API_KEY

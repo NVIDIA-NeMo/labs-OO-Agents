@@ -2,7 +2,9 @@
 
 `load_llm` returns the provider-neutral `LLM` shell. `get_llm_client` and
 `client_from_config` continue returning legacy clients for runtime and Connect;
-this change does not switch the runtime's global default.
+this change does not switch the runtime's global default. Declare `adapter:`
+in each model entry used by the public loader. For a raw model name, pass an
+explicit adapter, for example `load_llm("openai/gpt-4o-mini", adapter="litellm")`.
 
 ```python
 from nooa.unifiedllm import LLMRequest, load_llm
@@ -43,8 +45,9 @@ Repeated same-route loads with different sampling, caps, selected levels or wire
 timeouts share the live built-in connection pool, cached capabilities and numeric
 calibration. Loads take one registry-entry snapshot; a concurrent reload cannot
 validate one entry and construct another. Routing and alias precedence still use
-the legacy resolver. Only the existing LiteLLM Chat and Responses adapters are
-supported; decision aliases use the decision loader instead.
+the registry resolver. The public loader supports LiteLLM and the three native
+adapters listed in the [model configuration guide](model-configuration.md#select-a-native-sdk-with-adapter).
+Decision aliases use the decision loader.
 
 Each loaded view and in-flight call leases its pool. `close()` / `aclose()` and
 sync / async context managers release the view idempotently. Closing one view

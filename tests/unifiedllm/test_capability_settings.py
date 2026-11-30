@@ -265,6 +265,7 @@ def test_responses_caller_developer_is_system_without_support():
 
 def _entry(**extra):
     return {
+        "adapter": "litellm",
         "model_name": "openai/model",
         "api_base": "https://fixture.invalid/v1",
         "api_key": "fixture-key",

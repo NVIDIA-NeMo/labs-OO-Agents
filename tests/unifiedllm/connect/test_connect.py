@@ -291,6 +291,7 @@ def test_write_persists_settings_without_connect_history(tmp_path):
     connect.write(entry, path, alias="local")
     saved = yaml.safe_load(path.read_text())["models"]["local"]
     assert "provenance" not in saved
+    assert saved["adapter"] == "litellm"
     assert saved["model_name"] == entry["model_name"]
     assert saved["max_tokens"] == entry["max_tokens"]
 

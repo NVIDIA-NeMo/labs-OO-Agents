@@ -20,7 +20,7 @@ def write_models(path: Path, **aliases: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = ["models:"]
     for alias, model_name in aliases.items():
-        lines += [f"  {alias}:", f"    model_name: {model_name}"]
+        lines += [f"  {alias}:", "    adapter: litellm", f"    model_name: {model_name}"]
     path.write_text("\n".join(lines) + "\n")
     # A same-size rewrite within one clock tick must still be seen.
     stamp = time.time_ns() + 2_000_000_000
@@ -111,13 +111,10 @@ def test_the_default_llm_factory_resolves_workspace_aliases(tmp_path):
     make = default_llm_factory()
     from nooa.runtime.llm_call import model_label
 
-    a, b = make("a_only", one), make("a_only", two)
-    try:
-        assert model_label(a) == "openai/a-model"
-        assert model_label(b) == "a_only"
-    finally:
-        a.close()
-        b.close()
+    with make("a_only", one) as llm:
+        assert model_label(llm) == "openai/a-model"
+    with pytest.raises(ValueError, match="requires an explicit adapter"):
+        make("a_only", two)
 
 
 async def test_a_headless_registry_builds_a_workspace_only_alias(workspace, tmp_path):
@@ -129,6 +126,7 @@ async def test_a_headless_registry_builds_a_workspace_only_alias(workspace, tmp_
     own.parent.mkdir()
     own.write_text(
         "models:\n  mine:\n    model_name: openai/mine-model\n"
+        "    adapter: litellm\n"
         "    reasoning_levels:\n"
         "      low: {reasoning: {effort: low}}\n"
         "      high: {reasoning: {effort: high}}\n"

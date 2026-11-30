@@ -61,12 +61,10 @@ same scope and evidence rules as the headless skill.
   its Anthropic route prefix. Native decisions use `client_type: decision`, the
   exact model ID, and a full POST `endpoint` with `api_style: systemone` or
   `openai` (not Chat). Connect normalizes provider prefixes and base URLs.
-- New Connect entries carry `transport: direct`. Runtimes with direct SDK support
-  use it to bypass LiteLLM; older runtimes ignore it. Preserve explicit transport
-  choices when editing. Check the installed runtime before describing probes as
-  direct-transport validation: inspect the actual request path used by the checks.
-- `adapter:` is optional. `litellm` is the default and the only accepted value;
-  today only `load_llm` reads it.
+- The public loader requires `adapter:`. Connect writes `adapter: litellm` for
+  LLM entries and tests the LiteLLM client path. The `transport: direct` metadata
+  doesn't select a native SDK. Use the manual configuration guide to choose and
+  configure a native adapter.
 - Explicit user choices win; endpoint-reported limits take precedence over
   public catalogue suggestions. Do not add input/output limits to invent a total
   context window. Record unknown context capacity as unverified.

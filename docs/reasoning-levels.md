@@ -41,6 +41,7 @@ shared pools, disposal and estimated-context-fit limits.
 ```yaml
 models:
   my-route:
+    adapter: litellm
     model_name: openai/my-model
     reasoning: {effort: medium, context: all_turns}
     reasoning_default: medium

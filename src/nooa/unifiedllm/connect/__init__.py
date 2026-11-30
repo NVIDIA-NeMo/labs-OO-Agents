@@ -1163,6 +1163,7 @@ def configure_entry(
             ["context_window", "reasoning", "tools", "sessions", "reply_limit"],
         )
         return invalidate_verification(result)
+    result.setdefault("adapter", "litellm")
     provenance = result.setdefault("provenance", {})
     if not isinstance(provenance, dict):
         raise ValueError("provenance must be a mapping")

@@ -18,6 +18,7 @@ Add an entry under `models:` and keep any existing entries:
 ```yaml
 models:
   my-model:
+    adapter: litellm
     model_name: openai/your-model
     client_type: completion
     api_base: https://gateway.example/v1
@@ -61,15 +62,17 @@ request settings whose exact form you know.
 
 ### Select a native SDK with `adapter:`
 
-Use `adapter:` in a model entry loaded through `load_llm()`. Choose the value
-that matches the endpoint's API.
+The public loader requires an explicit `adapter:` in each LLM entry. Add
+`adapter: litellm` to existing LiteLLM entries. A caller can also pass
+`adapter=` explicitly when calling `load_llm()` or `load_llm_from_config()`.
+Choose the adapter that matches the endpoint's API.
 
 | Endpoint API | Adapter |
 |---|---|
 | OpenAI-compatible Chat Completions | `openai-chat` |
 | OpenAI Responses | `openai-responses` |
 | Anthropic Messages | `anthropic-messages` |
-| LiteLLM | `litellm` (the default when omitted) |
+| LiteLLM | `litellm` |
 
 If your entry came from the earlier direct-SDK draft, remove `direct: true`
 and set the appropriate `adapter:`. For example:

@@ -792,11 +792,10 @@ Add `--show-diagnostics` in the wizard to see full details.
 - Editing a saved model runs fresh checks. Keep diagnostic reports separately
   if you need a record of earlier results.
 - To load a config file from another path, add it to `NEMO_OO_LLM_CONFIG`.
-- `load_llm()` supports `adapter: litellm` (the default), `openai-chat`,
-  `openai-responses`, and `anthropic-messages`. The native adapter values
-  replace the old draft's `direct: true`. Connect still tests its existing
-  client path. Use [the model configuration guide](model-configuration.md#select-a-native-sdk-with-adapter)
-  to write a native entry for `load_llm()`.
+- The public loader requires an explicit adapter. Connect tests its existing
+  LiteLLM client path and writes `adapter: litellm` for LLM entries. Use
+  [the model configuration guide](model-configuration.md#select-a-native-sdk-with-adapter)
+  to migrate older entries or configure a native SDK.
 
 ## Choose media inputs during setup
 

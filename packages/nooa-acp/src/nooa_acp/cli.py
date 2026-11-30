@@ -40,15 +40,16 @@ def _warn_deprecated() -> None:
     "--model",
     envvar="NOOA_MODEL",
     required=True,
-    help="LiteLLM model name or configured NOOA model alias. Or set NOOA_MODEL.",
+    help="Configured NOOA model alias or a model name with --adapter. Or set NOOA_MODEL.",
 )
+@click.option("--adapter", help="Select the LLM adapter explicitly when loading the model.")
 @click.option(
     "--client-type",
     type=click.Choice(("completion", "responses")),
     default=None,
     help="Override the configured NOOA LLM client type.",
 )
-def command(model: str, client_type: str | None) -> None:
+def command(model: str, client_type: str | None, adapter: str | None) -> None:
     """Serve the NOOA coding agent over ACP on standard input/output.
 
     Deprecated: use nooa-atom (`nooa atom`) instead.
@@ -63,6 +64,8 @@ def command(model: str, client_type: str | None) -> None:
 
     def llm_factory() -> "UnifiedLLM":
         overrides = {"api_key": nvidia_api_key} if nvidia_api_key else {}
+        if adapter is not None:
+            overrides["adapter"] = adapter
         return load_llm(model, client_type=client_type, **overrides)
 
     asyncio.run(serve(llm_factory, model_alias=model))
