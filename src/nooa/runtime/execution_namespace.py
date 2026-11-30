@@ -72,7 +72,11 @@ def framework_name_allowed(name: str, reserved: frozenset[str]) -> bool:
 
 def _source_decorator(source: str):
     def attach(function):
-        function._generated_source = source
+        # Persistence metadata only: a class whose metaclass rejects the write still works.
+        try:
+            function._generated_source = source
+        except (AttributeError, TypeError):
+            pass
         return function
 
     return attach
@@ -290,6 +294,11 @@ class _SourceMetadata(ast.NodeTransformer):
         return node
 
     visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node):
+        # Classes keep their source the same way, so a session snapshot can
+        # define a cell's class again (``nooa.runtime.cell_state``).
+        return self.visit_FunctionDef(node)
 
 
 def _check_reserved(table: symtable.SymbolTable, reserved: frozenset[str]) -> None:
