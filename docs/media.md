@@ -131,8 +131,10 @@ models:
 
 Each request interface has a provider default (`nooa.media_capabilities.PROVIDER_MEDIA_DEFAULTS`),
 and the fields an entry declares replace the default's fields for that kind.
-Chat Completions, native Anthropic Messages and Responses routes declare no
-limits by default, so their requests are unchanged. Decision routes keep their
+Chat Completions, native Anthropic Messages and Responses routes accept inline
+images as PNG, JPEG, GIF or WebP by default (`DEFAULT_MEDIA_CAPABILITIES`), with
+no transport or size limit; declare `image.mime_types` to send other formats,
+such as HEIC, to a model that takes them. Decision routes keep their
 existing default: PNG, JPEG, WebP or GIF, inline or URL, at most 20 MiB.
 `ModelConfig.resolved_media_capabilities()` returns the result for an entry.
 
@@ -144,7 +146,8 @@ the request is sent, so no request fails because of it:
 ```
 
 Facts the request does not show (a URL without a type hint, a file ID) are not
-checked. Decision routes raise `ValueError` instead, as for other invalid
+checked, and MIME types are checked on inline data only: for a remote URL the
+provider reads the real type from the server. Decision routes raise `ValueError` instead, as for other invalid
 decision images. Like `media_inputs`, the setting belongs to the entry's route:
 a call that changes model or endpoint drops it.
 

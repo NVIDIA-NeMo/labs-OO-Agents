@@ -17,7 +17,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from nooa.llm_types import CacheBoundary, LLMResponse
-from nooa.media_capabilities import MediaCapabilities
+from nooa.media_capabilities import DEFAULT_MEDIA_CAPABILITIES, MediaCapabilities
 from nooa.media_inputs import attachment_kind
 
 from ._accounting import _logical_account_scope
@@ -174,10 +174,12 @@ class LLM:
         if facts.tools is False and (request.tools or choice not in ("auto", "none")):
             raise LLMFailure(FailureKind.BAD_REQUEST, "This route does not support tools")
         media_caps = facts.media_capabilities
+        if media_caps is None:
+            media_caps = DEFAULT_MEDIA_CAPABILITIES
         if self._media_policy == "error":
             for kind, block in _portable_media(request.messages):
                 reason = None
-                if kind in facts.media_kinds and media_caps is not None and block is not None:
+                if kind in facts.media_kinds and block is not None:
                     reason = media_caps.refusal(block, kind)
                 if kind not in facts.media_kinds or reason:
                     raise LLMFailure(

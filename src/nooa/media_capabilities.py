@@ -10,8 +10,11 @@ narrows each kind further, for one model entry:
   remote URL the provider downloads). Absent: both.
 - ``max_bytes``: the largest inline attachment, in decoded bytes. Absent: no limit.
 
-Each request interface has a provider default in ``PROVIDER_MEDIA_DEFAULTS``. A
-model entry overrides it per kind and per field, for example::
+Each request interface has a provider default in ``PROVIDER_MEDIA_DEFAULTS``:
+the ``chat``, ``responses`` and ``anthropic`` interfaces accept inline images
+only as PNG, JPEG, GIF or WebP (``DEFAULT_MEDIA_CAPABILITIES``) and the native
+``decision`` interface keeps its own limits. A model entry overrides the
+default per kind and per field, for example::
 
     media_capabilities:
       image: {mime_types: [image/png, image/jpeg], transports: [inline], max_bytes: 5242880}
@@ -20,7 +23,10 @@ Before a request is sent, an attachment the capabilities rule out is replaced
 by a short text note (``nooa.unifiedllm.media_inputs.filter_media_messages``),
 so the provider never sees it. An attachment whose MIME type, transport or size
 cannot be read from the request (a file ID, a URL without a type hint) is sent:
-an unknown fact is not a refusal. Rejections that no capability declares are
+an unknown fact is not a refusal. ``mime_types`` is checked on inline
+attachments only: for a remote URL the provider reads the real type from the
+server it downloads from, so a type hint next to the URL is not trusted to be
+wrong. Rejections that no capability declares are
 still handled by error-based recovery after the provider answers.
 
 Like ``media_inputs``, these settings describe one route: a call that goes to
@@ -86,17 +92,20 @@ class MediaCapabilities:
         """Why the model cannot take this attachment block, or None if it can.
 
         The reason completes "this model does not accept ...", for example
-        ``"image/heic images"``. Only facts the block shows are checked.
+        ``"image/heic images"``. Only facts the block shows are checked; MIME
+        types only on inline attachments. Every MIME hint of an inline block
+        counts (data URL, ``format``, ``media_type``, ``mime_type``): one hint
+        outside ``mime_types`` refuses it, two accepted hints that disagree do not.
         """
         caps = self.for_kind(kind)
         if caps is None or caps.unrestricted:
             return None
         plural = _PLURAL[kind]
-        if caps.mime_types is not None:
+        transport = block_transport(block)
+        if caps.mime_types is not None and transport == "inline":
             refused = sorted(block_mime_types(block) - caps.mime_types)
             if refused:
                 return f"{refused[0]} {plural}"
-        transport = block_transport(block)
         if transport is not None and transport not in caps.transports:
             return f"{plural} sent as {'remote URLs' if transport == 'url' else 'inline data'}"
         if caps.max_bytes is not None and transport == "inline":
@@ -121,13 +130,27 @@ UNRESTRICTED = MediaCapabilities()
 DECISION_IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 DECISION_MAX_IMAGE_BYTES = 20 * _MIB
 
-# Provider defaults, by request interface (nooa.request_interface). Only the
-# native decision interface declares limits. Every other interface (``chat``:
-# OpenAI-compatible Chat Completions for every LiteLLM provider but Anthropic;
-# ``anthropic``: native Anthropic Messages; ``responses``) defaults to
-# UNRESTRICTED: NOOA has never filtered by MIME type, transport or size on
-# these routes and no provider limit is verified here, so their requests stay
-# unchanged. A model entry declares what it knows.
+# Inline image formats the common model APIs accept (OpenAI, Anthropic and
+# Bedrock). This is a common floor, not a per-provider list (there is none
+# yet): Gemini does not take GIF and OpenAI refuses animated GIF. Other types,
+# such as SVG, BMP or TIFF, are refused by some providers; kept in history,
+# such an image would fail every later request. A model entry that knows its
+# provider accepts more (or fewer) declares ``media_capabilities.image.mime_types``.
+SENDABLE_IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+
+# The default of the chat-family interfaces: inline images in the formats above,
+# no transport or size limit, and no limit for other kinds. Also what
+# ``filter_media_messages`` applies when it is given no capabilities.
+DEFAULT_MEDIA_CAPABILITIES = MediaCapabilities(
+    image=MediaKindCapabilities(mime_types=SENDABLE_IMAGE_MIME_TYPES)
+)
+
+# Provider defaults, by request interface (nooa.request_interface). The native
+# ``decision`` interface keeps its historical limits. Every other interface
+# (``chat``: OpenAI-compatible Chat Completions for every LiteLLM provider but
+# Anthropic; ``anthropic``: native Anthropic Messages; ``responses``) uses
+# DEFAULT_MEDIA_CAPABILITIES (see resolve_media_capabilities). A model entry
+# declares what it knows.
 PROVIDER_MEDIA_DEFAULTS: dict[str, MediaCapabilities] = {
     "decision": MediaCapabilities(
         image=MediaKindCapabilities(
@@ -209,9 +232,10 @@ def resolve_media_capabilities(interface: str, override: object = None) -> Media
 
     Each field the entry declares replaces the default's field for that kind;
     undeclared fields keep the default. Interfaces without an entry in
-    ``PROVIDER_MEDIA_DEFAULTS`` default to ``UNRESTRICTED``.
+    ``PROVIDER_MEDIA_DEFAULTS`` (``chat``, ``responses``, ``anthropic``) default
+    to ``DEFAULT_MEDIA_CAPABILITIES``.
     """
-    caps = PROVIDER_MEDIA_DEFAULTS.get(interface, UNRESTRICTED)
+    caps = PROVIDER_MEDIA_DEFAULTS.get(interface, DEFAULT_MEDIA_CAPABILITIES)
     for kind, settings in (validate_media_capabilities(override) or {}).items():
         current = getattr(caps, kind)
         updates: dict[str, Any] = {}
@@ -291,7 +315,9 @@ def inline_size(block: Mapping[str, Any]) -> int | None:
 __all__ = [
     "DECISION_IMAGE_MIME_TYPES",
     "DECISION_MAX_IMAGE_BYTES",
+    "DEFAULT_MEDIA_CAPABILITIES",
     "PROVIDER_MEDIA_DEFAULTS",
+    "SENDABLE_IMAGE_MIME_TYPES",
     "TRANSPORTS",
     "UNRESTRICTED",
     "MediaCapabilities",

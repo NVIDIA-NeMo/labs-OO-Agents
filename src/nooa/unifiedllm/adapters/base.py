@@ -23,7 +23,7 @@ class Capabilities:
     ``developer_role`` is None when unknown, else whether the route accepts
     ``developer`` messages.
     ``media_capabilities`` narrows ``media_kinds`` by MIME type, transport and
-    size (``nooa.media_capabilities``); None declares no such limit.
+    size (``nooa.media_capabilities``); None means ``DEFAULT_MEDIA_CAPABILITIES``.
     """
 
     media_kinds: frozenset[str] = frozenset()
