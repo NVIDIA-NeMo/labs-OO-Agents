@@ -10,6 +10,7 @@ import pytest
 from atom_test_agents import CellLLM, cell
 from nooa_atom.benchmark_policy import POLICY
 from nooa_atom.gym import AtomHarness
+from nooa_atom.skills.reflection import Reflection
 
 from nooa.runtime.hooks import hooks_scope
 
@@ -19,11 +20,6 @@ FINISH = (
     "solution_description='created hello.txt', evidence='file exists', "
     "how_to_verify='cat hello.txt', report='done')))"
 )
-
-
-@pytest.fixture(autouse=True)
-def no_optional_viewer_probe(monkeypatch):
-    monkeypatch.setattr("nooa.agent._auto_tracing_attempted", True)
 
 
 class _Hooks:
@@ -174,3 +170,12 @@ def test_plain_harness_rejects_unknown_experiment_keys(tmp_path, key):
 def test_plain_harness_ignores_other_harness_supplied_arguments(tmp_path):
     harness = AtomHarness(CellLLM([]), workdir=tmp_path, run_command=object())
     assert harness.benchmark_guard is None
+
+
+def test_plain_harness_leaves_reflection_off_unless_an_arm_turns_it_on(tmp_path):
+    plain = AtomHarness(CellLLM([]), workdir=tmp_path)
+    assert (plain.options.host, plain.options.reflection) == ("headless", None)
+    arm = AtomHarness(CellLLM([]), workdir=tmp_path, reflection=True)
+    assert arm.options.reflection is True
+    for options, expected in ((plain.options, False), (arm.options, True)):
+        assert Reflection(host=options.host, override=options.reflection).enabled() is expected

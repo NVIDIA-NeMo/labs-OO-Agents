@@ -214,6 +214,12 @@ def normalize(error, phase="wire", *, reply=None):
         status = None  # LiteLLM manufactures 500 for connection errors.
     elif status == 429:
         kind = K.RATE_LIMIT
+    elif status == 500 and (media := _unsupported_format_kind(error, body)) is not None:
+        # The NVIDIA Inference Hub sends "Unsupported image format: svg+xml" as
+        # HTTP 500. It fails the same way every time, so it is a media
+        # rejection (recovery replaces the attachment), never a transient retry.
+        kind = K.MEDIA_REJECTED
+        facts["media_kind"] = media
     elif status is not None and 500 <= status <= 599:
         kind = K.TRANSIENT
     elif phase == "config":
@@ -243,6 +249,17 @@ def normalize(error, phase="wire", *, reply=None):
         if hint is None:
             hint = retry_after(error)
     return LLMFailure(kind, str(error), status_code=status, retry_after=hint, cause=error, **facts)
+
+
+def _unsupported_format_kind(error, body):
+    """The media kind an HTTP 500 "Unsupported <kind> format: ..." names, else None."""
+    outer = Exception(str(error))
+    outer.body = body
+    outer.status_code = 500
+    for media in ("image", "pdf", "audio", "video"):
+        if legacy._unsupported_format(outer, media):
+            return media
+    return None
 
 
 def _request_kind(error, body, code, param, status, facts):

@@ -23,7 +23,6 @@
             }
           ],
           "model": "openai/gpt-4o-mini",
-          "prompt_cache_key": "conv-1",
           "temperature": 0.2
         }
       }
