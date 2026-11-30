@@ -1153,7 +1153,7 @@ class AtomACPAgent:
                 "Tool call is unknown, final, or not cancellable", toolCallId=tool_call_id
             )
         name = tool_call_id.removeprefix("job:")
-        job = session._agent.jobs.get(name)
+        job = session.job(name)
         if job is None or not await bridge.cancel_background(tool_call_id, job):
             raise v2.invalid(
                 "Tool call is unknown, final, or not cancellable", toolCallId=tool_call_id

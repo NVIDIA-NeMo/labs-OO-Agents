@@ -522,8 +522,8 @@ _SESSION_METHODS = {
 class V2Dispatcher:
     """Routes v2 requests and notifications to the adapter's methods."""
 
-    def __init__(self, agent: Any) -> None:
-        self._agent = agent
+    def __init__(self, adapter: Any) -> None:
+        self._adapter = adapter
 
     async def __call__(self, method: str, params: Any, is_notification: bool) -> Any:
         params = params if isinstance(params, dict) else {}
@@ -531,9 +531,9 @@ class V2Dispatcher:
             await self._notification(method, params)
             return None
         if method == "initialize":
-            return await self._agent.initialize(params)
+            return await self._adapter.initialize(params)
         if method.startswith("_"):
-            return await self._agent.ext_method(method[1:], params)
+            return await self._adapter.ext_method(method[1:], params)
         name = _SESSION_METHODS.get(method)
         if name is None:
             raise RequestError.method_not_found(method)
@@ -541,7 +541,7 @@ class V2Dispatcher:
             params = {**params, "mcpServers": check_mcp_servers(params.get("mcpServers"))}
         if method not in ("session/new", "session/list", "tool_call/cancel", "terminal/cancel"):
             session_id = _session_id(params)
-            if self._agent.is_subagent(session_id):
+            if self._adapter.is_subagent(session_id):
                 raise invalid(
                     f"{method} is not permitted for a subagent session", sessionId=session_id
                 )
@@ -549,15 +549,15 @@ class V2Dispatcher:
             check_prompt(params)
         elif method == "session/resume":
             check_resume(params)
-        return await getattr(self._agent, name)(params)
+        return await getattr(self._adapter, name)(params)
 
     async def _notification(self, method: str, params: dict[str, Any]) -> None:
         if method == "session/cancel":
-            await self._agent.cancel(params)
+            await self._adapter.cancel(params)
         elif method == "mcp/message":
-            await self._agent.mcp_notification(params)
+            await self._adapter.mcp_notification(params)
         elif method.startswith("_"):
-            await self._agent.ext_notification(method[1:], params)
+            await self._adapter.ext_notification(method[1:], params)
 
 
 async def serve_v2(

@@ -221,8 +221,7 @@ async def test_v2_dispatch_cancels_job_and_terminal_through_the_owning_bridge():
             return terminal_id == "live"
 
     job = SimpleNamespace(status="running")
-    jobs = SimpleNamespace(get=lambda name: job if name == "build" else None)
-    session = SimpleNamespace(parent_id=None, _agent=SimpleNamespace(jobs=jobs))
+    session = SimpleNamespace(parent_id=None, job=lambda name: job if name == "build" else None)
     adapter = AtomACPAgent(lambda store: None)  # type: ignore[arg-type]
     adapter.session = lambda session_id: session if session_id == "s" else None  # type: ignore[method-assign]
     adapter._bridges["s"] = Bridge()  # type: ignore[assignment]
