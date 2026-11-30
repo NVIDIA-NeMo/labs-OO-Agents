@@ -805,6 +805,13 @@ def _resolve_client_config(
     )
     if not same_route and config.pop("context_window", None) is not None:
         dropped.insert(0, "context_window")
+    # This resolver builds LiteLLM clients, even for legacy callers loading a
+    # registry entry that declares a native adapter for the public loader.
+    if "tools_supported" in config and "tools_supported" not in overrides:
+        if same_route and (config.get("adapter") or "litellm") == "litellm":
+            params["tools_supported"] = config["tools_supported"]
+        elif config["tools_supported"] is not None:
+            dropped.append("tools_supported")
     # Say once per alias what the override cleared. Name only the alias and the
     # settings: never the override values, which may hold URLs or credentials.
     if dropped and name not in _warned_route_override:

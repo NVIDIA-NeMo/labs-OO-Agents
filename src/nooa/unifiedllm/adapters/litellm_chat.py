@@ -67,7 +67,7 @@ def client_capabilities(client: "UnifiedLLM") -> Capabilities:
     return Capabilities(
         media_kinds=frozenset(client.media_inputs),
         reasoning_levels=client.reasoning_levels,
-        tools=True,
+        tools=getattr(client, "_tools_supported", None),
         context_window=client.context_window,
         max_output_tokens=None,
         developer_role=getattr(client, "developer_role", None),

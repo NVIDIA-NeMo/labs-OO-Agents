@@ -3,9 +3,8 @@
 """Optional per-model requirements, checked against immutable route facts at load.
 
 No requirements means unknown facts are allowed. This layer never discovers
-capabilities or infers tools from a request. Legacy tools=True is historical
-optimism, not live verification. Explicit advertised True satisfies TOOLS; this
-comparison does not certify a provider or infer support from its name.
+capabilities or infers tools from a request. TOOLS requires an explicit
+declaration of support for the selected route.
 """
 
 import re
@@ -72,8 +71,8 @@ def _normalize_require(require):
 def _validate_requirements(capabilities, require=None, *, label="model"):
     """SDK-free one-time check, also suitable for a future injected model slot.
 
-    Only explicit advertised facts satisfy a requirement. Historical optimistic
-    tools=True is accepted, not certified. Nothing is retained per request.
+    Only explicit advertised facts satisfy a requirement. Nothing is retained
+    per request.
     Labels are bounded alias/slot identifiers, not provider/config diagnostics.
     """
     required = _normalize_require(require)

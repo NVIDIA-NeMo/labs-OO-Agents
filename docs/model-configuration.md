@@ -34,6 +34,7 @@ models:
 | `api_key_env` | The environment variable that holds the key. Never put the key itself in this file. Use `''` for a local server with no key. |
 | `max_tokens` | The reply limit per request, including reasoning. Use what you need, not the model's maximum. Connect suggests a published recommendation or 32,768, adjusted to known limits. |
 | `context_window` | Optional. The model's context window, if documented. |
+| `tools_supported` | Optional. Set to `true` when this model and endpoint support tool calls. `false` declares no support. Omit it or use `null` if support is unknown. `Need.TOOLS` requires `true`. |
 | `media_inputs` | Optional. Which media the model can receive. See [below](#explicit-media-inputs-migration). |
 
 Pick `model_name` and `client_type` by the endpoint's API:

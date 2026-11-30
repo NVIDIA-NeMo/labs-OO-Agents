@@ -596,9 +596,10 @@ async def test_legacy_loaded_views_actual_sdk_effective_caps_and_pinned_route(
     assert view._lease is source._lease and view._lease.leases == 2
     assert view.adapter.capabilities is source.adapter.capabilities
     assert context_limits_for(view) == ContextLimits(1000, 30)
-    optimistic = load_llm(source, require=Need.TOOLS)  # Advertised True, not certification.
-    assert optimistic.capabilities.tools is True and optimistic._lease is source._lease
-    await optimistic.aclose()
+    assert source.capabilities.tools is None
+    assert "unknown tools capability" in config_failure(
+        lambda: load_llm(source, require=Need.TOOLS)
+    )
     assert source._lease.leases == 2
     await source.aclose()
     view.call(REQUEST) if mode == "sync" else await view.acall(REQUEST)
@@ -898,7 +899,7 @@ async def test_native_explicit_tools_unknown_false_denied_without_http(family, t
 
 
 @pytest.mark.parametrize("client_type", ["completion", "responses"])
-async def test_legacy_advertised_tools_alias_supplied_and_derived(client_type, monkeypatch):
+async def test_legacy_declared_tools_alias_supplied_and_derived(client_type, monkeypatch):
     from nooa.unifiedllm.unifiedllm import _ClientHttp
 
     seen = []
@@ -911,7 +912,9 @@ async def test_legacy_advertised_tools_alias_supplied_and_derived(client_type, m
             }
         ),
     )
-    config = entry("litellm", client_type=client_type, model_name="openai/gpt-4o-mini")
+    config = entry(
+        "litellm", client_type=client_type, model_name="openai/gpt-4o-mini", tools_supported=True
+    )
     registry.MODELS["slot"] = config
     supplied = load_llm_from_config("slot", config, require=Need.TOOLS)
     alias = load_llm("slot", require=Need.TOOLS)
@@ -920,10 +923,58 @@ async def test_legacy_advertised_tools_alias_supplied_and_derived(client_type, m
         assert all(view.capabilities.tools is True for view in (supplied, alias, derived))
         assert supplied._lease is derived._lease
         assert supplied.capabilities is derived.capabilities
+        assert "tools_supported" not in supplied._lease.client.config
         assert not seen
     finally:
         for view in (supplied, alias, derived):
             await view.aclose()
+
+
+def test_unregistered_model_cannot_satisfy_tools_requirement():
+    with load_llm("unregistered-model", api_key="fixture-key") as llm:
+        assert llm.capabilities.tools is None
+    assert "unknown tools capability" in config_failure(
+        lambda: load_llm("unregistered-model", api_key="fixture-key", require=Need.TOOLS)
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"tools_supported": None}, "unknown tools capability"),
+        ({"tools_supported": False}, "missing tools capability"),
+        ({"tools_supported": "true"}, "tools_supported must be bool or None"),
+        ({"api_base": "https://different.invalid/v1"}, "unknown tools capability"),
+        ({"client_type": "responses"}, "unknown tools capability"),
+        ({"api_key": "different-key"}, "unknown tools capability"),
+        ({"model": "other"}, "unknown tools capability"),
+    ],
+)
+def test_legacy_tools_evidence_is_bound_to_the_route(overrides, reason):
+    config = entry("litellm", model_name="openai/gpt-4o-mini", tools_supported=True)
+    with load_llm_from_config("slot", config, require=Need.TOOLS):
+        assert reason in config_failure(
+            lambda: load_llm_from_config("slot", config, require=Need.TOOLS, **overrides)
+        )
+
+
+def test_legacy_loader_does_not_inherit_native_tools_evidence():
+    config = entry("openai-chat", tools_supported=True)
+    assert "unknown tools capability" in config_failure(
+        lambda: load_llm_from_config("slot", config, adapter="litellm", require=Need.TOOLS)
+    )
+
+
+def test_legacy_tools_can_be_declared_for_a_replacement_route():
+    config = entry("litellm", tools_supported=False)
+    with load_llm_from_config(
+        "slot",
+        config,
+        require=Need.TOOLS,
+        api_base="https://different.invalid/v1",
+        tools_supported=True,
+    ) as llm:
+        assert llm.capabilities.tools is True
 
 
 @pytest.mark.parametrize("route", ["alias", "supplied"])

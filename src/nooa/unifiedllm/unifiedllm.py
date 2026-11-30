@@ -74,7 +74,7 @@ from .adapters.schema import (
 from .adapters.schema import (
     _strip_schema_noise as _strip_schema_noise,
 )
-from .errors import EmptyContentError
+from .errors import EmptyContentError, FailureKind, LLMFailure
 from .execution import execute_async, execute_sync
 from .http_config import HttpConfig
 from .limits import REPLY_CAP_KEYS, ContextLimits
@@ -1058,8 +1058,12 @@ class UnifiedLLM(ABC):
         developer_role: bool | None = None,
         structured_output_format: str | None = None,
         instruction_role: str | None = None,
+        tools_supported: bool | None = None,
         **config,
     ):
+        if tools_supported is not None and type(tools_supported) is not bool:
+            raise LLMFailure(FailureKind.CONFIG, "tools_supported must be bool or None")
+        self._tools_supported = tools_supported
         self.structured_output_mode = validate_structured_output_mode(structured_output_mode)
         if self.structured_output_mode == "anthropic" and not isinstance(self, CompletionClient):
             raise ValueError(
