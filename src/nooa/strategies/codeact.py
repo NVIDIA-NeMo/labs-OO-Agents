@@ -2248,6 +2248,11 @@ Standard Python builtins and agent instance (`self`) are available."""
         Rewriting it from "executing" to "complete" would invalidate the
         provider's cached prompt prefix containing the nested trajectory.
 
+        The events are always recorded this way. When rendered, the
+        PythonOutput is shown as the cell's tool result in place of the
+        receipt, unless events the model sees came between the call and the
+        output (see ``_event_blocks_to_messages``).
+
         Returns the execution result, a tuple ("TASK_COMPLETE", result) if return_result()
         was called inline, or None if an error occurred.
         """

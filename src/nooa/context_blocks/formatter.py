@@ -86,6 +86,11 @@ class BlockFormatter(ABC):
     message, event blocks emit per-event messages.
     """
 
+    cell_output_in_tool_result: bool = True
+    """Show a Python cell's output as its tool result when nothing the model
+    sees came between the call and the output; ``False`` keeps the receipt and
+    shows the output as its own message."""
+
     @property
     @abstractmethod
     def format_type(self) -> FormatType:
@@ -223,11 +228,14 @@ def _markdown_message_content(block: ResolvedBlock) -> str:
     return f"### {role_label}{inline_meta}\n\n{block.content}"
 
 
-def _tool_result_message(event: ToolCallEvent) -> RenderedMessage:
-    """Project one execution event into a provider-neutral tool result."""
-    if event.result is not None:
+def _tool_result_message(event: ToolCallEvent, content: str | None = None) -> RenderedMessage:
+    """Project one execution event into a provider-neutral tool result.
+
+    ``content``, when given, replaces the recorded result (a cell's output).
+    """
+    if content is None and event.result is not None:
         content = event.result.content
-    else:
+    elif content is None:
         logger.warning(
             "ToolCallEvent %s has result=None — emitting placeholder tool_result "
             "to prevent context corruption.",
@@ -239,6 +247,15 @@ def _tool_result_message(event: ToolCallEvent) -> RenderedMessage:
         content=content,
         tool_call_id=event.tool_call_id,
     )
+
+
+def _message_content(
+    block: ResolvedBlock, wrap_content: "Callable[[ResolvedBlock], str] | None"
+) -> str:
+    """The text of a non-tool event's message, wrapped when it carries a tag or expr."""
+    if wrap_content is not None and (block.metadata.expr or block.metadata.tag):
+        return wrap_content(block)
+    return block.content or ""
 
 
 def _event_block_to_messages(
@@ -296,11 +313,7 @@ def _event_block_to_messages(
         ]
 
     # Non-tool event
-    content = (
-        wrap_content(block)
-        if wrap_content is not None and (block.metadata.expr or block.metadata.tag)
-        else (block.content or "")
-    )
+    content = _message_content(block, wrap_content)
     images = getattr(block.event, "images", None) if block.event is not None else None
     return [
         RenderedMessage(
@@ -316,6 +329,7 @@ def _event_blocks_to_messages(
     blocks: list[ResolvedBlock],
     *,
     wrap_content: "Callable[[ResolvedBlock], str] | None",
+    cell_output_in_tool_result: bool = True,
 ) -> list[RenderedMessage]:
     """Project the public event-list IR into neutral conversation turns.
 
@@ -327,7 +341,15 @@ def _event_blocks_to_messages(
     Legacy and synthetic ``ToolCallEvent`` objects without a response link
     remain independently renderable. Linked executions are only projected as
     part of a complete canonical response/result batch.
+
+    With ``cell_output_in_tool_result``, a Python cell's output that is the
+    next block the model sees after its call becomes that call's tool result
+    and is not shown again. A cell that ran a generation method of the same
+    agent has that method's events in between: a request already showed its
+    receipt, so it keeps it and the output follows as its own message.
     """
+    from nooa.events import PythonOutput
+
     replayable_turn_ids = {
         block.event.id
         for block in blocks
@@ -343,8 +365,34 @@ def _event_blocks_to_messages(
         ):
             executions.setdefault(event.llm_response_id, {})[event.tool_call_id] = event
 
+    # Call id -> index of the output block shown as its tool result. Blocks the
+    # model never sees do not count as in between.
+    cell_outputs: dict[str, int] = {}
+    if cell_output_in_tool_result:
+        hidden = (Role.RUNTIME_EVENT, Role.METADATA)
+        seen = [i for i, b in enumerate(blocks) if b.role not in hidden]
+        for before, index in zip(seen, seen[1:], strict=False):
+            call, output = blocks[before].event, blocks[index].event
+            if (
+                isinstance(call, ToolCallEvent)
+                and isinstance(output, PythonOutput)
+                and output.tool_call_id == call.tool_call_id
+                and not output.images
+            ):
+                cell_outputs[call.tool_call_id] = index
+    moved: set[int] = set()
+
+    def tool_result(event: ToolCallEvent) -> RenderedMessage:
+        index = cell_outputs.get(event.tool_call_id)
+        if index is None:
+            return _tool_result_message(event)
+        moved.add(index)  # only an output whose result is rendered is skipped
+        return _tool_result_message(event, _message_content(blocks[index], wrap_content))
+
     messages: list[RenderedMessage] = []
-    for block in blocks:
+    for index, block in enumerate(blocks):
+        if index in moved:
+            continue
         event = block.event
         if _is_llm_response(event) and event.replay_tool_calls:
             by_call_id = executions.get(event.id, {})
@@ -374,7 +422,7 @@ def _event_blocks_to_messages(
                 )
             )
             for call in event.replay_tool_calls:
-                messages.append(_tool_result_message(by_call_id[call.id]))
+                messages.append(tool_result(by_call_id[call.id]))
             continue
 
         # A linked execution is not an independent assistant turn. If its
@@ -383,7 +431,10 @@ def _event_blocks_to_messages(
         if isinstance(event, ToolCallEvent) and event.llm_response_id is not None:
             continue
 
-        messages.extend(_event_block_to_messages(block, wrap_content=wrap_content))
+        rendered = _event_block_to_messages(block, wrap_content=wrap_content)
+        if isinstance(event, ToolCallEvent) and len(rendered) == 2:
+            rendered[1] = tool_result(event)
+        messages.extend(rendered)
     return messages
 
 
@@ -393,6 +444,7 @@ def _build_messages(
     wrap_system: "Callable[[ResolvedBlock], str]",
     wrap_message: "Callable[[ResolvedBlock], str] | None",
     system_separator: str = "\n\n",
+    cell_output_in_tool_result: bool = True,
 ) -> list[RenderedMessage]:
     """Common BlockFormatter.format() body used by XML and Markdown variants.
 
@@ -427,7 +479,13 @@ def _build_messages(
             parts=system_parts if system_parts else None,
         )
     ]
-    messages.extend(_event_blocks_to_messages(event_blocks, wrap_content=wrap_message))
+    messages.extend(
+        _event_blocks_to_messages(
+            event_blocks,
+            wrap_content=wrap_message,
+            cell_output_in_tool_result=cell_output_in_tool_result,
+        )
+    )
     return messages
 
 
@@ -472,6 +530,7 @@ class XMLBlockFormatter(BlockFormatter):
             blocks,
             wrap_system=_xml_system_block,
             wrap_message=_xml_message_content,
+            cell_output_in_tool_result=self.cell_output_in_tool_result,
         )
 
 
@@ -503,6 +562,7 @@ class MarkdownBlockFormatter(BlockFormatter):
             blocks,
             wrap_system=_markdown_system_block,
             wrap_message=_markdown_message_content,
+            cell_output_in_tool_result=self.cell_output_in_tool_result,
         )
 
 
