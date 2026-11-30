@@ -120,7 +120,12 @@ function MediaTile({ item }: { item: MediaItem }) {
       />
     );
   }
-  if (item.mimeType === "application/pdf") {
+  // Only the viewer's own media endpoint or an inline data URL may load in a
+  // frame on its own; any other PDF-labelled URL stays a link the user clicks.
+  const framablePdf =
+    item.url.startsWith("/api/trace/media?") ||
+    item.url.startsWith("data:application/pdf");
+  if (item.mimeType === "application/pdf" && framablePdf) {
     return (
       <div className="w-full">
         <iframe

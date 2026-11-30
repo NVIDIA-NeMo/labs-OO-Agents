@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     import litellm
 
 import yaml
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
@@ -417,14 +417,15 @@ _INLINE_MEDIA_TYPES = frozenset(
 
 
 @router.get("/api/trace/media")
-def get_trace_media(session_id: str, hash: str) -> Response:
+def get_trace_media(session_id: str, hash: str, request: Request) -> Response:
     """Serve one ``show()`` media block of a session as raw bytes.
 
     LLM spans reference media by block hash (``media_ref_url``) rather than
     inlining data URLs, so ``/api/trace`` stays small. Responses are sent
-    ``Cache-Control: private, max-age=31536000, immutable``: a block is
-    addressed by its hash, so its bytes never change, and ``private`` keeps
-    shared caches from storing media that may sit behind viewer auth.
+    Media may sit behind viewer auth, so the browser must ask again each time
+    (``private, no-cache``): the auth check runs on every load. A block is
+    addressed by its hash, so the hash is its ETag and an unchanged block costs
+    a ``304 Not Modified`` with no body.
     """
     from nooa.tracing._media_parts import describe_media_block, media_bytes
 
@@ -432,6 +433,7 @@ def get_trace_media(session_id: str, hash: str) -> Response:
         sources.ensure_session(session_id)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id}") from e
+    etag = f'"{hash}"'
     raw = otlp_store.get_media_block(session_id, hash)
     if raw is None:
         raise HTTPException(status_code=404, detail="Media block not found in this session")
@@ -442,9 +444,12 @@ def get_trace_media(session_id: str, hash: str) -> Response:
     mime = desc.get("mime_type") or ""
     headers = {
         "X-Content-Type-Options": "nosniff",
-        # Hash-addressed, so never changes; private: may be behind viewer auth.
-        "Cache-Control": "private, max-age=31536000, immutable",
+        # Revalidate every load so viewer auth always runs; the hash is the ETag.
+        "Cache-Control": "private, no-cache",
+        "ETag": etag,
     }
+    if etag in [tag.strip() for tag in request.headers.get("if-none-match", "").split(",")]:
+        return Response(status_code=304, headers=headers)
     if mime not in _INLINE_MEDIA_TYPES:
         mime = "application/octet-stream"
         headers["Content-Disposition"] = "attachment"

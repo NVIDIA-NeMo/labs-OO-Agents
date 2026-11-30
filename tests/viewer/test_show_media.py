@@ -163,7 +163,7 @@ def test_ui_spans_reference_media_by_hash_without_payload(client):
     assert img.headers["content-type"] == "image/png"
     assert img.headers["x-content-type-options"] == "nosniff"
     assert img.content == PNG
-    assert img.headers["cache-control"] == "private, max-age=31536000, immutable"
+    assert img.headers["cache-control"] == "private, no-cache"
     pdf = client.get(attrs[f"{p}.1.message_content.media.url"])
     assert pdf.status_code == 200 and pdf.content == PDF
     assert pdf.headers["content-type"] == "application/pdf"
@@ -184,9 +184,23 @@ def test_unsafe_types_download_and_unknown_hash_404(client):
     assert r.headers["content-type"] == "application/octet-stream"
     assert r.headers["content-disposition"] == "attachment"
     assert "sandbox" in r.headers["content-security-policy"]
-    assert r.headers["cache-control"] == "private, max-age=31536000, immutable"
+    assert r.headers["cache-control"] == "private, no-cache"
     assert client.get(otlp_store.media_ref_url(SID, "sha256:nope")).status_code == 404
     assert client.get(otlp_store.media_ref_url("other-session", hashes[0])).status_code == 404
+
+
+def test_media_revalidates_by_hash_etag(client):
+    hashes = _seed(otlp_store._db, [PNG_BLOCK])
+    url = otlp_store.media_ref_url(SID, hashes[0])
+    first = client.get(url)
+    assert first.status_code == 200
+    assert first.headers["etag"] == f'"{hashes[0]}"'
+    again = client.get(url, headers={"If-None-Match": first.headers["etag"]})
+    assert again.status_code == 304 and again.content == b""
+    assert again.headers["cache-control"] == "private, no-cache"
+    other = client.get(url, headers={"If-None-Match": '"sha256:other"'})
+    assert other.status_code == 200 and other.content == PNG
+
 
 
 def test_code_execution_output_lists_media_refs_without_payload():
