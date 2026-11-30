@@ -25,6 +25,17 @@ from atom_test_agents import ModelFactory, ScriptedModels, reply
 from nooa_atom.acp import terminal_auth
 from nooa_atom.acp.protocol import initialize_response
 
+
+@pytest.fixture(autouse=True)
+def _no_installed_model_sources(monkeypatch):
+    """Ignore model sources installed in the test environment (an installed ``nooa-atom`` registers OpenRouter)."""
+    from nooa_atom.workspace import model_sources
+
+    monkeypatch.setattr(model_sources, "_sources", [])
+    yield
+    model_sources.reset_model_sources()
+
+
 TERMINAL = ClientCapabilities(auth=AuthCapabilities(terminal=True))
 FORMS = ClientCapabilities(elicitation=ElicitationCapabilities(form=ElicitationFormCapabilities()))
 FORMS_AND_TERMINAL = ClientCapabilities(

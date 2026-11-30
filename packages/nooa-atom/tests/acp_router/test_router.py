@@ -25,6 +25,17 @@ from nooa_atom.acp.router import INIT_REQUEST_ID, Router, WorkerProcess
 from nooa_atom.acp.server import initialize_response
 from nooa_atom.session.store import SessionStore, sessions_root
 
+
+@pytest.fixture(autouse=True)
+def _no_installed_model_sources(monkeypatch):
+    """Ignore model sources installed in the test environment (an installed ``nooa-atom`` registers OpenRouter)."""
+    from nooa_atom.workspace import model_sources
+
+    monkeypatch.setattr(model_sources, "_sources", [])
+    yield
+    model_sources.reset_model_sources()
+
+
 TIMEOUT = 10
 BASE = 1 << 32
 
