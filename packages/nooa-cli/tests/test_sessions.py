@@ -13,6 +13,7 @@ import nooa_cli.sessions.store as store_module
 import pytest
 from nooa_cli.sessions import InvalidSessionIdError, SessionNotFoundError, SessionStore
 
+import nooa.storage.git_ignore as git_ignore_module
 from nooa.interactive import AgentMessage
 from nooa.storage import SessionAlreadyActiveError
 
@@ -286,13 +287,13 @@ def test_store_is_ignored_by_git_and_keeps_an_existing_gitignore(tmp_path):
 def test_gitignore_written_concurrently_is_not_overwritten(tmp_path, monkeypatch):
     root = tmp_path / "sessions"
     root.mkdir()
-    real_link = store_module.os.link
+    real_link = git_ignore_module.os.link
 
     def racing_link(src, dst):
         (root / ".gitignore").write_text("theirs\n")  # another process wins the race
         real_link(src, dst)
 
-    monkeypatch.setattr(store_module.os, "link", racing_link)
+    monkeypatch.setattr(git_ignore_module.os, "link", racing_link)
     SessionStore(root).create(model="m").close()
     assert (root / ".gitignore").read_text() == "theirs\n"
     assert [p.name for p in root.iterdir() if p.name.startswith(".gitignore")] == [".gitignore"]
@@ -305,7 +306,7 @@ def test_failed_gitignore_write_leaves_nothing_and_retries(tmp_path, monkeypatch
     def failing_link(src, dst):
         raise OSError("disk full")
 
-    monkeypatch.setattr(store_module.os, "link", failing_link)
+    monkeypatch.setattr(git_ignore_module.os, "link", failing_link)
     store.create(model="m").close()
     assert not [p for p in root.iterdir() if p.name.startswith(".gitignore")]
 

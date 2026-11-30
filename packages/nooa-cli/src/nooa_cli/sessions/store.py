@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sqlite3
 import time
 import uuid
@@ -18,6 +17,7 @@ from typing import Literal
 
 from nooa.paths import get_project_dir
 from nooa.runtime.event_manager import EventManager
+from nooa.storage.git_ignore import SESSIONS_GITIGNORE, ignore_in_git
 from nooa.storage.sqlite import SQLiteStorageManager, delete_sqlite_database
 from nooa_cli.sessions.events import (
     SESSION_EVENT_TYPES,
@@ -166,34 +166,13 @@ class SessionStore:
     :class:`SessionHandle` for writes.
     """
 
+    GITIGNORE = SESSIONS_GITIGNORE
+
     def __init__(self, root: str | Path | None = None) -> None:
         self.root = Path(root) if root is not None else get_project_dir("sessions")
 
-    GITIGNORE = "# NOOA session store; keep it out of version control.\n*\n"
-
     def _ignore_in_git(self) -> None:
-        """Keep the store out of git: it lives in the project (``.nooa/sessions``),
-        so without this every turn shows up as changed files in git and editors.
-        Writes ``.gitignore`` only if missing; never fails session creation.
-
-        The rule only stops new files from being added. Session files that are
-        already tracked stay tracked; untrack them once with
-        ``git rm -r --cached .nooa/sessions``.
-
-        The rule is written to a temporary file and published with a hard link,
-        so a concurrent writer's ``.gitignore`` is never overwritten and a
-        failed write never leaves an incomplete ``.gitignore`` behind."""
-        ignore = self.root / ".gitignore"
-        if ignore.exists():
-            return
-        tmp = self.root / f".gitignore.{uuid.uuid4().hex}.tmp"
-        try:
-            tmp.write_text(self.GITIGNORE)
-            os.link(tmp, ignore)
-        except OSError:  # includes FileExistsError: another process won the race
-            pass
-        finally:
-            tmp.unlink(missing_ok=True)
+        ignore_in_git(self.root)
 
     def path_for(self, session_id: str) -> Path:
         session_id = self._validate_id(session_id)
@@ -251,6 +230,7 @@ class SessionStore:
         info = self._read_info(path)
         if info is None:
             raise SessionNotFoundError(f"Session {session_id!r} was not found or is invalid")
+        self._ignore_in_git()
         storage = SQLiteStorageManager(path, check_same_thread=check_same_thread)
         return SessionHandle(self, storage, info)
 
