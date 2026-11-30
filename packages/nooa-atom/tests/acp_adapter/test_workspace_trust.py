@@ -100,6 +100,36 @@ async def test_stop_during_the_trust_form_cancels_the_prompt(
     assert not untrusted.exists()
 
 
+async def test_stop_during_the_trust_command_cancels_the_prompt(
+    make_adapter, workspace, client, untrusted, monkeypatch
+):
+    """Stop while /trust runs after Yes: the folder is trusted, the prompt is cancelled."""
+    from nooa_atom.session.session import Session
+
+    adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC, capabilities=FORMS)
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    client.elicitation_answers = [
+        AcceptElicitationResponse(action="accept", content={"trust": "Yes"})
+    ]
+    started, gate = asyncio.Event(), asyncio.Event()
+    original = Session.invoke_command
+
+    async def slow_invoke(self, name, raw_args):
+        result = await original(self, name, raw_args)
+        started.set()
+        await gate.wait()
+        return result
+
+    monkeypatch.setattr(Session, "invoke_command", slow_invoke)
+    task = asyncio.create_task(adapter.prompt(session_id, [text_block("hello")]))
+    await started.wait()
+    await adapter.cancel(session_id)
+    gate.set()
+    response = await task
+    assert response.stop_reason == "cancelled"
+    assert is_trusted(workspace)
+
+
 async def test_a_trust_whose_skill_load_failed_can_be_retried(
     make_adapter, workspace, client, untrusted, monkeypatch
 ):

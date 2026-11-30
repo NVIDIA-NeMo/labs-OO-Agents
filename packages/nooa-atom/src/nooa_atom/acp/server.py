@@ -952,7 +952,8 @@ class AtomACPAgent:
             return True
         bridge.publish(update_agent_message(text_block(result.text)))
         await bridge.flush()
-        return True
+        # Stop during /trust or the flush still cancels the prompt; the trust stays.
+        return self._client_answer_is_current(session, bridge, epoch)
 
     def _client_shows_forms(self) -> bool:
         """Whether the client advertised standard ACP form elicitation."""
