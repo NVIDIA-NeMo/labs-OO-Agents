@@ -25,6 +25,7 @@ from opentelemetry.trace import Span, Status, StatusCode
 from nooa._bounded_text import cut_text, text_stream
 from nooa.snapshot import (
     Limits,
+    Mapping,
     Snapshot,
     TextStream,
     capture,
@@ -162,14 +163,16 @@ def _exception_stacktrace(exception: BaseException) -> str:
     return render_output(stream.close())
 
 
-def _set_preview(span: Span, direction: str, snapshot: Snapshot) -> str:
+def _set_preview(
+    span: Span, direction: str, snapshot: Snapshot, max_chars: int = _PREVIEW_LIMITS.max_chars
+) -> str:
     """Set ``{direction}.value`` (JSON) and the ``nooa.{direction}.preview.*`` attributes.
 
-    ``direction`` is ``"input"`` or ``"output"``. Returns the JSON text.
+    ``direction`` is ``"input"`` or ``"output"``; ``max_chars``: the bound of
+    the JSON text (``_fields_preview`` gives the bound of its wrapper).
+    Returns the JSON text.
     """
-    text, attributes = render_trace(
-        snapshot, direction=direction, max_chars=_PREVIEW_LIMITS.max_chars
-    )
+    text, attributes = render_trace(snapshot, direction=direction, max_chars=max_chars)
     if direction == "input":
         span.set_attribute(SpanAttributes.INPUT_VALUE, text)
         span.set_attribute(SpanAttributes.INPUT_MIME_TYPE, OpenInferenceMimeTypeValues.JSON.value)
@@ -181,30 +184,47 @@ def _set_preview(span: Span, direction: str, snapshot: Snapshot) -> str:
     return text
 
 
-def _call_snapshot(args: Any, kwargs: Any) -> Snapshot:
-    """A call's ``{"args": [...], "kwargs": {...}}``, both keys kept whatever their size."""
-    return capture_fields(args=args, kwargs=kwargs, limits=_PREVIEW_LIMITS)
+def _fields_preview(**fields: Any) -> tuple[Snapshot, int]:
+    """Named parts (``args=..., kwargs=...``) as one wrapper, each part bounded on its own.
+
+    Each field is a separate ``capture`` under ``_PREVIEW_LIMITS`` (its own
+    50,000 chars and 2,000 nodes), so a large early field (stdout, a big
+    positional argument) cannot starve a later one (stderr, kwargs), as
+    each field had its own cap before snapshots. Returns the wrapper and the
+    bound of its JSON: the fields' budgets plus the wrapper's own syntax, so
+    rendering cuts nothing further.
+    """
+    items = tuple((name, capture(value, _PREVIEW_LIMITS)) for name, value in fields.items())
+    # Per field: the key and its JSON syntax (`"name": `, `, `); `{}` once.
+    syntax = 2 + sum(len(name) + 6 for name in fields)
+    bound = _PREVIEW_LIMITS.max_chars * len(fields) + syntax
+    return Mapping("dict", len(items), items, wrapper=True), bound
 
 
-def _code_result_snapshot(result: Any) -> Snapshot:
-    """A code execution's result as a preview.
+def _call_snapshot(args: Any, kwargs: Any) -> tuple[Snapshot, int]:
+    """A call's ``{"args": [...], "kwargs": {...}}`` and its bound; each key kept and bounded on its own."""
+    return _fields_preview(args=args, kwargs=kwargs)
+
+
+def _code_result_snapshot(result: Any) -> tuple[Snapshot, int]:
+    """A code execution's result as a preview, and the bound of its JSON.
 
     An ``ExecutionResult`` (exactly that type: its fields are the framework's
-    own) is ``{stdout, stderr, returned_value}``, every key kept; a cell that
-    returned nothing (the ``_NO_RETURN`` sentinel) shows ``returned_value:
-    null``. Anything else is an ordinary ``capture``, which reads values
-    without running their code (no property is called).
+    own) is ``{stdout, stderr, returned_value}``, every key kept and bounded
+    on its own (``_fields_preview``); a cell that returned nothing (the
+    ``_NO_RETURN`` sentinel) shows ``returned_value: null``. Anything else
+    is an ordinary ``capture``, which reads values without running their
+    code (no property is called).
     """
     from nooa.events import _NO_RETURN, ExecutionResult
 
     if type(result) is not ExecutionResult:
-        return capture(result, _PREVIEW_LIMITS)
+        return capture(result, _PREVIEW_LIMITS), _PREVIEW_LIMITS.max_chars
     returned = result.returned_value
-    return capture_fields(
+    return _fields_preview(
         stdout=result.stdout,
         stderr=result.stderr,
         returned_value=None if returned is _NO_RETURN else returned,
-        limits=_PREVIEW_LIMITS,
     )
 
 
@@ -374,7 +394,7 @@ class OpenInferenceHooks:
         # trace viewer/explorer read ``input.value`` (with a native fallback for
         # older traces that used ``agent.args``/``agent.kwargs``).
         with contextlib.suppress(Exception):
-            _set_preview(span, "input", _call_snapshot(args, kwargs))
+            _set_preview(span, "input", *_call_snapshot(args, kwargs))
 
         # Automatically add any extra kwargs as span attributes
         for key, value in extra_kwargs.items():
@@ -717,11 +737,11 @@ class OpenInferenceHooks:
                 # An ExecutionResult is {stdout, stderr, returned_value} as JSON, every
                 # key kept — gives the ATIF exporter and the viewer a parseable
                 # observation source. Any other result is previewed like a method's.
-                snapshot = _code_result_snapshot(result)
+                snapshot, bound = _code_result_snapshot(result)
                 # OpenInference-standard output is the single canonical representation
                 # (the legacy ``result`` attr is no longer emitted; ``result.type``
                 # metadata has no OI equivalent and is retained).
-                _set_preview(span, "output", snapshot)
+                _set_preview(span, "output", snapshot, bound)
                 span.set_attribute("result.type", type(result).__name__ if result else "None")
             except Exception:
                 pass
@@ -771,7 +791,7 @@ class OpenInferenceHooks:
         # Emit method-call input as the OpenInference-standard input.value (the
         # legacy ``method.args``/``method.kwargs`` attrs are no longer emitted).
         try:
-            args_json = _set_preview(span, "input", _call_snapshot(args, kwargs))
+            args_json = _set_preview(span, "input", *_call_snapshot(args, kwargs))
             # Tool-call identity; fall back to the invocation id when the model
             # provided no tool-call id.
             self._set_tool_call_attrs(

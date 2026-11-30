@@ -135,16 +135,18 @@ def pformat(
 
     result = stream.getvalue()
 
-    # unquote_strings: for top-level strings, _pformat renders repr ('hello').
-    # Strip surrounding quotes so the string renders verbatim in context blocks.
+    # unquote_strings: for top-level strings, _pformat renders a Python literal
+    # ('hello', or triple-quoted with escapes). Context blocks want the text itself.
     # Truncated strings (str(len=N,...) marker) pass through unchanged.
     if unquote_strings and isinstance(obj, str):
-        if max_string is None or len(obj) <= max_string:
-            # Untruncated: strip outer quotes from repr output.
-            for q in ("'''", '"""'):
-                if result.startswith(q) and result.endswith(q):
-                    return result[len(q) : -len(q)]
-            if len(result) >= 2 and result[0] == result[-1] and result[0] in ("'", '"'):
+        if (max_string is None or len(obj) <= max_string) and result[:1] in ("'", '"'):
+            # Untruncated. A triple-quoted literal (newlines, or both quote kinds)
+            # escapes backslashes, \r, non-printable characters and a closing
+            # quote to stay valid Python; return the string itself instead.
+            if "\n" in obj or ("'" in obj and '"' in obj):
+                return obj
+            # A one-line repr: strip its outer quotes.
+            if len(result) >= 2 and result[0] == result[-1]:
                 return result[1:-1]
 
     return result

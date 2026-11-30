@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Trace previews: span ``input.value`` / ``output.value`` go through ``nooa.snapshot``.
 
-The preview is ``render_trace(capture(value))``'s JSON, always valid and at most 50,000
-characters, plus the ``nooa.{input,output}.preview.*`` attributes.
+A standalone preview is ``render_trace(capture(value))``'s JSON, always valid and at
+most 50,000 characters, plus the ``nooa.{input,output}.preview.*`` attributes. A call's
+``{args, kwargs}`` and an ``ExecutionResult``'s ``{stdout, stderr, returned_value}``
+bound each field on its own (50,000 characters each), so a large field leaves the
+others whole.
 """
 
 import json
@@ -101,28 +104,102 @@ def test_pydantic_model_shows_its_fields():
 
 def test_call_input_keeps_args_and_kwargs_on_overflow():
     span = _Span()
-    text = _set_preview(span, "input", _call_snapshot(["x" * 200_000], {"k": "y" * 200_000}))
+    text = _set_preview(span, "input", *_call_snapshot(["x" * 200_000], {"k": "y" * 200_000}))
     parsed = json.loads(text)
     assert set(parsed) == {"args", "kwargs"}
-    assert len(text) <= MAX
+    # Each field is bounded on its own: both are cut, neither starves the other.
+    assert 40_000 < len(parsed["args"][0]) < MAX
+    assert 40_000 < len(parsed["kwargs"]["k"]) < MAX
+    assert len(text) <= 2 * MAX + 100
     assert span.attributes[SpanAttributes.INPUT_VALUE] == text
     assert span.attributes["nooa.input.preview.incomplete"] is True
+    assert set(span.attributes["nooa.input.preview.paths"]) == {"/args/0", "/kwargs/k"}
+
+
+def test_call_input_keeps_kwargs_after_a_large_positional_argument():
+    # Review of #580: one shared budget gave kwargs ``{}`` after a 60,000-char arg.
+    span = _Span()
+    text = _set_preview(span, "input", *_call_snapshot(("y" * 60_000,), {"flag": "KW"}))
+    parsed = json.loads(text)
+    assert parsed["kwargs"] == {"flag": "KW"}
+    assert 40_000 < len(parsed["args"][0]) < MAX
+    assert span.attributes["nooa.input.preview.paths"] == ("/args/0",)
 
 
 def test_execution_result_keeps_every_key():
-    snapshot = _code_result_snapshot(
+    snapshot, bound = _code_result_snapshot(
         ExecutionResult(stdout="s" * 100_000, stderr="e" * 100_000, returned_value=[1] * 100_000)
     )
     span = _Span()
-    parsed = json.loads(_set_preview(span, "output", snapshot))
+    text = _set_preview(span, "output", snapshot, bound)
+    parsed = json.loads(text)
     assert set(parsed) == {"stdout", "stderr", "returned_value"}
-    assert parsed["stdout"].startswith("s")
+    assert parsed["stdout"].startswith("s") and len(parsed["stdout"]) > 40_000
+    assert parsed["stderr"].startswith("e") and len(parsed["stderr"]) > 40_000
+    assert len(parsed["returned_value"]) > 1_000
+    assert len(text) <= bound <= 3 * MAX + 100
     assert span.attributes["nooa.output.preview.incomplete"] is True
 
 
+def test_execution_result_keeps_stderr_and_value_after_full_stdout():
+    # Review of #580: stdout at the default max_stdout (50,000) left
+    # ``"stderr": ""`` and ``"returned_value": {}``; on main each field had its own cap.
+    snapshot, bound = _code_result_snapshot(
+        ExecutionResult(stdout="x" * 60_000, stderr="ERR-tail", returned_value={"k": 1})
+    )
+    span = _Span()
+    parsed = json.loads(_set_preview(span, "output", snapshot, bound))
+    assert parsed["stderr"] == "ERR-tail"
+    assert parsed["returned_value"] == {"k": 1}
+    assert 40_000 < len(parsed["stdout"]) < MAX
+    assert span.attributes["nooa.output.preview.paths"] == ("/stdout",)
+
+
+def test_execution_result_fields_keep_utf8_whole_and_never_run_repr():
+    class Bomb:
+        def __repr__(self):
+            raise RuntimeError("boom")
+
+        @property
+        def prop(self):
+            raise RuntimeError("getter ran")
+
+    snapshot, bound = _code_result_snapshot(
+        ExecutionResult(stdout="é" * 60_000, stderr="ünïcode ✓", returned_value=Bomb())
+    )
+    span = _Span()
+    text = _set_preview(span, "output", snapshot, bound)
+    parsed = json.loads(text)
+    # JSON escapes "é" as 6 characters, so about 50,000 / 6 of them fit.
+    assert set(parsed["stdout"]) == {"é"} and len(parsed["stdout"]) > 8_000
+    assert parsed["stderr"] == "ünïcode ✓"
+    assert parsed["returned_value"].startswith("<opaque: ")
+    assert len(text) <= bound
+
+
+def test_execution_result_value_stays_node_and_depth_bounded():
+    cyclic: list = []
+    cyclic.append(cyclic)
+    deep: dict = {}
+    current = deep
+    for _ in range(500):
+        current["n"] = {}
+        current = current["n"]
+    for value in (cyclic, deep, list(range(100_000))):
+        snapshot, bound = _code_result_snapshot(
+            ExecutionResult(stdout="o" * 60_000, stderr="e", returned_value=value)
+        )
+        span = _Span()
+        text = _set_preview(span, "output", snapshot, bound)
+        parsed = json.loads(text)
+        assert parsed["stderr"] == "e"
+        assert len(text) <= bound
+        assert span.attributes["nooa.output.preview.incomplete"] is True
+
+
 def test_execution_result_without_return_shows_null():
-    snapshot = _code_result_snapshot(ExecutionResult(stdout="hi\n", stderr=""))
-    parsed = json.loads(_set_preview(_Span(), "output", snapshot))
+    snapshot, bound = _code_result_snapshot(ExecutionResult(stdout="hi\n", stderr=""))
+    parsed = json.loads(_set_preview(_Span(), "output", snapshot, bound))
     assert parsed == {"stdout": "hi\n", "stderr": "", "returned_value": None}
 
 

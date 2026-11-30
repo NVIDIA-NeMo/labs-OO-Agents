@@ -16,11 +16,31 @@ to follow semantic versioning.
   `[... N chars omitted; full output not kept]`) only if its rendering is
   still longer. Without `max_chars` it is `pformat`, unchanged.
 - Trace span `input.value` / `output.value` are `nooa.snapshot` previews:
-  `render_trace(capture(value))` JSON (at most 50,000 chars, always
-  `application/json`), with `nooa.{input,output}.preview.*` attributes saying
-  what was cut. Values are read without running their code, so an unknown
-  type shows as `"<opaque: Type>"` instead of its repr. ACP and CLI activity
-  cards cut output with `render_output`'s line instead of `<truncated-output>`.
+  `render_trace(capture(value))` JSON (a standalone value is at most 50,000
+  chars, always `application/json`), with `nooa.{input,output}.preview.*` attributes saying
+  what was cut. A call's `{"args", "kwargs"}` and a code execution's
+  `{"stdout", "stderr", "returned_value"}` bound each field on its own (50,000
+  chars and 2,000 nodes each, as each field had its own cap before), so a
+  full stdout or a large positional argument leaves `stderr` and `kwargs`
+  whole. Values are read without running their code, so an unknown type
+  shows as `"<opaque: Type>"` instead of its repr. ACP and CLI activity cards
+  cut output with `render_output`'s line instead of `<truncated-output>`.
+- **Behaviour change:** a docstring placeholder `{expr}` (method docstrings,
+  Task prompts, the class-docstring system prompt) with no conversion and no
+  format spec inserts a non-string value in its bounded snapshot notation
+  (`render_python`, under the agent's `prefill_format` limits, read without
+  running the value's code) instead of `str(value)`. A string, number, `None`,
+  bool, or small list, tuple or dict reads as before, but
+  `{self.workdir}` with `Path("/w/r")` now gives `PosixPath('/w/r')` (was
+  `/w/r`), a `Decimal("1.50")` gives `Decimal('1.50')` (was `1.50`), a
+  `date(2026, 11, 30)` gives `datetime.date(2026, 11, 30)` (was `2026-11-30`),
+  an exception gives `ValueError('bad')` (was `bad`), and a 40-item list is
+  elided (`list(len=40, [:13]=[...], [-12:]=[...])`). To keep the `str()` text,
+  write `{expr!s}` or `{str(expr)}` (`/w/r`, `1.50`, `2026-11-30`, `bad`);
+  `{expr!r}` gives `repr()`, and a format spec (`{self.price:.1f}` gives `1.5`) is
+  applied as before. Every placeholder's text is then cut to
+  `TruncationConfig.placeholder_chars` (50,000; `None`: whole). See
+  `nooa.runtime.placeholders`.
 - `nooa.agentdoc.TruncatingStringIO` and `FileBackedTruncatingStringIO` (and
   their `nooa.runtime` re-exports) are removed: use `nooa.snapshot.TextStream`
   and `render_output`. `LineSplitter` and `bounded_lines` move from
