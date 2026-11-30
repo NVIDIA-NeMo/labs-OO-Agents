@@ -152,7 +152,7 @@ class CachedBlockFormatter(BlockFormatter):
 
         match self.live_context:
             case DynamicLiveContext():
-                messages.extend(_render_events(message_blocks, self.cell_output_in_tool_result))
+                messages.extend(_render_events(message_blocks))
                 if dynamic_blocks:
                     # Always append; never merge into a trailing event. Merging
                     # would mutate the bytes of a historical event message
@@ -166,7 +166,7 @@ class CachedBlockFormatter(BlockFormatter):
                 # Under append the live context is already in the history: the
                 # runtime records a LiveContextSnapshot event before the request
                 # (see ``snapshot_event``), rendered raw like what the model saw.
-                messages.extend(_render_events(message_blocks, self.cell_output_in_tool_result))
+                messages.extend(_render_events(message_blocks))
                 messages.append(boundary)
         return messages
 
@@ -202,14 +202,8 @@ def _is_expression_block(block: ResolvedBlock) -> bool:
     return block.metadata.source_dynamic
 
 
-def _render_events(
-    blocks: list[ResolvedBlock], cell_output_in_tool_result: bool = True
-) -> list[RenderedMessage]:
-    return _event_blocks_to_messages(
-        blocks,
-        wrap_content=_xml_message_content_shim,
-        cell_output_in_tool_result=cell_output_in_tool_result,
-    )
+def _render_events(blocks: list[ResolvedBlock]) -> list[RenderedMessage]:
+    return _event_blocks_to_messages(blocks, wrap_content=_xml_message_content_shim)
 
 
 def live_blocks(blocks: list[ResolvedBlock]) -> list[ResolvedBlock]:

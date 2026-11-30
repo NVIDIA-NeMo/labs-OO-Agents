@@ -12,9 +12,7 @@ to follow semantic versioning.
   keeps the receipt, and its output follows as before, because a nested request
   already showed the receipt. Only the rendered request changes; events and
   stored sessions do not. The first request after upgrading re-renders the
-  history of a running session, so its cached prompt prefix is missed once. Set
-  `BlockFormatter.cell_output_in_tool_result = False` for the previous
-  rendering.
+  history of a running session, so its cached prompt prefix is missed once.
 - A `BashSession` dropped without `close()` now reliably ends its bash when it
   is garbage collected or the interpreter exits, honouring
   `keep_background_on_close` (now also a settable property). One internal

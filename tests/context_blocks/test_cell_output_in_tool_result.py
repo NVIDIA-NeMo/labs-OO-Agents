@@ -106,16 +106,6 @@ def test_cached_formatter_moves_the_output_too():
     assert shape[1][1].startswith('<sys tag="7">\nPythonOutput(')
 
 
-@pytest.mark.parametrize("formatter_cls", [XMLBlockFormatter, CachedBlockFormatter])
-def test_switched_off_keeps_the_receipt(formatter_cls):
-    formatter = formatter_cls()
-    formatter.cell_output_in_tool_result = False
-    shape = _shape(formatter.format(_one_cell()))
-    assert [role for role, _ in shape] == [Role.ASSISTANT, Role.TOOL, Role.USER]
-    assert shape[1][1] == RECEIPT
-    assert shape[2][1].startswith('<sys tag="7">\nPythonOutput(')
-
-
 def _nested_blocks() -> list[ResolvedBlock]:
     outer = _turn("outer")
     inner = _turn("inner")
@@ -152,12 +142,10 @@ def test_cell_with_a_nested_generation_keeps_the_receipt():
     assert "outer done" in shape[5][1]
 
 
-@pytest.mark.parametrize("on", [True, False])
 @pytest.mark.parametrize("formatter_cls", [XMLBlockFormatter, CachedBlockFormatter])
-def test_each_request_extends_the_previous_one(formatter_cls, on):
+def test_each_request_extends_the_previous_one(formatter_cls):
     """Rendering a longer event list never rewrites what a shorter one produced."""
     formatter = formatter_cls()
-    formatter.cell_output_in_tool_result = on
     blocks = _nested_blocks()
     # Points at which a model request is built: during the nested generation (the
     # outer cell is still running), after the nested cell, after the outer cell,
@@ -294,3 +282,22 @@ async def test_codeact_nested_generation_keeps_the_outer_receipt():
     assert "inner printed" in tool_results["inner_1"]
     assert "outer again" in tool_results["outer_2"]
     assert not any("inner printed" in text or "outer again" in text for text in user_texts)
+
+
+def test_a_reused_tool_call_id_keeps_each_output_with_its_own_call():
+    """Providers may reuse tool-call ids; pairing is by call event, not by id."""
+    first, second = _turn("c1"), _turn("c1")
+    blocks = [
+        _turn_block(first),
+        _call_block("c1", first),
+        _output_block("c1", "7", stdout="first\n"),
+        _turn_block(second),
+        _call_block("c1", second),
+        _output_block("c1", "9", stdout="second\n"),
+    ]
+    earlier = _shape(XMLBlockFormatter().format(blocks[:3]))
+    shape = _shape(XMLBlockFormatter().format(blocks))
+    assert [role for role, _ in shape] == [Role.ASSISTANT, Role.TOOL, Role.ASSISTANT, Role.TOOL]
+    assert "first" in shape[1][1]
+    assert "second" in shape[3][1]
+    assert shape[:2] == earlier
