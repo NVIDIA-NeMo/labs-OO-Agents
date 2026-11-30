@@ -771,8 +771,13 @@ class AtomAgent(
             pending, self._pending_cell_state = self._pending_cell_state, None
             if pending is not None:
                 from nooa.runtime.cell_state import apply as apply_cell_state
+                from nooa.runtime.cell_state import bind_failure_notice
 
                 report = apply_cell_state(owner, pending)
+                # The restart notice listed decoded names; correct it for any that failed to bind.
+                correction = bind_failure_notice(report)
+                if correction is not None:
+                    self._system_messages_in.put(correction)
                 if report.failed:
                     logger.warning(
                         "Cell state: %d name(s) not restored: %s",
@@ -798,9 +803,9 @@ class AtomAgent(
         try:
             self._saved_cell_state = capture_cell_state(namespace)
         except Exception:  # noqa: BLE001 - a checkpoint must never fail on cell state
-            logger.warning(
-                "Cell state: capture failed; keeping the previous saved state", exc_info=True
-            )
+            # An older capture would restore names since changed or deleted: save none.
+            self._saved_cell_state = None
+            logger.warning("Cell state: capture failed; no cell state saved", exc_info=True)
 
     @hidden
     @no_trace

@@ -336,3 +336,96 @@ def test_an_instance_of_a_class_that_did_not_restore_fails_only_itself():
     report = cell_state.apply(fresh, saved)
     assert report.restored == ["ok"]
     assert "Ghost" in report.failed[0]["reason"] and "ghost" not in fresh.globals
+
+
+async def test_an_oversized_value_is_refused_before_it_is_packed(monkeypatch):
+    ns = namespace()
+    await fill(ns, "rows = [b'x' * 100] * 50\nsmall = [1, 2]\ntext = {'k': 'v' * 5000}")
+    packed = []
+    real = cell_state.pack_value
+    monkeypatch.setattr(cell_state, "pack_value", lambda v: packed.append(v) or real(v))
+    saved = cell_state.capture(ns, max_variable_bytes=2000)
+    reasons = {entry["name"]: entry["reason"] for entry in saved["skipped"]}
+    assert "per-name cap" in reasons["rows"] and "per-name cap" in reasons["text"]
+    assert packed == [[1, 2]] and set(saved["values"]) == {"small"}
+    assert not cell_state.over_size({"a": [1, (2, 3)], "b": "xy"}, 64)
+
+
+def test_deeply_nested_sources_fail_only_their_name():
+    deep = "def deep():\n    return " + "+".join(["1"] * 200_000)  # RecursionError in ast
+    snapshot = {
+        "version": cell_state.FORMAT_VERSION,
+        "functions": {"deep": deep, "fine": "def fine():\n    return 1"},
+        "classes": {"Deep": "class Deep:\n    x = " + "+".join(["1"] * 200_000)},
+    }
+    fresh = namespace()
+    report = cell_state.apply(fresh, snapshot)
+    assert report.restored == ["fine"]
+    assert {entry["name"] for entry in report.failed} == {"deep", "Deep"}
+
+
+def test_a_restored_helper_may_not_write_a_reserved_runtime_global():
+    snapshot = {
+        "version": cell_state.FORMAT_VERSION,
+        "functions": {
+            "hijack": "def hijack():\n    global return_result\n    return_result = None",
+            "fine": "def fine():\n    return 1",
+        },
+    }
+    fresh = namespace()
+    report = cell_state.apply(fresh, snapshot)
+    assert report.restored == ["fine"] and "hijack" not in fresh.globals
+    assert "reserved runtime global" in report.failed[0]["reason"]
+    assert report.not_bound == report.failed
+    assert "hijack" in cell_state.bind_failure_notice(report)
+
+
+def test_string_annotations_must_be_plain_types_too():
+    ok = (
+        "class Ok(BaseModel):\n    a: 'int' = 1\n    b: 'list[str] | None' = None\n"
+        "    c: Literal['any text', 2] = 2"
+    )
+    cell_state.validate_class_source(ok, "Ok")
+    bad = "class Bad(BaseModel):\n    x: \"__import__('os').system('id')\" = 1"
+    try:
+        cell_state.validate_class_source(bad, "Bad")
+    except ValueError as exc:
+        assert "not a plain type" in str(exc)
+    else:
+        raise AssertionError("a call in a string annotation was accepted")
+
+
+async def test_a_set_of_cell_class_instances_costs_only_its_name():
+    ns = namespace()
+    await fill(
+        ns,
+        "import enum\nclass Color(enum.Enum):\n    RED = 1\ncolors = {Color.RED}\ncount = 3",
+    )
+    saved = cell_state.capture(ns)
+    assert "colors" in {entry["name"] for entry in saved["skipped"]}
+    assert set(saved["values"]) == {"count"} and "Color" in saved["classes"]
+
+
+async def test_a_value_that_raises_while_saved_costs_only_its_name():
+    ns = namespace()
+    await fill(
+        ns,
+        "class Meta(type):\n    def __getattribute__(cls, name):\n"
+        "        if name == '_generated_source':\n            raise RuntimeError('no')\n"
+        "        return super().__getattribute__(name)\n"
+        "class Odd(metaclass=Meta):\n    pass\nkept = 1",
+    )
+    saved = cell_state.capture(ns)
+    reasons = {entry["name"]: entry["reason"] for entry in saved["skipped"]}
+    assert "RuntimeError" in reasons["Odd"] and saved["values"].keys() == {"kept"}
+
+
+async def test_a_class_whose_metaclass_rejects_attribute_writes_still_defines():
+    ns = namespace()
+    await fill(
+        ns,
+        "class Frozen(type):\n    def __setattr__(cls, name, value):\n"
+        "        raise AttributeError('read-only')\n"
+        "class Locked(metaclass=Frozen):\n    n = 2\nresult = Locked.n",
+    )
+    assert ns.globals["result"] == 2

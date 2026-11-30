@@ -72,7 +72,11 @@ def framework_name_allowed(name: str, reserved: frozenset[str]) -> bool:
 
 def _source_decorator(source: str):
     def attach(function):
-        function._generated_source = source
+        # Persistence metadata only: a class whose metaclass rejects the write still works.
+        try:
+            function._generated_source = source
+        except (AttributeError, TypeError):
+            pass
         return function
 
     return attach

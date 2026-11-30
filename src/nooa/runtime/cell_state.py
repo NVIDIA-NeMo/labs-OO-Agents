@@ -46,6 +46,7 @@ import enum
 import importlib
 import json
 import logging
+import symtable
 import sys
 import types
 from dataclasses import dataclass, field
@@ -55,6 +56,7 @@ import msgpack
 from pydantic import BaseModel
 
 from nooa.errors.storage import DeserializationError, SerializationError
+from nooa.runtime.execution_namespace import _check_reserved
 from nooa.storage.serialization import SKIP, deserialize, serialize
 
 logger = logging.getLogger(__name__)
@@ -148,6 +150,36 @@ def pack_value(value: Any) -> bytes:
         if isinstance(exc, NotPlainData):
             raise
         raise NotPlainData(str(exc)) from exc
+
+
+def over_size(value: Any, cap: int) -> bool:
+    """Whether plain data in ``value`` surely packs to more than ``cap`` bytes.
+
+    A bounded walk that checks ``len()`` before it descends, so a huge value is
+    refused without building its msgpack copy. It counts a lower bound (one byte
+    per item, the length of each ``str``/``bytes``), so ``False`` still needs the
+    real size check after packing.
+    """
+    budget = cap
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        budget -= 1
+        kind = type(item)
+        if kind is str or kind is bytes:
+            budget -= len(item)
+        elif kind in (list, tuple, set, frozenset):
+            if len(item) > budget:
+                return True
+            stack.extend(item)
+        elif kind is dict:
+            if 2 * len(item) > budget:
+                return True
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        if budget < 0:
+            return True
+    return False
 
 
 def unpack_value(blob: bytes) -> Any:
@@ -251,6 +283,13 @@ def validate_function_source(source: str, name: str) -> ast.Module:
     ``def``/``async def`` bound to ``name``.
     """
     try:
+        return _validate_function_source(source, name)
+    except (RecursionError, MemoryError):
+        raise ValueError("source is nested too deeply") from None
+
+
+def _validate_function_source(source: str, name: str) -> ast.Module:
+    try:
         tree = ast.parse(source)
     except SyntaxError as exc:
         raise ValueError(f"source does not parse ({exc.msg})") from None
@@ -280,21 +319,42 @@ def _function_source(value: Any, name: str, owner_globals: dict[str, Any]) -> st
 # --------------------------------------------------------------- classes
 
 
-def _annotation_ok(node: ast.AST) -> bool:
-    """Names, attributes, subscripts, unions and string/None constants: no calls."""
+LITERAL_TYPES = frozenset({"Literal", "typing.Literal", "typing_extensions.Literal"})
+
+
+def _annotation_ok(node: ast.AST, depth: int = 0) -> bool:
+    """Names, attributes, subscripts, unions and None/quoted-type constants: no calls.
+
+    A string is a forward reference that Pydantic evaluates, so it must parse to
+    an annotation under the same rules; only ``Literal[...]`` holds plain literals.
+    """
+    if depth > 32:
+        return False
     if isinstance(node, ast.Constant):
-        return node.value is None or isinstance(node.value, str)
+        if node.value is None:
+            return True
+        if not isinstance(node.value, str):
+            return False
+        try:
+            quoted = ast.parse(node.value.strip(), mode="eval").body
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return False
+        return _annotation_ok(quoted, depth + 1)
     if isinstance(node, ast.Name):
         return True
     if isinstance(node, ast.Attribute):
         return _dotted(node) is not None
     if isinstance(node, ast.Subscript):
         inner = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
-        return _annotation_ok(node.value) and all(_annotation_ok(e) for e in inner)
+        if _dotted(node.value) in LITERAL_TYPES:
+            return all(_literal(e) for e in inner)
+        return _annotation_ok(node.value, depth + 1) and all(
+            _annotation_ok(e, depth + 1) for e in inner
+        )
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return _annotation_ok(node.left) and _annotation_ok(node.right)
+        return _annotation_ok(node.left, depth + 1) and _annotation_ok(node.right, depth + 1)
     if isinstance(node, (ast.List, ast.Tuple)):
-        return all(_annotation_ok(e) for e in node.elts)
+        return all(_annotation_ok(e, depth + 1) for e in node.elts)
     return False
 
 
@@ -310,6 +370,13 @@ def validate_class_source(source: str, name: str) -> tuple[ast.Module, ClassSpec
     Raises :class:`ValueError` with a reason when defining the class could run
     anything but library code.
     """
+    try:
+        return _validate_class_source(source, name)
+    except (RecursionError, MemoryError):
+        raise ValueError("source is nested too deeply") from None
+
+
+def _validate_class_source(source: str, name: str) -> tuple[ast.Module, ClassSpec]:
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
@@ -435,8 +502,14 @@ def encode_instances(value: Any, classes: dict[str, type], depth: int = 0) -> An
         if INSTANCE_KEY in value:
             raise NotPlainData(f"dict key {INSTANCE_KEY!r} is reserved")
         return {k: encode_instances(v, classes, depth + 1) for k, v in value.items()}
-    if type(value) in (list, tuple, set, frozenset):
+    if type(value) in (list, tuple):
         return type(value)(encode_instances(v, classes, depth + 1) for v in value)
+    if type(value) in (set, frozenset):
+        items = [encode_instances(v, classes, depth + 1) for v in value]
+        try:
+            return type(value)(items)
+        except TypeError:  # an instance marker is a dict, so it cannot be a set member
+            raise NotPlainData("a set of cell-class instances cannot be kept") from None
     return value
 
 
@@ -482,6 +555,47 @@ def _skip(report: CaptureReport, name: str, value: Any, reason: str) -> None:
     report.skipped.append({"name": name, "type": type(value).__name__[:80], "reason": reason[:200]})
 
 
+def _encode_name(
+    name: str,
+    value: Any,
+    globals_: dict[str, Any],
+    cell_classes: dict[str, type],
+    max_variable_bytes: int,
+) -> str | tuple[str, bytes, Any, set[str]]:
+    """``(kind, payload, saved form, classes needed)`` for one non-class name, or why not."""
+    if isinstance(value, types.ModuleType):
+        return "module: import it again"
+    if isinstance(value, types.FunctionType):
+        try:
+            source = _function_source(value, name, globals_)
+        except ValueError as exc:
+            return f"function not kept: {exc}"
+        return "function", source.encode("utf-8"), source, set()
+    if over_size(value, max_variable_bytes):
+        return f"exceeds the per-name cap of {max_variable_bytes} bytes"
+    try:
+        payload = pack_value(value)
+        return "value", payload, base64.b64encode(payload).decode("ascii"), set()
+    except RecursionError:
+        return "not plain data: nested too deeply"
+    except NotPlainData:
+        pass
+    try:
+        # Instances of this session's own classes, by field data.
+        payload = pack_value(encode_instances(value, cell_classes))
+        return "instance", payload, base64.b64encode(payload).decode("ascii"), set()
+    except (NotPlainData, RecursionError):
+        pass
+    if hasattr(type(value), SOURCE_ATTRIBUTE):
+        return f"instance of {type(value).__name__}, a cell class that is not restorable"
+    # Else keep it if (and only if) ``self.v`` would.
+    try:
+        blob, needed = serialize_like_vars(value)
+    except NotPlainData as exc:
+        return f"not kept: {exc}"
+    return "model", json.dumps(blob, sort_keys=True).encode("utf-8"), blob, needed
+
+
 def capture(
     namespace: Any,
     *,
@@ -517,6 +631,9 @@ def capture(
             except ValueError as exc:
                 _skip(report, name, value, f"class not kept: {exc}")
                 continue
+            except Exception as exc:  # noqa: BLE001 - e.g. a metaclass that raises on read
+                _skip(report, name, value, f"class not kept: {type(exc).__name__}: {exc}")
+                continue
             cell_classes[name] = value
             classes[name] = source
     total = 0
@@ -534,46 +651,14 @@ def capture(
         value = globals_[name]
         if isinstance(value, type):
             continue
-        if isinstance(value, types.ModuleType):
-            _skip(report, name, value, "module: import it again")
+        try:
+            entry = _encode_name(name, value, globals_, cell_classes, max_variable_bytes)
+        except Exception as exc:  # noqa: BLE001 - one bad value costs only its name
+            entry = f"could not be saved ({type(exc).__name__}: {exc})"
+        if isinstance(entry, str):
+            _skip(report, name, value, entry)
             continue
-        if isinstance(value, types.FunctionType):
-            try:
-                source = _function_source(value, name, globals_)
-            except ValueError as exc:
-                _skip(report, name, value, f"function not kept: {exc}")
-                continue
-            payload = source.encode("utf-8")
-            kind = "function"
-        else:
-            kind = "value"
-            try:
-                payload = pack_value(value)
-            except RecursionError:
-                _skip(report, name, value, "not plain data: nested too deeply")
-                continue
-            except NotPlainData:
-                try:
-                    # Instances of this session's own classes, by field data.
-                    payload = pack_value(encode_instances(value, cell_classes))
-                    kind = "instance"
-                except (NotPlainData, RecursionError):
-                    if hasattr(type(value), SOURCE_ATTRIBUTE):
-                        _skip(
-                            report,
-                            name,
-                            value,
-                            f"instance of {type(value).__name__}, a cell class that is not restorable",
-                        )
-                        continue
-                    # Else keep it if (and only if) ``self.v`` would.
-                    try:
-                        blob, needed = serialize_like_vars(value)
-                    except NotPlainData as exc:
-                        _skip(report, name, value, f"not kept: {exc}")
-                        continue
-                    payload = json.dumps(blob, sort_keys=True).encode("utf-8")
-                    kind = "model"
+        kind, payload, saved, needed = entry
         if len(payload) > max_variable_bytes:
             _skip(
                 report,
@@ -592,14 +677,14 @@ def capture(
             continue
         total += len(payload)
         if kind == "function":
-            functions[name] = source
+            functions[name] = saved
         elif kind == "model":
-            models[name] = blob
+            models[name] = saved
             allowlist |= needed
         elif kind == "instance":
-            instances[name] = base64.b64encode(payload).decode("ascii")
+            instances[name] = saved
         else:
-            values[name] = base64.b64encode(payload).decode("ascii")
+            values[name] = saved
         report.saved.append(name)
     report.bytes = total
     return {
@@ -625,6 +710,8 @@ class RestoreReport:
     failed: list[dict[str, str]] = field(default_factory=list)
     # Names the capture left out, with its reasons, so the notice can list them too.
     not_saved: list[dict[str, str]] = field(default_factory=list)
+    # Names that decoded but failed when bound (a subset of ``failed``), set by ``apply``.
+    not_bound: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -745,6 +832,11 @@ def _define(namespace: Any, name: str, source: str, tree: ast.Module, needs: dic
     bound by a cell to something else fails the definition rather than running it.
     """
     globals_ = namespace.globals
+    # The rule a cell meets: no write to a reserved runtime global (``return_result``...).
+    _check_reserved(
+        symtable.symtable(source, f"<restored {name}>", "exec"),
+        getattr(namespace, "reserved", frozenset()),
+    )
     added: list[str] = []
     for lib_name, obj in needs.items():
         if lib_name in globals_:
@@ -778,6 +870,7 @@ def apply(namespace: Any, snapshot: dict[str, Any]) -> RestoreReport:
     """
     staged = decode(snapshot)
     report = staged.report
+    decode_failures = len(report.failed)
     globals_ = namespace.globals
     for name, value in staged.values.items():
         globals_[name] = value
@@ -823,7 +916,19 @@ def apply(namespace: Any, snapshot: dict[str, Any]) -> RestoreReport:
             globals_.pop(name, None)
             report.failed.append({"name": name, "reason": f"definition failed ({exc})"[:200]})
     report.restored.sort()
+    report.not_bound = report.failed[decode_failures:]
     return report
+
+
+def bind_failure_notice(report: RestoreReport) -> str | None:
+    """A follow-up to :func:`restore_notice` for names that decoded but failed to bind."""
+    if not report.not_bound:
+        return None
+    problems = "; ".join(f"{e['name']} ({e.get('reason', '')})" for e in report.not_bound)
+    return (
+        "[python-state-restored] Correction: these names were announced as available but "
+        f"could not be defined again; recreate them if needed: {problems}."
+    )
 
 
 def restore_notice(report: RestoreReport) -> str:
