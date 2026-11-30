@@ -178,7 +178,8 @@ def test_launch_project_trust_follows_the_cwd(user_dir, tmp_path, monkeypatch):
 def _loose_skill(path: Path, marker: Path) -> None:
     path.write_text(
         f"from pathlib import Path\nPath({str(marker)!r}).write_text('x')\n"
-        'from nooa.skill import Skill\n\n\nclass Probe(Skill):\n    """Probe."""\n'
+        'from nooa.skill import Skill\n\n\nclass Probe(Skill):\n    """Probe."""\n',
+        encoding="utf-8",
     )
 
 
