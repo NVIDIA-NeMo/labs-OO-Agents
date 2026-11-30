@@ -275,7 +275,9 @@ async def test_persistent_requests_run_in_order(manager, tmp_path):
     assert all(r.returncode == 0 for r in results)
     r = await sh.send("echo $X; pwd")
     assert r.stdout == "4\n/tmp\n"
-    assert (tmp_path / "order.txt").read_text(encoding="utf-8") == "0\n1\n2\n3\n4\n"  # FIFO despite sleeps
+    assert (tmp_path / "order.txt").read_text(
+        encoding="utf-8"
+    ) == "0\n1\n2\n3\n4\n"  # FIFO despite sleeps
 
 
 async def test_independent_shells(manager, tmp_path):
@@ -743,7 +745,9 @@ async def test_user_traps_persist_and_work(tmp_path):
             "trap -- 'echo got >>usr1.log' SIGUSR1\ntrap -- ':' DEBUG\ntrap -- 'echo bye' EXIT\n"
         )
         await sh.run("kill -USR1 $$; true")
-        assert (tmp_path / "usr1.log").read_text(encoding="utf-8") == "got\n"  # the user's trap, not ours
+        assert (tmp_path / "usr1.log").read_text(
+            encoding="utf-8"
+        ) == "got\n"  # the user's trap, not ours
         await sh.run("trap - DEBUG")
         r = await sh.run("trap -p DEBUG; trap -p USR1")
         assert r.stdout == "trap -- 'echo got >>usr1.log' SIGUSR1\n"

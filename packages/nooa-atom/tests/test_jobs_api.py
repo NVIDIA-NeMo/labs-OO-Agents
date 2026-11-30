@@ -177,7 +177,9 @@ def test_log_size_distinguishes_an_empty_file_from_an_unreadable_file(tmp_path):
     assert _file_size(str(tmp_path / "missing.log")) is None
 
 
-async def test_cut_tail_names_the_log_without_inventing_an_unknown_size(agent, tmp_path, monkeypatch):
+async def test_cut_tail_names_the_log_without_inventing_an_unknown_size(
+    agent, tmp_path, monkeypatch
+):
     monkeypatch.setattr("nooa_atom.agent.jobs._file_size", lambda _path: None)
     await agent.jobs.run("seq 1 20000", name="unknown_size", log_path="unknown.log")
     item = await _next(agent)
