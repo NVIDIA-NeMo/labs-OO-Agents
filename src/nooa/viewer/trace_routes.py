@@ -422,7 +422,9 @@ def get_trace_media(session_id: str, hash: str) -> Response:
 
     LLM spans reference media by block hash (``media_ref_url``) rather than
     inlining data URLs, so ``/api/trace`` stays small. Responses are sent
-    ``Cache-Control: no-store`` because the media may be auth-protected.
+    ``Cache-Control: private, max-age=31536000, immutable``: a block is
+    addressed by its hash, so its bytes never change, and ``private`` keeps
+    shared caches from storing media that may sit behind viewer auth.
     """
     from nooa.tracing._media_parts import describe_media_block, media_bytes
 
@@ -440,8 +442,8 @@ def get_trace_media(session_id: str, hash: str) -> Response:
     mime = desc.get("mime_type") or ""
     headers = {
         "X-Content-Type-Options": "nosniff",
-        # Media may be behind viewer auth: never let a browser or proxy keep it.
-        "Cache-Control": "no-store",
+        # Hash-addressed, so never changes; private: may be behind viewer auth.
+        "Cache-Control": "private, max-age=31536000, immutable",
     }
     if mime not in _INLINE_MEDIA_TYPES:
         mime = "application/octet-stream"

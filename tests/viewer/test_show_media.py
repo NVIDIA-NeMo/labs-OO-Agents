@@ -163,7 +163,7 @@ def test_ui_spans_reference_media_by_hash_without_payload(client):
     assert img.headers["content-type"] == "image/png"
     assert img.headers["x-content-type-options"] == "nosniff"
     assert img.content == PNG
-    assert img.headers["cache-control"] == "no-store"
+    assert img.headers["cache-control"] == "private, max-age=31536000, immutable"
     pdf = client.get(attrs[f"{p}.1.message_content.media.url"])
     assert pdf.status_code == 200 and pdf.content == PDF
     assert pdf.headers["content-type"] == "application/pdf"
@@ -184,7 +184,7 @@ def test_unsafe_types_download_and_unknown_hash_404(client):
     assert r.headers["content-type"] == "application/octet-stream"
     assert r.headers["content-disposition"] == "attachment"
     assert "sandbox" in r.headers["content-security-policy"]
-    assert r.headers["cache-control"] == "no-store"
+    assert r.headers["cache-control"] == "private, max-age=31536000, immutable"
     assert client.get(otlp_store.media_ref_url(SID, "sha256:nope")).status_code == 404
     assert client.get(otlp_store.media_ref_url("other-session", hashes[0])).status_code == 404
 
