@@ -10,9 +10,10 @@ to follow semantic versioning.
   cell's tool result, in place of the `status: accepted` receipt followed by a
   separate user message. A cell that ran a generation method of the same agent
   keeps the receipt, and its output follows as before, because a nested request
-  already showed the receipt. Only the rendered request changes; events and
-  stored sessions do not. The first request after upgrading re-renders the
-  history of a running session, so its cached prompt prefix is missed once.
+  already showed the receipt. CodeAct records the choice on the output event
+  (`PythonOutput.result_of`), and the formatters follow it. Outputs recorded
+  before this change carry no mark, so existing sessions render as before and
+  keep their cached prompt prefix.
 - A `BashSession` dropped without `close()` now reliably ends its bash when it
   is garbage collected or the interpreter exits, honouring
   `keep_background_on_close` (now also a settable property). One internal
