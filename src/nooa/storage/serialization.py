@@ -799,6 +799,12 @@ def _import_class(fqn: str) -> type:
     it before restoring. Names are resolved with ``inspect.getattr_static``,
     so no ``__getattr__``/``__getattribute__`` hook or descriptor runs.
 
+    One exception: classes that cells define report ``__module__ ==
+    "nooa.runtime.cells"`` and live in the cells' namespaces, not as module
+    attributes. For that module only, a name the static lookup misses is
+    looked up with the module's own ``__getattr__``, which returns only a class
+    a cell in this process already defined and imports nothing.
+
     Raises:
         DeserializationError: If the module is not loaded or the class is not found.
     """
@@ -813,15 +819,19 @@ def _import_class(fqn: str) -> type:
         if len(parts) < 2:
             raise DeserializationError(f"Invalid fully qualified name: {fqn!r}")
         for i in range(len(parts) - 1, 0, -1):
-            obj = sys.modules.get(".".join(parts[:i]))
+            module_name = ".".join(parts[:i])
+            obj = sys.modules.get(module_name)
             if obj is None:
                 not_loaded = True
                 continue
             # Static lookup (``inspect.getattr_static``), not ``getattr``: a
             # module-level ``__getattr__``, a custom ``__getattribute__`` or a
             # descriptor could run code, e.g. import a submodule the snapshot named.
-            for attr in parts[i:]:
-                obj = inspect.getattr_static(obj, attr, _MISSING)
+            for index, attr in enumerate(parts[i:]):
+                found = inspect.getattr_static(obj, attr, _MISSING)
+                if found is _MISSING and index == 0 and module_name == _CELLS_MODULE:
+                    found = _cell_class(obj, attr)
+                obj = found
                 if obj is _MISSING:
                     break
             if obj is not _MISSING:
@@ -832,3 +842,18 @@ def _import_class(fqn: str) -> type:
             f"snapshot never imports modules. Import it before restoring."
         )
     raise DeserializationError(f"Cannot import class {fqn!r}: module or attribute not found")
+
+
+_CELLS_MODULE = "nooa.runtime.cells"
+
+
+def _cell_class(cells_module: Any, name: str) -> Any:
+    """A class a live cell defined, from ``nooa.runtime.cells``'s own lookup, else ``_MISSING``."""
+    lookup = inspect.getattr_static(cells_module, "__getattr__", None)
+    if lookup is None:
+        return _MISSING
+    try:
+        found = lookup(name)
+    except AttributeError:
+        return _MISSING
+    return found if isinstance(found, type) else _MISSING
