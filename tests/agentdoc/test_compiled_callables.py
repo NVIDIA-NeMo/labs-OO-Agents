@@ -160,6 +160,18 @@ def test_python_subclass_of_c_heap_type_is_not_compiled():
     assert "def put(" not in result
 
 
+def test_python_subclass_with_compiled_alias_is_not_compiled():
+    import queue
+
+    from nooa.agentdoc._structured import is_compiled_type
+
+    class MyQueue(queue.SimpleQueue):
+        alias = queue.SimpleQueue.get
+
+    assert not is_compiled_type(MyQueue)
+    assert "def put(" not in doc(MyQueue)
+
+
 def test_derived_non_method_attribute_shadows_compiled_base_method():
     child = type("Child", (FakeCompiled,), {"__module__": "fake_ext", "GetPoints": None})
     result = doc(child)

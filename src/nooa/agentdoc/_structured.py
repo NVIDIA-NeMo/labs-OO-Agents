@@ -72,7 +72,8 @@ def is_compiled_type(cls: type) -> bool:
     if flags & (1 << 8):  # Py_TPFLAGS_IMMUTABLETYPE: C heap types (PyType_FromSpec)
         return True
     # A mutable heap type is a Python class unless its own attributes are compiled
-    # callables only (C heap types created without the immutable flag).
+    # callables only (C heap types created without the immutable flag), and at
+    # least one of them is a descriptor of this class (not an alias of a base's).
     try:
         own = list(vars(cls).values())
     except TypeError:
@@ -81,7 +82,7 @@ def is_compiled_type(cls: type) -> bool:
         inspect.isfunction(v) or isinstance(v, (classmethod, staticmethod, property)) for v in own
     ):
         return False
-    return any(is_compiled_callable(v) for v in own)
+    return any(is_compiled_callable(v) and getattr(v, "__objclass__", None) is cls for v in own)
 
 
 def compiled_callable_owner(obj: Any) -> str | None:
