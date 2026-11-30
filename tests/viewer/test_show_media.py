@@ -203,6 +203,19 @@ def test_media_revalidates_by_hash_etag(client):
 
 
 
+def test_remote_conditional_request_still_needs_auth(client, monkeypatch):
+    """A matching If-None-Match never answers 304 without valid viewer auth."""
+    hashes = _seed(otlp_store._db, [PNG_BLOCK])
+    url = otlp_store.media_ref_url(SID, hashes[0])
+    etag = f'"{hashes[0]}"'
+    monkeypatch.setenv("NOOA_VIEWER_AUTH_TOKEN", "test-viewer-token")
+    with TestClient(app, client=("10.9.9.9", 54321)) as remote:
+        assert remote.get(url, headers={"If-None-Match": etag}).status_code == 401
+        remote.cookies.set(main_module.SESSION_COOKIE, "rotated-token")
+        assert remote.get(url, headers={"If-None-Match": etag}).status_code == 401
+        remote.cookies.set(main_module.SESSION_COOKIE, "test-viewer-token")
+        assert remote.get(url, headers={"If-None-Match": etag}).status_code == 304
+
 def test_code_execution_output_lists_media_refs_without_payload():
     result = SimpleNamespace(
         stdout="[shown: x]", stderr="", returned_value=None, images=[PNG_BLOCK]
