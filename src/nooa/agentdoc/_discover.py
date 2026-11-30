@@ -78,6 +78,7 @@ def discover_referenced_types(
     seen: set[type] | None = None,
     field_names: set[str] | None = None,
     type_info: Any = None,
+    label_fields: set[str] | None = None,
 ) -> list[type]:
     """Discover all custom types referenced in a class or callable's interface.
 
@@ -96,6 +97,11 @@ def discover_referenced_types(
             Types in this set will not be included in the returned list.
         field_names: Optional names of visible fields to scan. Methods are
             always scanned. ``None`` scans every extracted field.
+        type_info: Optional pre-extracted TypeInfo whose fields are scanned.
+        label_fields: Names whose type labels came from the class's own
+            contract and may be evaluated to find types. ``None`` trusts every
+            label; other labels (e.g. instance-only fields from a registered
+            extractor) are display text and never run as code.
 
     Returns:
         List of unique custom type objects not in `seen`, sorted by name
@@ -138,7 +144,13 @@ def discover_referenced_types(
             continue
         # Parse the type string back to extract types
         # For fields, we need to look at the original type hints where possible
-        _extract_types_from_field(type_obj, field.name, field.type, discovered)
+        _extract_types_from_field(
+            type_obj,
+            field.name,
+            field.type,
+            discovered,
+            evaluate_label=label_fields is None or field.name in label_fields,
+        )
 
     # Instance-only public fields can introduce referenced types that are not
     # present in the class contract. Read storage directly so discovery does
@@ -251,7 +263,12 @@ def _extract_types_from_callable(attr: Any, discovered: Any) -> None:
 
 
 def _extract_types_from_field(
-    cls: type, field_name: str, field_type_str: str, discovered: Any
+    cls: type,
+    field_name: str,
+    field_type_str: str,
+    discovered: Any,
+    *,
+    evaluate_label: bool = True,
 ) -> None:
     """Extract types from a field, looking at class attributes and annotations.
 
@@ -263,6 +280,8 @@ def _extract_types_from_field(
         field_name: Name of the field
         field_type_str: Formatted type string (for reference)
         discovered: Set to add discovered types to (modified in place)
+        evaluate_label: Whether ``field_type_str`` came from the class contract
+            and may be evaluated; extractor-supplied labels are display text only.
     """
     # 1. Check if field is a class-level annotation
     annotations = inspect.get_annotations(cls)
@@ -292,7 +311,7 @@ def _extract_types_from_field(
     # 3. Check __init__ for instance attribute annotations
     # This is handled by looking at the type_info fields which already include __init__ fields
     # We just need to evaluate the type string if it wasn't in class annotations
-    if field_name not in annotations:
+    if evaluate_label and field_name not in annotations:
         _extract_types_from_type_string(cls, field_type_str, discovered)
 
 

@@ -115,18 +115,34 @@ def reference_seeds(subject: DocumentSubject) -> list[type]:
     """Return visible declared and runtime reference types for a subject."""
     obj, info = subject.obj, subject.info
     if isinstance(info, TypeInfo) and subject.represented_type is not None:
-        visible = {field.name for field in info.fields}
+        # repr=False fields are omitted from the rendered document, so neither their
+        # declared types nor their runtime values may seed references.
+        suppressed = {field.name for field in info.fields if not field.repr}
+        visible = {field.name for field in info.fields if field.repr}
+        # An instance's info may hold extractor-supplied, instance-only fields:
+        # their type labels are display text and must not run as code, so only
+        # labels the class's own contract produced are evaluated.
+        label_fields = None
+        if subject.values is not None:
+            contract = extract_type_info(
+                subject.represented_type, _skip_protocol=True, _include_hidden=True
+            )
+            labels = {field.name: field.type for field in contract.fields}
+            label_fields = {
+                field.name for field in info.fields if labels.get(field.name) == field.type
+            }
         seeds = list(
             discover_referenced_types(
                 subject.represented_type,
-                field_names=visible if subject.values is not None else None,
+                field_names=visible if subject.values is not None or suppressed else None,
                 type_info=info,
+                label_fields=label_fields,
             )
         )
         if subject.values:
             runtime = _IdentityTypeSet()
             for name, value in subject.values.items():
-                if name.startswith("_") or is_hidden_field(obj, name):
+                if name.startswith("_") or name in suppressed or is_hidden_field(obj, name):
                     continue
                 if callable(value) and not isinstance(value, type):
                     continue

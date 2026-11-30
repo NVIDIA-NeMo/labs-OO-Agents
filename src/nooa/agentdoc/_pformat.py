@@ -147,6 +147,7 @@ def _format_document_subject(
     )
 
 
+@_type_hint_scope()
 def render_document(objs: list[Any], *, concise: bool, inline_depth: int) -> str:
     """Render primaries and one shared referenced-types section."""
     subjects = normalize_subjects(objs)
@@ -542,7 +543,7 @@ def _format_type_info(
     if context_obj is not None and type_depth > 0:
         suffix = _render_inline_references(
             DocumentSubject(
-                context_obj,
+                visibility_obj if visibility_obj is not None else context_obj,
                 info,
                 instance_values,
                 context_obj if isinstance(context_obj, type) else type(context_obj),
