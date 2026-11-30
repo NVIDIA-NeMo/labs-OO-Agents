@@ -138,19 +138,12 @@ def test_a_non_mapping_render_config_is_an_invalid_setting_that_falls_back(works
     assert "Invalid Atom render_config" in caplog.text  # only that key is dropped
 
 
-def test_a_nested_override_replaces_a_null_legacy_layer():
+def test_a_nested_render_config_override_resolves():
+    # Legacy ``tui`` sections are no longer read (#604); only ``atom`` counts.
     values = resolve_behavior_settings(
         {"tui": {"render_config": None}, "atom": {"render_config": {"live_context": "off"}}}
     )
     assert AtomOptions(**values).render_config.live_context == NoLiveContext()
-    # Two dict layers still merge key by key.
-    values = resolve_behavior_settings(
-        {
-            "tui": {"render_config": {"live_context": {"kind": "append", "every_n_turns": 2}}},
-            "atom": {"render_config": {}},
-        }
-    )
-    assert AtomOptions(**values).render_config.live_context == AppendedLiveContext(every_n_turns=2)
 
 
 def test_a_higher_layer_replaces_the_live_context_policy_as_a_whole(tmp_path, monkeypatch):
