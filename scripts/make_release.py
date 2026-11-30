@@ -41,6 +41,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -396,6 +397,55 @@ def provider_preflight(gate_config: Path | None) -> None:
     ok("release-gate aliases resolved and their credential variables are set")
 
 
+def provider_case_reports(directory: Path, env: dict[str, str]) -> list[Path]:
+    """Run each provider case in its own pytest process, all at once; return their reports.
+
+    The cases call different provider endpoints and share nothing, so the gate
+    takes as long as its slowest case. Each case gets its own JUnit report,
+    session directory and output log under ``directory``. Output goes to that
+    private log, not to the job console, because it names the resolved routes.
+    A failing case does not stop the others; the caller checks every report.
+    """
+    cases = [(node, family) for node, families in PROVIDER_TESTS.items() for family in families]
+
+    def run_case(index: int, node: str, family: str) -> Path:
+        case_dir = directory / f"{index}-{family}"
+        case_dir.mkdir()
+        report = case_dir / "results.xml"
+        proc = run(
+            [
+                "uv",
+                "run",
+                "--frozen",
+                "pytest",
+                "-q",
+                "-m",
+                "integration",
+                "--reruns",
+                "0",
+                "--tb=short",
+                "-o",
+                "junit_family=xunit1",
+                "--junitxml",
+                str(report),
+                "--basetemp",
+                str(case_dir / "sessions"),
+                f"{node}[{family}]",
+            ],
+            env=env,
+            timeout=900,
+            check=False,
+        )
+        (case_dir / "output.log").write_text(
+            (proc.stdout or "") + (proc.stderr or ""), encoding="utf-8"
+        )
+        return report
+
+    with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+        futures = [pool.submit(run_case, index, *case) for index, case in enumerate(cases)]
+        return [future.result() for future in futures]
+
+
 def provider_checks(
     artifact_dir: Path,
     manifest: ReleaseManifest | None = None,
@@ -427,40 +477,16 @@ def provider_checks(
     )  # Optional A/B calls are outside the release budget.
     env.pop("OTLP_ENDPOINT", None)
     evidence: dict[str, Any] = {"outcome": "running", "expected_cases": len(provider_cases())}
-    step("Provider replay and cache checks (17 capped provider requests)")
+    step("Provider replay and cache checks (7 cases in parallel, 17 capped provider requests)")
     directory = artifact_dir
     try:
         artifact_dir.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix="provider-validation-", dir=artifact_dir))
-        report = directory / "results.xml"
-        evidence["report"] = str(report)
+        evidence["reports"] = str(directory)
         if manifest:
             manifest.update(provider_validation=evidence)
-        run(
-            [
-                "uv",
-                "run",
-                "--frozen",
-                "pytest",
-                "-q",
-                "-m",
-                "integration",
-                "--reruns",
-                "0",
-                "--tb=no",
-                "-o",
-                "junit_family=xunit1",
-                "--junitxml",
-                str(report),
-                "--basetemp",
-                str(directory / "sessions"),
-                *PROVIDER_TESTS,
-            ],
-            env=env,
-            timeout=900,
-            capture=False,
-        )
-        cases = ET.parse(report).findall(".//testcase")
+        reports = provider_case_reports(directory, env)
+        cases = [case for report in reports for case in ET.parse(report).findall(".//testcase")]
         expected = provider_cases()
         actual = {(case.get("classname"), case.get("name")) for case in cases}
         if (

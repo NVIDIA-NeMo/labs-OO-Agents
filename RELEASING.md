@@ -39,7 +39,8 @@ The strict gate performs:
    release. The examples use the quickstart helper's NVIDIA inference route and
    the protected inference key; no internal model adapter is installed.
 4. Runs seven bounded [provider replay/cache checks](docs/release-provider-validation.md)
-   on the candidate (17 capped provider requests, no retries), including SQLite resume
+   on the candidate, in parallel, one pytest process each (17 capped provider requests,
+   no retries; each case's output goes to its private log), including SQLite resume
    and changing trailing dynamic context. Missing or skipped results fail the gate.
 5. Runs the full capability suite for the candidate and previous release, fresh
    and back-to-back: four gate models, three runs, full data, no response cache.

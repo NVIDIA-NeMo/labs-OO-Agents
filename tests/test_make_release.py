@@ -978,42 +978,59 @@ def test_release_runner_contains_no_publish_operation(mr):
 def test_provider_gate_requires_seven_passes(mr, monkeypatch, tmp_path, outcome):
     monkeypatch.setenv("NOOA_TEST_OMITTED_REASONING", "1")
     calls = []
+    identities = sorted(mr.provider_cases())
+    first = identities[0]
+    nodes = {
+        (path.removesuffix(".py").replace("/", "."), function): path
+        for path, function in (node.split("::") for node in mr.PROVIDER_TESTS)
+    }
 
     def run(cmd, **kwargs):
-        calls.append((cmd, kwargs))
+        calls.append(cmd[-1])
         assert kwargs["env"]["NOOA_RUN_OPEN_MODEL_REPLAY"] == "1"
         assert kwargs["env"]["NOOA_RUN_CACHE_RESUME_LIVE"] == "1"
         assert "NOOA_TEST_OMITTED_REASONING" not in kwargs["env"]
         assert kwargs["timeout"] == 900
+        assert kwargs["check"] is False
         assert cmd[cmd.index("--reruns") + 1] == "0"
-        assert cmd[-2:] == [
-            "tests/integration/test_cache_resume_live.py::test_reasoning_and_prompt_cache_survive_sqlite_resume",
-            "tests/integration/test_open_model_tool_reasoning_live.py::test_open_model_tool_reasoning_after_sqlite_resume",
-        ]
+        # One case per process: "<path>::<function>[<family>]".
+        path, case = cmd[-1].split("::")
+        module = path.removesuffix(".py").replace("/", ".")
+        identity = (module, case)
+        assert identity in identities
+        assert nodes[(module, case.split("[")[0])] == path
         report = Path(cmd[cmd.index("--junitxml") + 1])
-        count = {"empty": 0, "partial": 6}.get(outcome, 7)
-        identities = sorted(mr.provider_cases())
-        if outcome == "duplicate":
-            identities[0] = identities[1]
-        elif outcome == "wrong_name":
-            identities[0] = (identities[0][0], "unrelated_test")
-        elif outcome == "wrong_module":
-            identities[0] = ("unrelated_module", identities[0][1])
-        child = f"<{outcome}/>" if outcome in {"skipped", "failure", "error"} else ""
-        if outcome != "missing":
-            report.write_text(
-                "invalid"
-                if outcome == "malformed"
-                else "<testsuites><testsuite>"
-                + "".join(
-                    f'<testcase classname="{module}" name="{name}">{child if i == 0 else ""}</testcase>'
-                    for i, (module, name) in enumerate(identities[:count])
-                )
-                + "</testsuite></testsuites>",
-                encoding="utf-8",
-            )
-        if outcome == "exit":
+        if outcome == "exit" and identity == first:
             raise mr.ReleaseError("pytest failed")
+        if outcome == "missing" and identity == first:
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        if outcome == "malformed" and identity == first:
+            report.write_text("invalid", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        written = identity
+        if identity == first:
+            if outcome == "duplicate":
+                written = identities[1]
+            elif outcome == "wrong_name":
+                written = (first[0], "unrelated_test")
+            elif outcome == "wrong_module":
+                written = ("unrelated_module", first[1])
+        keep = outcome != "empty" and not (outcome == "partial" and identity == first)
+        child = (
+            f"<{outcome}/>"
+            if outcome in {"skipped", "failure", "error"} and identity == first
+            else ""
+        )
+        report.write_text(
+            "<testsuites><testsuite>"
+            + (
+                f'<testcase classname="{written[0]}" name="{written[1]}">{child}</testcase>'
+                if keep
+                else ""
+            )
+            + "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(mr, "run", run)
@@ -1025,7 +1042,10 @@ def test_provider_gate_requires_seven_passes(mr, monkeypatch, tmp_path, outcome)
         with pytest.raises(mr.ReleaseError):
             mr.provider_checks(tmp_path, manifest)
         assert manifest.data["provider_validation"]["outcome"] == "failed"
-    assert len(calls) == 1
+    # Every case runs in its own process, even when another case fails.
+    assert sorted(calls) == sorted(
+        f"{node}[{family}]" for node, families in mr.PROVIDER_TESTS.items() for family in families
+    )
 
 
 @pytest.mark.parametrize("with_config", [False, True])
