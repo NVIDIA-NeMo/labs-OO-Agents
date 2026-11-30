@@ -559,7 +559,7 @@ def _resolve_native(family, name, config, overrides):
         window,
         None,
         developer,
-        None if media_caps.unrestricted else media_caps,
+        media_caps,
     )
     cache = params.get("cache_breakpoint")
     expected = "anthropic" if family == "anthropic-messages" else "openai"

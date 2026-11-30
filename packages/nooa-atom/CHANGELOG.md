@@ -7,6 +7,23 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `nooa-atom`: with `NEMO_RELAY_PLUGIN_CONFIG_PATH` naming a NeMo Relay
+  `plugins.toml`, each turn of an ACP session is one Relay trace
+  (`invoke_agent atom` over `chat` and `execute_tool` spans, a delegated
+  child's turns inside the caller's) with `session_id`, `agent_kind` and
+  `NEMO_RELAY_SESSION_METADATA` on every event (and a delegated child's own id
+  as `subagent_session_id`); see the README.
+  Unset, nothing changes.
+- `nooa-atom`: text files are now read and written as UTF-8 regardless of the
+  locale: the workspace settings file, `self.repo` search and file reads, and
+  the Shell's state files. Before, they used the locale default encoding.
+
+- `nooa-atom`: reflection. The `nemo.reflection` skill posts a housekeeping
+  message on a root session's `system_messages` queue when one is due (20
+  turns or 60 minutes since the last, or the context half full; at least 5
+  turns apart), reporting the context fill, Python variables, open todos and
+  `self.v`. `/reflection [on|off|config [BLOCK on|off]]`; settings in
+  `atom.reflection`. On for ACP hosts, off elsewhere.
 - `nooa-atom`: AtomAgent drops the core `<events_api>` guidance block (added on
   main for agents that expose `self.events`). `self.events` stays exposed, and
   Atom's `context_usage` block already names `self.events.collapse(...)` and

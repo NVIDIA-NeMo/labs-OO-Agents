@@ -1214,8 +1214,8 @@ class UnifiedLLM(ABC):
 
     def _request_media_capabilities(
         self, call_config: dict[str, Any] | None = None
-    ) -> MediaCapabilities | None:
-        """Declared media capabilities for this call's route; None declares no limit.
+    ) -> MediaCapabilities:
+        """Media capabilities for this call's route.
 
         The provider default of the request interface, with this entry's
         ``media_capabilities`` applied. A call to another route keeps only the
@@ -1223,10 +1223,9 @@ class UnifiedLLM(ABC):
         """
         call_config = self.config if call_config is None else call_config
         kept = call_config is self.config or bool(self._request_media_inputs(call_config))
-        caps = resolve_media_capabilities(
+        return resolve_media_capabilities(
             self._media_interface(call_config), self.media_capabilities if kept else None
         )
-        return None if caps.unrestricted else caps
 
     def _prepare_media_messages(self, messages, call_config):
         enabled = self._request_media_inputs(call_config)

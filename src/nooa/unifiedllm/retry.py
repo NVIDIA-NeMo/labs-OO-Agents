@@ -14,7 +14,10 @@ import time
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-from nooa.unifiedllm.adapters._legacy_error_text import legacy_retryable
+from nooa.unifiedllm.adapters._legacy_error_text import (
+    legacy_retryable,
+    unsupported_attachment_format,
+)
 from nooa.unifiedllm.admission import AdmissionError
 from nooa.unifiedllm.errors import EmptyContentError, FailureKind, LLMFailure, _ReplyParseError
 from nooa.unifiedllm.retry_config import RetryConfig
@@ -85,6 +88,13 @@ def _is_retryable_error(error: Exception, config: RetryConfig) -> tuple[bool, bo
     # Check for empty content error (if enabled)
     if isinstance(error, EmptyContentError) and config.retry_on_empty_content:
         return True, False
+
+    # An HTTP 500 that says an attachment's format is unsupported (the NVIDIA
+    # Inference Hub sends "Unsupported image format: svg+xml" as 500) fails the
+    # same way every time: the client's media recovery replaces the attachment
+    # with a note instead. Strict adapters classify it as MEDIA_REJECTED.
+    if unsupported_attachment_format(error):
+        return False, False
 
     return legacy_retryable(error, config)
 

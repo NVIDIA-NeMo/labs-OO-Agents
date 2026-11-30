@@ -411,7 +411,9 @@ async def test_actual_native_summary_fork_final_view_identity_receipt_and_cleanu
         return httpx.Response(200, json=data)
 
     root = native_models.make(handler=handler)
-    agent = Agent(llm=root)
+    # Main's default appended live context records a snapshot event before the
+    # request; keep this fork test's history to the three user events.
+    agent = Agent(llm=root, render_config={"live_context": {"kind": "off"}})
     for text in ("stable fact", "another fact", "recent fact"):
         agent.event_manager.add(UserEvent(content=text))
     summarizer = TokenBudgetSummarizer.install(
