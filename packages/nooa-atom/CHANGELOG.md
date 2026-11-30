@@ -23,6 +23,16 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   list asks which model to use (Enter keeps its default), from the source's
   optional `choices(workspace)` (else its `models()`), and only the picked
   entry is written to the user `llm_config.yaml`.
+- `nooa-atom`: with `NEMO_RELAY_PLUGIN_CONFIG_PATH` naming a NeMo Relay
+  `plugins.toml`, each turn of an ACP session is one Relay trace
+  (`invoke_agent atom` over `chat` and `execute_tool` spans, a delegated
+  child's turns inside the caller's) with `session_id`, `agent_kind` and
+  `NEMO_RELAY_SESSION_METADATA` on every event (and a delegated child's own id
+  as `subagent_session_id`); see the README.
+  Unset, nothing changes.
+- `nooa-atom`: text files are now read and written as UTF-8 regardless of the
+  locale: the workspace settings file, `self.repo` search and file reads, and
+  the Shell's state files. Before, they used the locale default encoding.
 
 - `nooa-atom`: reflection. The `nemo.reflection` skill posts a housekeeping
   message on a root session's `system_messages` queue when one is due (20
