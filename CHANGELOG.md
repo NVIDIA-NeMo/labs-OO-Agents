@@ -67,11 +67,13 @@ to follow semantic versioning.
     are removed.
   - `Channel.set_on_get()` and `Channel.pop_last()` are removed; pass
     `on_get=` when the channel is created (`QueueManager.queue(name, on_get=...)`).
-  - The `tui:` section of `settings.yaml` is no longer read by any host. Move
-    its keys to `atom:` (NOOA Atom) or `coding:` (nooa-acp):
-    `tui.additional_skills_dirs`, `tui.mcp_servers`, `tui.default_model`,
-    `tui.active_skills` and the other behaviour settings. `nooa config set
-    tui.<key>` now writes a `tui` key that nothing reads.
+  - The `tui:` section of `settings.yaml` is no longer read by any host. For
+    NOOA Atom, move its keys to `atom:`: `tui.default_model`,
+    `tui.mcp_servers`, `tui.active_skills`, `tui.additional_skills_dirs` and
+    the other behaviour settings. For nooa-acp, only
+    `additional_skills_dirs` has a `coding:` equivalent; configure MCP servers
+    in the ACP client, and `default_model` and `active_skills` do not apply.
+    `nooa config set tui.<key>` now writes a `tui` key that nothing reads.
   - `.nooa/config.toml` (`[tui].libs_dirs`) is no longer read; use
     `additional_skills_dirs` in `.nooa/settings.yaml`.
   - Sessions written by the old TUI are no longer listed or resumable:

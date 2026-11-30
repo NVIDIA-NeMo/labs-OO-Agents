@@ -463,7 +463,10 @@ class OAuthHandler:
                     "the MCP server for manual OAuth by adding to its server definition:\n"
                     "    oauth_manual: true\n"
                     "    oauth_open_browser: false\n"
-                    "then reconnect and paste the authorization code or callback URL when prompted."
+                    "then reconnect and paste the authorization code or callback URL when prompted. "
+                    "The paste prompt needs a host that supplies an oauth_code_prompt callback "
+                    "(MCPManager.create_from_server(..., oauth_code_prompt=...)); without one, "
+                    "manual OAuth cannot ask for the code."
                 )
 
         try:
