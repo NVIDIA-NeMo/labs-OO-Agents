@@ -257,11 +257,14 @@ def _json_safe(value: Any) -> Any:
 
 
 class PythonOutput(EventBase):  # type: ignore[misc]
-    """Output from execute_python - appears as user message in events.
+    """Output from execute_python, recorded as its own event after the cell's receipt.
 
     This event captures the actual output from code execution, separate from
     the tool result status. It allows nested agent calls without breaking
     message ordering requirements (tool results must immediately follow tool calls).
+    When it is rendered, the output is shown as the cell's tool result, unless
+    events the model sees came between the call and the output (a nested
+    generation method ran in the cell); then it is shown as a user message.
     """
 
     _role: ClassVar[Role] = Role.USER
