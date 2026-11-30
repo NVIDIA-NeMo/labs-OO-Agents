@@ -28,6 +28,7 @@ import ast
 import asyncio
 import builtins
 import contextvars
+import itertools
 import linecache
 import symtable
 import types
@@ -429,6 +430,9 @@ def _in_context(context: contextvars.Context, function):
     run.__wrapped__ = function
     run.__doc__ = getattr(function, "__doc__", None)
     return run
+
+
+_default_cell_numbers = itertools.count(1)
 
 
 def _discard_source(entries: dict[str, tuple], filename: str, entry: tuple) -> None:
@@ -913,7 +917,12 @@ class ExecutionNamespace:
             self._foreground = None
             _calls.reset(token)
 
-    def cell(self, source: str, filename: str = "<experimental-cell>"):
+    def cell(self, source: str, filename: str | None = None):
+        # Each default-named cell gets its own linecache key. A caller reusing
+        # an explicit filename keeps the source only while the newest cell
+        # compiled under it has live code.
+        if filename is None:
+            filename = f"<experimental-cell-{next(_default_cell_numbers)}>"
         compiled = compile_cell(source, filename, self.reserved)
         # Publish only after successful compilation, but before execution so
         # runtime failures and retained tracebacks can still recover the source.

@@ -282,3 +282,19 @@ async def test_reserved_call_is_never_seeded_or_offered_by_a_provider():
             with pytest.raises(RuntimeError, match="originating call context"):
                 await owner.cell("return _call")
     assert "_call" not in owner.globals
+
+
+async def test_default_named_cells_keep_their_own_source():
+    owner = ExecutionNamespace(reserved=RUNTIME_NAMES)
+    with owner.enter({}):
+        kept = await owner.cell("return lambda: 1 / 0")
+        dropped = await owner.cell("return lambda: 1 / 0")
+    assert kept.__code__.co_filename != dropped.__code__.co_filename
+    del dropped
+    gc.collect()
+    try:
+        kept()
+    except ZeroDivisionError as error:
+        frame = traceback.extract_tb(error.__traceback__)[-1]
+    assert frame.filename == kept.__code__.co_filename
+    assert frame.line == "return lambda: 1 / 0"

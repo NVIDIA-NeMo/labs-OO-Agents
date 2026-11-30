@@ -10,8 +10,12 @@ to follow semantic versioning.
   `linecache.cache` for the life of the namespace. The entry now lives as long
   as code compiled from the cell does: while the cell runs, while a function,
   method, generator or coroutine it defined is still referenced, and while a
-  traceback through it is retained. Tracebacks and `inspect.getsource` for such
-  code are unchanged. Before, a namespace shared across calls (a session) kept
+  traceback through it is retained, and never longer than the namespace: once
+  the namespace is collected its entries go, even if a code object (such as a
+  kept `helper.__code__`) is still referenced. Tracebacks and
+  `inspect.getsource` for such code are otherwise unchanged. Cells run without
+  an explicit filename now each get a distinct one (`<experimental-cell-N>`).
+  Before, a namespace shared across calls (a session) kept
   one entry per cell it ever ran (#607).
 - A `BashSession` dropped without `close()` now reliably ends its bash when it
   is garbage collected or the interpreter exits, honouring

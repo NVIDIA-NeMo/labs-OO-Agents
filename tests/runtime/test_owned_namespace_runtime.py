@@ -449,7 +449,10 @@ async def test_cell_source_does_not_accumulate_over_a_long_lived_namespace():
         assert first.error is None
         for number in range(150):
             result = await run(agent, ns, cells[number % 3].format(n=number))
-            assert isinstance(result.error, IndexError) == (number % 3 == 2)
+            if number % 3 == 2:
+                assert isinstance(result.error, IndexError)
+            else:
+                assert result.error is None
         del result
         gc.collect()  # an error's traceback, its frames and their code form a cycle
         assert len(retained()) == 1  # the cell that defined helper(), still callable
