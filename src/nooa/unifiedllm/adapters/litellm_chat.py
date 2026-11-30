@@ -21,7 +21,7 @@ from nooa.unifiedllm import replay_state
 from nooa.unifiedllm._observations import _ObservationOwner, _observe_attempt
 from nooa.unifiedllm.adapters._numeric_usage import _numeric_usage
 from nooa.unifiedllm.adapters.base import Capabilities
-from nooa.unifiedllm.cache_policy import add_session_affinity_header
+from nooa.unifiedllm.cache_policy import add_session_affinity_header, drop_chat_prompt_cache_key
 from nooa.unifiedllm.errors import _parse_reply
 from nooa.unifiedllm.media_inputs import filter_media_messages
 from nooa.unifiedllm.request import LLMRequest
@@ -489,6 +489,7 @@ class LiteLLMChatAdapter:
             api_params.pop("tool_choice")
 
         add_session_affinity_header(api_params)
+        drop_chat_prompt_cache_key(api_params)
         # RetryConfig owns endpoint retries. LiteLLM otherwise has the OpenAI SDK
         # retry each attempt twice more, tripling the configured budget. An
         # explicit max_retries passthrough still opts into SDK retries.
