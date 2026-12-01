@@ -8,10 +8,12 @@ to follow semantic versioning.
 
 - **Behaviour change (Atom):** `handle()` shows its task text once, not at the
   start of every turn. The first turn records the full `## Task: handle` block;
-  later turns record a one-line reminder that points back to it while it is
-  still in the transcript, and the full block again once it has been
-  summarised away. New option `CodeActConfig.repeat_task_prompt` (default
-  `True`, the previous behaviour for every other method).
+  later turns record no task message while that block is still in the
+  transcript, and the full block again once it has been summarised away.
+- New `CodeActConfig.task_message`: a plugin, like `prefill`, that receives the
+  task prompt a call is about to record and returns it, another text, or `None`
+  to record no task message. Default `None`: every call records its prompt, as
+  before. Atom's `TaskOnce` plugin is the first use.
 - **Behaviour change:** a Python cell's output is now shown to the model as the
   cell's tool result, in place of the `status: accepted` receipt followed by a
   separate user message. A cell that ran a generation method of the same agent

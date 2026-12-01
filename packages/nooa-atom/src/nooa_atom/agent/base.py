@@ -34,6 +34,7 @@ from nooa_atom.agent.activity import ActivityShellTools
 from nooa_atom.agent.instructions import RepositoryInstructions
 from nooa_atom.agent.jobs import JobInfo, JobsApi, JobUpdate  # noqa: F401  (visible to cells)
 from nooa_atom.agent.slash_commands import SlashCommandRegistry
+from nooa_atom.agent.task_message import TaskOnce
 
 # Visible to generated cells (cells see this module's globals): the model
 # builds TaskResult for unattended turns, matches what arrives on the
@@ -666,7 +667,7 @@ class AtomAgentBase(InteractiveAgent):
                 cell_timeout=1800.0,
                 postconditions=[require_running_wait],
                 # handle() runs once per turn; show its task text once, not every turn.
-                repeat_task_prompt=False,
+                task_message=TaskOnce(),
             )
         ),
         context=_V2_CONTEXT,

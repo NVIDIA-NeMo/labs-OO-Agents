@@ -109,12 +109,6 @@ class CodeActConfig(BaseModel):
     top_p: float | None = None
     max_tool_calls: int | None = None
     translate_tool_calls: bool = False
-    # Whether every call records its full task prompt. ``False`` is for a
-    # method called many times in one transcript (an agent's per-turn method):
-    # a call whose task prompt is still in the transcript, word for word,
-    # records a one-line reminder that points back to it instead. The full
-    # prompt is recorded again once the earlier one is gone (summarised away).
-    repeat_task_prompt: bool = True
     # Opt-in detection of repeated identical tool calls; ``None`` disables it.
     loop_guard: LoopGuardConfig | None = None
     restrictions: RestrictionsConfig = RestrictionsConfig()
@@ -171,6 +165,20 @@ class CodeActConfig(BaseModel):
     # is ``Prefill | None`` — a duck-typed object with a ``get_code`` method
     # or ``None`` to disable.
     prefill: Any = Field(default_factory=_default_prefill)
+
+    # Task-message plugin, the counterpart of ``prefill`` for the task prompt
+    # recorded at the start of a call.
+    #
+    #   * ``None`` (default) — record the method's task prompt on every call.
+    #   * A plugin — an object with one method::
+    #
+    #         def get_text(self, call, text, runtime) -> str | None: ...
+    #
+    #     ``text`` is the task prompt the strategy built. Return it, or another
+    #     text, to record that; return ``None`` to record no task message for
+    #     this call (for example when the same prompt is already in the
+    #     transcript of an agent that runs one method once per turn).
+    task_message: Any = None
 
     def merge_with(self, other: "CodeActConfig") -> "CodeActConfig":
         if not other.model_fields_set:
