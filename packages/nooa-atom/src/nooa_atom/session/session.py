@@ -497,6 +497,10 @@ class Session:
                 evidence.record(what, error)
             logger.exception("Session %s: %s failed", self.id, what)
 
+    def job(self, name: str) -> Any:
+        """The agent's newest job named ``name`` (running, else the latest finished), or ``None``."""
+        return self._agent.jobs.get(name)
+
     async def cancel(self, *, by: str = "user") -> bool:
         """Stop the running turn; return whether one was running.
 
