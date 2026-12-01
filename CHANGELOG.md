@@ -6,6 +6,10 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
+  `render_output`'s line (`[... N bytes omitted; full output not kept] Read
+  the file for the rest.`) instead of `[... truncated ...]`; the line is not
+  counted against `AtomLimits.instructions_file_chars`, only the total.
 - New config fields with today's values as defaults:
   `TruncationConfig.trace_code_preview_chars` (10,000: each string of a
   `code_execution` trace span's code preview) and nooa-atom's
