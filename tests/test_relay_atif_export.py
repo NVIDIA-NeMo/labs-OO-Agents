@@ -303,3 +303,38 @@ async def test_real_relay_export_preserves_late_redaction():
     finally:
         await relay.subscribers.flush_async()
         exporter.deregister("nooa-safe-export-test")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param({"__nv_pickle__": "payload"}, id="opaque"),
+        pytest.param("x" * 6000, id="long-text"),
+    ],
+)
+@pytest.mark.parametrize("annotation", [None, {"nooa.output.preview.incomplete": False}])
+def test_reformatting_preserves_prior_incomplete_reports(value, annotation):
+    extra = {"tool_result": value}
+    if annotation is not None:
+        extra["tool_result_annotation"] = annotation
+    observation = {"extra": extra}
+    trajectory = {"steps": [{"observation": {"results": [observation]}}]}
+    _normalize_atif(trajectory)
+    original = {
+        key: value for key, value in extra.items() if key.startswith("nooa.output.preview.")
+    }
+    assert original["nooa.output.preview.incomplete"] is True
+    _normalize_atif(trajectory)
+    assert {key: extra[key] for key in original} == original
+    if isinstance(value, dict):
+        assert extra["display_preview"]["nooa.output.preview.incomplete"] is False
+        assert not extra["display_preview"].get("nooa.output.preview.reasons")
+
+
+def test_reformatting_complete_observation_stays_complete():
+    observation = {"content": "short", "extra": {}}
+    trajectory = {"steps": [{"observation": {"results": [observation]}}]}
+    _normalize_atif(trajectory)
+    _normalize_atif(trajectory)
+    assert observation["content"] == "short"
+    assert observation["extra"]["nooa.output.preview.incomplete"] is False

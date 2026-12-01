@@ -136,25 +136,40 @@ def _normalize_atif(trajectory: dict[str, Any]) -> dict[str, Any]:
             annotation = extra.get("tool_result_annotation")
             if isinstance(annotation, dict) and isinstance(annotation.get("is_error"), bool):
                 extra["is_error"] = annotation["is_error"]
+            preview_keys = tuple(
+                f"nooa.output.preview.{name}"
+                for name in ("version", "incomplete", "paths", "reasons", "full_output")
+            )
+            report = (
+                annotation
+                if isinstance(annotation, dict)
+                and annotation.get("nooa.output.preview.incomplete") is True
+                else extra
+            )
+            original_report = (
+                {key: report[key] for key in preview_keys if key in report}
+                if report.get("nooa.output.preview.incomplete") is True
+                else {}
+            )
+            attributes: dict[str, Any] = {}
             if observation.get("content") is None and "tool_result" in extra:
                 observation["content"], attributes = _tool_preview(extra["tool_result"])
-                extra.update(attributes)
             elif isinstance(observation.get("content"), str):
                 observation["content"], attributes = _tool_preview(observation["content"])
+            if attributes:
+                for key in preview_keys:
+                    extra.pop(key, None)
                 extra.update(attributes)
-            if (
-                isinstance(annotation, dict)
-                and annotation.get("nooa.output.preview.incomplete") is True
-            ):
+            if original_report:
                 # Re-capturing an already-cut value can be complete. Keep the
                 # original standard snapshot report canonical in that case;
                 # the display report describes only the second capture.
-                preview_keys = tuple(
-                    f"nooa.output.preview.{name}"
-                    for name in ("version", "incomplete", "paths", "reasons", "full_output")
-                )
-                display_metadata = {key: extra.pop(key) for key in preview_keys if key in extra}
-                extra.update({key: annotation[key] for key in preview_keys if key in annotation})
+                display_metadata = {
+                    key: attributes[key] for key in preview_keys if key in attributes
+                }
+                for key in preview_keys:
+                    extra.pop(key, None)
+                extra.update(original_report)
                 if display_metadata:
                     extra["display_preview"] = display_metadata
             # The display is bounded; retaining its raw duplicate defeats that
