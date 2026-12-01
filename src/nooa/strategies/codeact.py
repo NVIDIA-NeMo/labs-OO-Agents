@@ -3538,9 +3538,11 @@ Standard Python builtins and agent instance (`self`) are available."""
         error_text = self._format_execution_error(runtime, result, code)
 
         # Add execution output as a user message with this cell's unique count.
+        # A prefill cell shows the call's inputs (for an agent's turn, what the
+        # user sent), so its output stays a user message: no call tag, no mark.
         self._add_cell_output(
             runtime,
-            prefill_event_id,
+            None,
             PythonOutput(
                 tool_call_id=prefill_id,
                 execution_count=execution_count,
