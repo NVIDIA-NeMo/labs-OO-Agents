@@ -42,6 +42,13 @@ _current_configs_var: contextvars.ContextVar[Mapping[type[BaseModel], BaseModel]
     contextvars.ContextVar("current_configs", default=None)
 )
 
+# The agent whose generated-method call set the two variables above: their
+# values are that agent's, so another agent read inside the call (a child built
+# or used in a cell) skips them. None outside a call.
+_current_config_owner_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "current_config_owner", default=None
+)
+
 # One defaults instance per config model (built on first use).
 _defaults: dict[type[BaseModel], BaseModel] = {TruncationConfig: DEFAULT_TRUNCATION_CONFIG}
 
@@ -222,6 +229,9 @@ def effective[ConfigT: BaseModel](config_type: type[ConfigT], agent: Any = None)
     1. The method level: inside a generated method's call (and the code,
        tools and nested calls it runs), the agent's config merged with that
        method's ``@strategy(truncation=...)`` / ``@strategy(configs=[...])``.
+       Only for that call's own agent: an ``agent`` passed here that is not
+       the one whose method is running (a child built in a cell) skips this
+       level and gets its own config.
     2. The agent level, of ``agent`` or, when ``agent`` is ``None``, of the
        agent whose method is running: ``MyAgent(...)`` merged over ``class
        MyAgent(Agent, ...)`` merged over the defaults (``truncation=`` for
@@ -237,23 +247,28 @@ def effective[ConfigT: BaseModel](config_type: type[ConfigT], agent: Any = None)
     ``asyncio.to_thread`` already does.
     """
     truncation = config_type is TruncationConfig
-    if truncation:
-        override = _current_truncation_config_var.get()
-        if override is not None:
-            return override  # type: ignore[return-value]
-    else:
-        overrides = _current_configs_var.get()
+    from nooa.runtime.context_vars import _parent_agent_var
+    from nooa.util._context import _current_agent_var
+
+    # The agent whose method is running: any agent method call sets
+    # _parent_agent_var (nooa.runtime.method_wrapper); the implemented-method
+    # path of the runtime also sets _current_agent_var.
+    owner = _current_config_owner_var.get()
+    running = _current_agent_var.get() or _parent_agent_var.get()
+    if agent is None:
+        agent = running if running is not None else owner
+    # The method level belongs to the agent whose call set it: another agent (a
+    # child built, read or running a method inside that call) gets its own
+    # config, not the caller's. A level set with no owner (not by the runtime)
+    # applies to every agent.
+    if owner is None or agent is owner:
+        truncation_override = _current_truncation_config_var.get() if truncation else None
+        if truncation_override is not None:
+            return truncation_override  # type: ignore[return-value]
+        overrides = None if truncation else _current_configs_var.get()
         if overrides is not None:
             found = overrides.get(config_type)
             return found if found is not None else default_config(config_type)  # type: ignore[return-value]
-    if agent is None:
-        from nooa.runtime.context_vars import _parent_agent_var
-        from nooa.util._context import _current_agent_var
-
-        # The agent whose method is running: any agent method call sets
-        # _parent_agent_var (nooa.runtime.method_wrapper); the implemented-method
-        # path of the runtime also sets _current_agent_var.
-        agent = _current_agent_var.get() or _parent_agent_var.get()
     if agent is not None:
         if truncation:
             config = getattr(agent, "_truncation", None)

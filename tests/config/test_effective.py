@@ -101,6 +101,61 @@ async def test_an_explicit_agent_is_its_config_and_the_runtime_agrees():
         await agent.aclose()
 
 
+async def test_another_agent_inside_a_method_gets_its_own_config_not_the_callers():
+    # A child built or read inside the parent's running method (a cell, say):
+    # the parent's method-level override is the parent's, not the child's.
+    parent = _agent(inst_stdout=222, method_stdout=333)
+    child = _agent(inst_stdout=444)
+    plain = _agent()
+
+    seen: list[int] = []
+
+    def probe() -> int:  # generated() returns an int: record the rest
+        seen.extend(
+            effective(TruncationConfig, agent).capture.max_stdout for agent in (child, plain)
+        )
+        return effective(TruncationConfig, parent).capture.max_stdout
+
+    try:
+        assert await parent.generated(probe) == 333
+        assert seen == [444, 50_000]
+    finally:
+        await parent.aclose()
+        await child.aclose()
+        await plain.aclose()
+
+
+async def test_another_agents_method_run_inside_a_method_reads_its_own_config():
+    # child.implemented() runs inside parent.generated(): effective() with no
+    # agent there is the child's, not the parent's method level.
+    llm = FakeLLMClient.with_tool_call(
+        "execute_python", {"code": "return_result(await probe())"}, strict_exhaustion=True
+    )
+
+    class Parent(Agent, llm=llm):
+        @strategy(
+            CodeActStrategy(), truncation=TruncationConfig(capture=CaptureConfig(max_stdout=333))
+        )
+        async def generated(self, probe: object) -> int:
+            """Await probe() and return its result."""
+            ...
+
+    parent = Parent()
+    child = _agent(inst_stdout=444)
+    seen: list[int] = []
+
+    async def probe() -> int:
+        seen.append(await child.implemented())
+        return _seen()
+
+    try:
+        assert await parent.generated(probe) == 333
+        assert seen == [444]
+    finally:
+        await parent.aclose()
+        await child.aclose()
+
+
 class _Threads(Agent, llm=FakeLLMClient([])):
     async def threads(self) -> dict[str, int]:
         seen: dict[str, int] = {}
@@ -186,6 +241,26 @@ async def test_a_package_model_follows_class_then_instance_then_method():
         assert effective(_Limits) == _Limits()
     finally:
         await agent.aclose()
+
+
+async def test_a_package_model_of_another_agent_inside_a_method_is_its_own():
+    parent = _limits_agent(inst=_Limits(b=22), method=_Limits(a=33))
+    child = _limits_agent(inst=_Limits(a=44))
+
+    mine: list[tuple[int, int]] = []
+
+    def probe() -> tuple[int, int]:  # generated() returns a pair: record the parent's
+        parents = effective(_Limits, parent)
+        mine.extend([_limits(), (parents.a, parents.b)])
+        theirs = effective(_Limits, child)
+        return theirs.a, theirs.b
+
+    try:
+        assert await parent.generated(probe) == (44, 20)
+        assert mine == [(33, 22), (33, 22)]
+    finally:
+        await parent.aclose()
+        await child.aclose()
 
 
 async def test_a_package_model_unset_on_an_agent_is_its_defaults_inside_it():

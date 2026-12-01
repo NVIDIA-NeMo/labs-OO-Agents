@@ -24,6 +24,7 @@ from uuid import uuid4
 
 from nooa.agentdoc.introspect import methods, variables
 from nooa.config.effective import (
+    _current_config_owner_var,
     _current_configs_var,
     _current_truncation_config_var,
     layer_configs,
@@ -2880,11 +2881,13 @@ class ActorRuntime:
                     # as everything else the call renders.
                     docstring_token = _current_truncation_config_var.set(resolved_truncation)
                     docstring_configs_token = _current_configs_var.set(resolved_configs)
+                    docstring_owner_token = _current_config_owner_var.set(self.agent)
                     try:
                         expanded_docstring = await self.expand_variables(
                             raw_docstring, extra_context=merged_kwargs, error_mode="silent"
                         )
                     finally:
+                        _current_config_owner_var.reset(docstring_owner_token)
                         _current_configs_var.reset(docstring_configs_token)
                         _current_truncation_config_var.reset(docstring_token)
 
@@ -2918,6 +2921,7 @@ class ActorRuntime:
                 )
                 truncation_token = _current_truncation_config_var.set(resolved_truncation)
                 configs_token = _current_configs_var.set(resolved_configs)
+                config_owner_token = _current_config_owner_var.set(self.agent)
                 event_format_token = _current_event_format_var.set(
                     resolved_truncation.event_format.model_dump()
                 )
@@ -2962,6 +2966,7 @@ class ActorRuntime:
                     _current_llm_selection_source_var.reset(llm_selection_source_token)
                     _current_truncation_config_var.reset(truncation_token)
                     _current_configs_var.reset(configs_token)
+                    _current_config_owner_var.reset(config_owner_token)
                     _current_event_format_var.reset(event_format_token)
                     _decorator_context_var.reset(decorator_ctx_token)
                     _decorator_events_var.reset(decorator_evt_token)

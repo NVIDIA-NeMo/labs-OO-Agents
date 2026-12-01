@@ -60,6 +60,7 @@ import asyncio
 import contextlib
 import contextvars
 import itertools
+import logging
 import math
 import os
 import shlex
@@ -222,9 +223,27 @@ _OVERFLOW_FILES = 20
 """How many overflow files one folder keeps (the newest)."""
 
 
-def _new_overflow_dir(per_file: int) -> OverflowDir:
-    """A private ``OverflowDir`` of ``_OVERFLOW_FILES`` files, each up to ``per_file`` bytes (the per-capture cap)."""
-    return OverflowDir(max_files=_OVERFLOW_FILES, file_bytes=max(per_file, 0))
+logger = logging.getLogger(__name__)
+_overflow_dir_failed = False  # whether a folder could not be made yet (logged once)
+
+
+def _new_overflow_dir(per_file: int) -> OverflowDir | None:
+    """A private ``OverflowDir`` of ``_OVERFLOW_FILES`` files, each up to ``per_file`` bytes (the per-capture cap).
+
+    ``None`` when the folder cannot be made (temp directory missing, read-only
+    or full): the captures then keep memory only, as with ``overflow_files``
+    off, and their cut lines say the full output was not kept. Logged once.
+    """
+    global _overflow_dir_failed
+    try:
+        return OverflowDir(max_files=_OVERFLOW_FILES, file_bytes=max(per_file, 0))
+    except OSError as error:
+        if not _overflow_dir_failed:
+            _overflow_dir_failed = True
+            logger.warning(
+                "cannot create an overflow folder, keeping output in memory only: %s", error
+            )
+        return None
 
 
 def _captures(folder: OverflowDir | None, limit: int) -> tuple[_Capture, _Capture]:
@@ -792,6 +811,8 @@ class Shell:
             return None
         if owner is not None and (shared := owner.overflow_dir()) is not None:
             return shared
+        if owner is None and not effective(TruncationConfig).overflow_files:
+            return None  # no owner: the TruncationConfig in force decides
         if self._overflow is None:
             self._overflow = _new_overflow_dir(self._max_output)
         return self._overflow
