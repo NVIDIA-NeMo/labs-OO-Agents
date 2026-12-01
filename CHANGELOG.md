@@ -6,6 +6,11 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Method-level config overrides belong to the agent whose generated call set
+  them. A child agent read or run inside that call uses its own config instead
+  of inheriting the parent's `@strategy(truncation=...)` or `configs=[...]`
+  overrides; `effective(ConfigType, child)` follows the same rule.
+
 - `truncating_pformat(value, max_chars=N)` captures a non-string value within
   an `N`-char budget, so its memory and time follow the output, not the
   input (capture's own work; the time and memory of a value's custom
