@@ -1204,8 +1204,13 @@ Standard Python builtins and agent instance (`self`) are available."""
             tools = self._build_tools(return_type, call.method_name)
 
             # Keep the display tag separate from the event-correlation call ID.
-            task_content = await self._build_task_message(runtime, original_call=call)
-            call.task_tag = runtime.event_manager.add(Task(prompt=task_content))
+            task_content: str | None = await self._build_task_message(runtime, original_call=call)
+            # ``CodeActConfig.task_message``: a plugin may replace the task
+            # prompt or record none for this call.
+            if self.config.task_message is not None:
+                task_content = self.config.task_message.get_text(call, task_content, runtime)
+            if task_content is not None:
+                call.task_tag = runtime.event_manager.add(Task(prompt=task_content))
             # Method-local preconditions run before generation and fail fast
             # (raise to abort the call); see nooa.strategy_validation.
             run_preconditions(runtime.agent, call, self.config.preconditions)

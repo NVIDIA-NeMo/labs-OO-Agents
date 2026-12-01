@@ -166,6 +166,20 @@ class CodeActConfig(BaseModel):
     # or ``None`` to disable.
     prefill: Any = Field(default_factory=_default_prefill)
 
+    # Task-message plugin, the counterpart of ``prefill`` for the task prompt
+    # recorded at the start of a call.
+    #
+    #   * ``None`` (default) — record the method's task prompt on every call.
+    #   * A plugin — an object with one method::
+    #
+    #         def get_text(self, call, text, runtime) -> str | None: ...
+    #
+    #     ``text`` is the task prompt the strategy built. Return it, or another
+    #     text, to record that; return ``None`` to record no task message for
+    #     this call (for example when the same prompt is already in the
+    #     transcript of an agent that runs one method once per turn).
+    task_message: Any = None
+
     def merge_with(self, other: "CodeActConfig") -> "CodeActConfig":
         if not other.model_fields_set:
             raise ValueError(
