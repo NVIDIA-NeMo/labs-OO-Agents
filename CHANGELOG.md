@@ -19,6 +19,26 @@ to follow semantic versioning.
   over `nooa.config.merge_config()`; `MemoryConfig.merge_with(**kw)` keeps its
   top-level replacement rule until it is removed.
 
+- nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
+  `render_output`'s line (`[... N bytes omitted; full output not kept] Read
+  the file for the rest.`) instead of `[... truncated ...]`; the line is not
+  counted against `AtomLimits.instructions_file_chars`, only the total.
+- New config fields with today's values as defaults:
+  `TruncationConfig.trace_code_preview_chars` (10,000: each string of a
+  `code_execution` trace span's code preview) and nooa-atom's
+  `AtomLimits.deadline_command_chars` (80: the command quoted in a cell
+  deadline's note). Both are read with `nooa.config.effective(...)`.
+- `TextStream.close(delete=True)` (and `SharedTextStream.close`) deletes the
+  overflow file even when the text is cut, for a stream whose path no reader
+  was given. nooa-atom's `Shell` uses it for a stream a background process
+  still writes after a result that named no file, so no unnamed file takes a
+  slot in the shared 20-file folder.
+- **Breaking:** `TemplateStrategy` takes no `placeholder_chars` argument: a
+  template inserts each placeholder whole (`expand_variables(...,
+  placeholder_chars=None)`). An agent method's docstring is still expanded
+  under `TruncationConfig.placeholder_chars` before the template runs; the
+  built-in strategy templates bound what they insert (Predict's validation
+  errors are cut to `event_format.max_string`).
 - Method-level config overrides belong to the agent whose generated call set
   them. A child agent read or run inside that call uses its own config instead
   of inheriting the parent's `@strategy(truncation=...)` or `configs=[...]`

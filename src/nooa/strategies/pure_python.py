@@ -890,10 +890,7 @@ class PurePythonStrategy(CompositeStrategy):
             f"Continuing loop..."
         )
 
-    # placeholder_chars=None: original_call.docstring was already expanded, each
-    # of its placeholders cut to placeholder_chars; cutting the whole again
-    # would drop text of placeholders that were each within the limit.
-    @strategy(TemplateStrategy(placeholder_chars=None))
+    @strategy(TemplateStrategy())
     async def _build_task_message(
         self, runtime: RuntimeServices, original_call: "CurrentCall"
     ) -> str:

@@ -1480,6 +1480,25 @@ async def test_direct_runs_share_one_overflow_folder_that_keeps_the_newest(tmp_p
     assert not any(Path(p).exists() for p in paths)
 
 
+async def test_a_background_writer_cut_after_the_result_leaves_no_unnamed_file(tmp_path):
+    """Review of #580 (N2): the result named no file (its stdout was complete then);
+    output cut later must not keep a file nobody can find in the shared folder."""
+    sh = Shell(tmp_path)
+    try:
+        r = await sh.run("(sleep 2; head -c 1100000 /dev/zero | tr '\\0' a) & echo started")
+        assert (r.stdout, r.stdout_path) == ("started\n", None)
+        folder = sh._overflow
+        assert folder is not None
+        for _ in range(100):  # the writer ends; its pump closes the capture
+            await asyncio.sleep(0.1)
+            if not sh._lingering:
+                break
+        assert not sh._lingering
+        assert list(Path(folder.path).iterdir()) == []
+    finally:
+        await sh.aclose()
+
+
 async def test_a_shell_shares_one_overflow_folder_between_jobs_and_direct_runs(manager, tmp_path):
     """Without an agent: one private OverflowDir per Shell, for its launched commands and direct runs."""
     big = "head -c 1100000 /dev/zero | tr '\\0' a; head -c 1100000 /dev/zero | tr '\\0' b >&2"
@@ -1536,3 +1555,18 @@ def test_long_command_previews_are_cut_by_the_snapshot():
     assert _blocker(long, None) == "str(len=205, [:80]=" + repr(long[:80]) + ")"
     assert "the Shell command 'ls -la';" in _deadline_note("ls -la")
     assert "str(len=205, [:80]=" + repr(long[:80]) + ")" in _deadline_note(long)
+
+
+def test_deadline_note_quotes_atom_limits_deadline_command_chars():
+    from nooa_atom.agent.work_shell import _deadline_note
+    from nooa_atom.limits import AtomLimits
+
+    from nooa.config.effective import _current_configs_var
+
+    long = "echo " + "x" * 200
+    token = _current_configs_var.set({AtomLimits: AtomLimits(deadline_command_chars=10)})
+    try:
+        note = _deadline_note(long)
+    finally:
+        _current_configs_var.reset(token)
+    assert "str(len=205, [:10]=" + repr(long[:10]) + ")" in note

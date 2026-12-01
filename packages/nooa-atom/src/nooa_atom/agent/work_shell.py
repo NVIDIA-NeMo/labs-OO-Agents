@@ -88,6 +88,7 @@ from nooa_atom.agent.work_manager import (
 )
 from nooa_atom.agent.work_progress import _ShellProgress
 from nooa_atom.agent.work_subagent import hand_over, still_running_note
+from nooa_atom.limits import AtomLimits
 
 __all__ = ["CommandResult", "Shell", "ShellOwner", "default_cwd", "shell_owner"]
 
@@ -141,7 +142,8 @@ _CLOSED_BEFORE = "the shell was closed before this command started; it did not r
 
 def _deadline_note(command: str) -> str:
     """The cell deadline's note for the Shell command the cell was awaiting."""
-    shown = render_python(cut(command, head=80, tail=0))  # whole: its repr
+    head = effective(AtomLimits).deadline_command_chars
+    shown = render_python(cut(command, head=head, tail=0))  # whole: its repr
     return (
         f"It stopped the Shell command {shown}; the Shell is still usable. A command's own "
         "timeout= returns exit 124 instead. For long commands, use "
@@ -191,6 +193,10 @@ class _Capture:
             overflow_bytes=max(limit, 0),
         )
         self.progress: Any = None  # a managed job's preview stream (work_progress)
+        # A result was built from a complete snapshot of a stream still being
+        # written: it names no file, so a file the stream opens later is
+        # deleted on close (else it would hold a slot in the shared folder).
+        self.unnamed = False
 
     def feed(self, chunk: bytes) -> None:
         with contextlib.suppress(ValueError):  # closed: late output has no reader
@@ -206,12 +212,20 @@ class _Capture:
                 self.progress.feed(b"", final=True)
 
     def text(self, *, final: bool) -> Text:
-        """The stream so far (``final``: closed, its file kept only if cut)."""
-        return self.stream.close() if final else self.stream.snapshot()
+        """The stream so far (``final``: closed, its file kept only if cut).
+
+        A complete non-final snapshot marks the capture ``unnamed``: its
+        eventual ``close()`` deletes any file, since no result names it.
+        """
+        if final:
+            return self.stream.close()
+        text = self.stream.snapshot()
+        self.unnamed = text.complete
+        return text
 
     def close(self) -> None:
         with contextlib.suppress(Exception):
-            self.stream.close()
+            self.stream.close(delete=self.unnamed)
 
 
 def _summary(text: Text) -> tuple[str, str | None]:

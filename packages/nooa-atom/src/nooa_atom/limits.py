@@ -52,12 +52,26 @@ class AtomLimits(BaseModel):
             )
         ),
     ] = 200_000
+    deadline_command_chars: Annotated[
+        int,
+        Field(
+            description=(
+                "Most characters of the Shell command quoted in the note a cell "
+                "deadline adds when it stops that command (its first characters)."
+            )
+        ),
+    ] = 80
 
     @model_validator(mode="after")
     def _check(self) -> "AtomLimits":
         errors = [
             f"{name} must be > 0, got {getattr(self, name)}"
-            for name in ("max_job_tail", "instructions_file_chars", "instructions_total_chars")
+            for name in (
+                "max_job_tail",
+                "instructions_file_chars",
+                "instructions_total_chars",
+                "deadline_command_chars",
+            )
             if getattr(self, name) <= 0
         ]
         if errors:

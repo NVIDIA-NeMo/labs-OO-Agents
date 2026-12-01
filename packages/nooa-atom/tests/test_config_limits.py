@@ -150,12 +150,14 @@ async def test_instructions_follow_the_instruction_budgets(tmp_path):
     results = await _three(_instructions_probe(tmp_path), INSTRUCTIONS)
     (default, cached_default), *overridden = results
     assert default == cached_default
-    assert "r" * 5_000 in default and "[... truncated ...]" not in default
+    assert "r" * 5_000 in default and "omitted" not in default
     for direct, cached in overridden:
         # The cache keys on the limits too, so a changed limit re-renders.
         assert direct == cached
         assert "r" * 60 in direct and "r" * 61 not in direct
-        assert direct.endswith("[... truncated ...]")
+        assert direct.endswith(
+            "\n[... 4,940 bytes omitted; full output not kept] Read the file for the rest."
+        )
         assert len(direct) <= 500
 
 
@@ -167,7 +169,9 @@ def test_instruction_defaults_are_the_old_constants(tmp_path):
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "AGENTS.md").write_text("s" * 150_000)
     both = render_agent_instructions(tmp_path / "sub")
-    assert len(both) == 200_000
+    # The second file is cut to fit, with render_output's cut line (bytes left out).
+    assert 199_990 <= len(both) <= 200_000
+    assert "bytes omitted; full output not kept] Read the file for the rest." in both
 
 
 def test_atom_limits_defaults_and_validation():

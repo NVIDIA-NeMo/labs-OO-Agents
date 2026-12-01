@@ -189,6 +189,20 @@ class _StderrLine(str):
     """A run's stderr line in a batch; delivered in ``JobUpdate.stderr_lines``."""
 
 
+def _write_all(log: BinaryIO, data: bytes) -> None:
+    """Write all of ``data`` to ``log``, an unbuffered ``FileIO`` whose ``write`` may write less.
+
+    A ``write`` that returns ``None`` or ``0`` (nothing could be written) ends
+    the loop instead of spinning on it.
+    """
+    view = memoryview(data)
+    while view:
+        written = log.write(view)
+        if not written:
+            return
+        view = view[written:]
+
+
 def _strip_newline(line: str) -> str:
     """A delivered line item never ends in a newline (``\\n`` or ``\\r\\n``)."""
     return line.removesuffix("\n").removesuffix("\r")
@@ -674,7 +688,7 @@ class JobsApi(Skill):
 
         def to_log(data: bytes) -> None:
             if not log.closed:  # the job ended: a pump still stopping writes nothing
-                log.write(data)
+                _write_all(log, data)
 
         async def pump(stream: asyncio.StreamReader, kind: str) -> None:
             # The end marker is put only when the stream ends or fails, never

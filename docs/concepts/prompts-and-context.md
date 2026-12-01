@@ -113,6 +113,7 @@ method's `@strategy(...)`.
 | `response_reserve_tokens` | 4,096 | planning reserve when no reply cap is known |
 | `overflow_files` | `True` | whether cut output may go to a file |
 | `placeholder_chars` | 50,000 | one docstring `{expr}` placeholder (method docstrings, Task prompts, the system prompt) |
+| `trace_code_preview_chars` | 10,000 | each string of a `code_execution` trace span's input preview (the executed code) |
 | `capture.max_stdout` / `max_stderr` / `max_error` | 50,000 / 2,000 / 10,000 | one `execute_python` cell's streams and error |
 | `capture.tail` | `None` (half) | tail share of the three cell streams above |
 | `capture.max_shell_output` | 30,000 | each stream of a shell command result (`ShellTools`, `BashSession`; the nooa-atom terminal card shows the same, the nooa-cli card half) |
@@ -122,14 +123,7 @@ method's `@strategy(...)`.
 | `context_block_format` | unlimited | non-string `self.context[...]` values |
 | `state_format` | 500 / 50 / 4 | the agent's `state` block. The prompt shows its expression, so it is fixed when the agent is built: the class and instance levels apply, a method level does not |
 
-Package limits:
-
-| Model | Field | Default | Bounds |
-|---|---|---|---|
-| `nooa_atom.limits.AtomLimits` | `max_job_tail` | 20,000 | the end of each stream on a background job's done update |
-| `nooa_atom.limits.AtomLimits` | `instructions_file_chars` | 100,000 | one repository instruction file (`AGENTS.md`) |
-| `nooa_atom.limits.AtomLimits` | `instructions_total_chars` | 200,000 | the whole `repository_instructions` block |
-| `nooa_cli.coding.limits.CodingLimits` | `instructions_file_chars` / `instructions_total_chars` | 100,000 / 200,000 | the same for the nooa-cli coding agent |
+Package limits are documented in each package's README: [nooa-atom](../../packages/nooa-atom/README.md#configurable-limits-atomlimits) (`AtomLimits`) and [nooa-cli](../../packages/nooa-cli/README.md#configurable-limits-codinglimits) (`CodingLimits`).
 
 `max_event_tokens` and `min_preserved_events` are accepted but not enforced.
 Per-field `Annotated[T, spec(...)]` limits on an event or parameter type

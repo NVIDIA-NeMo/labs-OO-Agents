@@ -266,7 +266,7 @@ def test_repository_instructions_are_read_boundedly(tmp_path, monkeypatch):
     rendered = instructions.render_agent_instructions(tmp_path, config)
 
     assert reads == [101]
-    assert "[... truncated ...]" in rendered
+    assert "x" * 100 + "\n[... 900 bytes omitted; full output not kept]" in rendered
     assert len(rendered) <= config.instructions_total_chars
 
 

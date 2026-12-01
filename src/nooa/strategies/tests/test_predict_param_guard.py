@@ -214,7 +214,7 @@ class TestPredictNoInputTruncation:
 
 
 class TestPredictPromptCarriesParametersWhole:
-    """Predict's own prompt uses placeholder_chars=None: max_param_chars is its only limit."""
+    """Predict's own prompt cuts no placeholder (TemplateStrategy): max_param_chars is its only limit."""
 
     async def test_a_60k_string_parameter_reaches_the_prompt_whole(self):
         import json
