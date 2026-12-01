@@ -255,6 +255,21 @@ input or SIGTERM) is closed and exported then; a host that kills the server
 with SIGKILL loses that turn. Unset, neither Relay nor
 `nooa_atom/session/relay.py` is imported.
 
+## Configurable limits (`AtomLimits`)
+
+nooa-atom's limits on text the model reads are fields of
+`nooa_atom.limits.AtomLimits`. Set them with `configs=[AtomLimits(...)]` on the
+agent class, the instance or one method (`@strategy(..., configs=[...])`), and
+read the one in force with `nooa.config.effective(AtomLimits)`. Precedence and
+the core `TruncationConfig` fields are in
+[Prompts and context](../../docs/concepts/prompts-and-context.md#output-limits-truncationconfig-and-package-config-models).
+
+| Field | Default | Bounds |
+|---|---|---|
+| `max_job_tail` | 20,000 | the end of each stream on a background job's done update |
+| `instructions_file_chars` | 100,000 | one repository instruction file (`AGENTS.md`) |
+| `instructions_total_chars` | 200,000 | the whole `repository_instructions` block |
+
 ## Todo lookup and cell inspection
 
 `self.todo.get(id_or_title)` looks up an exact ID or a unique exact current title;

@@ -122,14 +122,7 @@ method's `@strategy(...)`.
 | `context_block_format` | unlimited | non-string `self.context[...]` values |
 | `state_format` | 500 / 50 / 4 | the agent's `state` block. The prompt shows its expression, so it is fixed when the agent is built: the class and instance levels apply, a method level does not |
 
-Package limits:
-
-| Model | Field | Default | Bounds |
-|---|---|---|---|
-| `nooa_atom.limits.AtomLimits` | `max_job_tail` | 20,000 | the end of each stream on a background job's done update |
-| `nooa_atom.limits.AtomLimits` | `instructions_file_chars` | 100,000 | one repository instruction file (`AGENTS.md`) |
-| `nooa_atom.limits.AtomLimits` | `instructions_total_chars` | 200,000 | the whole `repository_instructions` block |
-| `nooa_cli.coding.limits.CodingLimits` | `instructions_file_chars` / `instructions_total_chars` | 100,000 / 200,000 | the same for the nooa-cli coding agent |
+Package limits are documented in each package's README: [nooa-atom](../../packages/nooa-atom/README.md#configurable-limits-atomlimits) (`AtomLimits`) and [nooa-cli](../../packages/nooa-cli/README.md#configurable-limits-codinglimits) (`CodingLimits`).
 
 `max_event_tokens` and `min_preserved_events` are accepted but not enforced.
 Per-field `Annotated[T, spec(...)]` limits on an event or parameter type
