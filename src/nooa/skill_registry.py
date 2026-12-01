@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """SkillRegistry — discover, load, and activate skills on an agent."""
 
+import asyncio
 import fnmatch
 import glob
 import importlib.util
@@ -9,7 +10,7 @@ import inspect
 import logging
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -169,6 +170,25 @@ def _load_python_skill(
     except Exception:
         sys.modules.pop(module_name, None)
         raise
+
+
+_PENDING_DETACHES: set[asyncio.Task[Any]] = set()
+
+
+def _finish_detach(detach: Awaitable[Any]) -> None:
+    """Run an async ``detach()`` from synchronous code: as a task inside a loop, else to completion."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(_await(detach))
+        return
+    task = loop.create_task(_await(detach))
+    _PENDING_DETACHES.add(task)
+    task.add_done_callback(_PENDING_DETACHES.discard)
+
+
+async def _await(awaitable: Awaitable[Any]) -> Any:
+    return await awaitable
 
 
 def _is_python_skill_file(entry: Path) -> bool:
@@ -644,7 +664,11 @@ class SkillRegistry(Skill):
         if previous is not None and getattr(previous, "_agent", None) is self._agent:
             detach = getattr(previous, "detach", None)
             if callable(detach):
-                detach()
+                result = detach()
+                if inspect.isawaitable(result):
+                    # A text skill's detach() is async (it closes the shell),
+                    # but register() is not.
+                    _finish_detach(result)
         self._loaded.discard(owner)
         del self._attr_map[owner]
         self._load_order.remove(owner)

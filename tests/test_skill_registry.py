@@ -109,6 +109,32 @@ class TestRegistration:
         registry.activate([second])
         assert registry.active_skills() == (replacement,)
 
+    @pytest.mark.parametrize("in_loop", [False, True])
+    def test_replacing_an_inactive_skill_awaits_its_async_detach(self, registry, in_loop):
+        """A text skill's detach() is async (it closes the shell); register() is not."""
+        import asyncio
+
+        closed = []
+
+        class AsyncDetachSkill(FakeSkill):
+            async def detach(self):
+                closed.append(self)
+                super().detach()
+
+        first = AsyncDetachSkill()
+        registry.register("research.search", first)
+
+        async def replace_in_loop():
+            registry.register("support.search", FakeSkill())
+            await asyncio.sleep(0)
+
+        if in_loop:
+            asyncio.run(replace_in_loop())
+        else:
+            registry.register("support.search", FakeSkill())
+        assert closed == [first]
+        assert first._agent is None
+
     def test_same_full_name_replacement_preserves_activation(self, registry):
         registry.register("research.search", FakeSkill())
         registry.activate(["research.search"])
