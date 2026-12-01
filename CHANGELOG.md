@@ -6,6 +6,20 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- The optional NeMo Relay integration now supports and checks `>=0.11.2,<0.12`,
+  within the global dependency cutoff. Same-task nesting preserves
+  scope-local rules and subscribers; concurrent calls use independent stacks
+  carrying the caller's propagation root and parent trace links. Global rules
+  and exporters apply throughout; ancestor scope-local registrations do not
+  cross task boundaries. Tool telemetry uses bounded
+  `nooa.snapshot` inspection instead of full codec/pickle serialization, leaving
+  original caller results unchanged. The new `export_nemo_relay_atif()` helper
+  formats sanitized ATIF-v1.7 exports with readable observations and unique
+  tool-call ID correlation. Callback exception text stays out of native error
+  metadata; cancellation allows one second for cleanup before returning, with a
+  warning if the callback outlives it. The example offers optional diagnostics and
+  CPU/memory measurements in private files. See the
+  [quickstart](examples/quickstart/15_nemo_relay.py) for usage.
 - `ExecutionResult.model_dump(mode="json")` no longer raises: a result without
   a return value dumps `returned_value` as `None`, a return value JSON cannot
   encode (such as a user class instance) dumps as a bounded `pformat` string,
@@ -16,9 +30,6 @@ to follow semantic versioning.
   `keep_background_on_close` (now also a settable property). One internal
   owner holds the process across restarts, so a cancelled `close()` no longer
   leaks it.
-- The NeMo Relay middleware works with nemo-relay 0.9: the `nemo-relay` extra
-  requires `>=0.9.3,<0.10` (was `>=0.6,<0.7`). Code cells run through Relay
-  again (0.9 failed every one), with the model's `tool_call_id`.
 - The NeMo Relay middleware hands Relay the model's response as an OpenAI chat
   completion, so Relay's events and OpenTelemetry `chat` spans carry the
   model's output, finish reason and token usage. Breaking for Relay
@@ -26,7 +37,9 @@ to follow semantic versioning.
   at `choices[0].message`, cached tokens at
   `usage.prompt_tokens_details.cached_tokens` and reasoning tokens at
   `usage.completion_tokens_details.reasoning_tokens`, and a zero `cost_usd`
-  is left out.
+  is left out. Scope-end event redactors must also sanitize
+  `category_profile.annotated_response`; LLM sanitize-response guardrails run
+  before decoding and cover both representations.
 - **Behaviour change:** the live `<context>` (state, todo status, context usage,
   `set_dynamic` blocks) is now **appended to the history at least every 5 turns**
   (exactly every 5 when nothing is archived) instead of being regenerated on
