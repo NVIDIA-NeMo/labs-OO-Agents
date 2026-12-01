@@ -39,7 +39,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -47,6 +46,9 @@ from dataclasses import dataclass
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
+
+from packaging.specifiers import SpecifierSet
+from packaging.version import InvalidVersion, Version
 
 from nooa._relay_atif import export_nemo_relay_atif as export_nemo_relay_atif
 from nooa._relay_telemetry import inspection_snapshot
@@ -127,9 +129,15 @@ except ImportError:
 # Immutable parent identity and stack ownership are copied into child contexts.
 # Only the owning task may reuse a mutable stack; children must isolate theirs.
 _current_relay_scope: ContextVar[Any] = ContextVar("_nooa_relay_scope", default=None)
-_relay_stack_owner: ContextVar[asyncio.Task[Any] | None] = ContextVar(
-    "_nooa_relay_stack_owner", default=None
-)
+
+
+@dataclass(frozen=True)
+class _RelayContext:
+    owner: asyncio.Task[Any] | None
+    propagation: Any
+
+
+_relay_context: ContextVar[_RelayContext | None] = ContextVar("_nooa_relay_context", default=None)
 
 
 def _reset_scope(token, previous) -> None:
@@ -147,22 +155,27 @@ def _reset_scope(token, previous) -> None:
 def _relay_stack() -> Iterator[None]:
     assert nemo_relay is not None
     task = asyncio.current_task()
-    if task is not None and _relay_stack_owner.get() is task:
+    previous_context = _relay_context.get()
+    if task is not None and previous_context is not None and previous_context.owner is task:
         # Sequential nesting keeps ancestor scope-local policies and subscribers.
         yield
         return
-    stack = nemo_relay.create_scope_stack_from_propagation(nemo_relay.capture_propagation_context())
+    propagation = (
+        previous_context.propagation
+        if previous_context is not None
+        else nemo_relay.capture_propagation_context()
+    )
+    stack = nemo_relay.create_scope_stack_from_propagation(propagation)
     binding = nemo_relay.use_scope_stack(stack)
     binding.__enter__()
-    previous_owner = _relay_stack_owner.get()
-    owner_token = _relay_stack_owner.set(task)
+    owner_token = _relay_context.set(_RelayContext(task, propagation))
     try:
         yield
     finally:
         try:
-            _relay_stack_owner.reset(owner_token)
+            _relay_context.reset(owner_token)
         except ValueError:
-            _relay_stack_owner.set(previous_owner)
+            _relay_context.set(previous_context)
         try:
             binding.__exit__(None, None, None)
         except Exception:
@@ -178,7 +191,12 @@ def _method_scope(name: str, scope_type: Any, parent: Any = None) -> Iterator[An
     assert nemo_relay is not None
     handle = nemo_relay.scope.push(name, scope_type, handle=parent)
     status = "OK"
+    context_token = None
+    previous_context = _relay_context.get()
     try:
+        context_token = _relay_context.set(
+            _RelayContext(asyncio.current_task(), nemo_relay.capture_propagation_context())
+        )
         yield handle
     except asyncio.CancelledError:
         status = "UNSET"
@@ -187,6 +205,11 @@ def _method_scope(name: str, scope_type: Any, parent: Any = None) -> Iterator[An
         status = "ERROR"
         raise
     finally:
+        if context_token is not None:
+            try:
+                _relay_context.reset(context_token)
+            except ValueError:
+                _relay_context.set(previous_context)
         try:
             nemo_relay.scope.pop(handle, metadata={"otel.status_code": status})
         except Exception:
@@ -214,8 +237,11 @@ def _check_relay_version() -> None:
         installed = version("nemo-relay")
     except PackageNotFoundError:
         raise ImportError(_INSTALL_MSG) from None
-    match = re.fullmatch(r"0\.11\.([0-9]+)(?:\.post[0-9]+)?(?:\+[^ ]+)?", installed)
-    if match is None or int(match[1]) < 2:
+    try:
+        supported = SpecifierSet(">=0.11.2,<0.12").contains(Version(installed), prereleases=False)
+    except InvalidVersion:
+        supported = False
+    if not supported:
         raise ImportError(
             f"NOOA requires nemo-relay >=0.11.2,<0.12; found {installed}. " + _INSTALL_MSG
         )
@@ -415,6 +441,11 @@ async def nemo_relay_tool_middleware(
         # Keep the legacy value shape for bounded inspection JSON. Display
         # formatting happens only after response/event sanitizers, at export.
         data, attributes = inspection_snapshot(rv)
+        # Response sanitizers do not see annotations. Avoid retaining private
+        # mapping keys there after a sanitizer replaces the visible result.
+        attributes["nooa.output.preview.paths"] = (
+            [""] if attributes["nooa.output.preview.incomplete"] else []
+        )
         return nemo_relay.ToolExecutionResult(
             data, annotation={"is_error": error is not None or bool(cancelled), **attributes}
         )
@@ -567,7 +598,8 @@ async def nemo_relay_scope(
         agent: The Agent instance whose event_manager will get middleware.
         scope_name: Human-readable name for the NeMo Relay scope.
 
-    The outermost managed scope adopts ambient propagation on an isolated stack.
+    The outermost managed scope adopts ambient propagation on an isolated stack;
+    ambient scope-local registrations stay on the ambient stack.
     Nested scopes and methods in the same task retain scope-local registrations.
     Child tasks isolate their stacks and preserve trace roots and parent links,
     but do not inherit ancestor scope-local rules or subscribers. Register

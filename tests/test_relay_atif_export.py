@@ -85,7 +85,9 @@ def test_ambiguous_ids_stay_put_and_absent_results_are_not_reconstructed():
     assert _normalize_atif({"steps": []}) == {"steps": []}
 
 
-@pytest.mark.parametrize("arguments", ["{malformed", "[1]", "null", "123", '{"x":NaN}'])
+@pytest.mark.parametrize(
+    "arguments", ["{malformed", "[1]", "null", "123", '{"x":NaN}', '{"x":1e400}', '{"x":-1e400}']
+)
 def test_invalid_provider_arguments_remain_evidence_in_valid_atif_object(arguments):
     step = _step("bad-arguments")
     step["extra"]["llm_response"]["message"]["tool_calls"][0]["function"]["arguments"] = arguments
@@ -93,6 +95,7 @@ def test_invalid_provider_arguments_remain_evidence_in_valid_atif_object(argumen
     call = step["tool_calls"][0]
     assert call["arguments"] == {}
     assert call["extra"]["raw_arguments"] == arguments
+    json.dumps(step, allow_nan=False)
 
 
 def test_nontext_content_and_removed_content_do_not_leave_stale_json():

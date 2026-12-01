@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
-"""Keep a native Relay call and its Python callback's lifetime aligned."""
+"""Keep a native Relay call and its Python callbacks' lifetimes aligned."""
 
 from __future__ import annotations
 
@@ -17,83 +17,111 @@ async def execute_callback(
     execute: Callable[[Callable[..., Awaitable[Any]]], Awaitable[Any]],
     callback: Callable[..., Awaitable[Any]],
 ) -> Any:
-    """Execute one callback without exporting its exception text to Relay.
+    """Preserve callback outcomes and bound cleanup across retries and fan-out.
 
-    Relay can cancel its native future before the Python callback has finished
-    unwinding. Wait for that callback before allowing its enclosing scopes to
-    close. Cleanup has one bounded grace period, including after repeated
-    cancellation; user code that suppresses cancellation cannot hold up callers.
+    Relay can cancel its native future before its Python callbacks finish
+    unwinding. Allow all active callbacks one shared cleanup grace period.
+    Callback exception text stays private; the original failure reaches Python.
     """
     loop = asyncio.get_running_loop()
-    completed = loop.create_future()
-    callback_task: asyncio.Task[Any] | None = None
-    started = False
+    active: dict[asyncio.Future[None], asyncio.Task[Any] | None] = {}
     cancelled = False
+    failures: dict[BaseException, BaseException] = {}
     failure: BaseException | None = None
+    succeeded = False
     caller = asyncio.current_task()
     cancellations_before = caller.cancelling() if caller is not None else 0
 
     async def wrapped(*args: Any, **kwargs: Any) -> Any:
-        nonlocal started, failure, callback_task
+        nonlocal failure, succeeded
         if cancelled:
-            # The native call may have queued its callback just before cancellation.
             raise asyncio.CancelledError
-        started = True
-        callback_task = asyncio.current_task()
+        completed: asyncio.Future[None] = loop.create_future()
+        active[completed] = asyncio.current_task()
         try:
-            return await callback(*args, **kwargs)
+            result = await callback(*args, **kwargs)
         except asyncio.CancelledError as exc:
             failure = exc
-            raise asyncio.CancelledError from None
+            sanitized = asyncio.CancelledError()
+            failures[sanitized] = exc
+            raise sanitized from None
         except BaseException as exc:
             failure = exc
-            # Native scope metadata includes exception text. Keep the original
-            # exception in Python and expose only this fixed message to Relay.
-            raise RuntimeError("NOOA callback failed") from None
+            sanitized = RuntimeError("NOOA callback failed")
+            failures[sanitized] = exc
+            raise sanitized from None
+        else:
+            succeeded = True
+            return result
         finally:
-            if not completed.done():
-                completed.set_result(None)
+            del active[completed]
+            completed.set_result(None)
+
+    def cancel_active() -> None:
+        for task in set(active.values()):
+            if (
+                task is not None
+                and task is not caller
+                and not task.done()
+                and not task.cancelling()
+            ):
+                task.cancel()
+
+    async def drain_active() -> asyncio.CancelledError | None:
+        nonlocal cancelled
+        cancelled = True
+        interrupted = None
+        deadline = loop.time() + _CANCELLATION_GRACE_SECONDS
+        cancel_active()
+        while active:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                for task in set(active.values()):
+                    if task is not None and task is not caller and not task.done():
+                        task.cancel()
+                _logger.warning(
+                    "NeMo Relay callback tasks %s exceeded cancellation cleanup grace (%s s); "
+                    "callback cancellation requested, but user work may still be running",
+                    [id(task) for task in active.values()],
+                    _CANCELLATION_GRACE_SECONDS,
+                )
+                break
+            try:
+                # Wait directly on invocation futures, without detached waiter tasks.
+                await asyncio.wait(tuple(active), timeout=remaining)
+            except asyncio.CancelledError as interruption:
+                # Repeated cancellation cannot extend the shared deadline.
+                if interrupted is None:
+                    interrupted = interruption
+        return interrupted
 
     try:
         result = await execute(wrapped)
-    except asyncio.CancelledError:
-        cancelled = True
-        if started and not completed.done():
-            deadline = loop.time() + _CANCELLATION_GRACE_SECONDS
-            if (
-                callback_task is not None
-                and callback_task is not caller
-                and not callback_task.done()
-                and not callback_task.cancelling()
-            ):
-                callback_task.cancel()
-            while not completed.done():
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    if callback_task is not None and callback_task is not caller:
-                        callback_task.cancel()
-                    _logger.warning(
-                        "NeMo Relay callback task %s exceeded cancellation cleanup grace (%s s); "
-                        "callback cancellation requested, but user work may still be running",
-                        id(callback_task),
-                        _CANCELLATION_GRACE_SECONDS,
-                    )
-                    break
-                try:
-                    # asyncio.wait does not cancel the shared completion future
-                    # and creates no detached waiter task when we stop waiting.
-                    await asyncio.wait((completed,), timeout=remaining)
-                except asyncio.CancelledError:
-                    # Repeated cancellation cannot extend the cleanup deadline.
-                    continue
-        if failure is not None and (caller is None or caller.cancelling() == cancellations_before):
-            raise failure from None
+    except asyncio.CancelledError as exc:
+        caller_cancelled = caller is not None and caller.cancelling() > cancellations_before
+        interrupted = await drain_active()
+        if interrupted is not None and not caller_cancelled:
+            raise interrupted from None
+        if (
+            (caller is None or caller.cancelling() == cancellations_before)
+            and type(exc) is asyncio.CancelledError
+            and exc in failures
+        ):
+            raise failures[exc] from None
         raise
-    except BaseException:
-        if failure is not None:
-            raise failure from None
+    except BaseException as exc:
+        interrupted = await drain_active()
+        if interrupted is not None:
+            raise interrupted from None
+        # Relay preserves the sanitized exception instance across its boundary.
+        # Restore only that branch's failure, leaving unrelated hook errors intact.
+        if type(exc) is RuntimeError and exc in failures:
+            raise failures[exc] from None
         raise
-    if failure is not None:
-        # A native execution hook may have converted the generic callback error.
+    interrupted = await drain_active()
+    if interrupted is not None:
+        raise interrupted from None
+    if not succeeded and failure is not None:
+        # Preserve a failure converted by a hook if no callback actually succeeded.
         raise failure from None
     return result

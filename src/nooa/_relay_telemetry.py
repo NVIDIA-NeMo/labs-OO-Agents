@@ -22,7 +22,13 @@ def _bridge_json(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_bridge_json(item) for item in value]
     if isinstance(value, dict):
-        return {_bridge_json(key): _bridge_json(item) for key, item in value.items()}
+        result = {}
+        for key, item in value.items():
+            converted = _bridge_json(key)
+            if converted in result:
+                raise ValueError("JSON key collision after native bridge conversion")
+            result[converted] = _bridge_json(item)
+        return result
     return value
 
 

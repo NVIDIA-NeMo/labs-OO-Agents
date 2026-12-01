@@ -8,10 +8,7 @@ resolution-markers = [
 ]
 
 [options]
-exclude-newer = "2026-11-11T00:00:00Z"
-
-[options.exclude-newer-package]
-nemo-relay = "2026-11-21T00:00:00Z"
+exclude-newer = "2026-11-24T00:00:00Z"
 
 [manifest]
 members = [
@@ -1551,6 +1548,7 @@ dependencies = [
     { name = "litellm" },
     { name = "msgpack" },
     { name = "openinference-instrumentation-litellm" },
+    { name = "packaging" },
     { name = "pydantic" },
     { name = "urllib3" },
 ]
@@ -1664,6 +1662,7 @@ requires-dist = [
     { name = "openshell", marker = "extra == 'sandbox'" },
     { name = "opentelemetry-api", marker = "extra == 'tracing'", specifier = ">=1.20.0" },
     { name = "opentelemetry-sdk", marker = "extra == 'tracing'", specifier = ">=1.20.0" },
+    { name = "packaging", specifier = ">=26.3" },
     { name = "pillow", marker = "extra == 'arc'", specifier = ">=10.0" },
     { name = "pydantic", specifier = ">=2.14.2" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'mcp'", specifier = ">=2.15.1" },

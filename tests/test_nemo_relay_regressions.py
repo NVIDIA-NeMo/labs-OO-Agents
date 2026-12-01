@@ -335,11 +335,12 @@ async def test_response_sanitizer_omission_is_not_repopulated(raises):
                 await nemo_relay_llm_middleware(LLMCallContext(messages=[]), model)
             ).response is response
         await relay.subscribers.flush_async()
-        assert all(
-            e.data is None
-            for e in events
-            if getattr(e, "category", None) == "llm" and e.scope_category == "end"
-        )
+        ends = [
+            e for e in events if getattr(e, "category", None) == "llm" and e.scope_category == "end"
+        ]
+        assert len(ends) == 1
+        assert ends[0].data is None
+        assert not (ends[0].category_profile or {}).get("annotated_response")
     finally:
         relay.guardrails.deregister_llm_sanitize_response("review-omit")
         relay.subscribers.deregister("review-omission")
@@ -623,12 +624,17 @@ async def test_hung_nested_callback_does_not_hold_run_open(monkeypatch):
             assert relay.scope.get_handle().uuid == handle.uuid
     finally:
         release.set()
-        await asyncio.wait_for(finished.wait(), 1)
-        if not task.done():
-            task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        await relay.subscribers.flush_async()
-        relay.subscribers.deregister("review-hung-nested")
+        try:
+            if entered.is_set():
+                await asyncio.wait_for(finished.wait(), 1)
+        finally:
+            try:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await relay.subscribers.flush_async()
+            finally:
+                relay.subscribers.deregister("review-hung-nested")
 
 
 @pytest.mark.asyncio

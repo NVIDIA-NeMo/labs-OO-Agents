@@ -4,6 +4,7 @@
 
 import inspect
 import logging
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Any, cast
 from uuid import uuid4
 
@@ -193,7 +194,7 @@ class Agent(metaclass=AgentMeta):
         *,
         decision_model: "UnifiedDecisionModel | str | None | _InheritSentinel" = INHERIT,
         truncation: "TruncationConfig | None" = None,
-        render_config: "RenderConfig | None" = None,
+        render_config: "RenderConfig | Mapping[str, Any] | None" = None,
         context: "dict[str, str | DynamicContext | None] | None" = None,
         event_query: "EventQuery | None" = None,
         storage: "StorageManager | None" = None,
@@ -207,7 +208,10 @@ class Agent(metaclass=AgentMeta):
                 from the class or parent agent. Pass ``None`` to disable an
                 inherited decision model.
             truncation: Optional truncation configuration.
-            render_config: RenderConfig for block/provider formatter selection.
+            render_config: RenderConfig for block/provider formatter selection and
+                the live-context policy, or its mapping form (for example
+                ``{"live_context": {"kind": "off"}}``), validated with
+                ``RenderConfig.model_validate``.
             context: Instance-level context block overrides.
                 - str: Static content
                 - DynamicContext("expr"): DynamicContext expression, re-evaluated each turn
@@ -257,7 +261,9 @@ class Agent(metaclass=AgentMeta):
         # Resolve render config (instance overrides class default)
         from nooa.context_blocks.render_config import RenderConfig as _RC
 
-        self.render_config = render_config or _RC()
+        self.render_config = (
+            _RC.model_validate(render_config) if render_config is not None else _RC()
+        )
 
         # Resolve and store event query (instance overrides class-level)
         self.event_query = self._resolve_event_query(event_query)
@@ -504,7 +510,7 @@ class Agent(metaclass=AgentMeta):
         """The agent's resolved LLM client.
 
         Public accessor for the LLM resolved at construction time (see
-        ``_resolve_llm``). Framework/host code (e.g. the TUI's model
+        ``_resolve_llm``). Framework/host code (e.g. a host's model
         switcher) reads this instead of reaching into ``_llm``.
 
         Raises:
@@ -522,7 +528,7 @@ class Agent(metaclass=AgentMeta):
     def set_llm(self, llm: "UnifiedLLM") -> None:
         """Replace the agent's LLM client.
 
-        Used by hosts that switch models at runtime (e.g. the TUI
+        Used by hosts that switch models at runtime (e.g. a host's
         ``/switch`` command). Callers that maintain model-derived state
         (summarizer budgets, context-window limits) must refresh it after
         calling this — see ``apply_model_limits``.

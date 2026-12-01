@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from nooa.snapshot import Limits, Text, Unavailable, capture, render_output, render_trace
@@ -36,6 +37,13 @@ def _reject_json_constant(value: str) -> Any:
     raise ValueError(f"Non-JSON number: {value}")
 
 
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number")
+    return number
+
+
 def _provider_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
     calls = []
     raw_calls = message.get("tool_calls")
@@ -52,7 +60,9 @@ def _provider_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
         raw_arguments = arguments
         if isinstance(arguments, str):
             try:
-                arguments = json.loads(arguments, parse_constant=_reject_json_constant)
+                arguments = json.loads(
+                    arguments, parse_constant=_reject_json_constant, parse_float=_finite_float
+                )
             except (ValueError, RecursionError):
                 pass
         projected = {"tool_call_id": identifier, "function_name": name, "arguments": arguments}

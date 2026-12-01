@@ -7,7 +7,7 @@ to follow semantic versioning.
 ## [Unreleased]
 
 - The optional NeMo Relay integration now supports and checks `>=0.11.2,<0.12`,
-  with a package-specific dependency cutoff. Same-task nesting preserves
+  within the global dependency cutoff. Same-task nesting preserves
   scope-local rules and subscribers; concurrent calls use independent stacks
   carrying the caller's propagation root and parent trace links. Global rules
   and exporters apply throughout; ancestor scope-local registrations do not
@@ -20,6 +20,16 @@ to follow semantic versioning.
   warning if the callback outlives it. The example offers optional diagnostics and
   CPU/memory measurements in private files. See the
   [quickstart](examples/quickstart/15_nemo_relay.py) for usage.
+- `ExecutionResult.model_dump(mode="json")` no longer raises: a result without
+  a return value dumps `returned_value` as `None`, a return value JSON cannot
+  encode (such as a user class instance) dumps as a bounded `pformat` string,
+  as `PythonOutput.value` does, and `error` dumps as `"Type: message"`.
+  Python-mode `model_dump()` is unchanged.
+- A `BashSession` dropped without `close()` now reliably ends its bash when it
+  is garbage collected or the interpreter exits, honouring
+  `keep_background_on_close` (now also a settable property). One internal
+  owner holds the process across restarts, so a cancelled `close()` no longer
+  leaks it.
 - The NeMo Relay middleware hands Relay the model's response as an OpenAI chat
   completion, so Relay's events and OpenTelemetry `chat` spans carry the
   model's output, finish reason and token usage. Breaking for Relay
@@ -30,11 +40,72 @@ to follow semantic versioning.
   is left out. Scope-end event redactors must also sanitize
   `category_profile.annotated_response`; LLM sanitize-response guardrails run
   before decoding and cover both representations.
+- **Behaviour change:** the live `<context>` (state, todo status, context usage,
+  `set_dynamic` blocks) is now **appended to the history at least every 5 turns**
+  (exactly every 5 when nothing is archived) instead of being regenerated on
+  every request. `RenderConfig(live_context=...)` takes one of
+  three policy classes: `AppendedLiveContext(every_n_turns=5)` (`kind: append`,
+  default: right before a due request the runtime records the live context as
+  a `LiveContextSnapshot` event, a prefaced `<context>` envelope that stays in
+  the history, so requests are append-only and prefix-stable; a snapshot is due
+  when no snapshot is visible or five or more responses follow the last one,
+  and is skipped only when no live block changed), `DynamicLiveContext()` (`kind: dynamic`, the
+  previous trailing message on every request) or `NoLiveContext()` (`kind:
+  off`, static prefix and history only). `RenderConfig` is the only place the
+  policy lives: a policy object, its dict form or a bare kind name, and
+  `Agent(render_config=...)` also accepts the mapping form
+  (`{"live_context": "off"}`); Atom reads the `render_config` key under `atom` in
+  `settings.yaml` (overridden by `SessionOptions.render_config`, which
+  `AtomHarness` forwards; Atom's `workspace_settings.set_live_context(...)` and
+  the `/live-context` command save it and switch the running agent), and NeMo
+  Gym sets
+  `init_kwargs.render_config.live_context.kind=off`. In `off` and
+  `append` the cache boundary follows the last event. The `dynamic_context` stamp on
+  responses is unchanged (observability only). `RenderConfig(live_context=...)`
+  configures its formatter and refuses an explicit `block_formatter` alongside;
+  `render_config.live_context` reads the formatter's policy back. Without static blocks, fixed text
+  stays in the system message while expression-backed blocks follow the policy.
 - Dependency security update. Pydantic is now locked at 2.14.3 with
   pydantic-core 2.50.4, and the `pydantic` requirement starts at 2.14.2, the
   first release that fixes CVE-2026-133276, CVE-2026-133421 and
   CVE-2026-133424. This applies to the root project, nooa-memory, nooa-atom
   and the cybergym example.
+- Text files are now read and written as UTF-8 regardless of the locale: the
+  library, `nooa-cli`, `nooa-bench`, the eval pipeline, scripts and examples
+  pass `encoding="utf-8"` to every text-mode `open()`, `Path.read_text()`,
+  `Path.write_text()` and `tempfile` call (configs, settings, model registry,
+  `.mcp.json`, OAuth token cache, traces, HTTP logs, viewer sources,
+  ShellTools file reads and edits, repo search). Before, these used the locale
+  default encoding, so on a non-UTF-8 locale (cp1252 on Windows, `LANG=C`
+  before Python 3.15) writes of non-ASCII text raised and reads silently
+  decoded UTF-8 wrongly. A file that an earlier version wrote in a legacy
+  codec on such a machine is now decoded as UTF-8. Ruff rule `PLW1514`
+  (unspecified-encoding) is on, so new text I/O must name its encoding.
+
+- Leftovers of the native TUI (`nooa tui` / `nooa term`, removed earlier) are
+  deleted, with no deprecation period:
+  - `nooa.tools.web_publisher` (`WebPublisher`, `RichOutput`) and the
+    `nemo.web` skill entry point are removed.
+  - `nooa.runtime.debug_handler.get_activity` and `attach_activity_tracking`
+    are removed.
+  - `Channel.set_on_get()` and `Channel.pop_last()` are removed; pass
+    `on_get=` when the channel is created (`QueueManager.queue(name, on_get=...)`).
+  - The `tui:` section of `settings.yaml` is no longer read by any host. For
+    NOOA Atom, move its keys to `atom:`: `tui.default_model`,
+    `tui.mcp_servers`, `tui.active_skills`, `tui.additional_skills_dirs` and
+    the other behaviour settings. For nooa-acp, only
+    `additional_skills_dirs` has a `coding:` equivalent; configure MCP servers
+    in the ACP client, and `default_model` and `active_skills` do not apply.
+    Edit `settings.yaml` directly to move the keys.
+  - `.nooa/config.toml` (`[tui].libs_dirs`) is no longer read; use
+    `additional_skills_dirs` in `.nooa/settings.yaml`.
+  - Sessions written by the old TUI are no longer listed or resumable:
+    `TUISessionStart`, `TUISessionRename`, `TUIUserInput` and
+    `TUIAgentMessage` rows are not read, stored `TuiSessionResumed` /
+    `TuiSessionCleared` rows load as generic events, and the `TUIAgent` /
+    `ExperimentalTUIAgent` agent specs no longer resolve.
+  - `nooa config show` summarizes the `atom`, `coding` and `agent` sections
+    (it named `tui` before).
 - Dependency security update. LiteLLM is now locked at 1.100.5
   (CVE-2026-114612); the `litellm` requirement starts at 1.100.4 and excludes
   the unfixed 1.101-1.103 releases. LiteLLM now requires boto3. Chat
