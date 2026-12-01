@@ -1729,6 +1729,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         # and would cascade into confusing errors. The calls after it still
         # get a "Not executed" result (see _skip_remaining_tool_calls).
         for index, tool_call in enumerate(tool_calls):
+            first_new = len(runtime.event_manager.keys())
             try:
                 result = await self._process_guarded_tool_call(
                     tool_call, runtime, builtins, session, call, return_type, llm_response_id
@@ -1741,6 +1742,17 @@ Standard Python builtins and agent instance (`self`) are available."""
                     _ToolCallsResult(), tool_calls, index, runtime, llm_response_id
                 )
                 raise
+            except Exception as exc:
+                # Infrastructure errors must still propagate, but leave a
+                # complete account of this response before doing so.
+                try:
+                    self._record_tool_call_failure(runtime, tool_call, first_new, exc)
+                    self._skip_remaining_tool_calls(
+                        _ToolCallsResult(), tool_calls, index, runtime, llm_response_id
+                    )
+                except Exception:
+                    logger.exception("Failed to record tool-call failure")
+                raise
             if result is not None:  # failed or finished: the calls after it do not run
                 return self._skip_remaining_tool_calls(
                     result, tool_calls, index, runtime, llm_response_id
@@ -1748,6 +1760,31 @@ Standard Python builtins and agent instance (`self`) are available."""
 
         # All tool calls processed without completion or error-break
         return _ToolCallsResult()
+
+    @staticmethod
+    def _record_tool_call_failure(
+        runtime: RuntimeServices, tool_call: Any, first_new: int, exc: Exception
+    ) -> None:
+        """Record an escaping error without rewriting a visible cell receipt."""
+        manager = runtime.event_manager
+        content = f"Tool call failed: {type(exc).__name__}: {exc}"
+        # Providers can reuse call ids; only inspect events from this call.
+        for tag in manager.keys()[first_new:]:
+            event = manager.get(tag)
+            if not isinstance(event, ToolCallEvent) or event.tool_call_id != tool_call.id:
+                continue
+            receipt = event.result
+            manager.update(
+                tag,
+                result=ToolResult(
+                    tool_call_id=tool_call.id,
+                    content=receipt.content if receipt is not None else content,
+                    result_status=ResultStatus.ERROR,
+                ),
+            )
+            if receipt is not None:
+                manager.add(Error(content=content))
+            return
 
     async def _process_guarded_tool_call(
         self,

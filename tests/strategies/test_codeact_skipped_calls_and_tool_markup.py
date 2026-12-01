@@ -56,9 +56,11 @@ def metrics(monkeypatch):
     return metrics
 
 
-def _agent(responses, strategy_type):
+def _agent(responses, strategy_type, *, postconditions=()):
     llm = FakeLLMClient(scripted_responses=responses)
-    config = CodeActConfig(prefill=None, max_retries=5, max_iterations=10)
+    config = CodeActConfig(
+        prefill=None, max_retries=5, max_iterations=10, postconditions=postconditions
+    )
 
     class ToolAgent(Agent, llm=llm):
         def __init__(self, **kwargs):
@@ -144,6 +146,83 @@ async def test_v1_return_result_tool_then_cell_gets_finished_result():
         assert await agent.answer() == "x"
         assert agent.runs == 0
         assert _results(agent)["c1"].result.content == _FINISHED
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.parametrize(
+    "strategy_type,tool,direct",
+    [(CodeActStrategy, "execute_python", True)]
+    + [(strategy_type, tool, False) for strategy_type, tool in _STRATEGIES],
+)
+@pytest.mark.parametrize("error_type", [TypeError, RuntimeError])
+async def test_postcondition_crash_records_failure_and_skipped_calls(
+    strategy_type, tool, direct, error_type
+):
+    original = error_type("broken postcondition")
+
+    def broken_postcondition(agent, result, call):
+        raise original
+
+    response = _cells(tool, "return_result('done')", "self.bump()")
+    if direct:
+        response = LLMResponse(
+            parts=(
+                ToolCall(id="c0", name="return_result", arguments='{"result": "done"}'),
+                response.tool_calls[1],
+            ),
+            finish_reason="tool_calls",
+        )
+    agent, llm = _agent([response], strategy_type, postconditions=[broken_postcondition])
+    try:
+        with pytest.raises(RuntimeError, match="postcondition") as raised:
+            await agent.answer()
+        assert raised.value.__cause__ is original
+        assert llm.call_count == 1
+        assert agent.runs == 0
+        results = _results(agent)
+        assert results["c0"].result.result_status == ResultStatus.ERROR
+        if direct:
+            assert "RuntimeError: method postcondition" in results["c0"].result.content
+        else:
+            # A nested generation may already have seen the stable receipt.
+            assert results["c0"].result.content == "status: accepted"
+            assert any("RuntimeError: method postcondition" in e for e in _corrections(agent))
+        assert results["c1"].result.result_status == ResultStatus.ERROR
+        assert results["c1"].result.content == _FAILED.format(
+            tool="return_result" if direct else tool
+        )
+    finally:
+        await agent.aclose()
+
+
+async def test_recording_failure_preserves_original_postcondition_error(monkeypatch, caplog):
+    def broken_postcondition(agent, result, call):
+        raise TypeError("broken postcondition")
+
+    agent, _ = _agent(
+        [
+            LLMResponse(
+                parts=(ToolCall(id="c0", name="return_result", arguments='{"result": "x"}'),),
+                finish_reason="tool_calls",
+            )
+        ],
+        CodeActStrategy,
+        postconditions=[broken_postcondition],
+    )
+    real_update = agent.event_manager.update
+
+    def update(*args, **kwargs):
+        result = kwargs.get("result")
+        if result is not None and result.result_status == ResultStatus.ERROR:
+            raise OSError("store unavailable")
+        return real_update(*args, **kwargs)
+
+    monkeypatch.setattr(agent.event_manager, "update", update)
+    try:
+        with pytest.raises(RuntimeError, match="postcondition"):
+            await agent.answer()
+        assert "store unavailable" in caplog.text
     finally:
         await agent.aclose()
 
