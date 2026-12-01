@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from nooa.config import merge_config
 from nooa.skill import Skill
 from nooa_memory.config import MemoryConfig
 from nooa_memory.manager import MemoryManager, MemoryToolsMixin
@@ -51,7 +52,7 @@ class MemorySkill(MemoryToolsMixin, Skill):
         # Mounted as a skill, the tools live on self.memory — render the guide
         # accordingly unless the host explicitly chose a prefix.
         if config.api_prefix == "self.":
-            config = config.merge_with(api_prefix="self.memory.")
+            config = merge_config(config, MemoryConfig(api_prefix="self.memory."))
         self._config = config
 
     def attach(self, agent: Any) -> None:

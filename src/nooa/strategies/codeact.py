@@ -74,7 +74,7 @@ from nooa.runtime.harness_metrics import get_harness_metrics
 from nooa.runtime.hooks import call_after_hook, call_before_hook
 from nooa.runtime.sandbox.errors import SandboxExecutionError
 from nooa.strategies._completion_guard import completion_binding_errors
-from nooa.strategies.base import RuntimeServices, build_sampling_kwargs
+from nooa.strategies.base import RuntimeServices, build_sampling_kwargs, strategy_config
 from nooa.strategies.codeact_errors import (
     ReturnForm,
     format_validation_error,
@@ -688,11 +688,26 @@ class CodeActStrategy(CompositeStrategy):
         Note:
             Prefill is always enabled and uses InspectInputsPrefill internally.
         """
-        from nooa.config.strategy_config import CodeActConfig as _CC
-
-        self.config = config or _CC()
+        # Only the fields this strategy sets; ``config`` reads the one in force.
+        self._config = config
         self.error_formatter = error_formatter
         self.on_text_only = on_text_only
+
+    @property
+    def config(self) -> "CodeActConfig":
+        """The CodeActConfig in force: this strategy's ``config=`` over the method's, agent's and defaults.
+
+        Method level (``@strategy(configs=[CodeActConfig(...)])``) > agent instance >
+        agent class (``configs=[CodeActConfig(...)]``) > defaults; the ``config=`` given
+        here is merged over all of them (``nooa.config.effective``).
+        """
+        from nooa.config.strategy_config import CodeActConfig as _T
+
+        return strategy_config(self, _T)
+
+    @config.setter
+    def config(self, value: "CodeActConfig | None") -> None:
+        self._config = value
 
     def _build_sampling_kwargs(self) -> dict[str, Any]:
         """Build sampling kwargs for llm calls, excluding None values."""

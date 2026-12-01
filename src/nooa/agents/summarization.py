@@ -26,11 +26,14 @@ import contextvars
 import json
 import logging
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar
+
+from pydantic import BaseModel
 
 from nooa.agent import Agent
 from nooa.agentdoc import hidden
 from nooa.config.strategy_config import PredictConfig
+from nooa.config.summarizer_config import MethodSummarizerConfig, TokenBudgetConfig
 from nooa.decorators import strategy
 from nooa.metaclass import no_trace
 from nooa.strategies import PredictStrategy
@@ -61,7 +64,6 @@ def _copy_request_containers(value: Any) -> Any:
 
 
 if TYPE_CHECKING:
-    from nooa.config.summarizer_config import MethodSummarizerConfig, TokenBudgetConfig
     from nooa.events import AfterTurn, EventBase
     from nooa.runtime.event_manager import EventManager
     from nooa.unifiedllm import UnifiedLLM
@@ -94,10 +96,10 @@ class SummarizationAgent(Agent):
     # token counting. Hidden from the LLM.
     _target_agent: Annotated["Agent | None", hidden] = None
 
-    # Config must be set by subclasses (TokenBudgetSummarizer, MethodSummarizer set self.config
-    # in __init__). The base class provides this sentinel to prevent AttributeError if a
-    # subclass forgets to set it or if the base is instantiated directly.
-    config: Annotated[Any, hidden] = None
+    # The config model a subclass reads through ``config`` (TokenBudgetConfig,
+    # MethodSummarizerConfig); None on the base class, whose ``config`` is None.
+    _config_type: ClassVar["type[BaseModel] | None"] = None
+    config: Annotated[Any, hidden]
 
     # Background task state
     _pending_task: Annotated[asyncio.Task[Any] | None, hidden]
@@ -106,6 +108,42 @@ class SummarizationAgent(Agent):
     _unsub_before: Annotated[Callable[[], None] | None, hidden]
     _unsub_after: Annotated[Callable[[], None] | None, hidden]
     _unsub_close: Annotated[Callable[[], None] | None, hidden] = None
+
+    @property
+    @hidden
+    def config(self) -> Any:
+        """The summarizer's config in force (``nooa.config.effective``).
+
+        Method level (this summarizer's own running method) > ``install(config=...)``
+        (the summarizer's instance level) > its class ``configs=[...]`` > defaults.
+        Its parent's configs do not apply: the summarizer is its own agent.
+        """
+        if self._config_type is None:
+            return getattr(self, "_untyped_config", None)
+        from nooa.config.effective import effective
+
+        return effective(self._config_type, self)
+
+    @config.setter
+    def config(self, value: Any) -> None:
+        # Replaces the instance level whole (the automatic context budget and
+        # tests set it); the method level of a running call is unaffected.
+        if self._config_type is None:
+            # The base class has no config model: keep whatever it is given.
+            self._untyped_config = value
+            return
+        if not isinstance(value, self._config_type):
+            raise TypeError(f"config must be a {self._config_type.__name__}, got {value!r}")
+        self._configs = {**self._configs, self._config_type: value}
+
+    def _with_config(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """``kwargs`` with ``config=`` moved into the instance ``configs=`` (Agent.__init__)."""
+        config = kwargs.pop("config", None)
+        if self._config_type is None:
+            self.config = config
+        elif config is not None and config.model_fields_set:
+            kwargs["configs"] = [*(kwargs.get("configs") or []), config]
+        return kwargs
 
     @classmethod
     def install(cls, agent: Agent, **kwargs: Any) -> "SummarizationAgent":
@@ -156,6 +194,8 @@ class SummarizationAgent(Agent):
         self._summary_llm_override: contextvars.ContextVar[UnifiedLLM | None] = (
             contextvars.ContextVar(f"summary_llm_override_{id(self)}", default=None)
         )
+
+        kwargs = self._with_config(kwargs)
 
         # Extract annotated class attributes from kwargs (max_tokens, preserve_recent, etc.)
         # Skip descriptors (e.g. Agent's ``llm`` property): they are not summarizer
@@ -653,6 +693,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
         TokenBudgetSummarizer.install(agent, config=TokenBudgetConfig(max_tokens=context_budget(my_llm, 0.8)))
     """
 
+    _config_type = TokenBudgetConfig
     _unsub_llm: Annotated[Callable[[], None] | None, hidden] = None
     _pending_source: Annotated[tuple[tuple[str, str], ...] | None, hidden] = None
     _warned_filtered: Annotated[bool, hidden] = False
@@ -861,12 +902,8 @@ class TokenBudgetSummarizer(SummarizationAgent):
         return super().install(agent, config=config, **kwargs)
 
     def __init__(self, agent: Agent, **kwargs: Any) -> None:
-        from nooa.config.summarizer_config import TokenBudgetConfig as _TBC
-
-        config = kwargs.pop("config", None)
         if "llm" in kwargs:
             raise TypeError("TokenBudgetSummarizer uses the parent's effective client; remove llm=")
-        self.config = config or _TBC()
         super().__init__(agent, **kwargs)
 
 
@@ -885,6 +922,8 @@ class MethodSummarizer(SummarizationAgent):
         agent = MyAgent(llm=my_llm)
         MethodSummarizer.install(agent, config=MethodSummarizerConfig(min_events=5))
     """
+
+    _config_type = MethodSummarizerConfig
 
     @classmethod
     def install(
@@ -906,10 +945,6 @@ class MethodSummarizer(SummarizationAgent):
         return super().install(agent, config=config, **kwargs)
 
     def __init__(self, agent: Agent, **kwargs: Any) -> None:
-        from nooa.config.summarizer_config import MethodSummarizerConfig as _MSC
-
-        config = kwargs.pop("config", None)
-        self.config = config or _MSC()
         super().__init__(agent, **kwargs)
 
     @hidden

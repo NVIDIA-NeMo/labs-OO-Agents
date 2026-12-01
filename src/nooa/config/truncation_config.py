@@ -320,7 +320,9 @@ class TruncationConfig(BaseModel):
         return self
 
     def merge_with(self, other: "TruncationConfig | None") -> "TruncationConfig":
-        """Merge with another config (other takes precedence for explicitly-set fields).
+        """Deprecated: ``nooa.config.merge_config(self, other)``.
+
+        Merges with another config (other takes precedence for explicitly-set fields).
 
         Sub-configs (``capture``, ``media_capture``, ``event_format``,
         ``prefill_format``, ``context_block_format``, ``state_format``) merge field-by-field —
@@ -329,9 +331,9 @@ class TruncationConfig(BaseModel):
         explicit-fields semantics (``nooa.config.merge_config``, the rule of
         every config model).
         """
-        from nooa.config.effective import merge_config
+        from nooa.config.effective import deprecated_merge_with
 
-        return merge_config(self, other)
+        return deprecated_merge_with(self, other)
 
 
 # Default configuration

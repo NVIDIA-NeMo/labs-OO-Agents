@@ -28,6 +28,21 @@ from nooa.config.truncation_config import DEFAULT_TRUNCATION_CONFIG, TruncationC
 
 __all__ = ["effective", "merge_config"]
 
+
+def deprecated_merge_with[ConfigT: BaseModel](base: ConfigT, other: ConfigT | None) -> ConfigT:
+    """The body of each model's deprecated ``merge_with()``: :func:`merge_config`, with a warning."""
+    import warnings
+
+    warnings.warn(
+        f"{type(base).__name__}.merge_with() is deprecated; use "
+        "nooa.config.merge_config(base, override) (or read the config in force with "
+        "nooa.config.effective()). It will be removed in the next release.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+    return merge_config(base, other)
+
+
 # The resolved config of the generated-method call running now: the agent's
 # config merged with the method's @strategy(truncation=...). The runtime sets
 # it around each generation call (nooa.runtime.actor._execute_with_generation)
@@ -221,7 +236,9 @@ def layer_configs(
     return result
 
 
-def effective[ConfigT: BaseModel](config_type: type[ConfigT], agent: Any = None) -> ConfigT:
+def effective[ConfigT: BaseModel](
+    config_type: type[ConfigT], agent: Any = None, *, override: ConfigT | None = None
+) -> ConfigT:
     """The ``config_type`` instance in force here: read every configurable limit through it.
 
     First match wins:
@@ -239,6 +256,11 @@ def effective[ConfigT: BaseModel](config_type: type[ConfigT], agent: Any = None)
     3. The model's defaults (``DEFAULT_TRUNCATION_CONFIG``, else
        ``config_type()``), outside any agent.
 
+    ``override`` is one more level, merged over the result: the config an
+    object was given itself (``CodeActStrategy(config=...)``,
+    ``MemoryManager.install(config=...)``), the most specific of all. An
+    override without explicit fields (``CodeActConfig()``) changes nothing.
+
     Models match by exact type. Read it when the limit is used, not when an
     object is built, so an override set later (a method call) applies. The
     lookup uses context variables: asyncio tasks inherit them, plain threads
@@ -246,6 +268,18 @@ def effective[ConfigT: BaseModel](config_type: type[ConfigT], agent: Any = None)
     ``contextvars.copy_context().run(...)`` to keep the limits of the caller;
     ``asyncio.to_thread`` already does.
     """
+    base = _effective(config_type, agent)
+    if override is None or not override.model_fields_set:
+        return base
+    if base is default_config(config_type):
+        # Nothing set above the defaults: the override is the config in force
+        # (its unset fields hold the defaults), the same object it always was.
+        return override
+    return merge_config(base, override)
+
+
+def _effective[ConfigT: BaseModel](config_type: type[ConfigT], agent: Any) -> ConfigT:
+    """:func:`effective` without its ``override`` level."""
     truncation = config_type is TruncationConfig
     from nooa.runtime.context_vars import _parent_agent_var
     from nooa.util._context import _current_agent_var
