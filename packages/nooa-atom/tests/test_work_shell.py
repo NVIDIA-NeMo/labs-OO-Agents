@@ -1480,6 +1480,25 @@ async def test_direct_runs_share_one_overflow_folder_that_keeps_the_newest(tmp_p
     assert not any(Path(p).exists() for p in paths)
 
 
+async def test_a_background_writer_cut_after_the_result_leaves_no_unnamed_file(tmp_path):
+    """Review of #580 (N2): the result named no file (its stdout was complete then);
+    output cut later must not keep a file nobody can find in the shared folder."""
+    sh = Shell(tmp_path)
+    try:
+        r = await sh.run("(sleep 2; head -c 1100000 /dev/zero | tr '\\0' a) & echo started")
+        assert (r.stdout, r.stdout_path) == ("started\n", None)
+        folder = sh._overflow
+        assert folder is not None
+        for _ in range(100):  # the writer ends; its pump closes the capture
+            await asyncio.sleep(0.1)
+            if not sh._lingering:
+                break
+        assert not sh._lingering
+        assert list(Path(folder.path).iterdir()) == []
+    finally:
+        await sh.aclose()
+
+
 async def test_a_shell_shares_one_overflow_folder_between_jobs_and_direct_runs(manager, tmp_path):
     """Without an agent: one private OverflowDir per Shell, for its launched commands and direct runs."""
     big = "head -c 1100000 /dev/zero | tr '\\0' a; head -c 1100000 /dev/zero | tr '\\0' b >&2"

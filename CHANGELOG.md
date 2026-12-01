@@ -6,6 +6,11 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `TextStream.close(delete=True)` (and `SharedTextStream.close`) deletes the
+  overflow file even when the text is cut, for a stream whose path no reader
+  was given. nooa-atom's `Shell` uses it for a stream a background process
+  still writes after a result that named no file, so no unnamed file takes a
+  slot in the shared 20-file folder.
 - **Breaking:** `TemplateStrategy` takes no `placeholder_chars` argument: a
   template inserts each placeholder whole (`expand_variables(...,
   placeholder_chars=None)`). An agent method's docstring is still expanded

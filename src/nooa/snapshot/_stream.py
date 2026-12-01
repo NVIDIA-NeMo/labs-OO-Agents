@@ -310,21 +310,29 @@ class TextStream:
             return self._closed
         return self._text()
 
-    def close(self) -> Text:
+    def close(self, *, delete: bool = False) -> Text:
         """Finish the stream and return the final ``Text``; later calls return the same one.
 
         Closes the overflow file and deletes it when the ``Text`` is complete.
-        After ``close()``, ``write`` raises ``ValueError``; ``snapshot()``
-        still works.
+        ``delete`` (keyword-only, default ``False``): delete the file even when
+        the ``Text`` is cut, for a stream whose path no reader will be given;
+        the ``Text`` then says the full output was not kept (``full`` is
+        ``None``). After ``close()``, ``write`` raises ``ValueError``;
+        ``snapshot()`` still works.
         """
         if self._closed is not None:
             return self._closed
         text = self._text()
         writer, self._file = self._file, None
         closed = (
-            True if writer is None else writer.finish(delete=text.complete, warn=self._warn_later)
+            True
+            if writer is None
+            else writer.finish(delete=text.complete or delete, warn=self._warn_later)
         )
-        if not closed and not text.complete:
+        if delete and writer is not None:
+            self._path = None  # deleted: the Text names no file
+            text = self._text()
+        elif not closed and not text.complete:
             self._file_failed = True  # the file did not close cleanly (logged, deleted)
             text = self._text()
         self._closed = text
@@ -535,10 +543,10 @@ class SharedTextStream:
         with self._lock:
             return self._stream.snapshot()
 
-    def close(self) -> Text:
-        """Finish the stream and return the final ``Text`` (``TextStream.close``); repeatable."""
+    def close(self, *, delete: bool = False) -> Text:
+        """Finish the stream and return the final ``Text`` (``TextStream.close``, ``delete`` too); repeatable."""
         with self._lock:
-            text = self._stream.close()
+            text = self._stream.close(delete=delete)
             deferred = self._stream._take_warnings()
         # Logged with the lock released: a logging handler that writes to this
         # stream re-enters write(), which would wait on the lock forever.
