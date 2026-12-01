@@ -113,6 +113,7 @@ method's `@strategy(...)`.
 | `response_reserve_tokens` | 4,096 | planning reserve when no reply cap is known |
 | `overflow_files` | `True` | whether cut output may go to a file |
 | `placeholder_chars` | 50,000 | one docstring `{expr}` placeholder (method docstrings, Task prompts, the system prompt) |
+| `trace_code_preview_chars` | 10,000 | each string of a `code_execution` trace span's input preview (the executed code) |
 | `capture.max_stdout` / `max_stderr` / `max_error` | 50,000 / 2,000 / 10,000 | one `execute_python` cell's streams and error |
 | `capture.tail` | `None` (half) | tail share of the three cell streams above |
 | `capture.max_shell_output` | 30,000 | each stream of a shell command result (`ShellTools`, `BashSession`; the nooa-atom terminal card shows the same, the nooa-cli card half) |

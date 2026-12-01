@@ -23,6 +23,7 @@ from opentelemetry import trace
 from opentelemetry.trace import Span, Status, StatusCode
 
 from nooa._bounded_text import cut_text, text_stream
+from nooa.config import TruncationConfig, effective
 from nooa.snapshot import (
     Limits,
     Mapping,
@@ -136,9 +137,14 @@ _ERROR_MESSAGE_LIMIT = 5_000
 # The bounds of every input/output preview: ``Limits()``'s defaults are trace-sized
 # (50,000 chars of JSON, 2,000 nodes, depth 16).
 _PREVIEW_LIMITS = Limits()
-# A code_execution span's input: the code, each string cut to 10,000 chars by the
-# snapshot (so the preview records the cut), within the preview limits.
-_CODE_PREVIEW_LIMITS = dataclasses.replace(_PREVIEW_LIMITS, max_string=10_000)
+
+
+def _code_preview_limits() -> Limits:
+    """A code_execution span's input preview: each string cut by the snapshot (so the
+    preview records the cut) to ``TruncationConfig.trace_code_preview_chars``, within
+    the preview limits."""
+    max_string = effective(TruncationConfig).trace_code_preview_chars
+    return dataclasses.replace(_PREVIEW_LIMITS, max_string=max_string)
 
 
 def _error_stream() -> TextStream:
@@ -669,7 +675,7 @@ class OpenInferenceHooks:
         # canonical representation of the executed code (the legacy flat ``code``
         # attr is no longer emitted; ``code.length`` metadata is retained).
         code_args_json = _set_preview(
-            span, "input", capture_fields(code=code, limits=_CODE_PREVIEW_LIMITS)
+            span, "input", capture_fields(code=code, limits=_code_preview_limits())
         )
         # Tool-call identity. No model tool-call id here, so fall back to
         # the execution id.

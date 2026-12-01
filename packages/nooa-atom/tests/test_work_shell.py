@@ -1555,3 +1555,18 @@ def test_long_command_previews_are_cut_by_the_snapshot():
     assert _blocker(long, None) == "str(len=205, [:80]=" + repr(long[:80]) + ")"
     assert "the Shell command 'ls -la';" in _deadline_note("ls -la")
     assert "str(len=205, [:80]=" + repr(long[:80]) + ")" in _deadline_note(long)
+
+
+def test_deadline_note_quotes_atom_limits_deadline_command_chars():
+    from nooa_atom.agent.work_shell import _deadline_note
+    from nooa_atom.limits import AtomLimits
+
+    from nooa.config.effective import _current_configs_var
+
+    long = "echo " + "x" * 200
+    token = _current_configs_var.set({AtomLimits: AtomLimits(deadline_command_chars=10)})
+    try:
+        note = _deadline_note(long)
+    finally:
+        _current_configs_var.reset(token)
+    assert "str(len=205, [:10]=" + repr(long[:10]) + ")" in note

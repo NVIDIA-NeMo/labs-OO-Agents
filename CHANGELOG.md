@@ -6,6 +6,11 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- New config fields with today's values as defaults:
+  `TruncationConfig.trace_code_preview_chars` (10,000: each string of a
+  `code_execution` trace span's code preview) and nooa-atom's
+  `AtomLimits.deadline_command_chars` (80: the command quoted in a cell
+  deadline's note). Both are read with `nooa.config.effective(...)`.
 - `TextStream.close(delete=True)` (and `SharedTextStream.close`) deletes the
   overflow file even when the text is cut, for a stream whose path no reader
   was given. nooa-atom's `Shell` uses it for a stream a background process

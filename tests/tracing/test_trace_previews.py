@@ -267,6 +267,20 @@ def test_code_at_the_limit_is_complete():
     assert attributes["nooa.input.preview.incomplete"] is False
 
 
+def test_code_preview_limit_is_the_truncation_config_in_force():
+    from nooa.config import TruncationConfig
+    from nooa.config.effective import _current_truncation_config_var
+
+    code = "z" * 200
+    token = _current_truncation_config_var.set(TruncationConfig(trace_code_preview_chars=50))
+    try:
+        attributes = _run_code(code, ExecutionResult()).attributes
+    finally:
+        _current_truncation_config_var.reset(token)
+    assert json.loads(attributes[SpanAttributes.INPUT_VALUE]) == {"code": code[:50]}
+    assert attributes["nooa.input.preview.incomplete"] is True
+
+
 def test_error_status_description_is_bounded():
     from opentelemetry.trace import StatusCode
 

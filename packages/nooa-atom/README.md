@@ -269,6 +269,7 @@ the core `TruncationConfig` fields are in
 | `max_job_tail` | 20,000 | the end of each stream on a background job's done update |
 | `instructions_file_chars` | 100,000 | one repository instruction file (`AGENTS.md`) |
 | `instructions_total_chars` | 200,000 | the whole `repository_instructions` block |
+| `deadline_command_chars` | 80 | the Shell command quoted in a cell deadline's note when it stops that command |
 
 ## Todo lookup and cell inspection
 

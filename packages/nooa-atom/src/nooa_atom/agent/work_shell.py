@@ -88,6 +88,7 @@ from nooa_atom.agent.work_manager import (
 )
 from nooa_atom.agent.work_progress import _ShellProgress
 from nooa_atom.agent.work_subagent import hand_over, still_running_note
+from nooa_atom.limits import AtomLimits
 
 __all__ = ["CommandResult", "Shell", "ShellOwner", "default_cwd", "shell_owner"]
 
@@ -141,7 +142,8 @@ _CLOSED_BEFORE = "the shell was closed before this command started; it did not r
 
 def _deadline_note(command: str) -> str:
     """The cell deadline's note for the Shell command the cell was awaiting."""
-    shown = render_python(cut(command, head=80, tail=0))  # whole: its repr
+    head = effective(AtomLimits).deadline_command_chars
+    shown = render_python(cut(command, head=head, tail=0))  # whole: its repr
     return (
         f"It stopped the Shell command {shown}; the Shell is still usable. A command's own "
         "timeout= returns exit 124 instead. For long commands, use "
