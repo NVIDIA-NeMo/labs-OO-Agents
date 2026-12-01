@@ -1784,10 +1784,9 @@ Standard Python builtins and agent instance (`self`) are available."""
                 result = await self._process_guarded_tool_call(
                     tool_call, runtime, builtins, session, call, return_type, llm_response_id
                 )
-            except GenerationError:
-                # An exhausted return_result ends the generation from inside
-                # this call (which records its own error result); the calls
-                # after it still need theirs, or replay drops the whole turn.
+            except (GenerationError, AdmissionQueueFullError):
+                # Terminal failures record their own error result; the calls
+                # after them still need theirs, or replay drops the whole turn.
                 self._skip_remaining_tool_calls(
                     _ToolCallsResult(), tool_calls, index, runtime, llm_response_id
                 )

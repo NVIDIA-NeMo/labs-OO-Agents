@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures as futures
+import contextlib
 import logging
 import multiprocessing as mp
 import os
@@ -21,6 +22,7 @@ import signal
 import time
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
+from threading import Event
 from typing import Any
 
 from nooa._platform import require_posix
@@ -295,10 +297,32 @@ class SandboxedExecutor:
             if self._cell_timeout:
                 deadline = self._cell_timeout + self._config.timeout_grace_s
             loop = asyncio.get_running_loop()
-            try:
-                response = await asyncio.to_thread(
-                    self._recv_until_result, req_id, deadline, loop, parent_error_key
+            stop = Event()
+            receiver = asyncio.create_task(
+                asyncio.to_thread(
+                    self._recv_until_result, req_id, deadline, loop, parent_error_key, stop
                 )
+            )
+            try:
+                response = await asyncio.shield(receiver)
+            except asyncio.CancelledError:
+                stop.set()
+
+                async def retire_cell() -> None:
+                    # A cancelled to_thread await does not stop its thread. Join
+                    # the receiver before replacing the worker or releasing the lock.
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await receiver
+                    await self._restart_worker()
+
+                cleanup = asyncio.create_task(retire_cell())
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        continue
+                cleanup.result()
+                raise
             except CellTimeoutError as exc:
                 await self._restart_worker()
                 return self._synth_error(exc)
@@ -325,6 +349,7 @@ class SandboxedExecutor:
         deadline: float | None,
         loop: asyncio.AbstractEventLoop,
         parent_error_key: bytes | None = None,
+        stop: Event | None = None,
     ) -> dict[str, Any]:
         """Block (in a thread) until the worker answers, servicing broker calls.
 
@@ -334,7 +359,11 @@ class SandboxedExecutor:
         """
         end = time.monotonic() + deadline if deadline else None
         poll = self._config.rss_poll_s if self._config.rss_poll_s > 0 else 0.1
+        if stop is not None:
+            poll = min(poll, 0.1)
         while True:
+            if stop is not None and stop.is_set():
+                raise futures.CancelledError()
             conn = self._conn
             if conn is None:
                 raise WorkerDiedError("sandbox worker connection lost")
@@ -351,6 +380,8 @@ class SandboxedExecutor:
                 if self._proc is None or not self._proc.is_alive():
                     raise WorkerDiedError("sandbox worker exited unexpectedly")
                 continue
+            if stop is not None and stop.is_set():
+                raise futures.CancelledError()
             try:
                 raw = conn.recv_bytes()
             except (EOFError, OSError) as exc:
@@ -370,7 +401,7 @@ class SandboxedExecutor:
                 # call: the worker is idle-waiting, not running cell code, so
                 # this time must not count against the cell deadline.
                 broker_started = time.monotonic()
-                self._service_tool_call(msg, loop, parent_error_key=parent_error_key)
+                self._service_tool_call(msg, loop, parent_error_key=parent_error_key, stop=stop)
                 if end is not None:
                     end += time.monotonic() - broker_started
                 continue
@@ -385,6 +416,7 @@ class SandboxedExecutor:
         loop: asyncio.AbstractEventLoop,
         *,
         parent_error_key: bytes | None = None,
+        stop: Event | None = None,
     ) -> None:
         """Service one RPC, keeping its error authority scoped to the originating cell."""
         try:
@@ -407,7 +439,22 @@ class SandboxedExecutor:
             # calls) wiped REPL state and swallowed queued submits in the ARC fleet.
             broker_timeout = self._config.broker_timeout_s or None
             try:
-                response = future.result(timeout=broker_timeout)
+                end = time.monotonic() + broker_timeout if broker_timeout else None
+                while True:
+                    if stop is not None and stop.is_set():
+                        future.cancel()
+                        raise futures.CancelledError()
+                    remaining = end - time.monotonic() if end is not None else None
+                    if remaining is not None and remaining <= 0:
+                        raise futures.TimeoutError()
+                    try:
+                        response = future.result(
+                            timeout=min(0.05, remaining) if remaining is not None else 0.05
+                        )
+                        break
+                    except futures.TimeoutError:
+                        if future.done():
+                            raise
             except futures.TimeoutError:
                 future.cancel()
                 raise CellTimeoutError(
@@ -569,6 +616,8 @@ class SandboxedExecutor:
                     response["call_hint"] = _bounded_text(call_hint, "", limit=self._max_error)
                 if parent_error_key is not None and isinstance(exc, AdmissionQueueFullError):
                     response["error_type"] = "AdmissionQueueFullError"
+                    # snapshot: allow the signed message must survive the worker's
+                    # message budget unchanged or its authentication token is invalid.
                     response["error"] = response["error"] or _bounded_text(
                         "AdmissionQueueFullError", "Exception", limit=self._max_error
                     )
