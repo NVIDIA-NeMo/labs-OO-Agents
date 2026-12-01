@@ -189,7 +189,7 @@ async def test_preparation_steer_is_queued_not_stranded(make_session):
     release.set()
     assert await asyncio.wait_for(first, TIMEOUT) == Done(explanation="prepared")
     assert await session.outcome(receipt.item_id) == Done(explanation="prepared")
-    assert session._agent.queue_manager.notify_pending() == []
+    assert session._steer_cell() is None
 
 
 async def test_model_swap_attempt_once_retains_old_cleanup_on_cancel(make_session):
@@ -292,7 +292,7 @@ async def test_steer_admission_failure_raises_and_queues_nothing(make_session):
     session.handle.events.add = add
     queues = session._agent.queue_manager
     assert queues.get_channel("user_messages").snapshot() == []
-    assert queues.notify_pending() == []
+    assert session._steer_cell() is None
     block.set()
     assert await asyncio.wait_for(first, TIMEOUT) == Done(explanation="finished")
 
@@ -312,7 +312,7 @@ async def test_steer_consumption_record_failure_fails_its_prompt(make_session):
         return add(event, **kwargs)
 
     session.handle.events.add = fail
-    block.set()  # the notify prefill cell takes both steers
+    block.set()  # the steer cell takes both steers
     with pytest.raises(TurnFailedError):
         await asyncio.wait_for(pending[0], TIMEOUT)
     assert session._agent.turns.paused

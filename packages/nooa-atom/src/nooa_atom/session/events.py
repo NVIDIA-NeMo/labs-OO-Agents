@@ -85,7 +85,7 @@ class ItemAdmitted(Metadata):
     withdrawn, re-queued). ``item_type`` is ``module:qualname`` of the
     item's class so a re-queued pydantic item comes back typed. A steer is
     admitted on its own channel, like any item. Sessions stored before
-    ``notify`` cells admitted a steer on channel ``"steer"`` and, if no
+    steer cells admitted a steer on channel ``"steer"`` and, if no
     model call saw it, again on ``user_messages`` with the same ``item_id``.
     """
 

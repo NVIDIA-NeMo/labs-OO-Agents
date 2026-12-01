@@ -114,6 +114,14 @@ _current_cell: contextvars.ContextVar[tuple[Any, str] | None] = contextvars.Cont
     "nooa_current_cell", default=None
 )
 
+# The agents whose CodeAct loop runs in this context, outermost first. Cells
+# and the methods they call inherit it, so a nested loop on the same agent
+# can tell it is nested and leaves pushed cells (``Agent.push_cell``) to the
+# outer loop.
+_pushed_cell_loops: contextvars.ContextVar[tuple[Any, ...]] = contextvars.ContextVar(
+    "nooa_pushed_cell_loops", default=()
+)
+
 
 def current_cell_tag(agent: Any | None = None) -> str | None:
     """The event tag of the python cell running now (None outside a cell).
@@ -1136,6 +1144,12 @@ Standard Python builtins and agent instance (`self`) are available."""
         # The sandbox backend keeps its worker's namespace.
         inprocess = self.config.execution_backend == "inprocess"
         call.execution_namespace = None
+        # Only the agent's outermost running loop takes its pushed cells.
+        outer_loops = _pushed_cell_loops.get()
+        session_holder["takes_pushed_cells"] = not any(
+            agent is runtime.agent for agent in outer_loops
+        )
+        loops_token = _pushed_cell_loops.set((*outer_loops, runtime.agent))
         try:
             with (
                 enter_call_namespace(runtime.agent, call) if inprocess else contextlib.nullcontext()
@@ -1143,6 +1157,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 call.execution_namespace = namespace
                 return await self._run_generation(runtime, call, session_holder)
         finally:
+            _pushed_cell_loops.reset(loops_token)
             session = session_holder.get("session")
             if session is not None:
                 await self._close_sandbox(session)
@@ -1252,9 +1267,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                 parent_generation_id,
                 turn_number,
             ) as turn_state:
-                # Inputs sent in ``notify`` mode during the turn: a prefill
-                # cell takes them off their queues before the model call.
-                await self._run_notify_prefill(runtime, call, builtins, session)
+                # Cells the runtime pushed (``Agent.push_cell``) run before
+                # the model call, as runtime-written prefill cells.
+                if session_holder.get("takes_pushed_cells"):
+                    await self._run_pushed_cells(runtime, call, builtins, session)
 
                 # Use "auto" for tool_choice - "required" can cause 500 errors
                 # on some models (e.g., Nemotron) when there's conversation events
@@ -3504,49 +3520,42 @@ Standard Python builtins and agent instance (`self`) are available."""
                 prefill_type="pre_ellipsis",
             )
 
-    async def _run_notify_prefill(
+    async def _run_pushed_cells(
         self,
         runtime: RuntimeServices,
         call: "CurrentCall",
         builtins: dict[str, Any],
         session: CodeActSession,
     ) -> None:
-        """Show the queued ``notify`` items in one runtime-written cell.
+        """Run the cells pushed with ``Agent.push_cell``, in push order.
 
-        The cell takes each item with a real ``get()`` and prints it, one
-        variable per item, in arrival order (``QueueManager.notify_pending``)::
-
-            user_message_12 = await self.user_messages.get()
-            print("user_message_12:")
-            pprint(user_message_12)
-
-        Nothing is written when no ``notify`` item waits, for example
-        because agent code already took it. It is recorded like the other
-        prefill cells (``_execute_prefill_step``).
+        Each runs as a runtime-written prefill cell (``_execute_prefill_step``):
+        its code is the call's argument, its output is its tool result. A cell
+        given as a function gets its code now; ``None`` or ``""`` writes no
+        cell. A function that raises, or a cell that fails to run, is recorded
+        as an ``Error`` and the loop goes on.
         """
-        queue_manager = getattr(runtime.agent, "queue_manager", None)
-        pending = queue_manager.notify_pending() if queue_manager is not None else []
-        if not pending:
+        take = getattr(runtime.agent, "_take_pushed_cell", None)
+        if take is None:
             return
-        code = "\n".join(
-            f"{item.name} = await self.{item.channel}.get()\n"
-            f'print("{item.name}:")\npprint({item.name})'
-            for item in pending
-        )
-        try:
-            await self._execute_prefill_step(
-                runtime,
-                code,
-                {**builtins, "_call": call},
-                session,
-                call.method_name,
-                prefill_type="notify",
-            )
-        except ReasoningReplayError:
-            raise
-        except Exception as e:
-            logger.warning(f"[CODEACT] Notify prefill error (continuing): {e}")
-            runtime.event_manager.add(Error(content=f"Notify prefill error: {e}"))
+        while (pushed := take()) is not None:
+            try:
+                code = pushed() if callable(pushed) else pushed
+                if not code:
+                    continue
+                await self._execute_prefill_step(
+                    runtime,
+                    code,
+                    {**builtins, "_call": call},
+                    session,
+                    call.method_name,
+                    prefill_type="pushed",
+                )
+            except ReasoningReplayError:
+                raise
+            except Exception as e:
+                logger.warning(f"[CODEACT] Pushed cell error (continuing): {e}")
+                runtime.event_manager.add(Error(content=f"Pushed cell error: {e}"))
 
     async def _execute_prefill_step(
         self,

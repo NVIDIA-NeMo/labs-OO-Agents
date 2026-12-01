@@ -570,7 +570,7 @@ class AtomACPAgent:
         """``_nooa/session/inject``: ``{sessionId, mode: "queue"|"steer", prompt|text}``.
 
         ``queue`` submits the message; ``steer`` puts it on the running
-        turn's queue as a ``notify`` item that a prefill cell shows before the
+        turn's queue, where a runtime-pushed cell shows it before the
         turn's next model call (a plain submit when no turn runs). Answers
         ``{messageId, delivered: "queued"|"steered"}`` at once. An injected
         message is not a prompt request: Stop leaves it queued.

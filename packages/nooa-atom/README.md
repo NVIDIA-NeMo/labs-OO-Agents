@@ -553,9 +553,10 @@ executing turn is rejected. Closed sessions resolve late outcome queries for que
 admissions too. Core loop details are in `src/nooa/runtime/README.md`.
 
 Steers during preparation are ordinary queued messages. During execution, a steer
-goes on its queue at once as a `notify` item, ahead of queued items; before the
-next model call one runtime-written prefill cell takes the waiting steers with
-`get()` and prints them (`user_message_12 = await self.user_messages.get()`, named
+goes on its queue at once, behind earlier steers and ahead of queued items
+(`Channel.put(item, index=n)`), and the session pushes a cell
+(`Agent.push_cell`): before the next model call one runtime-written cell takes
+the waiting steers with `get()` and prints them (`user_message_12 = await self.user_messages.get()`, named
 by the tag of the item's `ItemAdmitted`). A steer that agent code took first is not
 shown again; one that no model call reached stays queued for the next turn. Mid-turn
 get/drain consumption keeps its identity until the ledger write succeeds; failure

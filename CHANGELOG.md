@@ -14,11 +14,19 @@ to follow semantic versioning.
   task prompt a call is about to record and returns it, another text, or `None`
   to record no task message. Default `None`: every call records its prompt, as
   before. Atom's `TaskOnce` plugin is the first use.
+- **New:** `Agent.push_cell(code)` has the runtime run a Python cell in the
+  agent's running CodeAct loop. Before its next model call the loop runs each
+  pushed cell, in push order, as a runtime-written cell whose output is its
+  tool result. `code` is a string or a function that returns the code when the
+  cell is about to run (`None` writes no cell). The agent's outermost running
+  loop takes pushed cells; with none running they wait for the next call.
+- **New:** `Channel.put(item, index=n)` puts a queue item at position `n`
+  instead of at the back, as `list.insert` does.
 - **Behaviour change (Atom):** a steered input now goes on its queue at once,
-  as a `notify` item (`Channel.put(item, notify=name)`), so "Unread" counts it
-  and agent code can take it with `get()`. Before the running turn's next model
-  call, CodeAct runs one runtime-written prefill cell that takes the waiting
-  `notify` items in arrival order and prints them, one variable per input:
+  behind earlier steers and ahead of queued items, so "Unread" counts it and
+  agent code can take it with `get()`. The session pushes a cell that, before
+  the running turn's next model call, takes the waiting steers with `get()` and
+  prints them, one variable per input:
   `user_message_12 = await self.user_messages.get()`. The number is the tag of
   the item's `ItemAdmitted` record. A steer that agent code took first is not
   shown again. No `Notification` event is written for a steer any more; stored

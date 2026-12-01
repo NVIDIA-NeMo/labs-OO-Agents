@@ -283,11 +283,11 @@ def _admission_tag(session, item_id):
     return admitted.tag
 
 
-def _notify_cells(session):
+def _steer_cells(session):
     return [
         e
         for e in session._agent.event_manager.values()
-        if e.event_type == "ToolCallEvent" and (e.metadata or {}).get("prefill_type") == "notify"
+        if e.event_type == "ToolCallEvent" and (e.metadata or {}).get("prefill_type") == "pushed"
     ]
 
 
@@ -312,7 +312,7 @@ async def test_steer_during_a_turn_reaches_the_next_model_call(make_session):
     assert queue.snapshot() == []
     assert not [e for e in session._agent.event_manager.values() if isinstance(e, Notification)]
     name = f"user_message_{_admission_tag(session, receipt.item_id)}"
-    [prefill] = _notify_cells(session)
+    [prefill] = _steer_cells(session)
     assert prefill.arguments["code"] == (
         f'{name} = await self.user_messages.get()\nprint("{name}:")\npprint({name})'
     )
@@ -355,8 +355,8 @@ async def test_a_steer_taken_by_agent_code_gets_no_prefill_cell(make_session):
     block.set()
     assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="took it")
 
-    assert not _notify_cells(session)
-    assert session._agent.queue_manager.notify_pending() == []
+    assert not _steer_cells(session)
+    assert session._steer_cell() is None
     assert "took STEER-taken" in str(llm.calls[1].messages)
     assert str(llm.calls[1].messages).count("STEER-taken") == 1
     assert await session.outcome(receipt.item_id) == Done(explanation="took it")
@@ -376,7 +376,7 @@ async def test_two_steers_are_taken_in_order_by_one_cell(make_session):
     assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="both")
 
     one, two = (f"user_message_{_admission_tag(session, r.item_id)}" for r in (first, second))
-    [prefill] = _notify_cells(session)
+    [prefill] = _steer_cells(session)
     assert prefill.arguments["code"] == (
         f'{one} = await self.user_messages.get()\nprint("{one}:")\npprint({one})\n'
         f'{two} = await self.user_messages.get()\nprint("{two}:")\npprint({two})'
@@ -409,7 +409,7 @@ async def test_a_typed_steer_on_another_queue(make_session):
     assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="ordered")
 
     name = f"order_{_admission_tag(session, receipt.item_id)}"
-    [prefill] = _notify_cells(session)
+    [prefill] = _steer_cells(session)
     assert (
         prefill.arguments["code"]
         == f'{name} = await self.orders.get()\nprint("{name}:")\npprint({name})'
@@ -426,7 +426,7 @@ async def test_a_stored_notification_still_loads_and_renders(make_session, sessi
     session, _ = make_session(cell(agents.BLOCKING_CELL), done("first"))
     pending = asyncio.ensure_future(session.prompt("start"))
     await asyncio.wait_for(started.wait(), TIMEOUT)
-    # What a steer wrote before notify cells: a Notification during the turn.
+    # What a steer wrote before steer cells: a Notification during the turn.
     session._agent.event_manager.add(
         Notification(
             source="New message on user_messages from the user while you were working.",
@@ -472,7 +472,7 @@ async def test_steer_after_the_last_model_call_becomes_the_next_message(make_ses
     assert "STEER-late" not in str(llm.calls[0].messages)
     assert str(llm.calls[1].messages).count("STEER-late") == 1
     assert not [e for e in session._agent.event_manager.values() if isinstance(e, Notification)]
-    assert not _notify_cells(session)  # no model call came: the next turn took it
+    assert not _steer_cells(session)  # no model call came: the next turn took it
     admitted = [
         raw for _, raw in _rows(session, "ItemAdmitted") if raw["item_id"] == receipt.item_id
     ]

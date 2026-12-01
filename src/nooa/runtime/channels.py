@@ -18,12 +18,10 @@ registration + aggregation.
 
 import asyncio
 import inspect
-import itertools
 import logging
 import threading
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass
 from functools import wraps
 from typing import Annotated, Any, ClassVar, Literal
 
@@ -263,24 +261,6 @@ def _channel_locked(method):
     return locked
 
 
-# Arrival order of ``notify`` items across all channels of a process.
-_notify_order = itertools.count(1)
-
-
-@dataclass(frozen=True)
-class NotifyItem:
-    """A queued ``notify`` item that the next model call should be shown.
-
-    ``name`` is the variable the runtime's prefill cell binds it to
-    (``user_message_12 = await self.user_messages.get()``); ``order`` is
-    its arrival order across channels.
-    """
-
-    channel: str
-    name: str
-    order: int
-
-
 class Channel[T]:
     """A named channel for agent input.
 
@@ -326,10 +306,6 @@ class Channel[T]:
         self.mode: ChannelMode = mode
         self._event_manager = event_manager
         self._items: deque[T] = deque()
-        # The ``notify`` items still queued, as (item, variable name, order).
-        # They sit at the front of ``_items``, in arrival order, and are
-        # matched by identity, as ``remove`` matches.
-        self._notify: list[tuple[T, str, int]] = []
         self._waiters: deque[asyncio.Future[Any]] = deque()
         # Fired once per item at the queued → consumed transition. Both
         # the dispatcher (race winner) and agent mid-turn ``get()`` go
@@ -344,15 +320,14 @@ class Channel[T]:
     # ---- producer side ---------------------------------------------------
 
     @_channel_locked
-    def put(self, item: T, *, notify: str | None = None) -> None:
+    def put(self, item: T, *, index: int | None = None) -> None:
         """Push *item* through the channel.
 
-        ``notify`` (queue mode only) marks a ``notify`` item: before the
-        running turn's next model call, the runtime takes it with a prefill
-        cell that binds it to the variable ``notify`` names (see
-        ``QueueManager.notify_pending``). It goes behind the ``notify``
-        items already queued and ahead of the other items, so ``get()``
-        returns it first. Without ``notify`` the item waits at the back.
+        ``index`` (queue mode only) puts the item at that position of the
+        queue instead of at the back, as ``list.insert`` does: ``0`` makes it
+        the next item ``get()`` returns. A sender that must be read before
+        what is already queued, in its own order, passes the number of its
+        own items still at the front.
 
         queue mode
             Append to the backing deque, then wake one waiter. Consumers pop
@@ -369,11 +344,8 @@ class Channel[T]:
         owning ``QueueManager`` can wake ``race()`` on event-mode puts
         and on queue-mode buffered puts alike.
         """
-        if notify is not None and (self.mode != "queue" or not notify.isidentifier()):
-            raise ValueError(
-                f"notify needs a queue-mode channel and a variable name, got {notify!r} "
-                f"on {self.mode}-mode channel {self.name!r}"
-            )
+        if index is not None and self.mode != "queue":
+            raise ValueError(f"index needs a queue-mode channel; {self.name!r} is {self.mode}-mode")
         if self.mode == "event":
             if self._event_manager is None:
                 raise RuntimeError(f"event-mode channel {self.name!r} has no event_manager")
@@ -389,37 +361,13 @@ class Channel[T]:
                 self._on_put()
             return
 
-        if notify is None:
+        if index is None:
             self._items.append(item)
         else:
-            self._items.insert(self._leading_notify(), item)
-            self._notify.append((item, notify, next(_notify_order)))
+            self._items.insert(index, item)
         self._wake_next_waiter()
         if self._on_put is not None:
             self._on_put()
-
-    def _leading_notify(self) -> int:
-        """How many items at the front of the queue are ``notify`` items."""
-        marked = [entry[0] for entry in self._notify]
-        count = 0
-        for queued in self._items:
-            index = next((i for i, obj in enumerate(marked) if obj is queued), None)
-            if index is None:
-                break
-            del marked[index]
-            count += 1
-        return count
-
-    def _unmark(self, item: T) -> None:
-        """*item* left the queue: it is no longer a ``notify`` item to show."""
-        index = next((i for i, entry in enumerate(self._notify) if entry[0] is item), None)
-        if index is not None:
-            del self._notify[index]
-
-    @_channel_locked
-    def notify_pending(self) -> list[NotifyItem]:
-        """The ``notify`` items still queued, in arrival order (the order ``get()`` returns them)."""
-        return [NotifyItem(self.name, name, order) for _, name, order in self._notify]
 
     def _wake_next_waiter(self) -> None:
         """Wake one live waiter, if any, without transferring an item."""
@@ -522,8 +470,6 @@ class Channel[T]:
         the item is lost. The hook is fire-and-forget UI bookkeeping
         and must never affect item delivery.
         """
-        with self._lock:
-            self._unmark(item)
         if self._on_get is not None:
             try:
                 self._on_get(item)
@@ -608,7 +554,6 @@ class Channel[T]:
         for position, queued in enumerate(self._items):
             if queued is item:
                 del self._items[position]
-                self._unmark(item)
                 return True
         return False
 
@@ -616,7 +561,6 @@ class Channel[T]:
     def clear(self) -> None:
         dropped = list(self._items)
         self._items.clear()
-        self._notify.clear()
         self._fire_on_discard(dropped)
 
     @_channel_locked
@@ -630,7 +574,6 @@ class Channel[T]:
         """
         dropped = list(self._items)
         self._items.clear()
-        self._notify.clear()
         while self._waiters:
             waiter = self._waiters.popleft()
             if not waiter.done():
@@ -973,24 +916,6 @@ class QueueManager:
 
     def names(self) -> list[str]:
         return list(self._channels.keys())
-
-    def notify_pending(self) -> list[NotifyItem]:
-        """The ``notify`` items queued on any channel, in arrival order.
-
-        A prefill cell shows them before the next model call: for each, in
-        this order, ``<name> = await self.<channel>.get()``. Each channel
-        returns its ``notify`` items first and in arrival order, so the
-        cell's ``get()`` calls take exactly these items. An item agent code
-        has already taken is not listed.
-        """
-        with self._batch_lock:
-            pending = [
-                entry
-                for ch in self._channels.values()
-                if ch.mode == "queue"
-                for entry in ch.notify_pending()
-            ]
-        return sorted(pending, key=lambda entry: entry.order)
 
     def running_handles(self) -> list[JobHandle]:
         """Return handles for spawned jobs currently in the ``running`` state.

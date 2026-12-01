@@ -327,6 +327,8 @@ class Session:
         self._before_close = before_close
         self._loop_context_hooks: list[Callable[[], object]] = []
         self._snapshot_digest: str | None = None
+        # Steered items not yet shown: (channel, item, variable name), in steer order.
+        self._steered: list[tuple[str, Any, str]] = []
         self._checkpoint_task: asyncio.Task[None] | None = None
         self._unsubscribe_agent = agent.event_manager.on("*", self._on_agent_event)
         # The agent's queue channels publish every item they hand to a consumer
@@ -574,12 +576,14 @@ class Session:
     ) -> Receipt:
         """Give the running turn an input now; while idle this is ``submit(item)``.
 
-        During a turn the item goes on ``channel`` at once as a ``notify``
-        item: "Unread" counts it and agent code can take it with ``get()``.
-        Before the turn's next model call the runtime takes it with a
-        prefill cell that binds it to a variable named by the channel and
+        During a turn the item goes on ``channel`` at once, behind earlier
+        steers and ahead of the other queued items: "Unread" counts it and
+        agent code can take it with ``get()``. The session also pushes a cell
+        (``Agent.push_cell``) that, before the turn's next model call, takes
+        it with ``get()``, binds it to a variable named by the channel and
         the tag of its ``ItemAdmitted`` record (``user_message_12``) and
         prints it, so the model reads it in order with its own cell output.
+        Steers waiting at the same model call share one cell.
         If agent code took it first, no cell shows it again. If no model
         call comes (the turn was already finishing), it stays queued and
         the next turn takes it. A steer is never lost.
@@ -587,8 +591,38 @@ class Session:
         self._ensure_external_admission()
         if not self._agent.turns.running or self.info.status != "running":
             return self.admit(item, channel=channel, source=source)
-        receipt = self._admit(item, channel=channel, source=source, notify=True)
+        receipt = self._admit(item, channel=channel, source=source, steer=True)
         return receipt.model_copy(update={"delivered": "steered"})
+
+    def _steer_cell(self) -> str | None:
+        """The cell that shows the steered items still queued; ``None`` when none is.
+
+        Pushed once per steer (``Agent.push_cell``) and built when it is
+        about to run, so it leaves out the items agent code took first and
+        the first one shows every steer waiting at that model call. Each
+        item is taken with a real ``get()``: steered items sit at the front
+        of their queue, in steer order (``_admit``).
+        """
+        self._prune_steered()
+        if not self._steered:
+            return None
+        return "\n".join(
+            f'{name} = await self.{channel}.get()\nprint("{name}:")\npprint({name})'
+            for channel, _, name in self._steered
+        )
+
+    def _prune_steered(self) -> None:
+        """Forget steered items no longer queued (taken, withdrawn or dropped)."""
+        queued: dict[str, list[Any]] = {}
+        for channel, _, _ in self._steered:
+            if channel not in queued:
+                ch = self._agent.queue_manager.channels().get(channel)
+                queued[channel] = ch.snapshot() if ch is not None else []
+        self._steered = [
+            entry
+            for entry in self._steered
+            if any(queued_item is entry[1] for queued_item in queued[entry[0]])
+        ]
 
     def has_queued_input(self) -> bool:
         """Whether an item waits on one of the agent's queue channels."""
@@ -681,15 +715,17 @@ class Session:
         item_id: str | None = None,
         internal: bool = False,
         record: bool = True,
-        notify: bool = False,
+        steer: bool = False,
     ) -> Receipt:
         """Record the item, then put it. Synchronous so sync listeners can admit.
 
         ``internal`` admissions are allowed while the session is closing, so
         they are recorded and re-queued on a later load.
         ``record=False`` puts an item that is already recorded (a re-queue).
-        ``notify=True`` (a steer) puts it as a ``notify`` item named by the
-        channel and the tag of its ``ItemAdmitted`` record (``user_message_12``).
+        ``steer=True`` puts it behind the earlier steers still queued and
+        ahead of the other items, and pushes the cell that shows it
+        (``_steer_cell``), binding it to a variable named by the channel and
+        the tag of its ``ItemAdmitted`` record (``user_message_12``).
         """
         if self._closed or (self._closing and not internal):
             raise SessionClosedError(f"Session {self.id!r} is closed")
@@ -709,7 +745,14 @@ class Session:
             if channel == "user_messages":
                 self.info.turn_count += 1  # as the store counts it
         self._ids.setdefault(channel, deque()).append((item, event.item_id))
-        target.put(item, notify=_notify_name(channel, tag) if notify and tag else None)
+        if steer and tag:
+            self._prune_steered()
+            ahead = sum(1 for steered, _, _ in self._steered if steered == channel)
+            target.put(item, index=ahead)
+            self._steered.append((channel, item, _steer_name(channel, tag)))
+            self._agent.push_cell(self._steer_cell)
+        else:
+            target.put(item)
         self._emit(
             ItemAdmittedUpdate(
                 session_id=self.id,
@@ -1400,7 +1443,7 @@ class Session:
         return entries if limit is None else entries[-limit:]
 
 
-def _notify_name(channel: str, tag: str) -> str:
+def _steer_name(channel: str, tag: str) -> str:
     """The variable a steered item is bound to: ``user_message_12``, ``order_97``.
 
     The channel's name in the singular (a trailing ``s`` dropped), then the

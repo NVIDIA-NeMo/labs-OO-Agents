@@ -4,7 +4,8 @@
 
 import inspect
 import logging
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Annotated, Any, cast
 from uuid import uuid4
 
@@ -114,6 +115,8 @@ class Agent(metaclass=AgentMeta):
     _truncation: Annotated["TruncationConfig", hidden, nosnapshot]
     context: Annotated["ContextApi", hidden, nosnapshot]
     events: Annotated["EventsApi", hidden, nosnapshot]
+    # Cells waiting for the running CodeAct loop (see push_cell).
+    _pushed_cells: Annotated["deque[str | Callable[[], str | None]]", hidden, nosnapshot]
 
     # Class-level framework attrs — hidden from LLM (gl-78).
     # _abc_impl is injected by CPython's ABCMeta; the rest are set in
@@ -304,6 +307,8 @@ class Agent(metaclass=AgentMeta):
         # Create runtime (manages execution, caching, signals)
         self.runtime = ActorRuntime(self)
 
+        self._pushed_cells = deque()
+
     @no_trace
     @hidden
     async def aclose(self) -> None:
@@ -313,6 +318,42 @@ class Agent(metaclass=AgentMeta):
         after this method returns. Components register with event_manager.on_close.
         """
         await self.event_manager.aclose()
+
+    @no_trace
+    @hidden
+    def push_cell(self, code: "str | Callable[[], str | None]") -> None:
+        """Have the runtime run a Python cell in this agent's running CodeAct loop.
+
+        Before its next model call, the loop runs each pushed cell, in push
+        order, as a runtime-written cell: the model sees a call it did not
+        make, with the code as its argument and the cell's output as its
+        result. Variables the cell defines stay for the model's later cells.
+
+        ``code`` is the cell's source, or a function called when the cell is
+        about to run that returns the source; ``None`` (or ``""``) then
+        writes no cell. Use a function when what the cell should do can
+        change before it runs.
+
+        The loop that takes pushed cells is the agent's outermost running
+        CodeAct loop: a CodeAct method called from one of its cells leaves
+        them to it. With no loop running, a cell waits for the next call of
+        a CodeAct method. Safe to call from any thread.
+        """
+        if not (isinstance(code, str) or callable(code)):
+            raise TypeError(f"push_cell takes a str or a function, got {type(code).__name__}")
+        self._pushed_cells.append(code)
+
+    @no_trace
+    @hidden
+    def _take_pushed_cell(self) -> "str | Callable[[], str | None] | None":
+        """The oldest pushed cell, removed from the waiting cells; ``None`` when none waits."""
+        pushed = getattr(self, "_pushed_cells", None)
+        if not pushed:
+            return None
+        try:
+            return pushed.popleft()
+        except IndexError:  # another thread took the last one
+            return None
 
     @no_trace
     @hidden
