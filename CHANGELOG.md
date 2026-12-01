@@ -6,6 +6,12 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- **Breaking:** `TemplateStrategy` takes no `placeholder_chars` argument: a
+  template inserts each placeholder whole (`expand_variables(...,
+  placeholder_chars=None)`). An agent method's docstring is still expanded
+  under `TruncationConfig.placeholder_chars` before the template runs; the
+  built-in strategy templates bound what they insert (Predict's validation
+  errors are cut to `event_format.max_string`).
 - Method-level config overrides belong to the agent whose generated call set
   them. A child agent read or run inside that call uses its own config instead
   of inheriting the parent's `@strategy(truncation=...)` or `configs=[...]`
