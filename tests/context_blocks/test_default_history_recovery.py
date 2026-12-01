@@ -12,6 +12,9 @@ from nooa.default_context_view import ManagedContextView, visible_events
 from nooa.llm_types import LLMResponse, ToolCall
 from nooa.strategies.current_call import CurrentCall
 
+# These tests inspect live blocks in the assembled request: the dynamic policy.
+pytestmark = pytest.mark.usefixtures("dynamic_live_context")
+
 
 def render(items):
     return render_context(

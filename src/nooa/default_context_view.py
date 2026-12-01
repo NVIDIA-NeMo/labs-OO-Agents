@@ -10,7 +10,15 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mappin
 from typing import TYPE_CHECKING, Any
 
 from nooa.context_blocks import BlockMetadata, Context, DynamicContext, Role
-from nooa.context_blocks.events import EventBase
+from nooa.context_blocks.events import EventBase, LiveContextSnapshot
+from nooa.context_blocks.live_context import (
+    AppendedLiveContext,
+    DynamicLiveContext,
+    LiveContextPolicy,
+    coerce_live_context,
+    snapshot_due,
+    snapshot_preface,
+)
 from nooa.context_view import (
     Block,
     CacheBoundary,
@@ -372,6 +380,45 @@ def _warn_unremovable(agent: "Agent", call: "CurrentCall", own_keys: set[str]) -
         )
 
 
+def live_context_snapshot(
+    history: Sequence[EventBase],
+    live: Sequence[Block],
+    policy: AppendedLiveContext,
+    *,
+    call: "CurrentCall",
+) -> LiveContextSnapshot | None:
+    """The snapshot to record before this request, or ``None``.
+
+    One is recorded when it is due (``snapshot_due``) and a live block changed
+    since the last snapshot in ``history``.
+    """
+    from nooa.context_blocks.formatter import _xml_system_block
+    from nooa.context_blocks.models import ResolvedBlock
+
+    if not live or not snapshot_due(history, policy.every_n_turns):
+        return None
+    rendered = {
+        block.key: _xml_system_block(
+            ResolvedBlock(
+                key=block.key,
+                content=context_text(block.content, call=call),
+                role=block.role,
+                metadata=block.metadata or BlockMetadata(),
+            )
+        )
+        for block in live
+    }
+    last = next((e for e in reversed(history) if isinstance(e, LiveContextSnapshot)), None)
+    if last is not None and last.comparable == rendered:
+        return None
+    content = (
+        f"{snapshot_preface(policy.every_n_turns)}\n<context>\n"
+        + "\n".join(rendered.values())
+        + "\n</context>"
+    )
+    return LiveContextSnapshot(content=content, comparable=rendered)
+
+
 class ManagedContextView(ContextView["Agent"]):
     """Reusable assembly for the built-in manager-backed context policies.
 
@@ -381,18 +428,39 @@ class ManagedContextView(ContextView["Agent"]):
     and decorator/scoped context are added next to them; a block with the same
     name is an extra block and never replaces or hides one the view builds.
 
+    The live blocks (those outside the cached prefix, such as ``state``) reach
+    the model as the live-context policy says:
+
+    - ``AppendedLiveContext`` (default): as ``LiveContextSnapshot`` events in
+      the history. When one is due and a live block changed, ``assemble``
+      records a new snapshot, so every request extends the previous one.
+    - ``DynamicLiveContext``: after the cache boundary, fresh on every request.
+    - ``NoLiveContext``: not at all.
+
     Args:
         state: Include the ``state`` block, the agent's current field values.
+        live_context: The live-context policy (a policy object, its dict form or
+            a bare kind name). ``None`` uses the agent's
+            ``render_config.live_context``.
     """
 
     block_order: tuple[str, ...] | None = None
     state: bool = True
+    live_context: LiveContextPolicy | None = None
     # Whether the strategy can run code, so the model can follow the events
     # API guidance (``print(doc(self.events))``). A view property, not an option.
     events_api: bool = True
 
-    def __init__(self, *, state: bool = True) -> None:
+    def __init__(self, *, state: bool = True, live_context: Any = None) -> None:
         self.state = state
+        self.live_context = None if live_context is None else coerce_live_context(live_context)
+
+    def live_context_policy(self, owner: "Agent", call: "CurrentCall") -> LiveContextPolicy:
+        """The view's policy, else the agent's ``render_config.live_context``."""
+        if self.live_context is not None:
+            return self.live_context
+        policy = getattr(getattr(owner, "render_config", None), "live_context", None)
+        return policy if policy is not None else AppendedLiveContext()
 
     async def instruction_blocks(self, owner: "Agent", call: "CurrentCall") -> Mapping[str, Any]:
         """Return this view's strategy instruction blocks."""
@@ -478,8 +546,20 @@ class ManagedContextView(ContextView["Agent"]):
         blocks = order_blocks(blocks, self.block_order)
         prefix, trailing = partition_blocks(blocks)
 
+        history = list(self.history(owner, call))
+        policy = self.live_context_policy(owner, call)
+        if isinstance(policy, AppendedLiveContext):
+            snapshot = live_context_snapshot(history, trailing, policy, call=call)
+            if snapshot is not None:
+                # Stored, so later requests replay these exact bytes; once
+                # stored it is not due again, so a rebuild records nothing.
+                owner.event_manager.add(snapshot, record=True)
+                history.append(snapshot)
+        if not isinstance(policy, DynamicLiveContext):
+            trailing = ()
+
         items: list[ContextItem] = [*prefix]
-        items.extend(replayable(self.history(owner, call)))
+        items.extend(replayable(history))
         if items:
             items.append(CacheBoundary())
         items.extend(trailing)
@@ -571,6 +651,7 @@ class CodeActV2View(CodeActView):
 
 
 __all__ = [
+    "live_context_snapshot",
     "ManagedContextView",
     "CodeActView",
     "PredictView",

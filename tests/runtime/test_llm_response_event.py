@@ -21,6 +21,9 @@ from nooa.runtime.event_manager import EventManager
 from nooa.strategies import PredictStrategy
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
+# These tests inspect live blocks in the assembled request: the dynamic policy.
+pytestmark = pytest.mark.usefixtures("dynamic_live_context")
+
 
 def _resp(
     content: str = "",

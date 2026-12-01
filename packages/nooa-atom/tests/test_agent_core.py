@@ -192,7 +192,7 @@ async def test_library_directory_can_be_scoped_by_the_host(tmp_path):
 
     SkillWriting puts it on sys.path and imports from it, so a shared one
     leaks agent-authored code between concurrent sessions. The default is
-    unchanged for single-workspace hosts like the TUI.
+    unchanged for single-workspace hosts.
     """
     libs_dir = tmp_path / "scoped" / "libs"
     agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path, libs_dir=libs_dir)
@@ -276,6 +276,8 @@ def test_repository_instructions_allow_a_symlinked_workspace(tmp_path):
 
     root = tmp_path / "real"
     root.mkdir()
+    # Its own repository root, so tmp_path inside a checkout can't widen the boundary.
+    (root / ".git").mkdir()
     (root / "AGENTS.md").write_text("reachable repository instructions")
     alias = tmp_path / "alias"
     alias.symlink_to(root, target_is_directory=True)
@@ -683,9 +685,12 @@ async def test_the_tool_docs_are_in_the_cached_prefix(tmp_path):
     messages = await _first_call_messages(tmp_path, "handle")
     assert messages[0]["role"] == "system"
     assert "<python_cell_tools>" in str(messages[0]["content"])
-    trailing = str(messages[-1]["content"])
-    assert "<context_usage" in trailing
-    assert "<python_cell_tools" not in trailing
+    envelope = str(messages[-1]["content"])
+    # The default live-context policy opens the snapshot with a one-line note.
+    assert envelope.lstrip().startswith(("<context>", "[live context snapshot"))
+    assert "\n<context>\n" in "\n" + envelope
+    assert "<context_usage" in envelope
+    assert "<python_cell_tools" not in envelope
 
 
 class _CallRecorder:

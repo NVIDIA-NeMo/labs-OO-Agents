@@ -36,6 +36,9 @@ from nooa.events import DebugTrace, LLMResponse, Task
 from nooa.strategies import CodeActStrategy, PredictStrategy
 from nooa.strategies.current_call import CurrentCall
 
+# These tests inspect live blocks in the assembled request: the dynamic policy.
+pytestmark = pytest.mark.usefixtures("dynamic_live_context")
+
 
 class NamedView:
     def __init__(self, name: str, *, role: Role = Role.SYSTEM):

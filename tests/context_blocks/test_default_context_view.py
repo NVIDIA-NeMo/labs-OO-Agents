@@ -22,6 +22,9 @@ from nooa.default_context_view import (
 from nooa.events import Task
 from nooa.strategies.current_call import CurrentCall
 
+# These tests inspect live blocks in the assembled request: the dynamic policy.
+pytestmark = pytest.mark.usefixtures("dynamic_live_context")
+
 
 def _call(agent, *, strategy=None, decorator=None, scoped=None):
     return CurrentCall(
