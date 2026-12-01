@@ -3517,6 +3517,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         variable per item, in arrival order (``QueueManager.notify_pending``)::
 
             user_message_12 = await self.user_messages.get()
+            print("user_message_12:")
             pprint(user_message_12)
 
         Nothing is written when no ``notify`` item waits, for example
@@ -3528,7 +3529,8 @@ Standard Python builtins and agent instance (`self`) are available."""
         if not pending:
             return
         code = "\n".join(
-            f"{item.name} = await self.{item.channel}.get()\npprint({item.name})"
+            f"{item.name} = await self.{item.channel}.get()\n"
+            f'print("{item.name}:")\npprint({item.name})'
             for item in pending
         )
         try:

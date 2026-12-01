@@ -313,7 +313,9 @@ async def test_steer_during_a_turn_reaches_the_next_model_call(make_session):
     assert not [e for e in session._agent.event_manager.values() if isinstance(e, Notification)]
     name = f"user_message_{_admission_tag(session, receipt.item_id)}"
     [prefill] = _notify_cells(session)
-    assert prefill.arguments["code"] == (f"{name} = await self.user_messages.get()\npprint({name})")
+    assert prefill.arguments["code"] == (
+        f'{name} = await self.user_messages.get()\nprint("{name}:")\npprint({name})'
+    )
     assert [raw["item_id"] for _, raw in _rows(session, "ItemConsumed")][-1] == receipt.item_id
     user_lines = [e.content for e in session.transcript() if e.role == "user"]
     assert user_lines == ["write the parser", "STEER-focus-on-tests"]
@@ -332,11 +334,11 @@ async def test_a_steer_is_shown_to_the_model_as_a_prefill_cell(make_session):
     call, result = llm.calls[1].messages[-2:]
     [tool_call] = call["tool_calls"]
     assert json.loads(tool_call["function"]["arguments"]) == {
-        "code": f"{name} = await self.user_messages.get()\npprint({name})"
+        "code": f'{name} = await self.user_messages.get()\nprint("{name}:")\npprint({name})'
     }
     # The cell's output is its tool result (#689), and nothing else shows the steer.
     assert result["role"] == "tool" and result["tool_call_id"] == tool_call["id"]
-    assert "stdout=''''STEER-focus-on-tests'\n''')" in result["content"]
+    assert f"stdout='''{name}:\n'STEER-focus-on-tests'\n''')" in result["content"]
     assert str(llm.calls[1].messages).count("STEER-focus-on-tests") == 1
     assert "Notification(" not in str(llm.calls[1].messages)
 
@@ -376,8 +378,8 @@ async def test_two_steers_are_taken_in_order_by_one_cell(make_session):
     one, two = (f"user_message_{_admission_tag(session, r.item_id)}" for r in (first, second))
     [prefill] = _notify_cells(session)
     assert prefill.arguments["code"] == (
-        f"{one} = await self.user_messages.get()\npprint({one})\n"
-        f"{two} = await self.user_messages.get()\npprint({two})"
+        f'{one} = await self.user_messages.get()\nprint("{one}:")\npprint({one})\n'
+        f'{two} = await self.user_messages.get()\nprint("{two}:")\npprint({two})'
     )
     rendered = str(llm.calls[1].messages)
     assert rendered.index("STEER-one") < rendered.index("STEER-two")
@@ -408,7 +410,10 @@ async def test_a_typed_steer_on_another_queue(make_session):
 
     name = f"order_{_admission_tag(session, receipt.item_id)}"
     [prefill] = _notify_cells(session)
-    assert prefill.arguments["code"] == f"{name} = await self.orders.get()\npprint({name})"
+    assert (
+        prefill.arguments["code"]
+        == f'{name} = await self.orders.get()\nprint("{name}:")\npprint({name})'
+    )
     assert "Order(order_id=97, item=" in str(llm.calls[1].messages)
     assert orders.qsize() == 0
 
