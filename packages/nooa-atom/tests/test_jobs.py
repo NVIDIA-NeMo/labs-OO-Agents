@@ -163,3 +163,33 @@ async def test_the_queues_block_does_not_name_the_queue_manager(tmp_path):
         await restored.aclose()
     finally:
         await agent.aclose()
+
+
+class _ShortWrites:
+    """A raw file whose ``write`` takes at most ``n`` bytes (as ``FileIO`` may)."""
+
+    def __init__(self, n: int, then_none: bool = False) -> None:
+        self.n, self.then_none, self.data = n, then_none, bytearray()
+
+    def write(self, view) -> int | None:
+        if self.then_none and self.data:
+            return None
+        part = bytes(view[: self.n])
+        self.data += part
+        return len(part)
+
+
+def test_log_writes_loop_over_short_writes():
+    from nooa_atom.agent.jobs import _write_all
+
+    log = _ShortWrites(3)
+    _write_all(log, b"0123456789")
+    assert bytes(log.data) == b"0123456789"
+
+
+def test_log_write_returning_none_does_not_spin():
+    from nooa_atom.agent.jobs import _write_all
+
+    log = _ShortWrites(3, then_none=True)
+    _write_all(log, b"0123456789")
+    assert bytes(log.data) == b"012"
