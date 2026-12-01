@@ -21,6 +21,10 @@ from nooa.runtime.harness_metrics import harness_metrics_session
 from nooa.strategies.current_call import CurrentCall
 from nooa.unifiedllm import FakeLLMClient
 
+# These tests inspect live blocks in the assembled request: the dynamic policy.
+pytestmark = pytest.mark.usefixtures("dynamic_live_context")
+
+
 # ── Helpers ──────────────────────────────────────────────────────────────
 
 

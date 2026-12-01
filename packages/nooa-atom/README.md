@@ -97,7 +97,7 @@ not repinned. Runs from this branch measure today's `AtomAgent` with one
 `handle` and the role table above.
 
 Atom reads its settings from the `atom` section of `settings.yaml` (user and
-workspace `.nooa/`). The TUI and `nooa-acp` read `coding`; the first time
+workspace `.nooa/`). `nooa-acp` reads `coding`; the first time
 Atom reads a settings file that has `coding` and no `atom`, it adds an `atom`
 copy, and the two sections change independently from then on.
 
@@ -111,8 +111,8 @@ yet, and its API may change until the hosts switch over to it. The ACP
 adapter and the benchmark host move onto it in later changes.
 
 Sessions are stored per workspace, in `<workspace>/.nooa/sessions`
-(`sessions_root(workspace)`), where the `nooa-acp` server and the TUI keep
-theirs; sessions they wrote are listed and load, with their saved agent
+(`sessions_root(workspace)`), where the `nooa-acp` server keeps
+its own; sessions it wrote are listed and load, with their saved agent
 state when it can be restored. `NOOA_SESSIONS_DIR`, or an explicit
 `SessionOptions.sessions_dir` / `--sessions-dir`, names one shared directory
 for all workspaces instead. A `SessionRegistry` serves one such directory;
@@ -233,6 +233,27 @@ dismissing keeps the level; without a form, or with an answer that is not a
 level, the adapter shows `Usage: /verbosity silent|concise|verbose`. If Pool
 fails the request, the picker falls back to that text for the rest of the
 connection. Stop cancels an open picker.
+
+### Capturing ACP sessions with NeMo Relay
+
+With `NEMO_RELAY_PLUGIN_CONFIG_PATH` naming a NeMo Relay `plugins.toml` (the
+variable the `nemo-relay` CLI reads), `nooa atom` holds Relay's plugin host
+while it serves and sends each ACP session's turns through NOOA's Relay
+middleware (`nooa[nemo-relay]`). Each turn is one trace, as each run is in
+Relay's own integrations: an `invoke_agent atom` span from the turn's start
+until it settles, over a `chat` span (with the model's output and usage) for
+each model call and an `execute_tool execute_python` span for each cell; a
+session's turns share its `session_id`. Each turn of a child that a traced turn
+delegates to is an `invoke_agent atom` span inside the caller's turn running
+then; a child that ACP loads directly is traced on its own. Every event carries
+`session_id`, `agent_kind: "atom"` and the flat JSON object in
+`NEMO_RELAY_SESSION_METADATA`, which cannot override those two; its keys are
+dot-separated segments of ASCII letters, digits, `_` or `-`, as Relay requires,
+or the server does not start. A delegated child's events also carry its own id
+as `subagent_session_id`. A turn still running when the server stops (end of
+input or SIGTERM) is closed and exported then; a host that kills the server
+with SIGKILL loses that turn. Unset, neither Relay nor
+`nooa_atom/session/relay.py` is imported.
 
 ## Todo lookup and cell inspection
 

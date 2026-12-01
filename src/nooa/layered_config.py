@@ -3,7 +3,7 @@
 """Shared layered-config discovery for NVIDIA OO Agents.
 
 One mental model for *every* config file the project ships — LLM aliases
-(``llm_config.yaml``), TUI settings (``settings.yaml``), and secrets
+(``llm_config.yaml``), host settings (``settings.yaml``), and secrets
 (``secrets.yaml``). All three live in the same directories, share the
 same precedence rules, and are discovered through the helpers here.
 
@@ -196,7 +196,7 @@ def load_layered_yaml(
         project_dir=project_dir,
     ):
         try:
-            data = yaml.safe_load(path.read_text())
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
         # UnicodeError too: a non-UTF-8 settings file otherwise aborts every
         # caller of this loader rather than degrading to the other layers.
         except (OSError, UnicodeError, yaml.YAMLError) as e:

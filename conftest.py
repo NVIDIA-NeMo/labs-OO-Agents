@@ -29,3 +29,19 @@ def _no_connect_session_call_pacing(monkeypatch):
     except ImportError:
         return
     monkeypatch.setattr(_session, "SESSION_CALL_PACING_SECONDS", 0)
+
+
+@pytest.fixture
+def dynamic_live_context(monkeypatch):
+    """Send live blocks after the cache boundary on every request (``DynamicLiveContext``).
+
+    For tests that inspect live blocks in an assembled request; the default
+    ``append`` policy carries them inside a snapshot event instead, which
+    tests/context_blocks/test_live_context.py covers.
+    """
+    from nooa.context_blocks import DynamicLiveContext
+    from nooa.default_context_view import ManagedContextView
+
+    monkeypatch.setattr(
+        ManagedContextView, "live_context_policy", lambda self, owner, call: DynamicLiveContext()
+    )

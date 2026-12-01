@@ -13,6 +13,10 @@ from nooa.config.truncation_config import (
 )
 from nooa.unifiedllm import FakeLLMClient
 
+# These tests inspect live blocks in the assembled request: the dynamic policy.
+pytestmark = pytest.mark.usefixtures("dynamic_live_context")
+
+
 # Module-level test LLM
 _TEST_LLM = FakeLLMClient()
 

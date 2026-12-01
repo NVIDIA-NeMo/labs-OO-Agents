@@ -118,9 +118,12 @@ class CodeActView(ContextView[Agent]):
         # self.context blocks, skill blocks, then decorator and scoped context
         added = await self.context_blocks(agent, call)
         blocks = order_blocks((*own, *added), self.block_order)
-        prefix, trailing = partition_blocks(blocks)
+        prefix, trailing = partition_blocks(blocks)   # trailing = the live blocks
 
         history = replayable(self.history(agent, call))  # visible_events(agent)
+        # live_context (view option, else agent.render_config.live_context):
+        # append records a due LiveContextSnapshot into history and drops trailing;
+        # off drops trailing; dynamic keeps it after the boundary.
         items = [*prefix, *history]
         if items:
             items.append(CacheBoundary())
@@ -175,6 +178,7 @@ resolve view
 - Provider-managed automatic caching and transport-routing hints such as `prompt_cache_key` are independent of explicit cache breakpoints.
 - Bounded serialization is formatting; recovery for missing data or other invented content belongs to event production or view policy.
 - Downstream stages preserve view order, except for declared atomic replay groups, or raise `UnsupportedContextLayout`; they do not resolve, evict, repair, or invent content.
+- A view may record events while it assembles, as long as recording again is a no-op: under `AppendedLiveContext` the default views record a `LiveContextSnapshot` when one is due, and once recorded it is not due again, so a rebuild or a prompt preview records nothing new. A prompt preview of a due request records the snapshot that request would have recorded.
 - Assembly is deterministic local code. An exception that escapes the view's `assemble()` or rendering surfaces as `ContextAssemblyError` (`UnsupportedContextLayout` is a subclass); strategies propagate it without retrying or recording model-visible feedback. How a view handles a failing source is its own policy: `CodeActView` and `PredictView` render the error (`ExcType: message`) as that block's content and log a warning, while `DecisionContextView` raises, so a decision is never made on context that failed to resolve.
 - A view omission is prompt policy, not an access-control boundary; tools and generated code may expose data available through other APIs.
 
