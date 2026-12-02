@@ -502,26 +502,36 @@ MCP sign-in uses the MCP SDK's OAuth support (discovery, client
 registration, PKCE, token refresh). Because a sandbox cannot receive a
 browser callback, sign-in is manual: the link is shown (as an agent message
 when the agent activated the server, in the command output for
-`/mcp approve`), the person opens it and signs in, then copies the address
-the browser ends on (the page may fail to load) and runs
-`/mcp auth NAME ADDRESS`. The agent is told when the server connects.
+`/mcp approve`) with "If the page doesn't load after you sign in, copy its
+address and paste it here.", the person opens it and signs in, then pastes
+the address the browser ends on as a message. A message that is only a URL
+with a `code` and the `state` of a waiting sign-in's link finishes that
+sign-in (`Session.take_pasted_sign_in`, called before the text is admitted):
+it is not sent to the model, recorded in the session or logged, since its
+code is a credential, and the reply is the outcome ("Signed in; MCP server
+'NAME' is connected (tools: ...)." or why not). Any other URL is an
+ordinary message. `/mcp auth NAME ADDRESS` still works. The agent is told
+when the server connects.
 Tokens are kept in `~/.config/nooa/mcp_oauth.json`, readable only by the
 user, so later connections need no sign-in. The `oauth_open_browser` and
 `oauth_manual` server settings are accepted but no longer used.
 
-When the ACP client advertises URL elicitation (`clientCapabilities.elicitation.url`)
-and does not say its browser runs elsewhere (initialize `_meta`
-`{"dev.nooa/browser": "remote"}`), nothing needs pasting: NOOA opens a
-one-off listener on `127.0.0.1:<ephemeral port>/callback`, uses it as that
+When the ACP client advertises URL elicitation (`clientCapabilities.elicitation.url`),
+nothing usually needs pasting: NOOA opens a one-off listener on `127.0.0.1:<ephemeral port>/callback`, uses it as that
 sign-in's redirect address, and sends the link as an `elicitation/create`
-with `mode: "url"`. The person accepts and signs in in the browser; the page
-it lands on says "Signed in to NAME. You can close this tab.", NOOA sends
-`elicitation/complete` and an agent message with the outcome. Declining
+with `mode: "url"` and the message "Sign in to MCP server 'NAME'. If the
+page doesn't load after you sign in, copy its address and paste it here."
+The person accepts and signs in in the browser; the page it lands on says
+"Signed in to NAME. You can close this tab.", NOOA sends
+`elicitation/complete` and an agent message with the outcome. When the
+browser cannot reach the listener (it runs on another machine), the person
+pastes the address instead; NOOA then also sends `elicitation/complete` and
+closes the listener. Declining
 cancels the sign-in. This applies to root sessions and to servers without
 `oauth_client_id` or `oauth_redirect_uri` (those keep the pasted sign-in);
 a stored client registration for another redirect address is registered
 again. If the listener cannot bind or the client fails the request, the
-paste instructions are shown as before (`/mcp auth` still works). The
+paste instructions are shown. The
 redirect address is visible in the sign-in link's `redirect_uri` query
 parameter, so a sandbox host router can forward that `127.0.0.1:<port>`
 callback to the sandbox; setting that up is the installer's job, not NOOA's.

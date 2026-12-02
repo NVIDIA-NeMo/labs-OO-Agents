@@ -182,7 +182,7 @@ async def test_a_server_that_needs_sign_in_connects_after_the_pasted_address(ser
         await servers.connect(["remote"])
     url = raised.value.url
     assert url.startswith(f"{oauth_server.base}/authorize?")
-    assert "/mcp auth remote" in str(raised.value)
+    assert "copy its address and paste it here" in str(raised.value)
     assert servers.state("remote") == "needs-auth"
     assert servers.sign_in_url("remote") == url
 
