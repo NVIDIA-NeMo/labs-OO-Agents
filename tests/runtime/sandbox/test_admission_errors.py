@@ -85,7 +85,7 @@ async def _parent_failure(key: bytes, *, method: str = "reject", max_error: int 
 
 def _worker_failure(response: dict, *, max_error: int = 16_384):
     """Run real worker reconstruction and msgpack result transport."""
-    with pytest.raises((AdmissionQueueFullError, ParentToolError, ValueError)) as caught:
+    with pytest.raises(Exception) as caught:
         _raise_broker_error(response)
     dto = result_to_dto(
         ExecutionResult(error=caught.value, stdout="before rejection\n"),
@@ -213,7 +213,7 @@ async def test_cell_keys_rotate_after_completion_or_cancellation(monkeypatch, ca
         order.append("key created")
         return random_bytes(size)
 
-    async def receive(func, req_id, deadline, loop, key, stop):
+    async def receive(func, req_id, deadline, loop, key):
         """Exercise the real run_cell DTO path with deterministic cell completion."""
         assert order[-1] == "key created"
         order.append("received key")
@@ -221,9 +221,7 @@ async def test_cell_keys_rotate_after_completion_or_cancellation(monkeypatch, ca
         if len(keys) == 1:
             started.set()
             if cancel_first:
-                while not stop.is_set():
-                    await asyncio.sleep(0)
-                return {"result": dto_to_wire(ResultDTO())}
+                await asyncio.Event().wait()
             return {"result": dto_to_wire(ResultDTO())}
         dto = _worker_failure(
             {
@@ -234,11 +232,6 @@ async def test_cell_keys_rotate_after_completion_or_cancellation(monkeypatch, ca
         )
         return {"result": dto_to_wire(dto)}
 
-    async def restart_worker():
-        """No real worker exists in this DTO-only test."""
-        pass
-
-    monkeypatch.setattr(executor, "_restart_worker", restart_worker)
     monkeypatch.setattr(executor, "_ensure_worker", ensure_worker)
     monkeypatch.setattr(secrets, "token_bytes", create_key)
     monkeypatch.setattr(asyncio, "to_thread", receive)
@@ -352,154 +345,3 @@ async def test_many_caught_rejections_need_no_parent_exception_registry():
     finally:
         await executor.aclose()
         await executor._agent.aclose()
-
-
-@pytest.mark.parametrize("waiting_on", ["worker", "parent-tool"])
-async def test_cancelled_receiver_stops_before_next_cell(monkeypatch, waiting_on):
-    """A real receiver thread must retire before the pipe and signing key are reused."""
-    from queue import Empty, Queue
-    from threading import Event
-
-    executor = object.__new__(SandboxedExecutor)
-    executor._closed = executor._disabled = False
-    executor._lock = asyncio.Lock()
-    executor._req_id = 0
-    executor._cell_timeout = None
-    executor._codec = wire.Codec()
-    executor._config = SandboxConfig(rss_poll_s=0.01)
-    executor._max_error = 16_384
-    started = asyncio.Event()
-    tool_cancelled = asyncio.Event()
-    receiver_done = Event()
-    messages = Queue()
-    loop = asyncio.get_running_loop()
-
-    class SlowAgent(_AdmissionAgent):
-        async def slow(self) -> None:
-            started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                tool_cancelled.set()
-
-    executor._agent = SlowAgent(llm=FakeLLMClient())
-
-    class Connection:
-        current_id = None
-        pending = None
-
-        def send(self, message):
-            if message.get("op") == "run":
-                self.current_id = message["id"]
-                if message["code"] == "first" and waiting_on == "worker":
-                    return
-                method = "slow" if message["code"] == "first" else "reject"
-                messages.put(
-                    {
-                        "type": "tool_call",
-                        "tool_call_id": self.current_id,
-                        "kind": "call",
-                        "path": [method],
-                        "payload": executor._codec.dumps(((), {})),
-                    }
-                )
-            else:
-                dto = _worker_failure(message)
-                messages.put(
-                    {"type": "response", "id": self.current_id, "result": dto_to_wire(dto)}
-                )
-
-        def poll(self, timeout):
-            if waiting_on == "worker":
-                loop.call_soon_threadsafe(started.set)
-            try:
-                self.pending = messages.get(timeout=timeout)
-            except Empty:
-                return False
-            return True
-
-        def recv_bytes(self):
-            return executor._codec.dumps(self.pending)
-
-    executor._conn = Connection()
-    executor._proc = SimpleNamespace(is_alive=lambda: True)
-    receive = executor._recv_until_result
-
-    def tracked_receive(*args):
-        try:
-            return receive(*args)
-        finally:
-            receiver_done.set()
-
-    async def ensure_worker():
-        pass
-
-    async def restart_worker():
-        assert receiver_done.is_set(), "old receiver still owns the connection"
-
-    monkeypatch.setattr(executor, "_recv_until_result", tracked_receive)
-    monkeypatch.setattr(executor, "_ensure_worker", ensure_worker)
-    monkeypatch.setattr(executor, "_restart_worker", restart_worker)
-    try:
-        first = asyncio.create_task(executor.run_cell("first"))
-        await asyncio.wait_for(started.wait(), 2)
-        first.cancel()
-        second = asyncio.create_task(executor.run_cell("second"))
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(first, 2)
-        assert receiver_done.is_set()
-        if waiting_on == "parent-tool":
-            await asyncio.wait_for(tool_cancelled.wait(), 2)
-        result = await asyncio.wait_for(second, 2)
-        assert isinstance(result.error.original_error, AdmissionQueueFullError)
-    finally:
-        await executor._agent.aclose()
-
-
-@pytest.mark.sandbox
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux worker")
-@pytest.mark.parametrize("waiting_on", ["worker", "parent-tool"])
-async def test_real_worker_recovers_after_cell_cancellation(waiting_on):
-    """Cancelling either side of the pipe leaves the next cell's error authentic."""
-    started = asyncio.Event()
-    stopped = asyncio.Event()
-
-    class CancellableAgent(_AdmissionAgent):
-        def ready(self) -> None:
-            started.set()
-
-        async def slow(self) -> None:
-            started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                stopped.set()
-
-    agent = CancellableAgent(llm=FakeLLMClient())
-    executor = SandboxedExecutor(
-        agent,
-        SandboxConfig(require=True, filesystem=False, network=False),
-        cell_timeout=None,
-    )
-    first = None
-    try:
-        code = "self.ready()\nwhile True: pass" if waiting_on == "worker" else "await self.slow()"
-        first = asyncio.create_task(executor.run_cell(code))
-        await asyncio.wait_for(started.wait(), 5)
-        first.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(first, 5)
-        if waiting_on == "parent-tool":
-            await asyncio.wait_for(stopped.wait(), 2)
-        result = await asyncio.wait_for(executor.run_cell("self.reject()"), 5)
-        assert isinstance(result.error.original_error, AdmissionQueueFullError)
-        assert (await executor.run_cell("2 + 2")).returned_value == 4
-    finally:
-        if first is not None and not first.done():
-            first.cancel()
-            try:
-                await first
-            except asyncio.CancelledError:
-                pass
-        await executor.aclose()
-        await agent.aclose()

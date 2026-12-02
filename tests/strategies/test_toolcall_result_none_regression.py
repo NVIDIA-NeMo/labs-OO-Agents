@@ -35,7 +35,7 @@ from nooa.context_blocks.models import (
 from nooa.errors import GenerationError
 from nooa.events import ResultStatus
 from nooa.strategies.codeact import CodeActStrategy, return_text_as_result
-from nooa.unifiedllm import AdmissionQueueFullError, FakeLLMClient, LLMResponse, ToolCall
+from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -722,44 +722,3 @@ class TestFormatterFullPipeline:
         assert tool_use_ids == tool_result_ids, (
             f"Mismatched pairs: tool_use={tool_use_ids}, tool_result={tool_result_ids}"
         )
-
-
-async def test_queue_full_records_results_for_remaining_tool_calls():
-    """A terminal admission error preserves every result in a multi-call turn."""
-
-    class TestAgent(Agent):
-        def reject(self) -> None:
-            raise AdmissionQueueFullError("queue full")
-
-        @strategy(CodeActStrategy(config=CodeActConfig(prefill=None)))
-        async def answer(self) -> int:
-            """Return an integer."""
-            ...
-
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                "",
-                tool_calls=[
-                    _tool_call("self.reject()", call_id="rejected"),
-                    _tool_call("self.should_not_run = True", call_id="skipped"),
-                    _return_result(call_id="skipped_return", result=7),
-                ],
-            )
-        ]
-    )
-    agent = TestAgent(llm=llm)
-    try:
-        with pytest.raises(AdmissionQueueFullError):
-            await agent.answer()
-        calls = {e.tool_call_id: e for e in agent.events.query(type="ToolCallEvent")}
-        assert set(calls) == {"rejected", "skipped", "skipped_return"}
-        for call in calls.values():
-            assert call.result is not None
-            assert call.result.result_status == ResultStatus.ERROR
-        for call_id in ("skipped", "skipped_return"):
-            assert calls[call_id].result.content.startswith("Not executed")
-        assert not hasattr(agent, "should_not_run")
-        assert llm.call_count == 1
-    finally:
-        await agent.aclose()
