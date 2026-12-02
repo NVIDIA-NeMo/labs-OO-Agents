@@ -392,6 +392,13 @@ class PastedSignIn:
             asyncio.get_running_loop().create_future()
         )
 
+    @property
+    def state(self) -> str | None:
+        """The ``state`` of the waiting sign-in's link (its redirect carries it back), or ``None``."""
+        if self.url is None or self._pasted.done():
+            return None
+        return parse_qs(urlsplit(self.url).query).get("state", [None])[0]
+
     async def redirect(self, url: str) -> None:
         # One handler pair serves every sign-in of the client's lifetime (a
         # 401 after the first one starts another flow): each flow waits for

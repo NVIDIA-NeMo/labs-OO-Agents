@@ -150,10 +150,6 @@ INJECT_SOURCE = "acp:inject"
 _CANCELLED = object()  # a client request stopped by session/cancel
 _DISMISSED = object()  # the person declined or dismissed a local form
 
-# ``initialize`` params ``_meta`` key: ``"remote"`` says the client's browser
-# runs on another machine, so a loopback sign-in callback cannot reach NOOA.
-BROWSER_META = "dev.nooa/browser"
-
 _CONNECT_TEXT = (
     "Connecting a model provider needs the terminal for now: run `nooa connect` in a "
     "shell, then pick the new model alias here."
@@ -303,8 +299,6 @@ class AtomACPAgent:
         self._pool_dialects: tuple[PoolDialect, ...] = ()
         # The client is Pool and has not failed a Pool form request.
         self._pool_forms = False
-        # The client said its browser is on another machine (``BROWSER_META``).
-        self._browser_remote = False
         self._bridges: dict[str, ACPEventBridge] = {}
         self._background: set[asyncio.Task[None]] = set()
         self._title_checked: set[str] = set()
@@ -380,8 +374,7 @@ class AtomACPAgent:
         client_info: Implementation | None = None,
         **kwargs: Any,
     ) -> InitializeResponse:
-        # The router merges the request's ``_meta`` into the keywords.
-        self._browser_remote = kwargs.get(BROWSER_META) == "remote"
+        del kwargs
         self.client_capabilities = client_capabilities
         self._pool_dialects = pool_dialects(client_info)
         self._pool_client = bool(self._pool_dialects)
@@ -658,6 +651,10 @@ class AtomACPAgent:
             raise RequestError.invalid_params({"reason": "prompt is required"})
         session, bridge = self._followed(session_id)
         text = self._prompt_text([SimpleNamespace(**block) for block in blocks])
+        signed_in = await _take_pasted_sign_in(session, text)
+        if signed_in is not None:
+            await AtomACPAgent._say(bridge, signed_in)
+            return {"inputId": input_id}
         if _slash_invocation(text) is not None:
             raise RequestError.invalid_params(
                 {"reason": "A slash command cannot steer a turn; send it after the turn ends"}
@@ -749,6 +746,10 @@ class AtomACPAgent:
         session, bridge = self._followed(session_id)
         text = self._prompt_text(prompt)
         try:
+            # A pasted sign-in address finishes its sign-in; it never reaches the agent.
+            signed_in = await _take_pasted_sign_in(session, text)
+            if signed_in is not None:
+                return await self._say(bridge, signed_in)
             slash = _slash_invocation(text)
             if slash is not None:
                 handled = await self._run_command(session, bridge, *slash)
@@ -984,14 +985,13 @@ class AtomACPAgent:
     def _client_opens_urls(self) -> bool:
         """Whether MCP sign-ins can go to the client as URL elicitations.
 
-        The client advertised ``elicitation.url`` and did not say its browser
-        is remote (initialize ``_meta`` ``{"dev.nooa/browser": "remote"}``):
-        the browser must reach NOOA's loopback callback listener.
+        The client advertised ``elicitation.url``. When its browser cannot
+        reach NOOA's loopback listener, the person pastes the address the
+        page ended on (``Session.take_pasted_sign_in``).
         """
         capabilities = self.client_capabilities
         return (
-            not self._browser_remote
-            and capabilities is not None
+            capabilities is not None
             and capabilities.elicitation is not None
             and capabilities.elicitation.url is not None
         )
@@ -1019,16 +1019,17 @@ class AtomACPAgent:
         """Ask the client to open a sign-in link, then report how the sign-in ended.
 
         accept: wait for the sign-in (the loopback listener catches the
-        redirect), send ``elicitation/complete`` and publish the outcome.
-        decline/cancel (or Stop): cancel the sign-in. A failed request: publish
-        the paste instructions (``/mcp auth`` still finishes it).
+        redirect, or the person pastes the address), send
+        ``elicitation/complete`` and publish the outcome (a paste's prompt
+        already showed it). decline/cancel (or Stop): cancel the sign-in. A
+        failed request: publish the paste instructions.
         """
-        from nooa_atom.skills.mcp_servers import paste_sign_in_text
+        from nooa_atom.skills.mcp_servers import PASTE_HINT, paste_sign_in_text
 
         conn = self._require_conn()
         elicitation_id = uuid.uuid4().hex
         request = conn.create_elicitation(
-            message=f"Sign in to MCP server {name!r}.",
+            message=f"Sign in to MCP server {name!r}. {PASTE_HINT}",
             mode=ElicitationUrlSessionMode(
                 session_id=session.id, elicitation_id=elicitation_id, url=url
             ),
@@ -1043,8 +1044,9 @@ class AtomACPAgent:
             else getattr(response, "action", None)
         )
         if response is _CANCELLED or action != "accept":
-            await servers.cancel_sign_in(name)
-            await self._publish_text(session, f"Sign-in to MCP server {name!r} cancelled.")
+            # Not when a pasted address finished it while the prompt was open.
+            if await servers.cancel_sign_in(name):
+                await self._publish_text(session, f"Sign-in to MCP server {name!r} cancelled.")
             return
         try:
             text = await servers.wait_sign_in(name)
@@ -1054,7 +1056,8 @@ class AtomACPAgent:
             await conn.complete_elicitation(elicitation_id=elicitation_id)
         except Exception:
             logger.warning("elicitation/complete failed in session %s", session.id, exc_info=True)
-        await self._publish_text(session, text)
+        if not servers.finished_by_paste(name):
+            await self._publish_text(session, text)
 
     async def _publish_text(self, session: Session, text: str) -> None:
         bridge = self._bridges.get(session.id)
@@ -1673,6 +1676,12 @@ def _trace_scope(session: Session) -> AbstractContextManager[object]:
     except ImportError:
         return nullcontext()
     return session_scope(session.id)
+
+
+async def _take_pasted_sign_in(session: Any, text: str) -> str | None:
+    """``Session.take_pasted_sign_in`` for session objects that offer it, else ``None``."""
+    take = getattr(session, "take_pasted_sign_in", None)
+    return await take(text) if callable(take) else None
 
 
 def _slash_invocation(text: str) -> tuple[str, str] | None:
