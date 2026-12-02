@@ -1547,7 +1547,7 @@ def _extract_methods(obj: type) -> list[CallableInfo]:
     """Extract public methods as CallableInfo objects.
 
     Filters out framework methods (Pydantic BaseModel methods, etc.)
-    and methods marked with @hidden.
+    and hidden or deprecated methods.
     """
     from nooa.agentdoc._visibility import is_hidden_method
 
@@ -1565,18 +1565,21 @@ def _extract_methods(obj: type) -> list[CallableInfo]:
             if not inspect.isfunction(value) and not inspect.ismethod(value):
                 continue
 
+            if name in seen_names:
+                continue
+            if is_hidden_method(value) or is_hidden_method(raw):
+                # A hidden/deprecated override must also mask its base implementation.
+                seen_names.add(name)
+                continue
+
             explicitly_shown = (
                 getattr(value, "_agentdoc_hidden", None) is False
                 or getattr(raw, "_agentdoc_hidden", None) is False
             )
             if name.startswith("_") and not explicitly_shown:
                 continue
-            if name in seen_names:
-                continue
             # Skip Pydantic BaseModel methods
             if name in _PYDANTIC_METHODS:
-                continue
-            if is_hidden_method(value) or is_hidden_method(raw):
                 continue
             seen_names.add(name)
             info = extract_callable_info(value)
@@ -1598,7 +1601,7 @@ def _extract_methods(obj: type) -> list[CallableInfo]:
         if name in seen_names:
             continue
         value = getattr(obj, name, None)
-        if value is None or not callable(value):
+        if value is None or not callable(value) or is_hidden_method(value):
             continue
         seen_names.add(name)
         methods.append(extract_callable_info(value))

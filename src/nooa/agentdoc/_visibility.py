@@ -10,6 +10,9 @@ Explicitly hide with:
 - Annotated[T, hidden] on variables (module-level or fields)
 - ``with hidden:`` for imports and unannotated names at module level.
 
+Deprecated callables are also excluded, using PEP 702 metadata or Sphinx
+deprecation directives rather than an additional visibility annotation.
+
 filter_module_globals() returns all module names except those hidden by the above.
 Blocked modules are still stripped by the runtime after filtering.
 """
@@ -18,6 +21,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import re
 import sys
 import threading
 import types
@@ -86,20 +90,30 @@ def _is_dunder(name: str) -> bool:
 
 
 def is_hidden_method(func: Any) -> bool:
-    """Check if a method is marked with @hidden.
+    """Check if a callable is explicitly hidden or deprecated.
 
-    Also checks the underlying function for descriptors where @hidden is
-    applied as the inner decorator — e.g. ``@property @hidden def foo``
-    stores the marker on ``property.fget``, not on the property wrapper.
+    Deprecation is declared through PEP 702's ``__deprecated__`` metadata or
+    a Sphinx ``.. deprecated::`` docstring directive. Ordinary mentions of
+    deprecated inputs do not affect visibility. Descriptors are inspected
+    through their underlying functions without invoking them.
     """
     if getattr(func, "_agentdoc_hidden", False) is True:
         return True
+    if isinstance(getattr(func, "__deprecated__", None), str):
+        return True
+    docstring = getattr(func, "__doc__", None)
+    if isinstance(docstring, str) and re.search(
+        r"^\s*\.\. deprecated::(?:\s|$)", docstring, re.MULTILINE
+    ):
+        return True
     # @property @hidden: hidden marker lives on fget, not the property object
     if isinstance(func, property) and func.fget is not None:
-        return getattr(func.fget, "_agentdoc_hidden", False) is True
+        return is_hidden_method(func.fget)
     # @cached_property @hidden: hidden marker lives on func
     if isinstance(func, functools.cached_property):
-        return getattr(func.func, "_agentdoc_hidden", False) is True
+        return is_hidden_method(func.func)
+    if isinstance(func, (classmethod, staticmethod)):
+        return is_hidden_method(func.__func__)
     return False
 
 
@@ -237,7 +251,7 @@ def filter_module_globals(module: types.ModuleType) -> dict[str, Any]:
     ``@hidden``, ``Annotated[T, hidden]``, or ``with hidden:``.
 
     Excludes names added to ``_agentdoc_hidden_names`` (via ``with hidden:``),
-    callables marked ``@hidden``, variables annotated ``Annotated[T, hidden]``,
+    hidden or deprecated callables, variables annotated ``Annotated[T, hidden]``,
     and internal agentdoc/dunder names.
     """
     hidden_names: set[str] = getattr(module, "_agentdoc_hidden_names", set())
@@ -249,7 +263,7 @@ def filter_module_globals(module: types.ModuleType) -> dict[str, Any]:
             continue
         if _is_dunder(k) or k.startswith("_agentdoc_"):
             continue
-        if callable(v) and getattr(v, "_agentdoc_hidden", False) is True:
+        if callable(v) and is_hidden_method(v):
             continue
         if is_hidden_module_variable(module, k):
             continue

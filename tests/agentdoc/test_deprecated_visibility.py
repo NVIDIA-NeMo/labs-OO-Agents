@@ -1,0 +1,143 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Deprecation is a general discovery rule, independent of the Context API."""
+
+import types
+
+import pytest
+from typing_extensions import deprecated
+
+from nooa import Agent, Skill
+from nooa.agentdoc import doc, spec
+from nooa.agentdoc.core import methods
+from nooa.agentdoc.visibility import filter_module_globals, is_hidden_method
+from nooa.unifiedllm import FakeLLMClient
+
+
+class _LegacyTools:
+    def old_sync(self) -> str:
+        """Old entry point.
+
+        .. deprecated:: 1.0
+            Use current instead.
+        """
+        return "old"
+
+    async def old_async(self) -> str:
+        """.. deprecated:: 1.0"""
+        return "async old"
+
+    @classmethod
+    def old_class(cls) -> str:
+        """.. deprecated:: 1.0"""
+        return "class old"
+
+    @staticmethod
+    def old_static() -> str:
+        """.. deprecated:: 1.0"""
+        return "static old"
+
+    @deprecated("Use current instead")
+    def old_marked(self) -> str:
+        return "marked old"
+
+    def current(self) -> str:
+        """Handle deprecated input formats using the current API."""
+        return "current"
+
+
+@pytest.mark.parametrize("base", [object, Skill, Agent])
+def test_deprecated_methods_hidden_for_any_class(base):
+    if base is Agent:
+
+        class Tools(_LegacyTools, Agent, llm=FakeLLMClient()):
+            pass
+    else:
+
+        class Tools(_LegacyTools, base):
+            pass
+
+    for obj in (Tools, Tools()):
+        for text in (doc(obj), methods(obj)):
+            for name in ("old_sync", "old_async", "old_class", "old_static", "old_marked"):
+                assert f"{name}(" not in text
+            assert "current(" in text
+
+
+@pytest.mark.parametrize("name", ["old_sync", "old_async", "old_class", "old_static", "old_marked"])
+def test_shared_visibility_recognizes_deprecation(name):
+    assert is_hidden_method(getattr(_LegacyTools, name))
+    assert is_hidden_method(vars(_LegacyTools)[name])
+
+
+async def test_deprecated_methods_remain_callable():
+    tools = _LegacyTools()
+    assert tools.old_sync() == "old"
+    assert await tools.old_async() == "async old"
+    assert tools.old_class() == "class old"
+    assert tools.old_static() == "static old"
+    with pytest.warns(DeprecationWarning, match="Use current instead"):
+        assert tools.old_marked() == "marked old"
+
+
+def test_deprecated_override_does_not_expose_parent_method():
+    class Parent:
+        def action(self) -> str:
+            return "parent"
+
+    class Child(Parent):
+        def action(self) -> str:
+            """.. deprecated:: 1.0"""
+            return "child"
+
+    assert "action(" not in doc(Child)
+    assert "action(" not in doc(Child())
+    spec(Child, "action", hidden=False)
+    assert "action(" not in doc(Child)
+
+
+def test_current_override_of_deprecated_method_is_visible():
+    class CurrentTools(_LegacyTools):
+        def old_sync(self) -> str:
+            """Current implementation."""
+            return "current"
+
+    assert "old_sync(" in doc(CurrentTools)
+
+
+def test_deprecated_module_functions_filtered_without_changing_module():
+    module = types.ModuleType("legacy_tools")
+    exec(
+        '''
+def old():
+    """.. deprecated:: 1.0"""
+    return "old"
+
+def current():
+    """Supports deprecated inputs."""
+    return "current"
+''',
+        module.__dict__,
+    )
+    module.marked = deprecated("Use current", category=None)(lambda: "marked")
+    visible = filter_module_globals(module)
+    assert "old" not in visible
+    assert "marked" not in visible
+    assert "current" in visible
+    assert module.old() == "old"
+    assert module.marked() == "marked"
+
+
+@pytest.mark.parametrize("descriptor", [classmethod, staticmethod])
+@pytest.mark.parametrize("outer", [False, True])
+def test_pep702_metadata_on_either_side_of_descriptor(descriptor, outer):
+    def old(*args) -> str:
+        return "old"
+
+    marker = deprecated("", category=None)
+    wrapped = marker(descriptor(old)) if outer else descriptor(marker(old))
+    tools = type("Tools", (), {"old": wrapped})
+    assert is_hidden_method(wrapped)
+    assert "old(" not in doc(tools)
+    assert "old(" not in doc(tools())
+    assert tools.old() == "old"
