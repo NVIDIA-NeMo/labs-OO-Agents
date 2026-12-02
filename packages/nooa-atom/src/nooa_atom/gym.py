@@ -4,7 +4,7 @@
 
 Gym constructs one ``AtomHarness`` per rollout with the rollout's model client as ``llm`` and
 awaits :meth:`AtomHarness.solve` with the task text. The harness runs one Atom session the way
-the TUI does: a ``SessionRegistry`` creates the root session with the configured turn method
+an interactive host does: a ``SessionRegistry`` creates the root session with the configured turn method
 (``handle_batch`` by default: one agent works the task unattended; ``handle_orchestrate`` lets the
 root delegate to child agents), the task is the first prompt, and the session's ``Done`` outcome
 carries the :class:`TaskResult`.
@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any
 
 from nooa import Agent
 from nooa.agentdoc import hidden
+from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
 from nooa_atom.agent.factory import create_session_agent
@@ -73,6 +75,8 @@ class AtomHarness(Agent):
         experimental_reflection_min_turns: int = 50,
         experimental_reflection_min_seconds: float = 3600.0,
         session_name: str | None = None,
+        reflection: bool | None = None,
+        render_config: RenderConfig | Mapping[str, Any] | None = None,
         **extra: Any,
     ) -> None:
         if turn_method not in TURN_METHODS:
@@ -134,6 +138,10 @@ class AtomHarness(Agent):
             turn_method=self.turn_method,
             sessions_dir=self.sessions_dir,
             name=session_name,
+            # Reflection is off headless; True turns it on for an A/B arm.
+            reflection=reflection,
+            # The agent's RenderConfig, e.g. {"live_context": {"kind": "off"}}.
+            render_config=render_config,
             experimental_reflection_min_turns=experimental_reflection_min_turns,
             experimental_reflection_min_seconds=experimental_reflection_min_seconds,
             **config,

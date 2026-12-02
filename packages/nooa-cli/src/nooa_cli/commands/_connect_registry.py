@@ -30,7 +30,7 @@ def entries(extra_path=None):
         paths = [p for p in paths if p.resolve() != extra_path.resolve()] + [extra_path]
     resolved = {}
     for path in paths:
-        with Path(path).open() as source:
+        with Path(path).open(encoding="utf-8") as source:
             data = yaml.safe_load(source) or {}
         if isinstance(data, dict) and data.get("models") is None:
             data["models"] = {}
@@ -78,9 +78,9 @@ def shadowing_source(alias, path, *, extra_priority=False):
     reads it after ``path``, so its definition would win. Returns that file's
     path as a string, or None if the saved alias would be the one in effect.
 
-    Set ``extra_priority`` when ``path`` is a ``--working-dir``/``-w`` target.
-    Such a file is read last (highest priority) by ``entries()`` and by a later
-    ``nooa tui -w`` on the same directory, so nothing overrides it. Any other
+    Set ``extra_priority`` when ``path`` is a ``--working-dir``/``-w`` target:
+    for this check, the save target ranks above every other layer, so nothing
+    shadows it. Any other
     ``--output`` path that NOOA does not load by default is treated as
     overridden by any existing definition elsewhere.
     """
