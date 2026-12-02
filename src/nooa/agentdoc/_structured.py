@@ -273,8 +273,14 @@ def _unavailable(exc: BaseException) -> str:
         text = str(exc).strip()
     except Exception:  # noqa: BLE001 - a broken __str__ must not undo the recovery
         return f"<unavailable: {kind}>"
-    message = text.splitlines()[0] if text else ""
-    return f"<unavailable: {kind}: {message}>" if message else f"<unavailable: {kind}>"
+    if not text:
+        return f"<unavailable: {kind}>"
+    # The whole message (it may say how to install the dependency), bounded by
+    # the shared snapshot cut, on one line so the member stays one entry.
+    from nooa.snapshot import cut, render_output  # noqa: PLC0415
+
+    message = " ".join(render_output(cut(text, head=300, tail=100)).split())
+    return f"<unavailable: {kind}: {message}>"
 
 
 def extract_module_info(obj: Any) -> ModuleInfo:

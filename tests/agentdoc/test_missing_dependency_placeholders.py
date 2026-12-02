@@ -101,3 +101,17 @@ def test_module_typed_member_that_fails_shows_its_marker():
     out = doc(module)
 
     assert "nx = <unavailable: ImportError: No module named 'networkx'>" in out
+
+
+def test_multiline_error_keeps_its_install_hint():
+    module = _module_with_placeholder()
+    module.Image = _MissingDependency(
+        ModuleNotFoundError("No module named 'PIL'\nInstall it with: pip install pillow")
+    )
+
+    out = doc(module)
+
+    assert (
+        "Image = <unavailable: ModuleNotFoundError: No module named 'PIL' "
+        "Install it with: pip install pillow>" in out
+    )
