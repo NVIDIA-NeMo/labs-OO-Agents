@@ -374,13 +374,34 @@ class TestAgentSnapshotRestore:
         )
         agent = _Holder()
         with caplog.at_level(logging.WARNING, logger="nooa.storage.snapshot"):
-            snap.restore(agent)
+            skipped = snap.restore(agent)
+        assert set(skipped) == {"context:note"}
+        assert "DeserializationError" in skipped["context:note"]
+        assert "never imports" in skipped["context:note"]
         assert agent.value == 4
         assert agent.context_manager["plain"] == "kept"
         assert "note" not in agent.context_manager
         assert any("context block 'note'" in r.getMessage() for r in caplog.records)
         assert not marker.exists()
         assert "user_ctx_pkg" not in sys.modules
+
+    def test_skipped_context_and_attribute_with_same_name_are_both_reported(self) -> None:
+        snap = AgentSnapshot(
+            context=[
+                StaticContextBlock(
+                    key="value", value=_envelope("dataclass", "subprocess.Popen", {})
+                )
+            ],
+            attributes={"value": _envelope("pydantic", "subprocess.Popen", {})},
+            type_allowlist={"subprocess.Popen"},
+        )
+        agent = _Holder()
+        skipped = snap.restore(agent)
+        assert set(skipped) == {"context:value", "value"}
+        assert "is not a dataclass" in skipped["context:value"]
+        assert "is not a Pydantic model" in skipped["value"]
+        assert agent.value == 0
+        assert "value" not in agent.context_manager
 
 
 class TestTrustedRoundTripsStillWork:

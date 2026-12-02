@@ -151,7 +151,8 @@ class AgentSnapshot(BaseModel):
         hosts do not call it again.
 
         Returns:
-            The skipped attributes: name mapped to a short reason
+            Skipped attributes (keyed by name) and static context blocks
+            (keyed by ``"context:<key>"``), mapped to a short reason
             (``"<ExceptionType>: <message>"``). Empty when everything restored.
 
         Raises:
@@ -162,6 +163,7 @@ class AgentSnapshot(BaseModel):
                 f"Snapshot version mismatch: expected {SNAPSHOT_VERSION}, got {self.version}"
             )
 
+        skipped: dict[str, str] = {}
         for block in self.context:
             # ``from_agent`` skips protected (framework) keys, so snapshots
             # produced by this codebase never carry them and the
@@ -189,6 +191,7 @@ class AgentSnapshot(BaseModel):
                         exc,
                         exc_info=True,
                     )
+                    skipped[f"context:{block.key}"] = f"{type(exc).__name__}: {exc}"
                     continue
                 if is_protected:
                     agent.context_manager.set_static_protected(block.key, value)
@@ -198,7 +201,6 @@ class AgentSnapshot(BaseModel):
         if self.disabled_context:
             agent.context_manager.disable(*self.disabled_context)
 
-        skipped: dict[str, str] = {}
         for attr_name, attr_value in self.attributes.items():
             try:
                 value = deserialize(attr_value, self.type_allowlist)

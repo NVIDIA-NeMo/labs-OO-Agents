@@ -6,6 +6,10 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Snapshot restore's skipped-state report now includes non-restorable static
+  context blocks under `context:<key>`, alongside skipped attributes under their
+  names. Both still warn and allow the remaining state to restore.
+
 - A `BashSession` dropped without `close()` now reliably ends its bash when it
   is garbage collected or the interpreter exits, honouring
   `keep_background_on_close` (now also a settable property). One internal
