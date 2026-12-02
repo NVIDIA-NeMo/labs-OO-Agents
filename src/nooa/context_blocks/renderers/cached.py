@@ -106,7 +106,7 @@ class CachedBlockFormatter(BlockFormatter):
 
     def format_description(self) -> str:
         expr_note = (
-            "Blocks produced by `self.context.set_dynamic()` carry an "
+            "Blocks produced by `self.context.set(key, expr=...)` carry an "
             '`expr="..."` attribute whose value is the Python expression '
             "re-evaluated each turn.\n"
         )
@@ -193,7 +193,7 @@ def _snapshot_message(
 
 
 def _is_expression_block(block: ResolvedBlock) -> bool:
-    """An expression-backed block (``Context(expr=...)`` / ``set_dynamic``), re-evaluated every turn.
+    """An expression-backed block (``Context(expr=...)``), re-evaluated every turn.
 
     ``source_dynamic`` is the flag the context builder sets only for those;
     fixed values carry an ``expr`` too (``self.context["key"]``, how to read them

@@ -55,7 +55,7 @@ class TestRenderContextBasic:
         assert "</persona>" in system_content
 
     def test_render_system_block_with_metadata(self):
-        """render_context() includes ``expr=`` only for set_dynamic-sourced blocks."""
+        """render_context() includes ``expr=`` only for expression-backed context blocks."""
         blocks = [
             ResolvedBlock(
                 key="notes",
@@ -296,7 +296,7 @@ class TestFormatMessageContent:
     """Tests for format_message_content() — wraps message blocks with metadata."""
 
     def test_xml_with_expr(self):
-        """``expr=`` is only rendered for source_dynamic blocks (set_dynamic).
+        """``expr=`` is only rendered for source_dynamic expression blocks.
 
         USER-role events wrap in ``<sys>``; assistant events pass through bare.
         """

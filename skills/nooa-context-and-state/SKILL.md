@@ -167,13 +167,15 @@ See `examples/advanced/memory.py` and `examples/quickstart/12_memory.py`.
 
 - Context blocks and events are **per-instance**. Subagents start empty — pass data explicitly (constructor args, shared dataclasses).
 - Expression blocks are evaluated every turn — keep them cheap and bounded (a huge `self.render_everything()` bloats every prompt).
-- `self.context["k"] = None` suppresses a block from prompt rendering. Use
-  `del self.context["k"]` / `.pop("k")` to remove a user block entirely.
+- `self.context["k"] = None` suppresses a block from prompt rendering and
+  removes a user block's definition. Restore it by assigning the original
+  value or expression, including its prefix setting. `del self.context["k"]`
+  / `.pop("k")` removes a user block without leaving it suppressed.
 - A bare `self.context["k"] = value` is fixed content in the volatile suffix.
   Use `Context(value, prefix=True)` for stable, cache-friendly content.
-- `set_static()`, `set_dynamic()`, and `DynamicContext` are legacy APIs. They
-  still work, but the unified `Context(value=...|expr=..., prefix=...)` API is
-  the current interface.
+- The deprecated ContextApi helpers have been removed. Use
+  `self.context.set(key, expr=...)` or assign `Context(value=...|expr=..., prefix=...)`.
+  `DynamicContext` remains accepted for compatibility; prefer `Context(expr=...)`.
 
 ## Related skills
 

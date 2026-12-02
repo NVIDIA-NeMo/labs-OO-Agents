@@ -47,7 +47,7 @@ def _dynamic(key: str, content: str) -> ResolvedBlock:
 
 
 def _expression(key: str, content: str) -> ResolvedBlock:
-    """A ``set_dynamic`` / ``Context(expr=...)`` block: re-evaluated every turn."""
+    """A ``Context(expr=...)`` block: re-evaluated every turn."""
     return ResolvedBlock(
         key=key,
         content=content,

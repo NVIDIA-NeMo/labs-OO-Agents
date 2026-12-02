@@ -6,6 +6,11 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Removed the deprecated `ContextApi.set_dynamic()`, `set_static()`, `disable()`,
+  and `enable()` helpers. Use `context.set(key, expr=...)`,
+  `context[key] = Context(value, prefix=True)`, or `context[key] = None`.
+  Restore suppressed blocks by assigning their original value or expression
+  and prefix setting explicitly. Internal `ContextManager` methods remain available.
 - `import nooa` no longer redirects faulthandler: when the host already enabled
   it (e.g. to a log file), `install_debug_handler()` leaves it alone, so a
   crash dump still goes to the host's file.
@@ -40,7 +45,7 @@ to follow semantic versioning.
   `usage.completion_tokens_details.reasoning_tokens`, and a zero `cost_usd`
   is left out.
 - **Behaviour change:** the live `<context>` (state, todo status, context usage,
-  `set_dynamic` blocks) is now **appended to the history at least every 5 turns**
+  expression-backed context blocks) is now **appended to the history at least every 5 turns**
   (exactly every 5 when nothing is archived) instead of being regenerated on
   every request. `RenderConfig(live_context=...)` takes one of
   three policy classes: `AppendedLiveContext(every_n_turns=5)` (`kind: append`,

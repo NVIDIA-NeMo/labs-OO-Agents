@@ -53,7 +53,7 @@ class TestContextManager:
         assert agent.context_manager["notes"] == "My notes"
 
     def test_set_dynamic_value(self):
-        """self.context.set_dynamic() stores a dynamic block."""
+        """ContextManager.set_dynamic() stores an expression block."""
         fake_llm = FakeLLMClient()
 
         class TestAgent(Agent, llm=fake_llm):
@@ -104,7 +104,7 @@ class TestContextManager:
         agent.context_manager["key"] = None
         assert agent.context_manager.is_disabled("key") is True
 
-    def test_context_api_can_disable_and_enable_protected_blocks(self):
+    def test_context_api_can_suppress_and_restore_protected_blocks(self):
         """The public API can suppress default framework blocks by key."""
         fake_llm = FakeLLMClient()
 
@@ -112,14 +112,20 @@ class TestContextManager:
             pass
 
         agent = TestAgent()
-        agent.context.disable("system_prompt", "self", "state")
+        for key in ("system_prompt", "self", "state"):
+            agent.context[key] = None
         assert agent.context.disabled() == {"system_prompt", "self", "state"}
         assert agent.context.is_enabled("self") is False
         assert "self" in agent.context_manager.protected_keys
 
-        agent.context.enable("self")
+        from nooa import Context
+
+        agent.context["self"] = Context(expr="doc(type(self))", prefix=True)
         assert agent.context.disabled() == {"system_prompt", "state"}
         assert agent.context.is_enabled("self") is True
+        assert "self" in agent.context_manager.protected_keys
+        assert agent.context_manager.is_static("self") is True
+        assert agent.context_manager._blocks["self"].expr == "doc(type(self))"
 
     def test_init_context_none_disables_protected_blocks(self):
         """context={key: None} suppresses protected framework blocks instead of erroring."""
@@ -142,7 +148,8 @@ class TestContextManager:
             pass
 
         agent = TestAgent()
-        agent.context.disable("self", "strategy_prompt")
+        for key in ("self", "strategy_prompt"):
+            agent.context[key] = None
         snapshot = AgentSnapshot.from_agent(agent)
 
         restored = TestAgent()

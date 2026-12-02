@@ -130,15 +130,7 @@ class Context:
 - `expr` is validated at creation time (must be compilable Python)
 - `prefix=False` is the default (volatile suffix)
 
-## Legacy API (deprecated)
+## Legacy expression marker
 
-These still work but emit `DeprecationWarning`:
-
-| Old | Replacement |
-|-----|-------------|
-| `self.context.set_static("k", "v")` | `self.context["k"] = Context("v", prefix=True)` |
-| `self.context.set_static("k", expr="e")` | `self.context["k"] = Context(expr="e", prefix=True)` |
-| `self.context.set_dynamic("k", "e")` | `self.context["k"] = Context(expr="e")` |
-| `self.context.disable("k")` | `self.context["k"] = None` |
-| `self.context.enable("k")` | `self.context["k"] = Context(expr="<original_expr>", prefix=True)` |
-| `DynamicContext("expr")` | `Context(expr="expr")` |
+`DynamicContext("expr")` remains accepted for compatibility. Prefer
+`Context(expr="expr")` for new code; `Context` also controls prefix placement.

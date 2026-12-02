@@ -14,8 +14,6 @@ from typing import TYPE_CHECKING, Any
 from nooa.runtime.context_manager import ContextManager
 from nooa.skill import Skill
 
-_MISSING = object()
-
 if TYPE_CHECKING:
     from nooa.agent import Agent
 
@@ -34,7 +32,7 @@ class ContextApi(Skill):
         self.context["status"] = f"Processed {n} items"
 
     Dynamic blocks (re-evaluated each turn):
-        self.context.set_dynamic("status", "f'Items: {len(self.results)}'")
+        self.context.set("status", expr="f'Items: {len(self.results)}'")
 
     Read / check / remove:
         value = self.context["notes"]          # raises KeyError if missing
@@ -48,7 +46,7 @@ class ContextApi(Skill):
         self.context["plan"] = "Step 1: collect, Step 2: summarise"
 
         # Dynamic status updated every turn
-        self.context.set_dynamic("progress", "f'{self.done}/{self.total} done'")
+        self.context.set("progress", expr="f'{self.done}/{self.total} done'")
 
         # Clean up when done
         del self.context["plan"]
@@ -71,61 +69,6 @@ class ContextApi(Skill):
         """
         self._context[key] = value
 
-    def set_dynamic(self, key: str, expr: str | None = None, *, value: Any = _MISSING) -> None:
-        """Set a dynamic context block (placed in the volatile suffix).
-
-        .. deprecated::
-            Use ``self.context["key"] = Context(expr="...")`` or
-            ``self.context["key"] = "value"`` instead.
-
-        Args:
-            key: Block key.
-            expr: Python expression to evaluate each turn.
-            value: Plain value to store in the dynamic partition (keyword-only).
-        """
-        import warnings
-
-        warnings.warn(
-            "set_dynamic() is deprecated. Use self.context[key] = Context(expr=...) "
-            "or self.context[key] = 'value' instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        if value is not _MISSING:
-            self._context.set_dynamic(key, value=value)
-        else:
-            self._context.set_dynamic(key, expr)
-
-    def set_static(self, key: str, value: Any = _MISSING, *, expr: str | None = None) -> None:
-        """Set a static context block (placed in the cacheable prefix).
-
-        .. deprecated::
-            Use ``self.context["key"] = Context("value", prefix=True)`` or
-            ``self.context["key"] = Context(expr="...", prefix=True)`` instead.
-
-        Args:
-            key: Block key.
-            value: Plain value to store in the static partition.
-            expr: Python expression to evaluate each turn (keyword-only,
-                mutually exclusive with ``value``).
-        """
-        import warnings
-
-        warnings.warn(
-            "set_static() is deprecated. Use self.context[key] = Context(value, prefix=True) "
-            "or Context(expr=..., prefix=True) instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        if expr is not None and value is not _MISSING:
-            raise TypeError("Cannot specify both value and expr=")
-        if expr is not None:
-            self._context.set_static(key, expr=expr)
-        elif value is not _MISSING:
-            self._context.set_static(key, value)
-        else:
-            raise TypeError("set_static() requires either value or expr=")
-
     def __getitem__(self, key: str) -> Any:
         # Protected keys are hidden from iteration (__contains__/keys()/len)
         # but readable by name — the LLM already sees their rendered content
@@ -147,36 +90,6 @@ class ContextApi(Skill):
     def keys(self) -> Set[str]:
         """Return user (non-protected) block keys."""
         return self._context.keys() - self._context.protected_keys
-
-    def disable(self, *keys: str) -> None:
-        """Suppress named blocks from future prompts without deleting them.
-
-        .. deprecated::
-            Use ``self.context["key"] = None`` instead.
-        """
-        import warnings
-
-        warnings.warn(
-            "disable() is deprecated. Use self.context[key] = None instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self._context.disable(*keys)
-
-    def enable(self, *keys: str) -> None:
-        """Re-enable a previously suppressed block.
-
-        .. deprecated::
-            Use ``self.context["key"] = Context(...)`` or ``self.context["key"] = "value"`` instead.
-        """
-        import warnings
-
-        warnings.warn(
-            "enable() is deprecated. Assign a value to re-enable: self.context[key] = Context(...)",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self._context.enable(*keys)
 
     def disabled(self) -> "set[str]":
         """Return the set of block keys currently suppressed from prompts."""

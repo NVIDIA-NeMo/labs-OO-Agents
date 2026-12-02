@@ -42,25 +42,27 @@ def test_setitem_accepts_dynamic_context_value():
     assert "dynamic" in ctx._context
 
 
-def test_set_static_expr_lands_in_static_partition():
+def test_set_expression_prefix_lands_in_static_partition():
     ctx = _ctx()
-    ctx.set_static("live", expr="1 + 1")
+    ctx.set("live", expr="1 + 1", prefix=True)
     # Re-evaluated (DynamicContext marker) yet in the static/cacheable partition.
     assert ctx._context.is_static("live") is True
     assert isinstance(ctx._context._blocks["live"], DynamicContext)
     assert ctx._context._blocks["live"].expr == "1 + 1"
 
 
-def test_set_static_rejects_both_value_and_expr():
+def test_set_rejects_both_value_and_expr():
     ctx = _ctx()
     with pytest.raises(TypeError, match="both"):
-        ctx.set_static("k", "v", expr="1")
+        ctx.set("k", "v", expr="1")
 
 
-def test_set_static_rejects_neither():
+def test_set_without_value_suppresses_block():
     ctx = _ctx()
-    with pytest.raises(TypeError, match="requires"):
-        ctx.set_static("k")
+    ctx["k"] = "value"
+    ctx.set("k")
+    assert "k" not in ctx
+    assert ctx.disabled() == {"k"}
 
 
 # ── getitem ────────────────────────────────────────────────────────────────────
@@ -74,25 +76,27 @@ def test_getitem_raises_for_missing_key():
 
 def test_getitem_dynamic_raises_before_resolve():
     ctx = _ctx()
-    ctx.set_dynamic("dyn", "'hello'")
+    ctx.set("dyn", expr="'hello'")
     with pytest.raises(DynamicNotResolvedError):
         _ = ctx["dyn"]
 
 
 def test_getitem_dynamic_returns_after_resolve():
     ctx = _ctx()
-    ctx.set_dynamic("dyn", "'hello'")
+    ctx.set("dyn", expr="'hello'")
     ctx._context._update_resolved({"dyn": "hello"})
     assert ctx["dyn"] == "hello"
 
 
-# ── set_dynamic ────────────────────────────────────────────────────────────────
+# ── set expressions ────────────────────────────────────────────────────────────────
 
 
-def test_set_dynamic_raises_on_protected_key():
+def test_set_expression_preserves_protected_key():
     ctx = _ctx()
-    with pytest.raises(ProtectedBlockError):
-        ctx.set_dynamic("system_prompt", "'expr'")
+    ctx.set("system_prompt", expr="'expr'", prefix=True)
+    assert "system_prompt" in ctx._context.protected_keys
+    assert ctx._context.is_static("system_prompt") is True
+    assert ctx._context._blocks["system_prompt"].expr == "'expr'"
 
 
 # ── delitem ────────────────────────────────────────────────────────────────────
@@ -203,3 +207,27 @@ def test_pop_raises_for_protected_key():
     ctx._context.protected_keys.add("guarded")
     with pytest.raises(ProtectedBlockError):
         ctx.pop("guarded")
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("expression", [False, True])
+def test_suppress_and_restore_block(prefix, expression):
+    ctx = _ctx()
+    kwargs = {"expr": "'live'"} if expression else {"value": "fixed"}
+    ctx.set("notes", prefix=prefix, **kwargs)
+    if expression:
+        ctx._context._update_resolved({"notes": "old cached content"})
+    ctx["notes"] = None
+    assert "notes" not in ctx._context
+    assert "notes" not in ctx._context._dynamic_cache
+    assert ctx.disabled() == {"notes"}
+
+    ctx.set("notes", prefix=prefix, **kwargs)
+    assert ctx.is_enabled("notes")
+    assert ctx._context.is_static("notes") is prefix
+    if expression:
+        with pytest.raises(DynamicNotResolvedError):
+            _ = ctx["notes"]
+        assert ctx._context._blocks["notes"].expr == "'live'"
+    else:
+        assert ctx["notes"] == "fixed"

@@ -29,8 +29,8 @@ class DynamicContext(BaseModel):
     at each LLM turn. The expression is validated at creation time.
 
     Usage:
-        self.context.set_dynamic("status", "self.format_status()")
-        self.context.set_dynamic("progress", "self.todo.show_active()")
+        self.context.set("status", expr="self.format_status()")
+        self.context.set("progress", expr="self.todo.show_active()")
 
     The expression must be valid Python (compilable as an eval expression).
     """
@@ -170,7 +170,7 @@ class BlockMetadata(BaseModel):
     )
     source_dynamic: bool = Field(
         default=False,
-        description="Whether this block came from self.context.set_dynamic(). "
+        description="Whether this block came from a context expression. "
         "Only these blocks render their ``expr`` attribute — static blocks, "
         "framework blocks, strategy overrides, and events suppress it.",
     )

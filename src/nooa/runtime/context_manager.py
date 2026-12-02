@@ -7,7 +7,7 @@ what information appears in the system prompt.
 
 Usage:
     self.context["notes"] = "Here are my notes..."              # static
-    self.context.set_dynamic("status", "self.format_status()")  # dynamic
+    self.context.set("status", expr="self.format_status()")  # dynamic
     value = self.context["notes"]                                # read
     del self.context["notes"]                                    # remove
     "notes" in self.context                                      # check
@@ -41,7 +41,7 @@ class ContextManager:
 
     Protected blocks (system_prompt, self, state) are registered via
     set_protected() / set_dynamic_protected() and cannot be overwritten
-    by the LLM-facing API (set / set_dynamic / __setitem__ / __delitem__).
+    by bare-value assignment or deletion through the LLM-facing API.
     """
 
     def __init__(self) -> None:
@@ -164,7 +164,7 @@ class ContextManager:
         elif _SENTINEL is not value:
             if isinstance(value, DynamicContext):
                 raise TypeError(
-                    f"Use self.context.set_static({key!r}, expr={value.expr!r}) "
+                    f"Use self.context[{key!r}] = Context(expr={value.expr!r}, prefix=True) "
                     f"instead of passing a DynamicContext as value"
                 )
             self._blocks[key] = value

@@ -162,8 +162,7 @@ class BlockFormatter(ABC):
 def _xml_system_block(block: ResolvedBlock) -> str:
     """Wrap a system block's content in an XML tag.
 
-    ``expr=`` is only emitted for blocks produced by
-    :meth:`ContextApi.set_dynamic` — static blocks, framework blocks, and
+    ``expr=`` is only emitted for expression-backed context blocks; fixed blocks and
     strategy overrides render without the attribute so the prompt doesn't
     leak internal accessor syntax the LLM can't use.
     """
@@ -459,7 +458,7 @@ class XMLBlockFormatter(BlockFormatter):
     def format_description(self) -> str:
         return (
             "Your prompt is organized in XML context blocks: `<name>CONTENT</name>`.\n"
-            "Blocks produced by `self.context.set_dynamic()` carry an "
+            "Blocks produced by `self.context.set(key, expr=...)` carry an "
             '`expr="..."` attribute whose value is the Python expression '
             "re-evaluated each turn.\n"
             'Event history: system entries in `<sys tag="N">`; '
@@ -493,7 +492,7 @@ class MarkdownBlockFormatter(BlockFormatter):
         return (
             "Your prompt is organized in context blocks with markdown headers: "
             "`# Block Name`.\n"
-            "Blocks produced by `self.context.set_dynamic()` carry an inline "
+            "Blocks produced by `self.context.set(key, expr=...)` carry an inline "
             '`{"expr": "..."}` annotation whose value is the Python expression '
             "re-evaluated each turn."
         )

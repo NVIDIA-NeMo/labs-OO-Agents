@@ -106,7 +106,7 @@ class TestCachedBlockFormatterPartition:
 class TestCachedRendererEndToEndOpenAI:
     def test_static_becomes_system_message(self):
         # Non-dynamic-source block: ``expr=`` is suppressed even if provided
-        # in metadata. Only ``self.context.set_dynamic()`` blocks render it.
+        # in metadata. Only expression-backed context blocks render it.
         result = render_context(
             [_static_block("sys", "You are X.", expr="self._system_prompt()")],
             block_formatter=_dynamic_formatter(),
