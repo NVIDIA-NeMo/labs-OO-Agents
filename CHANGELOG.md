@@ -6,6 +6,9 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `import nooa` no longer redirects faulthandler: when the host already enabled
+  it (e.g. to a log file), `install_debug_handler()` leaves it alone, so a
+  crash dump still goes to the host's file.
 - Text skills (`TextSkill(path=...)`) now have a `files: list[SkillFile]`
   manifest and a skill-local `ShellTools` that starts in the skill root. The
   `read_file()` / `run_script()` helpers are removed; use `skill.shell.read()` /
