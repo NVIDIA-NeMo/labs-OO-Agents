@@ -32,6 +32,13 @@ def __getattr__(name: str) -> Any:
         if namespace is None:
             continue
         value = namespace.globals.get(name)
-        if getattr(value, "__module__", None) == __name__ and isinstance(value, type):
+        # Inspect the actual type, not a value's spoofable __class__, and never
+        # invoke hooks on live namespace values during snapshot class lookup.
+        if not issubclass(type(value), type):
+            continue
+        # Call type's implementation directly: even getattr_static can consult
+        # a custom metaclass's __dict__ through its __getattribute__ hook.
+        module = type.__getattribute__(value, "__dict__").get("__module__")
+        if type(module) is str and module == __name__:
             return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
