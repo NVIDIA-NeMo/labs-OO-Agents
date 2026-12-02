@@ -19,6 +19,7 @@ from pydantic import Field
 
 from nooa.context_blocks import EventBase
 from nooa.context_blocks.roles import Role
+from nooa.runtime.call_stop import request_stop, withdraw_stop
 
 logger = logging.getLogger(__name__)
 
@@ -290,18 +291,19 @@ class TurnLoop:
         if not self._agent.queue_manager.ready():
             return
         self._cancel_by, self._soft = by, True
-        # Cancel the task that runs the turn method's loop (the agent may run it
-        # in a task of its own): the strategy sees the request right after this
-        # event, before it starts the model call, and the cancel unwinds to the
-        # turn task like a hard cancel.
-        current = asyncio.current_task()
-        (current if current is not None else turn).cancel()
+        # The strategy checks its call right after this event and raises
+        # CancelledError before the model call starts; it unwinds to the turn
+        # task like a hard cancel. (Cancelling the turn task here would land
+        # too late: the agent runs the method in a task of its own.)
+        request_stop(event.generation_id)
 
     async def cancel(self, *, by: str = "user") -> bool:
         if self._settled.is_set():
             return False
         self._cancel_by = by
         self._soft = False  # a hard cancel wins over a soft return
+        if self._turn_generation is not None:
+            withdraw_stop(self._turn_generation)
         turn = self._turn or self._maintenance
         if turn is not None and not turn.done():
             turn.cancel()

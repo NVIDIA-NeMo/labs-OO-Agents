@@ -54,6 +54,7 @@ from nooa.events import (
     SystemPrompt,
 )
 from nooa.llm_types import LLMUsage
+from nooa.runtime.call_stop import withdraw_stop
 from nooa.runtime.cell_deadline import run_with_deadline
 from nooa.runtime.context_vars import (
     _current_event_format_var,
@@ -2035,6 +2036,7 @@ class ActorRuntime:
         finally:
             # Pop generation_id from stack using copy-on-write semantics
             _pop_generation_id()
+            withdraw_stop(generation_id)  # a request the call never reached
 
             # Flush harness metrics BEFORE after_generation ends the span —
             # otherwise get_current_span() no longer returns the generation
@@ -2904,6 +2906,7 @@ class ActorRuntime:
 
             # Pop generation_id from stack using copy-on-write semantics
             _pop_generation_id()
+            withdraw_stop(generation_id)  # a request the call never reached
 
             # Flush harness metrics BEFORE after_generation ends the span —
             # otherwise get_current_span() no longer returns the generation

@@ -190,3 +190,25 @@ async def test_a_hard_cancel_wins_over_a_request():
         assert not _soft(agent)
     finally:
         await agent.turns.stop()
+
+
+async def test_a_stop_request_on_any_call_ends_it_after_the_running_cell():
+    """``call_stop.request_stop`` works on a plain method call, with no turn loop."""
+    from nooa.runtime.call_stop import request_stop
+
+    llm = FakeLLMClient([_cell(BLOCKING), _done("never")])
+    agent = Coder(llm=llm)
+    generations: list[str] = []
+    agent.event_manager.on(
+        "BeforeTurn",
+        lambda e: generations.append(e.generation_id) if not e.parent_generation_id else None,
+    )
+    task = asyncio.ensure_future(agent.inner())
+    await asyncio.wait_for(CELL_STARTED.wait(), TIMEOUT)
+    request_stop(generations[0])
+    CELL_BLOCKER.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, TIMEOUT)
+    assert llm.call_count == 1
+    outputs = [e for e in agent.event_manager.values() if isinstance(e, PythonOutput)]
+    assert any("cell released" in (o.stdout or "") for o in outputs)
