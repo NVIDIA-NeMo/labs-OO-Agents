@@ -1655,6 +1655,11 @@ def _extract_methods(obj: type) -> list[CallableInfo]:
             value = raw
             if isinstance(raw, (classmethod, staticmethod)):
                 value = raw.__func__
+            elif isinstance(raw, types.ClassMethodDescriptorType):
+                # Bind the compiled class method to its class so the signature
+                # drops the implicit ``type`` argument (as for Python classmethods).
+                with contextlib.suppress(Exception):
+                    value = raw.__get__(None, klass)
             compiled = False
             if not inspect.isfunction(value) and not inspect.ismethod(value):
                 # Compiled methods (builtin methods, method descriptors, Boost.Python
@@ -1683,7 +1688,9 @@ def _extract_methods(obj: type) -> list[CallableInfo]:
                 continue
             seen_names.add(name)
             info = extract_callable_info(value)
-            if isinstance(raw, classmethod):
+            # Compiled class methods (datetime.date.fromtimestamp) are
+            # classmethod_descriptor objects, not classmethod instances.
+            if isinstance(raw, (classmethod, types.ClassMethodDescriptorType)):
                 info = dataclasses.replace(info, is_classmethod=True)
             if compiled:
                 # Show compiled methods under their attribute name: Boost.Python

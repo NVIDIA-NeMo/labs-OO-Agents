@@ -197,3 +197,20 @@ def test_python_subclass_of_a_c_type_lists_only_its_own_methods():
     text = doc(Ordered)
     assert "def mine(self)" in text
     assert "setdefault" not in text and "fromkeys" not in text
+
+
+def test_compiled_class_method_renders_as_classmethod_without_type_argument():
+    """Compiled class methods are classmethod_descriptor objects (not classmethod).
+
+    doc(datetime.date) once showed ``def fromtimestamp(type, timestamp)`` with no
+    ``@classmethod``, which suggests passing the class: ``date.fromtimestamp(date, 0)``
+    raises TypeError; the valid call is ``date.fromtimestamp(0)``.
+    """
+    import datetime
+
+    from nooa.agentdoc import doc
+
+    lines = [line.strip() for line in doc(datetime.date).splitlines()]
+    index = lines.index("def fromtimestamp(timestamp):")
+    assert lines[index - 1] == "@classmethod"
+    assert "def fromtimestamp(type, timestamp):" not in lines
