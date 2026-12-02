@@ -83,7 +83,7 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
     from nooa.runtime.context_manager import ContextManager
     from nooa.runtime.event_query import EventQuery
     from nooa.runtime.events import EventsApi
-    from nooa.skill import Skill, TextSkill, get_slash_commands, slash_command
+    from nooa.skill import Skill, SkillFile, TextSkill, get_slash_commands, slash_command
     from nooa.skill_registry import skill_from_module
     from nooa.storage import StorageManager
     from nooa.strategies import (
@@ -162,6 +162,7 @@ _LAZY = {
     "EventQuery": "nooa.runtime.event_query",
     "EventsApi": "nooa.runtime.events",
     "Skill": "nooa.skill",
+    "SkillFile": "nooa.skill",
     "TextSkill": "nooa.skill",
     "get_slash_commands": "nooa.skill",
     "slash_command": "nooa.skill",
@@ -265,6 +266,7 @@ __all__ = [
     # Agent and decorators
     "Agent",
     "Skill",
+    "SkillFile",
     "TextSkill",
     "slash_command",
     "get_slash_commands",

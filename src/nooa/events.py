@@ -464,7 +464,7 @@ class LLMCallStart(EventBase):  # type: ignore[misc]
     ``runtime.generate()``.
 
     Observable via ``event_manager.on("LLMCallStart", fn)`` — fire-and-forget,
-    for telemetry / activity surfacing (e.g. the TUI status line showing
+    for telemetry / activity surfacing (e.g. a host's status line showing
     "waiting on model"). Pairs 1:1 with a later ``LLMCallEnd`` carrying the
     same ``generation_id`` + ``turn_number``.
 
@@ -744,7 +744,10 @@ class ExecutionResult(BaseModel):
     )
     captured_locals: dict[str, Any] = Field(
         default_factory=dict,
-        description="Local variables captured for REPL-style persistence",
+        description=(
+            "Kept for compatibility, always empty from the runtime: in-process cells bind "
+            "into their ExecutionNamespace (read its globals), and a sandbox worker keeps its own"
+        ),
         exclude=True,
     )
     images: list[dict[str, Any]] = Field(
@@ -754,7 +757,10 @@ class ExecutionResult(BaseModel):
     )
     wrapper_line_offset: int = Field(
         default=0,
-        description="Number of wrapper lines before user code (for traceback adjustment)",
+        description=(
+            "Number of wrapper lines before user code (for traceback adjustment); "
+            "sandbox only, 0 in-process"
+        ),
     )
     cancelled: bool = Field(
         default=False,
@@ -777,6 +783,23 @@ class ExecutionResult(BaseModel):
     def has_return(self) -> bool:
         """True if code produced a return value (explicit or implicit)."""
         return self.returned_value is not _NO_RETURN
+
+    @field_serializer("returned_value", when_used="json")
+    def _serialize_returned_value(self, value: Any) -> Any:
+        # The no-return sentinel is a bare object(): dump it as None so a
+        # result without a return value serializes (a job's JobEvent.output).
+        # Any other value goes through _json_safe, so an object JSON cannot
+        # encode (a user class instance) dumps as a bounded pformat string.
+        return None if value is _NO_RETURN else _json_safe(value)
+
+    @field_serializer("error", when_used="json")
+    def _serialize_error(self, value: Exception | None) -> str | None:
+        if value is None:
+            return None
+        # An exception message can hold a lone surrogate (a surrogateescape
+        # filename); escape it as ``\udcff`` so the dump stays valid UTF-8.
+        text = f"{type(value).__name__}: {value}"
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
     def has_method(self, name: str) -> bool:
         """Check if a specific method was defined."""
