@@ -509,6 +509,23 @@ Tokens are kept in `~/.config/nooa/mcp_oauth.json`, readable only by the
 user, so later connections need no sign-in. The `oauth_open_browser` and
 `oauth_manual` server settings are accepted but no longer used.
 
+When the ACP client advertises URL elicitation (`clientCapabilities.elicitation.url`)
+and does not say its browser runs elsewhere (initialize `_meta`
+`{"dev.nooa/browser": "remote"}`), nothing needs pasting: NOOA opens a
+one-off listener on `127.0.0.1:<ephemeral port>/callback`, uses it as that
+sign-in's redirect address, and sends the link as an `elicitation/create`
+with `mode: "url"`. The person accepts and signs in in the browser; the page
+it lands on says "Signed in to NAME. You can close this tab.", NOOA sends
+`elicitation/complete` and an agent message with the outcome. Declining
+cancels the sign-in. This applies to root sessions and to servers without
+`oauth_client_id` or `oauth_redirect_uri` (those keep the pasted sign-in);
+a stored client registration for another redirect address is registered
+again. If the listener cannot bind or the client fails the request, the
+paste instructions are shown as before (`/mcp auth` still works). The
+redirect address is visible in the sign-in link's `redirect_uri` query
+parameter, so a sandbox host router can forward that `127.0.0.1:<port>`
+callback to the sandbox; setting that up is the installer's job, not NOOA's.
+
 Issuer changes remain fail-closed. To intentionally start over, run
 `/mcp forget-auth NAME` (one exact configured name, not a glob), or call
 `await self.skills.mcp.forget_auth("NAME")`. This cancels and drains live

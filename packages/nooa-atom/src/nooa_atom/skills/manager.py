@@ -675,6 +675,11 @@ class SkillManager(Skill):
             return f"{name}: not approved; ask the person to run /mcp approve {name}"
         except MCPSignInRequired as needed:
             self._owner.message(str(needed))
+            if needed.via_url:
+                return (
+                    f"{name}: needs sign-in; the person's client opened a sign-in prompt for "
+                    "it; you get a notice when it connects"
+                )
             return (
                 f"{name}: needs sign-in; the person was sent the link and finishes with "
                 f"/mcp auth {name} <address>; you get a notice when it connects"
