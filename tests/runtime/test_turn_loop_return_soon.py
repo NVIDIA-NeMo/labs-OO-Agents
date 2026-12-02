@@ -212,3 +212,40 @@ async def test_a_stop_request_on_any_call_ends_it_after_the_running_cell():
     assert llm.call_count == 1
     outputs = [e for e in agent.event_manager.values() if isinstance(e, PythonOutput)]
     assert any("cell released" in (o.stdout or "") for o in outputs)
+
+
+async def test_a_request_before_the_first_model_call_waits_for_one_step():
+    llm = FakeLLMClient([_cell("print('first cell ran')"), _done("next turn")])
+    agent = Coder(llm=llm)
+    settled: list = []
+    began: list = []
+    agent.event_manager.on("TurnSettled", settled.append)
+    agent.event_manager.on("TurnBegan", began.append)
+    messages = agent.queue_manager.get_channel("user_messages")
+
+    def early(event):
+        # Subscribed before the turn loop: the request is in place at the
+        # turn's first boundary, before its first model call.
+        if event.turn_number == 1 and not event.parent_generation_id and not began[1:]:
+            assert agent.turns.return_soon() is True
+            messages.put("more")
+
+    agent.event_manager.on("BeforeTurn", early)
+    agent.turns.start()
+    try:
+        messages.put("go")
+        await _until(lambda: len(settled) == 2)
+        assert [s.kind for s in settled] == ["returned_early", "done"]
+        assert llm.call_count == 2  # one model call and its cell, then the early end
+        outputs = [e.stdout for e in agent.event_manager.values() if isinstance(e, PythonOutput)]
+        assert any("first cell ran" in (out or "") for out in outputs)
+        assert began[1].notification == {"user_messages": ["more"]}
+    finally:
+        await agent.turns.stop()
+
+
+async def test_a_stop_request_needs_a_running_call():
+    from nooa.runtime.call_stop import _requests, request_stop
+
+    assert request_stop("no-such-call") is False
+    assert "no-such-call" not in _requests

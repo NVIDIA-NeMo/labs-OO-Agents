@@ -253,8 +253,9 @@ class TurnLoop:
 
         The turn ends right before its top-level call's next model call
         (``BeforeTurn``), so a running cell finishes and its output is
-        recorded; nested method calls run on. It settles as
-        ``returned_early``; queued input then starts the next turn. The
+        recorded; nested method calls run on. A turn makes one model call
+        and runs its cell first: the first boundary does not count. It
+        settles as ``returned_early``; queued input then starts the next turn. The
         request lapses when no input is queued at the boundary (agent code
         took it, or it was withdrawn), and a turn that returns before the
         boundary just settles as usual.
@@ -285,6 +286,11 @@ class TurnLoop:
         # and the summary step publish on their own event managers. (The agent
         # runs the method in its own task, so the turn task cannot tell.)
         if turn is None or event.generation_id != self._turn_generation:
+            return
+        # A turn makes progress first: a request from before its first model
+        # call waits for the next boundary, so a stream of steers cannot give
+        # turns that never call the model.
+        if event.turn_number <= 1:
             return
         by, self._return_by = self._return_by, None
         # Only when a next turn will start: agent code may have taken the input.
