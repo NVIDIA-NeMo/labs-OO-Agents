@@ -65,6 +65,7 @@ from nooa.events import (
     Task,
     TextOnlyReply,
 )
+from nooa.runtime.call_stop import withdraw_stop
 from nooa.runtime.execution_namespace import (
     ExecutionNamespace,
     enter_call_namespace,
@@ -595,6 +596,10 @@ class CodeActSession:
         )
         state = _TurnState()
         try:
+            # A stop request on this call (nooa.runtime.call_stop) takes effect
+            # here: the last cell is recorded and no model call has started.
+            if withdraw_stop(generation_id):
+                raise asyncio.CancelledError(f"stop requested for {call_method_name}")
             yield state
         except Exception as exc:
             if state.exception is None:  # Don't overwrite caller-set value

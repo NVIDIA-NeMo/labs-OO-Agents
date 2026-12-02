@@ -43,8 +43,8 @@ class Receipt(BaseModel):
     """Returned by ``submit()``, ``steer()`` and ``ChildRef.send()``: where an item went and its id.
 
     ``delivered`` is ``queued`` when the item waits on a channel for a
-    turn, ``steered`` when it was handed to the running turn's next model
-    call.
+    turn, ``steered`` when it also asked the running turn to end at its
+    next cell boundary, so the next turn takes it.
     """
 
     session_id: str
@@ -517,14 +517,14 @@ class TurnEndedUpdate(_Update):
     """A turn ended.
 
     ``outcome`` is the outcome as data (``Done``/``Waiting`` fields; for a
-    question: ``question``, ``reason``; for a cancel:
-    ``by``; for an error: ``error``). ``result_type`` is the
+    question: ``question``, ``reason``; for a cancel and for a turn a
+    steer ended early (``steered``, its prompts stay open): ``by``; for an error: ``error``). ``result_type`` is the
     ``module:qualname`` of a pydantic ``Done.result``, so a receiver can
     rebuild it. ``usage`` is this turn's own delta.
     """
 
     kind: Literal["turn_ended"] = "turn_ended"
-    outcome_kind: Literal["done", "need_input", "waiting", "cancelled", "error"]
+    outcome_kind: Literal["done", "need_input", "waiting", "cancelled", "steered", "error"]
     outcome: dict[str, Any] = Field(default_factory=dict)
     result_type: str | None = None
     usage: Usage = Field(default_factory=Usage)

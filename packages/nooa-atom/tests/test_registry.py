@@ -210,14 +210,14 @@ async def test_load_restores_state_and_requeues_unhandled_items(
 
     second = asyncio.ensure_future(root.prompt("second"))
     await asyncio.wait_for(started.wait(), TIMEOUT)
+    started_again, _ = fresh_events()
     await root.steer("STEER-SEEN")
+    block.set()  # the steer ends the turn; the next turn sees it, then its cell blocks
+    await asyncio.wait_for(started_again.wait(), TIMEOUT)
+    assert "STEER-SEEN" in str(models.llms[None].calls[2].messages)
     later = await root.submit("LATER")
     withdrawn = await root.submit("WITHDRAWN")
     assert root.withdraw(withdrawn)
-    started_again, _ = fresh_events()
-    block.set()  # the next model call sees the steer, then the cell blocks again
-    await asyncio.wait_for(started_again.wait(), TIMEOUT)
-    assert "STEER-SEEN" in str(models.llms[None].calls[2].messages)
     await registry.close_all()
     await second
 

@@ -313,9 +313,9 @@ class SessionPort:
     ) -> Receipt:
         """Admit ``item`` on one of a child's channels (loading the child if needed).
 
-        Text on ``user_messages`` steers a running turn (it reads it before
-        its next model call) or, when the child is idle, queues it and starts
-        a turn. A new turn of the child ends its pending question. A Todo
+        Text on ``user_messages`` steers a running turn (the turn ends at its
+        next cell boundary and the child's next turn reads the text) or,
+        when the child is idle, queues it and starts a turn. A new turn of the child ends its pending question. A Todo
         is an ordinary data item: to change a child's task, send the new
         brief as text or a Todo; the child decides how to update its own Todo.
         With ``steer=False`` text is only queued: it waits for a turn of its own.

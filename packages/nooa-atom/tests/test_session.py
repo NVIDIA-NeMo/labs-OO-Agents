@@ -34,6 +34,7 @@ from nooa.context_blocks.roles import Role
 from nooa.events import Notification, PythonOutput, ResultStatus
 from nooa.interactive import Done, NeedInput
 from nooa.llm_types import LLMUsage
+from nooa.runtime.turn_loop import SOFT_RETURN_NOTE
 from nooa.storage.json_snapshot import snapshot_to_json
 
 TIMEOUT = 20
@@ -273,38 +274,50 @@ async def test_idle_cancel_while_waiting_closes_the_prompt_without_an_event(make
     assert await session.cancel() is False
 
 
-async def test_steer_during_a_turn_reaches_the_next_model_call(make_session):
+def _soft_returns(session):
+    return [
+        e for e in session._agent.event_manager.values() if isinstance(e, TurnCancelled) and e.soft
+    ]
+
+
+async def test_steer_ends_the_turn_at_the_next_cell_boundary(make_session):
     started, block = agents.fresh_events()
     session, llm = make_session(cell(agents.BLOCKING_CELL), done("steered"))
+    turns = []
+    session.subscribe(lambda e: turns.append(e) if e.kind == "turn_ended" else None)
     pending = asyncio.ensure_future(session.prompt("write the parser"))
     await asyncio.wait_for(started.wait(), TIMEOUT)
 
     receipt = await session.steer("STEER-focus-on-tests")
-    assert (receipt.channel, receipt.delivered) == ("steer", "steered")
+    assert (receipt.channel, receipt.delivered) == ("user_messages", "steered")
     block.set()
+    # The prompt stays open over the steered turn and resolves with the next one.
     assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="steered")
+    assert await session.outcome(receipt.item_id) == Done(explanation="steered")
 
+    assert [t.outcome_kind for t in turns] == ["steered", "done"]
+    assert turns[0].outcome == {"by": "user"}
+    # The running cell finished and its output was recorded; the turn made no
+    # further model call, and the next turn's notification carries the steer.
+    outputs = [e for e in session._agent.event_manager.values() if isinstance(e, PythonOutput)]
+    assert any("cell released" in (o.stdout or "") for o in outputs)
     assert len(llm.calls) == 2
     assert "STEER-focus-on-tests" not in str(llm.calls[0].messages)
     assert "STEER-focus-on-tests" in str(llm.calls[1].messages)
-    [note] = [e for e in session._agent.event_manager.values() if isinstance(e, Notification)]
-    assert note.value == {"user_messages": ["STEER-focus-on-tests"]}
-    assert session._agent.events[note.tag].value == note.value
-    user_lines = [e.content for e in session.transcript() if e.role == "user"]
-    assert user_lines == ["write the parser", "STEER-focus-on-tests"]
+    [soft] = _soft_returns(session)
+    assert (soft.by, soft.interrupted, soft.note) == ("user", None, SOFT_RETURN_NOTE)
+    assert not [e for e in session._agent.event_manager.values() if isinstance(e, Notification)]
+    entries = [(e.role, e.content) for e in session.transcript() if e.role != "agent"]
+    assert entries == [
+        ("user", "write the parser"),
+        ("user", "STEER-focus-on-tests"),
+        ("note", "Ended early for new input"),
+    ]
+    ended = [raw["outcome_kind"] for _, raw in _rows(session, "TurnEnded")]
+    assert ended == ["steered", "done"]
 
 
-STEER_EVENT = (
-    '<sys tag="{tag}">\n'
-    "Notification(source='New message on user_messages from the user while you were working.', "
-    "description='Sent during this turn. The value has the form of the notification argument "
-    'of handle(); reach it as self.events["N"].value, where N is the tag of this event.\', '
-    "value={{'user_messages': ['STEER-focus-on-tests']}})\n"
-    "</sys>"
-)
-
-
-async def test_a_steer_is_shown_to_the_model_like_a_turn_input(make_session):
+async def test_a_steered_turn_shows_the_model_one_line(make_session):
     started, block = agents.fresh_events()
     session, llm = make_session(cell(agents.BLOCKING_CELL), done("steered"))
     pending = asyncio.ensure_future(session.prompt("write the parser"))
@@ -313,24 +326,80 @@ async def test_a_steer_is_shown_to_the_model_like_a_turn_input(make_session):
     block.set()
     await asyncio.wait_for(pending, TIMEOUT)
 
-    [note] = [e for e in session._agent.event_manager.values() if isinstance(e, Notification)]
-    rendered = [m["content"] for m in llm.calls[1].messages if "STEER-focus-on-tests" in str(m)]
-    assert rendered == [STEER_EVENT.format(tag=note.tag)]
+    [soft] = _soft_returns(session)
+    rendered = [m["content"] for m in llm.calls[1].messages if SOFT_RETURN_NOTE in str(m)]
+    assert rendered == [
+        f'<sys tag="{soft.tag}">\n'
+        f"TurnCancelled(by='user', soft=True, note='{SOFT_RETURN_NOTE}')\n"
+        "</sys>"
+    ]
 
 
-@pytest.mark.parametrize(
-    ("source", "sender"),
-    [
-        ("user", "the user"),
-        ("acp", "the user"),
-        ("parent:reviewer", "your parent agent reviewer"),
-        ("host", "host"),
-    ],
-)
-def test_a_steer_notification_names_its_channel_and_sender(source, sender):
-    assert session_module._steer_source(source) == (
-        f"New message on user_messages from {sender} while you were working."
+async def test_a_steered_turn_shows_no_cancel(make_session):
+    started, block = agents.fresh_events()
+    session, _ = make_session(cell(agents.BLOCKING_CELL), done("steered"))
+    updates = []
+    session.subscribe(updates.append)
+    pending = asyncio.ensure_future(session.prompt("start"))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    await session.steer("STEER")
+    block.set()
+    assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="steered")
+    assert not [u for u in updates if u.kind == "cancelled"]
+
+
+async def test_two_steers_end_the_turn_once(make_session):
+    started, block = agents.fresh_events()
+    session, llm = make_session(cell(agents.BLOCKING_CELL), done("both"))
+    turns = []
+    session.subscribe(lambda e: turns.append(e) if e.kind == "turn_ended" else None)
+    pending = asyncio.ensure_future(session.prompt("start"))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    first = await session.steer("STEER-ONE")
+    second = await session.steer("STEER-TWO")
+    assert (first.delivered, second.delivered) == ("steered", "steered")
+    block.set()
+    assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="both")
+    assert [t.outcome_kind for t in turns] == ["steered", "done"]
+    assert len(_soft_returns(session)) == 1
+    assert len(llm.calls) == 2
+    assert "STEER-ONE" in str(llm.calls[1].messages)
+    assert "STEER-TWO" in str(llm.calls[1].messages)
+
+
+async def test_a_steer_taken_back_before_the_boundary_lets_the_turn_run_on(make_session):
+    started, block = agents.fresh_events()
+    session, llm = make_session(cell(agents.BLOCKING_CELL), done("ran on"))
+    turns = []
+    session.subscribe(lambda e: turns.append(e) if e.kind == "turn_ended" else None)
+    pending = asyncio.ensure_future(session.prompt("start"))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    receipt = await session.steer("NEVER-MIND")
+    assert session.withdraw(receipt) is True
+    block.set()
+    # Nothing is queued at the boundary, so no next turn would start: no early end.
+    assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="ran on")
+    assert [t.outcome_kind for t in turns] == ["done"]
+    assert not _soft_returns(session)
+    assert len(llm.calls) == 2
+
+
+async def test_a_steer_agent_code_takes_lets_the_turn_run_on(make_session):
+    started, block = agents.fresh_events()
+    session, llm = make_session(
+        cell(agents.BLOCKING_CELL + "\ngot = await self.user_messages.get()\nprint('GOT', got)"),
+        done("ran on"),
     )
+    turns = []
+    session.subscribe(lambda e: turns.append(e) if e.kind == "turn_ended" else None)
+    pending = asyncio.ensure_future(session.prompt("start"))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    receipt = await session.steer("TAKEN-BY-CODE")
+    block.set()
+    assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="ran on")
+    assert await session.outcome(receipt.item_id) == Done(explanation="ran on")
+    assert [t.outcome_kind for t in turns] == ["done"]
+    assert "GOT TAKEN-BY-CODE" in str(llm.calls[1].messages)
 
 
 async def test_steer_after_the_last_model_call_becomes_the_next_message(make_session):
@@ -349,15 +418,17 @@ async def test_steer_after_the_last_model_call_becomes_the_next_message(make_ses
     block.set()
     assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="first")
     await until(lambda: len(turns) >= 2)
+    assert await session.outcome(receipt.item_id) == Done(explanation="second")
 
+    assert [t.outcome_kind for t in turns] == ["done", "done"]
+    assert not _soft_returns(session)
     assert len(llm.calls) == 2
     assert "STEER-late" not in str(llm.calls[0].messages)
     assert str(llm.calls[1].messages).count("STEER-late") == 1
-    assert not [e for e in session._agent.event_manager.values() if isinstance(e, Notification)]
     admitted = [
         raw for _, raw in _rows(session, "ItemAdmitted") if raw["item_id"] == receipt.item_id
     ]
-    assert [raw["channel"] for raw in admitted] == ["steer", "user_messages"]
+    assert [raw["channel"] for raw in admitted] == ["user_messages"]
     assert [e.content for e in session.transcript() if e.role == "user"] == ["start", "STEER-late"]
 
 
@@ -368,7 +439,7 @@ async def test_steer_while_idle_is_a_submit(make_session):
     assert session._agent.queue_manager.get_channel("user_messages").qsize() == 1
 
 
-async def test_a_steer_left_by_a_cancel_is_admitted_after_the_cancel(make_session):
+async def test_a_hard_cancel_wins_over_a_steer(make_session):
     started, _block = agents.fresh_events()
     session, llm = make_session(cell(agents.BLOCKING_CELL), done("handled the steer"))
     turns = []
@@ -380,17 +451,34 @@ async def test_a_steer_left_by_a_cancel_is_admitted_after_the_cancel(make_sessio
     assert await asyncio.wait_for(pending, TIMEOUT) == TurnCancelledOutcome(by="user")
     await until(lambda: len(turns) >= 2)
 
-    order = [
-        (event_type, raw.get("channel"))
-        for event_type, raw in _rows(session, "TurnCancelled", "ItemAdmitted")
-        if event_type == "TurnCancelled" or raw["item_id"] == receipt.item_id
-    ]
-    assert order == [
-        ("ItemAdmitted", "steer"),
-        ("TurnCancelled", None),
-        ("ItemAdmitted", "user_messages"),
-    ]
+    assert [t.outcome_kind for t in turns] == ["cancelled", "done"]
+    assert not _soft_returns(session)
+    [cancelled] = [e for e in session._agent.event_manager.values() if isinstance(e, TurnCancelled)]
+    assert cancelled.interrupted is not None  # the cell was cut
+    assert await session.outcome(receipt.item_id) == Done(explanation="handled the steer")
     assert "STEER-then-stop" in str(llm.calls[1].messages)
+
+
+async def test_a_steer_keeps_a_waiting_prompt_open_once(make_session):
+    started, block = agents.fresh_events()
+    session, llm = make_session(
+        wait_on("user_messages"), cell(agents.BLOCKING_CELL), done("all done")
+    )
+    turns = []
+    session.subscribe(lambda e: turns.append(e) if e.kind == "turn_ended" else None)
+    pending = asyncio.ensure_future(session.prompt("start"))
+    await until(lambda: turns)
+    assert not pending.done()  # left open by the Waiting
+    nudge = await session.submit("NUDGE")
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    steer = await session.steer("STEER")
+    block.set()
+    assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="all done")
+    assert [t.outcome_kind for t in turns] == ["waiting", "steered", "done"]
+    for item in (nudge, steer):
+        assert await session.outcome(item.item_id) == Done(explanation="all done")
+    assert session._waiting == []
+    assert len(llm.calls) == 3
 
 
 async def test_withdraw_removes_a_queued_item(make_session):
@@ -495,28 +583,24 @@ async def test_a_loop_with_no_channels_left_closes_the_session(make_session):
         await session.submit("late")
 
 
-async def test_withdraw_a_steer_that_became_a_message(make_session):
-    session, _ = make_session(start=False)
-    turns = session._agent.turns
-    turns._turn = asyncio.ensure_future(asyncio.sleep(10))  # a turn is running
-    turns._settled.clear()
-    session.info.status = "running"
-    try:
-        receipt = await session.steer("TOO-LATE")
-        assert receipt.delivered == "steered"
-    finally:
-        turns._turn.cancel()
-        turns._turn = None
-        turns._settled.set()
-        session.info.status = "idle"
-    pending = asyncio.ensure_future(session.outcome(receipt.item_id))
-    session._admit_leftover_steers()  # the turn settled before any model call saw it
+async def test_withdraw_a_steer_no_turn_took(make_session):
+    started, block = agents.fresh_events()
+    session, _ = make_session(
+        cell(agents.BLOCKING_CELL + "return_result(Done(explanation='first'))"),
+        start=True,
+    )
+    pending = asyncio.ensure_future(session.prompt("start"))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    receipt = await session.steer("TOO-LATE")
+    waiting = asyncio.ensure_future(session.outcome(receipt.item_id))
     channel = session._agent.queue_manager.get_channel("user_messages")
     assert channel.snapshot() == ["TOO-LATE"]
     assert session.withdraw(receipt) is True
     assert channel.snapshot() == []
     with pytest.raises(ItemWithdrawnError):
-        await asyncio.wait_for(pending, TIMEOUT)
+        await asyncio.wait_for(waiting, TIMEOUT)
+    block.set()
+    assert await asyncio.wait_for(pending, TIMEOUT) == Done(explanation="first")
 
 
 def _snapshot_count(path) -> int:
