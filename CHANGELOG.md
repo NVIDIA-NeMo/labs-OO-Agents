@@ -6,6 +6,14 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `import nooa` no longer loads the framework: every name in `nooa.__all__`
+  now loads on first use, and `nooa.<submodule>` is imported on attribute
+  access. Importing a light subpackage such as `nooa.overflow` now loads 6
+  `nooa` modules instead of 102 (about 25 ms instead of 150 ms);
+  `from nooa import Agent` is unchanged in what it gives you. The SIGUSR2
+  debug handler is still installed at `import nooa`; its implementation moved
+  to `nooa._debug_handler`, and `nooa.runtime.debug_handler` remains its
+  public path. (#590)
 - `import nooa` no longer redirects faulthandler: when the host already enabled
   it (e.g. to a log file), `install_debug_handler()` leaves it alone, so a
   crash dump still goes to the host's file.
