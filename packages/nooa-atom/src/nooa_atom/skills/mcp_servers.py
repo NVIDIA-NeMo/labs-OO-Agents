@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import fnmatch
+import hmac
 import inspect
 import json
 import keyword
@@ -48,6 +49,7 @@ from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -125,13 +127,39 @@ class MCPSignInRequired(RuntimeError):
         super().__init__(text)
 
 
+# The line every sign-in prompt ends with: a pasted address finishes the sign-in.
+PASTE_HINT = "If the page doesn't load after you sign in, copy its address and paste it here."
+
+
 def paste_sign_in_text(name: str, url: str) -> str:
-    """The instructions for a sign-in the person finishes with ``/mcp auth``."""
+    """The instructions for a sign-in the person finishes by pasting the address.
+
+    The pasted address alone finishes it (``MCPServers.pasted_sign_in``);
+    ``/mcp auth NAME ADDRESS`` still works too.
+    """
     return (
-        f"MCP server {name!r} needs a sign-in. Open this link, sign in, then copy the "
-        f"address the browser ends on (the page may fail to load) and run:\n"
-        f"  /mcp auth {name} <address>\n\nSign-in link:\n{url}"
+        f"MCP server {name!r} needs a sign-in. Open this link and sign in. {PASTE_HINT}"
+        f"\n\nSign-in link:\n{url}"
     )
+
+
+def pasted_callback(text: str) -> tuple[str, str] | None:
+    """``(code, state)`` when ``text`` is only a redirect address carrying both, else ``None``."""
+    value = text.strip()
+    if not value or any(ch.isspace() for ch in value):
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    query = parse_qs(parts.query)
+    code = query.get("code", [""])[0]
+    state = query.get("state", [""])[0]
+    if not code or not state:
+        return None
+    return code, state
 
 
 def _connection_error(
@@ -219,6 +247,8 @@ class MCPServers:
         self._errors: dict[str, str] = {}
         # Told (name, link) of a sign-in its client opens (set_url_sign_in).
         self._url_sign_in: Callable[[str, str], None] | None = None
+        # Servers whose sign-in a pasted address finished (pasted_sign_in).
+        self._pasted_names: set[str] = set()
 
     def bind(self, agent: Any, notify: Callable[[str], None] | None = None) -> None:
         """Set the agent that gets ``self.<server>``, and where notices for it go."""
@@ -725,6 +755,45 @@ class MCPServers:
             tools = ", ".join(self.tool_names(name)) or "none"
             return f"Signed in; MCP server {name!r} is connected (tools: {tools})."
         raise RuntimeError(self._errors.get(name) or f"MCP server {name!r} did not connect")
+
+    def pasted_sign_in_name(self, text: str) -> str | None:
+        """The server whose waiting sign-in ``text`` (a bare redirect address) belongs to.
+
+        ``text`` must be only a URL with a ``code`` and a ``state`` equal to
+        a waiting sign-in's link ``state``; anything else gives ``None``.
+        """
+        callback = pasted_callback(text)
+        if callback is None:
+            return None
+        _code, state = callback
+        for name, pending in self._signins.items():
+            expected = pending.signin.state
+            if expected is not None and hmac.compare_digest(expected, state):
+                return name
+        return None
+
+    async def pasted_sign_in(self, text: str) -> str | None:
+        """Finish a waiting sign-in with a pasted redirect address; return the outcome text.
+
+        ``None`` (nothing done) unless ``pasted_sign_in_name`` matches ``text``.
+        The outcome is the connected line or why the sign-in failed; the
+        address itself is never logged or returned.
+        """
+        name = self.pasted_sign_in_name(text)
+        if name is None:
+            return None
+        self._pasted_names.add(name)
+        try:
+            return await self.complete_sign_in(name, text.strip())
+        except (ValueError, RuntimeError) as exc:
+            return f"MCP server {name!r} did not connect after the sign-in: {exc}"
+
+    def finished_by_paste(self, name: str) -> bool:
+        """Whether the last sign-in of ``name`` was finished by a pasted address (read once)."""
+        if name in self._pasted_names:
+            self._pasted_names.discard(name)
+            return True
+        return False
 
     async def wait_sign_in(self, name: str) -> str:
         """Wait until the sign-in of ``name`` ends; return the connected line.

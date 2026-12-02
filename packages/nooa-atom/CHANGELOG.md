@@ -8,9 +8,10 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 - `nooa-atom`: MCP sign-in through ACP URL elicitation. When the client
-  advertises `elicitation.url` (and its initialize `_meta` does not say
-  `"dev.nooa/browser": "remote"`), an MCP server's OAuth sign-in in a root
-  session is sent as `elicitation/create` with `mode: "url"`; a one-off
+  advertises `elicitation.url`, an MCP server's OAuth sign-in in a root
+  session is sent as `elicitation/create` with `mode: "url"` (its message
+  ends "If the page doesn't load after you sign in, copy its address and
+  paste it here."); a one-off
   listener on `127.0.0.1:<ephemeral port>/callback` catches the redirect
   (`mcp_auth.LoopbackCallback`), NOOA sends `elicitation/complete` and
   reports the outcome; declining cancels the sign-in. Servers with
@@ -20,6 +21,18 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   `redirect_uri` is in the link's query); the installer handles that. New
   `MCPServers.set_url_sign_in`, `wait_sign_in`, `cancel_sign_in`,
   `MCPSignInRequired.via_url` and `Session.mcp_servers()`.
+- `nooa-atom`: a pasted MCP sign-in address finishes the sign-in. A prompt
+  that is only a URL with a `code` and the `state` of a waiting sign-in's
+  link (URL or pasted mode) completes it before it is admitted
+  (`Session.take_pasted_sign_in`, used by `Session.prompt` and the ACP
+  prompt and Pool steer paths): it never reaches the model, the session
+  record or the logs, and the reply is the outcome. A URL-mode sign-in
+  finished this way still gets `elicitation/complete` and its listener
+  closed. Other URLs are ordinary messages. The paste instructions now say
+  "Open this link and sign in. If the page doesn't load after you sign in,
+  copy its address and paste it here." (`/mcp auth NAME ADDRESS` still
+  works). New `PastedSignIn.state`, `MCPServers.pasted_sign_in`,
+  `pasted_sign_in_name` and `finished_by_paste`.
 - `nooa-atom`: `run_task` keeps its result when a job's outcome is delivered
   after the root returned `Done`. The queued `JobEvent` used to start a late
   turn, and `TaskRun.events` then held the turn loop's live-payload events

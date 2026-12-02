@@ -699,8 +699,28 @@ class Session:
         resolves it. A cancelled turn resolves it with
         ``TurnCancelledOutcome``; a failed turn raises ``TurnFailedError``.
         """
+        signed_in = await self.take_pasted_sign_in(text)
+        if signed_in is not None:
+            return Done(explanation="MCP sign-in finished from a pasted address", message=signed_in)
         receipt = await self.submit(text, channel="user_messages", source=source)
         return await self.outcome(receipt.item_id)
+
+    async def take_pasted_sign_in(self, text: str) -> str | None:
+        """Finish a waiting MCP sign-in when ``text`` is just its redirect address.
+
+        Hosts call this on a person's prompt before admitting it (``prompt``
+        does). ``text`` must be only a URL with a ``code`` and the ``state``
+        of a waiting sign-in (``MCPServers.pasted_sign_in``); then the
+        sign-in is finished and the outcome text returned for the host to
+        show. The text is not admitted, recorded or logged: its code is a
+        credential, so it never reaches the model or the transcript.
+        ``None``: not such an address (or no sign-in waits); admit it as usual.
+        """
+        servers = self.mcp_servers()
+        take = getattr(servers, "pasted_sign_in", None)
+        if not callable(take):
+            return None
+        return await take(text)
 
     def outcome(self, item_id: str) -> Awaitable[Outcome]:
         """Wait for the outcome of the turn that consumes an admitted item.
