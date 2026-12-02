@@ -138,6 +138,12 @@ _CUSTOM_SHOW = (
     "ns.register_namespace_provider('custom', lambda: {'show': show})\n"
     "print(ns.cell_namespace_names()['show'] is show)\n"
 )
+_REPLACE_CORE_WITH_SHOW = (
+    "import nooa.runtime.namespace_providers as ns\n"
+    "show = object()\n"
+    "ns.register_namespace_provider('core', lambda: {'show': show})\n"
+    "print(ns.cell_namespace_names()['show'] is show)\n"
+)
 
 
 @pytest.mark.parametrize("preamble", ["", "import nooa.media\n"])
@@ -148,6 +154,12 @@ def test_registered_provider_replaces_a_builtin_one_however_it_loads(preamble):
 @pytest.mark.parametrize("preamble", ["", "import nooa.media\n"])
 def test_registered_provider_names_win_over_builtins_however_they_load(preamble):
     assert _run(preamble + _CUSTOM_SHOW) == "True"
+
+
+@pytest.mark.parametrize("preamble", ["", "import nooa.media\n"])
+def test_replacing_a_builtin_provider_moves_its_names_last(preamble):
+    """``core`` is registered first; replacing it must not leave media's ``show`` winning."""
+    assert _run(preamble + _REPLACE_CORE_WITH_SHOW) == "True"
 
 
 def test_cell_namespace_has_builtin_providers_without_importing_them_first():

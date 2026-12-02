@@ -63,8 +63,10 @@ def register_namespace_provider(
     The built-in providers are registered first, so a provider registered here
     replaces a built-in one of the same name and its names take precedence over
     the built-in names, whether or not the built-in modules were imported yet.
+    A replaced provider moves to the end of the order, so its names win too.
     """
     _load_builtin_providers()
+    _PROVIDERS.pop(name, None)
     return _register_builtin_provider(name, names, prompt_note=prompt_note)
 
 
