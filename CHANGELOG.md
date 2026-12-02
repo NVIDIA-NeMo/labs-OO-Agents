@@ -6,6 +6,25 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Text skills (`TextSkill(path=...)`) now have a `files: list[SkillFile]`
+  manifest and a skill-local `ShellTools` that starts in the skill root. The
+  `read_file()` / `run_script()` helpers are removed; use `skill.shell.read()` /
+  `skill.shell.run()` instead. Unlike `read_file()`, the shell does not restrict
+  paths to the skill directory, and it keeps its state between calls,
+  including `cd`. Its `detach()` is now async and closes the shell, so a text
+  skill you construct yourself needs `await skill.detach()`, and
+  `SkillRegistry.register()` refuses an instance that is still attached to
+  another agent.
+- `ExecutionResult.model_dump(mode="json")` no longer raises: a result without
+  a return value dumps `returned_value` as `None`, a return value JSON cannot
+  encode (such as a user class instance) dumps as a bounded `pformat` string,
+  as `PythonOutput.value` does, and `error` dumps as `"Type: message"`.
+  Python-mode `model_dump()` is unchanged.
+- A `BashSession` dropped without `close()` now reliably ends its bash when it
+  is garbage collected or the interpreter exits, honouring
+  `keep_background_on_close` (now also a settable property). One internal
+  owner holds the process across restarts, so a cancelled `close()` no longer
+  leaks it.
 - The NeMo Relay middleware works with nemo-relay 0.9: the `nemo-relay` extra
   requires `>=0.9.3,<0.10` (was `>=0.6,<0.7`). Code cells run through Relay
   again (0.9 failed every one), with the model's `tool_call_id`.
@@ -64,7 +83,7 @@ to follow semantic versioning.
   `.nooa/skills`, `.agents/skills`, `.cursor/skills`, `.claude/skills` and
   `.claude/commands` loads (code skills, `SKILL.md` text skills and their
   slash commands), skill directories and `active_skills` named by the folder's
-  own `.nooa/settings.yaml` or `.nooa/config.toml` are ignored, and (Atom) the
+  own `.nooa/settings.yaml` are ignored, and (Atom) the
   folder's `llm_config.yaml` is not used. `AGENTS.md` still loads, and skills
   the agent writes in the session still work. The agent sees nothing about
   trust; you get one message at session start ("This folder isn't trusted, so
@@ -83,6 +102,30 @@ to follow semantic versioning.
   `include_project` on `layered_paths`, `load_layered_yaml`,
   `llm_config_chain` and `load_secrets_into_env`. Plain agents and the
   registry used directly are not affected. See `docs/workspace-trust.md`.
+- Leftovers of the native TUI (`nooa tui` / `nooa term`, removed earlier) are
+  deleted, with no deprecation period:
+  - `nooa.tools.web_publisher` (`WebPublisher`, `RichOutput`) and the
+    `nemo.web` skill entry point are removed.
+  - `nooa.runtime.debug_handler.get_activity` and `attach_activity_tracking`
+    are removed.
+  - `Channel.set_on_get()` and `Channel.pop_last()` are removed; pass
+    `on_get=` when the channel is created (`QueueManager.queue(name, on_get=...)`).
+  - The `tui:` section of `settings.yaml` is no longer read by any host. For
+    NOOA Atom, move its keys to `atom:`: `tui.default_model`,
+    `tui.mcp_servers`, `tui.active_skills`, `tui.additional_skills_dirs` and
+    the other behaviour settings. For nooa-acp, only
+    `additional_skills_dirs` has a `coding:` equivalent; configure MCP servers
+    in the ACP client, and `default_model` and `active_skills` do not apply.
+    Edit `settings.yaml` directly to move the keys.
+  - `.nooa/config.toml` (`[tui].libs_dirs`) is no longer read; use
+    `additional_skills_dirs` in `.nooa/settings.yaml`.
+  - Sessions written by the old TUI are no longer listed or resumable:
+    `TUISessionStart`, `TUISessionRename`, `TUIUserInput` and
+    `TUIAgentMessage` rows are not read, stored `TuiSessionResumed` /
+    `TuiSessionCleared` rows load as generic events, and the `TUIAgent` /
+    `ExperimentalTUIAgent` agent specs no longer resolve.
+  - `nooa config show` summarizes the `atom`, `coding` and `agent` sections
+    (it named `tui` before).
 - Dependency security update. LiteLLM is now locked at 1.100.5
   (CVE-2026-114612); the `litellm` requirement starts at 1.100.4 and excludes
   the unfixed 1.101-1.103 releases. LiteLLM now requires boto3. Chat

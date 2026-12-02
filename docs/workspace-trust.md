@@ -18,8 +18,8 @@ run commands and Python in the folder on your behalf.
   `sys.path`. Symlinks change nothing: these directories are left out
   wherever they or their files point.
 - **Skill directories and skills the folder names.** `additional_skills_dirs`
-  and `active_skills` in `<folder>/.nooa/settings.yaml`, and the legacy
-  `.nooa/config.toml`, are ignored, also when the directories are absolute
+  and `active_skills` in `<folder>/.nooa/settings.yaml` are ignored, also
+  when the directories are absolute
   paths outside the folder. Relative `additional_skills_dirs` in your own
   settings name folders in the workspace, so they are left out too.
 - **Atom only: model settings.** `<folder>/.nooa/llm_config.yaml` is not used,
