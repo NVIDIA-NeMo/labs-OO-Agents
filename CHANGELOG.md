@@ -12,6 +12,9 @@ to follow semantic versioning.
   `provenance`); `write()` uses it. `connect.catalogue()` takes `timeout=`
   and `outputs=` (defaults unchanged: 30 seconds, `"text,decisions"`).
 
+- `import nooa` no longer redirects faulthandler: when the host already enabled
+  it (e.g. to a log file), `install_debug_handler()` leaves it alone, so a
+  crash dump still goes to the host's file.
 - Text skills (`TextSkill(path=...)`) now have a `files: list[SkillFile]`
   manifest and a skill-local `ShellTools` that starts in the skill root. The
   `read_file()` / `run_script()` helpers are removed; use `skill.shell.read()` /
@@ -84,6 +87,30 @@ to follow semantic versioning.
   codec on such a machine is now decoded as UTF-8. Ruff rule `PLW1514`
   (unspecified-encoding) is on, so new text I/O must name its encoding.
 
+- Workspace trust (#231). NOOA Atom (`nooa atom`) and the `nooa-acp` coding
+  agent load no skills from a folder you have not trusted: nothing in its
+  `.nooa/skills`, `.agents/skills`, `.cursor/skills`, `.claude/skills` and
+  `.claude/commands` loads (code skills, `SKILL.md` text skills and their
+  slash commands), skill directories and `active_skills` named by the folder's
+  own `.nooa/settings.yaml` are ignored, and (Atom) the
+  folder's `llm_config.yaml` is not used. `AGENTS.md` still loads, and skills
+  the agent writes in the session still work. The agent sees nothing about
+  trust; you get one message at session start ("This folder isn't trusted, so
+  its skills are off. Type /trust to allow."). Your own skills
+  (`~/.agents/skills`, `~/.claude/skills`, `~/.claude/commands`, absolute
+  user-level `additional_skills_dirs`) load in every folder. Trust a folder
+  with `/trust`, by answering the question Atom asks at the first prompt, or
+  by listing it under `trusted_folders` in your user `settings.yaml` (or in a
+  `NEMO_OO_SETTINGS` file, for CI); a trusted folder trusts its subfolders.
+  The home folder and filesystem roots cannot be trusted with `/trust`.
+  **Existing users must trust their folders once.** `nooa acp` and `nooa atom`
+  load `secrets.yaml` themselves and skip its project layer when the launch
+  directory is not trusted. New core API: `nooa.workspace_trust`
+  (`is_trusted`, `trust`, `can_trust`, `is_inside`, `untrusted_notice`);
+  `SkillWriting(load_existing=False)`; `SkillRegistry.discover_libs(names=...)`;
+  `include_project` on `layered_paths`, `load_layered_yaml`,
+  `llm_config_chain` and `load_secrets_into_env`. Plain agents and the
+  registry used directly are not affected. See `docs/workspace-trust.md`.
 - Leftovers of the native TUI (`nooa tui` / `nooa term`, removed earlier) are
   deleted, with no deprecation period:
   - `nooa.tools.web_publisher` (`WebPublisher`, `RichOutput`) and the
