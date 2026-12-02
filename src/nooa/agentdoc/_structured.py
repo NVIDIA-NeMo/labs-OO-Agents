@@ -1123,7 +1123,7 @@ def _extract_plain_class_fields(obj: type) -> list[FieldInfo]:
         # A placeholder for a missing dependency raises on any attribute access;
         # show it with its error instead of failing (or silently dropping) it.
         try:
-            hasattr(value, "__get__")
+            is_descriptor = hasattr(value, "__get__")
         except Exception as exc:  # noqa: BLE001
             fields.append(
                 FieldInfo(
@@ -1141,7 +1141,7 @@ def _extract_plain_class_fields(obj: type) -> list[FieldInfo]:
         if isinstance(value, (classmethod, staticmethod, property, functools.cached_property)):
             continue
         # Skip descriptors (like method wrappers)
-        if hasattr(value, "__get__") and not isinstance(value, type):
+        if is_descriptor and not isinstance(value, type):
             continue
 
         # Determine type and default representation
