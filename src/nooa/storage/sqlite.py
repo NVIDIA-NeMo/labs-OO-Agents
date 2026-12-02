@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import ValidationError as PydanticValidationError
+from pydantic_core import PydanticSerializationError, to_json
 
 from nooa._platform import require_posix
 from nooa.context_blocks import Event, EventBase, EventStatus, Metadata
@@ -40,6 +41,7 @@ from nooa.events import (
     SessionResumed,
     Summary,
     Task,
+    _utf8_safe_json,
 )
 from nooa.llm_types import LLMResponse
 from nooa.storage.json_snapshot import snapshot_from_dict, snapshot_to_dict
@@ -319,7 +321,16 @@ class SQLiteEventBackend:
             return None
 
     def _serialize(self, event: EventBase) -> str:
-        return str(event.model_dump_json())
+        try:
+            return str(event.model_dump_json())
+        except PydanticSerializationError as error:
+            if "surrogates not allowed" not in str(error):
+                raise
+        # A string holds a lone surrogate, which UTF-8 cannot encode: a non-UTF-8 byte that
+        # os.listdir or os.fsdecode kept, or a model's \udXXX escape in tool-call JSON. Store
+        # it as the text \udXXX, as the context renderer sends it, instead of failing the turn.
+        # (A \udXXX escape in the stored JSON would be exact, but pydantic's parser refuses it.)
+        return to_json(_utf8_safe_json(event.model_dump(mode="json"))).decode("utf-8")
 
     # -- EventBackend protocol --
 

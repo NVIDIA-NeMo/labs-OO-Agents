@@ -21,7 +21,10 @@ the LLM never sees the code it wrote.
 
 from __future__ import annotations
 
+import os
+
 import pytest
+from pydantic_core import PydanticSerializationError, from_json
 
 from nooa.context_blocks import ResultStatus, ToolCallEvent, ToolResult
 from nooa.context_blocks.events import AssistantEvent, UserEvent
@@ -35,11 +38,13 @@ from nooa.events import (
     Feedback,
     LLMResponse,
     Message,
+    Notification,
     PythonOutput,
     Reasoning,
     Summary,
     Task,
 )
+from nooa.runtime.channels import QueueOutput
 from nooa.runtime.event_backend import InMemoryBackend
 from nooa.storage.sqlite import SQLiteEventBackend
 from nooa.unifiedllm import AssistantReasoning, AssistantText, ToolCall
@@ -545,6 +550,89 @@ def test_python_output_with_a_lone_surrogate_string_still_serializes(backend, va
     assert "udcff" in event.model_dump_json()
     backend.store("surrogate", event)
     assert backend.get("surrogate") is not None
+
+
+# A non-UTF-8 file name as os.listdir or Path.iterdir return it: the byte 0xff is "\udcff".
+_NON_UTF8_NAME = os.fsdecode(b"report-\xff.csv")
+
+
+@pytest.mark.parametrize("field", ["stdout", "stderr", "error"])
+def test_python_output_text_with_a_lone_surrogate_still_serializes(backend, field):
+    """A cell's output can hold a lone surrogate: a printed non-UTF-8 file name, say.
+
+    pydantic-core refuses to JSON-encode one, so storing the output failed the turn. The
+    JSON dump writes it as the text ``\\udcff``, as the context renderer sends it; valid
+    non-ASCII text is kept as it is, and so is the live event.
+    """
+    text = f"naïve 日本 {_NON_UTF8_NAME}\n"
+    escaped = "naïve 日本 report-\\udcff.csv\n"
+    event = PythonOutput(
+        tool_call_id="", execution_status="complete", execution_count=1, **{field: text}
+    )
+
+    assert event.model_dump(mode="json")[field] == escaped
+    assert event.model_dump()[field] == text
+
+    backend.store("surrogate-text", event)
+    retrieved = backend.get("surrogate-text")
+
+    assert isinstance(retrieved, PythonOutput)
+    # The SQLite backend stores the JSON dump; the in-memory one keeps the event itself.
+    expected = escaped if isinstance(backend, SQLiteEventBackend) else text
+    assert getattr(retrieved, field) == expected
+
+
+@pytest.mark.parametrize(
+    ("make_event", "field_of", "expected"),
+    [
+        pytest.param(
+            lambda: ToolCallEvent(
+                tool_call_id="c1",
+                name="execute_python",
+                arguments={"code": f"open('{_NON_UTF8_NAME}')"},
+            ),
+            lambda data: data["arguments"]["code"],
+            "open('report-\\udcff.csv')",
+            id="tool-call-arguments",
+        ),
+        pytest.param(
+            lambda: Error(content=f"cannot open {_NON_UTF8_NAME}"),
+            lambda data: data["content"],
+            "cannot open report-\\udcff.csv",
+            id="error",
+        ),
+        pytest.param(
+            lambda: Notification(source="job", description=f"wrote {_NON_UTF8_NAME}"),
+            lambda data: data["description"],
+            "wrote report-\\udcff.csv",
+            id="notification",
+        ),
+    ],
+)
+def test_sqlite_stores_an_event_with_a_lone_surrogate_in_any_field(
+    sqlite_conn, make_event, field_of, expected
+):
+    """A lone surrogate in any event is stored as the text ``\\udXXX`` instead of failing.
+
+    Besides a cell's output, one can reach a tool call whose JSON arguments decode to it,
+    or an error or notification that names a non-UTF-8 file. The stored JSON stays valid
+    UTF-8 that pydantic's parser reads too (it refuses a ``\\udXXX`` JSON escape).
+    """
+    backend = SQLiteEventBackend(sqlite_conn)
+    backend.store("1", make_event())
+
+    (data,) = sqlite_conn.execute("SELECT data FROM events WHERE tag = '1'").fetchone()
+    assert field_of(from_json(data)) == expected
+    assert field_of(backend.get("1").model_dump()) == expected
+
+
+def test_sqlite_still_refuses_an_event_json_cannot_encode(sqlite_conn):
+    """Only lone surrogates are escaped: any other serialization error still raises."""
+    backend = SQLiteEventBackend(sqlite_conn)
+    event = QueueOutput(source="job", value_type="object", value_preview="<object>", value=object())
+
+    with pytest.raises(PydanticSerializationError, match="Unable to serialize unknown type"):
+        backend.store("1", event)
 
 
 def test_json_safe_still_probes_other_values(monkeypatch):
