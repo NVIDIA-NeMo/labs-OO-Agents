@@ -28,7 +28,7 @@ CommitTurn = Callable[[dict[str, list[Any]]], None]
 # How a turn result settles the turn. A result class names its kind in a
 # ``_turn_kind`` class variable, as events name their role in ``_role``.
 ResultKind = Literal["done", "need_input", "waiting"]
-TurnKind = Literal[ResultKind, "cancelled", "error"]
+TurnKind = Literal[ResultKind, "cancelled", "returned_early", "error"]
 
 
 class TurnCancelled(EventBase):
@@ -40,12 +40,25 @@ class TurnCancelled(EventBase):
     (``"user"``, ``"parent:<name>"``, ``"host"``); ``interrupted`` is the
     tag of the interrupted cell's ``PythonOutput``, or ``None`` when the
     turn was stopped between cells (for example during a model call).
+
+    ``soft`` marks a turn that ``TurnLoop.return_soon`` ended at a cell
+    boundary because new input arrived: no cell was cut, and ``note``
+    tells the model so in one line.
     """
 
     _role: ClassVar[Role] = Role.USER
 
     by: str
     interrupted: str | None = None
+    soft: bool = False
+    note: str | None = None
+
+
+SOFT_RETURN_NOTE = (
+    "This turn was ended early, between cells, because new input arrived; "
+    "continue any unfinished work now."
+)
+"""``TurnCancelled.note`` of a soft return: what the model reads at its next turn."""
 
 
 class TurnBegan(EventBase):
@@ -71,6 +84,11 @@ class TurnSettled(EventBase):
       who; ``interrupted`` is the tag of the interrupted cell's output (or
       ``None``). ``TurnCancelled`` is already in the agent's events, unless
       ``ran`` is ``False`` (cancelled during preparation).
+    - ``returned_early``: ``return_soon(by=...)`` ended it at a cell
+      boundary because new input is queued. ``cancelled_by`` names who
+      asked; no cell was cut. ``TurnCancelled(soft=True)`` is already in
+      the agent's events. Not a stop: a host keeps the turn's open requests
+      for the next turn, which takes the new input.
     - ``error``: ``message`` says what went wrong and ``error`` is the
       exception (``None`` for a turn that returned something other than a
       turn result).
@@ -141,6 +159,14 @@ class TurnLoop:
         self._gate = asyncio.Event()
         self._gate.set()
         self._cancel_by: str | None = None
+        # return_soon: who asked (None: no request), whether the turn method
+        # is running (requests count only then) and whether the pending
+        # cancel is a soft return.
+        self._return_by: str | None = None
+        self._invoking = False
+        self._soft = False
+        self._turn_generation: str | None = None
+        self._unsubscribe_before: Any = None
         self._interrupted: Any = None
         self._settled = asyncio.Event()
         self._settled.set()
@@ -197,6 +223,7 @@ class TurnLoop:
         if self._unsubscribe_close is None:
             self._unsubscribe_close = self._agent.event_manager.on_close(self.stop)
         self._unsubscribe = self._agent.event_manager.on("PythonOutput", self._on_output)
+        self._unsubscribe_before = self._agent.event_manager.on("BeforeTurn", self._on_before_turn)
         self._task = asyncio.get_running_loop().create_task(
             self._run(),
             name=f"turn-loop:{type(self._agent).__name__}",
@@ -220,10 +247,61 @@ class TurnLoop:
         """Compatibility alias for pause; use stop to terminate."""
         self.pause()
 
+    def return_soon(self, *, by: str = "user") -> bool:
+        """Ask the running turn to end at its next cell boundary; return at once.
+
+        The turn ends right before its top-level call's next model call
+        (``BeforeTurn``), so a running cell finishes and its output is
+        recorded; nested method calls run on. It settles as
+        ``returned_early``; queued input then starts the next turn. The
+        request lapses when no input is queued at the boundary (agent code
+        took it, or it was withdrawn), and a turn that returns before the
+        boundary just settles as usual.
+        Returns whether a turn method is running to take the request
+        (``False`` when idle, preparing or settling: nothing is recorded).
+        A later ``cancel`` wins over a pending or taken request.
+        """
+        if not self._invoking or self._settled.is_set():
+            return False
+        if self._return_by is None:
+            self._return_by = by
+        return True
+
+    def _on_before_turn(self, event: Any) -> None:
+        """``BeforeTurn``: take a pending ``return_soon`` at the turn's own boundary."""
+        if (
+            self._invoking
+            and self._turn_generation is None
+            and event.parent_generation_id is None
+            and event.method_name == self._turn_method
+        ):
+            self._turn_generation = event.generation_id
+        if self._return_by is None or self._cancel_by is not None or not self._invoking:
+            return
+        turn = self._turn
+        # Only the turn method's own loop: its first top-level BeforeTurn names
+        # its generation. Nested methods have a parent generation; other agents
+        # and the summary step publish on their own event managers. (The agent
+        # runs the method in its own task, so the turn task cannot tell.)
+        if turn is None or event.generation_id != self._turn_generation:
+            return
+        by, self._return_by = self._return_by, None
+        # Only when a next turn will start: agent code may have taken the input.
+        if not self._agent.queue_manager.ready():
+            return
+        self._cancel_by, self._soft = by, True
+        # Cancel the task that runs the turn method's loop (the agent may run it
+        # in a task of its own): the strategy sees the request right after this
+        # event, before it starts the model call, and the cancel unwinds to the
+        # turn task like a hard cancel.
+        current = asyncio.current_task()
+        (current if current is not None else turn).cancel()
+
     async def cancel(self, *, by: str = "user") -> bool:
         if self._settled.is_set():
             return False
         self._cancel_by = by
+        self._soft = False  # a hard cancel wins over a soft return
         turn = self._turn or self._maintenance
         if turn is not None and not turn.done():
             turn.cancel()
@@ -247,7 +325,7 @@ class TurnLoop:
         self._cleanup()
 
     def _cleanup(self) -> None:
-        for name in ("_unsubscribe", "_unsubscribe_close"):
+        for name in ("_unsubscribe", "_unsubscribe_before", "_unsubscribe_close"):
             unsubscribe = getattr(self, name)
             if unsubscribe is not None:
                 unsubscribe()
@@ -289,6 +367,8 @@ class TurnLoop:
                     continue
                 self._settled.clear()
                 self._cancel_by = None
+                self._return_by, self._soft = None, False
+                self._turn_generation = None
                 self._interrupted = None
                 settled = None
                 try:
@@ -308,6 +388,7 @@ class TurnLoop:
                         )
                 finally:
                     self._turn = None
+                    self._invoking = False
                     idle_while_ready = settled is None and queues.ready()
                     try:
                         if settled is not None:
@@ -355,9 +436,13 @@ class TurnLoop:
             self._publish(TurnBegan(notification=notification))
             method = getattr(self._agent, self._turn_method)
             # Lookup/call and invalid return types are inside the outcome handler.
+            self._invoking = True
             result = method(notification)
             ran = True
-            return _settled_from(await result)
+            try:
+                return _settled_from(await result)
+            finally:
+                self._invoking = False
         except asyncio.CancelledError as exc:
             if self._task is not None and self._task.cancelling():
                 raise  # Raw loop teardown is not a logical turn settlement.
@@ -394,12 +479,20 @@ class TurnLoop:
     def _cancelled(self) -> TurnSettled:
         by = self._cancel_by or "host"
         interrupted = self._interrupted.tag if self._interrupted is not None else None
+        soft = self._soft and interrupted is None
+        event = (
+            TurnCancelled(by=by, soft=True, note=SOFT_RETURN_NOTE)
+            if soft
+            else TurnCancelled(by=by, interrupted=interrupted)
+        )
         try:
-            self._agent.event_manager.add(TurnCancelled(by=by, interrupted=interrupted))
+            self._agent.event_manager.add(event)
         except (Exception, asyncio.CancelledError) as exc:
             return TurnSettled(
                 kind="error",
                 error=exc,
                 message=f"the turn was cancelled but recording it failed: {type(exc).__name__}: {exc}",
             )
+        if soft:
+            return TurnSettled(kind="returned_early", cancelled_by=by)
         return TurnSettled(kind="cancelled", cancelled_by=by, interrupted=interrupted)

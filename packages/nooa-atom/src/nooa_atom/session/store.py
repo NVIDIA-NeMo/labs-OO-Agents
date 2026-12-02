@@ -793,6 +793,12 @@ class SessionStore:
                         timestamp=timestamp,
                     )
                 )
+            elif event_type == "TurnCancelled" and raw.get("soft"):
+                entries.append(
+                    TranscriptEntry(
+                        role="note", content="Ended early for new input", timestamp=timestamp
+                    )
+                )
             elif event_type == "TurnCancelled":
                 entries.append(
                     TranscriptEntry(

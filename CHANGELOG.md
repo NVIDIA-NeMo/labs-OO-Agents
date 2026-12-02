@@ -6,6 +6,14 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `TurnLoop.return_soon(by=...)` asks the running turn to end at its next cell
+  boundary: the running cell finishes and its output is recorded, and the turn
+  ends right before its top-level call's next model call (nested method calls
+  run on). It settles with the new kind `returned_early`, records
+  `TurnCancelled(soft=True, note=...)` so the model reads one line about it at
+  its next turn, and queued input starts the next turn. The request lapses
+  when nothing is queued at the boundary; a later `cancel()` wins. CodeAct now
+  checks for a cancel requested at `BeforeTurn` before it starts the model call.
 - `import nooa` no longer redirects faulthandler: when the host already enabled
   it (e.g. to a log file), `install_debug_handler()` leaves it alone, so a
   crash dump still goes to the host's file.

@@ -549,7 +549,7 @@ A preparation/commit failure leaves inputs queued and pauses dispatch. Existing
 prompt/outcome waiters fail with `TurnFailedError`, including a later outcome query;
 new external admission is rejected while `dispatch_error` is set. Repair the fault,
 then call `session.resume_dispatch()` explicitly, or close/reopen to replay eligible
-input. Resume first requeues retained buffered steers. Already reported terminal
+input. Already reported terminal
 outcomes are not rewritten by retry: observe updates or submit a new prompt. A
 preparation cancellation likewise pauses without consumption and resolves open
 prompts as cancelled; explicit resume can retry the still-queued input. A normal
@@ -566,10 +566,11 @@ close from cleanup (including callback child tasks) is safe; self-close from an
 executing turn is rejected. Closed sessions resolve late outcome queries for queued
 admissions too. Core loop details are in `src/nooa/runtime/README.md`.
 
-Steers during preparation are ordinary queued messages. During execution, buffered
-steers are consumed one at a time before the next model call; close/cancel/failure
-leftovers are admitted as messages with the same IDs. Recording failures retain
-remaining buffer ownership, fail relevant outcomes and block dispatch. Mid-turn
+A steer is an ordinary message on `user_messages` plus a request to the turn loop
+(`TurnLoop.return_soon`): the running turn ends at its next cell boundary, after
+the running cell, as `steered`; its prompts stay open and the next turn takes the
+steer. The request lapses when nothing is queued at the boundary (agent code took
+the message, or it was withdrawn); a steer during preparation is just queued. Mid-turn
 get/drain consumption keeps its identity until the ledger write succeeds; failure
 moves consumed-but-unrecorded ownership into a separate orphan recovery map (not
 queued identity tracking), retaining the object, channel and error. It fails the

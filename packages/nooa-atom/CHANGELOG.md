@@ -7,6 +7,20 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `nooa-atom`: `Session.steer` no longer writes the text into the running turn.
+  It queues the text on `user_messages` and calls the core's
+  `TurnLoop.return_soon`: the turn ends at its next cell boundary, after the
+  running cell, and the next turn takes the steer in its notification. The
+  ended turn has the new outcome kind `steered` (`TurnEnded`,
+  `TurnEndedUpdate`). Its prompts stay open, as over a `Waiting`, and resolve
+  with the next turn, as the steer's own outcome does. There is no cancel
+  update, so no "Cancelled" cards or message over ACP, and the turn is
+  checkpointed. The transcript shows "Ended early for new input". A steer's
+  receipt names `user_messages`, not `steer`. `delivered` is `steered` while
+  a turn method runs, else `queued`. The `steer` buffer, its mid-turn
+  `Notification` and its leftover re-admission are gone. Old sessions with an
+  unconsumed item on the `steer` channel still load it as a message.
+
 - `nooa-atom`: `run_task` keeps its result when a job's outcome is delivered
   after the root returned `Done`. The queued `JobEvent` used to start a late
   turn, and `TaskRun.events` then held the turn loop's live-payload events

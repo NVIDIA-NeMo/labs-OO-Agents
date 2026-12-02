@@ -80,9 +80,10 @@ ACP RFD for message injection
    `text`) queues the text and answers at once with
    `{messageId, delivered: "queued"}`. An injected message is not a prompt
    request, so `session/cancel` leaves it queued.
-3. **`_nooa/session/inject`** with `mode: "steer"` hands the text to the
-   running turn's next model call (`delivered: "steered"`), or queues it when
-   no model call is coming.
+3. **`_nooa/session/inject`** with `mode: "steer"` queues the text and asks
+   the running turn to end at its next cell boundary (`delivered: "steered"`);
+   the next turn takes the text, and the open prompt answers with that turn.
+   With no turn running it is the same as `queue`.
 
 `_nooa/session/revoke_inject` with `{sessionId, messageId}` takes back an
 injected message that nothing has taken yet and answers `{revoked: true}`.

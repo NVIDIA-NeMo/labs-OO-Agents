@@ -595,6 +595,11 @@ class CodeActSession:
         )
         state = _TurnState()
         try:
+            # A cancel requested by a BeforeTurn handler (TurnLoop.return_soon)
+            # or before it takes effect here, before the model call starts.
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError
             yield state
         except Exception as exc:
             if state.exception is None:  # Don't overwrite caller-set value

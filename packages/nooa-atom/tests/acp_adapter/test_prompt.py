@@ -1050,7 +1050,7 @@ async def test_injected_long_multiline_input_echoes_once_and_replays_in_full(
     assert "".join(client.texts(UserMessageChunk, session_id)) == text
 
 
-async def test_injected_buffered_steer_fallback_echoes_once_with_same_id(
+async def test_injected_steer_after_the_last_model_call_echoes_once_with_same_id(
     make_adapter, workspace, client
 ):
     started, block = fresh_events()
@@ -1077,8 +1077,8 @@ async def test_injected_buffered_steer_fallback_echoes_once_with_same_id(
     admissions = [
         u for u in updates if u.kind == "item_admitted" and u.item_id == answer["messageId"]
     ]
-    assert [u.channel for u in admissions] == ["steer", "user_messages"]
-    assert [u.source for u in admissions] == ["acp:inject", "acp:inject"]
+    assert [u.channel for u in admissions] == ["user_messages"]
+    assert [u.source for u in admissions] == ["acp:inject"]
     assert client.texts(UserMessageChunk, session_id) == ["fallback\nmessage"]
     assert (
         len([u for u in updates if u.kind == "item_consumed" and u.item_id == answer["messageId"]])
