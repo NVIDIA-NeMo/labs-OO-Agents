@@ -23,6 +23,14 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   list asks which model to use (Enter keeps its default), from the source's
   optional `choices(workspace)` (else its `models()`), and only the picked
   entry is written to the user `llm_config.yaml`.
+- `nooa-atom`: `run_task` keeps its result when a job's outcome is delivered
+  after the root returned `Done`. The queued `JobEvent` used to start a late
+  turn, and `TaskRun.events` then held the turn loop's live-payload events
+  (`TurnBegan`, `TurnSettled`, `ChannelItemConsumed`,
+  `ChannelItemsDiscarded`), which do not serialize, so a host dumping the
+  events with `model_dump(mode="json")` failed and lost the `Done`. `run_task`
+  now starts no turn once the root is done and leaves those events out of
+  `TaskRun.events`.
 - `nooa-atom`: with `NEMO_RELAY_PLUGIN_CONFIG_PATH` naming a NeMo Relay
   `plugins.toml`, each turn of an ACP session is one Relay trace
   (`invoke_agent atom` over `chat` and `execute_tool` spans, a delegated
@@ -34,6 +42,15 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   locale: the workspace settings file, `self.repo` search and file reads, and
   the Shell's state files. Before, they used the locale default encoding.
 
+- `nooa-atom`: compatibility with the removed native TUI is deleted. Atom no
+  longer reads the `tui:` settings section (`tui.additional_skills_dirs`,
+  `tui.mcp_servers`, the behaviour settings; move them to `atom:`), the
+  `.nooa/config.toml` `[tui].libs_dirs` key, or the old TUI's session
+  claims (`<id>.active/owner-*.json`). `canonical_setting_path` no longer
+  maps `tui.*` to `atom.*`. Sessions the old TUI wrote are no longer listed
+  or resumable (`TUISessionStart`/`TUISessionRename` events and the
+  `TUIAgent`/`ExperimentalTUIAgent` agent specs). The `coding` → `atom`
+  copy (`copy_coding_settings`) stays for nooa-acp settings.
 - `nooa-atom`: reflection. The `nemo.reflection` skill posts a housekeeping
   message on a root session's `system_messages` queue when one is due (20
   turns or 60 minutes since the last, or the context half full; at least 5

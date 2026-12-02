@@ -258,7 +258,7 @@ class SkillRegistry(Skill):
         """Return the discovery record for *name*, or ``None`` if unknown.
 
         Public accessor for a single discovered entry (``name``,
-        ``category``, ``entry_point``). Host code (e.g. the TUI
+        ``category``, ``entry_point``). Host code (e.g. a host's
         completer) uses this instead of reaching into ``_discovered``.
         """
         return self._discovered.get(name)
@@ -669,11 +669,22 @@ class SkillRegistry(Skill):
             # the model kept being told it still had one. Re-registering the
             # same name is still fine.
             raise ValueError(f"Cannot register skill {name!r} as agent attr {attr!r}: {conflict}")
+        existing_agent = getattr(skill, "_agent", None)
+        if (
+            existing_agent is not None
+            and existing_agent is not self._agent
+            and inspect.iscoroutinefunction(getattr(skill, "detach", None))
+        ):
+            # register() is synchronous, so it cannot await this detach() (for
+            # a text skill, closing its shell). Refuse instead of skipping it.
+            raise ValueError(
+                f"Cannot register skill {name!r}: it is attached to another agent and its "
+                "detach() is async; await skill.detach() first, or register a new instance"
+            )
         if hasattr(self._agent, attr) and attr not in set(self._attr_map.values()):
             logger.warning("Skill %s overwrites existing agent attr '%s'", name, attr)
         setattr(self._agent, attr, skill)
         if hasattr(skill, "attach"):
-            existing_agent = getattr(skill, "_agent", None)
             if existing_agent is not None and existing_agent is not self._agent:
                 if hasattr(skill, "detach"):
                     skill.detach()
@@ -738,7 +749,7 @@ class SkillRegistry(Skill):
             self._unhide_skill(name)
             self._register_context_block(name)
 
-        # Refresh slash commands so the TUI picks up @slash_command methods
+        # Refresh slash commands so the host picks up @slash_command methods
         if matched:
             cmd_reg = getattr(self._agent, "_command_registry", None)
             if cmd_reg is not None and hasattr(cmd_reg, "refresh_skill_commands"):
