@@ -56,6 +56,15 @@ _db: sqlite3.Connection | None = None  # used only by init_db() for schema setup
 _read_tls = threading.local()
 _write_tls = threading.local()
 
+# Every read connection _get_db() has opened, on any thread, so close_db() can
+# release them all. Route threads outlive lifespan shutdown, so their
+# thread-local connections (and file handles) would otherwise stay open.
+_read_conns: set[sqlite3.Connection] = set()
+_read_conns_lock = threading.Lock()
+# Bumped by close_db(). A thread whose connection is from an older generation
+# was closed underneath it and opens a fresh one on its next _get_db().
+_read_generation = 0
+
 
 def _get_db() -> sqlite3.Connection:
     """Return (or lazily open) a per-thread connection for route handler threads.
@@ -66,13 +75,24 @@ def _get_db() -> sqlite3.Connection:
     """
     if _db is None:
         raise RuntimeError("Database not initialized. Call init_db() first.")
-    if not hasattr(_read_tls, "conn"):
-        _read_tls.conn = sqlite3.connect(str(DB_PATH), timeout=30)
-        _read_tls.conn.execute("PRAGMA journal_mode=WAL")
-        _read_tls.conn.execute("PRAGMA synchronous=NORMAL")
-        _read_tls.conn.execute("PRAGMA busy_timeout=30000")
-        _read_tls.conn.row_factory = sqlite3.Row
-    return _read_tls.conn
+    conn = getattr(_read_tls, "conn", None)
+    # (connection, generation) of the last connection this function opened
+    # here. Compared by identity so a connection set by hand (tests) is kept.
+    opened = getattr(_read_tls, "opened", None)
+    stale = opened is not None and opened[0] is conn and opened[1] != _read_generation
+    if conn is None or stale:
+        # Still used by this thread only. check_same_thread=False exists so
+        # close_db() can close it from the shutdown thread.
+        conn = sqlite3.connect(str(DB_PATH), timeout=30, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.row_factory = sqlite3.Row
+        with _read_conns_lock:
+            _read_conns.add(conn)
+        _read_tls.conn = conn
+        _read_tls.opened = (conn, _read_generation)
+    return conn
 
 
 def _get_write_db() -> sqlite3.Connection:
@@ -242,8 +262,23 @@ def _check_writable(path: Path) -> None:
 
 
 def close_db() -> None:
-    """Close the schema connection opened by init_db(). Idempotent."""
-    global _db
+    """Close the schema connection and every thread's read connection. Idempotent.
+
+    Call it only when no route handler is mid-query (lifespan shutdown, or
+    init_db() before re-pointing at a new file).
+    """
+    global _db, _read_generation
+    # Bump first so a thread that reads after this opens a new connection
+    # instead of reusing the one closed below.
+    _read_generation += 1
+    with _read_conns_lock:
+        conns = list(_read_conns)
+        _read_conns.clear()
+    for conn in conns:
+        try:
+            conn.close()
+        except Exception:
+            log.debug("Failed to close read connection", exc_info=True)
     if _db is not None:
         try:
             _db.close()
@@ -263,6 +298,10 @@ def init_db() -> int:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     _check_writable(DB_PATH)
+
+    # Close the previous schema connection and every thread's read connection,
+    # so none keeps a handle on the old DB file or keeps reading from it.
+    close_db()
 
     # Reset any existing thread-local read connection so _get_db() opens a
     # fresh one pointing at the new DB_PATH (important in tests where each
@@ -284,10 +323,6 @@ def init_db() -> int:
                 "Failed to close thread-local write connection during init_db()", exc_info=True
             )
         del _write_tls.conn
-
-    # Same reason as the two resets above: without this the previous schema
-    # connection (and its handle on the old DB file) leaks on every re-init.
-    close_db()
 
     _db = sqlite3.connect(str(DB_PATH), check_same_thread=False)
     _db.execute("PRAGMA journal_mode=WAL")

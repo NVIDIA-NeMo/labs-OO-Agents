@@ -1036,6 +1036,40 @@ class TestSchemaConnectionLifecycle:
             first.execute("SELECT 1")
 
 
+class TestReadConnectionShutdown:
+    """``close_db`` must release read connections held by other threads."""
+
+    @staticmethod
+    def _run_on(pool, fn):
+        return pool.submit(fn).result(timeout=10)
+
+    def test_close_db_closes_read_connection_of_a_live_thread(self):
+        """A route thread that is still alive loses its connection on close_db()."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            conn = self._run_on(pool, store._get_db)
+
+            store.close_db()
+
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
+    def test_thread_reopens_after_close_and_reinit(self):
+        """After close_db() + init_db(), the same thread gets a fresh, working connection."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = self._run_on(pool, store._get_db)
+
+            store.close_db()
+            store.init_db()
+
+            second = self._run_on(pool, store._get_db)
+            assert second is not first
+            assert self._run_on(pool, lambda: second.execute("SELECT 1").fetchone()[0]) == 1
+
+
 class TestExistingSessionEvalEnrichment:
     def test_existing_default_session_can_be_grouped_into_eval_experiment(self):
         store.ingest(_make_body(session_id="trial-1", experiment="default"))
