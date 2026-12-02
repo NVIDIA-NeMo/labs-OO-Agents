@@ -734,7 +734,10 @@ def _extract_dataclass_fields(obj: type) -> list[FieldInfo]:
         if klass is object:
             continue
         for name, value in klass.__dict__.items():
-            if not isinstance(value, (property, functools.cached_property)):
+            try:
+                if not isinstance(value, (property, functools.cached_property)):
+                    continue
+            except Exception:  # noqa: BLE001 - a missing-dependency placeholder, not a property
                 continue
             if name.startswith("_"):
                 continue
@@ -1075,12 +1078,19 @@ def _extract_plain_class_fields(obj: type) -> list[FieldInfo]:
 
         # Get default value without invoking descriptors, converting instances to clean markers.
         raw_default = inspect.getattr_static(obj, name, REQUIRED)
-        if isinstance(raw_default, types.MemberDescriptorType):
-            raw_default = REQUIRED
-        # If a @property or @cached_property is defined, skip here — step 4 handles it
-        if isinstance(raw_default, (property, functools.cached_property)):
-            continue
-        default = _convert_to_marker(raw_default)
+        # A placeholder for a missing dependency raises on any attribute access
+        # (isinstance falls back to __class__): keep the field, show the error.
+        try:
+            if isinstance(raw_default, types.MemberDescriptorType):
+                raw_default = REQUIRED
+            # If a @property or @cached_property is defined, skip here — step 4 handles it
+            if isinstance(raw_default, (property, functools.cached_property)):
+                continue
+            hasattr(raw_default, "__get__")
+        except Exception as exc:  # noqa: BLE001
+            default = _UnavailableRef(_unavailable(exc))
+        else:
+            default = _convert_to_marker(raw_default)
 
         fields.append(FieldInfo(name=name, type=type_str, default=default, description=description))
         seen_names.add(name)
@@ -1174,7 +1184,10 @@ def _extract_plain_class_fields(obj: type) -> list[FieldInfo]:
         if klass is object:
             continue
         for name, value in klass.__dict__.items():
-            if not isinstance(value, (property, functools.cached_property)):
+            try:
+                if not isinstance(value, (property, functools.cached_property)):
+                    continue
+            except Exception:  # noqa: BLE001 - a missing-dependency placeholder, not a property
                 continue
             if name.startswith("_"):
                 continue
@@ -1613,9 +1626,12 @@ def _extract_methods(obj: type) -> list[CallableInfo]:
     for klass in obj.__mro__:
         for name, raw in vars(klass).items():
             value = raw
-            if isinstance(raw, (classmethod, staticmethod)):
-                value = raw.__func__
-            if not inspect.isfunction(value) and not inspect.ismethod(value):
+            try:
+                if isinstance(raw, (classmethod, staticmethod)):
+                    value = raw.__func__
+                if not inspect.isfunction(value) and not inspect.ismethod(value):
+                    continue
+            except Exception:  # noqa: BLE001 - a missing-dependency placeholder; the field pass shows it
                 continue
 
             explicitly_shown = (

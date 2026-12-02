@@ -155,3 +155,42 @@ def test_class_page_shows_non_callable_placeholder_attribute():
 
     assert "backend" in out
     assert "<unavailable: ImportError: No module named 'shapely'>" in out
+
+
+class _MissingEverything(_MissingDependency):
+    """A placeholder that also raises on ``__class__``, so isinstance() fails too."""
+
+    def __getattribute__(self, name: str):
+        if name == "_exc":
+            return object.__getattribute__(self, name)
+        raise object.__getattribute__(self, "_exc")
+
+
+def test_class_page_shows_annotated_placeholder_default():
+    class Mesh:
+        """A mesh."""
+
+        backend: object = _MissingDependency(ImportError("No module named 'shapely'"))
+
+    out = doc(Mesh)
+
+    assert "backend" in out
+    assert "<unavailable: ImportError: No module named 'shapely'>" in out
+
+
+def test_class_page_renders_when_placeholder_also_hides_its_class():
+    class Mesh:
+        """A mesh."""
+
+        plain = _MissingEverything(ImportError("No module named 'networkx'"))
+        annotated: object = _MissingEverything(ImportError("No module named 'shapely'"))
+
+        def area(self) -> float:
+            """Surface area."""
+            return 0.0
+
+    out = doc(Mesh)
+
+    assert "area" in out
+    assert "<unavailable: ImportError: No module named 'networkx'>" in out
+    assert "<unavailable: ImportError: No module named 'shapely'>" in out
