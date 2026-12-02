@@ -1,0 +1,75 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""doc() keeps working when a module member is a missing-dependency placeholder (issue #704)."""
+
+from __future__ import annotations
+
+import types
+
+from nooa.agentdoc import doc
+
+
+class _MissingDependency:
+    """Stand-in for libraries that bind optional imports to a raising placeholder.
+
+    trimesh does this with ``trimesh.exceptions.ExceptionWrapper``: any attribute
+    access raises the stored ImportError.
+    """
+
+    def __init__(self, exc: BaseException) -> None:
+        object.__setattr__(self, "_exc", exc)
+
+    def __getattribute__(self, name: str):
+        if name in {"_exc", "__class__"}:
+            return object.__getattribute__(self, name)
+        raise object.__getattribute__(self, "_exc")
+
+    def __call__(self, *args, **kwargs):
+        raise object.__getattribute__(self, "_exc")
+
+
+def _module_with_placeholder() -> types.ModuleType:
+    module = types.ModuleType("fake_textures", "Textures that need Pillow for some features.")
+
+    def load_texture(path: str) -> bytes:
+        """Load a texture file."""
+        return b""
+
+    load_texture.__module__ = module.__name__
+    module.load_texture = load_texture
+    module.Image = _MissingDependency(ModuleNotFoundError("No module named 'PIL'"))
+    return module
+
+
+def test_module_page_renders_and_names_the_missing_dependency():
+    out = doc(_module_with_placeholder())
+
+    assert "load_texture" in out
+    assert "Image = <unavailable: ModuleNotFoundError: No module named 'PIL'>" in out
+
+
+def test_member_whose_getattr_raises_is_reported_not_raised():
+    class _RaisingModule(types.ModuleType):
+        def __getattr__(self, name: str):
+            if name == "broken":
+                raise ImportError("No module named 'shapely'")
+            raise AttributeError(name)
+
+    module = _RaisingModule("fake_creation", "Shape creation.")
+    module.__all__ = ["box", "broken"]
+
+    def box() -> None:
+        """Make a box."""
+
+    module.box = box
+
+    out = doc(module)
+
+    assert "box" in out
+    assert "broken = <unavailable: ImportError: No module named 'shapely'>" in out
+
+
+def test_multi_object_doc_with_a_placeholder_module():
+    out = doc(_module_with_placeholder(), types)
+
+    assert "<unavailable: ModuleNotFoundError" in out

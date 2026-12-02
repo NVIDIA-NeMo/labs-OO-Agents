@@ -6,6 +6,11 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `doc()` no longer fails when a module member is a placeholder for a missing
+  optional dependency (such as trimesh's `ExceptionWrapper` for Pillow, which
+  raises on any attribute access). The page renders, and the member shows as
+  `name = <unavailable: ModuleNotFoundError: No module named 'PIL'>` (#704).
+
 - `import nooa` no longer redirects faulthandler: when the host already enabled
   it (e.g. to a log file), `install_debug_handler()` leaves it alone, so a
   crash dump still goes to the host's file.

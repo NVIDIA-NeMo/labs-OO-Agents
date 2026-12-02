@@ -266,6 +266,13 @@ def extract_callable_info(obj: Any) -> CallableInfo:
     )
 
 
+def _unavailable(exc: BaseException) -> str:
+    """One-line note for a member doc() could not inspect."""
+    message = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+    detail = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+    return f"<unavailable: {detail}>"
+
+
 def extract_module_info(obj: Any) -> ModuleInfo:
     """Extract ModuleInfo from a module.
 
@@ -302,33 +309,42 @@ def extract_module_info(obj: Any) -> ModuleInfo:
             attr = getattr(obj, sym_name)
         except AttributeError:
             continue
+        except Exception as exc:  # noqa: BLE001
+            resolved_names.add(sym_name)
+            values.append((sym_name, _unavailable(exc)))
+            continue
 
         resolved_names.add(sym_name)
 
-        if inspect.ismodule(attr):
-            # Module-typed attributes render as submodule references, not raw repr
-            module_attr_names.add(sym_name)
-            qualified = attr.__name__
-            raw_doc = inspect.getdoc(attr) or ""
-            first_line: str | None = raw_doc.split("\n")[0].strip() or None
-            # Strip "module.name — " prefix that many module docstrings include
-            if first_line and first_line.startswith(f"{qualified} — "):
-                first_line = first_line[len(f"{qualified} — ") :]
-            submodules_from_attrs.append((qualified, first_line))
-        elif inspect.isclass(attr):
-            raw_doc = inspect.getdoc(attr) or ""
-            first_line = raw_doc.split("\n")[0].strip() or None
-            classes.append((sym_name, first_line))
-        elif callable(attr):
-            info = extract_callable_info(attr)
-            # Use the exported symbol name when the object has no __name__ (e.g. singletons)
-            if info.name in ("unknown", ""):
-                from dataclasses import replace as _dc_replace
+        # One broken member (e.g. a placeholder that raises a missing-dependency
+        # ImportError on any attribute access) must not fail the whole page.
+        try:
+            if inspect.ismodule(attr):
+                # Module-typed attributes render as submodule references, not raw repr
+                module_attr_names.add(sym_name)
+                qualified = attr.__name__
+                raw_doc = inspect.getdoc(attr) or ""
+                first_line: str | None = raw_doc.split("\n")[0].strip() or None
+                # Strip "module.name — " prefix that many module docstrings include
+                if first_line and first_line.startswith(f"{qualified} — "):
+                    first_line = first_line[len(f"{qualified} — ") :]
+                submodules_from_attrs.append((qualified, first_line))
+            elif inspect.isclass(attr):
+                raw_doc = inspect.getdoc(attr) or ""
+                first_line = raw_doc.split("\n")[0].strip() or None
+                classes.append((sym_name, first_line))
+            elif callable(attr):
+                info = extract_callable_info(attr)
+                # Use the exported symbol name when the object has no __name__ (e.g. singletons)
+                if info.name in ("unknown", ""):
+                    from dataclasses import replace as _dc_replace
 
-                info = _dc_replace(info, name=sym_name)
-            functions.append(info)
-        else:
-            values.append((sym_name, repr(attr)))
+                    info = _dc_replace(info, name=sym_name)
+                functions.append(info)
+            else:
+                values.append((sym_name, repr(attr)))
+        except Exception as exc:  # noqa: BLE001
+            values.append((sym_name, _unavailable(exc)))
 
     # Discover submodules: __submodules__ list takes priority, then attr-discovered ones
     submodules: list[tuple[str, str | None]] = []
