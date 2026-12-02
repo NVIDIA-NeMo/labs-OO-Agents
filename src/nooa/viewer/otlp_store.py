@@ -20,6 +20,7 @@ import os
 import sqlite3
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -56,14 +57,37 @@ _db: sqlite3.Connection | None = None  # used only by init_db() for schema setup
 _read_tls = threading.local()
 _write_tls = threading.local()
 
-# Every read connection _get_db() has opened, on any thread, so close_db() can
-# release them all. Route threads outlive lifespan shutdown, so their
+# Every open read connection _get_db() has made, on any thread, so close_db()
+# can release them all. Route threads outlive lifespan shutdown, so their
 # thread-local connections (and file handles) would otherwise stay open.
+# A connection leaves this set when its thread exits (see _ReadOwner), so
+# anyio retiring idle workers does not pile up connections until shutdown.
 _read_conns: set[sqlite3.Connection] = set()
-_read_conns_lock = threading.Lock()
+# Reentrant: a _ReadOwner finalizer can run on a thread that holds the lock.
+_read_conns_lock = threading.RLock()
 # Bumped by close_db(). A thread whose connection is from an older generation
 # was closed underneath it and opens a fresh one on its next _get_db().
 _read_generation = 0
+
+
+class _ReadOwner:
+    """Held only by one thread's ``_read_tls``; freed when that thread exits.
+
+    A ``weakref.finalize`` on it closes the thread's read connection and drops
+    it from ``_read_conns``. A strong reference in the set alone would keep
+    the connection open after its worker thread is gone.
+    """
+
+    __slots__ = ("__weakref__",)
+
+
+def _release_read_conn(conn: sqlite3.Connection) -> None:
+    with _read_conns_lock:
+        _read_conns.discard(conn)
+    try:
+        conn.close()
+    except Exception:
+        log.debug("Failed to close read connection", exc_info=True)
 
 
 def _get_db() -> sqlite3.Connection:
@@ -88,10 +112,20 @@ def _get_db() -> sqlite3.Connection:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=30000")
         conn.row_factory = sqlite3.Row
+        owner = _ReadOwner()
+        weakref.finalize(owner, _release_read_conn, conn)
+        # Read the generation under the lock close_db() bumps it under: either
+        # close_db()'s snapshot includes this connection, or this connection
+        # belongs to the new generation. A connection opened as close_db()
+        # runs at shutdown is then released when its thread exits.
         with _read_conns_lock:
             _read_conns.add(conn)
+            generation = _read_generation
         _read_tls.conn = conn
-        _read_tls.opened = (conn, _read_generation)
+        _read_tls.opened = (conn, generation)
+        # Replacing a stale owner fires its finalizer, which releases the
+        # old connection (already closed by close_db(); close() is idempotent).
+        _read_tls.owner = owner
     return conn
 
 
@@ -268,10 +302,10 @@ def close_db() -> None:
     init_db() before re-pointing at a new file).
     """
     global _db, _read_generation
-    # Bump first so a thread that reads after this opens a new connection
-    # instead of reusing the one closed below.
-    _read_generation += 1
+    # Bump and snapshot together under the lock, so a thread that reads after
+    # this opens a new connection instead of reusing one closed below.
     with _read_conns_lock:
+        _read_generation += 1
         conns = list(_read_conns)
         _read_conns.clear()
     for conn in conns:

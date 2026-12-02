@@ -1069,6 +1069,24 @@ class TestReadConnectionShutdown:
             assert second is not first
             assert self._run_on(pool, lambda: second.execute("SELECT 1").fetchone()[0]) == 1
 
+    def test_read_connection_is_released_when_its_thread_exits(self):
+        """An exited worker's connection is closed and untracked before close_db().
+
+        anyio retires idle worker threads; their connections must not pile up
+        in ``_read_conns`` until shutdown.
+        """
+        import threading
+
+        box = {}
+        worker = threading.Thread(target=lambda: box.setdefault("conn", store._get_db()))
+        worker.start()
+        worker.join()
+        conn = box.pop("conn")
+
+        assert conn not in store._read_conns
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+
 
 class TestExistingSessionEvalEnrichment:
     def test_existing_default_session_can_be_grouped_into_eval_experiment(self):
