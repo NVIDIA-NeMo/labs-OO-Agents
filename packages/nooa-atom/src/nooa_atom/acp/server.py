@@ -46,6 +46,7 @@ from acp.schema import (
     ElicitationFormSessionMode,
     ElicitationSchema,
     ElicitationStringPropertySchema,
+    ElicitationUrlSessionMode,
     HttpMcpServer,
     Implementation,
     ListSessionsResponse,
@@ -148,6 +149,10 @@ INJECT_SOURCE = "acp:inject"
 
 _CANCELLED = object()  # a client request stopped by session/cancel
 _DISMISSED = object()  # the person declined or dismissed a local form
+
+# ``initialize`` params ``_meta`` key: ``"remote"`` says the client's browser
+# runs on another machine, so a loopback sign-in callback cannot reach NOOA.
+BROWSER_META = "dev.nooa/browser"
 
 _CONNECT_TEXT = (
     "Connecting a model provider needs the terminal for now: run `nooa connect` in a "
@@ -292,6 +297,8 @@ class AtomACPAgent:
         self._pool_dialects: tuple[PoolDialect, ...] = ()
         # The client is Pool and has not failed a Pool form request.
         self._pool_forms = False
+        # The client said its browser is on another machine (``BROWSER_META``).
+        self._browser_remote = False
         self._bridges: dict[str, ACPEventBridge] = {}
         self._background: set[asyncio.Task[None]] = set()
         self._title_checked: set[str] = set()
@@ -367,7 +374,8 @@ class AtomACPAgent:
         client_info: Implementation | None = None,
         **kwargs: Any,
     ) -> InitializeResponse:
-        del kwargs
+        # The router merges the request's ``_meta`` into the keywords.
+        self._browser_remote = kwargs.get(BROWSER_META) == "remote"
         self.client_capabilities = client_capabilities
         self._pool_dialects = pool_dialects(client_info)
         self._pool_client = bool(self._pool_dialects)
@@ -964,6 +972,89 @@ class AtomACPAgent:
             and capabilities.elicitation.form is not None
         )
 
+    def _client_opens_urls(self) -> bool:
+        """Whether MCP sign-ins can go to the client as URL elicitations.
+
+        The client advertised ``elicitation.url`` and did not say its browser
+        is remote (initialize ``_meta`` ``{"dev.nooa/browser": "remote"}``):
+        the browser must reach NOOA's loopback callback listener.
+        """
+        capabilities = self.client_capabilities
+        return (
+            not self._browser_remote
+            and capabilities is not None
+            and capabilities.elicitation is not None
+            and capabilities.elicitation.url is not None
+        )
+
+    def _install_url_sign_in(self, session: Session) -> None:
+        """Hand the session's MCP sign-ins to the client as URL elicitations, if it can.
+
+        Root sessions only: a child session's MCP servers keep the pasted
+        sign-in (``/mcp auth``), since its sign-in prompt has no client
+        session of its own to go to.
+        """
+        if session.parent_id is not None or not self._client_opens_urls():
+            return
+        servers = session.mcp_servers()
+        install = getattr(servers, "set_url_sign_in", None)
+        if not callable(install):
+            return
+
+        def handler(name: str, url: str) -> None:
+            self._spawn(self._url_sign_in(session, servers, name, url), name="nooa-acp-mcp-sign-in")
+
+        install(handler)
+
+    async def _url_sign_in(self, session: Session, servers: Any, name: str, url: str) -> None:
+        """Ask the client to open a sign-in link, then report how the sign-in ended.
+
+        accept: wait for the sign-in (the loopback listener catches the
+        redirect), send ``elicitation/complete`` and publish the outcome.
+        decline/cancel (or Stop): cancel the sign-in. A failed request: publish
+        the paste instructions (``/mcp auth`` still finishes it).
+        """
+        from nooa_atom.skills.mcp_servers import paste_sign_in_text
+
+        conn = self._require_conn()
+        elicitation_id = uuid.uuid4().hex
+        request = conn.create_elicitation(
+            message=f"Sign in to MCP server {name!r}.",
+            mode=ElicitationUrlSessionMode(
+                session_id=session.id, elicitation_id=elicitation_id, url=url
+            ),
+        )
+        response = await self._client_call(session.id, request)
+        if response is None:
+            await self._publish_text(session, paste_sign_in_text(name, url))
+            return
+        action = (
+            response.get("action")
+            if isinstance(response, dict)
+            else getattr(response, "action", None)
+        )
+        if response is _CANCELLED or action != "accept":
+            await servers.cancel_sign_in(name)
+            await self._publish_text(session, f"Sign-in to MCP server {name!r} cancelled.")
+            return
+        try:
+            text = await servers.wait_sign_in(name)
+        except Exception as exc:
+            text = f"MCP server {name!r} did not connect after the sign-in: {exc}"
+        try:
+            await conn.complete_elicitation(elicitation_id=elicitation_id)
+        except Exception:
+            logger.warning("elicitation/complete failed in session %s", session.id, exc_info=True)
+        await self._publish_text(session, text)
+
+    async def _publish_text(self, session: Session, text: str) -> None:
+        bridge = self._bridges.get(session.id)
+        if bridge is None:
+            return
+        bridge.publish(update_agent_message(text_block(text)))
+        with suppress(Exception):
+            await bridge.flush()
+
     def _client_answer_is_current(
         self, session: Session, bridge: ACPEventBridge, epoch: int
     ) -> bool:
@@ -1402,6 +1493,8 @@ class AtomACPAgent:
         one the agent provides (``shell``, ``repo``) is skipped with a
         warning, so the session stays usable instead of failing.
         """
+        # Before the agent's set-up: it may connect servers that need a sign-in.
+        self._install_url_sign_in(session)
         warnings = await session.prepare_tools()
         tools, mcp_warnings = await self._create_mcp_tools(mcp_servers)
         warnings.extend(mcp_warnings)
