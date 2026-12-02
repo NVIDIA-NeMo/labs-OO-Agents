@@ -194,6 +194,37 @@ def _is_utf8_str(value: Any) -> bool:
     return True
 
 
+def _utf8_safe_text(text: str) -> str:
+    """``text`` with each lone surrogate written as the text ``\\udXXX``, so UTF-8 can encode it.
+
+    Python strings can hold lone surrogates (``os.listdir`` and ``os.fsdecode``
+    keep a non-UTF-8 byte of a file name as one), but UTF-8 cannot encode them,
+    and pydantic-core refuses them in a JSON dump. The context renderer sends
+    them to the model as the same text.
+    """
+    if text.isascii():
+        return text
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
+    return text
+
+
+def _utf8_safe_json(data: Any) -> Any:
+    """``model_dump(mode="json")`` data with ``_utf8_safe_text`` applied to every string."""
+    if isinstance(data, str):
+        return _utf8_safe_text(data)
+    if isinstance(data, dict):
+        return {
+            (_utf8_safe_text(key) if isinstance(key, str) else key): _utf8_safe_json(value)
+            for key, value in data.items()
+        }
+    if isinstance(data, list | tuple):
+        return [_utf8_safe_json(item) for item in data]
+    return data
+
+
 def _is_plain_json(value: Any) -> bool:
     """True if ``value`` is built only from plain JSON types, checked within fixed bounds.
 
@@ -302,6 +333,11 @@ class PythonOutput(EventBase):  # type: ignore[misc]
     def _serialize_value(self, value: Any, _info: Any) -> Any:
         """See :func:`_json_safe`."""
         return _json_safe(value)
+
+    @field_serializer("stdout", "stderr", "error", when_used="json")
+    def _serialize_text(self, value: str) -> str:
+        """A cell can print a lone surrogate (a non-UTF-8 file name); see ``_utf8_safe_text``."""
+        return _utf8_safe_text(value)
 
 
 class BeforeTurn(EventBase):  # type: ignore[misc]

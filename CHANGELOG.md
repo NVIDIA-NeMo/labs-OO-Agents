@@ -6,6 +6,17 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- A cell that prints a file name that is not valid UTF-8, or raises an error
+  naming one, no longer fails the method call. Python keeps such a byte as a
+  lone surrogate (`os.listdir` returns `"report-\udcff.csv"` for the byte
+  0xff), which UTF-8 cannot encode, so storing the cell's `PythonOutput` in the
+  SQLite event store raised `PydanticSerializationError`. `PythonOutput`'s
+  `stdout`, `stderr` and `error` now dump to JSON with each lone surrogate as
+  the text `\udcff`, as the context renderer already sends it to the model, and
+  the SQLite event store stores a lone surrogate in any other event the same
+  way (a tool call whose JSON arguments decode to one, say) instead of failing
+  the turn. Other serialization errors still raise; live events and
+  Python-mode `model_dump()` are unchanged.
 - Text skills (`TextSkill(path=...)`) now have a `files: list[SkillFile]`
   manifest and a skill-local `ShellTools` that starts in the skill root. The
   `read_file()` / `run_script()` helpers are removed; use `skill.shell.read()` /
