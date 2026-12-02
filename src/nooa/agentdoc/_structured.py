@@ -53,6 +53,16 @@ class _InstanceRef:
         return f"{self.class_name}()"
 
 
+class _UnavailableRef:
+    """Marker for a class attribute doc() could not inspect - formats as its note."""
+
+    def __init__(self, note: str):
+        self.note = note
+
+    def __repr__(self) -> str:
+        return self.note
+
+
 def _convert_to_marker(value: Any) -> Any:
     """Convert a value to a clean marker for display.
 
@@ -1109,6 +1119,21 @@ def _extract_plain_class_fields(obj: type) -> list[FieldInfo]:
         # descriptors. REQUIRED guards names that vanished between collection and lookup.
         value = inspect.getattr_static(obj, name, REQUIRED)
         if value is REQUIRED:
+            continue
+        # A placeholder for a missing dependency raises on any attribute access;
+        # show it with its error instead of failing (or silently dropping) it.
+        try:
+            hasattr(value, "__get__")
+        except Exception as exc:  # noqa: BLE001
+            fields.append(
+                FieldInfo(
+                    name=name,
+                    type=type(value).__name__,
+                    default=_UnavailableRef(_unavailable(exc)),
+                    description=None,
+                )
+            )
+            seen_names.add(name)
             continue
         # Skip methods, functions, classmethods, staticmethods, properties
         if callable(value) and not isinstance(value, type):

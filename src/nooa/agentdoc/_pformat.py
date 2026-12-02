@@ -24,7 +24,7 @@ from typing import Any
 from nooa.agentdoc._format_observation import record_truncation
 from nooa.agentdoc._info import REQUIRED, CallableInfo, ModuleInfo, TypeInfo
 from nooa.agentdoc._metadata import is_expand_false
-from nooa.agentdoc._structured import _ClassRef, _InstanceRef
+from nooa.agentdoc._structured import _ClassRef, _InstanceRef, _UnavailableRef
 from nooa.agentdoc._visibility import _resolve_type_hints, _type_hint_scope
 from nooa.agentdoc.protocols import SupportsInstanceValues
 
@@ -44,7 +44,7 @@ def _resolve_field_type_class(field_default: Any, context_obj: type | None) -> t
     if field_default is REQUIRED or field_default is ...:
         return None
 
-    if isinstance(field_default, (_InstanceRef, _ClassRef)):
+    if isinstance(field_default, (_InstanceRef, _ClassRef, _UnavailableRef)):
         class_name = getattr(field_default, "class_name", None) or getattr(
             field_default, "name", None
         )
@@ -433,9 +433,9 @@ def _is_structured_instance(obj: Any, *, respect_custom_repr: bool = True) -> bo
     if isinstance(obj, (str, int, float, bool, bytes, bytearray)):
         return False
 
-    from nooa.agentdoc._structured import _ClassRef, _InstanceRef
+    from nooa.agentdoc._structured import _ClassRef, _InstanceRef, _UnavailableRef
 
-    if isinstance(obj, (_ClassRef, _InstanceRef)):
+    if isinstance(obj, (_ClassRef, _InstanceRef, _UnavailableRef)):
         return False
 
     obj_type = type(obj)
@@ -1527,9 +1527,9 @@ def _format_value(
         return
 
     # Handle marker classes from _structured.py (they have clean __repr__)
-    from nooa.agentdoc._structured import _ClassRef, _InstanceRef
+    from nooa.agentdoc._structured import _ClassRef, _InstanceRef, _UnavailableRef
 
-    if isinstance(_object, (_ClassRef, _InstanceRef)):
+    if isinstance(_object, (_ClassRef, _InstanceRef, _UnavailableRef)):
         _stream.write(repr(_object))
         return
 

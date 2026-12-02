@@ -115,3 +115,43 @@ def test_multiline_error_keeps_its_install_hint():
         "Image = <unavailable: ModuleNotFoundError: No module named 'PIL' "
         "Install it with: pip install pillow>" in out
     )
+
+
+class _NonCallableMissing:
+    """Placeholder without __call__ that raises on any attribute access."""
+
+    def __init__(self, exc: BaseException) -> None:
+        object.__setattr__(self, "_exc", exc)
+
+    def __getattribute__(self, name: str):
+        if name in {"_exc", "__class__"}:
+            return object.__getattribute__(self, name)
+        raise object.__getattribute__(self, "_exc")
+
+
+def test_class_page_shows_callable_placeholder_attribute():
+    class Renderer:
+        """Draws meshes."""
+
+        Image = _MissingDependency(ModuleNotFoundError("No module named 'PIL'"))
+
+        def draw(self) -> None:
+            """Draw the mesh."""
+
+    out = doc(Renderer)
+
+    assert "draw" in out
+    assert "Image" in out
+    assert "<unavailable: ModuleNotFoundError: No module named 'PIL'>" in out
+
+
+def test_class_page_shows_non_callable_placeholder_attribute():
+    class Exporter:
+        """Writes files."""
+
+        backend = _NonCallableMissing(ImportError("No module named 'shapely'"))
+
+    out = doc(Exporter)
+
+    assert "backend" in out
+    assert "<unavailable: ImportError: No module named 'shapely'>" in out
