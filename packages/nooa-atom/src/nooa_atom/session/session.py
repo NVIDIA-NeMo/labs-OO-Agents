@@ -1165,6 +1165,14 @@ class Session:
             return []
         return [str(warning) for warning in await hook()]
 
+    def mcp_servers(self) -> Any:
+        """The agent's configured MCP servers (``skills.mcp``), or ``None``.
+
+        A host uses it to install host-side hooks such as
+        ``MCPServers.set_url_sign_in``.
+        """
+        return getattr(getattr(self._agent, "skills", None), "mcp", None)
+
     async def inherit_tools(self, parent: "Session") -> list[str]:
         """Share ``parent``'s connected tools with this child; return warnings.
 

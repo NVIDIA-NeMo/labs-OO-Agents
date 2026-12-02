@@ -7,6 +7,19 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `nooa-atom`: MCP sign-in through ACP URL elicitation. When the client
+  advertises `elicitation.url` (and its initialize `_meta` does not say
+  `"dev.nooa/browser": "remote"`), an MCP server's OAuth sign-in in a root
+  session is sent as `elicitation/create` with `mode: "url"`; a one-off
+  listener on `127.0.0.1:<ephemeral port>/callback` catches the redirect
+  (`mcp_auth.LoopbackCallback`), NOOA sends `elicitation/complete` and
+  reports the outcome; declining cancels the sign-in. Servers with
+  `oauth_client_id` or `oauth_redirect_uri`, clients without the capability
+  and a listener that cannot bind keep the pasted sign-in and its text. A
+  sandbox host router may forward the `127.0.0.1:<port>` callback (the
+  `redirect_uri` is in the link's query); the installer handles that. New
+  `MCPServers.set_url_sign_in`, `wait_sign_in`, `cancel_sign_in`,
+  `MCPSignInRequired.via_url` and `Session.mcp_servers()`.
 - `nooa-atom`: `run_task` keeps its result when a job's outcome is delivered
   after the root returned `Done`. The queued `JobEvent` used to start a late
   turn, and `TaskRun.events` then held the turn loop's live-payload events
