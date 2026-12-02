@@ -73,3 +73,31 @@ def test_multi_object_doc_with_a_placeholder_module():
     out = doc(_module_with_placeholder(), types)
 
     assert "<unavailable: ModuleNotFoundError" in out
+
+
+def test_unprintable_error_still_gives_a_marker():
+    class _BadError(ImportError):
+        def __str__(self) -> str:
+            raise RuntimeError("cannot format")
+
+    module = _module_with_placeholder()
+    module.Image = _MissingDependency(_BadError())
+
+    out = doc(module)
+
+    assert "Image = <unavailable: _BadError>" in out
+    assert "load_texture" in out
+
+
+def test_module_typed_member_that_fails_shows_its_marker():
+    class _BrokenModule(types.ModuleType):
+        @property
+        def __name__(self):  # type: ignore[override]
+            raise ImportError("No module named 'networkx'")
+
+    module = _module_with_placeholder()
+    module.nx = _BrokenModule("networkx_stub")
+
+    out = doc(module)
+
+    assert "nx = <unavailable: ImportError: No module named 'networkx'>" in out

@@ -268,9 +268,13 @@ def extract_callable_info(obj: Any) -> CallableInfo:
 
 def _unavailable(exc: BaseException) -> str:
     """One-line note for a member doc() could not inspect."""
-    message = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
-    detail = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
-    return f"<unavailable: {detail}>"
+    kind = type(exc).__name__
+    try:
+        text = str(exc).strip()
+    except Exception:  # noqa: BLE001 - a broken __str__ must not undo the recovery
+        return f"<unavailable: {kind}>"
+    message = text.splitlines()[0] if text else ""
+    return f"<unavailable: {kind}: {message}>" if message else f"<unavailable: {kind}>"
 
 
 def extract_module_info(obj: Any) -> ModuleInfo:
@@ -321,7 +325,6 @@ def extract_module_info(obj: Any) -> ModuleInfo:
         try:
             if inspect.ismodule(attr):
                 # Module-typed attributes render as submodule references, not raw repr
-                module_attr_names.add(sym_name)
                 qualified = attr.__name__
                 raw_doc = inspect.getdoc(attr) or ""
                 first_line: str | None = raw_doc.split("\n")[0].strip() or None
@@ -329,6 +332,9 @@ def extract_module_info(obj: Any) -> ModuleInfo:
                 if first_line and first_line.startswith(f"{qualified} — "):
                     first_line = first_line[len(f"{qualified} — ") :]
                 submodules_from_attrs.append((qualified, first_line))
+                # Only after the entry exists: a failed member stays in ordered_names
+                # so its unavailable marker renders.
+                module_attr_names.add(sym_name)
             elif inspect.isclass(attr):
                 raw_doc = inspect.getdoc(attr) or ""
                 first_line = raw_doc.split("\n")[0].strip() or None
