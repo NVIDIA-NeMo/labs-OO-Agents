@@ -28,20 +28,14 @@ AgentFactory = Callable[[SessionOptions, StorageManager], InteractiveAgent]
 ATOM_AGENT = "nooa_atom.agent:AtomAgent"
 """The Atom agent. ``nooa_atom.agent.agent:AtomAgent`` names the same class."""
 LEGACY_AGENT_SPECS = {
-    "nooa_cli.tui.agent:TUIAgent": ATOM_AGENT,
-    "nooa_cli.coding.legacy_agent:TUIAgent": ATOM_AGENT,
-    "nooa_cli.tui.experimental_agent:ExperimentalTUIAgent": ATOM_AGENT,
-    "nooa_cli.coding.experimental_agent:ExperimentalTUIAgent": ATOM_AGENT,
     # What nooa-coder, the package before nooa-atom, recorded.
     "nooa_coder.coding.agent:CodingAgent": ATOM_AGENT,
     "nooa_coder.coding.experimental_agent:ExperimentalCodingAgent": ATOM_AGENT,
     # Spellings from before the agent moved out of nooa-cli.
     "nooa_cli.coding.agent:CodingAgent": ATOM_AGENT,
     "nooa_cli.coding.experimental_agent:ExperimentalCodingAgent": ATOM_AGENT,
-    # What the nooa-acp server and the old TUI record as a session's agent.
+    # What the nooa-acp server records as a session's agent.
     "CodingAgent": ATOM_AGENT,
-    "TUIAgent": ATOM_AGENT,
-    "ExperimentalTUIAgent": ATOM_AGENT,
     # ExperimentalAtomAgent was removed; it differed from AtomAgent only in its
     # prompt wording and the missing context-usage block, so its saved sessions
     # (and those of the experimental agents before it) load as AtomAgent.
@@ -106,7 +100,7 @@ def load_agent_class(spec: str, *, base: str | Path | None = None) -> type[Inter
             f"Agent spec {spec!r} must look like 'module:Class' or 'file.py:Class'"
         )
     target: Any
-    if _is_file_spec(module_name):
+    if is_file_spec(module_name):
         file_path = Path(module_name).expanduser()
         if not file_path.is_absolute() and base is not None:
             file_path = Path(base).expanduser() / file_path
@@ -132,7 +126,7 @@ def load_agent_class(spec: str, *, base: str | Path | None = None) -> type[Inter
     return target
 
 
-def _is_file_spec(module_name: str) -> bool:
+def is_file_spec(module_name: str) -> bool:
     return module_name.endswith(".py") or "/" in module_name or module_name.startswith((".", "~"))
 
 

@@ -9,7 +9,7 @@ import inspect
 import logging
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -258,12 +258,12 @@ class SkillRegistry(Skill):
         """Return the discovery record for *name*, or ``None`` if unknown.
 
         Public accessor for a single discovered entry (``name``,
-        ``category``, ``entry_point``). Host code (e.g. the TUI
+        ``category``, ``entry_point``). Host code (e.g. a host's
         completer) uses this instead of reaching into ``_discovered``.
         """
         return self._discovered.get(name)
 
-    def discover_libs(self, libs_path: "Path") -> None:
+    def discover_libs(self, libs_path: "Path", *, names: Iterable[str] | None = None) -> None:
         """Scan a libs directory and register each skill in it.
 
         Each subdirectory containing a pyproject.toml is imported and
@@ -281,27 +281,33 @@ class SkillRegistry(Skill):
 
         Args:
             libs_path: Directory containing skill packages and text skills.
+            names: Only the subdirectories with these names (default: all).
         """
         from pathlib import Path
 
         libs_path = Path(libs_path)
         if not libs_path.is_dir():
             return
+        only = None if names is None else frozenset(names)
         for entry in sorted(libs_path.iterdir()):
+            if only is not None and entry.name not in only:
+                continue
             if (
                 entry.is_dir()
                 and not (entry / "pyproject.toml").exists()
                 and ((entry / "SKILL.md").exists() or (entry / "skill.md").exists())
             ):
                 self._register_local_text_skill(entry)
-        self._discover_packages(libs_path)
+        self._discover_packages(libs_path, only)
 
-    def _discover_packages(self, libs_path: "Path") -> None:
-        """Import and register each pyproject.toml subdirectory of ``libs_path``."""
+    def _discover_packages(self, libs_path: "Path", only: frozenset[str] | None = None) -> None:
+        """Import and register each pyproject.toml subdirectory of ``libs_path`` (named in ``only``)."""
         libraries = [
             entry
             for entry in sorted(libs_path.iterdir())
-            if entry.is_dir() and (entry / "pyproject.toml").exists()
+            if entry.is_dir()
+            and (entry / "pyproject.toml").exists()
+            and (only is None or entry.name in only)
         ]
         for lib_dir in libraries:
             lib_name = lib_dir.name
@@ -669,11 +675,22 @@ class SkillRegistry(Skill):
             # the model kept being told it still had one. Re-registering the
             # same name is still fine.
             raise ValueError(f"Cannot register skill {name!r} as agent attr {attr!r}: {conflict}")
+        existing_agent = getattr(skill, "_agent", None)
+        if (
+            existing_agent is not None
+            and existing_agent is not self._agent
+            and inspect.iscoroutinefunction(getattr(skill, "detach", None))
+        ):
+            # register() is synchronous, so it cannot await this detach() (for
+            # a text skill, closing its shell). Refuse instead of skipping it.
+            raise ValueError(
+                f"Cannot register skill {name!r}: it is attached to another agent and its "
+                "detach() is async; await skill.detach() first, or register a new instance"
+            )
         if hasattr(self._agent, attr) and attr not in set(self._attr_map.values()):
             logger.warning("Skill %s overwrites existing agent attr '%s'", name, attr)
         setattr(self._agent, attr, skill)
         if hasattr(skill, "attach"):
-            existing_agent = getattr(skill, "_agent", None)
             if existing_agent is not None and existing_agent is not self._agent:
                 if hasattr(skill, "detach"):
                     skill.detach()
@@ -738,7 +755,7 @@ class SkillRegistry(Skill):
             self._unhide_skill(name)
             self._register_context_block(name)
 
-        # Refresh slash commands so the TUI picks up @slash_command methods
+        # Refresh slash commands so the host picks up @slash_command methods
         if matched:
             cmd_reg = getattr(self._agent, "_command_registry", None)
             if cmd_reg is not None and hasattr(cmd_reg, "refresh_skill_commands"):

@@ -29,6 +29,7 @@ from nooa.llm_types import (
 from nooa.unifiedllm.cache_policy import (
     add_session_affinity_header,
     apply_cache_policy,
+    drop_chat_prompt_cache_key,
     enable_openai_explicit_cache,
     reject_boundary_dict,
     reject_legacy_cache_config,
@@ -67,7 +68,7 @@ litellm.modify_params = True
 # litellm defaults to aiohttp for async HTTP (faster than httpx at high RPS).
 # But it never closes sessions on shutdown, producing noisy ResourceWarnings:
 #   "Unclosed client session" / "Unclosed connector"
-# For a TUI agent making sequential calls the perf difference is irrelevant,
+# For an interactive agent making sequential calls the perf difference is irrelevant,
 # and we already patch httpx for connection management. Disable aiohttp.
 litellm.disable_aiohttp_transport = True
 
@@ -2670,6 +2671,7 @@ class CompletionClient(UnifiedLLM):
             api_params.pop("tool_choice")
 
         add_session_affinity_header(api_params)
+        drop_chat_prompt_cache_key(api_params)
         # RetryConfig owns endpoint retries. LiteLLM otherwise has the OpenAI SDK
         # retry each attempt twice more, tripling the configured budget. An
         # explicit max_retries passthrough still opts into SDK retries.
@@ -2791,6 +2793,7 @@ class CompletionClient(UnifiedLLM):
             api_params.pop("tool_choice")
 
         add_session_affinity_header(api_params)
+        drop_chat_prompt_cache_key(api_params)
         # RetryConfig owns endpoint retries. LiteLLM otherwise has the OpenAI SDK
         # retry each attempt twice more, tripling the configured budget. An
         # explicit max_retries passthrough still opts into SDK retries.
