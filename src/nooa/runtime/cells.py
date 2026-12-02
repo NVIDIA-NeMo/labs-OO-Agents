@@ -36,9 +36,10 @@ def __getattr__(name: str) -> Any:
         # invoke hooks on live namespace values during snapshot class lookup.
         if not issubclass(type(value), type):
             continue
-        # Call type's implementation directly: even getattr_static can consult
-        # a custom metaclass's __dict__ through its __getattribute__ hook.
-        module = type.__getattribute__(value, "__dict__").get("__module__")
+        # Use type's built-in descriptor directly: normal lookup (even via
+        # type.__getattribute__) can run a metaclass's __dict__ property.
+        namespace_dict = type.__dict__["__dict__"].__get__(value, type(value))
+        module = namespace_dict.get("__module__")
         if type(module) is str and module == __name__:
             return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
