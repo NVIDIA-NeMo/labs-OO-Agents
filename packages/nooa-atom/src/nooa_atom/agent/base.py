@@ -379,10 +379,12 @@ class AtomAgentBase(InteractiveAgent):
 
     @no_trace
     def _note_untrusted_workspace(self) -> None:
-        """Tell the agent, in its skills status, that the untrusted folder's skills are off.
+        """Tell the agent that the untrusted folder's skills are off, and what to tell the user.
 
-        Called by the agent factory for a session. Nothing when the folder is
-        trusted or has no skills or model settings of its own.
+        A ``Notification`` at session start, plus the same line in the skills
+        status (it stays after compaction). Called by the agent factory for a
+        session. Nothing when the folder is trusted or has no skills or model
+        settings of its own.
         """
         from nooa_atom.workspace.settings import untrusted_agent_notice
 
@@ -393,6 +395,7 @@ class AtomAgentBase(InteractiveAgent):
             return
         self._untrusted_notice = notice
         self.skills.registry.add_notice(notice.status_line)
+        self.event_manager.add(Notification(source="workspace", description=notice.status_line))
 
     @no_trace
     def _missing_skill_hint(self) -> str:

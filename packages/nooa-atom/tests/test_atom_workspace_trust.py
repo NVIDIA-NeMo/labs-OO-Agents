@@ -148,6 +148,8 @@ async def test_untrusted_session_agent_loads_nothing_from_the_workspace(
         # The agent is told why, and that only the user can fix it.
         assert agent.skills.registry.notices() == [_AGENT_LINE]
         assert _AGENT_LINE in agent.skills.status()
+        # ...and gets the same line once at session start, as a notification.
+        assert _notifications(agent) == [_AGENT_LINE]
         assert not hasattr(agent, "workspace_untrusted_notice")
         assert not hasattr(agent, "trust_workspace")
         assert agent.slash_commands.get("trust") is not None
@@ -500,7 +502,7 @@ async def test_trust_from_another_session_reaches_this_one(user_dir, workspace, 
 
         assert "Trusted" in first._trust_folder()
         assert first.skills.registry.notices() == []
-        assert _notifications(first) == [_TRUSTED_NOTICE]
+        assert _notifications(first) == [_AGENT_LINE, _TRUSTED_NOTICE]
         assert "local.notes" not in second.skills.registry.loaded()
 
         _begin_turn(second)
@@ -510,9 +512,9 @@ async def test_trust_from_another_session_reaches_this_one(user_dir, workspace, 
         assert {"local.evil", "local.notes"} <= set(second.skills.activated())
         assert {"ext.probe", "cmd.hello"} <= set(second.skills.registry.discovered())
         assert second.slash_commands.get("hello") is not None
-        assert _notifications(second) == [_TRUSTED_NOTICE]
+        assert _notifications(second) == [_AGENT_LINE, _TRUSTED_NOTICE]
         _begin_turn(second)  # once
-        assert len(_notifications(second)) == 1
+        assert len(_notifications(second)) == 2
         assert await second.skills.activate(["missing"]) == (
             "missing: no such skill; try self.skills.search('missing')"
         )
@@ -528,7 +530,9 @@ async def test_late_trust_mentions_model_settings(user_dir, workspace):
     try:
         first._trust_folder()
         _begin_turn(second)
-        assert _notifications(second) == [
+        notes = _notifications(second)
+        assert notes[0].startswith("This folder isn't trusted, so its skills and model settings")
+        assert notes[1:] == [
             _TRUSTED_NOTICE
             + " Its model settings (.nooa/llm_config.yaml) apply from the next session."
         ]
