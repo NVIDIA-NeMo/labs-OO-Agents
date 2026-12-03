@@ -233,6 +233,8 @@ class FakeHeaderMCPServer(FakeOAuthServer):
         # The status of a refused request (a test sets 401 for an expired token).
         self.status = 403
         self.seen: list[str | None] = []
+        # The Authorization header of each /mcp request (None when absent).
+        self.authorization: list[str | None] = []
 
     def _app(self):
         mcp = FastMCP("fake", stateless_http=True, json_response=True)
@@ -249,6 +251,8 @@ class FakeHeaderMCPServer(FakeOAuthServer):
             if scope["type"] == "http" and scope["path"].startswith("/mcp"):
                 given = dict(scope["headers"]).get(server.header.encode())
                 server.seen.append(given.decode() if given is not None else None)
+                auth = dict(scope["headers"]).get(b"authorization")
+                server.authorization.append(auth.decode() if auth is not None else None)
                 if given is None or given.decode() != server.value:
                     await Response(status_code=server.status)(scope, receive, send)
                     return

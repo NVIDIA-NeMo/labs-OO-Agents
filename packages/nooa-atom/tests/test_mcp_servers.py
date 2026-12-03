@@ -473,7 +473,8 @@ async def test_a_granted_tool_never_tries_oauth_on_a_later_401(servers, monkeypa
         server.stop()
     assert refreshes == []
     assert servers._token_path.read_text() == cached  # nothing written
-    assert "cached-user-token" not in json.dumps(server.seen)
+    assert len(server.authorization) >= 2  # discovery and the refused call
+    assert not any("cached-user-token" in (auth or "") for auth in server.authorization)
 
 
 def test_a_child_keeps_the_grant_over_an_mcp_json_written_after_the_root_connected(
