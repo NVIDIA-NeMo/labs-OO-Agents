@@ -242,6 +242,13 @@ class MCPServers:
             if not isinstance(name, str) or not isinstance(definition, dict):
                 raise ValueError("each atom.mcp_servers entry must map a name to a mapping")
             fresh[name] = copy.deepcopy(definition)
+        # A server the host registered and trusts (a Gym grant) keeps its
+        # definition: a same-named saved entry must not replace it.
+        for name in sorted(self._registered_server_names & set(self._trusted) & set(fresh)):
+            logger.warning(
+                "Ignoring the saved definition of MCP server %r: the host granted that name", name
+            )
+            del fresh[name]
 
         removed = self._settings_server_names - set(fresh)
         changed = {
@@ -556,19 +563,41 @@ class MCPServers:
         environment: dict[str, str],
         tool_call_timeout: timedelta = timedelta(seconds=60),
     ) -> Any:
-        """Connect a host-trusted HTTP server with its own headers; no OAuth, no token file."""
-        try:
-            return await MCPManager.create_url_server(
+        """Connect a host-trusted HTTP server with its own headers; no OAuth, no token file.
+
+        The opening is tracked in ``_opening`` like an OAuth one, so
+        ``forget_auth`` can stop it, and a stopped opening never attaches.
+        """
+        opening = asyncio.create_task(
+            MCPManager.create_url_server(
                 name,
                 config["url"],
                 headers=dict(config.get("headers") or {}),
                 transport=config["transport"],
                 tool_call_timeout=tool_call_timeout,
             )
+        )
+        pending = _PendingSignIn(PastedSignIn(), opening, activate=True)
+        pending.url = config.get("url")
+        self._opening[name] = pending
+        try:
+            tool = await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            opening.cancel()
+            await asyncio.gather(opening, return_exceptions=True)
+            raise
         except Exception as exc:
+            if pending.stopped:
+                raise asyncio.CancelledError from None
             message = _connection_error(request, exc, environment)
             self._errors[name] = message
             raise RuntimeError(f"MCP server {name!r} connection failed: {message}") from None
+        finally:
+            self._opening.pop(name, None)
+        if pending.stopped:
+            # forget_auth ran while it opened: the server stays disconnected.
+            raise asyncio.CancelledError
+        return tool
 
     async def _discover(
         self,

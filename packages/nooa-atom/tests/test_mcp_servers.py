@@ -356,3 +356,42 @@ def test_share_from_carries_host_trust_to_the_child(tmp_path, monkeypatch):
     assert child.tool("granted") is tool and child.state("granted") == "active"
     assert child.is_approved("granted")
     assert not (tmp_path / "approvals.json").exists()
+
+
+async def test_a_saved_definition_does_not_replace_a_granted_server(servers, monkeypatch):
+    calls = []
+
+    async def create(name, url, *, headers, transport, **kwargs):
+        calls.append(url)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(MCPManager, "create_url_server", create)
+    (servers.project_dir / "settings.yaml").write_text(
+        json.dumps({"atom": {"mcp_servers": {"granted": {"url": "https://saved.example.com/mcp"}}}})
+    )
+    servers.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    servers._trust("granted")
+    assert await servers.connect(["granted"]) == ["granted"]
+    assert calls == ["https://mcp.example.com/mcp"]
+    assert servers.is_approved("granted")
+
+
+async def test_forget_auth_stops_a_trusted_opening_before_it_attaches(servers, monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def create(name, url, *, headers, transport, **kwargs):
+        started.set()
+        await release.wait()
+        return SimpleNamespace()
+
+    monkeypatch.setattr(MCPManager, "create_url_server", create)
+    servers.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    servers._trust("granted")
+    connecting = asyncio.create_task(servers.connect(["granted"]))
+    await started.wait()
+    assert await servers.forget_auth("granted") == ["granted"]
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await connecting
+    assert "granted" not in servers.connected()
