@@ -370,9 +370,10 @@ bindings for deletion. It is not an automatic background expiry service.
 
 ## Preloading libraries into python_cell
 
-A host can give every cell extra libraries without an `AtomAgent` subclass.
-The names are bound in each root and child session's cells and listed in the
-"Already in scope" block like the module's own imports:
+A host can give `python_cell` extra libraries without an `AtomAgent` subclass.
+The names are bound in each root and child session's `python_cell` and listed in
+the "Already in scope" block like the module's own imports. Other generated
+methods a subclass adds with its own strategy do not get them:
 
 ```python
 AtomAgent(preload=["import numpy as np", "from pxr import Usd, UsdGeom"])

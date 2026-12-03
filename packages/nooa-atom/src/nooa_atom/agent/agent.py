@@ -714,8 +714,10 @@ class AtomAgent(
         ``instructions`` become the static ``role`` block of the prompt prefix;
         ``None``, empty or whitespace-only text adds no block.
 
-        ``preload`` names libraries every cell of this agent sees and its
-        "Already in scope" block lists, without a subclass: import statements
+        ``preload`` names libraries this agent's ``python_cell`` (the ``handle``
+        turn) sees and its "Already in scope" block lists, without a subclass.
+        Other generated methods a subclass adds with its own strategy do not
+        get them. Entries are import statements
         (``["import numpy as np", "from pxr import Usd"]``) or
         ``{cell name: dotted path}`` (``{"np": "numpy"}``). They are imported
         before the first cell; one that fails is skipped with a warning
