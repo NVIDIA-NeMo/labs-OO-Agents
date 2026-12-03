@@ -64,6 +64,7 @@ from nooa_atom.agent.activity import (
     TerminalCommandOutput,
     TerminalCommandStarted,
 )
+from nooa_atom.limits import AtomLimits
 from nooa_atom.session.items import (
     USAGE_FIELDS,
     AgentEventUpdate,
@@ -89,15 +90,7 @@ _MAX_TITLE_CODE_CHARS = 80
 # Values of return_result(...): the turn's result, not a cell's output.
 _TURN_RESULTS = (Done, NeedInput, Waiting)
 
-# Bound on a rendered Out[n] value; large results belong in the agent's
-# context, not repeated in full inside a client tool card.
-_MAX_VALUE_CHARS = 10_000
-# A value keeps both ends, as agentdoc does; "repr" shows objects capture
-# cannot read through their own repr, as pformat did.
-_VALUE_LIMITS = Limits(
-    max_chars=_MAX_VALUE_CHARS, max_string=_MAX_VALUE_CHARS, tail_share=0.5, fallback="repr"
-)
-_VALUE_WIDTH = 120  # agentdoc's layout width
+_VALUE_WIDTH = 120  # agentdoc's layout width for an Out[n] value
 
 OWN_SOURCES = frozenset({"acp", "user:declined"})
 """Already-visible client input/permission answers and silent decline markers.
@@ -144,6 +137,8 @@ class BridgedSession(Protocol):
 
     def model_info(self) -> ModelInfo: ...
 
+    def limits(self) -> AtomLimits: ...
+
     def plan(self) -> list[Any]: ...
 
 
@@ -187,17 +182,21 @@ def _observe_future(future: asyncio.Future[None]) -> None:
         future.exception()
 
 
-def _render_value(value: Any) -> str:
-    """An Out[n] value for a tool card, bounded as a whole.
+def _render_value(value: Any, max_chars: int) -> str:
+    """An Out[n] value for a tool card, bounded as a whole by ``max_chars``.
 
-    A string is shown verbatim, cut to ``_MAX_VALUE_CHARS``. Any other value
-    is a ``nooa.snapshot`` capture: its total size and inspection work are
-    bounded, so a large list or dict says what it left out instead of filling
-    a multi-megabyte update that clients may reject (#685).
+    Large results belong in the agent's context, not repeated in full inside
+    a client tool card. A string is shown verbatim, cut to ``max_chars``. Any
+    other value is a ``nooa.snapshot`` capture: its total size and inspection
+    work are bounded, so a large list or dict says what it left out instead of
+    filling a multi-megabyte update that clients may reject (#685). It keeps
+    both ends, as agentdoc does; ``fallback="repr"`` shows what capture cannot
+    read through its own repr, as ``pformat`` did.
     """
     if isinstance(value, str):
-        return pformat(value, max_string=_MAX_VALUE_CHARS, unquote_strings=True)
-    return render_python(capture(value, _VALUE_LIMITS), width=_VALUE_WIDTH)
+        return pformat(value, max_string=max_chars, unquote_strings=True)
+    limits = Limits(max_chars=max_chars, max_string=max_chars, tail_share=0.5, fallback="repr")
+    return render_python(capture(value, limits), width=_VALUE_WIDTH)
 
 
 def _fenced_code(text: str, language: str) -> str:
@@ -893,7 +892,7 @@ class ACPEventBridge:
             # while the agent is reasoning from one. A turn result from
             # return_result(...) is not output: the turn's own messages show it.
             if event.value is not None and not isinstance(event.value, _TURN_RESULTS):
-                rendered = _render_value(event.value)
+                rendered = _render_value(event.value, self.session.limits().acp_value_chars)
                 parts.append(f"Out[{event.execution_count}]: {rendered}")
             cancelled = event.execution_status is ResultStatus.CANCELLED
             output = "\n".join(parts) or ("Cancelled." if cancelled else "Completed.")

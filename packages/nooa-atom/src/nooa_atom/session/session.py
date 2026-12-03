@@ -23,6 +23,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from nooa.config import effective
 from nooa.context_blocks.roles import Role
 from nooa.events import Notification
 from nooa.interactive import (
@@ -38,6 +39,7 @@ from nooa.runtime.turn_loop import TurnLoopEnded, TurnSettled
 from nooa.storage.json_snapshot import snapshot_to_json
 from nooa_atom.agent.reflection_gate import _ReflectionGate
 from nooa_atom.benchmark_policy import POLICY, BenchmarkPolicyViolation
+from nooa_atom.limits import AtomLimits
 from nooa_atom.session.events import (
     ItemAdmitted,
     ItemConsumed,
@@ -1319,6 +1321,10 @@ class Session:
         if self._pending_model is not None:
             return self._pending_model[1]
         return getattr(self._agent, "llm", None)
+
+    def limits(self) -> AtomLimits:
+        """The ``AtomLimits`` in force for this session's agent (``effective(AtomLimits, agent)``)."""
+        return effective(AtomLimits, self._agent)
 
     def model_info(self) -> ModelInfo:
         """The model the next call uses, as data: alias, context window, reasoning levels.

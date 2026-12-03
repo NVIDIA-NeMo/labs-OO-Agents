@@ -29,6 +29,7 @@ from nooa_atom.agent import (
     TerminalCommandOutput,
     TerminalCommandStarted,
 )
+from nooa_atom.limits import AtomLimits
 from nooa_atom.session.items import (
     AgentEventUpdate,
     CancelledUpdate,
@@ -89,6 +90,9 @@ class _FakeSession:
 
     def model_info(self) -> Any:
         return Session.model_info(self)  # type: ignore[arg-type]
+
+    def limits(self) -> Any:
+        return Session.limits(self)  # type: ignore[arg-type]
 
     def _next_llm(self) -> Any:
         return Session._next_llm(self)  # type: ignore[arg-type]
@@ -666,6 +670,30 @@ async def test_a_large_value_card_is_bounded_as_a_whole(tmp_path, value):
     assert len(wire) <= _VALUE_CARD_BUDGET, len(wire)
     text = "".join(str(update) for _, update in client.updates)
     assert "Out[1]: " in text and "len=" in text, text[-500:]  # says what it left out
+    await bridge.close()
+
+
+async def test_the_value_card_bound_is_the_agents_atom_limits(tmp_path):
+    """``AtomLimits.acp_value_chars`` set on the agent is the bound in force."""
+    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path, configs=[AtomLimits(acp_value_chars=100)])
+    client = _RecordingClient()
+    bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
+    agent.event_manager.add(
+        ToolCallEvent(tool_call_id="t1", name="execute_python", arguments={"code": "x"})
+    )
+    agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="t1",
+            execution_status=ResultStatus.COMPLETE,
+            execution_count=1,
+            value=list(range(1_000)),
+        )
+    )
+    await bridge.flush()
+
+    card = next(u for _, u in client.updates if isinstance(u, ToolCallProgress))
+    value = card.content[-1].content.text.split("Out[1]: ", 1)[1]
+    assert "len=1000" in value and len(value) < 1_000, value  # the default shows all 1,000
     await bridge.close()
 
 

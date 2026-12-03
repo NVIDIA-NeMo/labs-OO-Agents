@@ -61,6 +61,16 @@ class AtomLimits(BaseModel):
             )
         ),
     ] = 80
+    acp_value_chars: Annotated[
+        int,
+        Field(
+            description=(
+                "Most characters of a cell's Out[n] value on an ACP Python tool card: "
+                "a string is cut to this length, any other value is rendered within "
+                "it as a whole (nooa.snapshot)."
+            )
+        ),
+    ] = 10_000
 
     @model_validator(mode="after")
     def _check(self) -> "AtomLimits":
@@ -71,6 +81,7 @@ class AtomLimits(BaseModel):
                 "instructions_file_chars",
                 "instructions_total_chars",
                 "deadline_command_chars",
+                "acp_value_chars",
             )
             if getattr(self, name) <= 0
         ]
