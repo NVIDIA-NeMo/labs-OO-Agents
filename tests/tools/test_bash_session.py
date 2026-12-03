@@ -237,3 +237,13 @@ async def test_a_background_job_writing_nonstop_does_not_stall_commands(session)
         assert items[-1] == ("__done__", "0,0")
     finally:
         await asyncio.wait_for(session.run("kill %1"), timeout=10)
+
+
+async def test_a_timed_out_command_keeps_the_cwd_it_reported(session, tmp_path):
+    """The record is cut after its cwd line: the cwd is kept, as for a finished command."""
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    await session.run("pwd() { builtin pwd; sleep 1; }")  # holds the record after its cwd
+    _, _, code = await session.run(f"cd {sub}", timeout=0.3)
+    assert code == 124
+    assert session.cwd == sub.resolve()

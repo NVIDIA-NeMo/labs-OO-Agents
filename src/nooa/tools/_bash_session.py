@@ -779,6 +779,10 @@ class BashSession:
                 self._outstanding_record.append(line)
 
         if timed_out:
+            # A timeout can cut the record after its cwd: keep that, as for a finished command,
+            # but not the job list, which may be incomplete.
+            record = lines if sentinel != self._outstanding_sentinel else self._outstanding_record
+            self._apply_control_record(record, jobs=False)
             proc = self._process
             if proc is not None:
                 recovered = await self._interrupt_and_recover(proc, sentinel, timeout)
@@ -966,11 +970,11 @@ class BashSession:
                 pass
         self._recovering = False
 
-    def _apply_control_record(self, record: list[str]) -> None:
-        """Take the cwd and background jobs from a finished command's control record.
+    def _apply_control_record(self, record: list[str], *, jobs: bool = True) -> None:
+        """Take the cwd and (with ``jobs``) background jobs from a command's control record.
 
-        Only from a whole record (exit code, cwd, then ``jobs -p``): a timeout of a later
-        command spares the jobs named here.
+        The record holds the exit code, the cwd, then ``jobs -p``; a timeout of a later command
+        spares the jobs named here. Pass ``jobs=False`` for a record that may be cut short.
         """
         if (
             len(record) >= 2
@@ -978,9 +982,10 @@ class BashSession:
             and record[1].strip().startswith("/")
         ):
             self._cwd = Path(record[1].strip())
-            self._background_pids = frozenset(
-                int(line) for line in record[2:] if line.strip().isdigit()
-            )
+            if jobs:
+                self._background_pids = frozenset(
+                    int(line) for line in record[2:] if line.strip().isdigit()
+                )
 
     def _sentinel_done(self, sentinel: str) -> None:
         """``sentinel`` is no longer outstanding: it was read, or bash is gone."""
