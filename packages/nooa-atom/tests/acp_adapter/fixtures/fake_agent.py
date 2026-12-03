@@ -15,20 +15,17 @@ import json
 import sys
 import uuid
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 # The ACP subprocess launcher drops PYTHONPATH. Pin this checkout's sources
 # so the wire tests cannot run an editable install from another worktree.
 _ROOT = Path(__file__).resolve().parents[5]
-sys.path[:0] = [
-    str(_ROOT / "src"),
-    str(_ROOT / "packages" / "nooa-atom" / "src"),
-    str(_ROOT / "packages" / "nooa-atom" / "tests"),
-]
+sys.path[:0] = [str(_ROOT / "src"), str(_ROOT / "packages" / "nooa-atom" / "src")]
 
-from atom_test_agents import CellLLM  # noqa: E402
 from nooa_atom.acp.cli import run  # noqa: E402
+from nooa_atom.session.session import Session  # noqa: E402
 
-from nooa.unifiedllm import LLMResponse, ToolCall  # noqa: E402
+from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall  # noqa: E402
 
 
 def _cell(code: str) -> LLMResponse:
@@ -46,7 +43,7 @@ def _cell(code: str) -> LLMResponse:
     )
 
 
-def llm_factory(alias, workspace) -> CellLLM:
+def llm_factory(alias, workspace) -> FakeLLMClient:
     if "--noisy" in sys.argv:
         # What nooa.tracing does when it finds an endpoint: print to stdout.
         print("OTel tracing enabled: noise on stdout", flush=True)
@@ -84,8 +81,10 @@ def llm_factory(alias, workspace) -> CellLLM:
         ]
     # A few spare turns, so tests that prompt again (or a re-queued item) finish.
     script += [_cell("return_result(Done(explanation='again'))") for _ in range(5)]
-    return CellLLM(script)
+    return FakeLLMClient(script)
 
 
 tee = sys.argv[sys.argv.index("--tee") + 1] if "--tee" in sys.argv else None
-run(llm_factory=llm_factory, model="fake", tee=Path(tee) if tee else None)
+# Title generation is covered by the dedicated adapter tests.
+with patch.object(Session, "generate_title", new_callable=AsyncMock):
+    run(llm_factory=llm_factory, model="fake", tee=Path(tee) if tee else None)

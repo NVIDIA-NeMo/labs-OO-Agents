@@ -5,6 +5,7 @@
 import asyncio
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -121,11 +122,15 @@ async def make_adapter(client):
         model: str | None = None,
         client_: Any = None,
         client_info: Any = None,
+        generate_titles: bool = False,
     ) -> Any:
         def new_registry(store: Any) -> SessionRegistry:
             return SessionRegistry(store, agent_factory=models, llm_factory=llm_factory)
 
         adapter = AtomACPAgent(new_registry, agent_spec=agent_spec, model=model)
+        if not generate_titles:
+            # Unrelated tests script only the main agent's model calls.
+            adapter._request_title = AsyncMock()
         adapter.on_connect(client_ or client)
         await adapter.initialize(
             PROTOCOL_VERSION, client_capabilities=capabilities, client_info=client_info
@@ -172,7 +177,9 @@ async def atom_adapter(make_adapter):
     from atom_test_agents import ATOM_SPEC, ModelFactory
     from nooa_atom.agent.factory import create_session_agent
 
-    async def make(*scripts: list[Any], capabilities: Any = None) -> Any:
+    async def make(
+        *scripts: list[Any], capabilities: Any = None, generate_titles: bool = False
+    ) -> Any:
         factory = ModelFactory({"fake": [list(script) for script in scripts]})
         adapter = await make_adapter(
             create_session_agent,
@@ -180,6 +187,7 @@ async def atom_adapter(make_adapter):
             llm_factory=factory,
             model="fake",
             capabilities=capabilities,
+            generate_titles=generate_titles,
         )
         adapter.test_models = factory
         return adapter

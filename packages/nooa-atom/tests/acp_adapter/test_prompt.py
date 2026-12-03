@@ -444,7 +444,7 @@ async def test_the_first_prompt_titles_the_parent_in_the_background(
 
     from nooa.unifiedllm import LLMResponse
 
-    adapter = await atom_adapter([reply("On it."), reply("Second.")])
+    adapter = await atom_adapter([reply("On it."), reply("Second.")], generate_titles=True)
     session_id = await _new(adapter, workspace)
     session = adapter.session(session_id)
     [llm] = adapter.test_models.made
@@ -488,7 +488,7 @@ async def test_background_title_does_not_disrupt_the_session(
 ):
     from nooa.unifiedllm import LLMResponse
 
-    adapter = await atom_adapter([reply("On it.")])
+    adapter = await atom_adapter([reply("On it.")], generate_titles=True)
     session_id = await _new(adapter, workspace)
     session = adapter.session(session_id)
     [llm] = adapter.test_models.made
@@ -525,13 +525,14 @@ async def test_background_title_does_not_disrupt_the_session(
     assert session.info.title == ("My title" if outcome == "renamed" else None)
 
 
-async def test_a_session_that_has_a_title_is_not_asked_again(make_adapter, workspace):
-    models = ScriptedModels({None: [reply("Hi.")]})
-    adapter = await make_adapter(models, agent_spec="atom_test_agents:EchoAgent")
+async def test_a_session_that_has_a_title_is_not_asked_again(atom_adapter, workspace):
+    adapter = await atom_adapter([reply("Hi.")], generate_titles=True)
     session_id = await _new(adapter, workspace)
     await adapter.session(session_id).set_title("Chosen", user_set=True)
     await _prompt(adapter, session_id, "hello")
-    assert "[session-title]" not in str(models.llms[None].calls[0].messages)
+    [llm] = adapter.test_models.made
+    assert len(llm.calls) == 1
+    assert "[session-title]" not in str(llm.calls[0].messages)
 
 
 # ---- _nooa/session/inject ------------------------------------------------------
