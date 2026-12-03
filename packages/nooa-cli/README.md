@@ -43,3 +43,17 @@ conversation replay shared by CLI hosts such as the ACP server. The
 process running an agent owns the writable session handle; other hosts attach
 through their transport or use read-only discovery. Generic event and SQLite
 storage primitives remain in the core `nooa` package.
+
+## Configurable limits (`CodingLimits`)
+
+The coding agent's limits on text the model reads are fields of
+`nooa_cli.coding.limits.CodingLimits`. Set them with `configs=[CodingLimits(...)]`
+on the agent class, the instance or one method, and read the one in force with
+`nooa.config.effective(CodingLimits)`. Precedence and the core
+`TruncationConfig` fields are in
+[Prompts and context](../../docs/concepts/prompts-and-context.md#output-limits-truncationconfig-and-package-config-models).
+
+| Field | Default | Bounds |
+|---|---|---|
+| `instructions_file_chars` | 100,000 | one repository instruction file (`AGENTS.md`) |
+| `instructions_total_chars` | 200,000 | the whole `repository_instructions` block |
