@@ -31,12 +31,50 @@ class ControlTable:
 
 
 @dataclass(frozen=True)
+class ControlConfirm:
+    """A yes/no question for the person, answered by the host that ran the control.
+
+    A host that can ask shows ``review``, asks ``question`` (``title`` is a
+    short heading) and returns ``await answer(yes)``. A host that cannot
+    shows ``content``: ``fallback``, the text that tells the person how to
+    go on without the question. The answer reaches only the host, never the
+    agent: controls are slash commands for the person.
+    """
+
+    review: str
+    question: str
+    title: str
+    fallback: str
+    on_yes: Callable[[], Awaitable[ControlResult]] = field(repr=False, compare=False)
+    command: str = ""
+    declined: str = "Not approved."
+
+    @property
+    def content(self) -> str:
+        return self.fallback
+
+    async def answer(self, yes: bool) -> ControlResult:
+        """Run the confirmed action for Yes; No or a dismissed question changes nothing."""
+        if not yes:
+            return ControlResult.ok(ControlMessage(self.declined, "info"))
+        try:
+            return await self.on_yes()
+        except Exception as exc:
+            return ControlResult.err(f"/{self.command} failed: {exc}")
+
+
+@dataclass(frozen=True)
 class ControlResult:
     success: bool
-    outputs: tuple[ControlMessage | ControlTable, ...]
+    outputs: tuple[ControlMessage | ControlTable | ControlConfirm, ...]
+
+    @property
+    def confirm(self) -> ControlConfirm | None:
+        """The question this result asks the person, if any."""
+        return next((o for o in self.outputs if isinstance(o, ControlConfirm)), None)
 
     @classmethod
-    def ok(cls, *outputs: ControlMessage | ControlTable) -> ControlResult:
+    def ok(cls, *outputs: ControlMessage | ControlTable | ControlConfirm) -> ControlResult:
         return cls(True, outputs)
 
     @classmethod
@@ -347,8 +385,6 @@ class MCPControl(BehaviorControl):
         return False, f"Usage: /mcp {self.usage}"
 
     async def execute(self, args: list[str]) -> ControlResult:
-        from nooa_atom.skills.mcp_servers import MCPSignInRequired
-
         from .mcp_approval import _safe_display
 
         servers = getattr(getattr(self.agent, "skills", None), "mcp", None)
@@ -397,8 +433,35 @@ class MCPControl(BehaviorControl):
             message = await servers.complete_sign_in(name, args[2])
             return ControlResult.ok(ControlMessage(message, "success"))
         if len(args) == 2:
-            return ControlResult.ok(ControlMessage(servers.approval_request(name).review_text()))
-        servers.approve(name, args[2])
+            request = servers.approval_request(name)
+
+            async def approve_shown() -> ControlResult:
+                # Exactly the reviewed definition: a changed config fails
+                # the fingerprint check in approve().
+                servers.refresh_settings()
+                return await self._approve_and_connect(servers, name, request.fingerprint, pattern)
+
+            return ControlResult.ok(
+                ControlConfirm(
+                    review=request.review_text(with_command=False),
+                    question=f"Approve and connect to MCP server {_safe_display(name)!r}?",
+                    title=f"Approve MCP server {_safe_display(name)!r}?",
+                    fallback=request.review_text(),
+                    on_yes=approve_shown,
+                    command=self.name,
+                )
+            )
+        return await self._approve_and_connect(servers, name, args[2], pattern)
+
+    @staticmethod
+    async def _approve_and_connect(
+        servers: Any, name: str, confirmation: str, pattern: str
+    ) -> ControlResult:
+        from nooa_atom.skills.mcp_servers import MCPSignInRequired
+
+        from .mcp_approval import _safe_display
+
+        servers.approve(name, confirmation)
         try:
             await servers.connect([pattern])
         except MCPSignInRequired as needed:
