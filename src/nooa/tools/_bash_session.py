@@ -169,7 +169,8 @@ class BashSession:
             )
         else:
             parts.append("  last_successful_cmd_ago=never")
-        parts.append(f"  last_command={self._last_command[:200]!r}")
+        # Its length only: the command may carry credentials, and this goes to logs and telemetry.
+        parts.append(f"  last_command_chars={len(self._last_command)}")
         parts.append(f"  start_count={self._start_count}")
         parts.append(f"  cwd={self._cwd}")
         if proc is None:

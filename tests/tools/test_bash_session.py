@@ -208,3 +208,11 @@ def test_process_start_time_ignores_non_utf8_comm(monkeypatch):
     record = b"123 (\xff\xfename) " + fields.encode()
     monkeypatch.setattr(_bash_session.Path, "read_bytes", lambda self: record)
     assert _bash_session._process_start_time(123) == "22"
+
+
+async def test_death_diagnostics_leave_out_the_command_text(session, caplog):
+    """A command may carry credentials; the [BASH_DEATH] log and telemetry must not quote it."""
+    with caplog.at_level("ERROR", logger="nooa.tools._bash_session"):
+        await session.run("export API_TOKEN=s3cr3t-value; kill -9 $$", timeout=5)
+    assert "[BASH_DEATH]" in caplog.text
+    assert "s3cr3t-value" not in caplog.text
