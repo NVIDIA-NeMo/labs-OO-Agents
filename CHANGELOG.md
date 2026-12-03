@@ -9,6 +9,26 @@ to follow semantic versioning.
 - nooa-atom's `BenchmarkPolicyGuard` is an `InstrumentationHooks`: every hook it
   does not use is the protocol's no-op, so composing it with other hooks no
   longer logs "Hook before_generation failed" (and the like) on each call.
+- `nooa_atom.gym.AtomHarness` takes `mcp_servers={name: {"url", "headers",
+  "transport", "required"}}`: MCP servers NeMo Gym grants a rollout. The
+  harness approves them for that session only (in memory, nothing written to
+  the user's approval store, token file or settings), connects and activates
+  them before the first prompt, so the model sees `self.<name>` and child
+  sessions inherit them. A required server that does not connect fails the
+  solve with `MCPGrantError` (under the benchmark guard: as the cause of the
+  `BenchmarkPolicyViolation`); an optional one logs a warning. Granted servers
+  connect with their headers only, without OAuth.
+- `AtomHarness` trusts its workspace while it runs (`trust_workspace=True` by
+  default, also under a benchmark policy, whose receipt records it and the
+  granted server names under `inputs`; the home folder and
+  filesystem roots are never trusted): the benchmark chose the folder, so the skills and settings it put
+  there load as in a trusted folder. The trust is in memory, scoped to the
+  rollout's context (its agents are built and its session loops run with it;
+  a concurrent session in the same process does not see it), through the new
+  `nooa.workspace_trust.host_trusted(folder)` context manager and
+  `adopt_host_trust`; nothing is written to the user's settings. A grant whose
+  name the workspace already configures is refused, and granted servers never
+  fall back to a cached OAuth token on a 401.
 - nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
   `render_output`'s line (`[... N bytes omitted; full output not kept] Read
   the file for the rest.`) instead of `[... truncated ...]`; the line is not
