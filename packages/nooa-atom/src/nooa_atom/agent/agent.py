@@ -59,7 +59,7 @@ with hidden:
     from nooa.tools import TodoManager
     from nooa.tools.shell_tools import FileWrite, Match
     from nooa_atom.agent import work_shell
-    from nooa_atom.agent.base import AtomAgentBase, session_title_request  # noqa: F401
+    from nooa_atom.agent.base import AtomAgentBase
     from nooa_atom.agent.conditions import PERSON_NAMES, require_result
     from nooa_atom.agent.done_reflection import DoneReflectionPlan, reflect_accepted_done
     from nooa_atom.agent.metrics import atom_metrics

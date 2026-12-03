@@ -467,8 +467,6 @@ async def test_the_first_prompt_titles_the_parent_in_the_background(
     assert session.info.title is None
     assert len(title_calls) == 1
     assert title_calls[0][-1] == {"role": "user", "content": "fix the parser"}
-    assert all("session title" not in str(call.messages) for call in llm.calls)
-    assert all("[session-title]" not in str(call.messages) for call in llm.calls)
     release.set()
     await client.wait_for(
         lambda: any(u.title for u in client.updates(session_id, SessionInfoUpdate))
@@ -480,6 +478,11 @@ async def test_the_first_prompt_titles_the_parent_in_the_background(
         "fix the parser",
         "and the lexer",
     ]
+
+    admitted = adapter.registry_for(workspace).store.load_rows(
+        session_id, frozenset({"ItemAdmitted"})
+    )
+    assert [row["channel"] for _, row in admitted] == ["user_messages", "user_messages"]
 
 
 @pytest.mark.parametrize("outcome", ["failure", "empty", "renamed", "closed", "shutdown"])
@@ -532,7 +535,7 @@ async def test_a_session_that_has_a_title_is_not_asked_again(atom_adapter, works
     await _prompt(adapter, session_id, "hello")
     [llm] = adapter.test_models.made
     assert len(llm.calls) == 1
-    assert "[session-title]" not in str(llm.calls[0].messages)
+    assert adapter.session(session_id).info.title == "Chosen"
 
 
 # ---- _nooa/session/inject ------------------------------------------------------

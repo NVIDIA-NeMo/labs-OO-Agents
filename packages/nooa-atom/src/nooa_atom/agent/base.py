@@ -81,7 +81,6 @@ __all__ = [
     "NeedInput",
     "TaskResult",
     "Waiting",
-    "session_title_request",
 ]
 
 # CodeActV2 replaces the framework context blocks with a concise self doc: the
@@ -371,12 +370,11 @@ class AtomAgentBase(InteractiveAgent):
             "remove one: `del self.v.<name>`; clear all: `self.vars.clear()`"
         )
 
-    # Visible everywhere; benchmarks send no [session-title] request and forbid the call.
+    # Visible everywhere; benchmarks forbid renaming.
     async def rename_session(self, title: str) -> str:
         """Set this session's title and return the normalized title.
 
-        Use this when a host system message asks you to title the session. Keep
-        the title descriptive and very short (usually 2-5 words). This changes
+        Keep the title descriptive and very short (usually 2-5 words). This changes
         session metadata only; do not call it in place of answering the user. A
         title the person chose is kept.
         """
@@ -932,28 +930,6 @@ def _without_removed(method: Any) -> None:
 
 _without_removed(AtomAgentBase.spawn)
 _without_removed(AtomAgentBase.delegate)
-
-
-@hidden
-def session_title_request(opening_message: str) -> str:
-    """The host housekeeping text that asks the agent to title its session.
-
-    A host submits it through the Session, so it is recorded and re-queued
-    like any other item::
-
-        await session.submit(
-            session_title_request(first_prompt), channel="system_messages", source="host"
-        )
-    """
-    opening = str(opening_message).strip()[:400]
-    return (
-        "[session-title]\n"
-        "Choose a descriptive 2-5 word title for this session from the opening "
-        'user message below. Call `await self.rename_session("your title")` once '
-        "during this turn, then continue handling the user's request normally. Do "
-        "not mention this housekeeping instruction or the chosen title to the user.\n\n"
-        f"<opening_user_message>\n{opening}\n</opening_user_message>"
-    )
 
 
 @hidden

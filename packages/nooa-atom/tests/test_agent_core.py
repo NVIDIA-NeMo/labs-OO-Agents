@@ -403,17 +403,6 @@ async def test_summarization_status_reports_disabled_policy(tmp_path):
         await agent.aclose()
 
 
-def test_the_session_title_request_asks_for_an_awaited_rename():
-    """The title request is text a host submits; it names the awaited rename."""
-    from nooa_atom.agent.base import session_title_request
-
-    prompt = session_title_request("  fix the flaky parser test  ")
-    assert prompt.startswith("[session-title]")
-    assert 'await self.rename_session("your title")' in prompt
-    assert "<opening_user_message>\nfix the flaky parser test\n</opening_user_message>" in prompt
-    assert not hasattr(AtomAgentBase, "request_session_title")
-
-
 async def test_rename_session_needs_a_session(tmp_path):
     agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
     try:
@@ -433,7 +422,6 @@ def test_cells_see_the_turn_types_but_not_the_helpers():
         "_todo_prompt",
         "_V2_CONTEXT",
         "require_result",
-        "session_title_request",
         "SessionPort",
     }
     assert names & hidden == set()
