@@ -15,6 +15,11 @@ to follow semantic versioning.
   earlier background jobs are kept, also with `keep_background_on_close`.
   While such a command is pending, `BashSession.snapshot_cwd_env()` returns
   `None` at once.
+- A background job that writes output without pause no longer stalls every
+  later `BashSession` command: the read of a command's remaining output stops
+  after 0.5 s per stream.
+- `BashSession`'s `[BASH_DEATH]` log and its shell-death telemetry give the
+  last command's length instead of its text, which may carry credentials.
 - nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
   `render_output`'s line (`[... N bytes omitted; full output not kept] Read
   the file for the rest.`) instead of `[... truncated ...]`; the line is not
