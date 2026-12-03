@@ -7,6 +7,19 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `nooa-atom`: the agent of an untrusted folder is told why the folder's
+  skills are missing. Its skills status gets one line ("This folder isn't
+  trusted, so its skills are off (N directories, .nooa/skills). Only the user
+  can turn them on: ask them to type /trust."; for the home folder or a root:
+  ask the user to open a project folder), and a skill name not found by
+  `self.skills.activate`, `remember_skill` or `/skills` ends with a sentence
+  that it may be in a skill directory that is off. The agent still cannot
+  trust the folder. Trusting a folder now reaches the other Atom sessions
+  running in it: an untrusted session compares the trust files at each turn
+  start and, once the folder is trusted, loads its skills like `/trust` and
+  tells its agent once ("This folder is now trusted; its skills are
+  loaded."). Trusted sessions do no extra work.
+
 - `nooa-atom`: `run_task` keeps its result when a job's outcome is delivered
   after the root returned `Done`. The queued `JobEvent` used to start a late
   turn, and `TaskRun.events` then held the turn loop's live-payload events

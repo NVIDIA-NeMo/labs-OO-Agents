@@ -46,9 +46,13 @@ reads no per-folder model settings.
 
 ## What the agent sees, and what you see
 
-The agent sees nothing about trust: an untrusted folder's skills are simply
-not there, and the skills status and context blocks say nothing about them.
-Once you trust the folder, its skills appear for the agent like any others.
+In `nooa-acp`, the agent sees nothing about trust: an untrusted folder's
+skills are simply not there. Atom tells its agent too, in one line of its
+skills status, why the folder's skills are off and that only you can turn
+them on with `/trust` (no paths, only a count of the skill directories); a
+skill name it cannot find gets the same hint. The agent cannot trust the
+folder itself. Once you trust the folder, its skills appear for the agent
+like any others, and the line is gone.
 
 You get one message when the session starts, if the folder has skills (Atom:
 or model settings) that are off:
@@ -67,7 +71,9 @@ sessions log it as a warning.
 - **`/trust`.** Trusts the session's folder and loads its skills at once
   (`.nooa/skills` skills are active; in Atom, activate the others with
   `/skills`). Its reply goes to you, not to the agent. In Atom, the folder's
-  model settings apply from the next session.
+  model settings apply from the next session. Other Atom sessions already
+  running in the folder load its skills at their next turn (they compare
+  the trust files' modification times) and tell their agent once.
 - **Your user settings.** List folders in `~/.config/nooa/settings.yaml`
   (`nooa.paths.get_user_dir("settings.yaml")`); a folder trusts all folders
   below it. Entries must be absolute paths (`~` is expanded); relative ones

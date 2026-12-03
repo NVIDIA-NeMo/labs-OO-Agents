@@ -17,6 +17,7 @@ from nooa import Context, hidden, no_trace, strategy
 from nooa.agentdoc import doc, spec
 from nooa.config import CodeActConfig, PredictConfig
 from nooa.context_blocks.models import ContextWindowStats
+from nooa.events import Notification
 from nooa.interactive import (
     Done,
     InteractiveAgent,
@@ -30,7 +31,13 @@ from nooa.storage.markers import nosnapshot
 from nooa.strategies import CodeActV2, PredictStrategy
 from nooa.tools import MethodWriting, SkillWriting, Todo, TodoManager
 from nooa.tools.shell_tools import ShellTools
-from nooa.workspace_trust import WorkspaceTrustError, is_inside, is_trusted, trust
+from nooa.workspace_trust import (
+    WorkspaceTrustError,
+    is_inside,
+    is_trusted,
+    trust,
+    trust_files_stamp,
+)
 from nooa_atom.agent.activity import ActivityShellTools
 from nooa_atom.agent.instructions import RepositoryInstructions
 from nooa_atom.agent.jobs import JobInfo, JobsApi, JobUpdate  # noqa: F401  (visible to cells)
@@ -184,6 +191,10 @@ class AtomAgentBase(InteractiveAgent):
     _workspace_shell: Annotated[ActivityShellTools, hidden, nosnapshot]
     # Whether self.cwd is a trusted folder (nooa.workspace_trust).
     _workspace_trusted: Annotated[bool, hidden, nosnapshot]
+    # While untrusted: what the agent is told (_note_untrusted_workspace), and
+    # the trust files' fingerprint the next turn compares (_recheck_workspace_trust).
+    _untrusted_notice: Annotated[Any, hidden, nosnapshot]
+    _trust_stamp: Annotated[Any, hidden, nosnapshot]
     _instructions: Annotated[RepositoryInstructions, hidden, nosnapshot]
     _summarizers: Annotated[list[Any], hidden, nosnapshot]
     _delegates_in: Annotated[Any, hidden, nosnapshot]
@@ -232,6 +243,13 @@ class AtomAgentBase(InteractiveAgent):
         self.jobs = JobsApi(self)
         self.skills = SkillManager(self)
         self._workspace_trusted = is_trusted(self.cwd)
+        self._untrusted_notice = None
+        self._trust_stamp = None
+        if not self._workspace_trusted:
+            # Another session may trust the folder: each turn compares the
+            # trust files and loads the skills once it is trusted.
+            self._trust_stamp = trust_files_stamp()
+            self.event_manager.on("BeforeTurn", self._recheck_workspace_trust)
         # Skills the agent writes live at <project>/.nooa/skills (an older
         # <project>/.nooa/libs is not loaded). get_project_dir() resolves that
         # per process, which is what a one-workspace host wants.
@@ -318,24 +336,79 @@ class AtomAgentBase(InteractiveAgent):
         Returns the reply for the user. Private: the user trusts a folder
         with ``/trust`` or the host's form, not the model through its API.
         """
-        from nooa_atom.workspace.settings import load_skills_dirs
-
         if self._workspace_trusted:
             return f"This folder is already trusted: {self.cwd}"
         try:
             trust(self.cwd)
         except WorkspaceTrustError as exc:
             return str(exc)
-        self.skill_writing._load_existing()
-        for path in load_skills_dirs(self.cwd, trusted=True):
-            self.slash_commands.add_skills_dir(path)
-        # Only once the skills loaded: after a failure, /trust tries again.
-        self._workspace_trusted = True
+        self._load_trusted_workspace_skills()
         return (
             f"Trusted {self.cwd}. Its skills are loaded (skills in .nooa/skills are active; "
             "others: /skills activate). Its model settings (.nooa/llm_config.yaml) apply "
             "from the next session."
         )
+
+    @no_trace
+    def _load_trusted_workspace_skills(self) -> None:
+        """Load the skills of the now trusted ``cwd``; mark it trusted and tell the agent.
+
+        Shared by ``/trust`` and the per-turn re-check. ``_workspace_trusted``
+        is set only once the skills loaded: after a failure, both try again.
+        """
+        from nooa_atom.workspace.settings import load_skills_dirs
+
+        self.skill_writing._load_existing()
+        for path in load_skills_dirs(self.cwd, trusted=True):
+            self.slash_commands.add_skills_dir(path)
+        self._workspace_trusted = True
+        notice, self._untrusted_notice = self._untrusted_notice, None
+        if notice is None:
+            return
+        self.skills.registry.remove_notice(notice.status_line)
+        text = "This folder is now trusted; its skills are loaded."
+        if (self.cwd / ".nooa" / "llm_config.yaml").is_file():
+            text += " Its model settings (.nooa/llm_config.yaml) apply from the next session."
+        self.event_manager.add(Notification(source="workspace", description=text))
+
+    @no_trace
+    def _note_untrusted_workspace(self) -> None:
+        """Tell the agent, in its skills status, that the untrusted folder's skills are off.
+
+        Called by the agent factory for a session. Nothing when the folder is
+        trusted or has no skills or model settings of its own.
+        """
+        from nooa_atom.workspace.settings import untrusted_agent_notice
+
+        if self._workspace_trusted:
+            return
+        notice = untrusted_agent_notice(self.cwd)
+        if notice is None:
+            return
+        self._untrusted_notice = notice
+        self.skills.registry.add_notice(notice.status_line)
+
+    @no_trace
+    def _missing_skill_hint(self) -> str:
+        """The sentence a "skill not found" message ends with while the folder's skills are off."""
+        if self._workspace_trusted or self._untrusted_notice is None:
+            return ""
+        return self._untrusted_notice.missing_skill
+
+    @no_trace
+    def _recheck_workspace_trust(self, _event: Any = None) -> None:
+        """``BeforeTurn`` while untrusted: load the skills if another session trusted the folder.
+
+        Cheap: ``is_trusted`` runs only when a trust file changed.
+        """
+        if self._workspace_trusted:
+            return
+        stamp = trust_files_stamp()
+        if stamp == self._trust_stamp:
+            return
+        self._trust_stamp = stamp
+        if is_trusted(self.cwd):
+            self._load_trusted_workspace_skills()
 
     @no_trace
     def _context_usage(self) -> str:

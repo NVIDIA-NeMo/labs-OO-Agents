@@ -75,6 +75,46 @@ def workspace(tmp_path):
         sys.path.remove(skills)
 
 
+_AGENT_LINE = (
+    "This folder isn't trusted, so its skills are off (1 directory, .nooa/skills). "
+    "Only the user can turn them on: ask them to type /trust."
+)
+_MISSING_HINT = (
+    " It may be in a skill directory that is off because this folder isn't trusted; "
+    "the user can type /trust."
+)
+
+
+def _session_agent(workspace):
+    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=FakeLLMClient())
+    return create_session_agent(options, InMemoryStorageManager())
+
+
+def _begin_turn(agent):
+    from nooa.events import BeforeTurn
+
+    agent.event_manager.add(
+        BeforeTurn(
+            method_name="handle",
+            strategy="test",
+            generation_id="g",
+            parent_generation_id=None,
+            turn_number=1,
+        ),
+        record=False,
+    )
+
+
+def _notifications(agent) -> list[str]:
+    from nooa.events import Notification
+
+    return [
+        event.description
+        for event in agent.event_manager.all_events()
+        if isinstance(event, Notification)
+    ]
+
+
 async def _close(agent):
     await agent.queue_manager.shutdown()
     await agent.aclose()
@@ -101,9 +141,9 @@ async def test_untrusted_session_agent_loads_nothing_from_the_workspace(
         # Not even text skills or their Markdown slash commands.
         assert _workspace_skills(agent) == []
         assert agent.slash_commands.get("hello") is None
-        # The agent sees nothing about trust.
-        assert agent.skills.registry.notices() == []
-        assert "trust" not in agent.skills.status().lower()
+        # The agent is told why, and that only the user can fix it.
+        assert agent.skills.registry.notices() == [_AGENT_LINE]
+        assert _AGENT_LINE in agent.skills.status()
         assert not hasattr(agent, "workspace_untrusted_notice")
         assert not hasattr(agent, "trust_workspace")
         assert agent.slash_commands.get("trust") is not None
@@ -117,6 +157,7 @@ async def test_untrusted_session_agent_loads_nothing_from_the_workspace(
         assert {"ext.probe", "cmd.hello"} <= set(agent.skills.registry.discovered())
         assert agent.slash_commands.get("hello") is not None
         assert "trust" not in agent.skills.status().lower()
+        assert agent.skills.registry.notices() == []
     finally:
         await _close(agent)
 
@@ -337,3 +378,156 @@ def test_settings_writes_keep_trusted_folders(user_dir, tmp_path):
     assert data["trusted_folders"] == [str((tmp_path / "work").resolve())]
     assert is_trusted(tmp_path / "work")
     assert (path.parent / f".{path.name}.lock").exists()
+
+
+async def test_untrusted_agent_is_told_how_to_turn_skills_on(user_dir, workspace, tmp_path):
+    extra = tmp_path / "extra-skills"
+    extra.mkdir()
+    (workspace / ".nooa" / "settings.yaml").write_text(
+        f"atom:\n  additional_skills_dirs: [{str(extra)!r}, more]\n"
+    )
+    (workspace / "more").mkdir()
+    (workspace / ".nooa" / "llm_config.yaml").write_text("{}\n")
+    agent = _session_agent(workspace)
+    try:
+        line = (
+            "This folder isn't trusted, so its skills and model settings are off "
+            "(3 directories, .nooa/skills). Only the user can turn them on: ask them to "
+            "type /trust."
+        )
+        assert agent.skills.registry.notices() == [line]
+        assert agent.skills.status().splitlines()[-1] == line
+        # The model cannot trust the folder itself.
+        assert not any("trust" in name for name in dir(agent.skills))
+    finally:
+        await _close(agent)
+
+
+async def test_missing_skill_messages_mention_trust_while_untrusted(user_dir, workspace):
+    from nooa_atom.workspace.controls import SkillsControl
+    from nooa_atom.workspace.workspace_settings import WorkspaceSettings
+
+    agent = _session_agent(workspace)
+    try:
+        assert await agent.skills.activate(["missing"]) == (
+            "missing: no such skill; try self.skills.search('missing')" + _MISSING_HINT
+        )
+        with pytest.raises(KeyError, match="/trust"):
+            agent.skills.doc("missing")
+        control = SkillsControl(agent, AtomOptions.load(workspace), workspace=workspace)
+        result = await control.run(["activate", "missing"])
+        assert not result.success
+        assert str(result).endswith("Skill `missing` not found. Use /skills list." + _MISSING_HINT)
+        settings = WorkspaceSettings(AtomOptions.load(workspace))
+        settings._agent = agent
+        with pytest.raises(RuntimeError, match="/trust"):
+            await settings.remember_skill("missing")
+
+        agent._trust_folder()
+        assert agent.skills.registry.notices() == []
+        assert await agent.skills.activate(["missing"]) == (
+            "missing: no such skill; try self.skills.search('missing')"
+        )
+        result = await control.run(["activate", "missing"])
+        assert str(result).endswith("Skill `missing` not found. Use /skills list.")
+    finally:
+        await _close(agent)
+
+
+async def test_trusted_agent_gets_no_line_and_no_recheck(user_dir, workspace, monkeypatch):
+    from nooa_atom.agent import base
+
+    from nooa.workspace_trust import trust
+
+    trust(workspace)
+    agent = _session_agent(workspace)
+    try:
+        calls = []
+        monkeypatch.setattr(base, "trust_files_stamp", lambda: calls.append(1) or ())
+        _begin_turn(agent)
+        assert calls == []
+        assert agent.skills.registry.notices() == []
+        assert "trust" not in agent.skills.status().lower()
+        assert await agent.skills.activate(["missing"]) == (
+            "missing: no such skill; try self.skills.search('missing')"
+        )
+        assert _notifications(agent) == []
+    finally:
+        await _close(agent)
+
+
+def test_home_folder_agent_notice(user_dir, tmp_path):
+    from nooa_atom.workspace.settings import untrusted_agent_notice
+
+    home = tmp_path / "home"
+    (home / ".nooa" / "skills" / "x").mkdir(parents=True)
+    notice = untrusted_agent_notice(home)
+    assert notice is not None
+    assert notice.status_line == (
+        "This folder isn't trusted, so its skills are off (.nooa/skills). Only the user can "
+        "change that, and this folder can't be trusted (it is the home folder or a "
+        "filesystem root): ask them to open a project folder instead."
+    )
+    assert notice.missing_skill.endswith("the user can open a project folder instead.")
+
+
+def test_model_settings_only_agent_notice(user_dir, tmp_path):
+    from nooa_atom.workspace.settings import untrusted_agent_notice
+
+    root = tmp_path / "plain"
+    (root / ".nooa").mkdir(parents=True)
+    (root / ".nooa" / "llm_config.yaml").write_text("{}\n")
+    notice = untrusted_agent_notice(root)
+    assert notice is not None
+    assert notice.status_line.startswith(
+        "This folder isn't trusted, so its model settings are off. Only the user"
+    )
+    assert notice.missing_skill == ""
+    assert untrusted_agent_notice(tmp_path / "missing-folder") is None
+
+
+async def test_trust_from_another_session_reaches_this_one(user_dir, workspace, tmp_path):
+    first = _session_agent(workspace)
+    second = _session_agent(workspace)
+    try:
+        assert second.skills.registry.notices() == [_AGENT_LINE]
+        _begin_turn(second)  # nothing changed: still untrusted
+        assert not second._workspace_trusted
+
+        assert "Trusted" in first._trust_folder()
+        assert first.skills.registry.notices() == []
+        assert _notifications(first) == ["This folder is now trusted; its skills are loaded."]
+        assert "local.notes" not in second.skills.registry.loaded()
+
+        _begin_turn(second)
+        assert second._workspace_trusted
+        assert second.skills.registry.notices() == []
+        assert "trust" not in second.skills.status().lower()
+        assert {"local.evil", "local.notes"} <= set(second.skills.activated())
+        assert {"ext.probe", "cmd.hello"} <= set(second.skills.registry.discovered())
+        assert second.slash_commands.get("hello") is not None
+        assert _notifications(second) == ["This folder is now trusted; its skills are loaded."]
+        _begin_turn(second)  # once
+        assert len(_notifications(second)) == 1
+        assert await second.skills.activate(["missing"]) == (
+            "missing: no such skill; try self.skills.search('missing')"
+        )
+    finally:
+        await _close(first)
+        await _close(second)
+
+
+async def test_late_trust_mentions_model_settings(user_dir, workspace):
+    (workspace / ".nooa" / "llm_config.yaml").write_text("{}\n")
+    first = _session_agent(workspace)
+    second = _session_agent(workspace)
+    try:
+        first._trust_folder()
+        _begin_turn(second)
+        assert _notifications(second) == [
+            "This folder is now trusted; its skills are loaded. Its model settings "
+            "(.nooa/llm_config.yaml) apply from the next session."
+        ]
+    finally:
+        await _close(first)
+        await _close(second)

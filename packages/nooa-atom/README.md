@@ -483,8 +483,11 @@ In a folder you have not trusted, Atom loads no skills from it: nothing in
 directories loads (no code skills, text skills or Markdown slash commands),
 skill directories and `active_skills` from the workspace's own settings are
 ignored, its `.nooa/llm_config.yaml` is not used, and a stored session whose
-agent is a `file.py:Class` in the folder does not load. The agent sees
-nothing about it; skills it writes in the session still work. The user gets
+agent is a `file.py:Class` in the folder does not load. The agent is told
+in one line of its skills status that the folder's skills are off and that
+only the user can turn them on with `/trust`; skills it writes in the
+session still work. Once the folder is trusted, in this or another session,
+running sessions in it load its skills at their next turn. The user gets
 one message at session start; an ACP client that can show forms is asked at
 the first prompt whether to trust the folder, and `/trust` trusts it at any
 time. Headless sessions log a warning and stay untrusted unless the folder is
