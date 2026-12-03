@@ -83,6 +83,10 @@ _MISSING_HINT = (
     " It may be in a skill directory that is off because this folder isn't trusted; "
     "the user can type /trust."
 )
+_TRUSTED_NOTICE = (
+    "This folder is now trusted. Skills in .nooa/skills are active; activate skills "
+    "from other directories with self.skills.activate([...])."
+)
 
 
 def _session_agent(workspace):
@@ -496,7 +500,7 @@ async def test_trust_from_another_session_reaches_this_one(user_dir, workspace, 
 
         assert "Trusted" in first._trust_folder()
         assert first.skills.registry.notices() == []
-        assert _notifications(first) == ["This folder is now trusted; its skills are loaded."]
+        assert _notifications(first) == [_TRUSTED_NOTICE]
         assert "local.notes" not in second.skills.registry.loaded()
 
         _begin_turn(second)
@@ -506,7 +510,7 @@ async def test_trust_from_another_session_reaches_this_one(user_dir, workspace, 
         assert {"local.evil", "local.notes"} <= set(second.skills.activated())
         assert {"ext.probe", "cmd.hello"} <= set(second.skills.registry.discovered())
         assert second.slash_commands.get("hello") is not None
-        assert _notifications(second) == ["This folder is now trusted; its skills are loaded."]
+        assert _notifications(second) == [_TRUSTED_NOTICE]
         _begin_turn(second)  # once
         assert len(_notifications(second)) == 1
         assert await second.skills.activate(["missing"]) == (
@@ -525,8 +529,8 @@ async def test_late_trust_mentions_model_settings(user_dir, workspace):
         first._trust_folder()
         _begin_turn(second)
         assert _notifications(second) == [
-            "This folder is now trusted; its skills are loaded. Its model settings "
-            "(.nooa/llm_config.yaml) apply from the next session."
+            _TRUSTED_NOTICE
+            + " Its model settings (.nooa/llm_config.yaml) apply from the next session."
         ]
     finally:
         await _close(first)

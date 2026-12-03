@@ -369,7 +369,10 @@ class AtomAgentBase(InteractiveAgent):
         if notice is None:
             return
         self.skills.registry.remove_notice(notice.status_line)
-        text = "This folder is now trusted; its skills are loaded."
+        text = (
+            "This folder is now trusted. Skills in .nooa/skills are active; activate skills "
+            "from other directories with self.skills.activate([...])."
+        )
         if (self.cwd / ".nooa" / "llm_config.yaml").is_file():
             text += " Its model settings (.nooa/llm_config.yaml) apply from the next session."
         self.event_manager.add(Notification(source="workspace", description=text))
