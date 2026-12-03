@@ -27,7 +27,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="checks liveness
 
 def _alive(pid: int) -> bool:
     try:
-        return "zombie" not in Path(f"/proc/{pid}/status").read_text()
+        return "zombie" not in Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
     except OSError:
         return False
 
