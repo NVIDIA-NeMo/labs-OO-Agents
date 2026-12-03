@@ -10,7 +10,11 @@ from typing import Annotated, Any, Literal
 
 from nooa.agentdoc import doc as agentdoc
 from nooa.agentdoc import hidden, spec
-from nooa.agentdoc._visibility import is_hidden_method
+from nooa.agentdoc._visibility import (
+    _is_deprecated_callable,
+    explicit_field_visibility,
+    is_hidden_method,
+)
 from nooa.events import Notification
 from nooa.skill import Skill, TextSkill, slash_command
 from nooa.skill_registry import SkillRegistry
@@ -68,11 +72,14 @@ def _public_methods(obj: Any) -> list[str]:
             if name in seen:
                 continue
             seen.add(name)
-            if is_hidden_method(value):
+            visibility = explicit_field_visibility(obj, name)
+            if visibility is True or _is_deprecated_callable(value):
+                continue
+            if is_hidden_method(value) and visibility is not False:
                 continue
             if isinstance(value, classmethod | staticmethod):
                 value = value.__func__  # a class method's descriptor is not callable
-            if not name.startswith("_") and callable(value) and not is_hidden_method(value):
+            if not name.startswith("_") and callable(value):
                 names.add(name)
     return sorted(names)
 
