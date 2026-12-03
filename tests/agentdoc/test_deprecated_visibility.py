@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deprecation is a general discovery rule, independent of the Context API."""
 
+import sys
 import types
 
 import pytest
@@ -10,7 +11,11 @@ from typing_extensions import deprecated
 from nooa import Agent, Skill
 from nooa.agentdoc import doc, hidden, spec
 from nooa.agentdoc.core import methods
-from nooa.agentdoc.visibility import filter_module_globals, is_hidden_method
+from nooa.agentdoc.visibility import (
+    filter_module_globals,
+    filter_mro_module_globals,
+    is_hidden_method,
+)
 from nooa.unifiedllm import FakeLLMClient
 
 
@@ -185,6 +190,35 @@ def current():
     assert module.marked() == "marked"
 
 
+@pytest.mark.parametrize("marker", ["metadata", "directive", "hidden"])
+def test_filtered_module_override_masks_ancestor_binding(monkeypatch, marker):
+    base = types.ModuleType("deprecated_visibility_base")
+    leaf = types.ModuleType("deprecated_visibility_leaf")
+    monkeypatch.setitem(sys.modules, base.__name__, base)
+    monkeypatch.setitem(sys.modules, leaf.__name__, leaf)
+    base.Tools = type("Tools", (), {"__module__": base.__name__})
+    leaf.Tools = type("Tools", (base.Tools,), {"__module__": leaf.__name__})
+    base.action = lambda: "ancestor"
+    base.unrelated = "kept"
+
+    def action():
+        return "leaf"
+
+    if marker == "metadata":
+        action = deprecated("Use current", category=None)(action)
+    elif marker == "directive":
+        action.__doc__ = ".. deprecated:: 1.0"
+    else:
+        action = hidden(action)
+    leaf.action = action
+
+    visible = filter_mro_module_globals(leaf.Tools)
+    assert "action" not in visible
+    assert visible["unrelated"] == "kept"
+    assert base.action() == "ancestor"
+    assert leaf.action() == "leaf"
+
+
 @pytest.mark.parametrize("descriptor", [classmethod, staticmethod])
 @pytest.mark.parametrize("outer", [False, True])
 def test_pep702_metadata_on_either_side_of_descriptor(descriptor, outer):
@@ -197,6 +231,8 @@ def test_pep702_metadata_on_either_side_of_descriptor(descriptor, outer):
     assert is_hidden_method(wrapped)
     assert "old(" not in doc(tools)
     assert "old(" not in doc(tools())
+    assert "old(" not in methods(tools)
+    assert "old(" not in methods(tools())
     spec(tools, "old", hidden=False)
     assert "old(" not in doc(tools)
     assert "old(" not in doc(tools())

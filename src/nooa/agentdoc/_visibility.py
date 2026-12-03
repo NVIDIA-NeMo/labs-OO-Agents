@@ -330,5 +330,8 @@ def filter_mro_module_globals(agent_class: type) -> dict[str, Any]:
     """
     result: dict[str, Any] = {}
     for module in iter_agent_mro_modules(agent_class):
+        # A leaf binding shadows an ancestor even if visibility filters it out.
+        for name in vars(module):
+            result.pop(name, None)
         result.update(filter_module_globals(module))
     return result

@@ -235,7 +235,8 @@ def methods(
         if inspect.isclass(attr):
             continue
 
-        if is_hidden_method(attr):
+        raw = inspect.getattr_static(obj, name, attr)
+        if is_hidden_method(attr) or is_hidden_method(raw):
             continue
 
         # For modules, skip imported functions (only show functions defined in this module)
