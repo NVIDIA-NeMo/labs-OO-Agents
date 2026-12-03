@@ -59,15 +59,24 @@ or model settings) that are off:
 
 > This folder isn't trusted, so its skills are off. Type /trust to allow.
 
-`nooa-acp` and Atom over ACP send it as a message to the client. Headless Atom
-sessions log it as a warning.
+`nooa-acp` sends it as a message to the client. Headless Atom sessions log it
+as a warning. Atom over ACP asks instead (see below); a client that cannot
+show forms gets one line per session: "This folder isn't trusted, so its
+skills are off. Type /trust to turn them on." Nothing is shown for the home
+folder or a filesystem root, which cannot be trusted.
 
 ## How to trust a folder
 
-- **When asked.** Atom asks at the first prompt in an untrusted folder, if
-  the client can show forms: "Do you trust this folder?" Yes trusts it. No
-  keeps this session untrusted; you are asked again next session. Stop
-  cancels the prompt.
+- **When asked.** Atom over ACP asks when a session starts (right after
+  `session/new` or `session/load` returns) in an untrusted folder, if the
+  client can show forms: "Trust this folder? <path>", what trusting loads,
+  and that the answer is saved. "Yes, trust this folder" trusts it like
+  `/trust`. "No" keeps this session untrusted; you are asked again next
+  session. A first prompt sent while the question is open waits for it, and
+  Stop cancels that prompt; if the question failed or was stopped before the
+  first prompt, it is asked again then. Turn the question and the chat line
+  off with `NOOA_ATOM_TRUST_PROMPT=0` (or `false`, `no`) or
+  `nooa atom --no-trust-prompt`.
 - **`/trust`.** Trusts the session's folder and loads its skills at once
   (`.nooa/skills` skills are active; in Atom, activate the others with
   `/skills`). Its reply goes to you, not to the agent. In Atom, the folder's

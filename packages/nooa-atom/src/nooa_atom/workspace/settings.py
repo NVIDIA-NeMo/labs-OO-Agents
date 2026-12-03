@@ -102,11 +102,21 @@ def untrusted_workspace_notice(workspace: str | Path) -> str | None:
     ``.nooa/llm_config.yaml``.
     """
     root = Path(workspace).expanduser().resolve()
+    subject = untrusted_workspace_subject(root)
+    return untrusted_notice(root, subject) if subject else None
+
+
+def untrusted_workspace_subject(workspace: str | Path) -> str | None:
+    """What is off in the untrusted ``workspace``: "skills", "model settings" or both joined with "and".
+
+    None when ``untrusted_workspace_notice`` is: the workspace is trusted, or
+    trusting it would turn nothing on.
+    """
+    root = Path(workspace).expanduser().resolve()
     if is_trusted(root):
         return None
     off, has_saved, has_llm = _untrusted_off(root)
-    subject = _off_subject(off or has_saved, has_llm)
-    return untrusted_notice(root, subject) if subject else None
+    return _off_subject(off or has_saved, has_llm) or None
 
 
 @dataclass(frozen=True)

@@ -38,37 +38,124 @@ def _models():
     return AtomModels({None: [reply("ok"), reply("ok")]})
 
 
-async def test_untrusted_session_gets_the_notice_and_no_question_without_forms(
+YES, NO = "Yes, trust this folder", "No"
+LINE = "This folder isn't trusted, so its skills are off. Type /trust to turn them on."
+
+
+def _forms(client):
+    return [entry for entry in client.log if entry[0] in ("elicitation", "ext")]
+
+
+def _answer(choice):
+    return AcceptElicitationResponse(action="accept", content={"trust": choice})
+
+
+async def _settle(adapter):
+    """Let the tasks scheduled after session/new or session/load finish."""
+    await asyncio.gather(*list(adapter._background), return_exceptions=True)
+
+
+async def test_a_client_without_forms_gets_one_chat_line(
     make_adapter, workspace, client, untrusted
 ):
     adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC)
     session_id = (await adapter.new_session(str(workspace))).session_id
-    await client.wait_for(lambda: client.texts(AgentMessageChunk, session_id))
-    notice = client.texts(AgentMessageChunk, session_id)[0]
-    assert notice == "This folder isn't trusted, so its skills are off. Type /trust to allow."
+    await _settle(adapter)
+    assert client.texts(AgentMessageChunk, session_id) == [LINE]
+    # Attaching again (session/load of the live session) does not repeat it.
+    await adapter.load_session(str(workspace), session_id)
+    await _settle(adapter)
     await adapter.prompt(session_id, [text_block("hello")])
-    assert not [entry for entry in client.log if entry[0] in ("elicitation", "ext")]
+    assert client.texts(AgentMessageChunk, session_id).count(LINE) == 1
+    assert not _forms(client)
     assert not untrusted.exists()
     assert not is_trusted(workspace)
 
 
-@pytest.mark.parametrize("answer", ["Yes", "No"])
-async def test_first_prompt_asks_whether_to_trust_the_folder(
+async def test_the_question_goes_out_after_the_session_new_response(
+    make_adapter, workspace, client, untrusted
+):
+    adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC, capabilities=FORMS)
+    client.elicitation_gate = asyncio.Event()
+    client.elicitation_answers = [_answer(NO)]
+    # The form is held open: session/new must answer regardless.
+    session_id = (
+        await asyncio.wait_for(adapter.new_session(str(workspace)), timeout=10)
+    ).session_id
+    assert not _forms(client)
+    await asyncio.wait_for(client.elicitation_started.wait(), timeout=10)
+    [request] = _forms(client)
+    assert request[1].startswith(f"Trust this folder? {workspace}\n")
+    assert "Your answer is saved." in request[1]
+    schema = request[2].requested_schema
+    assert schema.properties["trust"].enum == [YES, NO]
+    client.elicitation_gate.set()
+    await _settle(adapter)
+    # No chat line next to the form.
+    assert LINE not in client.texts(AgentMessageChunk, session_id)
+
+
+@pytest.mark.parametrize("answer", [YES, NO])
+async def test_answered_at_start_is_not_asked_at_the_first_prompt(
     make_adapter, workspace, client, untrusted, answer
 ):
     adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC, capabilities=FORMS)
+    client.elicitation_answers = [_answer(answer)]
     session_id = (await adapter.new_session(str(workspace))).session_id
-    client.elicitation_answers = [
-        AcceptElicitationResponse(action="accept", content={"trust": answer})
-    ]
-    await adapter.prompt(session_id, [text_block("hello")])
-    [request] = [entry for entry in client.log if entry[0] == "elicitation"]
-    assert "Do you trust this folder?" in request[1]
-    assert is_trusted(workspace) is (answer == "Yes")
-    assert untrusted.exists() is (answer == "Yes")
-    # Asked once per session.
+    await _settle(adapter)
+    assert len(_forms(client)) == 1
+    assert is_trusted(workspace) is (answer == YES)
+    # Yes ran /trust: the skills loaded and its text was shown.
+    assert untrusted.exists() is (answer == YES)
+    if answer == YES:
+        assert "Trusted" in client.texts(AgentMessageChunk, session_id)[-1]
+    response = await adapter.prompt(session_id, [text_block("hello")])
+    assert response.stop_reason == "end_turn"
     await adapter.prompt(session_id, [text_block("again")])
-    assert len([entry for entry in client.log if entry[0] == "elicitation"]) == 1
+    assert len(_forms(client)) == 1
+
+
+async def test_the_first_prompt_waits_for_the_open_question(
+    make_adapter, workspace, client, untrusted
+):
+    adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC, capabilities=FORMS)
+    client.elicitation_gate = asyncio.Event()
+    client.elicitation_answers = [_answer(YES)]
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    await client.elicitation_started.wait()
+    task = asyncio.create_task(adapter.prompt(session_id, [text_block("hello")]))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    client.elicitation_gate.set()
+    response = await task
+    assert response.stop_reason == "end_turn"
+    assert len(_forms(client)) == 1
+    assert is_trusted(workspace)
+    assert untrusted.exists()
+
+
+async def test_a_question_that_failed_at_start_is_asked_at_the_first_prompt(
+    make_adapter, workspace, client, untrusted
+):
+    adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC, capabilities=FORMS)
+    client.elicitation_answers = [RuntimeError("no forms today")]
+
+    async def create_elicitation(message, mode, **kwargs):
+        client.log.append(("elicitation", message, mode))
+        answer = client.elicitation_answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    client.create_elicitation = create_elicitation
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    await _settle(adapter)
+    # The form failed: the chat line says how to trust it.
+    assert client.texts(AgentMessageChunk, session_id) == [LINE]
+    client.elicitation_answers = [_answer(YES)]
+    await adapter.prompt(session_id, [text_block("hello")])
+    assert len(_forms(client)) == 2
+    assert is_trusted(workspace)
 
 
 async def test_trust_command_enables_the_folder(make_adapter, workspace, client, untrusted):
@@ -85,19 +172,19 @@ async def test_stop_during_the_trust_form_cancels_the_prompt(
 ):
     """Quality m3: Stop while the form is open does not run the prompt."""
     adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC, capabilities=FORMS)
-    session_id = (await adapter.new_session(str(workspace))).session_id
     client.elicitation_gate = asyncio.Event()
-    client.elicitation_answers = [
-        AcceptElicitationResponse(action="accept", content={"trust": "Yes"})
-    ]
+    client.elicitation_answers = [_answer(YES)]
+    session_id = (await adapter.new_session(str(workspace))).session_id
     task = asyncio.create_task(adapter.prompt(session_id, [text_block("hello")]))
     await client.elicitation_started.wait()
+    await asyncio.sleep(0)
     await adapter.cancel(session_id)
     client.elicitation_gate.set()
     response = await task
     assert response.stop_reason == "cancelled"
     assert not is_trusted(workspace)
     assert not untrusted.exists()
+    assert len(_forms(client)) == 1
 
 
 async def test_stop_during_the_trust_command_cancels_the_prompt(
@@ -107,10 +194,7 @@ async def test_stop_during_the_trust_command_cancels_the_prompt(
     from nooa_atom.session.session import Session
 
     adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC, capabilities=FORMS)
-    session_id = (await adapter.new_session(str(workspace))).session_id
-    client.elicitation_answers = [
-        AcceptElicitationResponse(action="accept", content={"trust": "Yes"})
-    ]
+    client.elicitation_answers = [_answer(YES)]
     started, gate = asyncio.Event(), asyncio.Event()
     original = Session.invoke_command
 
@@ -121,6 +205,7 @@ async def test_stop_during_the_trust_command_cancels_the_prompt(
         return result
 
     monkeypatch.setattr(Session, "invoke_command", slow_invoke)
+    session_id = (await adapter.new_session(str(workspace))).session_id
     task = asyncio.create_task(adapter.prompt(session_id, [text_block("hello")]))
     await started.wait()
     await adapter.cancel(session_id)
@@ -155,8 +240,9 @@ async def test_a_trust_whose_skill_load_failed_can_be_retried(
     assert "Trusted" in client.texts(AgentMessageChunk, session_id)[-1]
 
 
-async def test_no_trust_form_in_the_home_folder(
-    make_adapter, client, tmp_path, monkeypatch, untrusted_folders
+@pytest.mark.parametrize("forms", [True, False])
+async def test_no_trust_form_nor_line_in_the_home_folder(
+    make_adapter, client, tmp_path, monkeypatch, untrusted_folders, forms
 ):
     """Quality M2: the form must not offer to trust the whole home folder."""
     home = tmp_path / "home"
@@ -165,9 +251,38 @@ async def test_no_trust_form_in_the_home_folder(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
     monkeypatch.delenv("NEMO_OO_SETTINGS", raising=False)
-    adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC, capabilities=FORMS)
+    adapter = await make_adapter(
+        _models(), agent_spec=ATOM_SPEC, capabilities=FORMS if forms else None
+    )
     session_id = (await adapter.new_session(str(home))).session_id
+    await _settle(adapter)
     await adapter.prompt(session_id, [text_block("hello")])
-    assert not [entry for entry in client.log if entry[0] == "elicitation"]
-    notice = client.texts(AgentMessageChunk, session_id)[0]
-    assert "Open a project folder instead" in notice
+    assert not _forms(client)
+    assert not [text for text in client.texts(AgentMessageChunk, session_id) if "trust" in text]
+
+
+@pytest.mark.parametrize("value", ["0", "false", "No"])
+@pytest.mark.parametrize("forms", [True, False])
+async def test_the_off_switch_turns_off_the_form_and_the_line(
+    make_adapter, workspace, client, untrusted, monkeypatch, value, forms
+):
+    monkeypatch.setenv("NOOA_ATOM_TRUST_PROMPT", value)
+    adapter = await make_adapter(
+        _models(), agent_spec=ATOM_SPEC, capabilities=FORMS if forms else None
+    )
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    await _settle(adapter)
+    await adapter.prompt(session_id, [text_block("hello")])
+    assert not _forms(client)
+    assert LINE not in client.texts(AgentMessageChunk, session_id)
+    assert not is_trusted(workspace)
+
+
+def test_trust_prompt_switch_values(monkeypatch):
+    from nooa_atom.acp.server import trust_prompt_enabled
+
+    for value, enabled in [("", True), ("1", True), ("0", False), ("FALSE", False), ("no", False)]:
+        monkeypatch.setenv("NOOA_ATOM_TRUST_PROMPT", value)
+        assert trust_prompt_enabled() is enabled
+    monkeypatch.delenv("NOOA_ATOM_TRUST_PROMPT")
+    assert trust_prompt_enabled()

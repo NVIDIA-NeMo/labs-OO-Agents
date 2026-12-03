@@ -487,10 +487,12 @@ agent is a `file.py:Class` in the folder does not load. The agent is told
 in one line of its skills status that the folder's skills are off and that
 only the user can turn them on with `/trust`; skills it writes in the
 session still work. Once the folder is trusted, in this or another session,
-running sessions in it load its skills at their next turn. The user gets
-one message at session start; an ACP client that can show forms is asked at
-the first prompt whether to trust the folder, and `/trust` trusts it at any
-time. Headless sessions log a warning and stay untrusted unless the folder is
+running sessions in it load its skills at their next turn. An ACP client
+that can show forms is asked when the session starts whether to trust the
+folder (again at the first prompt if that question failed); other clients
+get one chat line saying to type `/trust`, which trusts it at any time.
+`NOOA_ATOM_TRUST_PROMPT=0` or `nooa atom --no-trust-prompt` turns the
+question and the line off. Headless sessions log a warning and stay untrusted unless the folder is
 in `trusted_folders` (user `settings.yaml` or a `NEMO_OO_SETTINGS` file). Your
 own skill directories (`~/.claude/skills` and the like) load everywhere. See
 [workspace trust](../../docs/workspace-trust.md).

@@ -19,6 +19,19 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   start and, once the folder is trusted, loads its skills like `/trust` and
   tells its agent once ("This folder is now trusted; its skills are
   loaded."). Trusted sessions do no extra work.
+  Over ACP, the trust question now goes out when a root session starts,
+  right after the `session/new` or `session/load` response, instead of at the
+  first prompt; the first prompt waits for a question still open and asks
+  only if it failed or was stopped. It reads like Claude Code's and Codex's:
+  "Trust this folder? <path>", what trusting loads (skills and model
+  settings, which can run code), when to trust, and that the answer is saved;
+  the choices are "Yes, trust this folder" and "No". A client that cannot
+  show forms gets one chat line per session instead of the old notice ("This
+  folder isn't trusted, so its skills are off. Type /trust to turn them
+  on."); the home folder and filesystem roots get neither.
+  `NOOA_ATOM_TRUST_PROMPT=0` (or `false`, `no`) or `nooa atom
+  --no-trust-prompt` turns the question and the line off; the agent's own
+  skills-status line is unchanged.
 
 - `nooa-atom`: `run_task` keeps its result when a job's outcome is delivered
   after the root returned `Done`. The queued `JobEvent` used to start a late
