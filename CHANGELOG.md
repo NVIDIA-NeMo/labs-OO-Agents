@@ -6,6 +6,9 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- nooa-atom's `BenchmarkPolicyGuard` is an `InstrumentationHooks`: every hook it
+  does not use is the protocol's no-op, so composing it with other hooks no
+  longer logs "Hook before_generation failed" (and the like) on each call.
 - nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
   `render_output`'s line (`[... N bytes omitted; full output not kept] Read
   the file for the rest.`) instead of `[... truncated ...]`; the line is not

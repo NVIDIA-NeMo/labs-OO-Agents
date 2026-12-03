@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from nooa.runtime.hooks import InstrumentationHooks
+
 POLICY = "no_reflection_no_titles_v1"
 SCHEMA = "nooa.atom.benchmark_policy.v1"
 _session_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -56,8 +58,12 @@ def _config(options: Any) -> dict[str, Any]:
     }
 
 
-class BenchmarkPolicyGuard:
-    """One episode's fail-closed coverage/attempt latch and owned JSON receipt."""
+class BenchmarkPolicyGuard(InstrumentationHooks):
+    """One episode's fail-closed coverage/attempt latch and owned JSON receipt.
+
+    It is composed into the agent's instrumentation hooks but only uses ``before_agent_call``;
+    every other hook is the protocol's no-op, so composed dispatch never fails on it.
+    """
 
     MAX_SESSIONS = 64
     MAX_INVOCATIONS = 4096
