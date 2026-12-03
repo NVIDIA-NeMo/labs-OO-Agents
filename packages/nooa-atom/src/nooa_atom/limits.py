@@ -65,9 +65,9 @@ class AtomLimits(BaseModel):
         int,
         Field(
             description=(
-                "Most characters of a cell's Out[n] value on an ACP Python tool card: "
-                "a string is cut to this length, any other value is rendered within "
-                "it as a whole (nooa.snapshot)."
+                "Characters kept of a cell's Out[n] value on an ACP Python tool card: "
+                "a string is cut to this length; any other value is rendered within "
+                "it as a whole (truncating_pformat), plus one omission line when cut."
             )
         ),
     ] = 10_000

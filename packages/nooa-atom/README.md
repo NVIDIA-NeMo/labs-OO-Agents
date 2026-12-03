@@ -270,7 +270,7 @@ the core `TruncationConfig` fields are in
 | `instructions_file_chars` | 100,000 | one repository instruction file (`AGENTS.md`) |
 | `instructions_total_chars` | 200,000 | the whole `repository_instructions` block |
 | `deadline_command_chars` | 80 | the Shell command quoted in a cell deadline's note when it stops that command |
-| `acp_value_chars` | 10,000 | a cell's `Out[n]` value on an ACP Python tool card, as a whole |
+| `acp_value_chars` | 10,000 | a cell's `Out[n]` value on an ACP Python tool card, as a whole (kept characters; a cut value adds one omission line) |
 
 ## Todo lookup and cell inspection
 
