@@ -303,7 +303,12 @@ def test_collapse_hint_names_the_real_parameters():
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
 @pytest.mark.parametrize(
     "kwargs,expected",
-    [({}, "first"), ({"summary_text": None}, "first"), ({"summary_text": "second"}, "second")],
+    [
+        ({}, "first"),
+        ({"summary_text": None}, "first"),
+        ({"summary_text": "second"}, "second"),
+        ({"summary_text": ""}, ""),
+    ],
 )
 def test_recollapse_of_a_summary_range_reuses_it_in_place(backend, tmp_path, kwargs, expected):
     """Collapsing a summary's own range again keeps the summary (SQLite used to raise

@@ -684,6 +684,7 @@ class EventManager:
             summary_text: Optional LLM-generated summary. None = truncation for a new
                 summary. Re-collapsing an active summary's exact range preserves
                 its text when omitted or None; a string replaces its text.
+                Pass an empty string to clear an active summary's text.
 
         Returns:
             The tag of the created or reused Summary (e.g., "2..40").

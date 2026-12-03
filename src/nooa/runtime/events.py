@@ -235,6 +235,7 @@ class EventsApi(Skill):
             summary_text: Optional summary. None = truncation (no text) for a new
                 summary. Re-collapsing an active summary's exact range preserves
                 its text when omitted or None; a string replaces its text.
+                Pass an empty string to clear an active summary's text.
 
         Returns:
             The summary tag, e.g. "2..40".
