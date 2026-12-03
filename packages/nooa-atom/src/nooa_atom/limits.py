@@ -81,10 +81,11 @@ class AtomLimits(BaseModel):
                 "instructions_file_chars",
                 "instructions_total_chars",
                 "deadline_command_chars",
-                "acp_value_chars",
             )
             if getattr(self, name) <= 0
         ]
+        if self.acp_value_chars < 4:  # nooa.snapshot's smallest capture budget
+            errors.append(f"acp_value_chars must be >= 4, got {self.acp_value_chars}")
         if errors:
             raise ValueError("Invalid AtomLimits:\n" + "\n".join(f"  - {e}" for e in errors))
         return self

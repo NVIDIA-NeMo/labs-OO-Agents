@@ -388,6 +388,7 @@ class ACPEventBridge:
         self._plan: list[PlanEntry] = []
         self._children: list[dict[str, Any]] = []
         self._mirrors: dict[str, list[Callable[[], None]]] = {}
+        self._mirrored: dict[str, BridgedSession] = {}  # by id: whose limits its cards use
         # Keep the association through send failure until the request forgets it.
         self._client_inputs: dict[str, _ClientInput] = {}
         # Live admission dedup, including a steer's same-ID queued fallback.
@@ -481,11 +482,13 @@ class ACPEventBridge:
         self._mirrors[child.id] = [
             child.subscribe(lambda update: self._dispatch(on_child_update, update))
         ]
+        self._mirrored[child.id] = child
 
     def _unmirror(self, child_id: str) -> None:
         self._reset_rolling("The subagent ended before this finished.", source=child_id)
         for unsubscribe in self._mirrors.pop(child_id, []):
             unsubscribe()
+        self._mirrored.pop(child_id, None)
         self._fail_tools(
             [key for key in self._open if key[0] == child_id],
             "The subagent ended before this finished.",
@@ -892,7 +895,8 @@ class ACPEventBridge:
             # while the agent is reasoning from one. A turn result from
             # return_result(...) is not output: the turn's own messages show it.
             if event.value is not None and not isinstance(event.value, _TURN_RESULTS):
-                rendered = _render_value(event.value, self.session.limits().acp_value_chars)
+                producer = self._mirrored.get(source, self.session) if source else self.session
+                rendered = _render_value(event.value, producer.limits().acp_value_chars)
                 parts.append(f"Out[{event.execution_count}]: {rendered}")
             cancelled = event.execution_status is ResultStatus.CANCELLED
             output = "\n".join(parts) or ("Cancelled." if cancelled else "Completed.")

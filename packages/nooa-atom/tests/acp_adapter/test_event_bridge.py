@@ -697,6 +697,58 @@ async def test_the_value_card_bound_is_the_agents_atom_limits(tmp_path):
     await bridge.close()
 
 
+async def test_a_mirrored_value_card_uses_the_childs_atom_limits(tmp_path):
+    """A child's card is bounded by the child's limits, not the parent's."""
+    parent_agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    child_agent = AtomAgent(
+        llm=FakeLLMClient(), cwd=tmp_path, configs=[AtomLimits(acp_value_chars=100)]
+    )
+    parent = _FakeSession(parent_agent, "parent")
+    child = _FakeSession(child_agent, "child-1")
+    client = _RecordingClient()
+    bridge = ACPEventBridge(
+        parent,  # type: ignore[arg-type]
+        client,  # type: ignore[arg-type]
+        resolve_child=lambda child_id: child if child_id == "child-1" else None,
+    )
+    parent.emit(
+        ChildCreatedUpdate(
+            session_id="parent", child_id="child-1", name="helper", depth=1, retained=False
+        )
+    )
+    for agent in (parent_agent, child_agent):
+        agent.event_manager.add(
+            ToolCallEvent(tool_call_id="c1", name="execute_python", arguments={"code": "x"})
+        )
+        agent.event_manager.add(
+            PythonOutput(
+                tool_call_id="c1",
+                execution_status=ResultStatus.COMPLETE,
+                execution_count=1,
+                value=list(range(1_000)),
+            )
+        )
+    await bridge.flush()
+
+    values = {
+        u.tool_call_id: u.content[-1].content.text.split("Out[1]: ", 1)[1]
+        for _, u in client.updates
+        if isinstance(u, ToolCallProgress)
+    }
+    assert "len=" not in values["c1"], values["c1"][-200:]  # the parent's 10,000: whole
+    assert "len=1000" in values["child-1:c1"] and len(values["child-1:c1"]) < 1_000
+    await bridge.close()
+    await parent_agent.aclose()
+    await child_agent.aclose()
+
+
+def test_an_acp_value_bound_below_the_snapshot_minimum_is_rejected():
+    """Below 4 a non-string value cannot be captured, so the card would never finish."""
+    with pytest.raises(ValueError, match="acp_value_chars must be >= 4"):
+        AtomLimits(acp_value_chars=3)
+    assert AtomLimits(acp_value_chars=4).acp_value_chars == 4
+
+
 async def test_a_small_value_card_shows_the_whole_value(tmp_path):
     agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
     client = _RecordingClient()
