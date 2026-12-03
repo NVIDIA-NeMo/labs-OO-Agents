@@ -41,6 +41,9 @@ to follow semantic versioning.
   `Summary` requires `source_call_ids`. Stored sessions are not migrated:
   older events keep their call id only in `metadata`, and older summaries
   load with empty `source_call_ids`, so views that filter by call leave them out.
+- nooa-atom's `BenchmarkPolicyGuard` is an `InstrumentationHooks`: every hook it
+  does not use is the protocol's no-op, so composing it with other hooks no
+  longer logs "Hook before_generation failed" (and the like) on each call.
 - `nooa_atom.gym.AtomHarness` takes `mcp_servers={name: {"url", "headers",
   "transport", "required"}}`: MCP servers NeMo Gym grants a rollout. The
   harness approves them for that session only (in memory, nothing written to
