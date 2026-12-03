@@ -23,6 +23,7 @@ import logging
 import re
 import shutil
 from collections.abc import Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any
@@ -32,6 +33,7 @@ from nooa.agentdoc import hidden
 from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
+from nooa.workspace_trust import host_trusted
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViolation
 from nooa_atom.session.loader import ATOM_AGENT
@@ -186,6 +188,7 @@ class AtomHarness(Agent):
         reflection: bool | None = None,
         render_config: RenderConfig | Mapping[str, Any] | None = None,
         mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
+        trust_workspace: bool = True,
         **extra: Any,
     ) -> None:
         if turn_method not in TURN_METHODS:
@@ -232,6 +235,9 @@ class AtomHarness(Agent):
                 self.benchmark_guard.finish(None, "construction_error")
                 raise
         self._used = False
+        # The benchmark chose the workspace, so its own skills and settings are part of the
+        # task: trust it for the rollout (in memory, this process only; nothing is saved).
+        self.trust_workspace = trust_workspace
         # MCP servers Gym grants this rollout: name -> (definition, required).
         self._mcp_grants = mcp_grants
         self.turn_method = turn_method
@@ -275,6 +281,18 @@ class AtomHarness(Agent):
 
     @hidden
     async def solve(self, task: str) -> TaskResult:
+        """Run the task in one Atom session and return its ``TaskResult``.
+
+        With ``trust_workspace`` (the default) the workspace is trusted while the
+        session runs (``nooa.workspace_trust.host_trusted``), so the skills and
+        settings the benchmark put in it load as in a trusted folder.
+        """
+        trusted = host_trusted(self.workspace) if self.trust_workspace else nullcontext()
+        with trusted:
+            return await self._solve(task)
+
+    @hidden
+    async def _solve(self, task: str) -> TaskResult:
         guard = self.benchmark_guard
         if guard is None:
             return await self._solve_plain(task)

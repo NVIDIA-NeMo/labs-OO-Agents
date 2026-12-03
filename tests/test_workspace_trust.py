@@ -252,3 +252,23 @@ def test_relative_trusted_folders_entries_are_ignored(user_dir, tmp_path, monkey
     assert folders == [(Path.home() / "abs").resolve()]
     assert not is_trusted(tmp_path / "proj")
     assert "relative trusted_folders entry 'proj'" in caplog.text
+
+
+def test_host_trust_is_counted_in_memory_and_ends_with_the_last_block(
+    tmp_path, monkeypatch, untrusted_folders
+):
+    from nooa.workspace_trust import host_trusted, is_trusted
+
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    monkeypatch.delenv("NEMO_OO_SETTINGS", raising=False)
+    folder = tmp_path / "task"
+    (folder / "sub").mkdir(parents=True)
+    assert not is_trusted(folder)
+    with host_trusted(folder):
+        assert is_trusted(folder / "sub")
+        with host_trusted(folder):
+            assert is_trusted(folder)
+        assert is_trusted(folder)  # the outer block still holds it
+    assert not is_trusted(folder)
+    assert not is_trusted(tmp_path)  # a parent is not trusted
+    assert not (tmp_path / "user" / "settings.yaml").exists()

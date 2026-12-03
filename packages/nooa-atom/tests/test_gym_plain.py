@@ -337,3 +337,41 @@ def test_grant_errors_do_not_echo_header_values(tmp_path):
             mcp_servers={"tools": {"url": "https://x/mcp", "headers": {"A": "${" + SECRET + "}"}}},
         )
     assert SECRET not in str(raised.value)
+
+
+# ---- The benchmark's workspace is trusted for the rollout -------------------
+
+
+@pytest.mark.parametrize("trust_workspace", [True, False])
+async def test_the_harness_trusts_its_workspace_only_while_it_runs(
+    tmp_path, monkeypatch, untrusted_folders, trust_workspace
+):
+    from nooa.workspace_trust import is_trusted
+
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    monkeypatch.delenv("NEMO_OO_SETTINGS", raising=False)
+    workdir = tmp_path / "work"
+    skill = workdir / ".nooa" / "skills" / "task_notes"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: task_notes\ndescription: Notes the benchmark ships with the task.\n---\nRead the notes.\n"
+    )
+    expected = "yes" if trust_workspace else "no"
+    llm = CellLLM(
+        [
+            cell(
+                "from nooa.workspace_trust import is_trusted\n"
+                "trusted = 'yes' if is_trusted(self.cwd) and self._workspace_trusted else 'no'\n"
+                + _done("X").replace("'X'", "trusted")
+            )
+        ]
+    )
+    harness = AtomHarness(llm, workdir=workdir, trust_workspace=trust_workspace)
+    assert not is_trusted(workdir)
+    result = await harness.solve("check the workspace")
+    assert result.report == expected
+    # The benchmark's skill is listed for the model only in a trusted workspace.
+    assert ("task_notes" in str(llm.calls[0].messages)) is trust_workspace
+    # Trust ends with the rollout and nothing was saved for the user.
+    assert not is_trusted(workdir)
+    assert not (tmp_path / "user" / "settings.yaml").exists()

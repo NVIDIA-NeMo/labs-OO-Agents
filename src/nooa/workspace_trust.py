@@ -26,7 +26,10 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import threading
+from collections import Counter
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -117,9 +120,40 @@ def trusted_folders() -> list[Path]:
     return folders
 
 
+# Folders a host trusts for this process only (``host_trusted``): never saved.
+_HOST_TRUSTED: Counter[Path] = Counter()
+_HOST_TRUSTED_LOCK = threading.Lock()
+
+
+@contextmanager
+def host_trusted(folder: str | Path) -> Iterator[Path]:
+    """Trust ``folder`` (resolved) and the folders below it in this process while the block runs.
+
+    For hosts that choose the folder themselves rather than opening one a person
+    picked: the NeMo Gym harness runs Atom in the task workspace the benchmark
+    set up, so that workspace's skills and settings are part of the task.
+    Nothing is written to any settings file. Nesting and concurrent blocks for
+    the same folder are counted; the trust ends when the last one exits.
+    """
+    target = _resolve(folder)
+    with _HOST_TRUSTED_LOCK:
+        _HOST_TRUSTED[target] += 1
+    try:
+        yield target
+    finally:
+        with _HOST_TRUSTED_LOCK:
+            _HOST_TRUSTED[target] -= 1
+            if _HOST_TRUSTED[target] <= 0:
+                del _HOST_TRUSTED[target]
+
+
 def is_trusted(folder: str | Path) -> bool:
     """Whether ``folder`` (resolved) or one of its parents is a trusted folder."""
     target = _resolve(folder)
+    with _HOST_TRUSTED_LOCK:
+        host = list(_HOST_TRUSTED)
+    if any(_under(target, item) for item in host):
+        return True
     return any(_under(target, item) for item in trusted_folders())
 
 
