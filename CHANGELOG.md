@@ -6,6 +6,18 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- nooa-atom's `/mcp approve NAME` approves in one step: it shows the
+  server's review and asks the person Approve/Cancel. Yes approves exactly
+  the reviewed configuration (a config changed meanwhile is refused with
+  the usual mismatch message) and connects, like `/mcp approve NAME CODE`,
+  which still works. Over ACP the question is a `session/request_permission`
+  (Approve = `allow_once`, Cancel = `reject_once`) with the review as the
+  tool call's content; a client that fails the request gets today's review
+  with the `/mcp approve NAME CODE` line. A command's question reaches hosts
+  as `CommandResult.confirm` (`CommandConfirm`) and is answered with
+  `Session.answer_command(id, yes)`; controls build it with `ControlConfirm`.
+  The agent never sees it.
+
 - nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
   `render_output`'s line (`[... N bytes omitted; full output not kept] Read
   the file for the rest.`) instead of `[... truncated ...]`; the line is not
