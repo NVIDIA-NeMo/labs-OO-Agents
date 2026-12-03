@@ -191,7 +191,7 @@ def current():
 
 
 @pytest.mark.parametrize("marker", ["metadata", "directive", "hidden"])
-def test_filtered_module_override_masks_ancestor_binding(monkeypatch, marker):
+def test_module_override_visibility(monkeypatch, marker):
     base = types.ModuleType("deprecated_visibility_base")
     leaf = types.ModuleType("deprecated_visibility_leaf")
     monkeypatch.setitem(sys.modules, base.__name__, base)
@@ -213,7 +213,10 @@ def test_filtered_module_override_masks_ancestor_binding(monkeypatch, marker):
     leaf.action = action
 
     visible = filter_mro_module_globals(leaf.Tools)
-    assert "action" not in visible
+    if marker == "hidden":
+        assert visible["action"] is base.action
+    else:
+        assert "action" not in visible
     assert visible["unrelated"] == "kept"
     assert base.action() == "ancestor"
     assert leaf.action() == "leaf"

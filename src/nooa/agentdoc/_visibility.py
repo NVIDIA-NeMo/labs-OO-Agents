@@ -107,6 +107,19 @@ def _is_deprecated_callable(func: Any) -> bool:
     return False
 
 
+def _is_explicitly_hidden_callable(func: Any) -> bool:
+    """Check explicit hiding independently from deprecation metadata."""
+    if getattr(func, "_agentdoc_hidden", False) is True:
+        return True
+    if isinstance(func, property) and func.fget is not None:
+        return _is_explicitly_hidden_callable(func.fget)
+    if isinstance(func, functools.cached_property):
+        return _is_explicitly_hidden_callable(func.func)
+    if isinstance(func, (classmethod, staticmethod)):
+        return _is_explicitly_hidden_callable(func.__func__)
+    return False
+
+
 def is_hidden_method(func: Any) -> bool:
     """Check if a callable is explicitly hidden or deprecated.
 
@@ -115,19 +128,7 @@ def is_hidden_method(func: Any) -> bool:
     deprecated inputs do not affect visibility. Descriptors are inspected
     through their underlying functions without invoking them.
     """
-    if getattr(func, "_agentdoc_hidden", False) is True:
-        return True
-    if _is_deprecated_callable(func):
-        return True
-    # @property @hidden: hidden marker lives on fget, not the property object
-    if isinstance(func, property) and func.fget is not None:
-        return is_hidden_method(func.fget)
-    # @cached_property @hidden: hidden marker lives on func
-    if isinstance(func, functools.cached_property):
-        return is_hidden_method(func.func)
-    if isinstance(func, (classmethod, staticmethod)):
-        return is_hidden_method(func.__func__)
-    return False
+    return _is_explicitly_hidden_callable(func) or _is_deprecated_callable(func)
 
 
 def explicit_field_visibility(obj: Any, name: str) -> bool | None:
@@ -267,6 +268,11 @@ def filter_module_globals(module: types.ModuleType) -> dict[str, Any]:
     hidden or deprecated callables, variables annotated ``Annotated[T, hidden]``,
     and internal agentdoc/dunder names.
     """
+    return _filter_module_globals(module, include_deprecated=False)
+
+
+def _filter_module_globals(module: types.ModuleType, *, include_deprecated: bool) -> dict[str, Any]:
+    """Apply module-local hiding, optionally retaining deprecated bindings for merging."""
     hidden_names: set[str] = getattr(module, "_agentdoc_hidden_names", set())
     result: dict[str, Any] = {}
     # Snapshot items to avoid "dictionary changed size during iteration" (e.g. lazy module attrs)
@@ -276,8 +282,11 @@ def filter_module_globals(module: types.ModuleType) -> dict[str, Any]:
             continue
         if _is_dunder(k) or k.startswith("_agentdoc_"):
             continue
-        if callable(v) and is_hidden_method(v):
-            continue
+        if callable(v):
+            if _is_explicitly_hidden_callable(v):
+                continue
+            if not include_deprecated and _is_deprecated_callable(v):
+                continue
         if is_hidden_module_variable(module, k):
             continue
         result[k] = v
@@ -330,10 +339,12 @@ def filter_mro_module_globals(agent_class: type) -> dict[str, Any]:
     """
     result: dict[str, Any] = {}
     for module in iter_agent_mro_modules(agent_class):
-        # A different leaf binding shadows an ancestor even when filtered out.
-        # A private re-import of the same object must keep its public parent binding.
-        for name, value in list(vars(module).items()):
-            if name in result and result[name] is not value:
-                del result[name]
-        result.update(filter_module_globals(module))
+        # Preserve module-local hiding: private bindings never replace public parents.
+        # Only otherwise-visible deprecated bindings reserve their names, preventing
+        # a newly filtered override from exposing a different ancestor callable/type.
+        for name, value in _filter_module_globals(module, include_deprecated=True).items():
+            if callable(value) and _is_deprecated_callable(value):
+                result.pop(name, None)
+            else:
+                result[name] = value
     return result

@@ -86,9 +86,11 @@ def test_hidden_parent_symbols_stay_hidden():
 
 
 @pytest.mark.parametrize("name", ["ParentModel", "shared_util"])
-def test_private_reimport_keeps_public_parent_binding(monkeypatch, name):
+@pytest.mark.parametrize("same_object", [False, True])
+def test_private_binding_keeps_public_parent_binding(monkeypatch, name, same_object):
     value = getattr(cross_module_parent, name)
-    monkeypatch.setattr(cross_module_child, name, value, raising=False)
+    private_value = value if same_object else type("PrivateBinding", (), {})
+    monkeypatch.setattr(cross_module_child, name, private_value, raising=False)
     hidden_names = set(getattr(cross_module_child, "_agentdoc_hidden_names", set()))
     monkeypatch.setattr(
         cross_module_child, "_agentdoc_hidden_names", hidden_names | {name}, raising=False
