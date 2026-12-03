@@ -211,6 +211,34 @@ async def test_a_cancelled_recovery_is_taken_up_by_the_next_call(tmp_path, reap,
         await s.close()
 
 
+async def test_a_recovery_cancelled_after_the_command_answered_resets_the_session(
+    tmp_path, monkeypatch
+):
+    """Its output and leftover processes may remain: the next call must not inherit them."""
+    s = BashSession(cwd=tmp_path)
+    try:
+        await _abandon(s, "sleep 0.5; echo late")
+        await asyncio.sleep(1.0)  # it ends on its own, its output still unread
+        bash = s._process.pid
+        drain = bash_session._drain_remaining
+
+        async def stuck_drain(streams, chunk_size):
+            await asyncio.Event().wait()
+            yield 0, b""
+
+        monkeypatch.setattr(bash_session, "_drain_remaining", stuck_drain)
+        with pytest.raises(TimeoutError):  # cancelled in the drain, after the sentinel
+            await asyncio.wait_for(s.run("echo second", timeout=10), timeout=0.5)
+        monkeypatch.setattr(bash_session, "_drain_remaining", drain)
+
+        out, err, code = await s.run("echo new", timeout=10)
+
+        assert (out, err, code) == ("new", "", 0)  # before: "late\nnew"
+        assert s._process.pid != bash
+    finally:
+        await s.close()
+
+
 async def test_snapshot_cwd_env_leaves_the_abandoned_command_to_the_next_call(tmp_path, reap):
     s = BashSession(cwd=tmp_path)
     pid_file = tmp_path / "abandoned.pid"

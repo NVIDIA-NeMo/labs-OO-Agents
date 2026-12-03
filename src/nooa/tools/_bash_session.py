@@ -151,6 +151,10 @@ class BashSession:
         # The control lines read so far for the outstanding sentinel, by any call: a cancelled
         # call may have read the exit code and cwd before recovery reads the rest.
         self._outstanding_record: list[str] = []
+        # Set while a recovery runs. Still set when the next call starts: that recovery was
+        # cancelled, maybe after the command answered but before its leftover processes were
+        # killed and its output dropped. Neither can be redone, so the next call resets.
+        self._recovering = False
         from nooa.tools.shell_lifecycle import _current_scope
 
         if scope := _current_scope.get():
@@ -438,7 +442,12 @@ class BashSession:
         session and changes nothing in it.
         """
         self._ensure_lock_on_current_loop()
-        if not self._ready or self.is_busy() or self._outstanding_sentinel is not None:
+        if (
+            not self._ready
+            or self.is_busy()
+            or self._outstanding_sentinel is not None
+            or self._recovering
+        ):
             return None
         try:
             async with self._lock:
@@ -484,8 +493,7 @@ class BashSession:
         elif self._started_on_loop is not asyncio.get_running_loop():
             await self._reset_for_loop_change()
 
-        if self._outstanding_sentinel is not None:
-            await self._recover_abandoned_command()
+        await self._finish_abandoned_command()
 
         self._last_command = command
         sentinel = f"__CTRL_{secrets.token_hex(8)}__"
@@ -547,8 +555,7 @@ class BashSession:
         elif self._started_on_loop is not asyncio.get_running_loop():
             await self._reset_for_loop_change()
 
-        if self._outstanding_sentinel is not None:
-            await self._recover_abandoned_command()
+        await self._finish_abandoned_command()
 
         self._last_command = command
         sentinel = f"__CTRL_{secrets.token_hex(8)}__"
@@ -906,6 +913,16 @@ class BashSession:
             return True
         return False
 
+    async def _finish_abandoned_command(self) -> None:
+        """Before a command: end what a cancelled call, or a cancelled recovery, left behind."""
+        if self._outstanding_sentinel is not None:
+            await self._recover_abandoned_command()
+        elif self._recovering:
+            logger.warning(
+                "BashSession: a recovery was cancelled after its command ended; resetting"
+            )
+            await self.reset()
+
     async def _recover_abandoned_command(self) -> None:
         """End the command of a call that was cancelled while it ran, in this same bash.
 
@@ -925,7 +942,9 @@ class BashSession:
             or proc.stderr is None
         ):
             self._outstanding_sentinel = None  # bash is gone: the next pre-check restarts it
+            self._recovering = False
             return
+        self._recovering = True
         # Not the command itself: it may carry credentials.
         logger.warning(
             "BashSession: a call was cancelled while its command ran; "
@@ -967,6 +986,7 @@ class BashSession:
             # What is left of its output (now the sole reader of each stream).
             async for _ in _drain_remaining([proc.stdout, proc.stderr], 65536):
                 pass
+        self._recovering = False
 
     def _sentinel_done(self, sentinel: str) -> None:
         """``sentinel`` is no longer outstanding: it was read, or bash is gone."""
@@ -1013,6 +1033,7 @@ class BashSession:
         """Terminate the bash session cleanly."""
         # Whatever ran, this session's sentinel is no longer awaited.
         self._outstanding_sentinel = None
+        self._recovering = False
         if self._control_transport is not None:
             try:
                 self._control_transport.close()
