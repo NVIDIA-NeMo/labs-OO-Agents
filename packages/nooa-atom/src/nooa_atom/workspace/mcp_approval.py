@@ -189,8 +189,11 @@ class MCPApprovalRequest:
             value.encode(), self.confirmation.encode()
         ) or hmac.compare_digest(value.encode(), self.fingerprint.encode())
 
-    def review_text(self) -> str:
-        """Render a secret-safe review and a second-step confirmation command."""
+    def review_text(self, *, with_command: bool = True) -> str:
+        """Render a secret-safe review and, ``with_command``, the command that approves it.
+
+        Without the command the review suits a host that asks the person yes/no itself.
+        """
         lines = [
             f"Approval required for MCP server {_safe_display(self.server_name)!r}.",
             "",
@@ -227,11 +230,16 @@ class MCPApprovalRequest:
                 "",
                 "Approval is user-level and applies only to this exact configuration. Any change",
                 "to its URL, command, arguments, headers, environment, or OAuth settings requires approval again.",
-                "",
-                "Review the source config, then approve and connect with:",
-                f"  {self.approval_command}",
             )
         )
+        if with_command:
+            lines.extend(
+                (
+                    "",
+                    "Review the source config, then approve and connect with:",
+                    f"  {self.approval_command}",
+                )
+            )
         return "\n".join(lines)
 
 

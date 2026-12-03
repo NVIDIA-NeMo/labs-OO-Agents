@@ -495,8 +495,11 @@ own skill directories (`~/.claude/skills` and the like) load everywhere. See
 `/skills list` shows every skill with its kind and state; `/skills activate`
 and `/skills deactivate` save the choice for code skills in the workspace
 settings. `/mcp` shows the MCP servers and their state. A server runs only
-after the person approves its exact configuration with
-`/mcp approve NAME` (review) and `/mcp approve NAME CODE`.
+after the person approves its exact configuration: `/mcp approve NAME`
+shows the review and asks Approve/Cancel (over ACP a
+`session/request_permission`); Approve approves exactly what was shown and
+connects. A host or client that cannot ask shows the review with a code;
+`/mcp approve NAME CODE` approves in one command.
 
 MCP sign-in uses the MCP SDK's OAuth support (discovery, client
 registration, PKCE, token refresh). Because a sandbox cannot receive a

@@ -35,7 +35,7 @@ from acp import (
     update_user_message,
 )
 from acp.agent.connection import AgentSideConnection
-from acp.helpers import update_available_commands
+from acp.helpers import tool_content, update_available_commands, update_tool_call
 from acp.interfaces import Agent, Client
 from acp.schema import (
     AvailableCommand,
@@ -50,6 +50,7 @@ from acp.schema import (
     Implementation,
     ListSessionsResponse,
     McpServerStdio,
+    PermissionOption,
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
     SessionMode,
@@ -57,6 +58,7 @@ from acp.schema import (
     SetSessionConfigOptionResponse,
     SetSessionModeResponse,
     SseMcpServer,
+    ToolCallUpdate,
     UnstructuredCommandInput,
 )
 
@@ -86,6 +88,7 @@ from nooa_atom.acp.recover import recover
 from nooa_atom.agent.slash_commands import RESERVED_COMMAND_NAMES
 from nooa_atom.session.items import (
     CommandInfo,
+    CommandResult,
     CommandsChangedUpdate,
     Receipt,
     TurnCancelledOutcome,
@@ -1086,6 +1089,8 @@ class AtomACPAgent:
                 "Slash command /%s failed in session %s", name, session.id, exc_info=True
             )
             return await self._say(bridge, f"/{name} failed: {exc}")
+        if result.confirm is not None:
+            return await self._confirm_command(session, bridge, result)
         if result.output_to_agent:
             if not result.text.strip():
                 # An empty message would spend a turn on nothing (and some
@@ -1099,6 +1104,59 @@ class AtomACPAgent:
             receipt = await session.submit(result.text, channel=channel, source=SOURCE)
             return await self._finish(session, bridge, receipt.item_id)
         return await self._say(bridge, result.text)
+
+    async def _confirm_command(
+        self, session: Session, bridge: ACPEventBridge, result: CommandResult
+    ) -> PromptResponse:
+        """Ask the person a command's yes/no question with ``session/request_permission``.
+
+        The review is the tool call's content; Approve runs the command's
+        action, Cancel (or dismissing it) does not. A client that fails the
+        request gets the command's text, which says how to go on without the
+        question (``/mcp approve NAME CODE``). Neither the question nor its
+        answer enters the agent.
+        """
+        confirm = result.confirm
+        assert confirm is not None
+        epoch = self._ask_epochs.get(session.id, 0)
+        tool_call_id = f"confirm-{confirm.id}"
+        request = self._require_conn().request_permission(
+            session_id=session.id,
+            tool_call=ToolCallUpdate(
+                tool_call_id=tool_call_id,
+                title=confirm.title,
+                kind="other",
+                status="pending",
+                content=[tool_content(text_block(confirm.review))],
+            ),
+            options=[
+                PermissionOption(option_id="approve", name="Approve", kind="allow_once"),
+                PermissionOption(option_id="cancel", name="Cancel", kind="reject_once"),
+            ],
+        )
+        response = await self._client_call(session.id, request)
+        if response is _CANCELLED or not self._client_answer_is_current(session, bridge, epoch):
+            await session.answer_command(confirm.id, False)
+            await bridge.flush()
+            return PromptResponse(stop_reason="cancelled")
+        if response is None:
+            await session.answer_command(confirm.id, False)
+            return await self._say(bridge, result.text)
+        outcome = getattr(response, "outcome", None)
+        yes = getattr(outcome, "outcome", None) == "selected" and (
+            getattr(outcome, "option_id", None) == "approve"
+        )
+        try:
+            answered = await session.answer_command(confirm.id, yes)
+        except Exception as exc:
+            logger.warning(
+                "A command's confirmation failed in session %s", session.id, exc_info=True
+            )
+            answered = CommandResult(text=f"Confirmation failed: {exc}")
+        bridge.publish(update_tool_call(tool_call_id, status="completed" if yes else "failed"))
+        if answered.confirm is not None:
+            return await self._confirm_command(session, bridge, answered)
+        return await self._say(bridge, answered.text)
 
     async def _pick_verbosity(self, session: Session, bridge: ACPEventBridge) -> PromptResponse:
         """Ask the client locally; neither the command nor its answer enters the agent."""

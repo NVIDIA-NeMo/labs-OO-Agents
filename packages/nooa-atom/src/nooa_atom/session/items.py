@@ -490,16 +490,33 @@ class PlanEntry(BaseModel):
     priority: PlanPriority = "medium"
 
 
+class CommandConfirm(BaseModel):
+    """A yes/no question a command asks the person (``/mcp approve NAME``).
+
+    A host that can ask shows ``review``, asks ``question`` (``title`` is a
+    short heading) and answers with ``Session.answer_command(id, yes)``. A
+    host that cannot shows the result's ``text``, which says how to go on
+    without the question.
+    """
+
+    id: str
+    title: str
+    question: str
+    review: str
+
+
 class CommandResult(BaseModel):
     """What a slash command returned: text to show, and data for clients that know it.
 
     ``output_to_agent`` says whether the command meant its output for the
-    agent; the host decides whether to send it on.
+    agent; the host decides whether to send it on. ``confirm`` is a question
+    for the person, if the command asks one.
     """
 
     text: str
     output_to_agent: bool = False
     data: dict[str, Any] | None = None
+    confirm: CommandConfirm | None = None
 
 
 class _Update(BaseModel):
