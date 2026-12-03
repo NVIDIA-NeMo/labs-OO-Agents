@@ -238,6 +238,12 @@ paginating a query, a protocol limit), mark the line with the reason:
 The reason is required. Existing truncation code is being moved onto
 `nooa.snapshot` in follow-up pull requests; don't add more of it.
 
+`tests/test_snapshot_convention.py` enforces this section. It fails on a
+private `nooa.snapshot._*` import, on a new slice joined to a marker
+(`text[:200] + "..."`), `textwrap.shorten` or `reprlib`, and on a literal
+`head=`, `tail=` or `Limits(...)` number. Its per-file baseline holds the older
+hand-written cuts and may only go down: remove a site, lower its number.
+
 ### Quality & Testing
 
 - **Evidence before assertions.** Run tests/verification before claiming work is done. Enforce in the orchestrator.
