@@ -175,7 +175,6 @@ See `examples/advanced/memory.py` and `examples/quickstart/12_memory.py`.
   Use `Context(value, prefix=True)` for stable, cache-friendly content.
 - The deprecated ContextApi helpers have been removed. Use
   `self.context.set(key, expr=...)` or assign `Context(value=...|expr=..., prefix=...)`.
-  `DynamicContext` remains accepted for compatibility; prefer `Context(expr=...)`.
 
 ## Related skills
 

@@ -129,8 +129,3 @@ class Context:
 - `value` and `expr` are mutually exclusive (TypeError if both given)
 - `expr` is validated at creation time (must be compilable Python)
 - `prefix=False` is the default (volatile suffix)
-
-## Legacy expression marker
-
-`DynamicContext("expr")` remains accepted for compatibility. Prefer
-`Context(expr="expr")` for new code; `Context` also controls prefix placement.
