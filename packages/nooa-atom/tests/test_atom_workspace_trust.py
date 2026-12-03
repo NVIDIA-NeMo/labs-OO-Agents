@@ -531,3 +531,51 @@ async def test_late_trust_mentions_model_settings(user_dir, workspace):
     finally:
         await _close(first)
         await _close(second)
+
+
+async def test_trust_granted_during_startup_is_not_missed(user_dir, workspace, monkeypatch):
+    import nooa_atom.agent.base as base
+
+    from nooa.workspace_trust import trust, trust_files_stamp
+
+    def stamp_then_trust():
+        stamp = trust_files_stamp()
+        trust(workspace)  # another session trusts the folder right after the fingerprint
+        return stamp
+
+    monkeypatch.setattr(base, "trust_files_stamp", stamp_then_trust)
+    agent = _session_agent(workspace)
+    try:
+        assert agent._workspace_trusted
+        assert agent.skills.registry.notices() == []
+    finally:
+        await _close(agent)
+
+
+async def test_failed_late_load_is_retried_next_turn(user_dir, workspace, monkeypatch):
+    first = _session_agent(workspace)
+    second = _session_agent(workspace)
+    real_load = second._load_trusted_workspace_skills
+    calls = []
+
+    def fail_once():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("refresh failed")
+        real_load()
+
+    monkeypatch.setattr(second, "_load_trusted_workspace_skills", fail_once)
+    try:
+        first._trust_folder()
+        try:
+            _begin_turn(second)
+        except RuntimeError:
+            pass
+        assert not second._workspace_trusted
+        _begin_turn(second)
+        assert len(calls) == 2
+        assert second._workspace_trusted
+        assert second.skills.registry.notices() == []
+    finally:
+        await _close(first)
+        await _close(second)

@@ -242,13 +242,16 @@ class AtomAgentBase(InteractiveAgent):
         self._jobs_running = {}
         self.jobs = JobsApi(self)
         self.skills = SkillManager(self)
+        # The fingerprint is taken before the trust read: trust granted in
+        # between is seen by this read or by the next turn's comparison.
+        stamp = trust_files_stamp()
         self._workspace_trusted = is_trusted(self.cwd)
         self._untrusted_notice = None
         self._trust_stamp = None
         if not self._workspace_trusted:
             # Another session may trust the folder: each turn compares the
             # trust files and loads the skills once it is trusted.
-            self._trust_stamp = trust_files_stamp()
+            self._trust_stamp = stamp
             self.event_manager.on("BeforeTurn", self._recheck_workspace_trust)
         # Skills the agent writes live at <project>/.nooa/skills (an older
         # <project>/.nooa/libs is not loaded). get_project_dir() resolves that
@@ -406,9 +409,10 @@ class AtomAgentBase(InteractiveAgent):
         stamp = trust_files_stamp()
         if stamp == self._trust_stamp:
             return
-        self._trust_stamp = stamp
         if is_trusted(self.cwd):
+            # A failed load raises before the stamp is stored: the next turn retries.
             self._load_trusted_workspace_skills()
+        self._trust_stamp = stamp
 
     @no_trace
     def _context_usage(self) -> str:
