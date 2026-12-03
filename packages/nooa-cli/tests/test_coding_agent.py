@@ -119,7 +119,7 @@ async def test_library_directory_can_be_scoped_by_the_host(tmp_path):
 
     SkillWriting puts it on sys.path and imports from it, so a shared one
     leaks agent-authored code between concurrent sessions. The default is
-    unchanged for single-workspace hosts like the TUI.
+    unchanged for single-workspace hosts.
     """
     libs_dir = tmp_path / "scoped" / "libs"
     agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path, libs_dir=libs_dir)
@@ -184,10 +184,13 @@ def test_repository_instructions_are_read_boundedly(tmp_path, monkeypatch):
         return stream
 
     monkeypatch.setattr(Path, "open", spying_open)
-    monkeypatch.setattr(instructions, "_MAX_INSTRUCTION_FILE_CHARS", 100)
+    from nooa_cli.coding.limits import CodingLimits
+
     (tmp_path / "AGENTS.md").write_text("x" * 10_000)
 
-    rendered = instructions.render_agent_instructions(tmp_path)
+    rendered = instructions.render_agent_instructions(
+        tmp_path, CodingLimits(instructions_file_chars=100)
+    )
 
     # Positive sizes only: an unbounded .read() records -1, which satisfies
     # any `<= limit` assertion and made this test pass against the very

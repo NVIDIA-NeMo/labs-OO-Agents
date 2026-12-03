@@ -27,60 +27,41 @@ import logging
 import os
 import secrets
 import signal
-import subprocess
 import sys
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+from nooa._bounded_text import cut_text
 from nooa._platform import require_posix
-from nooa.agentdoc import TruncatingStringIO
+from nooa.tools._bash_process import _BashProcess
 
 logger = logging.getLogger(__name__)
 
-MAX_OUTPUT_CHARS = 30_000
-"""Characters kept of each of a command's stdout and stderr: the first and last half."""
-_BOUNDED_CHUNK_CHARS = 65_536  # Pieces fed to the truncating buffer by _bounded
 _DRAIN_TIMEOUT = 0.05  # Seconds to wait for remaining output after sentinel
 _SIGTERM_GRACE = 5.0  # Seconds to wait for sentinel after SIGTERM
 _SIGKILL_GRACE = 2.0  # Seconds to wait for sentinel after SIGKILL
 
-# Reads the inherited pipe fds (argv) until every writer has exited, so
-# background jobs never write into a pipe without a reader after close().
-# The fds stay non-blocking (shared with asyncio), hence select().
-_DRAIN_SCRIPT = (
-    "import os, select, sys\n"
-    "fds = [int(a) for a in sys.argv[1:]]\n"
-    "while fds:\n"
-    "    for fd in select.select(fds, [], [])[0]:\n"
-    "        try:\n"
-    "            if not os.read(fd, 65536):\n"
-    "                fds.remove(fd)\n"
-    "        except BlockingIOError:\n"
-    "            pass\n"
-)
-
 
 def _bounded(text: str) -> str:
-    """``text`` cut to ``MAX_OUTPUT_CHARS``: its head and tail around the standard notice.
+    """``text`` cut to ``capture.max_shell_output``: its head and tail around ``render_output``'s line.
 
-    The tail matters as much as the head: a failing command usually ends
-    with its error.
+    ``HEAD``, ``[... N chars omitted; full output not kept]``, ``TAIL`` (half
+    of the limit each). The limit is ``TruncationConfig.capture.max_shell_output``
+    of the config in force (``nooa.config.effective(TruncationConfig)``; 30,000 by
+    default). The tail matters as much as the head: a failing command usually
+    ends with its error.
     """
-    if len(text) <= MAX_OUTPUT_CHARS:
-        return text
-    buffer = TruncatingStringIO(limit=MAX_OUTPUT_CHARS)
-    # Feed the buffer in bounded pieces: one write of the whole stream would
-    # copy everything past the head a second time before the tail is trimmed.
-    for start in range(0, len(text), _BOUNDED_CHUNK_CHARS):
-        buffer.write(text[start : start + _BOUNDED_CHUNK_CHARS])
-    return buffer.getvalue()
+    from nooa.config.effective import effective
+    from nooa.config.truncation_config import TruncationConfig
+
+    return cut_text(text, effective(TruncationConfig).capture.max_shell_output)
 
 
 def _process_start_time(pid: int) -> str | None:
     """Linux process identity, so escalation cannot signal a reused PID."""
     try:
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19].decode("ascii")
     except (OSError, IndexError):
         return None
 
@@ -115,14 +96,14 @@ class BashSession:
     ) -> None:
         """Configure the working directory and optional command to run on each start."""
         self._cwd = Path(cwd).resolve()
-        self._keep_background_on_close = keep_background_on_close
+        # Ends bash, however the session goes away; survives restarts.
+        self._process_owner = _BashProcess(keep_background=keep_background_on_close)
         # PIDs of background jobs as of the last completed command.
         self._background_pids: frozenset[int] = frozenset()
         # Optional shell snippet run once every time the session (re)starts —
         # before any user command — to set up the environment (e.g. activating a
         # conda env). Re-run on reset() because a fresh bash loses prior env.
         self._init_command = init_command
-        self._process: asyncio.subprocess.Process | None = None
         self._control_reader: asyncio.StreamReader | None = None
         self._control_transport: asyncio.BaseTransport | None = None
         self._started = False
@@ -156,24 +137,19 @@ class BashSession:
     def cwd(self, value: str | Path) -> None:
         self._cwd = Path(value).resolve()
 
-    def __del__(self) -> None:
-        """Best-effort cleanup: kill the bash subprocess if still running."""
-        proc = self._process
-        if proc is not None and proc.returncode is None:
-            try:
-                # During interpreter shutdown, module globals (os, signal) may
-                # be None, causing TypeError. Broad except handles all cases.
-                if self._keep_background_on_close:
-                    _spawn_output_drainer(proc)
-                    proc.kill()
-                else:
-                    pgid = os.getpgid(proc.pid)
-                    os.killpg(pgid, signal.SIGKILL)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+    @property
+    def keep_background_on_close(self) -> bool:
+        """Whether close() ends bash only, leaving its background jobs running."""
+        return self._process_owner.keep_background
+
+    @keep_background_on_close.setter
+    def keep_background_on_close(self, value: bool) -> None:
+        self._process_owner.keep_background = value
+
+    @property
+    def _process(self) -> asyncio.subprocess.Process | None:
+        """The running bash, if any (held by ``_process_owner``)."""
+        return self._process_owner.process
 
     async def __aenter__(self) -> "BashSession":
         """Support ``async with BashSession() as session:`` usage."""
@@ -210,7 +186,7 @@ class BashSession:
                 parts.append(f"  killed_by={sig_name}")
             # Try to read /proc/<pid>/status before it disappears
             try:
-                with open(f"/proc/{proc.pid}/status") as f:
+                with open(f"/proc/{proc.pid}/status", encoding="utf-8", errors="replace") as f:
                     for line in f:
                         if any(k in line for k in ("State:", "SigPnd:", "SigCgt:")):
                             parts.append(f"  /proc/status: {line.strip()}")
@@ -283,7 +259,7 @@ class BashSession:
         # Create pipe for control channel (fd 3 inside bash).
         ctrl_r, ctrl_w = os.pipe()
         try:
-            self._process = await asyncio.create_subprocess_exec(
+            process = await asyncio.create_subprocess_exec(
                 "/bin/bash",
                 "--norc",
                 "--noprofile",
@@ -300,10 +276,13 @@ class BashSession:
             os.close(ctrl_w)
             raise
 
+        # Before the first await: a drop from here on must end this bash.
+        self._process_owner.attach(self, process)
+
         # Dup the write end to fd 3 inside bash, then close the original.
-        assert self._process.stdin is not None
-        self._process.stdin.write(f"exec 3>&{ctrl_w} {ctrl_w}>&-\n".encode())
-        await self._process.stdin.drain()
+        assert process.stdin is not None
+        process.stdin.write(f"exec 3>&{ctrl_w} {ctrl_w}>&-\n".encode())
+        await process.stdin.drain()
         os.close(ctrl_w)
 
         # Wrap the read end in an asyncio StreamReader.
@@ -320,8 +299,8 @@ class BashSession:
 
         # Drain startup — send a no-op through the control channel.
         sentinel = f"__CTRL_{secrets.token_hex(8)}__"
-        self._process.stdin.write(f"echo {sentinel} >&3\n".encode())
-        await self._process.stdin.drain()
+        process.stdin.write(f"echo {sentinel} >&3\n".encode())
+        await process.stdin.drain()
         await self._read_control_until(sentinel, timeout=5.0)
 
         # Run the one-time init command (env setup) before any user command.
@@ -435,7 +414,7 @@ class BashSession:
         try:
             async with self._lock:
                 # Uncapped: a large environment (HPC modules) is far over
-                # MAX_OUTPUT_CHARS, and a cut base64 blob decodes to garbage.
+                # capture.max_shell_output, and a cut base64 blob decodes to garbage.
                 out, _err, code, timed_out = await self._run_unlocked(
                     'printf "%s\\n" "$PWD"; env -0 | base64 | tr -d "\\n"',
                     timeout,
@@ -468,7 +447,7 @@ class BashSession:
         """Actual run implementation (caller must hold self._lock).
 
         Returns (stdout, stderr, exit_code, timed_out). With ``bounded=False``
-        the output is returned whole instead of cut to ``MAX_OUTPUT_CHARS``
+        the output is returned whole instead of cut to ``capture.max_shell_output``
         (for internal reads such as ``snapshot_cwd_env`` that must be complete).
         """
         if not self._ready:
@@ -828,8 +807,10 @@ class BashSession:
                         if not entry.name.isdecimal():
                             continue
                         try:
-                            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-                            parent, identity = int(fields[1]), fields[19]
+                            # Bytes: a process name may hold non-UTF-8 bytes.
+                            stat = (entry / "stat").read_bytes()
+                            fields = stat.rsplit(b")", 1)[1].split()
+                            parent, identity = int(fields[1]), fields[19].decode("ascii")
                         except (OSError, IndexError, ValueError):
                             # Processes may exit between enumeration and read.
                             continue
@@ -1010,43 +991,7 @@ class BashSession:
             self._control_transport = None
         self._control_reader = None
 
-        if (
-            self._keep_background_on_close
-            and self._process is not None
-            and self._process.returncode is None
-        ):
-            await self._close_keeping_background(self._process)
-        elif self._process is not None and self._process.returncode is None:
-            same_loop = self._started_on_loop is asyncio.get_running_loop()
-            if same_loop:
-                # Graceful shutdown: SIGTERM → wait → SIGKILL on timeout
-                try:
-                    pgid = os.getpgid(self._process.pid)
-                    os.killpg(pgid, signal.SIGTERM)
-                except (ProcessLookupError, OSError):
-                    try:
-                        self._process.kill()
-                    except Exception:
-                        pass
-                try:
-                    await asyncio.wait_for(self._process.wait(), timeout=3.0)
-                except TimeoutError:
-                    try:
-                        pgid = os.getpgid(self._process.pid)
-                        os.killpg(pgid, signal.SIGKILL)
-                    except (ProcessLookupError, OSError):
-                        pass
-            else:
-                # Cross-loop (gl-212): transport is dead, just kill immediately.
-                try:
-                    pgid = os.getpgid(self._process.pid)
-                    os.killpg(pgid, signal.SIGKILL)
-                except (ProcessLookupError, OSError):
-                    try:
-                        self._process.kill()
-                    except Exception:
-                        pass
-        self._process = None
+        await self._process_owner.close()
         self._background_pids = frozenset()
         self._started = False
         self._ready = False
@@ -1054,46 +999,3 @@ class BashSession:
         # Locks are not replaced here: close() runs inside run() during a reset,
         # and a fresh lock would let a queued caller bypass the holder. A loop
         # change is handled by _ensure_lock_on_current_loop().
-
-    async def _close_keeping_background(self, proc: asyncio.subprocess.Process) -> None:
-        """End bash only; its background jobs keep running with drained output."""
-        _spawn_output_drainer(proc)
-        same_loop = self._started_on_loop is asyncio.get_running_loop()
-        if same_loop and proc.stdin is not None:
-            # A non-interactive bash exits at EOF without signalling its jobs.
-            try:
-                proc.stdin.close()
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-                return
-            except (TimeoutError, OSError):
-                pass
-        try:
-            os.kill(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, OSError):
-            pass
-        if same_loop:
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except TimeoutError:
-                pass
-
-
-def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> None:
-    """Keep reading bash's stdout/stderr pipes in a detached process.
-
-    Background jobs inherit these pipes; once this process exits they would get
-    EPIPE/SIGPIPE on their next write. Best-effort: failures are only logged.
-    """
-    try:
-        transport = proc._transport  # type: ignore[attr-defined]
-        fds = [transport.get_pipe_transport(fd).get_extra_info("pipe").fileno() for fd in (1, 2)]
-        subprocess.Popen(
-            [sys.executable, "-c", _DRAIN_SCRIPT, *map(str, fds)],
-            pass_fds=fds,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except Exception:
-        logger.warning("Could not start the background-output drainer", exc_info=True)

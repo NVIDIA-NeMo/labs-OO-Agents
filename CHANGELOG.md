@@ -15,6 +15,246 @@ to follow semantic versioning.
   earlier background jobs are kept, also with `keep_background_on_close`.
   While such a command is pending, `BashSession.snapshot_cwd_env()` returns
   `None` at once.
+- nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
+  `render_output`'s line (`[... N bytes omitted; full output not kept] Read
+  the file for the rest.`) instead of `[... truncated ...]`; the line is not
+  counted against `AtomLimits.instructions_file_chars`, only the total.
+- New config fields with today's values as defaults:
+  `TruncationConfig.trace_code_preview_chars` (10,000: each string of a
+  `code_execution` trace span's code preview) and nooa-atom's
+  `AtomLimits.deadline_command_chars` (80: the command quoted in a cell
+  deadline's note). Both are read with `nooa.config.effective(...)`.
+- `TextStream.close(delete=True)` (and `SharedTextStream.close`) deletes the
+  overflow file even when the text is cut, for a stream whose path no reader
+  was given. nooa-atom's `Shell` uses it for a stream a background process
+  still writes after a result that named no file, so no unnamed file takes a
+  slot in the shared 20-file folder.
+- **Breaking:** `TemplateStrategy` takes no `placeholder_chars` argument: a
+  template inserts each placeholder whole (`expand_variables(...,
+  placeholder_chars=None)`). An agent method's docstring is still expanded
+  under `TruncationConfig.placeholder_chars` before the template runs; the
+  built-in strategy templates bound what they insert (Predict's validation
+  errors are cut to `event_format.max_string`).
+- Method-level config overrides belong to the agent whose generated call set
+  them. A child agent read or run inside that call uses its own config instead
+  of inheriting the parent's `@strategy(truncation=...)` or `configs=[...]`
+  overrides; `effective(ConfigType, child)` follows the same rule.
+
+- `truncating_pformat(value, max_chars=N)` captures a non-string value within
+  an `N`-char budget, so its memory and time follow the output, not the
+  input (capture's own work; the time and memory of a value's custom
+  `__repr__`, which this model-facing preview may call, and of a registered
+  shape's accessors are not bounded, only what is kept of their result; see
+  `docs/snapshot-model.md`): the result is a bounded snapshot preview (`list(len=100000,
+  [:27]=[...], [-k:]=[...])`), cut again to `N` chars (head and tail around
+  `[... N chars omitted; full output not kept]`) only if its rendering is
+  still longer. Without `max_chars` it is `pformat`, unchanged.
+- Trace span `input.value` / `output.value` are `nooa.snapshot` previews:
+  `render_trace(capture(value))` JSON (a standalone value is at most 50,000
+  chars, always `application/json`), with `nooa.{input,output}.preview.*` attributes saying
+  what was cut. A call's `{"args", "kwargs"}` and a code execution's
+  `{"stdout", "stderr", "returned_value"}` bound each field on its own (50,000
+  chars and 2,000 nodes each, as each field had its own cap before), so a
+  full stdout or a large positional argument leaves `stderr` and `kwargs`
+  whole. Values are read without running their code, so an unknown type
+  shows as `"<opaque: Type>"` instead of its repr. ACP and CLI activity cards
+  cut output with `render_output`'s line instead of `<truncated-output>`.
+- **Behaviour change:** a docstring placeholder `{expr}` (method docstrings,
+  Task prompts, the class-docstring system prompt) with no conversion and no
+  format spec inserts a non-string value in its bounded snapshot notation
+  (`render_python`, under the agent's `prefill_format` limits, read without
+  running the value's code) instead of `str(value)`. A string, number, `None`,
+  bool, or small list, tuple or dict reads as before, but
+  `{self.workdir}` with `Path("/w/r")` now gives `PosixPath('/w/r')` (was
+  `/w/r`), a `Decimal("1.50")` gives `Decimal('1.50')` (was `1.50`), a
+  `date(2026, 11, 30)` gives `datetime.date(2026, 11, 30)` (was `2026-11-30`),
+  an exception gives `ValueError('bad')` (was `bad`), and a 40-item list is
+  elided (`list(len=40, [:13]=[...], [-12:]=[...])`). To keep the `str()` text,
+  write `{expr!s}` or `{str(expr)}` (`/w/r`, `1.50`, `2026-11-30`, `bad`);
+  `{expr!r}` gives `repr()`, and a format spec (`{self.price:.1f}` gives `1.5`) is
+  applied as before. Every placeholder's text is then cut to
+  `TruncationConfig.placeholder_chars` (50,000; `None`: whole). See
+  `nooa.runtime.placeholders`.
+- `nooa.agentdoc.TruncatingStringIO` and `FileBackedTruncatingStringIO` (and
+  their `nooa.runtime` re-exports) are removed: use `nooa.snapshot.TextStream`
+  and `render_output`. `LineSplitter` and `bounded_lines` move from
+  `nooa.agentdoc` to `nooa_atom.agent.lines`.
+
+- The output the model reads goes through `nooa.snapshot` (limits unchanged;
+  only the cut markers change, to `render_output`'s one line): `Shell`
+  results (`[... N bytes omitted; full output: PATH]`), `ShellProgress`
+  merges (`[... N bytes omitted; full output not kept]` instead of
+  `[... progress omitted ...]`), cell stdout/stderr
+  (a `nooa.snapshot.SharedTextStream` per stream: `[... N chars omitted; ...]`
+  instead of the `<truncated-output>` envelope; Atom writes them to the
+  session's folder), job output tails and the core bash tool. Prefill string
+  cuts render through `render_python` (same text). Cell errors (and the
+  sandbox's error messages), pyp's stderr and `truncating_pformat(max_chars=)`
+  keep their head and tail around `[... N chars omitted; full output not
+  kept]` instead of `<truncated-output>`; past the sandbox's transport ceiling an
+  error keeps its head before that line instead of ending in `...<truncated>`.
+  A job line longer than 8,000 characters (run progress, `tail`, the done
+  update's tail) is its head, then `[... N chars omitted; full output not
+  kept]` on its own line, instead of `[... N chars of this line omitted]`;
+  a job's done-update tail is the last 20,000 characters of that line-framed
+  output.
+- Two `Shell` result changes besides the markers: (a) the first 256 KiB and
+  last 768 KiB of a stream are kept in memory whatever `max_output` is, so
+  with a small `max_output` (say 1,000) an output up to 1 MiB comes back
+  whole, and a longer one keeps its head and tail (before, the head came from
+  the `max_output`-byte file: a 900,000-byte output came back as 787,582
+  bytes); (b) the cut is UTF-8-safe: the head ends on a code point boundary,
+  so no replacement character appears there (the omitted count then includes
+  the trimmed bytes: 151,425 instead of 151,424 bytes for 400,000 `漢`).
+- Output files are bounded per agent and live in a new standalone package,
+  `nooa.overflow` (`OverflowDir`, `OverflowWriter`; see `docs/overflow.md`): in
+  an Atom session one `OverflowDir` (20 files of up to 64 MiB, newest kept)
+  holds every output file of that agent: its `Shell`s' direct runs, the
+  commands inside its launched jobs and its cell output, each file capped at
+  its `Shell`'s `max_output`. Its files last until the session closes (closing
+  a `Shell` or pruning a job no longer removes them); an evicted path raises
+  `FileNotFoundError`. A `Shell` used outside an agent keeps one private
+  folder for its direct runs and its launched commands, removed when the
+  `Shell` closes (before, every command in a job had its own folder, so the
+  20-file cap never bound). Files are never deleted by garbage collection: a
+  `Shell` dropped unclosed keeps its files until interpreter exit.
+
+- `import nooa` no longer redirects faulthandler: when the host already enabled
+  it (e.g. to a log file), `install_debug_handler()` leaves it alone, so a
+  crash dump still goes to the host's file.
+- Text skills (`TextSkill(path=...)`) now have a `files: list[SkillFile]`
+  manifest and a skill-local `ShellTools` that starts in the skill root. The
+  `read_file()` / `run_script()` helpers are removed; use `skill.shell.read()` /
+  `skill.shell.run()` instead. Unlike `read_file()`, the shell does not restrict
+  paths to the skill directory, and it keeps its state between calls,
+  including `cd`. Its `detach()` is now async and closes the shell, so a text
+  skill you construct yourself needs `await skill.detach()`, and
+  `SkillRegistry.register()` refuses an instance that is still attached to
+  another agent.
+- `ExecutionResult.model_dump(mode="json")` no longer raises: a result without
+  a return value dumps `returned_value` as `None`, a return value JSON cannot
+  encode (such as a user class instance) dumps as a bounded `pformat` string,
+  as `PythonOutput.value` does, and `error` dumps as `"Type: message"`.
+  Python-mode `model_dump()` is unchanged.
+- A `BashSession` dropped without `close()` now reliably ends its bash when it
+  is garbage collected or the interpreter exits, honouring
+  `keep_background_on_close` (now also a settable property). One internal
+  owner holds the process across restarts, so a cancelled `close()` no longer
+  leaks it.
+- The NeMo Relay middleware works with nemo-relay 0.9: the `nemo-relay` extra
+  requires `>=0.9.3,<0.10` (was `>=0.6,<0.7`). Code cells run through Relay
+  again (0.9 failed every one), with the model's `tool_call_id`.
+- The NeMo Relay middleware hands Relay the model's response as an OpenAI chat
+  completion, so Relay's events and OpenTelemetry `chat` spans carry the
+  model's output, finish reason and token usage. Breaking for Relay
+  guardrails and subscribers that read the LLM response JSON: the message is
+  at `choices[0].message`, cached tokens at
+  `usage.prompt_tokens_details.cached_tokens` and reasoning tokens at
+  `usage.completion_tokens_details.reasoning_tokens`, and a zero `cost_usd`
+  is left out.
+- **Behaviour change:** the live `<context>` (state, todo status, context usage,
+  `set_dynamic` blocks) is now **appended to the history at least every 5 turns**
+  (exactly every 5 when nothing is archived) instead of being regenerated on
+  every request. `RenderConfig(live_context=...)` takes one of
+  three policy classes: `AppendedLiveContext(every_n_turns=5)` (`kind: append`,
+  default: right before a due request the runtime records the live context as
+  a `LiveContextSnapshot` event, a prefaced `<context>` envelope that stays in
+  the history, so requests are append-only and prefix-stable; a snapshot is due
+  when no snapshot is visible or five or more responses follow the last one,
+  and is skipped only when no live block changed), `DynamicLiveContext()` (`kind: dynamic`, the
+  previous trailing message on every request) or `NoLiveContext()` (`kind:
+  off`, static prefix and history only). `RenderConfig` is the only place the
+  policy lives: a policy object, its dict form or a bare kind name, and
+  `Agent(render_config=...)` also accepts the mapping form
+  (`{"live_context": "off"}`); Atom reads the `render_config` key under `atom` in
+  `settings.yaml` (overridden by `SessionOptions.render_config`, which
+  `AtomHarness` forwards; Atom's `workspace_settings.set_live_context(...)` and
+  the `/live-context` command save it and switch the running agent), and NeMo
+  Gym sets
+  `init_kwargs.render_config.live_context.kind=off`. In `off` and
+  `append` the cache boundary follows the last event. The `dynamic_context` stamp on
+  responses is unchanged (observability only). `RenderConfig(live_context=...)`
+  configures its formatter and refuses an explicit `block_formatter` alongside;
+  `render_config.live_context` reads the formatter's policy back. Without static blocks, fixed text
+  stays in the system message while expression-backed blocks follow the policy.
+- Dependency security update. Pydantic is now locked at 2.14.3 with
+  pydantic-core 2.50.4, and the `pydantic` requirement starts at 2.14.2, the
+  first release that fixes CVE-2026-133276, CVE-2026-133421 and
+  CVE-2026-133424. This applies to the root project, nooa-memory, nooa-atom
+  and the cybergym example.
+- Text files are now read and written as UTF-8 regardless of the locale: the
+  library, `nooa-cli`, `nooa-bench`, the eval pipeline, scripts and examples
+  pass `encoding="utf-8"` to every text-mode `open()`, `Path.read_text()`,
+  `Path.write_text()` and `tempfile` call (configs, settings, model registry,
+  `.mcp.json`, OAuth token cache, traces, HTTP logs, viewer sources,
+  ShellTools file reads and edits, repo search). Before, these used the locale
+  default encoding, so on a non-UTF-8 locale (cp1252 on Windows, `LANG=C`
+  before Python 3.15) writes of non-ASCII text raised and reads silently
+  decoded UTF-8 wrongly. A file that an earlier version wrote in a legacy
+  codec on such a machine is now decoded as UTF-8. Ruff rule `PLW1514`
+  (unspecified-encoding) is on, so new text I/O must name its encoding.
+
+- Workspace trust (#231). NOOA Atom (`nooa atom`) and the `nooa-acp` coding
+  agent load no skills from a folder you have not trusted: nothing in its
+  `.nooa/skills`, `.agents/skills`, `.cursor/skills`, `.claude/skills` and
+  `.claude/commands` loads (code skills, `SKILL.md` text skills and their
+  slash commands), skill directories and `active_skills` named by the folder's
+  own `.nooa/settings.yaml` are ignored, and (Atom) the
+  folder's `llm_config.yaml` is not used. `AGENTS.md` still loads, and skills
+  the agent writes in the session still work. The agent sees nothing about
+  trust; you get one message at session start ("This folder isn't trusted, so
+  its skills are off. Type /trust to allow."). Your own skills
+  (`~/.agents/skills`, `~/.claude/skills`, `~/.claude/commands`, absolute
+  user-level `additional_skills_dirs`) load in every folder. Trust a folder
+  with `/trust`, by answering the question Atom asks at the first prompt, or
+  by listing it under `trusted_folders` in your user `settings.yaml` (or in a
+  `NEMO_OO_SETTINGS` file, for CI); a trusted folder trusts its subfolders.
+  The home folder and filesystem roots cannot be trusted with `/trust`.
+  **Existing users must trust their folders once.** `nooa acp` and `nooa atom`
+  load `secrets.yaml` themselves and skip its project layer when the launch
+  directory is not trusted. New core API: `nooa.workspace_trust`
+  (`is_trusted`, `trust`, `can_trust`, `is_inside`, `untrusted_notice`);
+  `SkillWriting(load_existing=False)`; `SkillRegistry.discover_libs(names=...)`;
+  `include_project` on `layered_paths`, `load_layered_yaml`,
+  `llm_config_chain` and `load_secrets_into_env`. Plain agents and the
+  registry used directly are not affected. See `docs/workspace-trust.md`.
+- Leftovers of the native TUI (`nooa tui` / `nooa term`, removed earlier) are
+  deleted, with no deprecation period:
+  - `nooa.tools.web_publisher` (`WebPublisher`, `RichOutput`) and the
+    `nemo.web` skill entry point are removed.
+  - `nooa.runtime.debug_handler.get_activity` and `attach_activity_tracking`
+    are removed.
+  - `Channel.set_on_get()` and `Channel.pop_last()` are removed; pass
+    `on_get=` when the channel is created (`QueueManager.queue(name, on_get=...)`).
+  - The `tui:` section of `settings.yaml` is no longer read by any host. For
+    NOOA Atom, move its keys to `atom:`: `tui.default_model`,
+    `tui.mcp_servers`, `tui.active_skills`, `tui.additional_skills_dirs` and
+    the other behaviour settings. For nooa-acp, only
+    `additional_skills_dirs` has a `coding:` equivalent; configure MCP servers
+    in the ACP client, and `default_model` and `active_skills` do not apply.
+    Edit `settings.yaml` directly to move the keys.
+  - `.nooa/config.toml` (`[tui].libs_dirs`) is no longer read; use
+    `additional_skills_dirs` in `.nooa/settings.yaml`.
+  - Sessions written by the old TUI are no longer listed or resumable:
+    `TUISessionStart`, `TUISessionRename`, `TUIUserInput` and
+    `TUIAgentMessage` rows are not read, stored `TuiSessionResumed` /
+    `TuiSessionCleared` rows load as generic events, and the `TUIAgent` /
+    `ExperimentalTUIAgent` agent specs no longer resolve.
+  - `nooa config show` summarizes the `atom`, `coding` and `agent` sections
+    (it named `tui` before).
+- Dependency security update. LiteLLM is now locked at 1.100.5
+  (CVE-2026-114612); the `litellm` requirement starts at 1.100.4 and excludes
+  the unfixed 1.101-1.103 releases. LiteLLM now requires boto3. Chat
+  Completions requests still leave out `prompt_cache_key`, as LiteLLM 1.97
+  did: LiteLLM 1.100 would send it to OpenAI-compatible endpoints and reject it
+  for Anthropic, Bedrock, and Gemini unless `drop_params` is set. List it in
+  `allowed_openai_params` to send it. The session-affinity header is still
+  sent. OpenTelemetry is locked at 1.45.2 (CVE-2026-126360), and the nooa-atom
+  `benchmark` profile pins Soup Sieve 4.1 (CVE-2026-126190 to
+  CVE-2026-126193), whose 4.0 release no longer matches inside `template`
+  contents. The viewer frontend uses React 19.3.1. The `exclude-newer` cutoff
+  moves to 2026-11-11 for the root project and the cybergym example, which is
+  also locked at LiteLLM 1.100.5.
 - `SandboxConfig.env_allowlist` keeps only the listed environment variables in
   the sandbox worker. The worker is a fork, so it inherited every variable of the
   parent, model API keys included, and a cell could print them. Removing them
@@ -41,6 +281,46 @@ to follow semantic versioning.
   rejection: it is not retried unchanged, and the existing retry-with-a-note
   recovery handles it at once. That recovery no longer blames an image that
   was already replaced by a note.
+- In-process cells have one execution path: `PurePythonStrategy` now runs its
+  cells in the call's owned `ExecutionNamespace` like CodeAct
+  (`enter_call_namespace`), and `ActorRuntime.execute_code` no longer copies
+  session state into and out of every cell (locals wrapper, helper
+  pre-compilation). PurePython gets a fresh namespace per call, as before:
+  `Agent.execution_namespace_for` stays CodeAct-only. A direct `execute_code`
+  call without a namespace runs in a fresh one (pass an `ExecutionNamespace`
+  to keep what a cell binds). In-process, `ExecutionResult.captured_locals` is
+  no longer filled (read the namespace's globals) and `wrapper_line_offset` is
+  0. A cell always runs as an async body, so
+  `execute_code(wrap_in_function=False)` now accepts a top-level `return`; the
+  flag only adds the implicit return of a final expression. PurePython method
+  arguments are ordinary names a cell can rebind or delete (seeded each call;
+  `del arg` stays deleted in later cells); CodeAct keeps reserving them. A
+  helper that outlives its cell (in a thread or executor, another call's cell,
+  or with no cell running) keeps `print`, `pprint`, `show` and `self` instead
+  of raising: output goes to the cell running in the caller's context, else to
+  the process's stdout. Other runtime names (`return_result`, `_call`,
+  CodeAct's arguments) raise there (an asyncio task created in a cell keeps
+  its originating call's names), and once a call ends the namespace keeps only
+  those four of its runtime names. Tracebacks shown to the model name
+  in-process cells `Cell In[N], line L, in <module>` (no internal wrapper name
+  or namespace id), for CodeAct too. The sandbox backend is unchanged: its
+  worker keeps one owned namespace per session, seeded from `_session_locals`
+  and never written back.
+- `_session_locals` still seeds the call's namespace and is written back when
+  the call ends, with these changes (rules: "session_locals seeding and
+  write-back" in `src/nooa/runtime/README.md`):
+  - Write-back merges instead of replacing the caller's dict: it takes only
+    what the call changed (rebinds, new names, deletions of its seeds). Keys
+    others added or changed while the call ran keep their current value, and
+    a reused namespace's older names no longer reach later callers.
+  - The call's arguments never reach `_session_locals`, and a caller key named
+    like an argument keeps its value. Inside a PurePython call the argument
+    beats a same-named seed (before, the seed won).
+  - Changes are detected by object identity against the call's entry state,
+    not by binding syntax: a rebound environment name (`asyncio = 5`) writes
+    back, an unchanged re-import (`import json`) does not, and a rebound
+    seeded dunder (`__version__`) writes back.
+
 - `nooa.runtime.channels.StreamEnd` is removed: `QueueManager.spawn` no longer
   publishes a runtime event when a job finishes (the job's handle state and
   result say it ended).
