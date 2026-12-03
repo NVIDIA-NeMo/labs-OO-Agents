@@ -56,6 +56,7 @@ from nooa.agentdoc import pformat
 from nooa.context_blocks.events import EventBase, ResultStatus, ToolCallEvent
 from nooa.events import LLMResponse, PythonOutput, Summary
 from nooa.interactive import AgentMessage, Done, NeedInput, Waiting
+from nooa.snapshot import Limits, capture, render_python
 from nooa_atom.acp.protocol import POOLSIDE_DIALECT, PoolDialect
 from nooa_atom.agent.activity import (
     FileEdit,
@@ -91,6 +92,12 @@ _TURN_RESULTS = (Done, NeedInput, Waiting)
 # Bound on a rendered Out[n] value; large results belong in the agent's
 # context, not repeated in full inside a client tool card.
 _MAX_VALUE_CHARS = 10_000
+# A value keeps both ends, as agentdoc does; "repr" shows objects capture
+# cannot read through their own repr, as pformat did.
+_VALUE_LIMITS = Limits(
+    max_chars=_MAX_VALUE_CHARS, max_string=_MAX_VALUE_CHARS, tail_share=0.5, fallback="repr"
+)
+_VALUE_WIDTH = 120  # agentdoc's layout width
 
 OWN_SOURCES = frozenset({"acp", "user:declined"})
 """Already-visible client input/permission answers and silent decline markers.
@@ -178,6 +185,19 @@ def _observe_future(future: asyncio.Future[None]) -> None:
     # Retrieving an exception here does not stop an await from raising it.
     if not future.cancelled():
         future.exception()
+
+
+def _render_value(value: Any) -> str:
+    """An Out[n] value for a tool card, bounded as a whole.
+
+    A string is shown verbatim, cut to ``_MAX_VALUE_CHARS``. Any other value
+    is a ``nooa.snapshot`` capture: its total size and inspection work are
+    bounded, so a large list or dict says what it left out instead of filling
+    a multi-megabyte update that clients may reject (#685).
+    """
+    if isinstance(value, str):
+        return pformat(value, max_string=_MAX_VALUE_CHARS, unquote_strings=True)
+    return render_python(capture(value, _VALUE_LIMITS), width=_VALUE_WIDTH)
 
 
 def _fenced_code(text: str, language: str) -> str:
@@ -873,7 +893,7 @@ class ACPEventBridge:
             # while the agent is reasoning from one. A turn result from
             # return_result(...) is not output: the turn's own messages show it.
             if event.value is not None and not isinstance(event.value, _TURN_RESULTS):
-                rendered = pformat(event.value, max_string=_MAX_VALUE_CHARS, unquote_strings=True)
+                rendered = _render_value(event.value)
                 parts.append(f"Out[{event.execution_count}]: {rendered}")
             cancelled = event.execution_status is ResultStatus.CANCELLED
             output = "\n".join(parts) or ("Cancelled." if cancelled else "Completed.")

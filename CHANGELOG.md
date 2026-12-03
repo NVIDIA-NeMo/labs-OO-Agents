@@ -6,6 +6,9 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `nooa-acp`: a Python card's `Out[n]` value is bounded as a whole, as in
+  `nooa-atom`, so a large list or dict no longer produces a multi-megabyte
+  tool-call update (#685).
 - nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
   `render_output`'s line (`[... N bytes omitted; full output not kept] Read
   the file for the rest.`) instead of `[... truncated ...]`; the line is not

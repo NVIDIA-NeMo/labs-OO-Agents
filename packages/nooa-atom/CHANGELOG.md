@@ -7,6 +7,14 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `nooa-atom`: an ACP Python card's `Out[n]` value is bounded as a whole, not
+  only per string. A large list, dict or nested value used to fill a
+  multi-megabyte `ToolCallProgress` update, which a WebSocket client with the
+  default 1 MiB limit rejects (close code 1009). Values other than strings now
+  render through `nooa.snapshot` within 10,000 characters and say what they
+  left out (`list(len=1000000, [:1018]=[...], ...)`); strings are unchanged
+  (#685).
+
 - `nooa-atom`: `run_task` keeps its result when a job's outcome is delivered
   after the root returned `Done`. The queued `JobEvent` used to start a late
   turn, and `TaskRun.events` then held the turn loop's live-payload events
