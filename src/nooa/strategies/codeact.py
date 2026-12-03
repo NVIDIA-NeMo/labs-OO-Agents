@@ -1234,6 +1234,8 @@ Standard Python builtins and agent instance (`self`) are available."""
             with _init_hm.timer("time_prefill"):
                 await self._run_prefill(runtime, call, builtins, session)
         except TERMINAL_LLM_ERRORS:
+            # The call ends here; keep what its cells changed for the caller.
+            write_back_session_locals(call)
             raise
         except Exception as e:
             logger.warning(f"[CODEACT] Prefill error (continuing): {e}")
@@ -1287,6 +1289,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                     # application policy decisions, not provider faults that
                     # another strategy retry can repair.
                     turn_state.is_final = True
+                    # The call ends here, so keep what its cells changed.
+                    write_back_session_locals(call)
                     raise
                 except BlockSyntaxError as e:
                     # Raised while building the prompt, before any LLM request,

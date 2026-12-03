@@ -285,6 +285,8 @@ class PurePythonStrategy(CompositeStrategy):
             try:
                 await self._run_prefill(runtime, call, builtins, session)
             except TERMINAL_LLM_ERRORS:
+                # The call ends here; keep what its cells changed for the caller.
+                write_back_session_locals(call)
                 raise
             except Exception as e:
                 logger.warning(f"[PURE_PYTHON] Prefill error (continuing): {e}")
@@ -326,6 +328,8 @@ class PurePythonStrategy(CompositeStrategy):
                 except TERMINAL_LLM_ERRORS as e:
                     turn_final = True
                     turn_exception = type(e).__name__
+                    # The call ends here, so keep what its cells changed.
+                    write_back_session_locals(call)
                     raise
                 except _HTTPX_TIMEOUT_EXCEPTIONS as e:
                     # Catch httpx timeout exceptions and preserve them. Like other

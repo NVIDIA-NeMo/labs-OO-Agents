@@ -469,3 +469,43 @@ async def test_ordinary_provider_error_still_retries_and_recovers(strategy_type)
         assert len(agent.events.query(type="Error")) == 1
     finally:
         await agent.aclose()
+
+
+@pytest.mark.parametrize("strategy_type", STRATEGIES)
+@pytest.mark.parametrize("phase", ["generation", "prefill"])
+async def test_terminal_failure_writes_cell_changes_back_to_session_locals(strategy_type, phase):
+    """A terminal exit still hands the caller what the call's cells changed."""
+    failure = AdmissionCallCapError("budget exhausted after a completed cell")
+
+    class SetsVariable:
+        """Prefill that changes the namespace, then hits the admission cap."""
+
+        def get_code(self, call, *, config):
+            """Run real prefill code: set a name, then fail with the terminal error."""
+            return "prefill_total = 7\nawait self.fail_prefill()"
+
+    class PolicyAgent(Agent):
+        """Let the terminal error escape to the caller."""
+
+        async def fail_prefill(self) -> None:
+            """Reject during prefill."""
+            raise failure
+
+        @strategy(_strategy(strategy_type, prefill=SetsVariable() if phase == "prefill" else None))
+        async def answer(self) -> int:
+            """Run a cell, then ask for the final model result."""
+            ...
+
+    llm = FakeLLMClient()
+    agent = PolicyAgent(llm=llm)
+    session_locals: dict = {}
+    name = "prefill_total" if phase == "prefill" else "cell_total"
+    try:
+        responses = [_response(strategy_type, "cell_total = 42"), failure]
+        with patch.object(llm, "acall", AsyncMock(side_effect=responses)):
+            with pytest.raises(AdmissionCallCapError) as caught:
+                await agent.answer(_session_locals=session_locals)
+        assert caught.value is failure
+        assert session_locals[name] == (7 if phase == "prefill" else 42)
+    finally:
+        await agent.aclose()
