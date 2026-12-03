@@ -20,6 +20,10 @@ import pytest
 import nooa.tools._bash_session as bash_session
 from nooa.tools._bash_session import BashSession
 
+# _alive reads /proc/<pid>/status: elsewhere every process would look dead. (os.kill(pid, 0)
+# would not do either: it counts a zombie as alive.)
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="checks liveness in /proc")
+
 
 def _alive(pid: int) -> bool:
     try:
