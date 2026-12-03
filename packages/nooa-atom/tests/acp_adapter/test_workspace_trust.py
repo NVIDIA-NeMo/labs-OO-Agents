@@ -215,6 +215,36 @@ async def test_stop_during_the_trust_command_cancels_the_prompt(
     assert is_trusted(workspace)
 
 
+async def test_a_prompt_during_trust_after_yes_at_start_waits_for_it(
+    make_adapter, workspace, client, untrusted, monkeypatch
+):
+    """Yes at start marks the session asked before /trust ends; the prompt still waits."""
+    from nooa_atom.session.session import Session
+
+    adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC, capabilities=FORMS)
+    client.elicitation_answers = [_answer(YES)]
+    started, gate = asyncio.Event(), asyncio.Event()
+    original = Session.invoke_command
+
+    async def slow_invoke(self, name, raw_args):
+        result = await original(self, name, raw_args)
+        started.set()
+        await gate.wait()
+        return result
+
+    monkeypatch.setattr(Session, "invoke_command", slow_invoke)
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    await asyncio.wait_for(started.wait(), timeout=10)
+    task = asyncio.create_task(adapter.prompt(session_id, [text_block("hello")]))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    gate.set()
+    response = await asyncio.wait_for(task, timeout=10)
+    assert response.stop_reason == "end_turn"
+    assert "Trusted" in client.texts(AgentMessageChunk, session_id)[0]
+    assert len(_forms(client)) == 1
+
+
 async def test_a_trust_whose_skill_load_failed_can_be_retried(
     make_adapter, workspace, client, untrusted, monkeypatch
 ):

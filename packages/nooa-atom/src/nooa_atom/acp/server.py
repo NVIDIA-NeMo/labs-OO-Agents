@@ -945,9 +945,13 @@ class AtomACPAgent:
         the question or ``/trust`` while the prompt waited: the prompt is
         then cancelled.
         """
-        if session.parent_id is not None or session.id in self._trust_asked:
+        if session.parent_id is not None:
             return True
         pending = self._trust_pending.get(session.id)
+        # A startup task still running ``/trust`` after a Yes has already
+        # marked the session asked; the prompt waits for it all the same.
+        if pending is None and session.id in self._trust_asked:
+            return True
         if pending is not None:
             running = not pending.done()
             try:
