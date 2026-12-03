@@ -77,6 +77,7 @@ class AtomHarness(Agent):
         session_name: str | None = None,
         reflection: bool | None = None,
         render_config: RenderConfig | Mapping[str, Any] | None = None,
+        preload: list[str] | dict[str, str] | None = None,
         **extra: Any,
     ) -> None:
         if turn_method not in TURN_METHODS:
@@ -142,6 +143,8 @@ class AtomHarness(Agent):
             reflection=reflection,
             # The agent's RenderConfig, e.g. {"live_context": {"kind": "off"}}.
             render_config=render_config,
+            # Libraries every cell sees, e.g. ["from pxr import Usd, UsdGeom"].
+            preload=preload,
             experimental_reflection_min_turns=experimental_reflection_min_turns,
             experimental_reflection_min_seconds=experimental_reflection_min_seconds,
             **config,

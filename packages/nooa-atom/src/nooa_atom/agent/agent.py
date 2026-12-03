@@ -54,6 +54,7 @@ with hidden:
     from nooa.interactive import InteractiveAgent, require_task_result
     from nooa.runtime.capture_scope import CaptureScope
     from nooa.runtime.channels import ChannelReader
+    from nooa.runtime.harness_metrics import HarnessMetrics, get_harness_metrics
     from nooa.runtime.pprint import pprint as runtime_pprint
     from nooa.storage.markers import nosnapshot
     from nooa.strategies.codeact import current_cell_tag
@@ -65,6 +66,7 @@ with hidden:
     from nooa_atom.agent.conditions import PERSON_NAMES, require_result
     from nooa_atom.agent.done_reflection import DoneReflectionPlan, reflect_accepted_done
     from nooa_atom.agent.metrics import atom_metrics
+    from nooa_atom.agent.preload import Preload, normalize_preload, resolve_preload
     from nooa_atom.agent.reflection_gate import _ReflectionGate
     from nooa_atom.agent.roles import TurnPolicy
 
@@ -231,6 +233,12 @@ def _inactive_skill_classes(agent: Any) -> list[type]:
     return classes
 
 
+def _preloaded_names(agent: Any) -> dict[str, Any]:
+    """The names ``agent``'s ``preload`` binds in its cells, imported on first use."""
+    resolve = getattr(agent, "_preloaded_names", None)
+    return resolve() if callable(resolve) else {}
+
+
 # The hints a failed cell can get; the first that applies is the only one added.
 _CELL_ERROR_HINTS = (_mcp_tool_hint, _name_error_hint, _module_not_found_hint)
 
@@ -285,6 +293,10 @@ class AtomCodeAct(CodeActV2):
         if agent_module is not this_module:
             context.update(super()._extract_module_context(agent_module, agent=None))
         if agent is not None:
+            # A host's preloaded libraries (``AtomAgent(preload=...)``); the
+            # agent's own module names win.
+            for name, value in _preloaded_names(agent).items():
+                context.setdefault(name, value)
             self._import_dynamic_classes(agent, agent_module, context)
         return context
 
@@ -697,6 +709,11 @@ class AtomAgent(
     _reflection_gate: Annotated[_ReflectionGate, hidden, nosnapshot]
     _namespace_restart_notified: Annotated[bool, hidden, nosnapshot]
     _session_namespace_was_live: Annotated[bool, hidden]
+    # What the host preloads into python_cell (``preload``), and its imports once resolved.
+    _preload: Annotated[Any, hidden, nosnapshot]
+    _preload_names: Annotated[dict[str, Any] | None, hidden, nosnapshot]
+    # Preload entries that failed before a metrics session could count them.
+    _preload_failures: Annotated[list[str], hidden, nosnapshot]
     # The session runs every turn with this method, whatever its turn_method.
     turn_entry: ClassVar[str] = "handle"
 
@@ -708,12 +725,22 @@ class AtomAgent(
         experimental_done_reflection: bool = False,
         experimental_reflection_min_turns: int = 50,
         experimental_reflection_min_seconds: float = 3600.0,
+        preload: Preload | None = None,
         **kwargs: Any,
     ) -> None:
         """``policy`` and ``instructions`` are the role the host gives the agent.
 
         ``instructions`` become the static ``role`` block of the prompt prefix;
         ``None``, empty or whitespace-only text adds no block.
+
+        ``preload`` names libraries this agent's ``python_cell`` (the ``handle``
+        turn) sees and its "Already in scope" block lists, without a subclass.
+        Other generated methods a subclass adds with its own strategy do not
+        get them. Entries are import statements
+        (``["import numpy as np", "from pxr import Usd"]``) or
+        ``{cell name: dotted path}`` (``{"np": "numpy"}``). They are imported
+        before the first cell; one that fails is skipped with a warning
+        (``nooa_atom.agent.preload``). Blocked modules stay blocked.
         """
         if "experimental_namespace" in kwargs:
             raise TypeError(
@@ -723,6 +750,9 @@ class AtomAgent(
             min_turns=experimental_reflection_min_turns,
             min_seconds=experimental_reflection_min_seconds,
         )
+        self._preload = normalize_preload(preload)
+        self._preload_names = None
+        self._preload_failures = []
         self._namespace_lifetime = "session"
         self._handle_namespace = None
         self._done_reflection = experimental_done_reflection
@@ -763,6 +793,22 @@ class AtomAgent(
         # Atom's own to-do list: membership on the list, content on each item.
         self._install_todo_list()
         self._install_context()
+
+    @hidden
+    @no_trace
+    def _preloaded_names(self) -> dict[str, Any]:
+        """``preload`` imported once, on first use.
+
+        A failed entry is counted in the first metrics session (turn) that
+        asks, even when the imports ran before any turn.
+        """
+        if self._preload_names is None:
+            self._preload_names = resolve_preload(self._preload, self._preload_failures)
+        if self._preload_failures and isinstance(get_harness_metrics(), HarnessMetrics):
+            for entry in self._preload_failures:
+                atom_metrics().preload_failed(entry)
+            self._preload_failures.clear()
+        return self._preload_names
 
     @hidden
     @no_trace
