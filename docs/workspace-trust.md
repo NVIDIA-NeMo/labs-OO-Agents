@@ -73,8 +73,10 @@ in it."
   `session/new` or `session/load` returns) in an untrusted folder, if the
   client can show forms: "Trust this folder? <path>", what trusting loads,
   and that the answer is saved. "Yes, trust this folder" trusts it like
-  `/trust`. "No" keeps this session untrusted; you are asked again next
-  session. A first prompt sent while the question is open waits for it, and
+  `/trust`. "No" leaves the folder untrusted for now; you are asked again next
+  session. A "No" doesn't block a later "Yes": once the folder is trusted
+  (in this session or another), running sessions load its skills at their
+  next turn. A first prompt sent while the question is open waits for it, and
   Stop cancels that prompt; if the question failed or was stopped before the
   first prompt, it is asked again then. Turn the question and the chat line
   off with `NOOA_ATOM_TRUST_PROMPT=0` (or `false`, `no`) or
