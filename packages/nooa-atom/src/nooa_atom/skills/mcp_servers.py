@@ -190,6 +190,9 @@ class MCPServers:
         # still have active requests and must be drained by actual cache URL.
         self._oauth_clients: dict[AuthorizedHTTPClient, tuple[str, str]] = {}
         self._errors: dict[str, str] = {}
+        # Host trust for this object only: server name -> the fingerprint of the
+        # one definition the host approved (``_trust``). Never saved anywhere.
+        self._trusted: dict[str, str] = {}
 
     def bind(self, agent: Any, notify: Callable[[str], None] | None = None) -> None:
         """Set the agent that gets ``self.<server>``, and where notices for it go."""
@@ -326,7 +329,29 @@ class MCPServers:
         )
 
     def is_approved(self, name: str) -> bool:
-        return self._approval_store.is_approved(self.approval_request(name))
+        return self._is_approved(self.approval_request(name))
+
+    def _is_approved(self, request: MCPApprovalRequest) -> bool:
+        """The person approved this exact definition, or the host trusts it for this session."""
+        if self._trusted.get(request.server_name) == request.fingerprint:
+            return True
+        return self._approval_store.is_approved(request)
+
+    def _trust(self, name: str) -> MCPApprovalRequest:
+        """Host only: approve the current definition of ``name`` for this object's lifetime.
+
+        For hosts that grant servers themselves (the Gym harness). Nothing is
+        written to the user's approval store; the trust ends with this object
+        and binds the current fingerprint, so a changed definition is not
+        trusted. A trusted HTTP server connects with its headers only, without
+        OAuth, so no sign-in starts and no token file is written for it.
+        """
+        request = self.approval_request(name)
+        self._trusted[name] = request.fingerprint
+        return request
+
+    def _is_trusted(self, name: str, request: MCPApprovalRequest) -> bool:
+        return self._trusted.get(name) == request.fingerprint
 
     def approve(self, name: str, confirmation: str) -> MCPApprovalRequest:
         """Approve the current definition; the code comes from its review text."""
@@ -345,8 +370,12 @@ class MCPServers:
             fingerprint: str | None = self.approval_request(name).fingerprint
         except ValueError:
             fingerprint = None  # an invalid config; its scope still matches
-        return self._approval_store.revoke_server(
-            name, scope=self._approval_scope(), fingerprint=fingerprint
+        trusted = self._trusted.pop(name, None) is not None
+        return (
+            self._approval_store.revoke_server(
+                name, scope=self._approval_scope(), fingerprint=fingerprint
+            )
+            or trusted
         )
 
     def _approved_config(
@@ -354,7 +383,7 @@ class MCPServers:
     ) -> tuple[MCPApprovalRequest, dict[str, Any], dict[str, str]]:
         """The approved definition with its placeholders resolved, and the values used."""
         request = self.approval_request(name)
-        if not self._approval_store.is_approved(request):
+        if not self._is_approved(request):
             raise MCPApprovalRequired(request)
         environment = {
             variable: value
@@ -466,7 +495,10 @@ class MCPServers:
             self._errors.pop(name, None)
             self._connecting.add(name)
             try:
-                tool = await self._open(name, request, config, environment, activate, **kwargs)
+                if self._is_trusted(name, request) and request.transport != "stdio":
+                    tool = await self._open_trusted(name, request, config, environment, **kwargs)
+                else:
+                    tool = await self._open(name, request, config, environment, activate, **kwargs)
             finally:
                 self._connecting.discard(name)
             self._finish(name, request, tool, activate)
@@ -511,6 +543,28 @@ class MCPServers:
             raise MCPSignInRequired(name, signin.url or "")
         try:
             return opening.result()
+        except Exception as exc:
+            message = _connection_error(request, exc, environment)
+            self._errors[name] = message
+            raise RuntimeError(f"MCP server {name!r} connection failed: {message}") from None
+
+    async def _open_trusted(
+        self,
+        name: str,
+        request: MCPApprovalRequest,
+        config: dict[str, Any],
+        environment: dict[str, str],
+        tool_call_timeout: timedelta = timedelta(seconds=60),
+    ) -> Any:
+        """Connect a host-trusted HTTP server with its own headers; no OAuth, no token file."""
+        try:
+            return await MCPManager.create_url_server(
+                name,
+                config["url"],
+                headers=dict(config.get("headers") or {}),
+                transport=config["transport"],
+                tool_call_timeout=tool_call_timeout,
+            )
         except Exception as exc:
             message = _connection_error(request, exc, environment)
             self._errors[name] = message
@@ -614,7 +668,7 @@ class MCPServers:
         if (
             current is None
             or current.fingerprint != request.fingerprint
-            or not self._approval_store.is_approved(current)
+            or not self._is_approved(current)
         ):
             raise RuntimeError(
                 f"MCP server {name!r} configuration or approval changed while connecting. "
@@ -753,6 +807,10 @@ class MCPServers:
                 continue
             if name in parent._connected_requests:
                 self._connected_requests[name] = parent._connected_requests[name]
+            if name in parent._trusted:
+                # The host's trust in the definition the parent connected goes
+                # with it, so this view reports it approved; nothing is saved.
+                self._trusted[name] = parent._trusted[name]
             if name not in self.discovered():
                 # Copy the definition the parent connected with (inline or
                 # from its .mcp.json) so the server is listed here too.
@@ -839,7 +897,7 @@ class MCPServers:
             try:
                 request = self.approval_request(name)
                 target = f"{request.target} ({request.transport})"
-                if not self._approval_store.is_approved(request):
+                if not self._is_approved(request):
                     target += " [approval required]"
             except ValueError:
                 target = "(invalid MCP configuration)"

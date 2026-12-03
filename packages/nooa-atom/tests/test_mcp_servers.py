@@ -302,3 +302,57 @@ def test_share_from_shares_nothing_across_approval_scopes(tmp_path, monkeypatch)
         "MCP servers probe were not shared: the parent approved them for another workspace"
     ]
     assert child.connected() == []
+
+
+# ---- host trust (AtomHarness grants) ---------------------------------------
+
+
+async def test_host_trust_connects_without_the_user_approval_store(servers, monkeypatch):
+    servers.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    with pytest.raises(MCPApprovalRequired):
+        await servers.connect(["granted"])
+    calls = []
+
+    async def create(name, url, *, headers, transport, **kwargs):
+        calls.append((name, url, headers, transport))
+        return SimpleNamespace()
+
+    monkeypatch.setattr(MCPManager, "create_url_server", create)
+    servers._trust("granted")
+    assert servers.is_approved("granted")
+    assert "[approval required]" not in servers.details()
+    assert await servers.connect(["granted"]) == ["granted"]
+    assert servers.state("granted") == "active"
+    # Headers only, no OAuth: nothing written for the user (approvals, tokens).
+    assert calls == [("granted", "https://mcp.example.com/mcp", {"X-Key": "k1"}, "streamable-http")]
+    assert not servers._approval_store.path.exists()
+    assert not servers._token_path.exists()
+
+
+async def test_host_trust_binds_the_definition_it_saw(servers, monkeypatch):
+    servers.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    servers._trust("granted")
+    servers.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k2"})
+    assert not servers.is_approved("granted")
+    with pytest.raises(MCPApprovalRequired):
+        await servers.connect(["granted"])
+    # A fresh MCPServers (another session) does not inherit the trust.
+    other = MCPServers(approval_path=servers._approval_store.path, token_path=servers._token_path)
+    other.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    assert not other.is_approved("granted")
+
+
+def test_share_from_carries_host_trust_to_the_child(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {})
+    parent.register("granted", url="https://mcp.example.com/mcp")
+    request = parent._trust("granted")
+    tool = object()
+    parent._attach("granted", tool)
+    parent._connected_requests["granted"] = request
+    parent._activated.add("granted")
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {})
+    assert child.share_from(parent) == []
+    assert child.tool("granted") is tool and child.state("granted") == "active"
+    assert child.is_approved("granted")
+    assert not (tmp_path / "approvals.json").exists()

@@ -6,6 +6,15 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `nooa_atom.gym.AtomHarness` takes `mcp_servers={name: {"url", "headers",
+  "transport", "required"}}`: MCP servers NeMo Gym grants a rollout. The
+  harness approves them for that session only (in memory, nothing written to
+  the user's approval store, token file or settings), connects and activates
+  them before the first prompt, so the model sees `self.<name>` and child
+  sessions inherit them. A required server that does not connect fails the
+  solve with `MCPGrantError` (under the benchmark guard: as the cause of the
+  `BenchmarkPolicyViolation`); an optional one logs a warning. Granted servers
+  connect with their headers only, without OAuth.
 - `import nooa` no longer redirects faulthandler: when the host already enabled
   it (e.g. to a log file), `install_debug_handler()` leaves it alone, so a
   crash dump still goes to the host's file.
