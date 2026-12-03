@@ -100,6 +100,7 @@ Declare deprecation with the standard `@warnings.deprecated(...)` decorator
 directive. This applies to ordinary classes, agents, and skills; deprecated
 module functions are also excluded from generated-code globals. Python callers
 can still call the original functions, with their existing warning behavior.
+Types remain available for API annotations and structured results.
 An ordinary mention of deprecated inputs in a docstring does not hide a method.
 
 ## Progressive disclosure with `doc()`

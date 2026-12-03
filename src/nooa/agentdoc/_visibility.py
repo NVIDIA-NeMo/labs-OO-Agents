@@ -283,9 +283,12 @@ def _filter_module_globals(module: types.ModuleType, *, include_deprecated: bool
         if _is_dunder(k) or k.startswith("_agentdoc_"):
             continue
         if callable(v):
-            if _is_explicitly_hidden_callable(v):
+            # Preserve module bindings' direct-marker semantics; descriptor
+            # unwrapping applies to class-member discovery instead.
+            if getattr(v, "_agentdoc_hidden", False) is True:
                 continue
-            if not include_deprecated and _is_deprecated_callable(v):
+            # API types remain available for annotations and sandbox transport.
+            if not include_deprecated and not isinstance(v, type) and _is_deprecated_callable(v):
                 continue
         if is_hidden_module_variable(module, k):
             continue
@@ -343,7 +346,7 @@ def filter_mro_module_globals(agent_class: type) -> dict[str, Any]:
         # Only otherwise-visible deprecated bindings reserve their names, preventing
         # a newly filtered override from exposing a different ancestor callable/type.
         for name, value in _filter_module_globals(module, include_deprecated=True).items():
-            if callable(value) and _is_deprecated_callable(value):
+            if callable(value) and not isinstance(value, type) and _is_deprecated_callable(value):
                 result.pop(name, None)
             else:
                 result[name] = value

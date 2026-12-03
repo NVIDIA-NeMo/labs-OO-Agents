@@ -190,7 +190,7 @@ def current():
     assert module.marked() == "marked"
 
 
-@pytest.mark.parametrize("marker", ["metadata", "directive", "hidden"])
+@pytest.mark.parametrize("marker", ["metadata", "directive", "hidden", "descriptor"])
 def test_module_override_visibility(monkeypatch, marker):
     base = types.ModuleType("deprecated_visibility_base")
     leaf = types.ModuleType("deprecated_visibility_leaf")
@@ -208,6 +208,8 @@ def test_module_override_visibility(monkeypatch, marker):
         action = deprecated("Use current", category=None)(action)
     elif marker == "directive":
         action.__doc__ = ".. deprecated:: 1.0"
+    elif marker == "descriptor":
+        action = staticmethod(hidden(action))
     else:
         action = hidden(action)
     leaf.action = action
@@ -215,11 +217,53 @@ def test_module_override_visibility(monkeypatch, marker):
     visible = filter_mro_module_globals(leaf.Tools)
     if marker == "hidden":
         assert visible["action"] is base.action
+    elif marker == "descriptor":
+        assert visible["action"] is leaf.action
     else:
         assert "action" not in visible
     assert visible["unrelated"] == "kept"
     assert base.action() == "ancestor"
     assert leaf.action() == "leaf"
+
+
+@pytest.mark.parametrize("marker", ["metadata", "directive"])
+def test_deprecated_data_type_keeps_sandbox_registration(monkeypatch, marker):
+    from dataclasses import dataclass
+
+    from nooa.runtime.sandbox import wire
+
+    @dataclass
+    class Ancestor:
+        value: int
+
+    @dataclass
+    class Result:
+        value: int
+
+    if marker == "metadata":
+        deprecated("Use a newer result type", category=None)(Result)
+    else:
+        Result.__doc__ = ".. deprecated:: 1.0"
+
+    base = types.ModuleType("deprecated_type_base")
+    leaf = types.ModuleType("deprecated_type_leaf")
+    monkeypatch.setitem(sys.modules, base.__name__, base)
+    monkeypatch.setitem(sys.modules, leaf.__name__, leaf)
+    base.Tools = type("Tools", (), {"__module__": base.__name__})
+    leaf.Tools = type("Tools", (base.Tools,), {"__module__": leaf.__name__})
+    base.Result = Ancestor
+    leaf.Result = Result
+
+    assert filter_module_globals(leaf)["Result"] is Result
+    assert filter_mro_module_globals(leaf.Tools)["Result"] is Result
+    agent = leaf.Tools()
+    codec = wire.Codec(wire.agent_types(agent))
+    value = Result(3)
+    assert codec.loads(codec.dumps(value)) == value
+
+    hidden(Result)
+    assert "Result" not in filter_module_globals(leaf)
+    assert wire.type_key(Result) not in wire.agent_types(agent)
 
 
 @pytest.mark.parametrize("descriptor", [classmethod, staticmethod])
