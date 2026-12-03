@@ -330,8 +330,10 @@ def filter_mro_module_globals(agent_class: type) -> dict[str, Any]:
     """
     result: dict[str, Any] = {}
     for module in iter_agent_mro_modules(agent_class):
-        # A leaf binding shadows an ancestor even if visibility filters it out.
-        for name in vars(module):
-            result.pop(name, None)
+        # A different leaf binding shadows an ancestor even when filtered out.
+        # A private re-import of the same object must keep its public parent binding.
+        for name, value in list(vars(module).items()):
+            if name in result and result[name] is not value:
+                del result[name]
         result.update(filter_module_globals(module))
     return result
