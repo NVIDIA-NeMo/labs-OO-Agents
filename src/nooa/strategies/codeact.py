@@ -95,9 +95,9 @@ from nooa.strategy_validation import (
     run_preconditions,
 )
 from nooa.unifiedllm import (
+    TERMINAL_LLM_ERRORS,
     AdmissionQueueFullError,
     LLMResponse,
-    ReasoningReplayError,
     Tool,
     ToolCall,
 )
@@ -1214,7 +1214,9 @@ Standard Python builtins and agent instance (`self`) are available."""
         try:
             with _init_hm.timer("time_prefill"):
                 await self._run_prefill(runtime, call, builtins, session)
-        except (ReasoningReplayError, AdmissionQueueFullError):
+        except TERMINAL_LLM_ERRORS:
+            # The call ends here; keep what its cells changed for the caller.
+            write_back_session_locals(call)
             raise
         except Exception as e:
             logger.warning(f"[CODEACT] Prefill error (continuing): {e}")
@@ -1263,10 +1265,13 @@ Standard Python builtins and agent instance (`self`) are available."""
                         tool_choice=tool_choice,
                         **self._build_sampling_kwargs(),
                     )
-                except (ReasoningReplayError, AdmissionQueueFullError):
-                    # Queue overflow is an application policy decision, not a
-                    # provider fault that another strategy retry can repair.
+                except TERMINAL_LLM_ERRORS:
+                    # Admission rejections (including queue overflow) are
+                    # application policy decisions, not provider faults that
+                    # another strategy retry can repair.
                     turn_state.is_final = True
+                    # The call ends here, so keep what its cells changed.
+                    write_back_session_locals(call)
                     raise
                 except ContextAssemblyError:
                     # Assembly is deterministic local code; retrying repeats the failure.
@@ -3474,6 +3479,8 @@ Standard Python builtins and agent instance (`self`) are available."""
             )
         )
 
+        if isinstance(result.error, TERMINAL_LLM_ERRORS):
+            raise result.error
         if result.error:
             logger.warning(f"[CODEACT] Prefill ({prefill_type}) execution error: {result.error}")
         _raise_if_admission_queue_full(result.error)
