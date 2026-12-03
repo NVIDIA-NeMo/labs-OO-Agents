@@ -69,6 +69,16 @@ class CellLLM(FakeLLMClient):
         super().__init__(responses or [], **kwargs)
 
     def _scripted_call(self, messages: Any, tools: Any, output_model: Any, kwargs: Any) -> Any:
+        # Background titles must not consume the scripted agent responses.
+        if (
+            not tools
+            and messages
+            and isinstance(messages[0], dict)
+            and messages[0]
+            .get("content", "")
+            .startswith("Choose a descriptive 2-5 word session title")
+        ):
+            return LLMResponse(content="Test session")
         offered = {getattr(tool, "name", None) for tool in tools or []}
         queue = self._response_queue
         if queue and "python_cell" in offered and "execute_python" not in offered:

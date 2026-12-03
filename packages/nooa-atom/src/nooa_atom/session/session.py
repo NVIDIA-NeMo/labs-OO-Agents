@@ -1243,6 +1243,29 @@ class Session:
 
     # ---- title, mode, usage -----------------------------------------
 
+    async def generate_title(self, opening_message: str) -> None:
+        """Generate and apply this session's title without adding to its agent history.
+
+        Hosts may run this in the background. A title chosen while the model
+        is answering is preserved, and a closed session is left alone.
+        """
+        if self.closing or self.info.title:
+            return
+        async with asyncio.timeout(30):
+            response = await self._next_llm().acall(
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "Choose a descriptive 2-5 word session title from the user's "
+                        "message. Return only the title, without quotes or commentary.",
+                    },
+                    {"role": "user", "content": opening_message.strip()[:400]},
+                ],
+            )
+        title = " ".join((response.content or "").strip().strip('"').strip("'").split())[:60]
+        if title and not self.closing and not self.info.title:
+            await self.set_title(title)
+
     async def set_title(self, title: str, *, user_set: bool = False) -> None:
         """Set the title. Benchmark owners reject every attempt, even no-ops."""
         if self._benchmark_policy_required or self._benchmark_guard is not None:

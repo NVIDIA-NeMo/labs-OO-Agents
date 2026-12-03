@@ -759,13 +759,7 @@ class AtomACPAgent:
             return await self._turn_failed(bridge, exc)
 
     async def _request_title(self, session: Session, text: str) -> None:
-        """On a session's first prompt, ask the agent to title it (once per session).
-
-        The request goes on ``system_messages`` (housekeeping, not part of
-        the conversation) just before the prompt, so the same turn handles
-        both. Agents without that channel, and sessions that already have a
-        title or a message, are left alone.
-        """
+        """Generate a first-prompt title in the background, outside the agent's turn."""
         if session.id in self._title_checked:
             return
         self._title_checked.add(session.id)
@@ -773,9 +767,7 @@ class AtomACPAgent:
             return
         if any(entry.role == "user" for entry in session.transcript()):
             return
-        from nooa_atom.agent.base import session_title_request
-
-        await session.submit(session_title_request(text), channel="system_messages", source="host")
+        self._spawn(session.generate_title(text), name="nooa-acp-session-title")
 
     async def _finish(
         self, session: Session, bridge: ACPEventBridge, item_id: str

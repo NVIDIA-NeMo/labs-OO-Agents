@@ -19,11 +19,16 @@ from pathlib import Path
 # The ACP subprocess launcher drops PYTHONPATH. Pin this checkout's sources
 # so the wire tests cannot run an editable install from another worktree.
 _ROOT = Path(__file__).resolve().parents[5]
-sys.path[:0] = [str(_ROOT / "src"), str(_ROOT / "packages" / "nooa-atom" / "src")]
+sys.path[:0] = [
+    str(_ROOT / "src"),
+    str(_ROOT / "packages" / "nooa-atom" / "src"),
+    str(_ROOT / "packages" / "nooa-atom" / "tests"),
+]
 
+from atom_test_agents import CellLLM  # noqa: E402
 from nooa_atom.acp.cli import run  # noqa: E402
 
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall  # noqa: E402
+from nooa.unifiedllm import LLMResponse, ToolCall  # noqa: E402
 
 
 def _cell(code: str) -> LLMResponse:
@@ -41,7 +46,7 @@ def _cell(code: str) -> LLMResponse:
     )
 
 
-def llm_factory(alias, workspace) -> FakeLLMClient:
+def llm_factory(alias, workspace) -> CellLLM:
     if "--noisy" in sys.argv:
         # What nooa.tracing does when it finds an endpoint: print to stdout.
         print("OTel tracing enabled: noise on stdout", flush=True)
@@ -79,7 +84,7 @@ def llm_factory(alias, workspace) -> FakeLLMClient:
         ]
     # A few spare turns, so tests that prompt again (or a re-queued item) finish.
     script += [_cell("return_result(Done(explanation='again'))") for _ in range(5)]
-    return FakeLLMClient(script)
+    return CellLLM(script)
 
 
 tee = sys.argv[sys.argv.index("--tee") + 1] if "--tee" in sys.argv else None

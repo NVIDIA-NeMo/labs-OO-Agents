@@ -147,6 +147,10 @@ reasoning level, commands, usage, children, close, and each of the agent's
 own events (`AgentEventUpdate`). The ACP adapter uses only these; a test
 checks that the `nooa_atom.acp` package reads no `agent` attribute.
 
+On the first ACP prompt, a background model call generates the session title
+without entering the agent's history. It updates the originating session's
+metadata and preserves any title chosen while the call was pending.
+
 Over ACP, a `session/prompt` sent during a turn is queued, not steered.
 `_nooa/session/inject` queues or steers a message without a prompt request,
 and `_nooa/session/revoke_inject` takes one back; see `docs/acp-router.md`

@@ -437,30 +437,92 @@ async def test_a_command_for_the_agent_with_no_output_says_so(make_adapter, work
 # ---- titles ------------------------------------------------------------------
 
 
-async def test_the_first_prompt_asks_the_agent_for_a_title(atom_adapter, workspace, client):
+async def test_the_first_prompt_titles_the_parent_in_the_background(
+    atom_adapter, workspace, client, monkeypatch
+):
     from acp.schema import SessionInfoUpdate
 
-    adapter = await atom_adapter(
-        [
-            cell(
-                "await self.rename_session('Parser fix')\n"
-                "self.message('On it.')\n"
-                "return_result(Done(explanation='titled'))"
-            ),
-            reply("Second."),
-        ]
-    )
+    from nooa.unifiedllm import LLMResponse
+
+    adapter = await atom_adapter([reply("On it."), reply("Second.")])
     session_id = await _new(adapter, workspace)
-    await _prompt(adapter, session_id, "fix the parser")
-    await _prompt(adapter, session_id, "and the lexer")
+    session = adapter.session(session_id)
     [llm] = adapter.test_models.made
-    assert "[session-title]" in str(llm.calls[0].messages)
-    assert "[session-title]" not in str(llm.calls[1].messages[-3:])
+    original = llm.acall
+    started, release = asyncio.Event(), asyncio.Event()
+    title_calls = []
+
+    async def acall(messages, *args, **kwargs):
+        if not kwargs.get("tools"):
+            title_calls.append(messages)
+            started.set()
+            await release.wait()
+            return LLMResponse(content='  "Parser   fix"  ')
+        return await original(messages, *args, **kwargs)
+
+    monkeypatch.setattr(llm, "acall", acall)
+    await _prompt(adapter, session_id, "fix the parser")
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    await _prompt(adapter, session_id, "and the lexer")
+    assert session.info.title is None
+    assert len(title_calls) == 1
+    assert title_calls[0][-1] == {"role": "user", "content": "fix the parser"}
+    assert all("session title" not in str(call.messages) for call in llm.calls)
+    assert all("[session-title]" not in str(call.messages) for call in llm.calls)
+    release.set()
+    await client.wait_for(
+        lambda: any(u.title for u in client.updates(session_id, SessionInfoUpdate))
+    )
     titles = [u.title for u in client.updates(session_id, SessionInfoUpdate) if u.title]
     assert titles == ["Parser fix"]
-    # The request is housekeeping: not part of the conversation.
-    entries = adapter.session(session_id).transcript()
-    assert [e.content for e in entries if e.role == "user"] == ["fix the parser", "and the lexer"]
+    assert session.info.title == session.handle.info.title == "Parser fix"
+    assert [e.content for e in session.transcript() if e.role == "user"] == [
+        "fix the parser",
+        "and the lexer",
+    ]
+
+
+@pytest.mark.parametrize("outcome", ["failure", "empty", "renamed", "closed", "shutdown"])
+async def test_background_title_does_not_disrupt_the_session(
+    atom_adapter, workspace, monkeypatch, outcome
+):
+    from nooa.unifiedllm import LLMResponse
+
+    adapter = await atom_adapter([reply("On it.")])
+    session_id = await _new(adapter, workspace)
+    session = adapter.session(session_id)
+    [llm] = adapter.test_models.made
+    original = llm.acall
+    started, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def acall(messages, *args, **kwargs):
+        if kwargs.get("tools"):
+            return await original(messages, *args, **kwargs)
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        if outcome == "failure":
+            raise RuntimeError("title provider failed")
+        return LLMResponse(content="" if outcome == "empty" else "Parser fix")
+
+    monkeypatch.setattr(llm, "acall", acall)
+    assert (await _prompt(adapter, session_id, "fix the parser")).stop_reason == "end_turn"
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    if outcome == "shutdown":
+        await adapter.close()
+        assert cancelled.is_set()
+        return
+    if outcome == "renamed":
+        await session.set_title("My title", user_set=True)
+    elif outcome == "closed":
+        await session.close()
+    tasks = list(adapter._background)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), TIMEOUT)
+    assert session.info.title == ("My title" if outcome == "renamed" else None)
 
 
 async def test_a_session_that_has_a_title_is_not_asked_again(make_adapter, workspace):
