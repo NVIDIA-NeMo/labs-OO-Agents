@@ -1,0 +1,373 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""MCP sign-in through the host's client: the loopback callback and URL mode."""
+
+import asyncio
+import json
+
+import httpx
+import pytest
+import test_mcp_servers as fixtures
+from nooa_atom.skills import mcp_servers
+from nooa_atom.skills.mcp_auth import (
+    DEFAULT_REDIRECT_URI,
+    FileTokenStorage,
+    LoopbackCallback,
+    PastedSignIn,
+)
+from nooa_atom.skills.mcp_servers import MCPSignInRequired
+from test_mcp_servers import approve
+
+servers = fixtures.servers
+oauth_server = fixtures.oauth_server
+
+
+async def _get(url: str) -> httpx.Response:
+    async with httpx.AsyncClient(trust_env=False) as client:
+        return await client.get(url)
+
+
+# ---- the loopback callback ---------------------------------------------
+
+
+async def test_the_callback_completes_the_sign_in_and_closes():
+    signin = PastedSignIn()
+    listener = LoopbackCallback(signin, "remote")
+    redirect = await listener.start()
+    assert redirect.startswith("http://127.0.0.1:") and redirect.endswith("/callback")
+    assert signin.listener is listener
+    await signin.redirect("https://auth.example/authorize")
+    waiting = asyncio.create_task(signin.callback())
+    response = await _get(f"{redirect}?code=the-code&state=the-state")
+    assert response.status_code == 200
+    assert "Signed in to remote. You can close this tab." in response.text
+    assert "the-code" not in response.text
+    assert await waiting == ("the-code", "the-state")
+    assert listener.closed
+    with pytest.raises(httpx.ConnectError):
+        await _get(f"{redirect}?code=again")
+
+
+@pytest.mark.parametrize(
+    ("query", "reason"),
+    [("state=s", "no authorisation code"), ("error=access_denied", "refused: access_denied")],
+)
+async def test_a_callback_without_a_code_fails_the_sign_in_with_an_error_page(query, reason):
+    signin = PastedSignIn()
+    listener = LoopbackCallback(signin, "<remote>")
+    redirect = await listener.start()
+    await signin.redirect("https://auth.example/authorize")
+    waiting = asyncio.create_task(signin.callback())
+    response = await _get(f"{redirect}?{query}")
+    assert response.status_code == 400
+    assert "Signing in to &lt;remote&gt; did not work" in response.text
+    with pytest.raises(ValueError, match=reason):
+        await waiting
+    assert listener.closed
+
+
+async def test_other_paths_are_not_found_and_the_listener_keeps_waiting():
+    signin = PastedSignIn()
+    listener = LoopbackCallback(signin, "remote")
+    redirect = await listener.start()
+    await signin.redirect("https://auth.example/authorize")
+    waiting = asyncio.create_task(signin.callback())
+    response = await _get(redirect.replace("/callback", "/favicon.ico"))
+    assert response.status_code == 404
+    assert not listener.closed and not waiting.done()
+    signin.cancel()
+    assert listener.closed
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+
+async def test_the_listener_closes_when_the_sign_in_times_out():
+    signin = PastedSignIn(timeout=0.05)
+    listener = LoopbackCallback(signin, "remote")
+    await listener.start()
+    await signin.redirect("https://auth.example/authorize")
+    with pytest.raises(TimeoutError):
+        await signin.callback()
+    assert listener.closed
+
+
+# ---- MCPServers in URL mode ------------------------------------------------
+
+
+def _url_mode(servers):
+    shown: list[tuple[str, str]] = []
+    servers.set_url_sign_in(lambda name, url: shown.append((name, url)))
+    return shown
+
+
+def _redirect_of(url: str) -> str:
+    from urllib.parse import parse_qs, urlsplit
+
+    return parse_qs(urlsplit(url).query)["redirect_uri"][0]
+
+
+async def test_url_mode_signs_in_through_the_loopback_listener(servers, oauth_server):
+    shown = _url_mode(servers)
+    servers.register("remote", url=oauth_server.url)
+    approve(servers, "remote")
+    with pytest.raises(MCPSignInRequired) as needed:
+        await servers.connect(["remote"])
+    try:
+        assert needed.value.via_url
+        assert str(needed.value) == (
+            "MCP server 'remote' needs a sign-in; your client opened a sign-in prompt for it."
+        )
+        [(name, url)] = shown
+        assert name == "remote" and url == servers.sign_in_url("remote")
+        redirect = _redirect_of(url)
+        assert redirect.startswith("http://127.0.0.1:") and redirect.endswith("/callback")
+        # The browser follows the authorisation server's redirect to the listener.
+        location = await asyncio.to_thread(oauth_server.consent, url)
+        assert location.startswith(redirect + "?")
+        page = await _get(location)
+        assert "Signed in to remote" in page.text
+        message = await servers.wait_sign_in("remote")
+        assert message.startswith("Signed in; MCP server 'remote' is connected (tools: echo")
+        assert await servers.agent.remote.echo(text="hi") == "hi"
+        # The token exchange used the link's redirect address.
+        stored = json.loads(servers._token_path.read_text())[oauth_server.url]
+        assert stored["client_info"]["redirect_uris"] == [redirect]
+    finally:
+        await servers.aclose()
+
+
+async def test_url_mode_registers_again_when_the_stored_registration_differs(servers, oauth_server):
+    servers.register("remote", url=oauth_server.url)
+    approve(servers, "remote")
+    # A first, pasted sign-in stores a registration for the default address.
+    with pytest.raises(MCPSignInRequired) as needed:
+        await servers.connect(["remote"])
+    assert not needed.value.via_url
+    assert _redirect_of(servers.sign_in_url("remote")) == DEFAULT_REDIRECT_URI
+    pasted = await asyncio.to_thread(oauth_server.consent, servers.sign_in_url("remote"))
+    await servers.complete_sign_in("remote", pasted)
+    assert oauth_server.registrations == 1
+    await servers.disconnect(["remote"])
+    FileTokenStorage(oauth_server.url, servers._token_path).clear_tokens()
+
+    _url_mode(servers)
+    with pytest.raises(MCPSignInRequired) as needed:
+        await servers.connect(["remote"])
+    try:
+        assert needed.value.via_url
+        assert oauth_server.registrations == 2
+        redirect = _redirect_of(servers.sign_in_url("remote"))
+        assert redirect.startswith("http://127.0.0.1:")
+        location = await asyncio.to_thread(oauth_server.consent, servers.sign_in_url("remote"))
+        await _get(location)
+        assert "connected" in await servers.wait_sign_in("remote")
+    finally:
+        await servers.aclose()
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{"oauth_redirect_uri": "http://localhost:9/cb"}, {"oauth_client_id": "fixed"}],
+)
+async def test_a_configured_redirect_or_client_id_keeps_the_pasted_sign_in(
+    servers, oauth_server, settings
+):
+    shown = _url_mode(servers)
+    servers.register("remote", url=oauth_server.url, **settings)
+    approve(servers, "remote")
+    with pytest.raises(MCPSignInRequired) as needed:
+        await servers.connect(["remote"])
+    try:
+        assert not needed.value.via_url and shown == []
+        assert "copy its address and paste it here" in str(needed.value)
+        assert not _redirect_of(servers.sign_in_url("remote")).startswith("http://127.0.0.1:")
+    finally:
+        await servers.aclose()
+
+
+async def test_without_a_url_handler_the_text_asks_to_paste_the_address(servers, oauth_server):
+    servers.register("remote", url=oauth_server.url)
+    approve(servers, "remote")
+    with pytest.raises(MCPSignInRequired) as needed:
+        await servers.connect(["remote"])
+    try:
+        url = servers.sign_in_url("remote")
+        assert str(needed.value) == (
+            "MCP server 'remote' needs a sign-in. Open this link and sign in. "
+            "If the page doesn't load after you sign in, copy its address and paste it here."
+            f"\n\nSign-in link:\n{url}"
+        )
+        assert _redirect_of(url) == DEFAULT_REDIRECT_URI
+    finally:
+        await servers.aclose()
+
+
+async def test_a_listener_that_cannot_bind_falls_back_to_pasting(
+    servers, oauth_server, monkeypatch
+):
+    async def refuse(self):
+        raise OSError("no loopback")
+
+    monkeypatch.setattr(mcp_servers.LoopbackCallback, "start", refuse)
+    shown = _url_mode(servers)
+    servers.register("remote", url=oauth_server.url)
+    approve(servers, "remote")
+    with pytest.raises(MCPSignInRequired) as needed:
+        await servers.connect(["remote"])
+    try:
+        assert not needed.value.via_url and shown == []
+        assert _redirect_of(servers.sign_in_url("remote")) == DEFAULT_REDIRECT_URI
+    finally:
+        await servers.aclose()
+
+
+async def test_cancel_sign_in_stops_the_sign_in_and_closes_the_listener(servers, oauth_server):
+    _url_mode(servers)
+    servers.register("remote", url=oauth_server.url)
+    approve(servers, "remote")
+    with pytest.raises(MCPSignInRequired):
+        await servers.connect(["remote"])
+    pending = servers._signins["remote"]
+    waiter = asyncio.create_task(servers.wait_sign_in("remote"))
+    assert await servers.cancel_sign_in("remote")
+    try:
+        assert pending.task.done() and pending.signin.listener.closed
+        assert servers.state("remote") == "failed"
+        assert servers.error("remote") == "Sign-in cancelled."
+        with pytest.raises(RuntimeError, match="Sign-in cancelled."):
+            await waiter
+        assert not await servers.cancel_sign_in("remote")
+    finally:
+        await servers.aclose()
+
+
+async def test_the_agent_facing_line_says_the_client_opened_a_prompt():
+    from types import SimpleNamespace
+
+    from nooa_atom.skills.manager import SkillManager
+
+    sent: list[str] = []
+
+    class Servers:
+        def connected(self):
+            return []
+
+        async def connect(self, patterns):
+            raise MCPSignInRequired("remote", "https://auth.example/a", via_url=True)
+
+    manager = SkillManager.__new__(SkillManager)
+    manager._owner = SimpleNamespace(message=sent.append)
+    manager.mcp = Servers()
+    text = await manager._connect(SimpleNamespace(key="remote"))
+    assert sent == [
+        "MCP server 'remote' needs a sign-in; your client opened a sign-in prompt for it."
+    ]
+    assert "client opened a sign-in prompt" in text and "/mcp auth" not in text
+    assert "you get a notice when it connects" in text
+
+
+# ---- a pasted redirect address -------------------------------------------
+
+
+def _state_of(url: str) -> str:
+    from urllib.parse import parse_qs, urlsplit
+
+    return parse_qs(urlsplit(url).query)["state"][0]
+
+
+async def test_the_signin_exposes_its_link_state_while_waiting():
+    signin = PastedSignIn()
+    assert signin.state is None
+    await signin.redirect("https://auth.example/authorize?state=abc&client_id=x")
+    assert signin.state == "abc"
+    signin.complete("http://localhost/callback?code=c&state=abc")
+    assert signin.state is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "hello",
+        "http://localhost/callback?code=c",
+        "http://localhost/callback?state=s",
+        "see http://localhost/callback?code=c&state=s",
+        "/mcp auth remote http://localhost/callback?code=c&state=s",
+        "ftp://localhost/callback?code=c&state=s",
+    ],
+)
+def test_only_a_bare_address_with_code_and_state_is_a_pasted_callback(text):
+    assert mcp_servers.pasted_callback(text) is None
+
+
+async def test_a_pasted_address_finishes_the_matching_sign_in(servers, oauth_server):
+    servers.register("remote", url=oauth_server.url)
+    approve(servers, "remote")
+    with pytest.raises(MCPSignInRequired):
+        await servers.connect(["remote"])
+    try:
+        url = servers.sign_in_url("remote")
+        address = await asyncio.to_thread(oauth_server.consent, url)
+        assert _state_of(address) == _state_of(url)
+        other = address.replace(_state_of(address), "not-the-state")
+        assert servers.pasted_sign_in_name(other) is None
+        assert await servers.pasted_sign_in(other) is None
+        assert servers.pasted_sign_in_name(f"  {address}\n") == "remote"
+        message = await servers.pasted_sign_in(f"  {address}\n")
+        assert message.startswith("Signed in; MCP server 'remote' is connected (tools: echo")
+        assert servers.finished_by_paste("remote") and not servers.finished_by_paste("remote")
+        # Nothing waits any more: the same address is an ordinary message now.
+        assert await servers.pasted_sign_in(address) is None
+    finally:
+        await servers.aclose()
+
+
+async def test_a_pasted_address_finishes_a_url_mode_sign_in_and_closes_the_listener(
+    servers, oauth_server
+):
+    _url_mode(servers)
+    servers.register("remote", url=oauth_server.url)
+    approve(servers, "remote")
+    with pytest.raises(MCPSignInRequired):
+        await servers.connect(["remote"])
+    try:
+        pending = servers._signins["remote"]
+        waiter = asyncio.create_task(servers.wait_sign_in("remote"))
+        # The browser could not reach the listener; the person pastes the address.
+        address = await asyncio.to_thread(oauth_server.consent, servers.sign_in_url("remote"))
+        message = await servers.pasted_sign_in(address)
+        assert "is connected" in message
+        assert pending.signin.listener.closed
+        assert "is connected" in await waiter
+    finally:
+        await servers.aclose()
+
+
+async def test_session_prompt_takes_a_pasted_address_without_admitting_it(monkeypatch):
+    from nooa_atom.session.session import Session
+
+    from nooa.interactive import Done
+
+    class Servers:
+        async def pasted_sign_in(self, text):
+            if "state=good" in text:
+                return "Signed in; MCP server 'remote' is connected (tools: echo)."
+            return None
+
+    submitted = []
+
+    async def submit(self, item, **kwargs):
+        submitted.append(item)
+        raise RuntimeError("admitted")
+
+    monkeypatch.setattr(Session, "mcp_servers", lambda self: Servers())
+    monkeypatch.setattr(Session, "submit", submit)
+    session = Session.__new__(Session)
+    outcome = await session.prompt("http://localhost/callback?code=SECRET&state=good")
+    assert isinstance(outcome, Done)
+    assert outcome.message == "Signed in; MCP server 'remote' is connected (tools: echo)."
+    assert "SECRET" not in outcome.model_dump_json()
+    assert submitted == []
+    with pytest.raises(RuntimeError, match="admitted"):
+        await session.prompt("http://localhost/callback?code=SECRET&state=other")
+    assert submitted == ["http://localhost/callback?code=SECRET&state=other"]

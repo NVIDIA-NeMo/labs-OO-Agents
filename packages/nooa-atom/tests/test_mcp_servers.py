@@ -79,6 +79,89 @@ async def test_controls_see_saved_servers_and_keep_registered_ones(servers, tmp_
     assert servers.approval_request("probe").confirmation in str(review)
 
 
+def _fake_stdio(monkeypatch):
+    calls = []
+
+    async def create(name, *, command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(MCPManager, "create_stdio_server", create)
+    return calls
+
+
+async def test_approve_asks_yes_no_and_yes_approves_and_connects(servers, tmp_path, monkeypatch):
+    calls = _fake_stdio(monkeypatch)
+    save(servers, "probe-command")
+    control = _control(servers, tmp_path)
+    review = await control.run(["approve", "probe"])
+    request = servers.approval_request("probe")
+    confirm = review.confirm
+    assert review.success and confirm is not None
+    # A host that cannot ask shows today's two-step text, code line included.
+    assert str(review) == request.review_text()
+    assert request.approval_command in str(review)
+    assert request.approval_command not in confirm.review
+    assert f"sha256:{request.fingerprint}" in confirm.review
+    assert confirm.title == "Approve MCP server 'probe'?"
+    assert not servers.is_approved("probe")
+    answered = await confirm.answer(True)
+    assert answered.success
+    assert str(answered) == "Approved and connected to probe."
+    assert servers.is_approved("probe")
+    assert calls == ["probe-command"]
+
+
+async def test_approve_no_changes_nothing(servers, tmp_path, monkeypatch):
+    calls = _fake_stdio(monkeypatch)
+    save(servers, "probe-command")
+    review = await _control(servers, tmp_path).run(["approve", "probe"])
+    answered = await review.confirm.answer(False)
+    assert answered.success and str(answered) == "Not approved."
+    assert not servers.is_approved("probe")
+    assert calls == []
+
+
+async def test_yes_refuses_a_config_that_changed_after_the_review(servers, tmp_path, monkeypatch):
+    calls = _fake_stdio(monkeypatch)
+    save(servers, "old-command")
+    review = await _control(servers, tmp_path).run(["approve", "probe"])
+    save(servers, "new-command")
+    answered = await review.confirm.answer(True)
+    assert not answered.success
+    assert "Approval code does not match the current MCP configuration" in str(answered)
+    assert not servers.is_approved("probe")
+    assert calls == []
+
+
+async def test_yes_reports_a_needed_sign_in_like_the_code_form(servers, tmp_path, monkeypatch):
+    save(servers, "probe-command")
+
+    async def connect(patterns, **kwargs):
+        raise MCPSignInRequired("probe", "https://example.invalid/sign-in")
+
+    review = await _control(servers, tmp_path).run(["approve", "probe"])
+    monkeypatch.setattr(servers, "connect", connect)
+    answered = await review.confirm.answer(True)
+    assert answered.success and servers.is_approved("probe")
+    assert str(answered).startswith("Approved probe.\n")
+    assert "https://example.invalid/sign-in" in str(answered)
+
+
+async def test_the_code_form_still_approves_in_one_command(servers, tmp_path, monkeypatch):
+    calls = _fake_stdio(monkeypatch)
+    save(servers, "probe-command")
+    servers.refresh_settings()
+    code = servers.approval_request("probe").confirmation
+    control = _control(servers, tmp_path)
+    wrong = await control.run(["approve", "probe", "0" * len(code)])
+    assert not wrong.success and "does not match" in str(wrong)
+    answered = await control.run(["approve", "probe", code])
+    assert answered.success and answered.confirm is None
+    assert str(answered) == "Approved and connected to probe."
+    assert calls == ["probe-command"]
+
+
 async def test_the_status_control_shows_server_endpoints(servers, tmp_path):
     servers.register("remote", url="https://mcp.example.com/mcp")
     status = await _control(servers, tmp_path).run(["status"])
@@ -182,7 +265,7 @@ async def test_a_server_that_needs_sign_in_connects_after_the_pasted_address(ser
         await servers.connect(["remote"])
     url = raised.value.url
     assert url.startswith(f"{oauth_server.base}/authorize?")
-    assert "/mcp auth remote" in str(raised.value)
+    assert "copy its address and paste it here" in str(raised.value)
     assert servers.state("remote") == "needs-auth"
     assert servers.sign_in_url("remote") == url
 

@@ -21,6 +21,16 @@ HTTP servers that need OAuth sign in through the MCP SDK's provider
 until the person pastes the address the browser ended on
 (``/mcp auth <name> <address>``, which calls ``complete_sign_in``). Tokens
 are stored per user, so later connections need no sign-in.
+
+A host whose client opens links on this machine (ACP URL elicitation)
+installs ``set_url_sign_in(handler)``. A server without a configured
+``oauth_client_id`` or ``oauth_redirect_uri`` then signs in through a
+one-off loopback listener (``mcp_auth.LoopbackCallback``): the redirect
+address is ``http://127.0.0.1:<port>/callback``, ``handler(name, url)`` is
+told the link, and ``MCPSignInRequired.via_url`` is set so callers show a
+short line instead of the paste instructions. ``wait_sign_in`` waits for
+such a sign-in and ``cancel_sign_in`` stops it. If the listener cannot bind,
+the sign-in is the pasted one.
 """
 
 from __future__ import annotations
@@ -28,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import fnmatch
+import hmac
 import inspect
 import json
 import keyword
@@ -38,6 +49,7 @@ from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -47,6 +59,7 @@ from nooa_atom.skills.mcp_auth import (
     DEFAULT_REDIRECT_URI,
     AuthorizedHTTPClient,
     FileTokenStorage,
+    LoopbackCallback,
     PastedSignIn,
     SignInTimeoutError,
     oauth_provider,
@@ -95,16 +108,58 @@ def tool_names(tool: Any) -> list[str]:
 
 
 class MCPSignInRequired(RuntimeError):
-    """A server needs the person to sign in; ``url`` is the sign-in link."""
+    """A server needs the person to sign in; ``url`` is the sign-in link.
 
-    def __init__(self, name: str, url: str) -> None:
+    ``via_url``: the host's client was handed the link (URL elicitation) and
+    a loopback listener catches the redirect, so nothing needs pasting.
+    """
+
+    def __init__(self, name: str, url: str, *, via_url: bool = False) -> None:
         self.name = name
         self.url = url
-        super().__init__(
-            f"MCP server {name!r} needs a sign-in. Open this link, sign in, then copy the "
-            f"address the browser ends on (the page may fail to load) and run:\n"
-            f"  /mcp auth {name} <address>\n\nSign-in link:\n{url}"
-        )
+        self.via_url = via_url
+        if via_url:
+            text = (
+                f"MCP server {name!r} needs a sign-in; your client opened a sign-in prompt for it."
+            )
+        else:
+            text = paste_sign_in_text(name, url)
+        super().__init__(text)
+
+
+# The line every sign-in prompt ends with: a pasted address finishes the sign-in.
+PASTE_HINT = "If the page doesn't load after you sign in, copy its address and paste it here."
+
+
+def paste_sign_in_text(name: str, url: str) -> str:
+    """The instructions for a sign-in the person finishes by pasting the address.
+
+    The pasted address alone finishes it (``MCPServers.pasted_sign_in``);
+    ``/mcp auth NAME ADDRESS`` still works too.
+    """
+    return (
+        f"MCP server {name!r} needs a sign-in. Open this link and sign in. {PASTE_HINT}"
+        f"\n\nSign-in link:\n{url}"
+    )
+
+
+def pasted_callback(text: str) -> tuple[str, str] | None:
+    """``(code, state)`` when ``text`` is only a redirect address carrying both, else ``None``."""
+    value = text.strip()
+    if not value or any(ch.isspace() for ch in value):
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    query = parse_qs(parts.query)
+    code = query.get("code", [""])[0]
+    state = query.get("state", [""])[0]
+    if not code or not state:
+        return None
+    return code, state
 
 
 def _connection_error(
@@ -190,11 +245,26 @@ class MCPServers:
         # still have active requests and must be drained by actual cache URL.
         self._oauth_clients: dict[AuthorizedHTTPClient, tuple[str, str]] = {}
         self._errors: dict[str, str] = {}
+        # Told (name, link) of a sign-in its client opens (set_url_sign_in).
+        self._url_sign_in: Callable[[str, str], None] | None = None
+        # Servers whose sign-in a pasted address finished (pasted_sign_in).
+        self._pasted_names: set[str] = set()
 
     def bind(self, agent: Any, notify: Callable[[str], None] | None = None) -> None:
         """Set the agent that gets ``self.<server>``, and where notices for it go."""
         self.agent = agent
         self._notify = notify
+
+    def set_url_sign_in(self, handler: Callable[[str, str], None] | None) -> None:
+        """Hand sign-ins to the host's client: ``handler(name, url)`` (``None``: paste).
+
+        Only servers without ``oauth_client_id`` and ``oauth_redirect_uri``
+        use it, and only when the loopback listener binds; ``handler`` is
+        called before ``connect`` raises ``MCPSignInRequired(via_url=True)``.
+        The host follows the sign-in with ``wait_sign_in`` and stops it with
+        ``cancel_sign_in``.
+        """
+        self._url_sign_in = handler
 
     def config_path(self) -> Path:
         """The workspace settings.yaml where servers are saved."""
@@ -508,7 +578,18 @@ class MCPServers:
             opening.add_done_callback(
                 lambda task: self._signed_in(name, request, environment, task)
             )
-            raise MCPSignInRequired(name, signin.url or "")
+            url = signin.url or ""
+            handler = self._url_sign_in
+            via_url = (
+                handler is not None and signin.listener is not None and not signin.listener.closed
+            )
+            if via_url:
+                try:
+                    handler(name, url)
+                except Exception:
+                    logger.warning("The host could not take the sign-in of %r", name, exc_info=True)
+                    via_url = False
+            raise MCPSignInRequired(name, url, via_url=via_url)
         try:
             return opening.result()
         except Exception as exc:
@@ -541,9 +622,12 @@ class MCPServers:
             client_id=config.get("oauth_client_id"),
             redirect_uri=config.get("oauth_redirect_uri") or DEFAULT_REDIRECT_URI,
         )
+        provider = oauth_provider(signin, storage, scope=config.get("oauth_scope"))
+        if not config.get("oauth_client_id") and not config.get("oauth_redirect_uri"):
+            provider.before_sign_in = lambda: self._choose_redirect(name, signin, provider)
         client = AuthorizedHTTPClient(
             url,
-            provider=oauth_provider(signin, storage, scope=config.get("oauth_scope")),
+            provider=provider,
             signin=signin,
             headers=headers,
             transport=transport,
@@ -567,6 +651,28 @@ class MCPServers:
             await client.aclose()
             self._oauth_clients.pop(client, None)
             raise
+
+    async def _choose_redirect(self, name: str, signin: PastedSignIn, provider: Any) -> None:
+        """Pick a starting sign-in's redirect address: the loopback listener or the default.
+
+        URL mode needs the host's handler, the connection still opening
+        (a later sign-in of a connected client has nobody to show it to) and
+        a listener that binds; only a handler pair's first sign-in tries it.
+        """
+        redirect = DEFAULT_REDIRECT_URI
+        opening = self._opening.get(name)
+        if (
+            self._url_sign_in is not None
+            and not signin.url_mode_tried
+            and opening is not None
+            and opening.signin is signin
+        ):
+            signin.url_mode_tried = True
+            try:
+                redirect = await LoopbackCallback(signin, name).start()
+            except OSError:
+                logger.warning("No loopback listener for the sign-in of %r; paste it", name)
+        provider.use_redirect_uri(redirect)
 
     def _signed_in(
         self,
@@ -642,10 +748,76 @@ class MCPServers:
             await asyncio.wait_for(asyncio.shield(pending.task), _FINISH_SIGN_IN_SECONDS)
         except Exception:
             pass
+        return self._sign_in_outcome(name)
+
+    def _sign_in_outcome(self, name: str) -> str:
         if name in self._connected:
             tools = ", ".join(self.tool_names(name)) or "none"
             return f"Signed in; MCP server {name!r} is connected (tools: {tools})."
         raise RuntimeError(self._errors.get(name) or f"MCP server {name!r} did not connect")
+
+    def pasted_sign_in_name(self, text: str) -> str | None:
+        """The server whose waiting sign-in ``text`` (a bare redirect address) belongs to.
+
+        ``text`` must be only a URL with a ``code`` and a ``state`` equal to
+        a waiting sign-in's link ``state``; anything else gives ``None``.
+        """
+        callback = pasted_callback(text)
+        if callback is None:
+            return None
+        _code, state = callback
+        for name, pending in self._signins.items():
+            expected = pending.signin.state
+            if expected is not None and hmac.compare_digest(expected, state):
+                return name
+        return None
+
+    async def pasted_sign_in(self, text: str) -> str | None:
+        """Finish a waiting sign-in with a pasted redirect address; return the outcome text.
+
+        ``None`` (nothing done) unless ``pasted_sign_in_name`` matches ``text``.
+        The outcome is the connected line or why the sign-in failed; the
+        address itself is never logged or returned.
+        """
+        name = self.pasted_sign_in_name(text)
+        if name is None:
+            return None
+        self._pasted_names.add(name)
+        try:
+            return await self.complete_sign_in(name, text.strip())
+        except (ValueError, RuntimeError) as exc:
+            return f"MCP server {name!r} did not connect after the sign-in: {exc}"
+
+    def finished_by_paste(self, name: str) -> bool:
+        """Whether the last sign-in of ``name`` was finished by a pasted address (read once)."""
+        if name in self._pasted_names:
+            self._pasted_names.discard(name)
+            return True
+        return False
+
+    async def wait_sign_in(self, name: str) -> str:
+        """Wait until the sign-in of ``name`` ends; return the connected line.
+
+        Raises ``RuntimeError`` with the reason when it did not connect
+        (failed, timed out or cancelled). Returns at once when no sign-in waits.
+        """
+        pending = self._signins.get(name)
+        if pending is not None:
+            # wait, not shield: a cancelled sign-in must not cancel this waiter.
+            await asyncio.wait({pending.task})
+            await asyncio.sleep(0)  # let the task's completion callback run first
+        return self._sign_in_outcome(name)
+
+    async def cancel_sign_in(self, name: str) -> bool:
+        """Stop the waiting sign-in of ``name``; False when none waits."""
+        pending = self._signins.pop(name, None)
+        if pending is None:
+            return False
+        self._errors[name] = "Sign-in cancelled."  # before a wait_sign_in waiter wakes
+        pending.signin.cancel()
+        pending.task.cancel()
+        await asyncio.gather(pending.task, return_exceptions=True)
+        return True
 
     def _auth_cache_url(self, name: str) -> str:
         """Exact configured HTTP URL; resolve placeholders only under existing approval."""

@@ -35,7 +35,7 @@ from acp import (
     update_user_message,
 )
 from acp.agent.connection import AgentSideConnection
-from acp.helpers import update_available_commands
+from acp.helpers import tool_content, update_available_commands, update_tool_call
 from acp.interfaces import Agent, Client
 from acp.schema import (
     AvailableCommand,
@@ -46,10 +46,12 @@ from acp.schema import (
     ElicitationFormSessionMode,
     ElicitationSchema,
     ElicitationStringPropertySchema,
+    ElicitationUrlSessionMode,
     HttpMcpServer,
     Implementation,
     ListSessionsResponse,
     McpServerStdio,
+    PermissionOption,
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
     SessionMode,
@@ -57,6 +59,7 @@ from acp.schema import (
     SetSessionConfigOptionResponse,
     SetSessionModeResponse,
     SseMcpServer,
+    ToolCallUpdate,
     UnstructuredCommandInput,
 )
 
@@ -86,6 +89,7 @@ from nooa_atom.acp.recover import recover
 from nooa_atom.agent.slash_commands import RESERVED_COMMAND_NAMES
 from nooa_atom.session.items import (
     CommandInfo,
+    CommandResult,
     CommandsChangedUpdate,
     Receipt,
     TurnCancelledOutcome,
@@ -644,6 +648,10 @@ class AtomACPAgent:
             raise RequestError.invalid_params({"reason": "prompt is required"})
         session, bridge = self._followed(session_id)
         text = self._prompt_text([SimpleNamespace(**block) for block in blocks])
+        signed_in = await _take_pasted_sign_in(session, text)
+        if signed_in is not None:
+            await AtomACPAgent._say(bridge, signed_in)
+            return {"inputId": input_id}
         if _slash_invocation(text) is not None:
             raise RequestError.invalid_params(
                 {"reason": "A slash command cannot steer a turn; send it after the turn ends"}
@@ -732,6 +740,10 @@ class AtomACPAgent:
         session, bridge = self._followed(session_id)
         text = self._prompt_text(prompt)
         try:
+            # A pasted sign-in address finishes its sign-in; it never reaches the agent.
+            signed_in = await _take_pasted_sign_in(session, text)
+            if signed_in is not None:
+                return await self._say(bridge, signed_in)
             slash = _slash_invocation(text)
             if slash is not None:
                 handled = await self._run_command(session, bridge, *slash)
@@ -964,6 +976,91 @@ class AtomACPAgent:
             and capabilities.elicitation.form is not None
         )
 
+    def _client_opens_urls(self) -> bool:
+        """Whether MCP sign-ins can go to the client as URL elicitations.
+
+        The client advertised ``elicitation.url``. When its browser cannot
+        reach NOOA's loopback listener, the person pastes the address the
+        page ended on (``Session.take_pasted_sign_in``).
+        """
+        capabilities = self.client_capabilities
+        return (
+            capabilities is not None
+            and capabilities.elicitation is not None
+            and capabilities.elicitation.url is not None
+        )
+
+    def _install_url_sign_in(self, session: Session) -> None:
+        """Hand the session's MCP sign-ins to the client as URL elicitations, if it can.
+
+        Root sessions only: a child session's MCP servers keep the pasted
+        sign-in (``/mcp auth``), since its sign-in prompt has no client
+        session of its own to go to.
+        """
+        if session.parent_id is not None or not self._client_opens_urls():
+            return
+        servers = session.mcp_servers()
+        install = getattr(servers, "set_url_sign_in", None)
+        if not callable(install):
+            return
+
+        def handler(name: str, url: str) -> None:
+            self._spawn(self._url_sign_in(session, servers, name, url), name="nooa-acp-mcp-sign-in")
+
+        install(handler)
+
+    async def _url_sign_in(self, session: Session, servers: Any, name: str, url: str) -> None:
+        """Ask the client to open a sign-in link, then report how the sign-in ended.
+
+        accept: wait for the sign-in (the loopback listener catches the
+        redirect, or the person pastes the address), send
+        ``elicitation/complete`` and publish the outcome (a paste's prompt
+        already showed it). decline/cancel (or Stop): cancel the sign-in. A
+        failed request: publish the paste instructions.
+        """
+        from nooa_atom.skills.mcp_servers import PASTE_HINT, paste_sign_in_text
+
+        conn = self._require_conn()
+        elicitation_id = uuid.uuid4().hex
+        request = conn.create_elicitation(
+            message=f"Sign in to MCP server {name!r}. {PASTE_HINT}",
+            mode=ElicitationUrlSessionMode(
+                session_id=session.id, elicitation_id=elicitation_id, url=url
+            ),
+        )
+        response = await self._client_call(session.id, request)
+        if response is None:
+            await self._publish_text(session, paste_sign_in_text(name, url))
+            return
+        action = (
+            response.get("action")
+            if isinstance(response, dict)
+            else getattr(response, "action", None)
+        )
+        if response is _CANCELLED or action != "accept":
+            # Not when a pasted address finished it while the prompt was open.
+            if await servers.cancel_sign_in(name):
+                await self._publish_text(session, f"Sign-in to MCP server {name!r} cancelled.")
+            return
+        try:
+            text = await servers.wait_sign_in(name)
+        except Exception as exc:
+            text = f"MCP server {name!r} did not connect after the sign-in: {exc}"
+        try:
+            await conn.complete_elicitation(elicitation_id=elicitation_id)
+        except Exception:
+            logger.warning("elicitation/complete failed in session %s", session.id, exc_info=True)
+        if not servers.finished_by_paste(name):
+            await self._publish_text(session, text)
+
+    async def _publish_text(self, session: Session, text: str) -> None:
+        bridge = self._bridges.get(session.id)
+        if bridge is None:
+            return
+        bridge.publish(update_agent_message(text_block(text)))
+        with suppress(Exception):
+            await bridge.flush()
+
     def _client_answer_is_current(
         self, session: Session, bridge: ACPEventBridge, epoch: int
     ) -> bool:
@@ -1086,6 +1183,8 @@ class AtomACPAgent:
                 "Slash command /%s failed in session %s", name, session.id, exc_info=True
             )
             return await self._say(bridge, f"/{name} failed: {exc}")
+        if result.confirm is not None:
+            return await self._confirm_command(session, bridge, result)
         if result.output_to_agent:
             if not result.text.strip():
                 # An empty message would spend a turn on nothing (and some
@@ -1099,6 +1198,59 @@ class AtomACPAgent:
             receipt = await session.submit(result.text, channel=channel, source=SOURCE)
             return await self._finish(session, bridge, receipt.item_id)
         return await self._say(bridge, result.text)
+
+    async def _confirm_command(
+        self, session: Session, bridge: ACPEventBridge, result: CommandResult
+    ) -> PromptResponse:
+        """Ask the person a command's yes/no question with ``session/request_permission``.
+
+        The review is the tool call's content; Approve runs the command's
+        action, Cancel (or dismissing it) does not. A client that fails the
+        request gets the command's text, which says how to go on without the
+        question (``/mcp approve NAME CODE``). Neither the question nor its
+        answer enters the agent.
+        """
+        confirm = result.confirm
+        assert confirm is not None
+        epoch = self._ask_epochs.get(session.id, 0)
+        tool_call_id = f"confirm-{confirm.id}"
+        request = self._require_conn().request_permission(
+            session_id=session.id,
+            tool_call=ToolCallUpdate(
+                tool_call_id=tool_call_id,
+                title=confirm.title,
+                kind="other",
+                status="pending",
+                content=[tool_content(text_block(confirm.review))],
+            ),
+            options=[
+                PermissionOption(option_id="approve", name="Approve", kind="allow_once"),
+                PermissionOption(option_id="cancel", name="Cancel", kind="reject_once"),
+            ],
+        )
+        response = await self._client_call(session.id, request)
+        if response is _CANCELLED or not self._client_answer_is_current(session, bridge, epoch):
+            await session.answer_command(confirm.id, False)
+            await bridge.flush()
+            return PromptResponse(stop_reason="cancelled")
+        if response is None:
+            await session.answer_command(confirm.id, False)
+            return await self._say(bridge, result.text)
+        outcome = getattr(response, "outcome", None)
+        yes = getattr(outcome, "outcome", None) == "selected" and (
+            getattr(outcome, "option_id", None) == "approve"
+        )
+        try:
+            answered = await session.answer_command(confirm.id, yes)
+        except Exception as exc:
+            logger.warning(
+                "A command's confirmation failed in session %s", session.id, exc_info=True
+            )
+            answered = CommandResult(text=f"Confirmation failed: {exc}")
+        bridge.publish(update_tool_call(tool_call_id, status="completed" if yes else "failed"))
+        if answered.confirm is not None:
+            return await self._confirm_command(session, bridge, answered)
+        return await self._say(bridge, answered.text)
 
     async def _pick_verbosity(self, session: Session, bridge: ACPEventBridge) -> PromptResponse:
         """Ask the client locally; neither the command nor its answer enters the agent."""
@@ -1402,6 +1554,8 @@ class AtomACPAgent:
         one the agent provides (``shell``, ``repo``) is skipped with a
         warning, so the session stays usable instead of failing.
         """
+        # Before the agent's set-up: it may connect servers that need a sign-in.
+        self._install_url_sign_in(session)
         warnings = await session.prepare_tools()
         tools, mcp_warnings = await self._create_mcp_tools(mcp_servers)
         warnings.extend(mcp_warnings)
@@ -1570,6 +1724,12 @@ def _trace_scope(session: Session) -> AbstractContextManager[object]:
     except ImportError:
         return nullcontext()
     return session_scope(session.id)
+
+
+async def _take_pasted_sign_in(session: Any, text: str) -> str | None:
+    """``Session.take_pasted_sign_in`` for session objects that offer it, else ``None``."""
+    take = getattr(session, "take_pasted_sign_in", None)
+    return await take(text) if callable(take) else None
 
 
 def _slash_invocation(text: str) -> tuple[str, str] | None:
