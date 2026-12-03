@@ -60,10 +60,14 @@ class SkillEntry:
 def _public_methods(obj: Any) -> list[str]:
     """Public method names a skill object's class defines (not ``Skill``'s own)."""
     names: set[str] = set()
+    seen: set[str] = set()
     for cls in type(obj).__mro__:
         if cls in (Skill, TextSkill, object):
             break
         for name, value in cls.__dict__.items():
+            if name in seen:
+                continue
+            seen.add(name)
             if is_hidden_method(value):
                 continue
             if isinstance(value, classmethod | staticmethod):
