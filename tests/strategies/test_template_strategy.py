@@ -48,9 +48,13 @@ class MockRuntime:
         """Mock execute_nested - executes the strategy."""
         return await strategy.execute(self, call)
 
-    async def expand_variables(self, template, extra_context=None, error_mode="raise"):
+    async def expand_variables(
+        self, template, extra_context=None, error_mode="raise", placeholder_chars="config"
+    ):
         """Mock expand_variables that evaluates Python expressions using eval()."""
         import string
+
+        self.placeholder_chars = placeholder_chars
 
         context = extra_context or {}
 
@@ -131,6 +135,46 @@ class TestTemplateStrategy:
         """TemplateStrategy does not add model instructions."""
         strategy = TemplateStrategy()
         assert await strategy.default_context_view.instruction_blocks(None, None) == {}
+
+    def test_takes_no_placeholder_chars(self):
+        """A template cuts nothing: there is no per-placeholder limit to set."""
+        with pytest.raises(TypeError):
+            TemplateStrategy(placeholder_chars=None)  # type: ignore[call-arg]
+
+    @pytest.mark.asyncio
+    async def test_expands_with_placeholder_chars_none(self):
+        """execute() asks expand_variables for whole placeholders."""
+        runtime = MockRuntime()
+        call = CurrentCall(
+            id="t", method_name="test", decorator="plan", docstring="{name}", kwargs={"name": "x"}
+        )
+        await TemplateStrategy().execute(runtime, call)
+        assert runtime.placeholder_chars is None
+
+    @pytest.mark.asyncio
+    async def test_an_agent_method_is_cut_once_by_the_actor(self):
+        """An agent method's docstring is expanded (and cut) by the actor; the template adds no cut."""
+        from nooa import Agent
+        from nooa.config.truncation_config import TruncationConfig
+        from nooa.unifiedllm import FakeLLMClient
+
+        class Renderer(Agent):
+            @strategy(TemplateStrategy())
+            async def render(self, text: str) -> str:
+                """<{text}>"""
+                ...
+
+        big = "A" * 30_000 + "B" * 30_000
+        agent = Renderer(llm=FakeLLMClient([]), truncation=TruncationConfig(placeholder_chars=100))
+        out = await agent.render(big)
+        assert (
+            out
+            == "<"
+            + "A" * 50
+            + "\n[... 59,900 chars omitted; full output not kept]\n"
+            + "B" * 50
+            + ">"
+        )
 
     @pytest.mark.asyncio
     async def test_simple_variable_substitution(self):

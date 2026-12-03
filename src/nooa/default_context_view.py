@@ -129,6 +129,11 @@ def resolve_agent_system_prompt(agent: "Agent") -> str:
     if not prompt or "{" not in prompt:
         return prompt
 
+    from nooa.config.effective import effective
+    from nooa.config.truncation_config import TruncationConfig
+    from nooa.placeholders import render_placeholder
+
+    truncation = effective(TruncationConfig, agent)
     parts: list[str] = []
     for literal, field, format_spec, conversion in string.Formatter().parse(prompt):
         parts.append(literal)
@@ -136,13 +141,16 @@ def resolve_agent_system_prompt(agent: "Agent") -> str:
             continue
         try:
             value = eval(field, {"self": agent, "type": type})  # noqa: S307
-            if conversion == "r":
-                value = repr(value)
-            elif conversion == "s":
-                value = str(value)
-            if format_spec:
-                value = format(value, format_spec)
-            parts.append(str(value))
+            # Bounded, through the snapshot (nooa.placeholders).
+            parts.append(
+                render_placeholder(
+                    value,
+                    conversion,
+                    format_spec or "",
+                    max_chars=truncation.placeholder_chars,
+                    prefill=truncation.prefill_format,
+                )
+            )
         except Exception:
             logger.debug("Prompt template eval failed for %r", field, exc_info=True)
             placeholder = field
@@ -208,11 +216,22 @@ async def agent_state_block(agent: "Agent", call: "CurrentCall") -> Block | None
     """Build the default visible agent state directly from the agent."""
     from nooa.agentdoc import pformat
 
+    # The agent's own TruncationConfig.state_format (class and instance level),
+    # not a running method's: the prompt shows the limits as literals.
+    limits = agent._truncation.state_format
     return _block(
         "state",
-        pformat(agent, max_length=50, max_string=500, max_depth=4),
+        pformat(
+            agent,
+            max_length=limits.max_length,
+            max_string=limits.max_string,
+            max_depth=limits.max_depth,
+        ),
         BlockMetadata(
-            expr="pformat(self, max_length=50, max_string=500, max_depth=4)",
+            expr=(
+                f"pformat(self, max_length={limits.max_length}, "
+                f"max_string={limits.max_string}, max_depth={limits.max_depth})"
+            ),
             user_block=False,
             static=False,
         ),

@@ -25,11 +25,13 @@ from pydantic import ValidationError as PydanticValidationError
 
 from nooa.agentdoc import pformat
 from nooa.agentdoc.visibility import is_hidden_field
+from nooa.config import TruncationConfig, effective
 from nooa.context_blocks import ResultStatus, ToolCallEvent, ToolResult
 from nooa.decorators import strategy
 from nooa.errors import GenerationError
 from nooa.events import AfterTurn, BeforeTurn, Error, Task
 from nooa.runtime.harness_metrics import get_harness_metrics
+from nooa.snapshot import cut, render_output
 from nooa.strategies.base import (
     GenerationStrategy,
     RuntimeServices,
@@ -404,16 +406,13 @@ class PredictStrategy(GenerationStrategy):
         wrong output with no indication of failure.  Fail loudly instead so callers can
         chunk, summarise, or raise max_param_chars in their PredictConfig.
 
-        Size is measured by writing repr(value) into a TruncatingStringIO and checking
-        was_truncated — the same mechanism used throughout the formatting pipeline.
-        repr() matches the conservative lower bound of what format_parameters_as_code
-        puts into the prompt (truncating_pformat can produce larger output for complex objects).
+        Size is ``len(repr(value))``: repr() matches the conservative lower bound of
+        what format_parameters_as_code puts into the prompt (truncating_pformat can
+        produce larger output for complex objects).
 
         String fast-path: plain strings skip the repr() allocation.  len(s) ≤ len(repr(s))
         always, so a string that already exceeds the limit certainly has an oversized repr.
         """
-        from nooa.agentdoc import TruncatingStringIO
-
         limit = self.config.max_param_chars
         # ``None`` disables the guard entirely — used by the summarizer.
         if limit is None:
@@ -432,11 +431,10 @@ class PredictStrategy(GenerationStrategy):
                     f"Chunk or summarise the input before calling this method, "
                     f"or raise PredictConfig(max_param_chars=...) if the size is intentional."
                 )
-            stream = TruncatingStringIO(limit=limit)
-            stream.write(repr(value))
-            if stream.was_truncated:
+            size = len(repr(value))
+            if size > limit:
                 raise ValueError(
-                    f"PredictStrategy: parameter '{name}' is {stream.chars_written:,} chars (repr), "
+                    f"PredictStrategy: parameter '{name}' is {size:,} chars (repr), "
                     f"exceeding max_param_chars={limit:,}. "
                     f"Chunk or summarise the input before calling this method, "
                     f"or raise PredictConfig(max_param_chars=...) if the size is intentional."
@@ -918,7 +916,7 @@ class PredictStrategy(GenerationStrategy):
         """
         if isinstance(error, json.JSONDecodeError):
             # JSON parsing errors - provide clear feedback about JSON format
-            return await self.error_json_parsing(runtime, error=str(error))
+            return await self.error_json_parsing(runtime, error=_bounded_error_text(str(error)))
 
         if isinstance(error, PydanticValidationError):
             # Pydantic validation errors
@@ -929,7 +927,8 @@ class PredictStrategy(GenerationStrategy):
                 error_type = err["type"]
                 error_details.append(f"  - Field `{location}`: {msg} (type: {error_type})")
 
-            error_list = "\n".join(error_details)
+            # One line per error; a large output can fail on many items.
+            error_list = _bounded_error_text("\n".join(error_details))
 
             # Use @strategy method for Pydantic error message
             return await self.error_pydantic_validation(runtime, error_list=error_list)
@@ -938,5 +937,18 @@ class PredictStrategy(GenerationStrategy):
             # Basic type validation errors (dict, list, etc.)
             # Use @strategy method for type error message
             return await self.error_type_validation(
-                runtime, return_type=str(return_type), error=str(error)
+                runtime, return_type=str(return_type), error=_bounded_error_text(str(error))
             )
+
+
+def _bounded_error_text(text: str) -> str:
+    """``text`` cut to ``effective(TruncationConfig).event_format.max_string`` (head and tail).
+
+    The error templates insert their values whole (``TemplateStrategy`` cuts
+    nothing), and the text goes into an ``Error`` event, so it takes the event
+    field limit.
+    """
+    limit = effective(TruncationConfig).event_format.max_string
+    if limit is None:
+        return text
+    return render_output(cut(text, head=limit - limit // 2, tail=limit // 2))

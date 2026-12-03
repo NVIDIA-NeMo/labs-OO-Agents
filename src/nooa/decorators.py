@@ -14,6 +14,10 @@ from nooa.context_blocks import ScopedContext
 from nooa.ellipsis_detection import has_ellipsis_body, has_ellipsis_marker
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from pydantic import BaseModel
+
     from nooa.config.truncation_config import TruncationConfig
     from nooa.context_view import ContextView
     from nooa.decisions import UnifiedDecisionModel
@@ -32,6 +36,7 @@ def strategy(
     decision_model: "UnifiedDecisionModel | str | Callable[[Any], UnifiedDecisionModel] | None" = None,
     truncation: "TruncationConfig | None" = None,
     context_view: "ContextView[Any] | None" = None,
+    configs: "Iterable[BaseModel] | None" = None,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Strategy decorator for agent methods.
 
@@ -70,6 +75,10 @@ def strategy(
             inherit from the agent-level config.
         context_view: Complete context view for this method. Replaces the strategy's
             default view; a call-level ``context_view=`` takes precedence.
+        configs: Optional overrides of other config models for this method (a
+            package's own limits model), one instance per model, merged over
+            the agent's ``configs=`` the same way while the method runs; read
+            with ``nooa.config.effective(Model)``.
 
     Examples:
         from nooa import Context
@@ -114,6 +123,10 @@ def strategy(
                     f"Use context={{...}} or ScopedContext(context={{...}})"
                 )
 
+        from nooa.config.effective import config_overrides
+
+        final_configs = config_overrides(configs, f"@strategy on {func.__name__}")
+
         # Attach metadata for metaclass to read (when used at class definition time)
         setattr(func, "_strategy_override", strategy_instance)  # noqa: B010
         setattr(func, "_strategy_llm", llm)  # noqa: B010
@@ -121,6 +134,7 @@ def strategy(
         setattr(func, "_strategy_context", final_context)  # noqa: B010
         setattr(func, "_strategy_truncation", truncation)  # noqa: B010
         setattr(func, "_strategy_context_view", context_view)  # noqa: B010
+        setattr(func, "_strategy_configs", final_configs)  # noqa: B010
 
         # @strategy has a unary, single-result contract. Deterministic
         # generators need no strategy, while generated streams require a
@@ -206,6 +220,7 @@ def strategy(
         setattr(wrapper, "_strategy_context", final_context)  # noqa: B010
         setattr(wrapper, "_strategy_truncation", truncation)  # noqa: B010
         setattr(wrapper, "_strategy_context_view", context_view)  # noqa: B010
+        setattr(wrapper, "_strategy_configs", final_configs)  # noqa: B010
 
         # Also attach to original function (needed for _execute_task)
         setattr(func, "_agent_decorator", "auto")  # noqa: B010

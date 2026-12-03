@@ -716,7 +716,11 @@ def mock_runtime():
             return await strategy.execute(self, call)
 
         async def expand_variables(
-            self, text: str, extra_context: dict | None = None, error_mode: str = "show"
+            self,
+            text: str,
+            extra_context: dict | None = None,
+            error_mode: str = "show",
+            placeholder_chars: int | None | str = "config",
         ) -> str:
             """Simple variable expansion for template testing."""
             import re
