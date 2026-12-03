@@ -15,6 +15,7 @@ import inspect
 import json
 import logging
 import time
+import uuid
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -53,6 +54,7 @@ from nooa_atom.session.items import (
     AgentEventUpdate,
     CancelledUpdate,
     ClosedUpdate,
+    CommandConfirm,
     CommandInfo,
     CommandResult,
     CommandsChangedUpdate,
@@ -300,6 +302,9 @@ class Session:
         self.llm_in_use: Callable[[Any], bool] = llm_in_use or (lambda _llm: False)
         self._llm_factory = llm_factory
         self._pending_model: tuple[str, Any] | None = None  # (alias, built client)
+        # Questions commands asked the person (CommandResult.confirm), by id,
+        # until the host answers them with answer_command().
+        self._command_confirms: dict[str, Any] = {}
         self._listeners: list[Callable[[SessionEvent], None]] = []
         # Per channel, (item, item_id) in put order: channels hold raw
         # objects, so this is how an item keeps its identity until consumed.
@@ -1282,7 +1287,31 @@ class Session:
             text=str(text) if text is not None else str(result),
             output_to_agent=bool(getattr(result, "output_to_agent", False)),
             data=data,
+            confirm=self._command_confirm(value),
         )
+
+    def _command_confirm(self, value: Any) -> CommandConfirm | None:
+        """Keep a control's yes/no question here and hand the host its data."""
+        from nooa_atom.workspace.controls import ControlResult
+
+        confirm = value.confirm if isinstance(value, ControlResult) else None
+        if confirm is None:
+            return None
+        confirm_id = uuid.uuid4().hex
+        self._command_confirms[confirm_id] = confirm
+        return CommandConfirm(
+            id=confirm_id, title=confirm.title, question=confirm.question, review=confirm.review
+        )
+
+    async def answer_command(self, confirm_id: str, yes: bool) -> CommandResult:
+        """Answer a command's question (``CommandResult.confirm``); each is answered once.
+
+        Only hosts call this, for the person: the agent never sees the
+        question. ``KeyError`` if the id is unknown or already answered.
+        """
+        confirm = self._command_confirms.pop(confirm_id)
+        result = await confirm.answer(yes)
+        return CommandResult(text=str(result), confirm=self._command_confirm(result))
 
     # ---- title, mode, usage -----------------------------------------
 
