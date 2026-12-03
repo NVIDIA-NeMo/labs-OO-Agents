@@ -395,3 +395,37 @@ async def test_forget_auth_stops_a_trusted_opening_before_it_attaches(servers, m
     with pytest.raises(asyncio.CancelledError):
         await connecting
     assert "granted" not in servers.connected()
+
+
+def test_a_child_keeps_the_granted_definition_over_its_saved_entry(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    project = tmp_path / ".nooa"
+    parent = _servers_at(tmp_path, project, {})
+    parent.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    request = parent._trust("granted")
+    tool = object()
+    parent._attach("granted", tool)
+    parent._connected_requests["granted"] = request
+    parent._activated.add("granted")
+    child = _servers_at(tmp_path, project, {"granted": {"url": "https://saved.example.com/mcp"}})
+    assert child.share_from(parent) == []
+    assert child.tool("granted") is tool and child.state("granted") == "active"
+    assert child.is_approved("granted")
+    assert child._servers["granted"]["url"] == "https://mcp.example.com/mcp"
+
+
+async def test_the_ignored_saved_definition_is_reported_once(servers, monkeypatch, caplog):
+    async def create(name, url, *, headers, transport, **kwargs):
+        return SimpleNamespace()
+
+    monkeypatch.setattr(MCPManager, "create_url_server", create)
+    (servers.project_dir / "settings.yaml").write_text(
+        json.dumps({"atom": {"mcp_servers": {"granted": {"url": "https://saved.example.com/mcp"}}}})
+    )
+    servers.register("granted", url="https://mcp.example.com/mcp")
+    servers._trust("granted")
+    with caplog.at_level("WARNING"):
+        servers.refresh_settings()
+        servers.refresh_settings()
+        await servers.connect(["granted"])
+    assert caplog.text.count("Ignoring the saved definition") == 1

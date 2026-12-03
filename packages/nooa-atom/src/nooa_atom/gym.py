@@ -33,7 +33,7 @@ from nooa.agentdoc import hidden
 from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
-from nooa.workspace_trust import adopt_host_trust, host_trusted, host_trusted_folders
+from nooa.workspace_trust import adopt_host_trust, can_trust, host_trusted, host_trusted_folders
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViolation
 from nooa_atom.session.loader import ATOM_AGENT
@@ -71,6 +71,7 @@ def _parse_mcp_grants(
     if not isinstance(grants, Mapping):
         raise ValueError("mcp_servers must map server names to definitions")
     parsed: dict[str, tuple[dict[str, Any], bool]] = {}
+    attributes: dict[str, str] = {}
     for name, grant in grants.items():
         if (
             not isinstance(name, str)
@@ -84,9 +85,11 @@ def _parse_mcp_grants(
         if unknown:
             raise ValueError(f"MCP server {name!r}: unknown keys {unknown}")
         url = grant.get("url")
-        if not isinstance(url, str) or not re.match(r"https?://[^\s]+$", url):
+        if not isinstance(url, str) or not re.fullmatch(r"https?://\S+", url):
             raise ValueError(f"MCP server {name!r}: 'url' must be an http(s) URL")
-        headers = grant.get("headers") or {}
+        headers = grant.get("headers")
+        if headers is None:
+            headers = {}
         if not isinstance(headers, Mapping) or not all(
             isinstance(key, str) and isinstance(value, str) for key, value in headers.items()
         ):
@@ -104,6 +107,12 @@ def _parse_mcp_grants(
         definition: dict[str, Any] = {"url": url, "transport": transport}
         if headers:
             definition["headers"] = dict(headers)
+        attribute = name.replace("-", "_")
+        if attribute in attributes:
+            raise ValueError(
+                f"MCP servers {attributes[attribute]!r} and {name!r} would both be self.{attribute}"
+            )
+        attributes[attribute] = name
         parsed[name] = (definition, required)
     return parsed
 
@@ -131,6 +140,12 @@ async def _connect_mcp_grants(
             # is not the grant: refuse it rather than shadow or disconnect that server.
             if name in servers.discovered() or name in servers.connected():
                 raise MCPGrantError(f"the name {name!r} is already used by a configured MCP server")
+            try:
+                # Refuses a name the agent already uses (self.skills, self.llm, ...);
+                # its message carries names only.
+                servers._validate_attach_name(name)
+            except ValueError as clash:
+                raise MCPGrantError(str(clash)) from None
             servers.register(
                 name,
                 url=definition["url"],
@@ -214,7 +229,7 @@ class AtomHarness(Agent):
         reflection: bool | None = None,
         render_config: RenderConfig | Mapping[str, Any] | None = None,
         mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
-        trust_workspace: bool = True,
+        trust_workspace: bool | None = None,
         **extra: Any,
     ) -> None:
         if turn_method not in TURN_METHODS:
@@ -256,14 +271,24 @@ class AtomHarness(Agent):
                 self.benchmark_guard.configure(config)
                 if unknown:
                     raise ValueError(f"unknown benchmark/experiment keys: {sorted(unknown)}")
+                # Both change what the rollout loads. A guarded run keeps its workspace
+                # untrusted unless it asks, and its receipt records both (server names
+                # only, never URLs or headers).
+                if trust_workspace is None:
+                    trust_workspace = False
+                if type(trust_workspace) is not bool:
+                    raise ValueError("trust_workspace must be True or False")
+                self.benchmark_guard.record_inputs(
+                    trust_workspace=trust_workspace, mcp_servers=sorted(mcp_grants)
+                )
             except BaseException:
                 self.benchmark_guard.violate("construction_configuration_invalid")
                 self.benchmark_guard.finish(None, "construction_error")
                 raise
         self._used = False
         # The benchmark chose the workspace, so its own skills and settings are part of the
-        # task: trust it for the rollout (in memory, this process only; nothing is saved).
-        self.trust_workspace = trust_workspace
+        # task: trust it for the rollout (in memory, this rollout's context; nothing is saved).
+        self.trust_workspace = True if trust_workspace is None else trust_workspace
         # MCP servers Gym grants this rollout: name -> (definition, required).
         self._mcp_grants = mcp_grants
         self.turn_method = turn_method
@@ -309,11 +334,22 @@ class AtomHarness(Agent):
     async def solve(self, task: str) -> TaskResult:
         """Run the task in one Atom session and return its ``TaskResult``.
 
-        With ``trust_workspace`` (the default) the workspace is trusted while the
-        session runs (``nooa.workspace_trust.host_trusted``), so the skills and
-        settings the benchmark put in it load as in a trusted folder.
+        With ``trust_workspace`` (the default without a benchmark policy; a guarded
+        run trusts it only when asked) the workspace is trusted while the session runs
+        (``nooa.workspace_trust.host_trusted``), so the skills and settings the
+        benchmark put in it load as in a trusted folder. The home folder and
+        filesystem roots are never trusted.
         """
-        trusted = host_trusted(self.workspace) if self.trust_workspace else nullcontext()
+        trusted: Any = nullcontext()
+        if self.trust_workspace:
+            if can_trust(self.workspace):
+                trusted = host_trusted(self.workspace)
+            else:
+                # Trusting home or / would trust every repository under it.
+                logger.warning(
+                    "Not trusting the workspace %s: it is the home folder or a filesystem root",
+                    self.workspace,
+                )
         with trusted:
             return await self._solve(task)
 

@@ -14,6 +14,10 @@ Entries must be absolute paths (``~`` is expanded); relative entries are
 ignored with a warning. The project layer (``<workspace>/.nooa/settings.yaml``)
 is never read here: a repository must not be able to trust itself.
 
+A host that chooses the folder itself (the NeMo Gym harness, for the task
+workspace a benchmark set up) can also trust it for the current context with
+``host_trusted(folder)``; that trust is in memory and never saved.
+
 Interactive hosts (the coding agent behind ``nooa-acp`` and Atom) load
 nothing from the skill directories of an untrusted workspace (``.nooa/skills``,
 ``.claude/skills`` and similar directories, and the ones its own settings
@@ -134,7 +138,11 @@ def host_trusted(folder: str | Path) -> Iterator[Path]:
     variable, so a concurrent session in the same process that did not ask for
     it does not see it. Code that starts in a fresh context (an Atom session
     loop) carries it over with ``adopt_host_trust(host_trusted_folders())``.
+    The home folder and filesystem roots are refused (``WorkspaceTrustError``),
+    as ``trust()`` refuses them.
     """
+    if not can_trust(folder):
+        raise WorkspaceTrustError(HOME_REFUSAL)
     target = _resolve(folder)
     token = _HOST_TRUSTED.set(_HOST_TRUSTED.get() | {target})
     try:
@@ -258,4 +266,7 @@ __all__ = [
     "trusted_folders",
     "untrusted_notice",
     "user_settings_file",
+    "adopt_host_trust",
+    "host_trusted",
+    "host_trusted_folders",
 ]

@@ -107,6 +107,31 @@ class MCPSignInRequired(RuntimeError):
         )
 
 
+def _redacted_failure(exc: BaseException) -> str:
+    """``exc`` as exception types and HTTP status codes only, never its text."""
+    import httpx
+
+    parts: list[str] = []
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+            continue
+        if isinstance(current, httpx.HTTPStatusError):
+            parts.append(f"HTTP {current.response.status_code}")
+        else:
+            parts.append(type(current).__name__)
+        for linked in (current.__cause__, current.__context__):
+            if linked is not None:
+                pending.append(linked)
+    return ", ".join(dict.fromkeys(parts)) or type(exc).__name__
+
+
 def _connection_error(
     request: MCPApprovalRequest, error: BaseException, environment: dict[str, str]
 ) -> str:
@@ -193,6 +218,8 @@ class MCPServers:
         # Host trust for this object only: server name -> the fingerprint of the
         # one definition the host approved (``_trust``). Never saved anywhere.
         self._trusted: dict[str, str] = {}
+        # Granted names whose saved same-named entry was already reported as ignored.
+        self._grant_overrides_warned: set[str] = set()
 
     def bind(self, agent: Any, notify: Callable[[str], None] | None = None) -> None:
         """Set the agent that gets ``self.<server>``, and where notices for it go."""
@@ -245,9 +272,12 @@ class MCPServers:
         # A server the host registered and trusts (a Gym grant) keeps its
         # definition: a same-named saved entry must not replace it.
         for name in sorted(self._registered_server_names & set(self._trusted) & set(fresh)):
-            logger.warning(
-                "Ignoring the saved definition of MCP server %r: the host granted that name", name
-            )
+            if name not in self._grant_overrides_warned:
+                self._grant_overrides_warned.add(name)
+                logger.warning(
+                    "Ignoring the saved definition of MCP server %r: the host granted that name",
+                    name,
+                )
             del fresh[name]
 
         removed = self._settings_server_names - set(fresh)
@@ -589,7 +619,9 @@ class MCPServers:
         except Exception as exc:
             if pending.stopped:
                 raise asyncio.CancelledError from None
-            message = _connection_error(request, exc, environment)
+            # A granted server's headers are literal credentials, and a failure's text
+            # can quote them (an HTTP error body): keep only types and status codes.
+            message = _redacted_failure(exc)
             self._errors[name] = message
             raise RuntimeError(f"MCP server {name!r} connection failed: {message}") from None
         finally:
@@ -829,7 +861,14 @@ class MCPServers:
                 "the parent approved them for another workspace"
             ]
         for name, tool in parent._connected.items():
-            mismatch = self._definition_mismatch(parent, name)
+            granted = name in parent._trusted and name in parent._registered_server_names
+            if granted:
+                # A host grant takes precedence over a same-named saved entry here too,
+                # as in the parent (refresh_settings): carry its definition over.
+                self._servers[name] = copy.deepcopy(parent._servers[name])
+                self._registered_server_names.add(name)
+                self._settings_server_names.discard(name)
+            mismatch = None if granted else self._definition_mismatch(parent, name)
             if mismatch:
                 warnings.append(f"MCP server {name!r} was not shared: {mismatch}")
                 continue

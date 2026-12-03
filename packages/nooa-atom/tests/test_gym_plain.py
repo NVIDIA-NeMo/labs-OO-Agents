@@ -390,3 +390,83 @@ async def test_a_grant_named_like_a_configured_server_is_refused_and_leaves_it_a
     with pytest.raises(MCPGrantError, match="already used by a configured MCP server"):
         await harness.solve("use the granted server")
     assert granted.seen == []  # the grant never connected under the configured name
+
+
+@pytest.mark.parametrize(
+    ("grant", "message"),
+    [
+        ({"url": "https://host/mcp\n"}, "http"),
+        ({"url": "https://host/mcp", "headers": ""}, "headers"),
+        ({"url": "https://host/mcp", "headers": []}, "headers"),
+    ],
+)
+def test_malformed_grants_are_refused_at_construction(tmp_path, grant, message):
+    with pytest.raises(ValueError, match=message):
+        AtomHarness(CellLLM([]), workdir=tmp_path, mcp_servers={"tools": grant})
+
+
+def test_grants_that_would_share_an_attribute_are_refused_at_construction(tmp_path):
+    grants = {"a-b": {"url": "https://one/mcp"}, "a_b": {"url": "https://two/mcp"}}
+    with pytest.raises(ValueError, match="would both be self.a_b"):
+        AtomHarness(CellLLM([]), workdir=tmp_path, mcp_servers=grants)
+
+
+async def test_a_grant_named_like_an_agent_attribute_says_why(tmp_path, granted):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    harness = AtomHarness(
+        CellLLM([cell(_done("unreachable"))]),
+        workdir=workdir,
+        mcp_servers={"skills": {"url": granted.url, "headers": {"X-Api-Key": SECRET}}},
+    )
+    with pytest.raises(MCPGrantError, match="existing agent attribute self.skills"):
+        await harness.solve("use it")
+
+
+async def test_a_failed_grant_never_quotes_its_credentials(tmp_path, granted, monkeypatch):
+    import httpx
+
+    from nooa.mcp import MCPManager
+
+    async def leaky(name, url, *, headers, **kwargs):
+        request = httpx.Request("POST", url, headers=headers)
+        response = httpx.Response(403, request=request, text=f"rejected key {headers['X-Api-Key']}")
+        raise RuntimeError(f"discovery failed: {response.text}") from httpx.HTTPStatusError(
+            f"403 for key {headers['X-Api-Key']}", request=request, response=response
+        )
+
+    monkeypatch.setattr(MCPManager, "create_url_server", leaky)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    harness = AtomHarness(CellLLM([]), workdir=workdir, mcp_servers=_grant(granted))
+    with pytest.raises(MCPGrantError) as failure:
+        await harness.solve("use it")
+    assert SECRET not in str(failure.value)
+    assert "HTTP 403" in str(failure.value)
+
+
+async def test_the_home_folder_is_never_trusted(tmp_path, monkeypatch, untrusted_folders, caplog):
+    from nooa.workspace_trust import WorkspaceTrustError, host_trusted
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    with pytest.raises(WorkspaceTrustError):
+        with host_trusted(home):
+            pass
+    llm = CellLLM(
+        [
+            cell(
+                "from nooa.workspace_trust import is_trusted\n"
+                "trusted = 'yes' if is_trusted(self.cwd) else 'no'\n"
+                + _done("X").replace("'X'", "trusted")
+            )
+        ]
+    )
+    harness = AtomHarness(llm, workdir=home)
+    with caplog.at_level(logging.WARNING):
+        result = await harness.solve("check")
+    assert result.report == "no"
+    assert "Not trusting the workspace" in caplog.text

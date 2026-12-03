@@ -314,3 +314,26 @@ async def test_a_guarded_harness_fails_when_a_required_grant_does_not_connect(
     assert "wrong-guarded-key" not in str(cause)
     assert "X-Api-Key" not in str(cause) and len(llm.calls) == 0
     assert harness.benchmark_policy_receipt()["outcome"] == "error"
+
+
+def test_a_guarded_harness_keeps_its_workspace_untrusted_unless_asked_and_records_it(tmp_path):
+    default = _harness(CellLLM([]), workdir=tmp_path)
+    assert default.trust_workspace is False
+    assert json.loads(default.benchmark_guard.path.read_text())["inputs"] == {
+        "trust_workspace": False,
+        "mcp_servers": [],
+    }
+    path = tmp_path / f"{uuid4().hex}.atom-policy.json"
+    AtomHarness(
+        CellLLM([]),
+        benchmark_policy=POLICY,
+        experimental_done_reflection=False,
+        benchmark_allow_session_titles=False,
+        benchmark_policy_path=path,
+        workdir=tmp_path,
+        trust_workspace=True,
+        mcp_servers={"tools": {"url": "https://mcp.example.com/mcp", "headers": {"X-Key": "k"}}},
+    )
+    receipt = json.loads(path.read_text())
+    assert receipt["inputs"] == {"trust_workspace": True, "mcp_servers": ["tools"]}
+    assert "mcp.example.com" not in path.read_text() and '"k"' not in path.read_text()
