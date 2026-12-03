@@ -1096,3 +1096,48 @@ async def test_cleanup_name_str_subclass_callbacks_never_interrupt_close(tmp_pat
             await session._agent.aclose()
             if not session._closed:  # pre-fix regression aborts before handle release
                 session.handle.close()
+
+
+def test_guard_is_a_full_instrumentation_hook_so_composed_dispatch_never_warns(tmp_path, caplog):
+    # The guard is composed into the agent's hooks but only uses before_agent_call. Every other
+    # hook is the protocol's no-op, so a composed dispatch neither fails nor logs a warning.
+    from nooa.runtime.hooks import CompositeInstrumentationHooks, InstrumentationHooks
+
+    guard = BenchmarkPolicyGuard(tmp_path / "receipt.json")
+    assert isinstance(guard, InstrumentationHooks)
+    seen = []
+
+    class Recorder:
+        def __getattr__(self, name):
+            if name.startswith(("before_", "after_", "on_")):
+                return lambda *args, **kwargs: seen.append(name)
+            raise AttributeError(name)
+
+    hooks = CompositeInstrumentationHooks(guard, Recorder())
+    with caplog.at_level("WARNING", logger="nooa.runtime.hooks"):
+        context = hooks.before_generation(
+            agent=None,
+            method_name="solve",
+            strategy="S",
+            generation_id="g",
+            parent_generation_id=None,
+        )
+        hooks.after_generation(
+            agent=None,
+            method_name="solve",
+            result=None,
+            exception=None,
+            context=context,
+            generation_id="g",
+        )
+        context = hooks.before_code_execution(agent=None, code="x = 1", execution_id="e")
+        hooks.after_code_execution(
+            agent=None, code="x = 1", result=None, exception=None, context=context, execution_id="e"
+        )
+    assert [record for record in caplog.records if record.levelname == "WARNING"] == []
+    assert seen == [
+        "before_generation",
+        "after_generation",
+        "before_code_execution",
+        "after_code_execution",
+    ]

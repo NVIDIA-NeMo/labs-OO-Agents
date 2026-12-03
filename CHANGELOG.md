@@ -6,6 +6,9 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- nooa-atom's `BenchmarkPolicyGuard` is an `InstrumentationHooks`: every hook it
+  does not use is the protocol's no-op, so composing it with other hooks no
+  longer logs "Hook before_generation failed" (and the like) on each call.
 - `nooa_atom.gym.AtomHarness` takes `mcp_servers={name: {"url", "headers",
   "transport", "required"}}`: MCP servers NeMo Gym grants a rollout. The
   harness approves them for that session only (in memory, nothing written to
