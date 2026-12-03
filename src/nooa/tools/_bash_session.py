@@ -148,6 +148,9 @@ class BashSession:
         # it. Still set when the next call starts: the call that sent it was cancelled (e.g. by
         # a python_cell timeout), and its command may still hold bash's foreground.
         self._outstanding_sentinel: str | None = None
+        # The control lines read so far for the outstanding sentinel, by any call: a cancelled
+        # call may have read the exit code and cwd before recovery reads the rest.
+        self._outstanding_record: list[str] = []
         from nooa.tools.shell_lifecycle import _current_scope
 
         if scope := _current_scope.get():
@@ -563,7 +566,7 @@ class BashSession:
 
         try:
             # Before the write: a cancel in drain() still leaves this command to the next call.
-            self._outstanding_sentinel = sentinel
+            self._outstanding_sentinel, self._outstanding_record = sentinel, []
             proc.stdin.write(script.encode())
             await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError) as e:
@@ -574,7 +577,8 @@ class BashSession:
             if proc is None or proc.stdin is None or ctrl is None:
                 raise RuntimeError("Bash session failed to restart") from None
             try:
-                self._outstanding_sentinel = sentinel  # reset() cleared it
+                # reset() cleared it
+                self._outstanding_sentinel, self._outstanding_record = sentinel, []
                 proc.stdin.write(script.encode())
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError, OSError) as e2:
@@ -682,7 +686,7 @@ class BashSession:
 
         try:
             # Before the write: a cancel in drain() still leaves this command to the next call.
-            self._outstanding_sentinel = sentinel
+            self._outstanding_sentinel, self._outstanding_record = sentinel, []
             proc.stdin.write(script.encode())
             await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError) as e:
@@ -694,7 +698,8 @@ class BashSession:
             if proc is None or proc.stdin is None or ctrl is None:
                 raise RuntimeError("Bash session failed to restart") from e
             try:
-                self._outstanding_sentinel = sentinel  # reset() cleared it
+                # reset() cleared it
+                self._outstanding_sentinel, self._outstanding_record = sentinel, []
                 proc.stdin.write(script.encode())
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError, OSError) as e2:
@@ -772,6 +777,8 @@ class BashSession:
                 self._sentinel_done(sentinel)
                 break
             lines.append(line)
+            if sentinel == self._outstanding_sentinel:
+                self._outstanding_record.append(line)
 
         if timed_out:
             proc = self._process
@@ -937,14 +944,15 @@ class BashSession:
         try:
             # Returns at once if the command has finished; else it times out and stops the
             # command as a timeout does, and resets the session if that fails.
-            ctrl_lines, timed_out = await self._read_control_until(sentinel, _DRAIN_TIMEOUT)
+            _, timed_out = await self._read_control_until(sentinel, _DRAIN_TIMEOUT)
         finally:
             for task in readers:
                 task.cancel()
             await asyncio.gather(*readers, return_exceptions=True)
         # It finished: take its cwd and background jobs as a finished command's, so a timeout of
-        # the next command spares jobs it started. Only from its whole record (exit code, cwd,
-        # jobs): the cancelled call may have read the record's first lines.
+        # the next command spares jobs it started. From the whole record, including the lines
+        # the cancelled call read before its cancel.
+        ctrl_lines = self._outstanding_record
         if (
             not timed_out
             and len(ctrl_lines) >= 2
