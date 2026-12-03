@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for persistent bash session."""
 
+import asyncio
+
 import pytest
 
 from nooa.tools._bash_session import BashSession
@@ -216,3 +218,22 @@ async def test_death_diagnostics_leave_out_the_command_text(session, caplog):
         await session.run("export API_TOKEN=s3cr3t-value; kill -9 $$", timeout=5)
     assert "[BASH_DEATH]" in caplog.text
     assert "s3cr3t-value" not in caplog.text
+
+
+async def test_a_background_job_writing_nonstop_does_not_stall_commands(session):
+    """The drain after a command's sentinel ends in bounded time while a job keeps writing."""
+    writer = "(while :; do echo x; echo y >&2; sleep 0.01; done) &"
+    try:
+        out, _, code = await asyncio.wait_for(session.run(f"{writer} echo started"), timeout=10)
+        assert code == 0 and "started" in out
+        out, _, code = await asyncio.wait_for(session.run("echo next"), timeout=10)
+        assert code == 0 and "next" in out
+
+        async def stream() -> list[tuple[str, str]]:
+            return [item async for item in session.run_stream("echo streamed")]
+
+        items = await asyncio.wait_for(stream(), timeout=10)
+        assert any("streamed" in chunk for name, chunk in items if name == "stdout")
+        assert items[-1] == ("__done__", "0,0")
+    finally:
+        await asyncio.wait_for(session.run("kill %1"), timeout=10)

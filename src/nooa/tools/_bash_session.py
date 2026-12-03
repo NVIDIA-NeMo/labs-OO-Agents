@@ -39,8 +39,33 @@ from nooa.tools._bash_process import _BashProcess
 logger = logging.getLogger(__name__)
 
 _DRAIN_TIMEOUT = 0.05  # Seconds to wait for remaining output after sentinel
+_DRAIN_BUDGET = 0.5  # Seconds in all to read one stream's remaining output after sentinel
 _SIGTERM_GRACE = 5.0  # Seconds to wait for sentinel after SIGTERM
 _SIGKILL_GRACE = 2.0  # Seconds to wait for sentinel after SIGKILL
+
+
+async def _drain_remaining(
+    streams: list[asyncio.StreamReader], chunk_size: int
+) -> AsyncIterator[tuple[int, bytes]]:
+    """Yield ``(index, chunk)`` for what is left in each stream after a command's sentinel.
+
+    A stream is read until EOF, a pause of ``_DRAIN_TIMEOUT``, or ``_DRAIN_BUDGET`` in all: a
+    background job that writes without pause would otherwise keep the drain going forever.
+    The caller must be the stream's only reader.
+    """
+    loop = asyncio.get_running_loop()
+    for index, stream in enumerate(streams):
+        deadline = loop.time() + _DRAIN_BUDGET
+        while (remaining := deadline - loop.time()) > 0:
+            try:
+                chunk = await asyncio.wait_for(
+                    stream.read(chunk_size), timeout=min(_DRAIN_TIMEOUT, remaining)
+                )
+            except (TimeoutError, Exception):
+                break
+            if not chunk:
+                break
+            yield index, chunk
 
 
 def _bounded(text: str) -> str:
@@ -606,15 +631,9 @@ class BashSession:
                     yield item
 
         # Greedy-drain remaining pipe data
-        for stream, name in [(proc.stdout, "stdout"), (proc.stderr, "stderr")]:
-            while True:
-                try:
-                    chunk = await asyncio.wait_for(stream.read(4096), timeout=_DRAIN_TIMEOUT)
-                    if not chunk:
-                        break
-                    yield (name, chunk.decode("utf-8", errors="replace"))
-                except (TimeoutError, Exception):
-                    break
+        names = ("stdout", "stderr")
+        async for index, chunk in _drain_remaining([proc.stdout, proc.stderr], 4096):
+            yield (names[index], chunk.decode("utf-8", errors="replace"))
 
         # Parse exit code
         exit_code = -1 if not ctrl_lines else 0
@@ -724,15 +743,9 @@ class BashSession:
                 pass
 
         # Now greedy-drain remaining output (sole reader per stream, safe).
-        for stream, buf in [(proc.stdout, stdout_buf), (proc.stderr, stderr_buf)]:
-            while True:
-                try:
-                    chunk = await asyncio.wait_for(stream.read(65536), timeout=_DRAIN_TIMEOUT)
-                    if not chunk:
-                        break
-                    buf.append(chunk)
-                except (TimeoutError, Exception):
-                    break
+        bufs = (stdout_buf, stderr_buf)
+        async for index, chunk in _drain_remaining([proc.stdout, proc.stderr], 65536):
+            bufs[index].append(chunk)
 
         stdout = b"".join(stdout_buf).decode("utf-8", errors="replace")
         stderr = b"".join(stderr_buf).decode("utf-8", errors="replace")
@@ -931,13 +944,8 @@ class BashSession:
             await asyncio.gather(*readers, return_exceptions=True)
         if self._process is proc:
             # What is left of its output (now the sole reader of each stream).
-            for stream in (proc.stdout, proc.stderr):
-                while True:
-                    try:
-                        if not await asyncio.wait_for(stream.read(65536), _DRAIN_TIMEOUT):
-                            break
-                    except (TimeoutError, Exception):
-                        break
+            async for _ in _drain_remaining([proc.stdout, proc.stderr], 65536):
+                pass
 
     def _sentinel_done(self, sentinel: str) -> None:
         """``sentinel`` is no longer outstanding: it was read, or bash is gone."""
