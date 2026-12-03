@@ -8,7 +8,7 @@ import pytest
 from typing_extensions import deprecated
 
 from nooa import Agent, Skill
-from nooa.agentdoc import doc, spec
+from nooa.agentdoc import doc, hidden, spec
 from nooa.agentdoc.core import methods
 from nooa.agentdoc.visibility import filter_module_globals, is_hidden_method
 from nooa.unifiedllm import FakeLLMClient
@@ -105,6 +105,63 @@ def test_current_override_of_deprecated_method_is_visible():
     assert "old_sync(" in doc(CurrentTools)
 
 
+@pytest.mark.parametrize("hidden_first", [False, True])
+def test_hidden_override_respects_python_mro(hidden_first):
+    class Visible:
+        def action(self) -> str:
+            return "visible"
+
+    class Hidden:
+        @hidden
+        def action(self) -> str:
+            return "hidden"
+
+    bases = (Hidden, Visible) if hidden_first else (Visible, Hidden)
+    tools = type("Tools", bases, {})
+    assert tools().action() == ("hidden" if hidden_first else "visible")
+    for obj in (tools, tools()):
+        assert ("action(" in doc(obj)) is not hidden_first
+
+
+def test_hidden_override_can_be_explicitly_shown_again():
+    class Parent:
+        def action(self) -> str:
+            return "parent"
+
+        def inherited(self) -> str:
+            return "inherited"
+
+    class Child(Parent):
+        @hidden
+        def action(self) -> str:
+            return "child"
+
+    assert "action(" not in doc(Child)
+    assert "inherited(" in doc(Child)
+    spec(Child.action, hidden=False)
+    for obj in (Child, Child()):
+        assert "action(" in doc(obj)
+        assert "inherited(" in doc(obj)
+    assert Child().action() == "child"
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_class_metadata_can_show_hidden_method(inherited):
+    class Parent:
+        @hidden
+        def action(self) -> str:
+            return "parent"
+
+    class Child(Parent):
+        pass
+
+    tools = Child if inherited else Parent
+    spec(tools, "action", hidden=False)
+    for obj in (tools, tools()):
+        assert "action(" in doc(obj)
+    assert tools().action() == "parent"
+
+
 def test_deprecated_module_functions_filtered_without_changing_module():
     module = types.ModuleType("legacy_tools")
     exec(
@@ -138,6 +195,9 @@ def test_pep702_metadata_on_either_side_of_descriptor(descriptor, outer):
     wrapped = marker(descriptor(old)) if outer else descriptor(marker(old))
     tools = type("Tools", (), {"old": wrapped})
     assert is_hidden_method(wrapped)
+    assert "old(" not in doc(tools)
+    assert "old(" not in doc(tools())
+    spec(tools, "old", hidden=False)
     assert "old(" not in doc(tools)
     assert "old(" not in doc(tools())
     assert tools.old() == "old"

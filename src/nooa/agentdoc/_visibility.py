@@ -89,6 +89,24 @@ def _is_dunder(name: str) -> bool:
     return name.startswith("__") and name.endswith("__")
 
 
+def _is_deprecated_callable(func: Any) -> bool:
+    """Inspect deprecation separately so explicit visibility can override @hidden."""
+    if isinstance(getattr(func, "__deprecated__", None), str):
+        return True
+    docstring = getattr(func, "__doc__", None)
+    if isinstance(docstring, str) and re.search(
+        r"^\s*\.\. deprecated::(?:\s|$)", docstring, re.MULTILINE
+    ):
+        return True
+    if isinstance(func, property) and func.fget is not None:
+        return _is_deprecated_callable(func.fget)
+    if isinstance(func, functools.cached_property):
+        return _is_deprecated_callable(func.func)
+    if isinstance(func, (classmethod, staticmethod)):
+        return _is_deprecated_callable(func.__func__)
+    return False
+
+
 def is_hidden_method(func: Any) -> bool:
     """Check if a callable is explicitly hidden or deprecated.
 
@@ -99,12 +117,7 @@ def is_hidden_method(func: Any) -> bool:
     """
     if getattr(func, "_agentdoc_hidden", False) is True:
         return True
-    if isinstance(getattr(func, "__deprecated__", None), str):
-        return True
-    docstring = getattr(func, "__doc__", None)
-    if isinstance(docstring, str) and re.search(
-        r"^\s*\.\. deprecated::(?:\s|$)", docstring, re.MULTILINE
-    ):
+    if _is_deprecated_callable(func):
         return True
     # @property @hidden: hidden marker lives on fget, not the property object
     if isinstance(func, property) and func.fget is not None:
