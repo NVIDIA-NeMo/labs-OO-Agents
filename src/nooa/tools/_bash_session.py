@@ -511,14 +511,6 @@ class BashSession:
                 exit_code = int(ctrl_lines[0].strip())
             except (ValueError, IndexError):
                 pass
-            if len(ctrl_lines) >= 2:
-                candidate = ctrl_lines[1].strip()
-                if candidate.startswith("/"):
-                    self._cwd = Path(candidate)
-            if not timed_out:
-                self._background_pids = frozenset(
-                    int(line) for line in ctrl_lines[2:] if line.strip().isdigit()
-                )
 
         if bounded:
             stdout, stderr = _bounded(stdout), _bounded(stderr)
@@ -653,14 +645,6 @@ class BashSession:
                 exit_code = int(ctrl_lines[0].strip())
             except (ValueError, IndexError):
                 pass
-            if len(ctrl_lines) >= 2:
-                candidate = ctrl_lines[1].strip()
-                if candidate.startswith("/"):
-                    self._cwd = Path(candidate)
-            if not timed_out:
-                self._background_pids = frozenset(
-                    int(line) for line in ctrl_lines[2:] if line.strip().isdigit()
-                )
 
         if timed_out:
             exit_code = 124
@@ -781,7 +765,14 @@ class BashSession:
                 break  # EOF — bash died
             line = raw.decode("utf-8", errors="replace").rstrip("\n")
             if sentinel in line:
+                # The whole record, also the lines a cancelled call read before recovery.
+                record = (
+                    lines if sentinel != self._outstanding_sentinel else self._outstanding_record
+                )
                 self._sentinel_done(sentinel)
+                # Now, before any await: a cancel in the output drain after this must not lose
+                # the background jobs, or a later timeout kills them.
+                self._apply_control_record(record)
                 break
             lines.append(line)
             if sentinel == self._outstanding_sentinel:
@@ -963,30 +954,33 @@ class BashSession:
         try:
             # Returns at once if the command has finished; else it times out and stops the
             # command as a timeout does, and resets the session if that fails.
-            _, timed_out = await self._read_control_until(sentinel, _DRAIN_TIMEOUT)
+            # If it finished, its cwd and background jobs are recorded as for any command.
+            await self._read_control_until(sentinel, _DRAIN_TIMEOUT)
         finally:
             for task in readers:
                 task.cancel()
             await asyncio.gather(*readers, return_exceptions=True)
-        # It finished: take its cwd and background jobs as a finished command's, so a timeout of
-        # the next command spares jobs it started. From the whole record, including the lines
-        # the cancelled call read before its cancel.
-        ctrl_lines = self._outstanding_record
-        if (
-            not timed_out
-            and len(ctrl_lines) >= 2
-            and ctrl_lines[0].strip().lstrip("-").isdigit()
-            and ctrl_lines[1].strip().startswith("/")
-        ):
-            self._cwd = Path(ctrl_lines[1].strip())
-            self._background_pids = frozenset(
-                int(line) for line in ctrl_lines[2:] if line.strip().isdigit()
-            )
         if self._process is proc:
             # What is left of its output (now the sole reader of each stream).
             async for _ in _drain_remaining([proc.stdout, proc.stderr], 65536):
                 pass
         self._recovering = False
+
+    def _apply_control_record(self, record: list[str]) -> None:
+        """Take the cwd and background jobs from a finished command's control record.
+
+        Only from a whole record (exit code, cwd, then ``jobs -p``): a timeout of a later
+        command spares the jobs named here.
+        """
+        if (
+            len(record) >= 2
+            and record[0].strip().lstrip("-").isdigit()
+            and record[1].strip().startswith("/")
+        ):
+            self._cwd = Path(record[1].strip())
+            self._background_pids = frozenset(
+                int(line) for line in record[2:] if line.strip().isdigit()
+            )
 
     def _sentinel_done(self, sentinel: str) -> None:
         """``sentinel`` is no longer outstanding: it was read, or bash is gone."""

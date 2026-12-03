@@ -18,6 +18,9 @@ to follow semantic versioning.
 - A background job that writes output without pause no longer stalls every
   later `BashSession` command: the read of a command's remaining output stops
   after 0.5 s per stream.
+- A `BashSession` call cancelled while it reads a finished command's last
+  output still records the background jobs that command started, so a later
+  command's timeout no longer kills them.
 - `BashSession`'s `[BASH_DEATH]` log and its shell-death telemetry give the
   last command's length instead of its text, which may carry credentials.
 - nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with

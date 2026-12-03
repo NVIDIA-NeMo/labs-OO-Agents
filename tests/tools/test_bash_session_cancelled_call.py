@@ -185,6 +185,36 @@ async def test_a_record_the_cancelled_call_began_reading_still_names_the_jobs(tm
         await s.close()
 
 
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_a_job_started_by_a_call_cancelled_in_its_output_drain_survives_a_timeout(
+    tmp_path, reap, streamed
+):
+    """The command has answered, but the call is cancelled reading the job's output after it."""
+    s = BashSession(cwd=tmp_path)
+    pid_file = tmp_path / "server.pid"
+    # A job that logs nonstop keeps the drain after the sentinel busy for its whole budget.
+    command = f"(while :; do echo 'GET / 200'; sleep 0.01; done) & echo $! > {pid_file}"
+
+    async def call() -> None:
+        if streamed:
+            async for _ in s.run_stream(command, timeout=60):
+                pass
+        else:
+            await s.run(command, timeout=60)
+
+    try:
+        await s.run("true")
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(call(), timeout=0.2)
+        job = int(pid_file.read_text())
+        reap.append(job)
+        _, _, code = await s.run("sleep 30", timeout=0.5)
+        assert code == 124
+        assert _alive(job)  # before: not yet a known job, so the timeout killed it
+    finally:
+        await s.close()
+
+
 async def test_a_cancelled_recovery_is_taken_up_by_the_next_call(tmp_path, reap, monkeypatch):
     """The call that stops the abandoned command can be cancelled too, and leaks nothing."""
     monkeypatch.setattr(bash_session, "_SIGTERM_GRACE", 1.0)
