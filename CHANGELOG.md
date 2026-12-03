@@ -16,8 +16,8 @@ to follow semantic versioning.
   `BenchmarkPolicyViolation`); an optional one logs a warning. Granted servers
   connect with their headers only, without OAuth.
 - `AtomHarness` trusts its workspace while it runs (`trust_workspace=True` by
-  default; under a benchmark policy only when passed, and the policy receipt
-  records it and the granted server names under `inputs`; the home folder and
+  default, also under a benchmark policy, whose receipt records it and the
+  granted server names under `inputs`; the home folder and
   filesystem roots are never trusted): the benchmark chose the folder, so the skills and settings it put
   there load as in a trusted folder. The trust is in memory, scoped to the
   rollout's context (its agents are built and its session loops run with it;

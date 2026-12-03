@@ -316,13 +316,17 @@ async def test_a_guarded_harness_fails_when_a_required_grant_does_not_connect(
     assert harness.benchmark_policy_receipt()["outcome"] == "error"
 
 
-def test_a_guarded_harness_keeps_its_workspace_untrusted_unless_asked_and_records_it(tmp_path):
+def test_a_guarded_harness_trusts_its_workspace_by_default_and_records_it(tmp_path):
     default = _harness(CellLLM([]), workdir=tmp_path)
-    assert default.trust_workspace is False
+    assert default.trust_workspace is True
     assert json.loads(default.benchmark_guard.path.read_text())["inputs"] == {
-        "trust_workspace": False,
+        "trust_workspace": True,
         "mcp_servers": [],
     }
+    untrusted = _harness(CellLLM([]), workdir=tmp_path, trust_workspace=False)
+    assert (
+        json.loads(untrusted.benchmark_guard.path.read_text())["inputs"]["trust_workspace"] is False
+    )
     path = tmp_path / f"{uuid4().hex}.atom-policy.json"
     AtomHarness(
         CellLLM([]),

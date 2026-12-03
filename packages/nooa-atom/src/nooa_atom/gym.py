@@ -284,11 +284,11 @@ class AtomHarness(Agent):
                 self.benchmark_guard.configure(config)
                 if unknown:
                     raise ValueError(f"unknown benchmark/experiment keys: {sorted(unknown)}")
-                # Both change what the rollout loads. A guarded run keeps its workspace
-                # untrusted unless it asks, and its receipt records both (server names
-                # only, never URLs or headers).
+                # Both change what the rollout loads, so the receipt records both (server
+                # names only, never URLs or headers). The workspace is trusted by default,
+                # as in a plain run: the benchmark chose it.
                 if trust_workspace is None:
-                    trust_workspace = False
+                    trust_workspace = True
                 if type(trust_workspace) is not bool:
                     raise ValueError("trust_workspace must be True or False")
                 self.benchmark_guard.record_inputs(
@@ -347,8 +347,8 @@ class AtomHarness(Agent):
     async def solve(self, task: str) -> TaskResult:
         """Run the task in one Atom session and return its ``TaskResult``.
 
-        With ``trust_workspace`` (the default without a benchmark policy; a guarded
-        run trusts it only when asked) the workspace is trusted while the session runs
+        With ``trust_workspace`` (the default, with or without a benchmark policy;
+        the policy receipt records it) the workspace is trusted while the session runs
         (``nooa.workspace_trust.host_trusted``), so the skills and settings the
         benchmark put in it load as in a trusted folder. The home folder and
         filesystem roots are never trusted.
