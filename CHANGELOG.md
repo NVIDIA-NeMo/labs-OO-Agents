@@ -6,6 +6,110 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
+  `render_output`'s line (`[... N bytes omitted; full output not kept] Read
+  the file for the rest.`) instead of `[... truncated ...]`; the line is not
+  counted against `AtomLimits.instructions_file_chars`, only the total.
+- New config fields with today's values as defaults:
+  `TruncationConfig.trace_code_preview_chars` (10,000: each string of a
+  `code_execution` trace span's code preview) and nooa-atom's
+  `AtomLimits.deadline_command_chars` (80: the command quoted in a cell
+  deadline's note). Both are read with `nooa.config.effective(...)`.
+- `TextStream.close(delete=True)` (and `SharedTextStream.close`) deletes the
+  overflow file even when the text is cut, for a stream whose path no reader
+  was given. nooa-atom's `Shell` uses it for a stream a background process
+  still writes after a result that named no file, so no unnamed file takes a
+  slot in the shared 20-file folder.
+- **Breaking:** `TemplateStrategy` takes no `placeholder_chars` argument: a
+  template inserts each placeholder whole (`expand_variables(...,
+  placeholder_chars=None)`). An agent method's docstring is still expanded
+  under `TruncationConfig.placeholder_chars` before the template runs; the
+  built-in strategy templates bound what they insert (Predict's validation
+  errors are cut to `event_format.max_string`).
+- Method-level config overrides belong to the agent whose generated call set
+  them. A child agent read or run inside that call uses its own config instead
+  of inheriting the parent's `@strategy(truncation=...)` or `configs=[...]`
+  overrides; `effective(ConfigType, child)` follows the same rule.
+
+- `truncating_pformat(value, max_chars=N)` captures a non-string value within
+  an `N`-char budget, so its memory and time follow the output, not the
+  input (capture's own work; the time and memory of a value's custom
+  `__repr__`, which this model-facing preview may call, and of a registered
+  shape's accessors are not bounded, only what is kept of their result; see
+  `docs/snapshot-model.md`): the result is a bounded snapshot preview (`list(len=100000,
+  [:27]=[...], [-k:]=[...])`), cut again to `N` chars (head and tail around
+  `[... N chars omitted; full output not kept]`) only if its rendering is
+  still longer. Without `max_chars` it is `pformat`, unchanged.
+- Trace span `input.value` / `output.value` are `nooa.snapshot` previews:
+  `render_trace(capture(value))` JSON (a standalone value is at most 50,000
+  chars, always `application/json`), with `nooa.{input,output}.preview.*` attributes saying
+  what was cut. A call's `{"args", "kwargs"}` and a code execution's
+  `{"stdout", "stderr", "returned_value"}` bound each field on its own (50,000
+  chars and 2,000 nodes each, as each field had its own cap before), so a
+  full stdout or a large positional argument leaves `stderr` and `kwargs`
+  whole. Values are read without running their code, so an unknown type
+  shows as `"<opaque: Type>"` instead of its repr. ACP and CLI activity cards
+  cut output with `render_output`'s line instead of `<truncated-output>`.
+- **Behaviour change:** a docstring placeholder `{expr}` (method docstrings,
+  Task prompts, the class-docstring system prompt) with no conversion and no
+  format spec inserts a non-string value in its bounded snapshot notation
+  (`render_python`, under the agent's `prefill_format` limits, read without
+  running the value's code) instead of `str(value)`. A string, number, `None`,
+  bool, or small list, tuple or dict reads as before, but
+  `{self.workdir}` with `Path("/w/r")` now gives `PosixPath('/w/r')` (was
+  `/w/r`), a `Decimal("1.50")` gives `Decimal('1.50')` (was `1.50`), a
+  `date(2026, 11, 30)` gives `datetime.date(2026, 11, 30)` (was `2026-11-30`),
+  an exception gives `ValueError('bad')` (was `bad`), and a 40-item list is
+  elided (`list(len=40, [:13]=[...], [-12:]=[...])`). To keep the `str()` text,
+  write `{expr!s}` or `{str(expr)}` (`/w/r`, `1.50`, `2026-11-30`, `bad`);
+  `{expr!r}` gives `repr()`, and a format spec (`{self.price:.1f}` gives `1.5`) is
+  applied as before. Every placeholder's text is then cut to
+  `TruncationConfig.placeholder_chars` (50,000; `None`: whole). See
+  `nooa.runtime.placeholders`.
+- `nooa.agentdoc.TruncatingStringIO` and `FileBackedTruncatingStringIO` (and
+  their `nooa.runtime` re-exports) are removed: use `nooa.snapshot.TextStream`
+  and `render_output`. `LineSplitter` and `bounded_lines` move from
+  `nooa.agentdoc` to `nooa_atom.agent.lines`.
+
+- The output the model reads goes through `nooa.snapshot` (limits unchanged;
+  only the cut markers change, to `render_output`'s one line): `Shell`
+  results (`[... N bytes omitted; full output: PATH]`), `ShellProgress`
+  merges (`[... N bytes omitted; full output not kept]` instead of
+  `[... progress omitted ...]`), cell stdout/stderr
+  (a `nooa.snapshot.SharedTextStream` per stream: `[... N chars omitted; ...]`
+  instead of the `<truncated-output>` envelope; Atom writes them to the
+  session's folder), job output tails and the core bash tool. Prefill string
+  cuts render through `render_python` (same text). Cell errors (and the
+  sandbox's error messages), pyp's stderr and `truncating_pformat(max_chars=)`
+  keep their head and tail around `[... N chars omitted; full output not
+  kept]` instead of `<truncated-output>`; past the sandbox's transport ceiling an
+  error keeps its head before that line instead of ending in `...<truncated>`.
+  A job line longer than 8,000 characters (run progress, `tail`, the done
+  update's tail) is its head, then `[... N chars omitted; full output not
+  kept]` on its own line, instead of `[... N chars of this line omitted]`;
+  a job's done-update tail is the last 20,000 characters of that line-framed
+  output.
+- Two `Shell` result changes besides the markers: (a) the first 256 KiB and
+  last 768 KiB of a stream are kept in memory whatever `max_output` is, so
+  with a small `max_output` (say 1,000) an output up to 1 MiB comes back
+  whole, and a longer one keeps its head and tail (before, the head came from
+  the `max_output`-byte file: a 900,000-byte output came back as 787,582
+  bytes); (b) the cut is UTF-8-safe: the head ends on a code point boundary,
+  so no replacement character appears there (the omitted count then includes
+  the trimmed bytes: 151,425 instead of 151,424 bytes for 400,000 `漢`).
+- Output files are bounded per agent and live in a new standalone package,
+  `nooa.overflow` (`OverflowDir`, `OverflowWriter`; see `docs/overflow.md`): in
+  an Atom session one `OverflowDir` (20 files of up to 64 MiB, newest kept)
+  holds every output file of that agent: its `Shell`s' direct runs, the
+  commands inside its launched jobs and its cell output, each file capped at
+  its `Shell`'s `max_output`. Its files last until the session closes (closing
+  a `Shell` or pruning a job no longer removes them); an evicted path raises
+  `FileNotFoundError`. A `Shell` used outside an agent keeps one private
+  folder for its direct runs and its launched commands, removed when the
+  `Shell` closes (before, every command in a job had its own folder, so the
+  20-file cap never bound). Files are never deleted by garbage collection: a
+  `Shell` dropped unclosed keeps its files until interpreter exit.
+
 - `import nooa` no longer redirects faulthandler: when the host already enabled
   it (e.g. to a log file), `install_debug_handler()` leaves it alone, so a
   crash dump still goes to the host's file.

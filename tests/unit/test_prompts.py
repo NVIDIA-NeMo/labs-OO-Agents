@@ -461,3 +461,40 @@ class TestPrintPromptRuntime:
     def test_prompt_data_exported_from_nooa(self):
         """PromptData is importable from the top-level nooa namespace."""
         assert nooa.PromptData is PromptData
+
+
+# ---------------------------------------------------------------------------
+# Method-level limits (review of #580, N4)
+# ---------------------------------------------------------------------------
+
+
+class _MethodLimitAgent(Agent, llm=_LLM):
+    big: str = "A" * 2_500 + "B" * 2_500
+
+    @strategy(CodeActStrategy(), truncation=TruncationConfig(placeholder_chars=100))
+    async def summarize(self) -> str:
+        """Summarize {self.big}"""
+        ...
+
+
+async def test_build_prompt_data_applies_the_method_truncation_to_placeholders():
+    """The preview cuts {self.big} to the method's placeholder_chars, as the real call does."""
+    agent = _MethodLimitAgent()
+    data = await build_prompt_data(agent.summarize)
+    assert "A" * 50 + "\n[... 4,900 chars omitted; full output not kept]\n" + "B" * 50 in (
+        data.task_prompt
+    )
+    assert "A" * 51 not in data.task_prompt
+
+
+async def test_build_prompt_data_resets_the_config_context():
+    from nooa.config.effective import (
+        _current_config_owner_var,
+        _current_configs_var,
+        _current_truncation_config_var,
+    )
+
+    await build_prompt_data(_MethodLimitAgent().summarize)
+    assert _current_truncation_config_var.get() is None
+    assert _current_configs_var.get() is None
+    assert _current_config_owner_var.get() is None
