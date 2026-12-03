@@ -14,13 +14,14 @@ import base64
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 
 import pytest
 from starlette.testclient import TestClient
 
+from nooa.events import ExecutionResult
 from nooa.runtime.media_capture import media_to_content_block
-from nooa.tracing._hooks_impl import OpenInferenceHooks
+from nooa.snapshot import render_trace
+from nooa.tracing._hooks_impl import _code_result_snapshot
 from nooa.tracing._journal_builder import _encode_image
 from nooa.tracing._media_parts import describe_media_block, media_block_hash, media_summary
 from nooa.viewer import main as main_module
@@ -216,16 +217,20 @@ def test_remote_conditional_request_still_needs_auth(client, monkeypatch):
         assert remote.get(url, headers={"If-None-Match": etag}).status_code == 304
 
 
+def _code_output_json(result: ExecutionResult) -> dict:
+    """The ``output.value`` JSON a code_execution span records for ``result``."""
+    snapshot, bound = _code_result_snapshot(result)
+    text, _ = render_trace(snapshot, direction="output", max_chars=bound)
+    return json.loads(text)
+
+
 def test_code_execution_output_lists_media_refs_without_payload():
-    result = SimpleNamespace(
-        stdout="[shown: x]", stderr="", returned_value=None, images=[PNG_BLOCK]
-    )
-    data = json.loads(OpenInferenceHooks._safe_serialize_execution_result(result))
+    result = ExecutionResult(stdout="[shown: x]", returned_value=None, images=[PNG_BLOCK])
+    data = _code_output_json(result)
     assert data["media"] == [media_summary(PNG_BLOCK)]
     assert data["media"][0]["hash"] == media_block_hash(PNG_BLOCK)
     assert "base64" not in json.dumps(data["media"])
-    no_media = SimpleNamespace(stdout="", stderr="", returned_value=None, images=[])
-    assert "media" not in json.loads(OpenInferenceHooks._safe_serialize_execution_result(no_media))
+    assert "media" not in _code_output_json(ExecutionResult(returned_value=None, images=[]))
 
 
 def test_code_execution_media_refs_beyond_cap_are_counted():
@@ -233,11 +238,9 @@ def test_code_execution_media_refs_beyond_cap_are_counted():
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{i:04d}AAAA"}}
         for i in range(65)
     ]
-    result = SimpleNamespace(stdout="", stderr="", returned_value=None, images=blocks)
-    data = json.loads(OpenInferenceHooks._safe_serialize_execution_result(result))
+    data = _code_output_json(ExecutionResult(returned_value=None, images=blocks))
     assert len(data["media"]) == 64
     assert data["media"][-1]["hash"] == media_block_hash(blocks[63])
     assert data["media_omitted"] == 1
-    at_cap = SimpleNamespace(stdout="", stderr="", returned_value=None, images=blocks[:64])
-    data = json.loads(OpenInferenceHooks._safe_serialize_execution_result(at_cap))
+    data = _code_output_json(ExecutionResult(returned_value=None, images=blocks[:64]))
     assert len(data["media"]) == 64 and "media_omitted" not in data
