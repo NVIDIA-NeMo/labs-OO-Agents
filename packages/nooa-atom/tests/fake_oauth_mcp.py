@@ -230,6 +230,8 @@ class FakeHeaderMCPServer(FakeOAuthServer):
         super().__init__()
         self.header = header.lower()
         self.value = value
+        # The status of a refused request (a test sets 401 for an expired token).
+        self.status = 403
         self.seen: list[str | None] = []
 
     def _app(self):
@@ -248,7 +250,7 @@ class FakeHeaderMCPServer(FakeOAuthServer):
                 given = dict(scope["headers"]).get(server.header.encode())
                 server.seen.append(given.decode() if given is not None else None)
                 if given is None or given.decode() != server.value:
-                    await Response(status_code=403)(scope, receive, send)
+                    await Response(status_code=server.status)(scope, receive, send)
                     return
             await app(scope, receive, send)
 

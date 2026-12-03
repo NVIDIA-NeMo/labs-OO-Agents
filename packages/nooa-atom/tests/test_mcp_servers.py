@@ -429,3 +429,41 @@ async def test_the_ignored_saved_definition_is_reported_once(servers, monkeypatc
         servers.refresh_settings()
         await servers.connect(["granted"])
     assert caplog.text.count("Ignoring the saved definition") == 1
+
+
+async def test_a_granted_tool_never_tries_oauth_on_a_later_401(servers, monkeypatch):
+    """A host grant authenticates with its headers only, for the tool's whole lifetime."""
+    from fake_oauth_mcp import FakeHeaderMCPServer
+
+    from nooa.mcp.tool import MCPTool
+
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    refreshes = []
+
+    async def refresh(self):
+        refreshes.append(self)
+        return True
+
+    monkeypatch.setattr(MCPTool, "_refresh_access_token", refresh)
+    server = FakeHeaderMCPServer(value="granted-key").start()
+    try:
+        servers.register("granted", url=server.url, headers={"X-Api-Key": "granted-key"})
+        servers._trust("granted")
+        await servers.connect(["granted"])
+        tool = servers.tool("granted")
+        server.value, server.status = "rotated", 401  # the header no longer works
+        with pytest.raises(RuntimeError, match="401"):
+            await tool._call_tool("echo", {"text": "hi"})
+    finally:
+        server.stop()
+    assert refreshes == []
+    tokens = servers._token_path
+    assert not (tokens.exists() and tokens.read_text().strip())
