@@ -17,9 +17,13 @@ to follow semantic versioning.
   connect with their headers only, without OAuth.
 - `AtomHarness` trusts its workspace while it runs (`trust_workspace=True` by
   default): the benchmark chose the folder, so the skills and settings it put
-  there load as in a trusted folder. The trust is in memory for this process
-  only, through the new `nooa.workspace_trust.host_trusted(folder)` context
-  manager; nothing is written to the user's settings.
+  there load as in a trusted folder. The trust is in memory, scoped to the
+  rollout's context (its agents are built and its session loops run with it;
+  a concurrent session in the same process does not see it), through the new
+  `nooa.workspace_trust.host_trusted(folder)` context manager and
+  `adopt_host_trust`; nothing is written to the user's settings. A grant whose
+  name the workspace already configures is refused, and granted servers never
+  fall back to a cached OAuth token on a 401.
 - nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
   `render_output`'s line (`[... N bytes omitted; full output not kept] Read
   the file for the rest.`) instead of `[... truncated ...]`; the line is not

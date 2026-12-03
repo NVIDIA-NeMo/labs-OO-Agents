@@ -26,10 +26,9 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
-import threading
-from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -120,39 +119,45 @@ def trusted_folders() -> list[Path]:
     return folders
 
 
-# Folders a host trusts for this process only (``host_trusted``): never saved.
-_HOST_TRUSTED: Counter[Path] = Counter()
-_HOST_TRUSTED_LOCK = threading.Lock()
+# Folders a host trusts for the current context (``host_trusted``): never saved.
+_HOST_TRUSTED: ContextVar[frozenset[Path]] = ContextVar("nooa_host_trusted", default=frozenset())
 
 
 @contextmanager
 def host_trusted(folder: str | Path) -> Iterator[Path]:
-    """Trust ``folder`` (resolved) and the folders below it in this process while the block runs.
+    """Trust ``folder`` (resolved) and the folders below it in this context while the block runs.
 
     For hosts that choose the folder themselves rather than opening one a person
     picked: the NeMo Gym harness runs Atom in the task workspace the benchmark
     set up, so that workspace's skills and settings are part of the task.
-    Nothing is written to any settings file. Nesting and concurrent blocks for
-    the same folder are counted; the trust ends when the last one exits.
+    Nothing is written to any settings file. The trust lives in a context
+    variable, so a concurrent session in the same process that did not ask for
+    it does not see it. Code that starts in a fresh context (an Atom session
+    loop) carries it over with ``adopt_host_trust(host_trusted_folders())``.
     """
     target = _resolve(folder)
-    with _HOST_TRUSTED_LOCK:
-        _HOST_TRUSTED[target] += 1
+    token = _HOST_TRUSTED.set(_HOST_TRUSTED.get() | {target})
     try:
         yield target
     finally:
-        with _HOST_TRUSTED_LOCK:
-            _HOST_TRUSTED[target] -= 1
-            if _HOST_TRUSTED[target] <= 0:
-                del _HOST_TRUSTED[target]
+        _HOST_TRUSTED.reset(token)
+
+
+def host_trusted_folders() -> frozenset[Path]:
+    """The folders ``host_trusted`` trusts in the current context."""
+    return _HOST_TRUSTED.get()
+
+
+def adopt_host_trust(folders: frozenset[Path]) -> None:
+    """Trust ``folders`` in the current context, for a context that started fresh (a session loop)."""
+    if folders:
+        _HOST_TRUSTED.set(_HOST_TRUSTED.get() | frozenset(folders))
 
 
 def is_trusted(folder: str | Path) -> bool:
     """Whether ``folder`` (resolved) or one of its parents is a trusted folder."""
     target = _resolve(folder)
-    with _HOST_TRUSTED_LOCK:
-        host = list(_HOST_TRUSTED)
-    if any(_under(target, item) for item in host):
+    if any(_under(target, item) for item in _HOST_TRUSTED.get()):
         return True
     return any(_under(target, item) for item in trusted_folders())
 

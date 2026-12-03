@@ -33,7 +33,7 @@ from nooa.agentdoc import hidden
 from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
-from nooa.workspace_trust import host_trusted
+from nooa.workspace_trust import adopt_host_trust, host_trusted, host_trusted_folders
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViolation
 from nooa_atom.session.loader import ATOM_AGENT
@@ -125,13 +125,19 @@ async def _connect_mcp_grants(
     if servers is None:
         raise MCPGrantError("the Atom session has no MCP servers to connect granted servers to")
     for name, (definition, required) in grants.items():
+        registered = False
         try:
+            # A name the workspace already configures (or a server already connected)
+            # is not the grant: refuse it rather than shadow or disconnect that server.
+            if name in servers.discovered() or name in servers.connected():
+                raise MCPGrantError(f"the name {name!r} is already used by a configured MCP server")
             servers.register(
                 name,
                 url=definition["url"],
                 headers=definition.get("headers"),
                 transport=definition["transport"],
             )
+            registered = True
             servers._trust(name)
             connected = await servers.connect([name], activate=True)
             if name not in connected and name not in servers.connected():
@@ -139,8 +145,13 @@ async def _connect_mcp_grants(
         except Exception as exc:
             # MCPServers' own messages for connection failures are redacted; anything
             # else is reduced to its type so a header value cannot leak.
-            reason = servers.error(name) or type(exc).__name__
-            await servers.disconnect([name])
+            reason = (
+                str(exc)
+                if isinstance(exc, MCPGrantError)
+                else servers.error(name) or type(exc).__name__
+            )
+            if registered:
+                await servers.disconnect([name])
             if required:
                 raise MCPGrantError(
                     f"required MCP server {name!r} granted to this rollout did not connect: {reason}"
@@ -150,6 +161,21 @@ async def _connect_mcp_grants(
                 name,
                 reason,
             )
+
+
+def _with_host_trust(factory: Any, folders: frozenset[Path]) -> Any:
+    """``factory`` that first adopts the harness's workspace trust.
+
+    The registry builds each agent in a fresh ``contextvars.Context``, so the
+    trust ``solve`` holds would not reach the skills and settings the agent
+    loads while it is built.
+    """
+
+    def build(*args: Any, **kwargs: Any) -> Any:
+        adopt_host_trust(folders)
+        return factory(*args, **kwargs)
+
+    return build
 
 
 async def _trace_root_under_harness(session: Any) -> None:
@@ -300,6 +326,8 @@ class AtomHarness(Agent):
             guard.refuse("harness_episode_reused")
         self._used = True
         outer_hooks = get_hooks()
+        # Each session loop starts in a fresh Context: carry the workspace trust into it.
+        outer_trust = host_trusted_folders()
 
         class HookedRegistry(SessionRegistry):
             def _publish(self, session, reservation):
@@ -321,6 +349,7 @@ class AtomHarness(Agent):
                     # Preserve the outer _ToolHooks invocation/header correlation.
                     def ready():
                         set_hooks(compose_hooks(get_hooks(), outer_hooks, guard))
+                        adopt_host_trust(outer_trust)
                         guard.ready(session)
 
                     session.add_loop_context_hook(ready)
@@ -335,7 +364,7 @@ class AtomHarness(Agent):
 
         registry = HookedRegistry(
             SessionStore(sessions_root(self.workspace, self.sessions_dir)),
-            agent_factory=create_session_agent,
+            agent_factory=_with_host_trust(create_session_agent, outer_trust),
             llm_factory=refuse_alias,
         )
         outcome, error = None, None
@@ -406,15 +435,20 @@ class AtomHarness(Agent):
             raise RuntimeError("an AtomHarness runs one episode; construct another")
         self._used = True
         outer_hooks = get_hooks()
+        # Each session loop starts in a fresh Context: carry the workspace trust into it.
+        outer_trust = host_trusted_folders()
 
         class HookedRegistry(SessionRegistry):
             async def _build(self, options, handle, *, restore=False):
                 session = await super()._build(options, handle, restore=restore)
+
                 # Atom starts each session loop in a fresh Context; carry the
                 # harness hooks (tool records, invocation ids) into it.
-                session.add_loop_context_hook(
-                    lambda: set_hooks(compose_hooks(get_hooks(), outer_hooks))
-                )
+                def ready():
+                    set_hooks(compose_hooks(get_hooks(), outer_hooks))
+                    adopt_host_trust(outer_trust)
+
+                session.add_loop_context_hook(ready)
                 return session
 
         def refuse_alias(alias: str | None, workspace: Path) -> Any:
@@ -422,7 +456,7 @@ class AtomHarness(Agent):
 
         registry = HookedRegistry(
             SessionStore(sessions_root(self.workspace, self.sessions_dir)),
-            agent_factory=create_session_agent,
+            agent_factory=_with_host_trust(create_session_agent, outer_trust),
             llm_factory=refuse_alias,
         )
         try:

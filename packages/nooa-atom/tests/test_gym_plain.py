@@ -375,3 +375,18 @@ async def test_the_harness_trusts_its_workspace_only_while_it_runs(
     # Trust ends with the rollout and nothing was saved for the user.
     assert not is_trusted(workdir)
     assert not (tmp_path / "user" / "settings.yaml").exists()
+
+
+async def test_a_grant_named_like_a_configured_server_is_refused_and_leaves_it_alone(
+    tmp_path, granted
+):
+    workdir = tmp_path / "work"
+    (workdir / ".nooa").mkdir(parents=True)
+    (workdir / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"tools": {"url": "https://configured.example.com/mcp"}}})
+    )
+    llm = CellLLM([cell(_done("unreachable"))])
+    harness = AtomHarness(llm, workdir=workdir, mcp_servers=_grant(granted))
+    with pytest.raises(MCPGrantError, match="already used by a configured MCP server"):
+        await harness.solve("use the granted server")
+    assert granted.seen == []  # the grant never connected under the configured name

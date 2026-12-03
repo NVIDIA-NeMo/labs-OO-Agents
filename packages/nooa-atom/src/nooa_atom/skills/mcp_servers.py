@@ -597,6 +597,10 @@ class MCPServers:
         if pending.stopped:
             # forget_auth ran while it opened: the server stays disconnected.
             raise asyncio.CancelledError
+        # Headers only: a 401 on a tool call must not fall back to an OAuth token
+        # cached for the same URL, nor refresh and write one.
+        if hasattr(tool, "_refresh_ctx"):
+            tool._refresh_ctx = {}
         return tool
 
     async def _discover(

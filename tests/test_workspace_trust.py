@@ -272,3 +272,42 @@ def test_host_trust_is_counted_in_memory_and_ends_with_the_last_block(
     assert not is_trusted(folder)
     assert not is_trusted(tmp_path)  # a parent is not trusted
     assert not (tmp_path / "user" / "settings.yaml").exists()
+
+
+async def test_host_trust_is_not_seen_by_a_concurrent_context(
+    tmp_path, monkeypatch, untrusted_folders
+):
+    import asyncio
+
+    from nooa.workspace_trust import (
+        adopt_host_trust,
+        host_trusted,
+        host_trusted_folders,
+        is_trusted,
+    )
+
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    folder = tmp_path / "task"
+    folder.mkdir()
+    inside = asyncio.Event()
+    leave = asyncio.Event()
+    seen = {}
+
+    async def trusted_rollout():
+        with host_trusted(folder):
+            captured = host_trusted_folders()
+            inside.set()
+            await leave.wait()
+            # A fresh context (a session loop) sees it only once it adopts it.
+            fresh = __import__("contextvars").Context()
+            seen["fresh"] = fresh.run(is_trusted, folder)
+            fresh.run(adopt_host_trust, captured)
+            seen["adopted"] = fresh.run(is_trusted, folder)
+
+    async def other_rollout():
+        await inside.wait()
+        seen["other"] = is_trusted(folder)
+        leave.set()
+
+    await asyncio.gather(trusted_rollout(), other_rollout())
+    assert seen == {"fresh": False, "adopted": True, "other": False}
