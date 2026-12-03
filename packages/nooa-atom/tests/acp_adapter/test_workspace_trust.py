@@ -241,10 +241,15 @@ async def test_a_trust_whose_skill_load_failed_can_be_retried(
 
 
 @pytest.mark.parametrize("forms", [True, False])
-async def test_no_trust_form_nor_line_in_the_home_folder(
+async def test_the_home_folder_gets_no_form_but_one_open_a_project_line(
     make_adapter, client, tmp_path, monkeypatch, untrusted_folders, forms
 ):
-    """Quality M2: the form must not offer to trust the whole home folder."""
+    """Quality M2: the form must not offer to trust the whole home folder.
+
+    The user is still told why the skills are off and what to do instead.
+    """
+    from nooa.workspace_trust import HOME_REFUSAL
+
     home = tmp_path / "home"
     (home / ".nooa" / "skills" / "x").mkdir(parents=True)
     (home / ".nooa" / "skills" / "x" / "pyproject.toml").write_text('[project]\nname = "x"\n')
@@ -257,8 +262,10 @@ async def test_no_trust_form_nor_line_in_the_home_folder(
     session_id = (await adapter.new_session(str(home))).session_id
     await _settle(adapter)
     await adapter.prompt(session_id, [text_block("hello")])
+    await adapter.prompt(session_id, [text_block("again")])
     assert not _forms(client)
-    assert not [text for text in client.texts(AgentMessageChunk, session_id) if "trust" in text]
+    lines = [text for text in client.texts(AgentMessageChunk, session_id) if "trust" in text]
+    assert lines == [f"This folder isn't trusted, so its skills are off. {HOME_REFUSAL}"]
 
 
 @pytest.mark.parametrize("value", ["0", "false", "No"])

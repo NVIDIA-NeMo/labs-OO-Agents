@@ -28,7 +28,8 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   the choices are "Yes, trust this folder" and "No". A client that cannot
   show forms gets one chat line per session instead of the old notice ("This
   folder isn't trusted, so its skills are off. Type /trust to turn them
-  on."); the home folder and filesystem roots get neither.
+  on."); the home folder and filesystem roots get no form, only one line
+  ending "Open a project folder instead; ...".
   `NOOA_ATOM_TRUST_PROMPT=0` (or `false`, `no`) or `nooa atom
   --no-trust-prompt` turns the question and the line off; the agent's own
   skills-status line is unchanged.

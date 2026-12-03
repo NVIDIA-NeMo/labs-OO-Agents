@@ -62,8 +62,10 @@ or model settings) that are off:
 `nooa-acp` sends it as a message to the client. Headless Atom sessions log it
 as a warning. Atom over ACP asks instead (see below); a client that cannot
 show forms gets one line per session: "This folder isn't trusted, so its
-skills are off. Type /trust to turn them on." Nothing is shown for the home
-folder or a filesystem root, which cannot be trusted.
+skills are off. Type /trust to turn them on." The home folder and filesystem
+roots, which cannot be trusted, get no form, only one line that ends "Open a
+project folder instead; trusting your home folder would trust every repository
+in it."
 
 ## How to trust a folder
 

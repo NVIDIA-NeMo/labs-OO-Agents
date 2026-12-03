@@ -123,6 +123,8 @@ _TRUST_NO = "No"
 _TRUST_HELP = "Yes: trust it now and remember it (like /trust). No: ask again next session."
 # For clients that cannot show the trust form; {subject} is what is off.
 _TRUST_LINE = "This folder isn't trusted, so its {subject} are off. Type /trust to turn them on."
+# The home folder and filesystem roots can't be trusted: say so, and what to do instead.
+_TRUST_HOME_LINE = "This folder isn't trusted, so its {subject} are off. {refusal}"
 
 TRUST_PROMPT_ENV = "NOOA_ATOM_TRUST_PROMPT"
 """Set to ``0``, ``false`` or ``no`` to turn off the trust question and its chat line."""
@@ -1031,7 +1033,12 @@ class AtomACPAgent:
         (``_trust_line``). Returns as ``_trust_question``; None when not asked.
         """
         await asyncio.wait([bootstrap])
-        if session.id in self._trust_asked or not self._trust_offer_due(session):
+        if session.id in self._trust_asked:
+            return None
+        if not self._trust_offer_due(session):
+            if self._trust_home_line_due(session) and self._bridges.get(session.id) is bridge:
+                self._trust_line(session, bridge)
+                await bridge.flush()
             return None
         outcome = None
         if self._pool_forms or self._client_shows_forms():
@@ -1041,8 +1048,24 @@ class AtomACPAgent:
             await bridge.flush()
         return outcome
 
+    def _trust_home_line_due(self, session: Session) -> bool:
+        """Whether ``session`` runs in a folder that can't be trusted (home, a root) with things off."""
+        from nooa.workspace_trust import can_trust
+
+        return (
+            session.parent_id is None
+            and trust_prompt_enabled()
+            and session.workspace_untrusted_notice() is not None
+            and not can_trust(session.options.workspace)
+        )
+
     def _trust_line(self, session: Session, bridge: ACPEventBridge) -> None:
-        """Tell the user, once per session, that the folder's skills are off and how to turn them on."""
+        """Tell the user, once per session, that the folder's skills are off and how to turn them on.
+
+        In the home folder or a filesystem root, which can't be trusted, the
+        line says to open a project folder instead.
+        """
+        from nooa.workspace_trust import HOME_REFUSAL, can_trust
         from nooa_atom.workspace.settings import untrusted_workspace_subject
 
         if session.id in self._trust_noticed:
@@ -1051,9 +1074,11 @@ class AtomACPAgent:
         if subject is None:
             return
         self._trust_noticed.add(session.id)
-        bridge.publish_best_effort(
-            update_agent_message(text_block(_TRUST_LINE.format(subject=subject)))
-        )
+        if can_trust(session.options.workspace):
+            text = _TRUST_LINE.format(subject=subject)
+        else:
+            text = _TRUST_HOME_LINE.format(subject=subject, refusal=HOME_REFUSAL)
+        bridge.publish_best_effort(update_agent_message(text_block(text)))
 
     def _client_shows_forms(self) -> bool:
         """Whether the client advertised standard ACP form elicitation."""
