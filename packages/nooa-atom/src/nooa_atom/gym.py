@@ -27,6 +27,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any
+from urllib.parse import urlsplit
 
 from nooa import Agent
 from nooa.agentdoc import hidden
@@ -58,6 +59,18 @@ class MCPGrantError(RuntimeError):
     """A required MCP server granted to the rollout did not connect."""
 
 
+def _http_url(url: str) -> bool:
+    """Whether ``url`` is an http(s) URL with a host (and a valid port, if any)."""
+    if not re.fullmatch(r"https?://\S+", url):
+        return False
+    try:
+        parts = urlsplit(url)
+        parts.port  # noqa: B018 - raises ValueError for a bad port
+    except ValueError:
+        return False
+    return bool(parts.hostname)
+
+
 def _parse_mcp_grants(
     grants: Mapping[str, Mapping[str, Any]] | None,
 ) -> dict[str, tuple[dict[str, Any], bool]]:
@@ -85,7 +98,7 @@ def _parse_mcp_grants(
         if unknown:
             raise ValueError(f"MCP server {name!r}: unknown keys {unknown}")
         url = grant.get("url")
-        if not isinstance(url, str) or not re.fullmatch(r"https?://\S+", url):
+        if not isinstance(url, str) or not _http_url(url):
             raise ValueError(f"MCP server {name!r}: 'url' must be an http(s) URL")
         headers = grant.get("headers")
         if headers is None:

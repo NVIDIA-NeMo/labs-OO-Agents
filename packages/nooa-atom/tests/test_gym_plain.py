@@ -396,6 +396,8 @@ async def test_a_grant_named_like_a_configured_server_is_refused_and_leaves_it_a
     ("grant", "message"),
     [
         ({"url": "https://host/mcp\n"}, "http"),
+        ({"url": "https:///mcp"}, "http"),
+        ({"url": "https://host:notaport/mcp"}, "http"),
         ({"url": "https://host/mcp", "headers": ""}, "headers"),
         ({"url": "https://host/mcp", "headers": []}, "headers"),
     ],

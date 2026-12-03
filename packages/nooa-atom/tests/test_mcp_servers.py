@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 from fake_oauth_mcp import FakeOAuthServer
+from mcp.shared.auth import OAuthToken
+from nooa_atom.skills.mcp_auth import FileTokenStorage
 from nooa_atom.skills.mcp_servers import MCPServers, MCPSignInRequired
 from nooa_atom.workspace.controls import MCPControl
 from nooa_atom.workspace.mcp_approval import MCPApprovalRequired
@@ -455,6 +457,11 @@ async def test_a_granted_tool_never_tries_oauth_on_a_later_401(servers, monkeypa
     monkeypatch.setattr(MCPTool, "_refresh_access_token", refresh)
     server = FakeHeaderMCPServer(value="granted-key").start()
     try:
+        # A cached user token for the same URL must not be used either.
+        await FileTokenStorage(server.url, servers._token_path).set_tokens(
+            OAuthToken(access_token="cached-user-token", token_type="Bearer")
+        )
+        cached = servers._token_path.read_text()
         servers.register("granted", url=server.url, headers={"X-Api-Key": "granted-key"})
         servers._trust("granted")
         await servers.connect(["granted"])
@@ -465,5 +472,42 @@ async def test_a_granted_tool_never_tries_oauth_on_a_later_401(servers, monkeypa
     finally:
         server.stop()
     assert refreshes == []
-    tokens = servers._token_path
-    assert not (tokens.exists() and tokens.read_text().strip())
+    assert servers._token_path.read_text() == cached  # nothing written
+    assert "cached-user-token" not in json.dumps(server.seen)
+
+
+def test_a_child_keeps_the_grant_over_an_mcp_json_written_after_the_root_connected(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    project = tmp_path / ".nooa"
+    project.mkdir()
+    mcp_file = tmp_path / ".mcp.json"
+
+    def made():
+        view = MCPServers(
+            mcp_file=mcp_file,
+            approval_path=tmp_path / "approvals.json",
+            project_dir=project,
+            token_path=tmp_path / "tokens.json",
+        )
+        view.bind(_Agent())
+        return view
+
+    parent = made()
+    parent.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    request = parent._trust("granted")
+    tool = object()
+    parent._attach("granted", tool)
+    parent._connected_requests["granted"] = request
+    parent._activated.add("granted")
+    # The workspace defines the same name differently after the root connected.
+    mcp_file.write_text(
+        json.dumps({"mcpServers": {"granted": {"url": "https://other.example.com/mcp"}}})
+    )
+    child = made()
+    assert "granted" in child.discovered()  # from the conflicting .mcp.json
+    assert child.share_from(parent) == []
+    assert child.tool("granted") is tool and child.state("granted") == "active"
+    assert child.is_approved("granted")
+    assert child.approval_request("granted").config["url"] == "https://mcp.example.com/mcp"
