@@ -17,7 +17,7 @@ from nooa_atom.workspace.options import AtomOptions
 from nooa_atom.workspace.settings import resolve_behavior_settings
 
 from nooa.interactive import Done
-from nooa.runtime.harness_metrics import harness_metrics_session
+from nooa.runtime.harness_metrics import HarnessMetrics, harness_metrics_session
 from nooa.storage import InMemoryStorageManager
 from nooa.unifiedllm import FakeLLMClient
 
@@ -164,3 +164,41 @@ async def test_root_and_child_sessions_get_the_preload_from_settings(workspace):
     finally:
         await agent.queue_manager.shutdown()
         await agent.aclose()
+
+
+async def test_a_failure_before_any_turn_is_counted_once_in_the_next_turn(tmp_path, monkeypatch):
+    counted: list[str] = []
+    real_flush = HarnessMetrics.flush_to_span
+
+    def flush(self):
+        counted.extend(self.atom.preload_failures)
+        real_flush(self)
+
+    monkeypatch.setattr(HarnessMetrics, "flush_to_span", flush)
+    llm = CellLLM(
+        [
+            cell("return_result(Done(explanation='one'))"),
+            cell("return_result(Done(explanation='two'))"),
+        ]
+    )
+    agent = AtomAgent(cwd=tmp_path, llm=llm, preload=["import no_such_module_617"])
+    try:
+        # A host renders the context before the first turn, outside a metrics session.
+        await AtomCodeAct().python_cell_context(agent.runtime)
+        assert counted == []
+        assert await agent.handle({"user_messages": ["one"]}) == Done(explanation="one")
+        assert counted == ["import no_such_module_617"]
+        assert await agent.handle({"user_messages": ["two"]}) == Done(explanation="two")
+        assert counted == ["import no_such_module_617"]
+    finally:
+        await agent.aclose()
+
+
+def test_an_invalid_preload_setting_alone_keeps_the_other_settings(workspace, caplog):
+    config_dir = workspace / ".nooa"
+    config_dir.mkdir()
+    (config_dir / "settings.yaml").write_text("atom:\n  default_model: my-model\n  preload: 5\n")
+    options = AtomOptions.load(workspace)
+    assert options.preload is None
+    assert options.default_model == "my-model"
+    assert "Invalid Atom preload" in caplog.text

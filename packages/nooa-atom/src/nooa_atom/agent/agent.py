@@ -52,6 +52,7 @@ with hidden:
     from nooa.interactive import InteractiveAgent, require_task_result
     from nooa.runtime.capture_scope import CaptureScope
     from nooa.runtime.channels import ChannelReader
+    from nooa.runtime.harness_metrics import HarnessMetrics, get_harness_metrics
     from nooa.runtime.pprint import pprint as runtime_pprint
     from nooa.storage.markers import nosnapshot
     from nooa.strategies.codeact import current_cell_tag
@@ -695,6 +696,8 @@ class AtomAgent(
     # What the host preloads into python_cell (``preload``), and its imports once resolved.
     _preload: Annotated[Any, hidden, nosnapshot]
     _preload_names: Annotated[dict[str, Any] | None, hidden, nosnapshot]
+    # Preload entries that failed before a metrics session could count them.
+    _preload_failures: Annotated[list[str], hidden, nosnapshot]
     # The session runs every turn with this method, whatever its turn_method.
     turn_entry: ClassVar[str] = "handle"
 
@@ -733,6 +736,7 @@ class AtomAgent(
         )
         self._preload = normalize_preload(preload)
         self._preload_names = None
+        self._preload_failures = []
         self._namespace_lifetime = "session"
         self._handle_namespace = None
         self._done_reflection = experimental_done_reflection
@@ -774,9 +778,17 @@ class AtomAgent(
     @hidden
     @no_trace
     def _preloaded_names(self) -> dict[str, Any]:
-        """``preload`` imported once, on first use (inside a turn, so a failure is counted)."""
+        """``preload`` imported once, on first use.
+
+        A failed entry is counted in the first metrics session (turn) that
+        asks, even when the imports ran before any turn.
+        """
         if self._preload_names is None:
-            self._preload_names = resolve_preload(self._preload)
+            self._preload_names = resolve_preload(self._preload, self._preload_failures)
+        if self._preload_failures and isinstance(get_harness_metrics(), HarnessMetrics):
+            for entry in self._preload_failures:
+                atom_metrics().preload_failed(entry)
+            self._preload_failures.clear()
         return self._preload_names
 
     @hidden

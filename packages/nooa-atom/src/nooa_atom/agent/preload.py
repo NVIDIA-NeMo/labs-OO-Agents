@@ -113,16 +113,21 @@ def _resolve_binding(target: str, how: str) -> Any:
         raise ImportError(f"cannot import name {target!r} from {module.__name__!r}") from None
 
 
-def _skip(entry: str, error: BaseException) -> None:
+def _skip(entry: str, error: BaseException, failures: list[str] | None) -> None:
     logger.warning("Preload %r skipped: %s: %s", entry, type(error).__name__, error)
-    atom_metrics().preload_failed(entry)
+    if failures is None:
+        atom_metrics().preload_failed(entry)
+    else:
+        failures.append(entry)
 
 
-def resolve_preload(preload: Preload | None) -> dict[str, Any]:
+def resolve_preload(preload: Preload | None, failures: list[str] | None = None) -> dict[str, Any]:
     """Import ``preload``; return ``{cell name: object}`` for every name that imported.
 
     Each failing name (a syntax error fails its whole statement) is logged
-    and counted, then skipped. A later entry wins over an earlier one.
+    and skipped. It is counted in this metrics session, or appended to
+    ``failures`` when given, for the caller to count later. A later entry
+    wins over an earlier one.
     """
     entries = normalize_preload(preload)
     names: dict[str, Any] = {}
@@ -133,17 +138,17 @@ def resolve_preload(preload: Preload | None) -> dict[str, Any]:
                     raise ValueError(f"{name!r} is not a Python name")
                 names[name] = _import_path(path)
             except Exception as exc:
-                _skip(f"{name}: {path}", exc)
+                _skip(f"{name}: {path}", exc, failures)
         return names
     for statement in entries:
         try:
             bindings = _bindings(statement)
         except SyntaxError as exc:
-            _skip(statement, exc)
+            _skip(statement, exc, failures)
             continue
         for name, target, how in bindings:
             try:
                 names[name] = _resolve_binding(target, how)
             except Exception as exc:
-                _skip(statement if len(bindings) == 1 else f"{statement} ({name})", exc)
+                _skip(statement if len(bindings) == 1 else f"{statement} ({name})", exc, failures)
     return names
