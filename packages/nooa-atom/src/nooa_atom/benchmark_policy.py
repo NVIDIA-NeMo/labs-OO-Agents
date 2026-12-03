@@ -85,6 +85,9 @@ class BenchmarkPolicyGuard:
         self._unsubscribe: list[Any] = []
         self._client: Any = None
         self._last_receipt: dict[str, Any] | None = None
+        # Harness inputs that change what the rollout loads (workspace trust, granted MCP
+        # server names); recorded so two runs that differ in them can be told apart.
+        self.inputs: dict[str, Any] = {}
         # Never accept/reuse an old artifact as evidence for this episode.
         with self.path.open("x", encoding="utf-8") as stream:
             stream.write(json.dumps(self.snapshot()))
@@ -100,6 +103,12 @@ class BenchmarkPolicyGuard:
             raise
         self.namespace = "session"
         self.write()
+
+    def record_inputs(self, **values: Any) -> None:
+        """Record harness inputs in the receipt (JSON values; never credentials)."""
+        with self._lock:
+            self.inputs.update(values)
+            self.write()
 
     def violate(
         self, code: str, *, session_id=None, method=None, invocation_id=None, attempt_id=None
@@ -473,6 +482,7 @@ class BenchmarkPolicyGuard:
                 "verdict": "fail" if self.failed else "pass" if self.finalized else "incomplete",
                 "outcome": self.outcome,
                 "namespace": self.namespace,
+                "inputs": dict(self.inputs),
                 "sessions": sessions,
                 "invocations": list(self.invocations.values()),
                 "violations": list(self.violations),
