@@ -52,11 +52,10 @@ from acp.schema import (
     UserMessageChunk,
 )
 
-from nooa.agentdoc import pformat
+from nooa.agentdoc import pformat, truncating_pformat
 from nooa.context_blocks.events import EventBase, ResultStatus, ToolCallEvent
 from nooa.events import LLMResponse, PythonOutput, Summary
 from nooa.interactive import AgentMessage, Done, NeedInput, Waiting
-from nooa.snapshot import Limits, capture, render_python
 from nooa_atom.acp.protocol import POOLSIDE_DIALECT, PoolDialect
 from nooa_atom.agent.activity import (
     FileEdit,
@@ -90,7 +89,6 @@ _MAX_TITLE_CODE_CHARS = 80
 # Values of return_result(...): the turn's result, not a cell's output.
 _TURN_RESULTS = (Done, NeedInput, Waiting)
 
-_VALUE_WIDTH = 120  # agentdoc's layout width for an Out[n] value
 
 OWN_SOURCES = frozenset({"acp", "user:declined"})
 """Already-visible client input/permission answers and silent decline markers.
@@ -187,16 +185,15 @@ def _render_value(value: Any, max_chars: int) -> str:
 
     Large results belong in the agent's context, not repeated in full inside
     a client tool card. A string is shown verbatim, cut to ``max_chars``. Any
-    other value is a ``nooa.snapshot`` capture: its total size and inspection
-    work are bounded, so a large list or dict says what it left out instead of
-    filling a multi-megabyte update that clients may reject (#685). It keeps
-    both ends, as agentdoc does; ``fallback="repr"`` shows what capture cannot
-    read through its own repr, as ``pformat`` did.
+    other value goes through ``truncating_pformat``: a ``nooa.snapshot``
+    capture within ``max_chars``, whose laid-out rendering is cut again to
+    ``max_chars`` around one omission line if it is still longer. So a large
+    list or dict says what it left out instead of filling a multi-megabyte
+    update that clients may reject (#685).
     """
     if isinstance(value, str):
         return pformat(value, max_string=max_chars, unquote_strings=True)
-    limits = Limits(max_chars=max_chars, max_string=max_chars, tail_share=0.5, fallback="repr")
-    return render_python(capture(value, limits), width=_VALUE_WIDTH)
+    return truncating_pformat(value, max_chars=max_chars, max_string=max_chars)
 
 
 def _fenced_code(text: str, language: str) -> str:

@@ -30,11 +30,10 @@ from nooa_cli.coding import (
     TerminalCommandStarted,
 )
 
-from nooa.agentdoc import pformat
+from nooa.agentdoc import pformat, truncating_pformat
 from nooa.context_blocks.events import EventBase, ResultStatus, ToolCallEvent
 from nooa.events import LLMResponse, PythonOutput
 from nooa.interactive import AgentMessage
-from nooa.snapshot import Limits, capture, render_python
 
 # ACP owns stdout for JSON-RPC; diagnostics belong on stderr, which is where
 # the logging default sends them.
@@ -45,12 +44,6 @@ _STOP = object()
 # Bound on a rendered Out[n] value; large results belong in the agent's
 # context, not repeated in full inside a client tool card.
 _MAX_VALUE_CHARS = 10_000
-# A value keeps both ends, as agentdoc does; "repr" shows objects capture
-# cannot read through their own repr, as pformat did.
-_VALUE_LIMITS = Limits(
-    max_chars=_MAX_VALUE_CHARS, max_string=_MAX_VALUE_CHARS, tail_share=0.5, fallback="repr"
-)
-_VALUE_WIDTH = 120  # agentdoc's layout width
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,13 +55,15 @@ def _render_value(value: Any) -> str:
     """An Out[n] value for a tool card, bounded as a whole.
 
     A string is shown verbatim, cut to ``_MAX_VALUE_CHARS``. Any other value
-    is a ``nooa.snapshot`` capture: its total size and inspection work are
-    bounded, so a large list or dict says what it left out instead of filling
-    a multi-megabyte update that clients may reject (#685).
+    goes through ``truncating_pformat``: a ``nooa.snapshot`` capture within
+    the budget, whose laid-out rendering is cut again to it around one
+    omission line if it is still longer. So a large list or dict says what it
+    left out instead of filling a multi-megabyte update that clients may
+    reject (#685).
     """
     if isinstance(value, str):
         return pformat(value, max_string=_MAX_VALUE_CHARS, unquote_strings=True)
-    return render_python(capture(value, _VALUE_LIMITS), width=_VALUE_WIDTH)
+    return truncating_pformat(value, max_chars=_MAX_VALUE_CHARS, max_string=_MAX_VALUE_CHARS)
 
 
 def _fenced_code(text: str, language: str) -> str:

@@ -635,6 +635,13 @@ async def test_bare_expression_result_is_shown_not_reported_as_no_output(tmp_pat
 _VALUE_CARD_BUDGET = 64 * 1024
 
 
+def _wrapped(value: Any, depth: int) -> Any:
+    """``value`` inside ``depth`` one-item lists: small as data, wide once indented."""
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -643,8 +650,16 @@ _VALUE_CARD_BUDGET = 64 * 1024
         [[i] for i in range(100_000)],
         dict.fromkeys(range(500), "y" * 9_000),
         ["\u20ac\U0001f600" * 5_000] * 200,
+        _wrapped(list(range(950)), 15),
     ],
-    ids=["long_list", "wide_dict", "nested_lists", "medium_strings", "multibyte_strings"],
+    ids=[
+        "long_list",
+        "wide_dict",
+        "nested_lists",
+        "medium_strings",
+        "multibyte_strings",
+        "deep_layout",
+    ],
 )
 async def test_a_large_value_card_is_bounded_as_a_whole(tmp_path, value):
     """Every string being capped is not enough: a container is bounded in total."""
@@ -669,7 +684,7 @@ async def test_a_large_value_card_is_bounded_as_a_whole(tmp_path, value):
     wire = card.model_dump_json(by_alias=True, exclude_none=True).encode()
     assert len(wire) <= _VALUE_CARD_BUDGET, len(wire)
     text = "".join(str(update) for _, update in client.updates)
-    assert "Out[1]: " in text and "len=" in text, text[-500:]  # says what it left out
+    assert "Out[1]: " in text and ("len=" in text or "omitted" in text), text[-500:]
     await bridge.close()
 
 
