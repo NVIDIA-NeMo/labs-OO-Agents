@@ -401,7 +401,8 @@ AtomAgent(preload={"np": "numpy", "Usd": "pxr.Usd"})  # cell name: dotted path
 
 Hosts that build sessions from settings pass the same value as `atom.preload`
 in `settings.yaml`, `SessionOptions(preload=...)` (children inherit it, and it
-wins over the workspace setting) or `AtomHarness(preload=...)` for Gym. Only plain
+wins over the workspace setting) or `AtomHarness(preload=...)` for Gym. An
+untrusted workspace's own settings file cannot set it; user settings still can. Only plain
 `import` and `from ... import` statements are accepted. The imports run before the
 first cell. An entry that fails to import is skipped with a warning and counted in
 `harness.atom.preload_failure.count`; the session still starts. Blocked modules

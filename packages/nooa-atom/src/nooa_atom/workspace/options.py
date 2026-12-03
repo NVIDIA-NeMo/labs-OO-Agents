@@ -53,7 +53,8 @@ class AtomOptions(BaseModel):
 
         Invalid settings are reported and replaced by the defaults. An
         untrusted workspace (``nooa.workspace_trust``) adds no skill
-        directories, and its own settings file chooses no ``active_skills``.
+        directories, and its own settings file chooses no ``active_skills``
+        and no ``preload`` (which the host would import).
         """
         root = Path(workspace).expanduser().resolve()
         from nooa.workspace_trust import is_trusted
@@ -65,6 +66,7 @@ class AtomOptions(BaseModel):
         if not trusted:
             user = load_behavior_settings(root, include_project=False)
             values["active_skills"] = user.get("active_skills", [])
+            values["preload"] = user.get("preload")
         values.update({key: value for key, value in overrides.items() if value is not None})
         values["working_dir"] = str(root)
         values["skills_dirs"] = load_skills_dirs(root, trusted=trusted)
