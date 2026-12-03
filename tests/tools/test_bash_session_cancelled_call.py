@@ -150,6 +150,24 @@ async def test_a_command_that_finished_meanwhile_keeps_its_effects_and_loses_its
         await s.close()
 
 
+async def test_a_job_started_by_a_command_that_finished_meanwhile_survives_a_timeout(
+    tmp_path, reap
+):
+    """Recovery records the finished command's background jobs, as a finished command does."""
+    s = BashSession(cwd=tmp_path)
+    pid_file = tmp_path / "job.pid"
+    try:
+        await _abandon(s, f"sleep 300 & echo $! > {pid_file}; sleep 1", ready=pid_file)
+        job = int(pid_file.read_text())
+        reap.append(job)
+        await asyncio.sleep(1.5)  # the command ends on its own, leaving its job running
+        _, _, code = await s.run("sleep 30", timeout=0.5)
+        assert code == 124
+        assert _alive(job)  # before: not yet a known job, so the timeout killed it
+    finally:
+        await s.close()
+
+
 async def test_a_cancelled_recovery_is_taken_up_by_the_next_call(tmp_path, reap, monkeypatch):
     """The call that stops the abandoned command can be cancelled too, and leaks nothing."""
     monkeypatch.setattr(bash_session, "_SIGTERM_GRACE", 1.0)

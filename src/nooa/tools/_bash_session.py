@@ -937,11 +937,24 @@ class BashSession:
         try:
             # Returns at once if the command has finished; else it times out and stops the
             # command as a timeout does, and resets the session if that fails.
-            await self._read_control_until(sentinel, _DRAIN_TIMEOUT)
+            ctrl_lines, timed_out = await self._read_control_until(sentinel, _DRAIN_TIMEOUT)
         finally:
             for task in readers:
                 task.cancel()
             await asyncio.gather(*readers, return_exceptions=True)
+        # It finished: take its cwd and background jobs as a finished command's, so a timeout of
+        # the next command spares jobs it started. Only from its whole record (exit code, cwd,
+        # jobs): the cancelled call may have read the record's first lines.
+        if (
+            not timed_out
+            and len(ctrl_lines) >= 2
+            and ctrl_lines[0].strip().lstrip("-").isdigit()
+            and ctrl_lines[1].strip().startswith("/")
+        ):
+            self._cwd = Path(ctrl_lines[1].strip())
+            self._background_pids = frozenset(
+                int(line) for line in ctrl_lines[2:] if line.strip().isdigit()
+            )
         if self._process is proc:
             # What is left of its output (now the sole reader of each stream).
             async for _ in _drain_remaining([proc.stdout, proc.stderr], 65536):
