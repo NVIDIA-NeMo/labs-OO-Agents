@@ -97,7 +97,7 @@ not repinned. Runs from this branch measure today's `AtomAgent` with one
 `handle` and the role table above.
 
 Atom reads its settings from the `atom` section of `settings.yaml` (user and
-workspace `.nooa/`). The TUI and `nooa-acp` read `coding`; the first time
+workspace `.nooa/`). `nooa-acp` reads `coding`; the first time
 Atom reads a settings file that has `coding` and no `atom`, it adds an `atom`
 copy, and the two sections change independently from then on.
 
@@ -111,8 +111,8 @@ yet, and its API may change until the hosts switch over to it. The ACP
 adapter and the benchmark host move onto it in later changes.
 
 Sessions are stored per workspace, in `<workspace>/.nooa/sessions`
-(`sessions_root(workspace)`), where the `nooa-acp` server and the TUI keep
-theirs; sessions they wrote are listed and load, with their saved agent
+(`sessions_root(workspace)`), where the `nooa-acp` server keeps
+its own; sessions it wrote are listed and load, with their saved agent
 state when it can be restored. `NOOA_SESSIONS_DIR`, or an explicit
 `SessionOptions.sessions_dir` / `--sessions-dir`, names one shared directory
 for all workspaces instead. A `SessionRegistry` serves one such directory;
@@ -255,6 +255,22 @@ input or SIGTERM) is closed and exported then; a host that kills the server
 with SIGKILL loses that turn. Unset, neither Relay nor
 `nooa_atom/session/relay.py` is imported.
 
+## Configurable limits (`AtomLimits`)
+
+nooa-atom's limits on text the model reads are fields of
+`nooa_atom.limits.AtomLimits`. Set them with `configs=[AtomLimits(...)]` on the
+agent class, the instance or one method (`@strategy(..., configs=[...])`), and
+read the one in force with `nooa.config.effective(AtomLimits)`. Precedence and
+the core `TruncationConfig` fields are in
+[Prompts and context](../../docs/concepts/prompts-and-context.md#output-limits-truncationconfig-and-package-config-models).
+
+| Field | Default | Bounds |
+|---|---|---|
+| `max_job_tail` | 20,000 | the end of each stream on a background job's done update |
+| `instructions_file_chars` | 100,000 | one repository instruction file (`AGENTS.md`) |
+| `instructions_total_chars` | 200,000 | the whole `repository_instructions` block |
+| `deadline_command_chars` | 80 | the Shell command quoted in a cell deadline's note when it stops that command |
+
 ## Todo lookup and cell inspection
 
 `self.todo.get(id_or_title)` looks up an exact ID or a unique exact current title;
@@ -312,9 +328,13 @@ Cancelling a final-result wait does not cancel the job; owner cancellation does
 stop the command. Timeout returns a `CommandResult` with return code 124 and
 `timed_out=True`.
 
-A cell's printed stdout over 50,000 characters (stderr over 2,000) is cut in
-memory around a `<truncated-output>` marker, with no file; the marker says to
-write large output to a file and read it with `self.files.read(path)`.
+A cell's printed stdout over 50,000 characters (stderr over 2,000) keeps its
+head and tail around one `[... N chars omitted; full output: <path>]` line; the
+whole output is in the session's overflow folder until the session closes (the
+folder keeps the newest files, so an older path may be gone). When no file could
+be kept the line ends `full output not kept]`, followed by a hint to write large
+output to a file and read it with `self.files.read(path)`. A cell error over
+10,000 characters is cut the same way, with `full output not kept]`.
 
 Final `stdout` and `stderr` summaries are whole up to 1 MiB per stream, otherwise
 head (256 KiB) and tail (768 KiB) around a `[... N bytes omitted; full output: <path>]`
@@ -322,16 +342,15 @@ marker. Whenever a summary is cut,
 `stdout_path` and `stderr_path` name capture files, for managed jobs and direct
 `await sh.run(...)` calls alike; short output keeps no file. Each file holds at
 most the Shell's `max_output` bytes per stream (64 MiB by default); the marker
-reports capture-limit truncation. Retention: a job's files are removed when the
-job is pruned or the manager closes. A direct run's files are removed when that
-Shell closes (`aclose`, `async with` exit) or, for a Shell started under an
-owner (an Atom session owns the Shells its cells start), when the owner closes;
-under an owner they outlive a dropped Shell, so `r = await Shell().run(cmd)` in
-a cell keeps `r.stdout_path` readable until the session closes. A Shell with no
-owner that is dropped unclosed keeps them while a result naming them is alive.
-Direct-run files are not pruned before then: each long command keeps up to
-`max_output` bytes per stream until the Shell or session closes. This does not
-provide a PTY or live-input API.
+reports capture-limit truncation. Retention: the files live in a `nooa.overflow`
+`OverflowDir` that keeps at most 20 files, deleting the oldest closed ones when it
+needs room (so an earlier result's path may be gone: opening it raises
+`FileNotFoundError`). In an Atom session there is one folder per agent, shared by
+its Shells, its jobs' commands and its cell output; its files outlive closed or
+dropped Shells and jobs, and go when the session closes. Without an agent each
+Shell has its own folder, removed when the Shell closes (`aclose`, `async with`
+exit). Files are otherwise deleted only at interpreter exit, never by garbage
+collection. This does not provide a PTY or live-input API.
 
 ## Python session namespace and optional Done reflection
 
@@ -478,7 +497,21 @@ Active: methodwriting, repo, shell, skill_writing, todo, workspace_settings, git
 `SkillManager.source_dir` is an inherited implementation directory, not a discovery
 root, so it is hidden from model-facing docs. Discovery still accepts a list of
 skill directories. Individual skills retain their own `source_dir`, and text
-skills retain `read_file(path)` for their files.
+skills list their files in `files` and read or run them with their own `shell`.
+
+In a folder you have not trusted, Atom loads no skills from it: nothing in
+`.nooa/skills` or the workspace's `.agents`/`.cursor`/`.claude` skill
+directories loads (no code skills, text skills or Markdown slash commands),
+skill directories and `active_skills` from the workspace's own settings are
+ignored, its `.nooa/llm_config.yaml` is not used, and a stored session whose
+agent is a `file.py:Class` in the folder does not load. The agent sees
+nothing about it; skills it writes in the session still work. The user gets
+one message at session start; an ACP client that can show forms is asked at
+the first prompt whether to trust the folder, and `/trust` trusts it at any
+time. Headless sessions log a warning and stay untrusted unless the folder is
+in `trusted_folders` (user `settings.yaml` or a `NEMO_OO_SETTINGS` file). Your
+own skill directories (`~/.claude/skills` and the like) load everywhere. See
+[workspace trust](../../docs/workspace-trust.md).
 
 `/skills list` shows every skill with its kind and state; `/skills activate`
 and `/skills deactivate` save the choice for code skills in the workspace
