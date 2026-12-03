@@ -42,6 +42,15 @@ LEGACY_AGENT_SPECS = {
     "nooa_atom.agent:ExperimentalAtomAgent": ATOM_AGENT,
     # The spike spelling of today's AtomAgent (before it became the Atom agent).
     "nooa_atom.agent.unified:UnifiedAtomAgent": ATOM_AGENT,
+    # What the old TUI recorded. Its own rows (TUIUserInput, ...) are not read,
+    # but a session it started and Atom continued must still open: it loads as
+    # AtomAgent, with the Atom-era history.
+    "TUIAgent": ATOM_AGENT,
+    "ExperimentalTUIAgent": ATOM_AGENT,
+    "nooa_cli.tui.agent:TUIAgent": ATOM_AGENT,
+    "nooa_cli.coding.legacy_agent:TUIAgent": ATOM_AGENT,
+    "nooa_cli.tui.experimental_agent:ExperimentalTUIAgent": ATOM_AGENT,
+    "nooa_cli.coding.experimental_agent:ExperimentalTUIAgent": ATOM_AGENT,
 }
 """Agent specs older hosts saved, and the spec that loads the class that replaced each."""
 

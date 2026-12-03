@@ -216,6 +216,11 @@ async def test_new_atom_sessions_and_their_subagents_use_the_public_atom_agent(
         "nooa_atom.agent.unified:UnifiedAtomAgent",  # the spike's spelling
         "nooa_atom.agent:ExperimentalAtomAgent",
         "nooa_cli.coding.agent:CodingAgent",
+        # The old TUI's spellings: its sessions, continued in Atom, must open.
+        "TUIAgent",
+        "ExperimentalTUIAgent",
+        "nooa_cli.tui.agent:TUIAgent",
+        "nooa_cli.coding.legacy_agent:TUIAgent",
     ],
 )
 def test_standard_and_saved_atom_specs_load_the_public_atom_agent(spec):

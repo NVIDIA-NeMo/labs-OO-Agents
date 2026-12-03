@@ -7,6 +7,11 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `nooa-atom`: sessions the old TUI started and Atom continued open again.
+  Their saved agent spec (`TUIAgent`, `ExperimentalTUIAgent` and the
+  `nooa_cli.tui.*` / `nooa_cli.coding.legacy_agent` spellings) loads
+  AtomAgent instead of failing `session/load` with `AgentSpecError`. The old
+  TUI's own rows are still not read.
 - `nooa-atom`: `run_task` keeps its result when a job's outcome is delivered
   after the root returned `Done`. The queued `JobEvent` used to start a late
   turn, and `TaskRun.events` then held the turn loop's live-payload events
