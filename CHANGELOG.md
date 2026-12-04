@@ -6,6 +6,11 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Removed the legacy CodeAct OS sandbox backend and `nooa.runtime.sandbox`.
+  Legacy backend/config and ARC per-cell isolation requests now fail explicitly.
+  In-process cell timeouts are cooperative, without hard per-cell deadlines or
+  kernel limits. Whole-agent/container and OpenShell isolation remain available;
+  see [migration details](docs/codeact-sandbox-removal.md).
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default

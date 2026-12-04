@@ -236,8 +236,8 @@ class CurrentCall:
     var_positional_param_name: str | None = None
     var_keyword_param_name: str | None = None
     # The owned namespace this call's cells run in (in-process CodeAct and
-    # PurePython, from ``enter_call_namespace``; None for the sandbox backend and
-    # strategies without one); never copied into snapshot/user state.
+    # PurePython, from ``enter_call_namespace``; None for strategies without one);
+    # never copied into snapshot/user state.
     execution_namespace: ExecutionNamespace | None = None
     # Write-back state, set by ``enter_call_namespace`` and cleared by
     # ``write_back_session_locals`` (rules: "session_locals seeding and
