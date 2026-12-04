@@ -52,6 +52,13 @@ restore the worker's lack of write-back; pass disposable or appropriately
 copied state if those changes must not reach the caller. See
 [session-locals seeding and write-back](../src/nooa/runtime/README.md#session_locals-seeding-and-write-back).
 
+The default namespace is fresh for each call. If an integration overrides
+`Agent.execution_namespace_for(call)` to reuse a namespace, interrupted cells
+can leave globals visible to later calls even when cancellation performs no
+caller-mapping write-back. Copying `_session_locals` does not reset that namespace.
+Use a fresh namespace for independently recoverable calls, or define an explicit
+reset and reuse policy; cancellation does not roll namespace state back.
+
 Remove test invocations of `tests/runtime/sandbox/` and `pytest -m sandbox`:
 the worker tests and marker are removed. Continue testing the in-process
 contracts your integration uses, and verify your external isolation separately.
