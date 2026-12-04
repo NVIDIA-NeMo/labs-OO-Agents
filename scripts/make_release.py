@@ -9,7 +9,7 @@ no publication operation: a reviewer publishes only in the GitHub UI.
     uv run python scripts/make_release.py v0.0.9
 
 Strict ``--ci`` mode is noninteractive, freezes an explicit candidate SHA,
-requires an explicit model-alias wheel, writes private evidence/manifests, and
+requires an explicit gate llm_config.yaml (loaded through NEMO_OO_LLM_CONFIG), writes private evidence/manifests, and
 creates a draft only after deterministic, infrastructure, and hard capability
 gates pass. Advisory capability findings remain visible for human review.
 
@@ -39,7 +39,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -335,6 +337,177 @@ def tool_versions(image_digest: str | None) -> dict[str, str]:
             else "unavailable"
         )
     return versions
+
+
+# Registry override variable that carries the gate's llm_config.yaml in CI.
+GATE_CONFIG_ENV = "NEMO_OO_LLM_CONFIG"
+
+# Release-gate provider tests and the families each is parametrized over.
+# tests/test_make_release.py collects these tests and checks that pytest reports
+# exactly these case identities, so a renamed test or family fails offline.
+PROVIDER_TESTS = {
+    "tests/integration/test_cache_resume_live.py::test_reasoning_and_prompt_cache_survive_sqlite_resume": (
+        "openai",
+        "anthropic",
+        "gemini",
+    ),
+    "tests/integration/test_open_model_tool_reasoning_live.py::test_open_model_tool_reasoning_after_sqlite_resume": (
+        "deepseek",
+        "kimi",
+        "glm",
+        "qwen",
+    ),
+}
+
+
+def provider_cases() -> set[tuple[str, str]]:
+    """JUnit (classname, name) identities the provider gate must see pass."""
+    cases = set()
+    for node, families in PROVIDER_TESTS.items():
+        path, function = node.split("::")
+        module = path.removesuffix(".py").replace("/", ".")
+        cases |= {(module, f"{function}[{family}]") for family in families}
+    return cases
+
+
+def gate_env(gate_config: Path | None, base: dict[str, str] | None = None) -> dict[str, str]:
+    """Child environment whose ``NEMO_OO_LLM_CONFIG`` names only the gate config.
+
+    Without a gate config (local releases) the inherited environment is kept,
+    so the developer's own registry files supply the aliases.
+    """
+    env = dict(os.environ if base is None else base)
+    if gate_config is not None:
+        env[GATE_CONFIG_ENV] = str(gate_config)
+    return env
+
+
+def provider_preflight(gate_config: Path | None) -> None:
+    """Fail before the build if the provider gate cannot run.
+
+    Resolves every release-gate alias the way the provider tests will, and
+    checks each alias's endpoint and credential variable. No provider call is
+    made; this only turns a late setup failure into an early one.
+    """
+    step("Provider gate setup (aliases and credential variables)")
+    run(
+        ["uv", "run", "--frozen", "python", "-m", "tests.integration._release_gate"],
+        env=gate_env(gate_config),
+    )
+    ok("release-gate aliases resolved and their credential variables are set")
+
+
+def provider_case_reports(directory: Path, env: dict[str, str]) -> list[Path]:
+    """Run each provider case in its own pytest process, all at once; return their reports.
+
+    The cases call different provider endpoints and share nothing, so the gate
+    takes as long as its slowest case. Each case gets its own JUnit report,
+    session directory and output log under ``directory``. Output goes to that
+    private log, not to the job console, because it names the resolved routes.
+    A failing case does not stop the others; the caller checks every report.
+    """
+    cases = [(node, family) for node, families in PROVIDER_TESTS.items() for family in families]
+
+    def run_case(index: int, node: str, family: str) -> Path:
+        case_dir = directory / f"{index}-{family}"
+        case_dir.mkdir()
+        report = case_dir / "results.xml"
+        proc = run(
+            [
+                "uv",
+                "run",
+                "--frozen",
+                "pytest",
+                "-q",
+                "-m",
+                "integration",
+                "--reruns",
+                "0",
+                "--tb=short",
+                "-o",
+                "junit_family=xunit1",
+                "--junitxml",
+                str(report),
+                "--basetemp",
+                str(case_dir / "sessions"),
+                f"{node}[{family}]",
+            ],
+            env=env,
+            timeout=900,
+            check=False,
+        )
+        (case_dir / "output.log").write_text(
+            (proc.stdout or "") + (proc.stderr or ""), encoding="utf-8"
+        )
+        return report
+
+    with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+        futures = [pool.submit(run_case, index, *case) for index, case in enumerate(cases)]
+        return [future.result() for future in futures]
+
+
+def provider_checks(
+    artifact_dir: Path,
+    manifest: ReleaseManifest | None = None,
+    *,
+    gate_config: Path | None = None,
+) -> None:
+    """Check replay and cache behavior on the candidate before creating a draft.
+
+    Use the existing opt-in provider tests, not the much larger integration suite.
+    Their model routes and credentials come from ``release-gate-<family>``
+    registry aliases defined in the llm_config.yaml supplied for the gate
+    through ``NEMO_OO_LLM_CONFIG``, so a runner without that file fails this
+    gate (the cases skip, and skips are rejected below).
+    In CI ``--gate-config`` names that file. Local releases use the
+    ``NEMO_OO_LLM_CONFIG`` already set in the developer's environment, as the
+    local capability diff does.
+    Seven cases make at most 17 capped calls without retries. A fresh report
+    directory and exact case identities prevent stale or skipped evidence from
+    satisfying the gate. Session databases and reports stay in private artifacts.
+    """
+    # Each ``release-gate-<family>`` registry alias names its own credential
+    # variable, and the private controller provides it. provider_preflight()
+    # checks those variables before the build; a credential that is set but
+    # rejected fails the cases, which the check below rejects.
+    env = gate_env(gate_config)
+    env.update(NOOA_RUN_OPEN_MODEL_REPLAY="1", NOOA_RUN_CACHE_RESUME_LIVE="1")
+    env.pop(
+        "NOOA_TEST_OMITTED_REASONING", None
+    )  # Optional A/B calls are outside the release budget.
+    env.pop("OTLP_ENDPOINT", None)
+    evidence: dict[str, Any] = {"outcome": "running", "expected_cases": len(provider_cases())}
+    step("Provider replay and cache checks (7 cases in parallel, 17 capped provider requests)")
+    directory = artifact_dir
+    try:
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix="provider-validation-", dir=artifact_dir))
+        evidence["reports"] = str(directory)
+        if manifest:
+            manifest.update(provider_validation=evidence)
+        reports = provider_case_reports(directory, env)
+        cases = [case for report in reports for case in ET.parse(report).findall(".//testcase")]
+        expected = provider_cases()
+        actual = {(case.get("classname"), case.get("name")) for case in cases}
+        if (
+            len(cases) != len(expected)
+            or actual != expected
+            or any(
+                case.find(status) is not None
+                for case in cases
+                for status in ("skipped", "failure", "error")
+            )
+        ):
+            die(
+                f"Provider validation requires the {len(expected)} expected cases to pass exactly once; no skips. If cases were skipped, check that the model-alias package is installed."
+            )
+    except (ReleaseError, OSError, ET.ParseError) as exc:
+        if manifest:
+            manifest.update(provider_validation={**evidence, "outcome": "failed"})
+        die(f"Provider validation failed; inspect private evidence in {directory}: {exc}")
+    if manifest:
+        manifest.update(provider_validation={**evidence, "outcome": "passed"})
+    ok(f"all {evidence['expected_cases']} provider cases passed")
 
 
 # ---------------------------------------------------------------------------
@@ -842,12 +1015,11 @@ def parse_results(path: Path, label: str) -> ArmResults:
 def env_extras() -> list[str]:
     """Install specs present in this venv but absent from `uv.lock`.
 
-    The NVIDIA model aliases the gate resolves through (`claude-haiku`,
-    `nemotron3-nano-30b`, …) ship in `nemo-oo-agents-nvidia`, which is installed
-    from a local path and deliberately not in the lock. A freshly synced
-    worktree would not have it, so those models would fail to resolve on the
-    baseline arm and the two sides would not be comparable. Mirroring whatever
-    the current env carries keeps both arms resolving the same aliases.
+    A developer's env can carry packages installed from a local path that are
+    deliberately not in the lock. A freshly synced worktree would not have
+    them, so the baseline arm could behave differently from the HEAD arm and
+    the two sides would not be comparable. Mirroring whatever the current env
+    carries keeps both arms on the same packages.
     """
     locked = {
         name.lower()
@@ -906,7 +1078,7 @@ def run_capability_arm(
     limit: int | None,
     *,
     strict_ci: bool = False,
-    internal_wheel: Path | None = None,
+    gate_config: Path | None = None,
     output_root: Path | None = None,
     sample_timeout: float | None = None,
     hang_timeout: float | None = None,
@@ -937,35 +1109,24 @@ def run_capability_arm(
     print(f"  {DIM}{label}: full suite × {scope}{RESET}")
 
     if strict_ci:
-        if internal_wheel is None:
-            die(f"{label}: strict CI requires an explicit internal model wheel")
+        if gate_config is None:
+            die(f"{label}: strict CI requires an explicit gate config")
         print(f"  {DIM}syncing a fresh locked environment for {label}...{RESET}")
         run(
             ["uv", "sync", "--frozen", "--all-extras", "--no-extra", "sandbox"],
             cwd=tree,
         )
         venv_python = tree / ".venv" / "bin" / "python"
-        run(
-            [
-                "uv",
-                "pip",
-                "install",
-                "--python",
-                str(venv_python),
-                "--no-deps",
-                str(internal_wheel),
-            ],
-            cwd=tree,
-        )
-        # Resolve every alias through the entry-point registry. This fails
-        # before any paid call and does not print model endpoints or secrets.
+        # Resolve every alias through the registry with the gate config loaded.
+        # This fails before any paid call and does not print model endpoints or
+        # secrets.
         alias_check = (
             "from nooa.unifiedllm.registry import get_registry_config; "
             f"names={models!r}; missing=[n for n in names if not get_registry_config(n)]; "
             "assert not missing, 'missing model aliases: '+','.join(missing)"
         )
-        run([str(venv_python), "-c", alias_check], cwd=tree)
-        ok(f"{label}: explicit internal wheel installed and all model aliases resolved")
+        run([str(venv_python), "-c", alias_check], cwd=tree, env=gate_env(gate_config))
+        ok(f"{label}: all model aliases resolved from the gate config")
     elif tree != REPO:
         # A worktree is a clean git checkout, so gitignored local config does
         # not come with it. Without .env the baseline arm has no credentials and
@@ -994,7 +1155,7 @@ def run_capability_arm(
             # interface command that honours VIRTUAL_ENV — which this script
             # inherits from its own `uv run`, pointing at the MAIN repo venv.
             # Without --python the packages land back in the developer's env and
-            # the worktree silently has no model aliases.
+            # the worktree silently lacks them.
             venv_python = tree / ".venv" / "bin" / "python"
             run(
                 ["uv", "pip", "install", "--python", str(venv_python), *extras],
@@ -1040,7 +1201,7 @@ def run_capability_arm(
         cmd += ["--hang-timeout", str(hang_timeout)]
     if limit:
         cmd += ["--limit", str(limit)]
-    child_env = os.environ.copy()
+    child_env = gate_env(gate_config if strict_ci else None)
     if strict_ci:
         # The evaluator always starts its own headless backend. Prevent an
         # inherited endpoint from duplicating private traces externally.
@@ -1405,7 +1566,7 @@ def capability_diff(
     limit: int | None,
     *,
     strict_ci: bool = False,
-    internal_wheel: Path | None = None,
+    gate_config: Path | None = None,
     artifact_dir: Path | None = None,
     sample_timeout: float | None = None,
     hang_timeout: float | None = None,
@@ -1418,7 +1579,7 @@ def capability_diff(
     output_root = (artifact_dir / "capability") if artifact_dir else None
     common = {
         "strict_ci": strict_ci,
-        "internal_wheel": internal_wheel,
+        "gate_config": gate_config,
         "output_root": output_root,
         "sample_timeout": sample_timeout,
         "hang_timeout": hang_timeout,
@@ -1426,7 +1587,7 @@ def capability_diff(
     }
     if strict_ci:
         # Run both sides from disposable worktrees so neither arm can inherit a
-        # project environment. They receive the same explicit adapter wheel.
+        # project environment. They load the same explicit gate config.
         with worktree_at(sha) as head_tree:
             head_arm = run_capability_arm(
                 head_tree,
@@ -1592,7 +1753,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-capability",
         action="store_true",
-        help="skip the capability diff (docs-only releases; the LLM eval is the slow, costly step)",
+        help="skip the provider checks and capability diff (docs-only releases; both make paid LLM calls)",
     )
     parser.add_argument(
         "--allow-dirty", action="store_true", help="proceed with an unclean working tree"
@@ -1629,8 +1790,13 @@ def _parser() -> argparse.ArgumentParser:
         default="",
         help="canonical refs/pull/<number>/head ref authenticated by the private controller",
     )
-    parser.add_argument("--internal-wheel", type=Path, help="explicit internal model-alias wheel")
-    parser.add_argument("--controller-sha", help="exact nooa-dev commit that built the wheel")
+    parser.add_argument(
+        "--gate-config",
+        type=Path,
+        help="llm_config.yaml with the release-gate model aliases, loaded via "
+        "NEMO_OO_LLM_CONFIG (--ci only)",
+    )
+    parser.add_argument("--controller-sha", help="exact nooa-dev commit that runs the release job")
     parser.add_argument("--artifact-dir", type=Path, help="private CI evidence output directory")
     parser.add_argument(
         "--create-draft",
@@ -1679,6 +1845,7 @@ def _write_job_summary(artifact_dir: Path, manifest: ReleaseManifest) -> None:
         f"- Candidate: `{data.get('candidate_sha', '')}`",
         f"- Previous: `{data.get('previous_release_tag', '')}`",
         f"- Capability hard gate: **{cap.get('hard_gate_outcome', 'not run')}**",
+        f"- Provider replay/cache gate: **{data.get('provider_validation', {}).get('outcome', 'not run')}**",
     ]
     if data.get("github_draft_url"):
         lines.append(f"- GitHub draft: {data['github_draft_url']}")
@@ -1694,11 +1861,11 @@ def ci_main(args: argparse.Namespace) -> int:
         die("--ci requires --candidate-sha and --controller-sha")
     candidate_sha = validate_candidate_sha(args.candidate_sha)
     controller_sha = validate_candidate_sha(args.controller_sha)
-    if args.internal_wheel is None or not args.internal_wheel.is_file():
-        die("--ci requires an existing --internal-wheel")
-    internal_wheel = args.internal_wheel.resolve()
-    if internal_wheel.suffix != ".whl" or "nemo_oo_agents_nvidia" not in internal_wheel.name:
-        die("--internal-wheel must be the nemo-oo-agents-nvidia wheel")
+    if args.gate_config is None or not args.gate_config.is_file():
+        die("--ci requires an existing --gate-config")
+    gate_config = args.gate_config.resolve()
+    if gate_config.suffix not in {".yaml", ".yml"}:
+        die("--gate-config must be an llm_config.yaml file")
     if args.artifact_dir is None:
         die("--ci requires --artifact-dir")
     candidate_ref = validate_candidate_ref(args.candidate_ref) if args.candidate_ref else None
@@ -1717,8 +1884,6 @@ def ci_main(args: argparse.Namespace) -> int:
         die("an unmerged candidate can never create a draft")
     if args.checks_only and args.create_draft:
         die("--checks-only can never be combined with --create-draft")
-    if not os.getenv("NVIDIA_INTERNAL_API_KEY"):
-        die("NVIDIA_INTERNAL_API_KEY is required for the live capability gate")
     if not unmerged_candidate and not os.getenv("GH_TOKEN"):
         die("GH_TOKEN is required in CI to inspect and reconcile release state")
     validate_https_url(args.pipeline_url, "pipeline URL")
@@ -1747,9 +1912,9 @@ def ci_main(args: argparse.Namespace) -> int:
                 "canonical_github_pull_ref" if unmerged_candidate else "github_main"
             ),
             "nooa_dev_sha": controller_sha,
-            "internal_model_wheel": {
-                "filename": internal_wheel.name,
-                "sha256": sha256(internal_wheel),
+            "gate_config": {
+                "filename": gate_config.name,
+                "sha256": sha256(gate_config),
             },
             "pipeline_url": args.pipeline_url,
             "job_url": args.job_url,
@@ -1769,6 +1934,7 @@ def ci_main(args: argparse.Namespace) -> int:
             ci=True,
             allow_unmerged_candidate=unmerged_candidate,
         )
+        provider_preflight(gate_config)
         manifest.update(
             previous_release_tag=prev_tag,
             previous_release_sha=prev_sha,
@@ -1792,6 +1958,8 @@ def ci_main(args: argparse.Namespace) -> int:
         distributions = _copy_distributions(artifact_dir)
         manifest.update(distributions=distributions)
 
+        provider_checks(artifact_dir, manifest, gate_config=gate_config)
+
         manifest.update(capability={"hard_gate_outcome": "running"})
         try:
             diff, baseline, candidate = capability_diff(
@@ -1801,7 +1969,7 @@ def ci_main(args: argparse.Namespace) -> int:
                 args.runs,
                 args.limit,
                 strict_ci=True,
-                internal_wheel=internal_wheel,
+                gate_config=gate_config,
                 artifact_dir=artifact_dir,
                 sample_timeout=args.sample_timeout,
                 hang_timeout=args.hang_timeout,
@@ -1880,9 +2048,11 @@ def local_main(args: argparse.Namespace) -> int:
         args.create_draft
         or args.candidate_sha
         or args.candidate_ref
-        or args.internal_wheel
         or args.artifact_dir
+        or args.gate_config
     ):
+        # Locally, the provider checks and the capability diff both resolve
+        # model aliases from the developer's environment, so they agree.
         die("CI-only arguments require --ci")
 
     models = args.models.split(",") if args.models else GATE_MODELS
@@ -1892,13 +2062,19 @@ def local_main(args: argparse.Namespace) -> int:
 
     quickstart_api_key()
     head_sha, prev_tag, _prev_sha, existing = preflight(args.tag, args.allow_dirty)
+    if not args.skip_capability:
+        provider_preflight(None)
     fast_checks()
     build_and_smoke(args.tag, head_sha)
 
     report = ""
     if args.skip_capability:
-        warn("capability diff SKIPPED — no evidence this release is free of regressions")
+        warn(
+            "provider checks and capability diff SKIPPED — no evidence this release "
+            "is free of regressions"
+        )
     else:
+        provider_checks(REPORT_PATH.parent)
         diff, _baseline, _candidate = capability_diff(
             prev_tag, head_sha, models, args.runs, args.limit
         )

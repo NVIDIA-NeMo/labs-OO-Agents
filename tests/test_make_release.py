@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -543,14 +545,17 @@ def test_strict_fast_checks_sync_all_public_ci_dependencies_first(mr, monkeypatc
     )
 
 
-def test_strict_arm_uses_explicit_wheel_without_env_or_ambient_extras(mr, tmp_path, monkeypatch):
+def test_strict_arm_uses_explicit_gate_config_without_env_or_ambient_extras(
+    mr, tmp_path, monkeypatch
+):
     tree = tmp_path / "tree"
     tree.mkdir()
-    (tree / "uv.lock").write_text("locked")
-    wheel = tmp_path / "nemo_oo_agents_nvidia-0.1.0-py3-none-any.whl"
-    wheel.write_bytes(b"wheel")
+    (tree / "uv.lock").write_text("locked", encoding="utf-8")
+    gate_config = tmp_path / "gate.yaml"
+    gate_config.write_text("models: {}\n", encoding="utf-8")
     output_root = tmp_path / "evidence"
     commands = []
+    envs = {}
     eval_env = None
 
     def forbidden_extras():
@@ -559,6 +564,7 @@ def test_strict_arm_uses_explicit_wheel_without_env_or_ambient_extras(mr, tmp_pa
     def fake_run(cmd, **kwargs):
         nonlocal eval_env
         commands.append(cmd)
+        envs[tuple(cmd)] = kwargs.get("env")
         if "eval_pipeline" in cmd:
             eval_env = kwargs["env"]
             result_dir = output_root / "candidate" / "run"
@@ -572,6 +578,7 @@ def test_strict_arm_uses_explicit_wheel_without_env_or_ambient_extras(mr, tmp_pa
     monkeypatch.setattr(mr, "run", fake_run)
     monkeypatch.setattr(mr, "env_extras", forbidden_extras)
     monkeypatch.setenv("OTLP_ENDPOINT", "https://viewer.invalid/v1/traces")
+    monkeypatch.setenv("NEMO_OO_LLM_CONFIG", str(tmp_path / "ambient.yaml"))
 
     arm = mr.run_capability_arm(
         tree,
@@ -581,7 +588,7 @@ def test_strict_arm_uses_explicit_wheel_without_env_or_ambient_extras(mr, tmp_pa
         1,
         1,
         strict_ci=True,
-        internal_wheel=wheel,
+        gate_config=gate_config,
         output_root=output_root,
         sample_timeout=10,
         hang_timeout=20,
@@ -590,7 +597,10 @@ def test_strict_arm_uses_explicit_wheel_without_env_or_ambient_extras(mr, tmp_pa
 
     assert arm.counts() == (1, 1)
     assert ["uv", "sync", "--frozen", "--all-extras", "--no-extra", "sandbox"] in commands
-    assert any(str(wheel) in cmd and "pip" in cmd for cmd in commands)
+    assert not any("pip" in cmd or "--with" in cmd for cmd in commands)
+    alias_check = next(cmd for cmd in commands if "-c" in cmd)
+    assert envs[tuple(alias_check)]["NEMO_OO_LLM_CONFIG"] == str(gate_config)
+    assert eval_env["NEMO_OO_LLM_CONFIG"] == str(gate_config)
     eval_cmd = next(cmd for cmd in commands if "eval_pipeline" in cmd)
     assert "--no-cache" in eval_cmd and "--trace-files" in eval_cmd
     assert "--timeout" in eval_cmd and "--hang-timeout" in eval_cmd
@@ -598,9 +608,9 @@ def test_strict_arm_uses_explicit_wheel_without_env_or_ambient_extras(mr, tmp_pa
     assert not (tree / ".env").exists()
 
 
-def test_strict_capability_installs_same_wheel_in_both_fresh_arms(mr, tmp_path, monkeypatch):
-    wheel = tmp_path / "nemo_oo_agents_nvidia-0.1.0-py3-none-any.whl"
-    wheel.write_bytes(b"wheel")
+def test_strict_capability_loads_same_gate_config_in_both_fresh_arms(mr, tmp_path, monkeypatch):
+    gate_config = tmp_path / "gate.yaml"
+    gate_config.write_text("models: {}\n", encoding="utf-8")
     calls = []
 
     @contextmanager
@@ -610,7 +620,7 @@ def test_strict_capability_installs_same_wheel_in_both_fresh_arms(mr, tmp_path, 
         yield tree
 
     def fake_arm(tree, label, cache_key, models, runs, limit, **kwargs):
-        calls.append((tree, kwargs["internal_wheel"], kwargs["strict_ci"]))
+        calls.append((tree, kwargs["gate_config"], kwargs["strict_ci"]))
         arm = mr.ArmResults(label)
         arm.by_case["case"] = [True]
         arm.case_tier["case"] = "stable"
@@ -627,13 +637,13 @@ def test_strict_capability_installs_same_wheel_in_both_fresh_arms(mr, tmp_path, 
         1,
         1,
         strict_ci=True,
-        internal_wheel=wheel,
+        gate_config=gate_config,
         artifact_dir=tmp_path / "artifacts",
     )
 
     assert diff.hard_gate_passed
     assert len(calls) == 2
-    assert all(call[1:] == (wheel, True) for call in calls)
+    assert all(call[1:] == (gate_config, True) for call in calls)
     assert calls[0][0] != calls[1][0]
 
 
@@ -729,8 +739,8 @@ def test_public_notes_have_a_fallback_when_github_returns_no_changes(mr):
 
 
 def _ci_args(mr, tmp_path):
-    wheel = tmp_path / "nemo_oo_agents_nvidia-0.1.0-py3-none-any.whl"
-    wheel.write_bytes(b"wheel")
+    gate_config = tmp_path / "gate-llm_config.yaml"
+    gate_config.write_text("models: {}\n", encoding="utf-8")
     return mr._parser().parse_args(
         [
             "v1.2.3",
@@ -739,8 +749,8 @@ def _ci_args(mr, tmp_path):
             "a" * 40,
             "--controller-sha",
             "b" * 40,
-            "--internal-wheel",
-            str(wheel),
+            "--gate-config",
+            str(gate_config),
             "--artifact-dir",
             str(tmp_path / "artifacts"),
             "--pipeline-url",
@@ -758,7 +768,6 @@ def test_unmerged_candidate_requires_reduced_scope_and_never_drafts(mr, tmp_path
     args = _ci_args(mr, tmp_path)
     args.candidate_ref = "refs/pull/163/head"
     args.create_draft = False
-    monkeypatch.setenv("NVIDIA_INTERNAL_API_KEY", "disposable-test-key")
     monkeypatch.delenv("GH_TOKEN", raising=False)
 
     with pytest.raises(mr.ReleaseError, match="requires a reduced rehearsal"):
@@ -779,7 +788,6 @@ def test_unmerged_rehearsal_does_not_require_github_token(mr, tmp_path, monkeypa
     args.models = "claude-haiku"
     args.runs = 1
     args.limit = 1
-    monkeypatch.setenv("NVIDIA_INTERNAL_API_KEY", "disposable-test-key")
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.setattr(mr, "tool_versions", lambda _image: {})
     monkeypatch.setattr(mr, "sha256", lambda _path: "e" * 64)
@@ -790,6 +798,8 @@ def test_unmerged_rehearsal_does_not_require_github_token(mr, tmp_path, monkeypa
     )
     monkeypatch.setattr(mr, "fast_checks", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(mr, "build_and_smoke", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(mr, "provider_preflight", lambda _gate_config: None)
+    monkeypatch.setattr(mr, "provider_checks", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(mr, "_copy_distributions", lambda _path: [])
     base = mr.ArmResults("base")
     head = mr.ArmResults("head")
@@ -814,12 +824,19 @@ def test_unmerged_rehearsal_does_not_require_github_token(mr, tmp_path, monkeypa
 
 
 @pytest.mark.parametrize(
-    "failure_point", ["deterministic", "quickstarts", "infrastructure", "hard-gate"]
+    "failure_point",
+    [
+        "provider-preflight",
+        "deterministic",
+        "quickstarts",
+        "provider",
+        "infrastructure",
+        "hard-gate",
+    ],
 )
 def test_ci_never_creates_draft_after_gate_failure(mr, tmp_path, monkeypatch, failure_point):
     """Any hard gate failure must prevent draft creation."""
     args = _ci_args(mr, tmp_path)
-    monkeypatch.setenv("NVIDIA_INTERNAL_API_KEY", "masked")
     monkeypatch.setenv("GH_TOKEN", "masked")
     monkeypatch.setattr(mr, "tool_versions", lambda _image: {})
     monkeypatch.setattr(
@@ -828,8 +845,25 @@ def test_ci_never_creates_draft_after_gate_failure(mr, tmp_path, monkeypatch, fa
         lambda *_args, **_kwargs: ("a" * 40, "v1.2.2", "d" * 40, None),
     )
     monkeypatch.setattr(mr, "sha256", lambda _path: "e" * 64)
-    monkeypatch.setattr(mr, "build_and_smoke", lambda *_args, **_kwargs: [])
+    builds = []
+    monkeypatch.setattr(mr, "build_and_smoke", lambda *_args, **_kwargs: builds.append(True))
+
+    def provider_preflight(gate_config):
+        assert gate_config == args.gate_config.resolve()
+        if failure_point == "provider-preflight":
+            raise mr.ReleaseError("release-gate-openai: NVIDIA_INFERENCE_API_KEY is not set")
+
+    monkeypatch.setattr(mr, "provider_preflight", provider_preflight)
     monkeypatch.setattr(mr, "_copy_distributions", lambda _path: [])
+    provider_calls = []
+
+    def providers(*_args, **_kwargs):
+        assert _kwargs["gate_config"] == args.gate_config.resolve()
+        provider_calls.append(True)
+        if failure_point == "provider":
+            raise mr.ReleaseError("provider replay failed")
+
+    monkeypatch.setattr(mr, "provider_checks", providers, raising=False)
     draft_calls = []
     monkeypatch.setattr(mr, "create_or_update_draft", lambda *_args: draft_calls.append(True))
 
@@ -864,13 +898,16 @@ def test_ci_never_creates_draft_after_gate_failure(mr, tmp_path, monkeypatch, fa
     with pytest.raises(mr.ReleaseError):
         mr.ci_main(args)
     assert draft_calls == []
+    if failure_point == "provider-preflight":
+        assert builds == [] and provider_calls == []
+    if failure_point == "provider":
+        assert provider_calls == [True]
     manifest = json.loads((tmp_path / "artifacts" / "release-manifest.json").read_text())
     assert manifest["status"] == "failed"
 
 
 def test_noninteractive_ci_drafts_when_only_advisories_exist(mr, tmp_path, monkeypatch):
     args = _ci_args(mr, tmp_path)
-    monkeypatch.setenv("NVIDIA_INTERNAL_API_KEY", "masked")
     monkeypatch.setenv("GH_TOKEN", "masked")
     monkeypatch.setattr(mr, "tool_versions", lambda _image: {})
     monkeypatch.setattr(
@@ -881,6 +918,11 @@ def test_noninteractive_ci_drafts_when_only_advisories_exist(mr, tmp_path, monke
     monkeypatch.setattr(mr, "sha256", lambda _path: "e" * 64)
     monkeypatch.setattr(mr, "fast_checks", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(mr, "build_and_smoke", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(mr, "provider_preflight", lambda _gate_config: None)
+    provider_calls = []
+    monkeypatch.setattr(
+        mr, "provider_checks", lambda *_args, **_kwargs: provider_calls.append(True)
+    )
     monkeypatch.setattr(mr, "_copy_distributions", lambda _path: [])
     base = mr.ArmResults("base")
     head = mr.ArmResults("head")
@@ -895,6 +937,7 @@ def test_noninteractive_ci_drafts_when_only_advisories_exist(mr, tmp_path, monke
     draft_calls = []
 
     def fake_draft(*call_args):
+        assert provider_calls == [True]
         draft_calls.append(call_args)
         return "https://github.example/draft", 42
 
@@ -913,6 +956,245 @@ def test_release_runner_contains_no_publish_operation(mr):
     source = (REPO / "scripts/make_release.py").read_text()
     assert "--draft=false" not in source
     assert "def publish(" not in source
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "passed",
+        "skipped",
+        "failure",
+        "error",
+        "empty",
+        "partial",
+        "missing",
+        "malformed",
+        "exit",
+        "duplicate",
+        "wrong_name",
+        "wrong_module",
+    ],
+)
+def test_provider_gate_requires_seven_passes(mr, monkeypatch, tmp_path, outcome):
+    monkeypatch.setenv("NOOA_TEST_OMITTED_REASONING", "1")
+    calls = []
+    identities = sorted(mr.provider_cases())
+    first = identities[0]
+    nodes = {
+        (path.removesuffix(".py").replace("/", "."), function): path
+        for path, function in (node.split("::") for node in mr.PROVIDER_TESTS)
+    }
+
+    def run(cmd, **kwargs):
+        calls.append(cmd[-1])
+        assert kwargs["env"]["NOOA_RUN_OPEN_MODEL_REPLAY"] == "1"
+        assert kwargs["env"]["NOOA_RUN_CACHE_RESUME_LIVE"] == "1"
+        assert "NOOA_TEST_OMITTED_REASONING" not in kwargs["env"]
+        assert kwargs["timeout"] == 900
+        assert kwargs["check"] is False
+        assert cmd[cmd.index("--reruns") + 1] == "0"
+        # One case per process: "<path>::<function>[<family>]".
+        path, case = cmd[-1].split("::")
+        module = path.removesuffix(".py").replace("/", ".")
+        identity = (module, case)
+        assert identity in identities
+        assert nodes[(module, case.split("[")[0])] == path
+        report = Path(cmd[cmd.index("--junitxml") + 1])
+        if outcome == "exit" and identity == first:
+            raise mr.ReleaseError("pytest failed")
+        if outcome == "missing" and identity == first:
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        if outcome == "malformed" and identity == first:
+            report.write_text("invalid", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        written = identity
+        if identity == first:
+            if outcome == "duplicate":
+                written = identities[1]
+            elif outcome == "wrong_name":
+                written = (first[0], "unrelated_test")
+            elif outcome == "wrong_module":
+                written = ("unrelated_module", first[1])
+        keep = outcome != "empty" and not (outcome == "partial" and identity == first)
+        child = (
+            f"<{outcome}/>"
+            if outcome in {"skipped", "failure", "error"} and identity == first
+            else ""
+        )
+        report.write_text(
+            "<testsuites><testsuite>"
+            + (
+                f'<testcase classname="{written[0]}" name="{written[1]}">{child}</testcase>'
+                if keep
+                else ""
+            )
+            + "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(mr, "run", run)
+    manifest = mr.ReleaseManifest(tmp_path / "manifest.json", {})
+    if outcome == "passed":
+        mr.provider_checks(tmp_path, manifest)
+        assert manifest.data["provider_validation"]["outcome"] == "passed"
+    else:
+        with pytest.raises(mr.ReleaseError):
+            mr.provider_checks(tmp_path, manifest)
+        assert manifest.data["provider_validation"]["outcome"] == "failed"
+    # Every case runs in its own process, even when another case fails.
+    assert sorted(calls) == sorted(
+        f"{node}[{family}]" for node, families in mr.PROVIDER_TESTS.items() for family in families
+    )
+
+
+@pytest.mark.parametrize("with_config", [False, True])
+def test_provider_preflight_checks_aliases_without_provider_calls(
+    mr, monkeypatch, tmp_path, with_config
+):
+    gate_config = tmp_path / "gate.yaml" if with_config else None
+    monkeypatch.setenv("NEMO_OO_LLM_CONFIG", "/ambient.yaml")
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs["env"].get("NEMO_OO_LLM_CONFIG")))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(mr, "run", run)
+    mr.provider_preflight(gate_config)
+    assert calls == [
+        (
+            ["uv", "run", "--frozen", "python", "-m", "tests.integration._release_gate"],
+            str(gate_config) if gate_config else "/ambient.yaml",
+        )
+    ]
+
+
+def test_provider_preflight_runs_the_real_alias_check(mr):
+    """Without the gate config the check fails before any build or paid call."""
+    proc = subprocess.run(
+        [sys.executable, "-m", "tests.integration._release_gate"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0:
+        pytest.skip("release-gate aliases are installed in this environment")
+    assert "release-gate-openai" in proc.stderr
+
+
+def test_provider_gate_reports_unwritable_evidence_directory(mr, monkeypatch, tmp_path):
+    def unwritable(*_args, **_kwargs):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(mr.tempfile, "mkdtemp", unwritable)
+    monkeypatch.setattr(mr, "run", lambda *_args, **_kwargs: pytest.fail("ran pytest"))
+    manifest = mr.ReleaseManifest(tmp_path / "manifest.json", {})
+    with pytest.raises(mr.ReleaseError, match="No space left on device"):
+        mr.provider_checks(tmp_path / "artifacts", manifest)
+    assert manifest.data["provider_validation"]["outcome"] == "failed"
+
+
+def test_provider_gate_cases_match_the_collected_live_tests(mr, tmp_path):
+    """Renaming a test, module or family must change the gate's expected cases too."""
+    report = tmp_path / "collected.xml"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"NOOA_RUN_CACHE_RESUME_LIVE", "NOOA_RUN_OPEN_MODEL_REPLAY"}
+    }
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-m",
+            "integration",
+            "-o",
+            "junit_family=xunit1",
+            "--junitxml",
+            str(report),
+            *mr.PROVIDER_TESTS,
+        ],
+        cwd=REPO,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    cases = ET.parse(report).findall(".//testcase")
+    assert all(case.find("skipped") is not None for case in cases)  # no provider calls
+    assert {(case.get("classname"), case.get("name")) for case in cases} == mr.provider_cases()
+    assert len(cases) == len(mr.provider_cases())
+
+
+@pytest.mark.parametrize("with_config", [False, True])
+def test_provider_gate_loads_gate_config_through_env(mr, monkeypatch, tmp_path, with_config):
+    gate_config = tmp_path / "gate.yaml" if with_config else None
+    monkeypatch.setenv("NEMO_OO_LLM_CONFIG", "/ambient.yaml")
+
+    def run(cmd, **kwargs):
+        assert cmd[:4] == ["uv", "run", "--frozen", "pytest"]
+        expected = str(gate_config) if gate_config else "/ambient.yaml"
+        assert kwargs["env"]["NEMO_OO_LLM_CONFIG"] == expected
+        raise mr.ReleaseError("stop before provider calls")
+
+    monkeypatch.setattr(mr, "run", run)
+    with pytest.raises(mr.ReleaseError, match="stop before provider calls"):
+        mr.provider_checks(tmp_path, gate_config=gate_config)
+
+
+def test_local_release_rejects_gate_config(mr, tmp_path):
+    """Local provider checks and capability diff both use the ambient registry."""
+    gate_config = tmp_path / "gate.yaml"
+    args = mr._parser().parse_args(["v1.2.3", "--gate-config", str(gate_config)])
+    with pytest.raises(mr.ReleaseError, match="require --ci"):
+        mr.local_main(args)
+
+
+def _stub_local_release(mr, monkeypatch, order):
+    monkeypatch.setattr(mr, "quickstart_api_key", lambda: "test-key")
+    monkeypatch.setattr(mr, "preflight", lambda *_args: ("a" * 40, "v1.2.2", "b" * 40, None))
+    monkeypatch.setattr(mr, "fast_checks", lambda: None)
+    monkeypatch.setattr(mr, "build_and_smoke", lambda *_args: order.append("build"))
+    monkeypatch.setattr(
+        mr,
+        "provider_preflight",
+        lambda gate_config: order.append(("provider_preflight", gate_config)),
+    )
+    monkeypatch.setattr(
+        mr,
+        "provider_checks",
+        lambda *_args, **kwargs: order.append(("provider_checks", kwargs.get("gate_config"))),
+    )
+    clean = mr.Diff(markdown="clean")
+    monkeypatch.setattr(
+        mr,
+        "capability_diff",
+        lambda *_args, **_kwargs: order.append("capability") or (clean, None, None),
+    )
+
+
+def test_local_release_checks_provider_setup_before_build(mr, monkeypatch):
+    order = []
+    _stub_local_release(mr, monkeypatch, order)
+    assert mr.local_main(mr._parser().parse_args(["v1.2.3", "--checks-only"])) == 0
+    assert order == [
+        ("provider_preflight", None),
+        "build",
+        ("provider_checks", None),
+        "capability",
+    ]
+
+
+def test_skip_capability_also_skips_paid_provider_checks(mr, monkeypatch):
+    order = []
+    _stub_local_release(mr, monkeypatch, order)
+    args = mr._parser().parse_args(["v1.2.3", "--skip-capability", "--checks-only"])
+    assert mr.local_main(args) == 0
+    assert order == ["build"]
 
 
 def test_existing_publication_workflow_still_uses_published_release_trigger():

@@ -14,16 +14,19 @@ private `interactive-agents/nooa-dev` GitLab project. Supply both:
   from public GitHub `main`.
 
 The controller freezes that SHA. A later push to `main` does not change the
-candidate under test. The job builds the internal NVIDIA model-alias wheel from
-the controller commit, clones this repository at the candidate, and calls
-`scripts/make_release.py --ci`. The public runner remains the implementation of
+candidate under test. The job supplies the release-gate model aliases as an
+`llm_config.yaml` from the controller commit, clones this repository at the
+candidate, and calls `scripts/make_release.py --ci --gate-config <file>`. The
+runner loads that file through `NEMO_OO_LLM_CONFIG`. The public runner remains the implementation of
 the gate; GitLab YAML only provisions and invokes it.
 
 The strict gate performs:
 
-1. Ruff lint and formatting, SPDX checks, unit tests, and explicit OS sandbox
+1. Checks, without provider calls, that every provider-check model alias
+   resolves from that gate config and that its credential variable is set.
+2. Ruff lint and formatting, SPDX checks, unit tests, and explicit OS sandbox
    containment tests.
-2. Builds all six wheels and source distributions under a temporary local tag,
+3. Builds all six wheels and source distributions under a temporary local tag,
    verifies their versions, and smoke-tests imports and `nooa --version` in a
    clean environment. In a separate core-only environment, installs the built
    `nooa` wheel from outside the checkout with freshly resolved PyPI dependencies
@@ -35,15 +38,20 @@ The strict gate performs:
    result check, example, dependency install, or timeout blocks the
    release. The examples use the quickstart helper's NVIDIA inference route and
    the protected inference key; no internal model adapter is installed.
-3. Runs the full capability suite for the candidate and previous release, fresh
+4. Runs seven bounded [provider replay/cache checks](docs/release-provider-validation.md)
+   on the candidate, in parallel, one pytest process each (17 capped provider requests,
+   no retries; each case's output goes to its private log), including SQLite resume
+   and changing trailing dynamic context. Missing or skipped results fail the gate.
+5. Runs the full capability suite for the candidate and previous release, fresh
    and back-to-back: four gate models, three runs, full data, no response cache.
-4. Writes private results, traces, distributions, checksums, a JSON manifest,
+6. Writes private results, traces, distributions, checksums, a JSON manifest,
    and sanitized public notes to the GitLab job artifacts.
-5. After every hard gate passes, creates or safely updates one GitHub **draft**
+7. After every hard gate passes, creates or safely updates one GitHub **draft**
    targeting the exact tested SHA.
 
-The candidate and baseline environments receive the same explicit
-`nemo-oo-agents-nvidia` wheel. Strict CI never copies `.env`, discovers ambient
+The candidate and baseline environments load the same explicit gate config
+through `NEMO_OO_LLM_CONFIG`; its filename and SHA-256 are recorded in the
+manifest. Strict CI never copies `.env`, discovers ambient
 packages, or reuses capability results from another candidate. Each sample,
 stalled run, and complete arm has a timeout; completed JSONL evidence remains
 available when a later sample fails.
@@ -130,9 +138,10 @@ uv run python scripts/make_release.py v0.0.10
 ```
 
 This is deliberately narrower than the old workflow: it may create a draft but
-cannot publish it. It retains local compatibility for model aliases, prompts
-before drafting advisory results, and still blocks the capability floor. Use it
-only for recovery, record the evidence separately, and publish only through the
+cannot publish it. It uses the model aliases installed in the local environment
+for both the provider checks and the capability comparison, prompts before
+drafting advisory results, and still blocks the capability floor. Use it only
+for recovery, record the evidence separately, and publish only through the
 GitHub draft UI.
 
 ## Trusted Publishing setup
