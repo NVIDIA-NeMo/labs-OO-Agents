@@ -169,16 +169,18 @@ async def test_url_mode_registers_again_when_the_stored_registration_differs(ser
     "settings",
     [{"oauth_redirect_uri": "http://localhost:9/cb"}, {"oauth_client_id": "fixed"}],
 )
-async def test_a_configured_redirect_or_client_id_keeps_the_pasted_sign_in(
+async def test_a_configured_redirect_or_client_id_shows_the_prompt_and_is_pasted(
     servers, oauth_server, settings
 ):
+    """The client still shows the link; no listener, so the pasted address finishes it."""
     shown = _url_mode(servers)
     servers.register("remote", url=oauth_server.url, **settings)
     approve(servers, "remote")
     with pytest.raises(MCPSignInRequired) as needed:
         await servers.connect(["remote"])
     try:
-        assert not needed.value.via_url and shown == []
+        assert needed.value.via_url and needed.value.paste
+        assert [name for name, _ in shown] == ["remote"]
         assert "copy its address and paste it here" in str(needed.value)
         assert not _redirect_of(servers.sign_in_url("remote")).startswith("http://127.0.0.1:")
     finally:
@@ -215,7 +217,8 @@ async def test_a_listener_that_cannot_bind_falls_back_to_pasting(
     with pytest.raises(MCPSignInRequired) as needed:
         await servers.connect(["remote"])
     try:
-        assert not needed.value.via_url and shown == []
+        assert needed.value.via_url and needed.value.paste
+        assert [name for name, _ in shown] == ["remote"]
         assert _redirect_of(servers.sign_in_url("remote")) == DEFAULT_REDIRECT_URI
     finally:
         await servers.aclose()
