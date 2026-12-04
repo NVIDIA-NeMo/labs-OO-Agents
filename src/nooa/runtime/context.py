@@ -65,7 +65,13 @@ class ContextApi(Skill):
         Accepts:
         - ``str``: Literal text, placed in volatile suffix.
         - ``Context(value=...|expr=..., prefix=bool)``: Full control over content and placement.
-        - ``None``: Suppress the block from prompt rendering.
+        - ``None``: Suppress the block and discard its stored user declaration.
+
+        To restore a user block, retain its original value/expression and prefix
+        separately and reassign them. A snapshot taken while suppressed retains
+        only the mask. This API has no mask-only restore for blocks supplied by
+        skills, decorators or scopes; copying a skill expression here changes its
+        evaluation owner to the agent.
         """
         self._context[key] = value
 

@@ -10,7 +10,11 @@ to follow semantic versioning.
   and `enable()` helpers. Use `context.set(key, expr=...)`,
   `context[key] = Context(value, prefix=True)`, or `context[key] = None`.
   Restore suppressed user blocks by assigning their original value or expression
-  and prefix setting explicitly. Internal `ContextManager` methods remain available.
+  and prefix setting explicitly; retain these separately before suppression,
+  including across restarts, since a snapshot of a suppressed block retains only
+  its mask. For temporary masking of skill, decorator or scoped blocks, host code
+  can still use `ContextManager.disable()` / `enable()` without changing the owner.
+  The public API has no mask-only restore.
 
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
