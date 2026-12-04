@@ -277,7 +277,10 @@ def _literal_limit_sites(tree: ast.Module) -> list[tuple[int, str]]:
             literal += [kw for kw in node.keywords if _is_positive_int(kw.value)]
             # Report a keyword on its value's line: that is where its exemption comment sits.
             sites += [
-                (getattr(arg, "value", arg).lineno, "Limits(...) with a literal number")
+                (
+                    (arg.value if isinstance(arg, ast.keyword) else arg).lineno,
+                    "Limits(...) with a literal number",
+                )
                 for arg in literal
             ]
             continue
@@ -407,6 +410,8 @@ def test_hand_rolled_detector(source: str, expected: int) -> None:
         ("cut(text, head=80, tail=40)", 2),
         ("TextStream(unit='chars', head=limit, tail=limit // 2)", 0),
         ("Limits(max_chars=50_000)", 1),
+        ("Limits(80)", 1),
+        ("Limits(\n    80,\n    max_chars=50_000,\n)", 2),
         ("Limits(max_chars=config.max_chars)", 0),
         ("cut(text, head=0, tail=0)", 0),
         ("frame.head(n=5)", 0),
