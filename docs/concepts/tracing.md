@@ -206,16 +206,21 @@ The reference setting has a protocol maximum of 100,000, shared with the
 reader's work cap, so validated collection settings cannot produce an
 operation that exceeds the reader's reference bound.
 
-Compaction prepares bounded child identities and its sequence before changing
-the archive, without holding the capture lock during storage reads. After
-storage succeeds, diagnostic operation exports wait until the outermost
-type/wildcard notification chain returns or raises, including nested Summary
-notifications. Export cleanup preserves a notification's original exception.
-If storage fails after reservation, that unexported operation counts as omitted
-rather than reporting a successful compaction. Subscriber reads retain their
-observed sequence. Optional synchronous exports can still delay the traced
-operation's return; they do not run between those notification handlers. This does not
-defer unrelated tracing configured by the application.
+New-summary creation prepares bounded child identities and its sequence before
+changing the archive, without holding the capture lock during storage reads.
+Same-range rewrites are observed after the stored text is updated; a no-op is
+observed after resolving the existing range. Neither same-range path emits a
+new Summary notification. If creation fails after reservation, that unexported
+operation counts as omitted rather than reporting a successful compaction.
+
+After storage succeeds, diagnostic exports wait until every participating
+type/wildcard notification finishes, including synchronous nesting and workers
+with propagated context. A returning parent does not seal another worker's
+still-active notification window. The last notification owner drains the shared
+completions; this does not make the parent wait for an unfinished worker.
+Export cleanup preserves a notification's original exception. Subscriber reads
+retain their observed sequence. Synchronous export can still delay an operation's
+return after notification; unrelated application tracing is not deferred.
 
 If a handler starts another compaction, its diagnostic-only child lookups are
 omitted and counted rather than adding storage I/O to the outer notification.
@@ -225,16 +230,30 @@ notification are not re-read if a subscriber changes or clears the archive.
 
 Await child tasks within the scope. A child that outlives it is not part of
 that sealed observation window. Nested scopes are independent captures, not
-duplicate records in their parent. Threads participate only when the Python
-context is propagated (for example, `asyncio.to_thread`); those observations
+duplicate records in their parent. A scope opened and closed within a Summary
+handler can successfully return events yet omit those read rows: their queued
+completion runs after that scope has sealed. The report records the expected
+operation and omission, not a false absence of reads. Its trace context detaches
+immediately; the scope span's export also waits for notification, with its end
+timestamp anchored to lexical scope exit. Nonrecording scopes queue no export.
+
+Threads participate only when the Python context is propagated (for example,
+`asyncio.to_thread`); those observations
 reserve metadata and update counters under the capture lock, but export spans
 outside it. Counter sealing does not wait for an in-flight operation export:
 unfinished operations count as omitted, and late success/failure cannot change
-the sealed counters. Ending the scope then exports its own span; synchronous
-export can still delay scope exit, including behind a serialized operation
+the sealed counters. Outside notification, ending a scope exports its own span
+synchronously and can delay scope exit, including behind a serialized operation
 write. A late operation span can still arrive, so that report remains partial.
 Other threads and separate processes need their own scope. No cross-process
 coordination is introduced.
+
+The JSONL and portable-journal file exporters serialize writes per actual target
+file, including path aliases. A stalled file does not hold a cross-session I/O
+lock against concurrent exports to other files. This is not general resource
+isolation: same-file writes remain serialized, a single multi-session export
+batch is processed in order, and custom processors/exporters or the filesystem
+can introduce their own blocking. File-lock entries are reclaimed after use.
 
 Capture counters and reference checks distinguish complete metadata *within
 the observed public-API window* from partial or unverified metadata. Sampling,

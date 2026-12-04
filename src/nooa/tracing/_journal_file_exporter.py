@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
+from nooa.tracing._file_locks import FileLocks
 from nooa.tracing._otlp_serialize import build_resource_spans
 
 if TYPE_CHECKING:
@@ -38,9 +39,11 @@ class JournalFileWriter:
     """Thread-safe writer shared by the span exporter and LiteLLM callback."""
 
     def __init__(self, trace_dir: str | Path) -> None:
+        """Keep session metadata separate from per-target write serialization."""
         self.trace_dir = Path(trace_dir)
         self.trace_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._file_locks = FileLocks()
         self._initialized_files: set[Path] = set()
         self._default_session: str | None = None
 
@@ -53,11 +56,14 @@ class JournalFileWriter:
         return self.trace_dir / f"{session_id}.nooa.jsonl"
 
     def append(self, session_id: str | None, record: dict[str, Any]) -> None:
+        """Append one complete record without serializing unrelated session files."""
         path = self.path_for_session(session_id)
         line = json.dumps(record, separators=(",", ":"), ensure_ascii=False, default=str)
-        with self._lock:
+        with self._file_locks.for_path(path):
             path.parent.mkdir(parents=True, exist_ok=True)
-            if path not in self._initialized_files:
+            with self._lock:
+                initialized = path in self._initialized_files
+            if not initialized:
                 if not path.exists() or path.stat().st_size == 0:
                     manifest = {
                         JOURNAL_ENVELOPE_KEY: {
@@ -69,7 +75,8 @@ class JournalFileWriter:
                     }
                     with open(path, "a", encoding="utf-8") as fh:
                         fh.write(json.dumps(manifest, separators=(",", ":")) + "\n")
-                self._initialized_files.add(path)
+                with self._lock:
+                    self._initialized_files.add(path)
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
 

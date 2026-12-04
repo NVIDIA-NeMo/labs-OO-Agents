@@ -26,7 +26,18 @@ class _DeferredExports:
     def __init__(self) -> None:
         """Synchronize propagated threads without holding a lock during export."""
         self.pending: list[Callable[[], None]] | None = []
+        self.owners = 1
         self.lock = threading.Lock()
+
+    def acquire(self, finish: Callable[[], None] | None) -> bool:
+        """Join a still-open notification chain for this notification's lifetime."""
+        with self.lock:
+            if self.pending is None:
+                return False
+            self.owners += 1
+            if finish is not None:
+                self.pending.append(finish)
+            return True
 
     def add(self, finish: Callable[[], None] | None) -> bool:
         """Enqueue while open; inherited contexts cannot revive a drained queue."""
@@ -38,8 +49,13 @@ class _DeferredExports:
             return True
 
     def drain(self) -> None:
-        """Seal before invoking any completion, preserving application failures."""
+        """Only the last notification owner seals and drains the chain."""
         with self.lock:
+            if self.pending is None:
+                return
+            self.owners -= 1
+            if self.owners:
+                return
             pending, self.pending = self.pending, None
         for finish in pending or ():
             try:
@@ -59,16 +75,27 @@ def context_exports_deferred() -> bool:
     return window is not None and window.add(None)
 
 
+def complete_context_export(finish: Callable[[], None]) -> None:
+    """Run optional export after every active notification, without masking errors."""
+    try:
+        window = _deferred_exports.get()
+        if window is None or not window.add(finish):
+            finish()
+    except (Exception, asyncio.CancelledError) as exc:
+        _warn_failure(exc)
+
+
 @contextmanager
 def defer_context_exports(finish: Callable[[], None] | None = None) -> Iterator[None]:
-    """Defer diagnostic operations until the outer Summary notification finishes."""
+    """Defer exports until every participating Summary notification finishes."""
     parent = _deferred_exports.get()
-    if parent is not None and parent.add(finish):
-        yield
+    if parent is not None and parent.acquire(finish):
+        try:
+            yield
+        finally:
+            parent.drain()
         return
-    if finish is None and _observer.get() is None:
-        yield
-        return
+    # A subscriber may opt in later, even if notification starts without capture.
     window = _DeferredExports()
     window.add(finish)
     token = _deferred_exports.set(window)
@@ -147,8 +174,7 @@ def observe_context(
 
             if defer_export:
                 return finish_safely
-            if window is None or not window.add(finish_safely):
-                finish_safely()
+            complete_context_export(finish_safely)
     except (Exception, asyncio.CancelledError) as exc:
         # Do not log an exception message that could contain source/query text.
         _warn_failure(exc)

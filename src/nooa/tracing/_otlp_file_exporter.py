@@ -23,6 +23,7 @@ from pathlib import Path
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
+from nooa.tracing._file_locks import FileLocks
 from nooa.tracing._otlp_serialize import build_resource_spans
 
 log = logging.getLogger(__name__)
@@ -42,10 +43,12 @@ class OtlpJsonFileExporter(SpanExporter):
     """
 
     def __init__(self, trace_dir: str | Path):
+        """Keep routing metadata separate from each target's write lock."""
         self.trace_dir = Path(trace_dir)
         self.trace_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.Lock()
+        self._file_locks = FileLocks()
         self._initialized_files: set[Path] = set()
         self._default_file: Path | None = None
 
@@ -67,12 +70,13 @@ class OtlpJsonFileExporter(SpanExporter):
                 by_file.setdefault(target, []).append(span)
 
             for target_file, file_spans in by_file.items():
-                self._ensure_file(target_file)
                 resource_spans = build_resource_spans(file_spans)
                 payload = {"resourceSpans": resource_spans}
                 line = json.dumps(payload, separators=(",", ":"), default=str) + "\n"
-                with self._lock, open(target_file, "a", encoding="utf-8") as fh:
-                    fh.write(line)
+                with self._file_locks.for_path(target_file):
+                    self._ensure_file(target_file)
+                    with open(target_file, "a", encoding="utf-8") as fh:
+                        fh.write(line)
         except Exception as e:
             log.warning("Error exporting spans: %s", e, exc_info=True)
             return SpanExportResult.FAILURE
@@ -94,11 +98,13 @@ class OtlpJsonFileExporter(SpanExporter):
         return self._default_file
 
     def _ensure_file(self, path: Path) -> None:
-        """Create the file if it doesn't exist yet (thread-safe)."""
+        """Initialize under the caller's target lock, without global I/O locking."""
         with self._lock:
-            if path not in self._initialized_files:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.touch()
+            initialized = path in self._initialized_files
+        if not initialized:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            with self._lock:
                 self._initialized_files.add(path)
 
     # ------------------------------------------------------------------
@@ -111,6 +117,7 @@ class OtlpJsonFileExporter(SpanExporter):
         return f"otlp-file:{self.trace_dir / name}"
 
     def shutdown(self) -> None:
+        """Drop initialization metadata; active writes retain their target locks."""
         with self._lock:
             self._initialized_files.clear()
 

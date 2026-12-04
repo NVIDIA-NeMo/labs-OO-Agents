@@ -8,7 +8,9 @@ import asyncio
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from itertools import islice
+from time import time_ns
 from typing import Any
 from uuid import uuid4
 from weakref import WeakKeyDictionary
@@ -20,6 +22,7 @@ from nooa.context_blocks import EventStatus
 from nooa.events import EventBase, Summary
 from nooa.runtime._context_observation import (
     _observer,
+    complete_context_export,
     context_exports_deferred,
     metadata_digest,
 )
@@ -215,12 +218,17 @@ def context_diagnostics() -> Iterator[None]:
     the current ``TruncationConfig`` at each operation. No-op without a recording
     tracer. Nested scopes are separate captures; a child task must be awaited
     within its scope to remain in that capture's observation window.
+    Reads queued by an outer Summary notification count as omitted if this
+    scope closes before that notification finishes. Its span context detaches
+    immediately; exporting the scope span is also deferred during notification.
 
     API returns do not establish model delivery, interpretation or correctness.
     Direct backend reads and membership checks are not public evidence returns.
     Nothing here infers the reason for compaction or measures provider cost.
     """
     scope = ExitStack()
+    span = None
+    recording = False
     capture = None
     token = None
     try:
@@ -228,10 +236,14 @@ def context_diagnostics() -> Iterator[None]:
             tracer = trace.get_tracer(__name__)
             span = scope.enter_context(
                 tracer.start_as_current_span(
-                    "context_diagnostics", record_exception=False, set_status_on_exception=False
+                    "context_diagnostics",
+                    record_exception=False,
+                    set_status_on_exception=False,
+                    end_on_exit=False,
                 )
             )
-            if span.is_recording():
+            recording = span.is_recording()
+            if recording:
                 capture = _Capture(tracer, span)
                 token = _observer.set(capture)
         except (Exception, asyncio.CancelledError):
@@ -252,3 +264,12 @@ def context_diagnostics() -> Iterator[None]:
             scope.close()
         except (Exception, asyncio.CancelledError):
             pass
+        if span is not None:
+            try:
+                # Detach first; only the SDK end/export may wait for notification.
+                if recording:
+                    complete_context_export(partial(span.end, end_time=time_ns()))
+                else:
+                    span.end()
+            except (Exception, asyncio.CancelledError):
+                pass
