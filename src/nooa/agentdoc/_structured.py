@@ -58,12 +58,30 @@ def is_compiled_callable(obj: Any) -> bool:
     )
 
 
+def _is_python_member(value: Any) -> bool:
+    """True for a class attribute holding Python code (function, wrapper or property)."""
+    if isinstance(value, (classmethod, staticmethod)):
+        value = value.__func__
+    elif isinstance(value, property):
+        value = value.fget
+    return inspect.isfunction(value)
+
+
 def is_compiled_type(cls: type) -> bool:
     """Return True for classes implemented in C or C++ (C types, Boost.Python classes).
 
     Python classes (heap types with a Python metaclass) return False, also when
     they subclass a C type.
     """
+    try:
+        own = list(vars(cls).values())
+    except TypeError:
+        own = []
+    # Python code in the class's own namespace makes it a Python class, also when
+    # it subclasses a Boost.Python class and so inherits Boost's metaclass.
+    # Compiled classes wrap compiled functions in staticmethod (Boost's Define).
+    if any(_is_python_member(v) for v in own):
+        return False
     if getattr(type(cls), "__module__", None) == "Boost.Python":
         return True
     flags = getattr(cls, "__flags__", 0)
@@ -74,14 +92,6 @@ def is_compiled_type(cls: type) -> bool:
     # A mutable heap type is a Python class unless its own attributes are compiled
     # callables only (C heap types created without the immutable flag), and at
     # least one of them is a descriptor of this class (not an alias of a base's).
-    try:
-        own = list(vars(cls).values())
-    except TypeError:
-        return False
-    if any(
-        inspect.isfunction(v) or isinstance(v, (classmethod, staticmethod, property)) for v in own
-    ):
-        return False
     return any(is_compiled_callable(v) and getattr(v, "__objclass__", None) is cls for v in own)
 
 
@@ -1681,8 +1691,9 @@ def _extract_methods(obj: type) -> list[CallableInfo]:
                 continue
             if name in seen_names:
                 continue
-            # Skip Pydantic BaseModel methods
-            if name in _PYDANTIC_METHODS:
+            # Skip Pydantic BaseModel methods (Python code; a compiled class's own
+            # ``copy``, as on ``collections.deque``, is not one of them).
+            if name in _PYDANTIC_METHODS and not compiled:
                 continue
             if is_hidden_method(value) or is_hidden_method(raw):
                 continue

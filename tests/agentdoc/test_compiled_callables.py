@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """doc() for compiled callables and classes (C extensions, Boost.Python)."""
 
+import collections
 import math
 
 from nooa.agentdoc import doc
-from nooa.agentdoc._structured import is_compiled_callable
+from nooa.agentdoc._structured import is_compiled_callable, is_compiled_type
 from nooa.agentdoc.markers import hidden
 
 NOTE = "No docstring or signature is available for this compiled function."
@@ -214,3 +215,20 @@ def test_compiled_class_method_renders_as_classmethod_without_type_argument():
     index = lines.index("def fromtimestamp(timestamp):")
     assert lines[index - 1] == "@classmethod"
     assert "def fromtimestamp(type, timestamp):" not in lines
+
+
+def test_python_subclass_of_boost_class_is_not_compiled():
+    def extra(self):
+        """A Python method."""
+
+    child = type("Child", (FakeCompiled,), {"__module__": "user_mod", "extra": extra})
+    assert is_compiled_type(FakeCompiled)
+    assert not is_compiled_type(child)
+    text = doc(child)
+    assert "def extra(self)" in text
+    assert "GetPoints" not in text
+
+
+def test_compiled_copy_method_is_listed():
+    text = doc(collections.deque)
+    assert "def copy(self):" in text
