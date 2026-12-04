@@ -14,7 +14,8 @@ three ways of going around it:
    ``f"{text[:200]}… (truncated)"``), ``textwrap.shorten`` and ``reprlib``.
 3. **Literal limits.** A positive integer literal written at a call site as ``head=``,
    ``tail=`` or a ``Limits(...)`` argument (``0`` is allowed: it turns that end off).
-   Limits are configuration: a ``TruncationConfig`` field or a named constant.
+   Limits are configuration: a ``TruncationConfig`` field, or a field of the
+   package's own config, read with ``nooa.config.effective(...)``.
 
 Rule 1 has no exceptions. In rules 2 and 3 a line that limits size for another
 reason (a protocol ceiling, rejecting an oversized upload) is exempt when it ends
@@ -59,8 +60,9 @@ USE_SNAPSHOT = (
     "`# snapshot: allow <reason>` on its line."
 )
 USE_CONFIG = (
-    "Limits are configuration. Read the number from a TruncationConfig field "
-    "(nooa.config.effective(TruncationConfig)) or a named module constant."
+    "Limits are configuration. Read the number from a TruncationConfig field, or a "
+    "field of the package's own config, with nooa.config.effective(...) "
+    "(effective(TruncationConfig), effective(AtomLimits)). Not a module constant."
 )
 
 # path -> number of hand-rolled truncation sites that existed when the rule was added.
