@@ -514,3 +514,26 @@ async def test_stop_ends_the_sign_in_dialog_the_prompt_waits_for(
     await asyncio.sleep(0.05)
     await adapter.cancel(session_id)
     assert await asyncio.wait_for(waiting, TIMEOUT) is False
+
+
+async def test_the_form_goes_out_with_the_schema_type():
+    """acp serializes with exclude_defaults (drops "type": "object"); T3 needs it."""
+    from nooa_atom.acp.server import _form_elicitation, _sign_in_form
+
+    sent = []
+
+    class Rpc:
+        async def send_request(self, method, params):
+            sent.append((method, params))
+            return {"action": "cancel"}
+
+    class Conn:
+        _conn = Rpc()
+
+    message, schema = _sign_in_form("remote", URL)
+    assert await _form_elicitation(Conn(), "sess_1", message, schema) == {"action": "cancel"}
+    [(method, params)] = sent
+    assert method == "elicitation/create"
+    assert params["mode"] == "form" and params["sessionId"] == "sess_1"
+    assert params["requestedSchema"]["type"] == "object"
+    assert params["requestedSchema"]["properties"]["address"]["type"] == "string"
