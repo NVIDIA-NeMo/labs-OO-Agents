@@ -23,6 +23,7 @@ from pathlib import Path
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
+from nooa.tracing._file_locks import file_locks
 from nooa.tracing._otlp_serialize import build_resource_spans
 
 log = logging.getLogger(__name__)
@@ -42,10 +43,15 @@ class OtlpJsonFileExporter(SpanExporter):
     """
 
     def __init__(self, trace_dir: str | Path):
+        """Keep routing metadata separate from each target's write lock."""
         self.trace_dir = Path(trace_dir)
         self.trace_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.Lock()
+        self._idle = threading.Condition(self._lock)
+        self._active_exports = 0
+        self._shutdown = False
+        self._file_locks = file_locks
         self._initialized_files: set[Path] = set()
         self._default_file: Path | None = None
 
@@ -60,6 +66,10 @@ class OtlpJsonFileExporter(SpanExporter):
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         """Export spans, routing each to the file matching its ``session.id``."""
+        with self._idle:
+            if self._shutdown:
+                return SpanExportResult.FAILURE
+            self._active_exports += 1
         try:
             by_file: dict[Path, list[ReadableSpan]] = {}
             for span in spans:
@@ -67,15 +77,20 @@ class OtlpJsonFileExporter(SpanExporter):
                 by_file.setdefault(target, []).append(span)
 
             for target_file, file_spans in by_file.items():
-                self._ensure_file(target_file)
                 resource_spans = build_resource_spans(file_spans)
                 payload = {"resourceSpans": resource_spans}
                 line = json.dumps(payload, separators=(",", ":"), default=str) + "\n"
-                with self._lock, open(target_file, "a", encoding="utf-8") as fh:
-                    fh.write(line)
+                with self._file_locks.for_path(target_file):
+                    self._ensure_file(target_file)
+                    with open(target_file, "a", encoding="utf-8") as fh:
+                        fh.write(line)
         except Exception as e:
             log.warning("Error exporting spans: %s", e, exc_info=True)
             return SpanExportResult.FAILURE
+        finally:
+            with self._idle:
+                self._active_exports -= 1
+                self._idle.notify_all()
         return SpanExportResult.SUCCESS
 
     def _target_file(self, span: ReadableSpan) -> Path:
@@ -94,11 +109,13 @@ class OtlpJsonFileExporter(SpanExporter):
         return self._default_file
 
     def _ensure_file(self, path: Path) -> None:
-        """Create the file if it doesn't exist yet (thread-safe)."""
+        """Initialize under the caller's target lock, without global I/O locking."""
         with self._lock:
-            if path not in self._initialized_files:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.touch()
+            initialized = path in self._initialized_files
+        if not initialized:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            with self._lock:
                 self._initialized_files.add(path)
 
     # ------------------------------------------------------------------
@@ -111,7 +128,10 @@ class OtlpJsonFileExporter(SpanExporter):
         return f"otlp-file:{self.trace_dir / name}"
 
     def shutdown(self) -> None:
-        with self._lock:
+        """Stop accepting exports, then wait for active appends before handoff."""
+        with self._idle:
+            self._shutdown = True
+            self._idle.wait_for(lambda: self._active_exports == 0)
             self._initialized_files.clear()
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:

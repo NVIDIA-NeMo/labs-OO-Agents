@@ -57,6 +57,7 @@ from nooa.events import (
     SystemPrompt,
 )
 from nooa.llm_types import CacheBoundary, LLMResponse, LLMUsage
+from nooa.runtime._context_observation import observe_context
 from nooa.runtime.cell_deadline import run_with_deadline
 from nooa.runtime.context_vars import (
     _current_event_format_var,
@@ -1194,6 +1195,14 @@ class ActorRuntime:
 
         has_mw = bool(em._middleware.get("llm_call"))
         with _gen_hm.timer("time_llm_call"):
+            # One logical boundary, before middleware and recovery retries.
+            # This is not an observation of each dispatched provider attempt.
+            observe_context(
+                em,
+                "request",
+                generation_id=current_generation_id or "",
+                turn_number=_llm_event_meta["turn_number"],
+            )
             if has_mw:
                 from nooa.runtime.middleware import LLMCallContext
 

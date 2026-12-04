@@ -26,6 +26,7 @@ from nooa.events import (
     EventBase,
     Summary,
 )
+from nooa.runtime._context_observation import defer_context_exports, observe_context
 from nooa.runtime.context_vars import _current_event_format_var, _generation_call_var
 from nooa.runtime.event_backend import EventBackend, InMemoryBackend
 
@@ -704,6 +705,7 @@ class EventManager:
         # is an error that leaves history unchanged.
         if tags_to_collapse == [summary_tag]:
             existing = self._backend.get(summary_tag)
+            changed = False
             if (start_num, end_num) != (actual_start, actual_end):
                 raise ValueError(
                     f"Events '{start_tag}'..'{end_tag}' are already collapsed into "
@@ -716,6 +718,13 @@ class EventManager:
                 and summary_text != existing.summary_text
             ):
                 self._backend.update(summary_tag, summary_text=summary_text)
+                changed = True
+            observe_context(
+                self,
+                "collapse",
+                summary=existing if isinstance(existing, Summary) else None,
+                action="rewrite" if changed else "noop",
+            )
             return summary_tag
         if self._backend.get(summary_tag) is not None:
             raise ValueError(
@@ -723,23 +732,8 @@ class EventManager:
                 f"summary tag '{summary_tag}' already exists"
             )
 
-        # Archive the events and remove from active list
-        for tag in tags_to_collapse:
-            self._backend.set_status(tag, EventStatus.ARCHIVED)
-            self._backend.remove_active_tag(tag)
-
-        # Find insertion point (where first collapsed tag was)
-        first_collapsed_start = self._parse_tag_start(tags_to_collapse[0])
-        insert_idx = 0
-        active_tags = self._backend.active_tags()
-        for i, tag in enumerate(active_tags):
-            if self._parse_tag_start(tag) > first_collapsed_start:
-                insert_idx = i
-                break
-        else:
-            insert_idx = len(active_tags)
-
-        # Create the Summary
+        # Prepare diagnostic child identities before any archive updates. Slow
+        # optional storage reads must not separate a commit from notification.
         summary = Summary(
             source_call_ids=sorted(source_call_ids),
             summary_tag=summary_tag,
@@ -757,6 +751,25 @@ class EventManager:
             ),
         )
         summary.tag = summary_tag
+        finish = observe_context(
+            self, "collapse", summary=summary, action="create", defer_export=True
+        )
+
+        # Archive the events and remove from active list
+        for tag in tags_to_collapse:
+            self._backend.set_status(tag, EventStatus.ARCHIVED)
+            self._backend.remove_active_tag(tag)
+
+        # Find insertion point (where first collapsed tag was)
+        first_collapsed_start = self._parse_tag_start(tags_to_collapse[0])
+        insert_idx = 0
+        active_tags = self._backend.active_tags()
+        for i, tag in enumerate(active_tags):
+            if self._parse_tag_start(tag) > first_collapsed_start:
+                insert_idx = i
+                break
+        else:
+            insert_idx = len(active_tags)
 
         # Store via backend (this adds to events list and tag mapping)
         # But we need to insert at specific position, so use lower-level methods
@@ -769,7 +782,10 @@ class EventManager:
 
         # Emit symmetrically with add() so "Summary" subscribers actually
         # see collapses. Historically collapse() was silent.
-        self._emit(summary)
+        # This also defers diagnostic reads' exports through all nested type
+        # and wildcard handlers, without changing their order or error policy.
+        with defer_context_exports(finish):
+            self._emit(summary)
 
         return summary_tag
 
