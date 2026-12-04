@@ -24,6 +24,9 @@ from nooa import Agent
 from nooa.events import Message
 from nooa.unifiedllm import FakeLLMClient
 
+# These tests inspect live blocks in the assembled request: the dynamic policy.
+pytestmark = pytest.mark.usefixtures("dynamic_live_context")
+
 
 class _FakeLLM(FakeLLMClient):
     """FakeLLM with a settable context_window for tests."""
