@@ -463,6 +463,11 @@ class SkillRegistry(Skill):
         if line not in self._notices:
             self._notices.append(line)
 
+    def remove_notice(self, line: str) -> None:
+        """Stop showing ``line`` (added with :meth:`add_notice`); nothing if it is not shown."""
+        if line in self._notices:
+            self._notices.remove(line)
+
     def notices(self) -> list[str]:
         """The status lines added with :meth:`add_notice`, in order."""
         return list(self._notices)

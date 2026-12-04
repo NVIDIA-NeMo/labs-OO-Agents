@@ -163,6 +163,14 @@ def _resolve_agent_spec(_ctx: click.Context, _param: click.Parameter, value: str
     is_flag=True,
     help=f"With --http on a loopback address, accept connections without the {TOKEN_ENV} token.",
 )
+@click.option(
+    "--no-trust-prompt",
+    is_flag=True,
+    help=(
+        "Do not ask to trust an untrusted folder, nor say in the chat that its skills are off. "
+        "Or set NOOA_ATOM_TRUST_PROMPT=0."
+    ),
+)
 @click.option("--worker-fd", type=int, default=None, hidden=True)
 @click.option("--id-base", type=int, default=None, hidden=True)
 @click.pass_context
@@ -178,6 +186,7 @@ def command(
     port: int,
     allowed_origins: tuple[str, ...],
     no_auth: bool,
+    no_trust_prompt: bool,
     worker_fd: int | None,
     id_base: int | None,
 ) -> None:
@@ -195,6 +204,12 @@ def command(
     """
     reserve_stdio_for_acp()
     from nooa.secrets import load_secrets_into_env
+
+    if no_trust_prompt:
+        # Workers inherit it (and the flag, on the command line they re-run).
+        from nooa_atom.acp.server import TRUST_PROMPT_ENV
+
+        os.environ[TRUST_PROMPT_ENV] = "0"
 
     # Only the starting model; the client changes it with session/set_config_option.
     model = os.environ.get("NOOA_MODEL") or None

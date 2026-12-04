@@ -7,6 +7,33 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `nooa-atom`: the agent of an untrusted folder is told why the folder's
+  skills are missing. Its skills status gets one line ("This folder isn't
+  trusted, so its skills are off (N directories, .nooa/skills). Only the user
+  can turn them on: ask them to type /trust."; for the home folder or a root:
+  ask the user to open a project folder), and a skill name not found by
+  `self.skills.activate`, `remember_skill` or `/skills` ends with a sentence
+  that it may be in a skill directory that is off. The agent still cannot
+  trust the folder. Trusting a folder now reaches the other Atom sessions
+  running in it: an untrusted session compares the trust files at each turn
+  start and, once the folder is trusted, loads its skills like `/trust` and
+  tells its agent once ("This folder is now trusted; its skills are
+  loaded."). Trusted sessions do no extra work.
+  Over ACP, the trust question now goes out when a root session starts,
+  right after the `session/new` or `session/load` response, instead of at the
+  first prompt; the first prompt waits for a question still open and asks
+  only if it failed or was stopped. It reads like Claude Code's and Codex's:
+  "Trust this folder? <path>", what trusting loads (skills and model
+  settings, which can run code), when to trust, and that the answer is saved;
+  the choices are "Yes, trust this folder" and "No". A client that cannot
+  show forms gets one chat line per session instead of the old notice ("This
+  folder isn't trusted, so its skills are off. Type /trust to turn them
+  on."); the home folder and filesystem roots get no form, only one line
+  ending "Open a project folder instead; ...".
+  `NOOA_ATOM_TRUST_PROMPT=0` (or `false`, `no`) or `nooa atom
+  --no-trust-prompt` turns the question and the line off; the agent's own
+  skills-status line is unchanged.
+
 - `nooa-atom`: `run_task` keeps its result when a job's outcome is delivered
   after the root returned `Done`. The queued `JobEvent` used to start a late
   turn, and `TaskRun.events` then held the turn loop's live-payload events

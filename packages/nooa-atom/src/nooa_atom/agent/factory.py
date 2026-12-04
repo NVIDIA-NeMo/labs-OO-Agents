@@ -121,10 +121,13 @@ def create_session_agent(options: SessionOptions, storage: StorageManager) -> In
     if atom_options is not None:
         from nooa_atom.workspace.settings import untrusted_workspace_notice
 
-        # For the user only (ACP hosts also show it as a message), never the agent.
+        # For the user (ACP hosts also show it as a message); the agent gets
+        # its own line in the skills status (_note_untrusted_workspace).
         notice = untrusted_workspace_notice(atom_options.working_dir)
         if notice:
             logger.warning("Session in %s: %s", options.workspace, notice)
+            if isinstance(agent, AtomAgentBase):
+                agent._note_untrusted_workspace()
 
     if atom_options is not None and isinstance(agent, AtomAgentBase):
         # The reflection skill, with the core blocks (registered here only).
