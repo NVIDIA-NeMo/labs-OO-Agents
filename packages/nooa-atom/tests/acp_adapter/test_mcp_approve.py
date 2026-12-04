@@ -173,10 +173,9 @@ def bad_name(workspace, monkeypatch):
 
 
 BAD_NAME_TEXT = (
-    "MCP server name 'MaaS NVBugs (web)' can't be used: it maps to self.MaaS_NVBugs_(web), "
-    "which is not a Python identifier. Allowed: letters, digits, '-', '_' and spaces; "
-    "not starting with a digit or '_'; not a Python keyword. "
-    "Rename it, for example to 'MaaS-NVBugs-web'."
+    "MCP server name 'MaaS NVBugs (web)' can't be used: it contains '(', ')'. "
+    "Allowed: letters, digits, spaces, '-' and '_', not starting with a digit or '_'. "
+    "Rename it, for example to 'MaaS NVBugs web'."
 )
 
 

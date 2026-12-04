@@ -605,17 +605,17 @@ def test_loading_settings_tells_once_about_an_unusable_name(servers):
     servers.refresh_settings()
     [note] = servers.notes
     assert note.startswith("MCP server name 'MaaS NVBugs (web)' can't be used: ")
-    assert note.endswith("Rename it, for example to 'MaaS-NVBugs-web'.")
+    assert note.endswith("Rename it, for example to 'MaaS NVBugs web'.")
     assert servers.name_problems() == {"MaaS NVBugs (web)": note}
 
 
 @pytest.mark.parametrize(
     ("name", "suggested"),
     [
-        ("MaaS NVBugs (web)", "MaaS-NVBugs-web"),
+        ("MaaS NVBugs (web)", "MaaS NVBugs web"),
         ("_private", "private"),
-        ("1password", "mcp-1password"),
-        ("class", "class-server"),
+        ("1password", "mcp 1password"),
+        ("class", "class server"),
         ("!!!", "mcp-server"),
     ],
 )
