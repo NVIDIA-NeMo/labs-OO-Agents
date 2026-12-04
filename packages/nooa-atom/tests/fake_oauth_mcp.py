@@ -217,3 +217,45 @@ class FakeOAuthServer:
             self._server.should_exit = True
         if self._thread is not None:
             self._thread.join(timeout=10)
+
+
+class FakeHeaderMCPServer(FakeOAuthServer):
+    """The same ``echo`` MCP server without OAuth: ``/mcp`` wants one static header.
+
+    Requests without ``header: value`` get 403 (no sign-in offered). ``seen``
+    records the header value of each ``/mcp`` request.
+    """
+
+    def __init__(self, header: str = "x-api-key", value: str = "secret-token") -> None:
+        super().__init__()
+        self.header = header.lower()
+        self.value = value
+        # The status of a refused request (a test sets 401 for an expired token).
+        self.status = 403
+        self.seen: list[str | None] = []
+        # The Authorization header of each /mcp request (None when absent).
+        self.authorization: list[str | None] = []
+
+    def _app(self):
+        mcp = FastMCP("fake", stateless_http=True, json_response=True)
+
+        @mcp.tool()
+        def echo(text: str) -> str:
+            """Return the text unchanged."""
+            return text
+
+        app = mcp.streamable_http_app()
+        server = self
+
+        async def guarded(scope, receive, send):
+            if scope["type"] == "http" and scope["path"].startswith("/mcp"):
+                given = dict(scope["headers"]).get(server.header.encode())
+                server.seen.append(given.decode() if given is not None else None)
+                auth = dict(scope["headers"]).get(b"authorization")
+                server.authorization.append(auth.decode() if auth is not None else None)
+                if given is None or given.decode() != server.value:
+                    await Response(status_code=server.status)(scope, receive, send)
+                    return
+            await app(scope, receive, send)
+
+        return guarded

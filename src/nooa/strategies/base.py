@@ -8,7 +8,7 @@ RuntimeServices Protocol - what strategies can use from the runtime.
 
 import inspect
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from nooa.metaclass import AgentMeta
 
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from nooa.config.truncation_config import TruncationConfig
     from nooa.context_blocks import DynamicContext
     from nooa.decisions import DecisionRequest, DecisionResponse, UnifiedDecisionModel
+    from nooa.runtime.execution_namespace import ExecutionNamespace
     from nooa.runtime.restrictions import RestrictionsConfig
     from nooa.strategies.current_call import CurrentCall
 
@@ -93,20 +94,29 @@ class RuntimeServices(Protocol):
         tool_call_id: str | None = None,
         execution_count: int = 1,
         restrictions: "RestrictionsConfig | None" = None,
+        execution_namespace: "ExecutionNamespace | None" = None,
+        framework_bindings: dict[str, Any] | None = None,
     ) -> Any:
         """Execute Python code with namespace + strategy builtins.
 
         Args:
             code: Python code to execute.
-            builtins: Strategy-provided functions (return_result, message, etc.)
+            builtins: Strategy-provided functions (return_result, message, etc.);
+                they seed a reused ``execution_namespace`` on its first cell only.
             validate: Run planning language validation first.
-            wrap_in_function: Wrap code in an async function for proper await support.
+            wrap_in_function: Return the value of a final expression (REPL
+                style). A cell always runs as an async body (top-level
+                ``await`` and ``return`` work either way).
             timeout: Cooperative timeout in seconds (None = no limit).
                 Cannot terminate synchronous blocking code.
             tool_call_id: LLM's tool call ID for trace correlation (OpenAI format).
             execution_count: Execution number for Jupyter-style "Cell In[N]" filename.
             restrictions: Code execution restrictions (blocked modules/calls).
                 None uses defaults from RestrictionsConfig().
+            execution_namespace: The in-process namespace the cell runs in (its
+                globals persist across cells); None runs it in a fresh one.
+            framework_bindings: Dynamic framework names (e.g. strategy classes)
+                offered to the namespace as fallbacks, never as user globals.
 
         Returns:
             ExecutionResult with stdout, error, defined_methods.
@@ -171,6 +181,8 @@ class RuntimeServices(Protocol):
         text: str,
         extra_context: dict[str, Any] | None = None,
         error_mode: str = "show",
+        *,
+        placeholder_chars: int | None | Literal["config"] = "config",
     ) -> str:
         """Expand {expression} placeholders in text using runtime context.
 
@@ -178,6 +190,9 @@ class RuntimeServices(Protocol):
             text: Text with {expression} placeholders
             extra_context: Additional variables for evaluation
             error_mode: How to handle errors ("show", "silent", "raise")
+            placeholder_chars: Most characters one placeholder inserts
+                (``None``: whole); ``"config"``: the agent's effective
+                ``TruncationConfig.placeholder_chars``.
 
         Returns:
             Text with expressions evaluated and substituted

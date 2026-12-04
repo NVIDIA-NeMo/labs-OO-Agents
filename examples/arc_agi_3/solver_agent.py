@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""ARC-AGI-3 single-agent solver built on the normal nemo-oo TUI agent.
+"""ARC-AGI-3 single-agent solver built on the normal nooa interactive agent.
 
 One agent (no team) plays an ARC-AGI-3 game through a file-IPC harness:
 
@@ -170,7 +170,6 @@ _CELL_BANNED_ATTRS = frozenset(
         "web",
         "mcp",
         "skill_writing",
-        "tui_config",
         # denylist-bypass gadgets
         "__subclasses__",
         "__bases__",
@@ -638,7 +637,7 @@ class ArcSolverBase(InteractiveAgent):
         install_summarizer(SummarizationConfig(), agent=self)
 
         if skill_path is not None:
-            self.context["arc_skill"] = Path(skill_path).read_text()
+            self.context["arc_skill"] = Path(skill_path).read_text(encoding="utf-8")
         self.context.set_dynamic("arc_game", "self.format_game_context()")
 
         # Step reasoning_effort down the ladder as a turn runs long (wraps
@@ -647,7 +646,7 @@ class ArcSolverBase(InteractiveAgent):
 
         # tail() starts at end-of-file — the harness must not write state 0
         # before the tail producer above is attached. This marker releases it.
-        (self.ipc_dir / "agent_ready").write_text(str(time.time()))
+        (self.ipc_dir / "agent_ready").write_text(str(time.time()), encoding="utf-8")
 
     @hidden
     def _install_effort_ladder(self) -> None:
@@ -697,7 +696,7 @@ class ArcSolverBase(InteractiveAgent):
 
     @hidden
     def _latest_state(self) -> dict | None:
-        lines = self._states_path.read_text().strip().splitlines()
+        lines = self._states_path.read_text(encoding="utf-8").strip().splitlines()
         for line in reversed(lines):
             line = line.strip()
             if line:
@@ -706,7 +705,7 @@ class ArcSolverBase(InteractiveAgent):
 
     @hidden
     def _last_submitted_turn(self) -> int | None:
-        lines = self._actions_path.read_text().strip().splitlines()
+        lines = self._actions_path.read_text(encoding="utf-8").strip().splitlines()
         for line in reversed(lines):
             line = line.strip()
             if line:
@@ -749,7 +748,7 @@ class ArcSolverBase(InteractiveAgent):
                 ]
 
             if events_path.exists():
-                for line in events_path.read_text().splitlines():
+                for line in events_path.read_text(encoding="utf-8").splitlines():
                     line = line.strip()
                     if not line:
                         continue
@@ -775,7 +774,7 @@ class ArcSolverBase(InteractiveAgent):
                         entries.append(entry)
         else:
             entries = []
-            for line in self._states_path.read_text().splitlines():
+            for line in self._states_path.read_text(encoding="utf-8").splitlines():
                 line = line.strip()
                 if not line:
                     continue
@@ -951,7 +950,7 @@ class ArcSolverBase(InteractiveAgent):
         err = _check_helper_ast(source)
         if err is not None:
             return f"REJECTED: {err}"
-        (self.helpers_dir / filename).write_text(source)
+        (self.helpers_dir / filename).write_text(source, encoding="utf-8")
         return f"wrote helpers/{filename} ({len(source)} chars). Call load_helpers() to use it."
 
     def read_helper(self, filename: str) -> str:
@@ -959,7 +958,7 @@ class ArcSolverBase(InteractiveAgent):
         p = self.helpers_dir / filename
         if not _HELPER_NAME.match(filename) or not p.exists():
             return f"no such helper: {filename!r} (have: {[q.name for q in self.helpers_dir.glob('*.py')]})"
-        return p.read_text()
+        return p.read_text(encoding="utf-8")
 
     def load_helpers(self) -> str:
         """(Re)load every ``helpers/*.py`` module into ``self.h.<module_name>``.
@@ -969,7 +968,7 @@ class ArcSolverBase(InteractiveAgent):
         for f in sorted(self.helpers_dir.glob("*.py")):
             # Re-check before executing: a seeded/older helper could predate the
             # write-time guard, so importing it unchecked would reopen the hole.
-            err = _check_helper_ast(f.read_text())
+            err = _check_helper_ast(f.read_text(encoding="utf-8"))
             if err is not None:
                 report.append(f"{f.name}: BLOCKED — {err}")
                 continue
@@ -1129,7 +1128,11 @@ class MdArcSolverAgent(ArcSolverBase):
         if not _NOTE_NAME.match(name):
             return f"REJECTED: name {name!r} must match [a-z0-9_-]+.md"
         p = self.knowledge_dir / name
-        return p.read_text() if p.exists() else f"(no file {name} yet — have {self.list_notes()})"
+        return (
+            p.read_text(encoding="utf-8")
+            if p.exists()
+            else f"(no file {name} yet — have {self.list_notes()})"
+        )
 
     def append_notes(self, name: str, content: str) -> str:
         """Append an entry to a knowledge file (created if missing)."""
@@ -1144,5 +1147,5 @@ class MdArcSolverAgent(ArcSolverBase):
         """Overwrite a knowledge file — use when curating/consolidating."""
         if not _NOTE_NAME.match(name):
             return f"REJECTED: name {name!r} must match [a-z0-9_-]+.md"
-        (self.knowledge_dir / name).write_text(content)
+        (self.knowledge_dir / name).write_text(content, encoding="utf-8")
         return f"wrote {name} ({len(content)} chars)"
