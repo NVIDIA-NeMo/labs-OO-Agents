@@ -157,6 +157,8 @@ _DISMISSED = object()  # the person declined or dismissed a local form
 # MCP sign-in forms (``_form_sign_in``): the one field, and how often a form
 # is shown again after an empty or wrong address.
 _SIGN_IN_FIELD = "address"
+# Added to the outcome when the form was withdrawn (clients may keep it open).
+_FORM_LEFT_OPEN = "If the sign-in dialog is still open, you can close it."
 _SIGN_IN_FORMS = 3
 
 
@@ -1154,7 +1156,11 @@ class AtomACPAgent:
                         ask.cancel()
                         await asyncio.gather(ask, return_exceptions=True)
                 if not ask.done() or ask.cancelled() or waiter.done():
-                    await self._publish_sign_in_outcome(session, servers, name, waiter)
+                    # Clients may ignore $/cancel_request (T3 does): say the
+                    # form left open can go.
+                    await self._publish_sign_in_outcome(
+                        session, servers, name, waiter, extra=_FORM_LEFT_OPEN
+                    )
                     return
                 response = ask.result()
                 if response is None:
@@ -1201,15 +1207,24 @@ class AtomACPAgent:
             await asyncio.gather(waiter, return_exceptions=True)
 
     async def _publish_sign_in_outcome(
-        self, session: Session, servers: Any, name: str, waiter: asyncio.Future[Any]
+        self,
+        session: Session,
+        servers: Any,
+        name: str,
+        waiter: asyncio.Future[Any],
+        *,
+        extra: str = "",
     ) -> None:
-        """Publish how a sign-in ended (a pasted prompt already showed its own)."""
+        """Publish how a sign-in ended (a pasted prompt already showed its own).
+
+        ``extra``: a sentence added after the outcome.
+        """
         try:
             text = await asyncio.shield(waiter)
         except Exception as exc:
             text = f"MCP server {name!r} did not connect after the sign-in: {exc}"
         if not servers.finished_by_paste(name):
-            await self._publish_text(session, text)
+            await self._publish_text(session, f"{text} {extra}" if extra else text)
 
     async def _publish_text(self, session: Session, text: str) -> None:
         bridge = self._bridges.get(session.id)

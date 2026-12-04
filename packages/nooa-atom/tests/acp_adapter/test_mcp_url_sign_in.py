@@ -391,7 +391,8 @@ async def test_the_loopback_finishing_first_withdraws_the_form(
     await asyncio.sleep(0.05)
     assert fake_servers.cancelled == []
     assert [t for t in _texts(client, session_id) if "is connected" in t] == [
-        "Signed in; MCP server 'remote' is connected (tools: echo)."
+        "Signed in; MCP server 'remote' is connected (tools: echo). "
+        "If the sign-in dialog is still open, you can close it."
     ]
 
 
