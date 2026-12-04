@@ -206,22 +206,35 @@ The reference setting has a protocol maximum of 100,000, shared with the
 reader's work cap, so validated collection settings cannot produce an
 operation that exceeds the reader's reference bound.
 
-Compaction reserves its identity metadata and sequence before notifying
-Summary subscribers, but exports that span after notification. Subscriber
-reads therefore retain the causal order even if their spans are exported
-first. Optional synchronous exporters cannot delay the compaction notification
-itself; they can still delay the return from the opt-in traced operation.
+Compaction prepares bounded child identities and its sequence before changing
+the archive, without holding the capture lock during storage reads. After
+storage succeeds, diagnostic operation exports wait until the outermost
+type/wildcard notification chain returns or raises, including nested Summary
+notifications. Export cleanup preserves a notification's original exception.
+If storage fails after reservation, that unexported operation counts as omitted
+rather than reporting a successful compaction. Subscriber reads retain their
+observed sequence. Optional synchronous exports can still delay the traced
+operation's return; they do not run between those notification handlers. This does not
+defer unrelated tracing configured by the application.
+
+If a handler starts another compaction, its diagnostic-only child lookups are
+omitted and counted rather than adding storage I/O to the outer notification.
+That capture's reference graph is explicitly partial; required application
+reads still execute normally. Child identities already captured before
+notification are not re-read if a subscriber changes or clears the archive.
 
 Await child tasks within the scope. A child that outlives it is not part of
 that sealed observation window. Nested scopes are independent captures, not
 duplicate records in their parent. Threads participate only when the Python
 context is propagated (for example, `asyncio.to_thread`); those observations
 reserve metadata and update counters under the capture lock, but export spans
-outside it. Scope closure does not wait for an in-flight operation export:
+outside it. Counter sealing does not wait for an in-flight operation export:
 unfinished operations count as omitted, and late success/failure cannot change
-the sealed counters. A late span can still arrive, so that report remains
-partial. Other threads and separate processes need their own scope. No
-cross-process coordination is introduced.
+the sealed counters. Ending the scope then exports its own span; synchronous
+export can still delay scope exit, including behind a serialized operation
+write. A late operation span can still arrive, so that report remains partial.
+Other threads and separate processes need their own scope. No cross-process
+coordination is introduced.
 
 Capture counters and reference checks distinguish complete metadata *within
 the observed public-API window* from partial or unverified metadata. Sampling,

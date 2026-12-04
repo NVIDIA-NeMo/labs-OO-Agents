@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
@@ -16,6 +18,65 @@ _observer: ContextVar[Callable[..., Callable[[], None] | None] | None] = Context
     "nooa_context_observer", default=None
 )
 _log = logging.getLogger(__name__)
+
+
+class _DeferredExports:
+    """One notification chain's finite, capture-budgeted completion queue."""
+
+    def __init__(self) -> None:
+        """Synchronize propagated threads without holding a lock during export."""
+        self.pending: list[Callable[[], None]] | None = []
+        self.lock = threading.Lock()
+
+    def add(self, finish: Callable[[], None] | None) -> bool:
+        """Enqueue while open; inherited contexts cannot revive a drained queue."""
+        with self.lock:
+            if self.pending is None:
+                return False
+            if finish is not None:
+                self.pending.append(finish)
+            return True
+
+    def drain(self) -> None:
+        """Seal before invoking any completion, preserving application failures."""
+        with self.lock:
+            pending, self.pending = self.pending, None
+        for finish in pending or ():
+            try:
+                finish()
+            except (Exception, asyncio.CancelledError) as exc:
+                _warn_failure(exc)
+
+
+_deferred_exports: ContextVar[_DeferredExports | None] = ContextVar(
+    "nooa_deferred_context_exports", default=None
+)
+
+
+def context_exports_deferred() -> bool:
+    """Identify an active notification without reviving inherited closed windows."""
+    window = _deferred_exports.get()
+    return window is not None and window.add(None)
+
+
+@contextmanager
+def defer_context_exports(finish: Callable[[], None] | None = None) -> Iterator[None]:
+    """Defer diagnostic operations until the outer Summary notification finishes."""
+    parent = _deferred_exports.get()
+    if parent is not None and parent.add(finish):
+        yield
+        return
+    if finish is None and _observer.get() is None:
+        yield
+        return
+    window = _DeferredExports()
+    window.add(finish)
+    token = _deferred_exports.set(window)
+    try:
+        yield
+    finally:
+        _deferred_exports.reset(token)
+        window.drain()
 
 
 def _warn_failure(exc: BaseException) -> None:
@@ -62,6 +123,7 @@ def observe_context(
     if observer is None:
         return
     try:
+        window = _deferred_exports.get()
         finish = observer(
             manager=manager,
             operation=operation,
@@ -72,9 +134,9 @@ def observe_context(
             requested_count=requested_count,
             generation_id=generation_id,
             turn_number=turn_number,
-            defer_export=defer_export,
+            defer_export=defer_export or window is not None,
         )
-        if defer_export and finish is not None:
+        if finish is not None and (defer_export or window is not None):
 
             def finish_safely() -> None:
                 """Optional export cannot mask a subscriber's exception or result."""
@@ -83,7 +145,10 @@ def observe_context(
                 except (Exception, asyncio.CancelledError) as exc:
                     _warn_failure(exc)
 
-            return finish_safely
+            if defer_export:
+                return finish_safely
+            if window is None or not window.add(finish_safely):
+                finish_safely()
     except (Exception, asyncio.CancelledError) as exc:
         # Do not log an exception message that could contain source/query text.
         _warn_failure(exc)
