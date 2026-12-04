@@ -484,3 +484,33 @@ async def test_withdrawing_sends_cancel_request_over_a_real_acp_connection():
         await asyncio.gather(listener, return_exceptions=True)
         await conn.close()
         client_writer.close()
+
+
+async def test_the_open_prompt_waits_for_the_sign_in_dialog(
+    make_adapter, workspace, client, fake_servers
+):
+    """Clients drop a dialog when its turn ends, so the prompt answers after it."""
+    adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
+    client.elicitation_gate = asyncio.Event()
+    fake_servers.handler("remote", URL)
+    await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
+    waiting = asyncio.ensure_future(adapter._wait_sign_ins(session_id))
+    await asyncio.sleep(0.05)
+    assert not waiting.done()  # the form is still open
+    client.elicitation_answers = [{"action": "cancel"}]
+    client.elicitation_gate.set()
+    assert await asyncio.wait_for(waiting, TIMEOUT) is True
+    assert fake_servers.cancelled == ["remote"]
+
+
+async def test_stop_ends_the_sign_in_dialog_the_prompt_waits_for(
+    make_adapter, workspace, client, fake_servers
+):
+    adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
+    client.elicitation_gate = asyncio.Event()
+    fake_servers.handler("remote", URL)
+    await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
+    waiting = asyncio.ensure_future(adapter._wait_sign_ins(session_id))
+    await asyncio.sleep(0.05)
+    await adapter.cancel(session_id)
+    assert await asyncio.wait_for(waiting, TIMEOUT) is False
