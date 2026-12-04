@@ -13,6 +13,7 @@ import re
 from typing import TYPE_CHECKING
 
 from nooa.events import EventBase
+from nooa.runtime._context_observation import observe_context
 from nooa.skill import Skill
 
 if TYPE_CHECKING:
@@ -128,7 +129,7 @@ class EventsApi(Skill):
             events.query(query="error.*db", regex=True) # Regex search
             events.query(type="Task", call_id="abc")    # Combined (ANDed)
         """
-        return self._manager.filter(
+        result = self._manager.filter(
             type=type,
             call_id=call_id,
             execution_status=execution_status,
@@ -136,6 +137,8 @@ class EventsApi(Skill):
             regex=regex,
             limit=limit,
         )
+        observe_context(self._manager, "query", events=result)
+        return result
 
     def get(self, key: str | list[str]) -> EventBase | list[EventBase] | None:
         """Get event(s) by tag or uuid.
@@ -168,8 +171,13 @@ class EventsApi(Skill):
                 event = self._manager.get(k)
                 if event is not None:
                     result.append(event)
+            observe_context(self._manager, "get", events=result, requested_count=len(key))
             return result
-        return self._manager.get(key)
+        event = self._manager.get(key)
+        observe_context(
+            self._manager, "get", events=() if event is None else (event,), requested_count=1
+        )
+        return event
 
     def __getitem__(self, key: str | list[str]) -> EventBase | list[EventBase]:
         """Get event(s) by tag or uuid. Raises KeyError if not found.
@@ -194,12 +202,18 @@ class EventsApi(Skill):
             for k in key:
                 event = self._manager.get(k)
                 if event is None:
+                    observe_context(
+                        self._manager, "getitem", status="error", requested_count=len(key)
+                    )
                     raise KeyError(f"No event with tag or uuid '{k}'")
                 result.append(event)
+            observe_context(self._manager, "getitem", events=result, requested_count=len(key))
             return result
         event = self._manager.get(key)
         if event is None:
+            observe_context(self._manager, "getitem", status="error", requested_count=1)
             raise KeyError(f"No event with tag or uuid '{key}'")
+        observe_context(self._manager, "getitem", events=(event,), requested_count=1)
         return event
 
     def __contains__(self, key: str) -> bool:

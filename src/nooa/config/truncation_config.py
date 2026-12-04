@@ -300,6 +300,20 @@ class TruncationConfig(BaseModel):
             )
         ),
     ] = 10_000
+    trace_context_max_operations: Annotated[
+        int,
+        Field(
+            gt=0,
+            description="Most context-operation records collected per explicit diagnostic scope, and returned in a diagnostic report. Omitted operations are counted; reports mark partial captures.",
+        ),
+    ] = 1_000
+    trace_context_max_refs: Annotated[
+        int,
+        Field(
+            gt=0,
+            description="Most event identity references collected per context operation. Omitted references are counted; no event text is collected.",
+        ),
+    ] = 32
     capture: CaptureConfig = CaptureConfig()
     media_capture: MediaCaptureConfig = MediaCaptureConfig()
     # Generous: rendered every turn, especially PythonOutput.value (the LLM

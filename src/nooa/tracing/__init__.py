@@ -70,6 +70,7 @@ from nooa.tracing._session import (
     with_span_attributes,
 )
 from nooa.tracing._session_processor import SessionSpanProcessor
+from nooa.tracing.context_diagnostics import context_diagnostics
 
 logger = logging.getLogger(__name__)
 
@@ -694,6 +695,7 @@ __all__ = [
     "OtlpJsonFileExporter",
     "OtlpJsonHttpExporter",
     "enable_tracing",
+    "context_diagnostics",
     "end_active_spans",
     "exporters",
     "journal_llm_call",
