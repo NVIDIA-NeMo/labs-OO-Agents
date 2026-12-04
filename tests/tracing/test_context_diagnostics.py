@@ -982,3 +982,240 @@ def test_missing_or_unusable_turn_identity_never_guesses_a_call(traced, turn):
     assert report["captures"][0]["metadata_complete"]
     assert report["captures"][0]["operations"][-1]["turn_number"] is None
     assert report["calls"] == []
+
+
+@pytest.mark.parametrize("stage", ["observation", "completion"])
+@pytest.mark.parametrize("notification", ["ok", "error", "cancelled"])
+@pytest.mark.parametrize("logging_failure", [RuntimeError, asyncio.CancelledError])
+def test_logging_handler_failure_cannot_change_compaction_outcome(
+    monkeypatch, stage, notification, logging_failure
+):
+    """Even broken logging must preserve committed state and subscriber outcomes."""
+    import logging
+
+    from nooa.runtime._context_observation import _log
+
+    agent = _seed()
+    warnings, notified = [], []
+    subscriber_failure = {
+        "ok": None,
+        "error": LookupError("subscriber failure"),
+        "cancelled": asyncio.CancelledError("subscriber failure"),
+    }[notification]
+
+    class BrokenHandler(logging.Handler):
+        def emit(self, record):
+            """Raise from a real logging handler, not from the observer itself."""
+            warnings.append(record.getMessage())
+            raise logging_failure("logging failure")
+
+    def fail():
+        """Simulate an optional observer failure containing private text."""
+        raise RuntimeError(SECRET)
+
+    def observe(**kwargs):
+        """Fail either before notification or in the deferred completion."""
+        if stage == "observation":
+            fail()
+        return fail
+
+    def notify(summary):
+        """Observe the committed summary before optionally failing notification."""
+        notified.append(summary.tag)
+        if subscriber_failure is not None:
+            raise subscriber_failure
+
+    monkeypatch.setattr(_log, "handlers", [BrokenHandler()])
+    monkeypatch.setattr(_log, "level", logging.WARNING)
+    monkeypatch.setattr(_log, "propagate", False)
+    monkeypatch.setattr(agent.event_manager, "_emit", notify)
+    token = _observer.set(observe)
+    try:
+        if subscriber_failure is None:
+            assert agent.events.collapse("1", "2", SECRET) == "1..2"
+        else:
+            with pytest.raises(type(subscriber_failure)) as raised:
+                agent.events.collapse("1", "2", SECRET)
+            assert raised.value is subscriber_failure
+    finally:
+        _observer.reset(token)
+    assert agent.event_manager.get("1..2") is not None
+    assert notified == ["1..2"]
+    assert warnings == ["Context observer failed (RuntimeError)"]
+
+
+@pytest.mark.parametrize("limited", [False, True])
+@pytest.mark.parametrize("gap", [False, True])
+def test_next_request_links_require_contiguous_observed_sequences(
+    traced, monkeypatch, limited, gap
+):
+    """Reordered or missing exports cannot turn a later request into the next one."""
+    import importlib
+
+    from nooa.runtime._context_observation import observe_context
+
+    reporter = importlib.import_module("nooa.trace_explorer.context_diagnostics")
+    exporter = traced()
+    agent, other = _seed(), _seed()
+    with context_diagnostics():
+        agent.events.get("1")
+        # Even an unobserved operation on another archive could hide a request.
+        other.events.get("1")
+        observe_context(agent.event_manager, "request", generation_id="gen-one", turn_number=1)
+        agent.events.get("2")
+        observe_context(agent.event_manager, "request", generation_id="gen-one", turn_number=2)
+    spans = _normalized(exporter)
+    operations = {
+        s["attributes"][P + "sequence"]: s for s in spans if s["name"] == "context_operation"
+    }
+    reordered = [operations[1], operations[3]]
+    if limited:
+        # Retention follows export order, so operation 2 falls outside this budget.
+        budget = 4 if gap else 5
+        reordered += [operations[4], operations[5], operations[2]]
+        monkeypatch.setattr(
+            reporter, "effective", lambda _: TruncationConfig(trace_context_max_operations=budget)
+        )
+    else:
+        reordered += ([] if gap else [operations[2]]) + [operations[4], operations[5]]
+    report = build_context_diagnostics(reordered)
+    rows = {r["sequence"]: r for r in report["captures"][0]["operations"]}
+    assert rows[1]["next_request_sequence"] == (None if gap else 3)
+    assert rows[1]["next_logical_turn"] == (None if gap else 1)
+    assert rows[4]["next_request_sequence"] == 5
+    assert rows[4]["next_logical_turn"] == 2
+    assert report["output_limited"] is (limited and gap)
+
+
+def test_budget_cannot_link_a_read_past_a_missing_earlier_request(traced, monkeypatch):
+    """Retaining read 1/request 3 before request 2 must not claim a next-call link."""
+    import importlib
+
+    from nooa.runtime._context_observation import observe_context
+
+    reporter = importlib.import_module("nooa.trace_explorer.context_diagnostics")
+    exporter = traced()
+    agent = _seed()
+    with context_diagnostics():
+        agent.events.get("1")
+        for turn in (1, 2):
+            observe_context(
+                agent.event_manager, "request", generation_id="gen-one", turn_number=turn
+            )
+            with trace.get_tracer(__name__).start_as_current_span(
+                "llm_call",
+                attributes={
+                    "generation.id": "gen-one",
+                    "nooa.llm.turn_index": turn,
+                    "nooa.llm.success": True,
+                },
+            ):
+                pass
+    spans = _normalized(exporter)
+    operations = [s for s in spans if s["name"] == "context_operation"]
+    reordered = [operations[0], operations[2], operations[1]] + [
+        s for s in spans if s["name"] != "context_operation"
+    ]
+    monkeypatch.setattr(
+        reporter, "effective", lambda _: TruncationConfig(trace_context_max_operations=2)
+    )
+    report = build_context_diagnostics(reordered)
+    read, retained_request = report["captures"][0]["operations"]
+    assert report["output_limited"]
+    assert retained_request["logical_call_span_id"]
+    assert read["next_request_sequence"] is None
+    assert read["next_logical_turn"] is None and read["next_call_span_id"] is None
+    monkeypatch.setattr(
+        reporter, "effective", lambda _: TruncationConfig(trace_context_max_operations=3)
+    )
+    read = build_context_diagnostics(reordered)["captures"][0]["operations"][0]
+    assert read["next_request_sequence"] == 2 and read["next_logical_turn"] == 1
+    assert read["next_call_span_id"]
+
+
+@pytest.mark.parametrize("export_failure", [False, True])
+async def test_stalled_export_does_not_block_other_notifications_or_capture_close(
+    traced, monkeypatch, export_failure
+):
+    """Seal in-flight exports as omitted, without holding up another archive."""
+    import threading
+
+    exporter = traced()
+    first, second = _seed(), _seed()
+    exporting, release, notified = threading.Event(), threading.Event(), threading.Event()
+    original_export = exporter.export
+    released = []
+
+    def export(spans):
+        """Hold just the first operation's synchronous I/O in its worker thread."""
+        if any(s.attributes.get(P + "sequence") == 1 for s in spans):
+            exporting.set()
+            released.append(release.wait(timeout=10))
+        return original_export(spans)
+
+    monkeypatch.setattr(exporter, "export", export)
+    if export_failure:
+        original_start = trace.get_tracer(__name__).start_as_current_span
+
+        @contextmanager
+        def start_span(*args, **kwargs):
+            """Raise after synchronous export so the late error path is exercised."""
+            with original_start(*args, **kwargs) as span:
+                yield span
+            if kwargs.get("attributes", {}).get(P + "sequence") == 1:
+                raise RuntimeError(SECRET)
+
+        monkeypatch.setattr(trace.get_tracer(__name__), "start_as_current_span", start_span)
+
+    second.event_manager.on("Summary", lambda event: notified.set())
+    pending = None
+    try:
+        with context_diagnostics():
+            capture = _observer.get()
+            pending = asyncio.create_task(asyncio.to_thread(first.events.get, "1"))
+            assert await asyncio.to_thread(exporting.wait, 5)
+            # The second archive prepares deferred metadata before notifying.
+            # A held capture lock would block here until the export's timeout.
+            assert (
+                await asyncio.wait_for(
+                    asyncio.to_thread(second.events.collapse, "1", "2", SECRET), timeout=2
+                )
+                == "1..2"
+            )
+            assert notified.is_set() and not release.is_set()
+        assert capture.closed
+        assert (capture.total, capture.recorded, capture.errors) == (2, 1, 0)
+        sealed = _capture(exporter)
+        assert sealed["expected_operations"] == 2
+        assert sealed["recorded_operations"] == sealed["omitted_operations"] == 1
+        assert not sealed["metadata_complete"]
+    finally:
+        release.set()
+        if pending is not None:
+            assert (await pending).prompt == SECRET
+    assert released == [True]
+    assert (capture.total, capture.recorded, capture.errors) == (2, 1, 0)
+    # A late span may be present, but it cannot revise the sealed scope counters.
+    assert len(_capture(exporter)["operations"]) == 2
+    assert not _capture(exporter)["metadata_complete"]
+
+
+def test_deferred_completion_is_one_shot_and_closed_scopes_ignore_it(traced):
+    """Repeated or delayed completion cannot export or count the same operation twice."""
+    from nooa.runtime._context_observation import observe_context
+
+    exporter = traced()
+    agent = _seed()
+    with context_diagnostics():
+        finish = observe_context(agent.event_manager, "get", defer_export=True)
+        assert finish is not None
+        finish()
+        finish()
+        late = observe_context(agent.event_manager, "get", defer_export=True)
+        assert late is not None
+    before = _normalized(exporter)
+    late()
+    assert _normalized(exporter) == before
+    capture = _capture(exporter)
+    assert len(capture["operations"]) == 1
+    assert capture["recorded_operations"] == capture["omitted_operations"] == 1

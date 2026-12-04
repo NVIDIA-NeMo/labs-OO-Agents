@@ -216,14 +216,20 @@ Await child tasks within the scope. A child that outlives it is not part of
 that sealed observation window. Nested scopes are independent captures, not
 duplicate records in their parent. Threads participate only when the Python
 context is propagated (for example, `asyncio.to_thread`); those observations
-are serialized with scope closure. Other threads and separate processes need
-their own scope. No cross-process coordination is introduced.
+reserve metadata and update counters under the capture lock, but export spans
+outside it. Scope closure does not wait for an in-flight operation export:
+unfinished operations count as omitted, and late success/failure cannot change
+the sealed counters. A late span can still arrive, so that report remains
+partial. Other threads and separate processes need their own scope. No
+cross-process coordination is introduced.
 
 Capture counters and reference checks distinguish complete metadata *within
 the observed public-API window* from partial or unverified metadata. Sampling,
 export loss, missing scope records, collection limits, and report limits can
 leave that window incomplete. The reader rejects conflicting or damaged
-diagnostic metadata, including detectable SDK attribute cuts. It scans at
+diagnostic metadata, including detectable SDK attribute cuts. A next-request
+link stays unknown if an operation sequence is missing before its candidate;
+links within a fully observed interval remain available. It scans at
 most 100,000 already-loaded spans; the ordinary tolerant, in-memory file
 loader is not a streaming or whole-file completeness validator.
 
