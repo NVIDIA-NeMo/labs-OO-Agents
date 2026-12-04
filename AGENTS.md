@@ -149,6 +149,16 @@ self.context["plan"] = Context(plan.format(), prefix=True)
 self.context["project_state"] = Context(expr="self.format_project_state()")
 ```
 
+**A context view decides what a request contains.** To change what the model
+sees (which events, which blocks, where the cache boundary sits), write a
+`ContextView` (`docs/context.md`, `skills/nooa-context-views/SKILL.md`). Do not
+call `render_context()` or `collect_context_items()` yourself, and do not
+construct `CacheBoundary()` outside a view: only the runtime builds requests.
+`tests/test_context_view_convention.py` enforces this with allow-lists that
+name each permitted file and its reason; it also keeps `nooa.context_view` and
+`nooa.default_context_view` free of load-time imports from `nooa.runtime`,
+`nooa.strategies` and `nooa.agent`.
+
 ### Model onboarding and media
 
 - Recommend `uv add "nooa[cli]"` for model setup; humans can use
