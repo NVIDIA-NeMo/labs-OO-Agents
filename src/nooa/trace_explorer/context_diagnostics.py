@@ -11,6 +11,7 @@ from itertools import islice
 from typing import Any
 
 from nooa.config import TruncationConfig, effective
+from nooa.config.truncation_config import _MAX_TRACE_CONTEXT_REFS
 from nooa.runtime._context_observation import metadata_digest
 
 _PREFIX = "nooa.context."
@@ -18,7 +19,7 @@ _OPERATIONS = frozenset({"get", "getitem", "query", "collapse", "request"})
 # Parser/graph work caps, not display limits. Collection and report sizes use
 # TruncationConfig. Trace Explorer's file loader remains an in-memory reader.
 _MAX_INPUT_SPANS = 100_000
-_MAX_REFERENCE_ITEMS = 100_000
+_MAX_REFERENCE_ITEMS = _MAX_TRACE_CONTEXT_REFS
 
 
 def _identity(value: Any, *, hex_length: int | None = None) -> str:
@@ -124,10 +125,10 @@ def _operation(span: dict[str, Any], config: TruncationConfig) -> dict[str, Any]
             summary_tag=_identity(attrs.get(_PREFIX + "summary_tag")),
         )
     if kind == "request":
-        row["generation_id"] = _identity(attrs.get("generation.id"))
-        row["turn_number"] = _count(attrs.get("nooa.llm.turn_index"))
-        if row["turn_number"] == 0:
-            raise ValueError("Invalid context diagnostic logical turn")
+        generation_id = attrs.get("generation.id")
+        row["generation_id"] = _identity(generation_id) if generation_id not in (None, "") else None
+        turn = attrs.get("nooa.llm.turn_index")
+        row["turn_number"] = turn if type(turn) is int and turn > 0 else None
     return row
 
 
@@ -230,6 +231,7 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
     seen: dict[tuple[str, str], dict[str, Any]] = {}
     requests = []
     output_limited = False
+    input_scan_limited = len(spans) > _MAX_INPUT_SPANS
     stored = 0
     for span in islice(spans, _MAX_INPUT_SPANS):
         if span.get("name") not in ("context_operation", "context_diagnostics"):
@@ -283,7 +285,13 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
                 requests.append((trace_id, row))
         else:
             output_limited = True
-    wanted = {(trace_id, row["generation_id"], row["turn_number"]) for trace_id, row in requests}
+    wanted = {
+        (trace_id, row["generation_id"], row["turn_number"])
+        for trace_id, row in requests
+        if row["generation_id"] is not None
+        and row["turn_number"] is not None
+        and not input_scan_limited
+    }
     calls: dict[tuple[str, str, int], dict[str, dict[str, Any]]] = defaultdict(dict)
     for span in islice(spans, _MAX_INPUT_SPANS):
         attrs = span.get("attributes", {})
@@ -327,8 +335,10 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
         calls[key][call["span_id"]] = call
     selected_calls = {}
     for trace_id, request in requests:
-        candidates = calls[(trace_id, request["generation_id"], request["turn_number"])]
         request["logical_call_span_id"] = None
+        if input_scan_limited or request["generation_id"] is None or request["turn_number"] is None:
+            continue
+        candidates = calls[(trace_id, request["generation_id"], request["turn_number"])]
         if len(candidates) == 1:
             call = next(iter(candidates.values()))
             request["logical_call_span_id"] = call["span_id"]
@@ -343,7 +353,7 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
             key=lambda c: (c["trace_id"], c["generation_id"], c["turn_number"]),
         ),
         "output_limited": output_limited,
-        "input_scan_limited": len(spans) > _MAX_INPUT_SPANS,
+        "input_scan_limited": input_scan_limited,
     }
 
 
@@ -393,7 +403,7 @@ def format_context_diagnostics(report: dict[str, Any]) -> str:
                 detail = f"{row['observed_archived_originals']} archived originals [{', '.join(tags)}]; {summaries} summary markers; {row['status']}; {row['omitted_refs']} omitted refs"
             operation = row["operation"] + (" " + row["action"] if "action" in row else "")
             after = (
-                f"step {row['next_request_sequence']}; turn {row['next_logical_turn']}; {row['next_call_span_id'] or 'call unknown'}"
+                f"step {row['next_request_sequence']}; turn {_display(row['next_logical_turn'])}; {row['next_call_span_id'] or 'call unknown'}"
                 if row["next_request_sequence"] is not None
                 else "unknown"
             )

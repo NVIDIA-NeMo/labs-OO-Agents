@@ -782,8 +782,14 @@ class EventManager:
 
         # Emit symmetrically with add() so "Summary" subscribers actually
         # see collapses. Historically collapse() was silent.
-        observe_context(self, "collapse", summary=summary, action="create")
-        self._emit(summary)
+        finish = observe_context(
+            self, "collapse", summary=summary, action="create", defer_export=True
+        )
+        try:
+            self._emit(summary)
+        finally:
+            if finish is not None:
+                finish()
 
         return summary_tag
 
