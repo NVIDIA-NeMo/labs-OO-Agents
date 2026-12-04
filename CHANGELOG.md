@@ -19,6 +19,29 @@ to follow semantic versioning.
   over `nooa.config.merge_config()`; `MemoryConfig.merge_with(**kw)` keeps its
   top-level replacement rule until it is removed.
 
+- nooa-atom's `BenchmarkPolicyGuard` is an `InstrumentationHooks`: every hook it
+  does not use is the protocol's no-op, so composing it with other hooks no
+  longer logs "Hook before_generation failed" (and the like) on each call.
+- `nooa_atom.gym.AtomHarness` takes `mcp_servers={name: {"url", "headers",
+  "transport", "required"}}`: MCP servers NeMo Gym grants a rollout. The
+  harness approves them for that session only (in memory, nothing written to
+  the user's approval store, token file or settings), connects and activates
+  them before the first prompt, so the model sees `self.<name>` and child
+  sessions inherit them. A required server that does not connect fails the
+  solve with `MCPGrantError` (under the benchmark guard: as the cause of the
+  `BenchmarkPolicyViolation`); an optional one logs a warning. Granted servers
+  connect with their headers only, without OAuth.
+- `AtomHarness` trusts its workspace while it runs (`trust_workspace=True` by
+  default, also under a benchmark policy, whose receipt records it and the
+  granted server names under `inputs`; the home folder and
+  filesystem roots are never trusted): the benchmark chose the folder, so the skills and settings it put
+  there load as in a trusted folder. The trust is in memory, scoped to the
+  rollout's context (its agents are built and its session loops run with it;
+  a concurrent session in the same process does not see it), through the new
+  `nooa.workspace_trust.host_trusted(folder)` context manager and
+  `adopt_host_trust`; nothing is written to the user's settings. A grant whose
+  name the workspace already configures is refused, and granted servers never
+  fall back to a cached OAuth token on a 401.
 - nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
   `render_output`'s line (`[... N bytes omitted; full output not kept] Read
   the file for the rest.`) instead of `[... truncated ...]`; the line is not
@@ -123,6 +146,9 @@ to follow semantic versioning.
   20-file cap never bound). Files are never deleted by garbage collection: a
   `Shell` dropped unclosed keeps its files until interpreter exit.
 
+- `import nooa` no longer redirects faulthandler: when the host already enabled
+  it (e.g. to a log file), `install_debug_handler()` leaves it alone, so a
+  crash dump still goes to the host's file.
 - Text skills (`TextSkill(path=...)`) now have a `files: list[SkillFile]`
   manifest and a skill-local `ShellTools` that starts in the skill root. The
   `read_file()` / `run_script()` helpers are removed; use `skill.shell.read()` /
@@ -195,6 +221,30 @@ to follow semantic versioning.
   codec on such a machine is now decoded as UTF-8. Ruff rule `PLW1514`
   (unspecified-encoding) is on, so new text I/O must name its encoding.
 
+- Workspace trust (#231). NOOA Atom (`nooa atom`) and the `nooa-acp` coding
+  agent load no skills from a folder you have not trusted: nothing in its
+  `.nooa/skills`, `.agents/skills`, `.cursor/skills`, `.claude/skills` and
+  `.claude/commands` loads (code skills, `SKILL.md` text skills and their
+  slash commands), skill directories and `active_skills` named by the folder's
+  own `.nooa/settings.yaml` are ignored, and (Atom) the
+  folder's `llm_config.yaml` is not used. `AGENTS.md` still loads, and skills
+  the agent writes in the session still work. The agent sees nothing about
+  trust; you get one message at session start ("This folder isn't trusted, so
+  its skills are off. Type /trust to allow."). Your own skills
+  (`~/.agents/skills`, `~/.claude/skills`, `~/.claude/commands`, absolute
+  user-level `additional_skills_dirs`) load in every folder. Trust a folder
+  with `/trust`, by answering the question Atom asks at the first prompt, or
+  by listing it under `trusted_folders` in your user `settings.yaml` (or in a
+  `NEMO_OO_SETTINGS` file, for CI); a trusted folder trusts its subfolders.
+  The home folder and filesystem roots cannot be trusted with `/trust`.
+  **Existing users must trust their folders once.** `nooa acp` and `nooa atom`
+  load `secrets.yaml` themselves and skip its project layer when the launch
+  directory is not trusted. New core API: `nooa.workspace_trust`
+  (`is_trusted`, `trust`, `can_trust`, `is_inside`, `untrusted_notice`);
+  `SkillWriting(load_existing=False)`; `SkillRegistry.discover_libs(names=...)`;
+  `include_project` on `layered_paths`, `load_layered_yaml`,
+  `llm_config_chain` and `load_secrets_into_env`. Plain agents and the
+  registry used directly are not affected. See `docs/workspace-trust.md`.
 - Leftovers of the native TUI (`nooa tui` / `nooa term`, removed earlier) are
   deleted, with no deprecation period:
   - `nooa.tools.web_publisher` (`WebPublisher`, `RichOutput`) and the
