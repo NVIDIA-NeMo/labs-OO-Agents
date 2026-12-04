@@ -12,13 +12,15 @@ three ways of going around it:
    Everything else uses the public names in ``nooa.snapshot``.
 2. **Hand-rolled truncation.** A slice joined to a marker (``text[:200] + "..."``,
    ``f"{text[:200]}… (truncated)"``), ``textwrap.shorten`` and ``reprlib``.
-3. **Literal limits.** A number written at a call site as ``head=``, ``tail=`` or a
-   ``Limits(...)`` argument. Limits are configuration: a ``TruncationConfig`` field
-   or a named constant.
+3. **Literal limits.** A positive integer literal written at a call site as ``head=``,
+   ``tail=`` or a ``Limits(...)`` argument (``0`` is allowed: it turns that end off).
+   Limits are configuration: a ``TruncationConfig`` field or a named constant.
 
 Rule 1 has no exceptions. In rules 2 and 3 a line that limits size for another
 reason (a protocol ceiling, rejecting an oversized upload) is exempt when it ends
-with ``# snapshot: allow <reason>``; the reason is required.
+with the comment ``# snapshot: allow <reason>``; the reason is required. A literal
+limit is reported on the line of its argument, so in a multiline call the comment
+goes on that argument's line.
 
 Rules 2 and 3 found existing sites when they were added. Those are frozen per file
 in ``HAND_ROLLED_BASELINE`` and ``LITERAL_LIMIT_BASELINE``. A file may only move
@@ -29,6 +31,8 @@ get an entry.
 from __future__ import annotations
 
 import ast
+import io
+import tokenize
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -73,7 +77,6 @@ HAND_ROLLED_BASELINE: dict[str, int] = {
     "packages/nooa-atom/src/nooa_atom/skills/reflection.py": 1,
     "packages/nooa-atom/src/nooa_atom/tools/todo_list.py": 4,
     "packages/nooa-atom/src/nooa_atom/workspace/mcp_approval.py": 1,
-    "packages/nooa-cli/src/nooa_cli/commands/_connect_wizard.py": 1,
     "packages/nooa-memory/src/nooa_memory/references.py": 1,
     "src/nooa/agentdoc/_structured.py": 1,
     "src/nooa/context_blocks/exceptions.py": 1,
@@ -116,16 +119,33 @@ def _parse(path: Path) -> ast.Module:
     return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
 
-def _imported_modules(tree: ast.Module) -> Iterator[tuple[int, str]]:
-    """Yield ``(line, dotted module)`` for every absolute import, one per imported name."""
+def _package(relative: str) -> list[str]:
+    """The package of a source file: its directories below the last ``src``."""
+    parts = relative.split("/")[:-1]
+    if "src" in parts:
+        parts = parts[len(parts) - parts[::-1].index("src") :]
+    return parts
+
+
+def _imported_modules(tree: ast.Module, relative: str) -> Iterator[tuple[int, str]]:
+    """Yield ``(line, dotted module)`` for every import, one per imported name.
+
+    A relative import is resolved against the package of ``relative`` (the file's path).
+    """
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 yield node.lineno, alias.name
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            yield node.lineno, node.module
+        elif isinstance(node, ast.ImportFrom):
+            parts = node.module.split(".") if node.module else []
+            if node.level:
+                package = _package(relative)
+                parts = package[: len(package) - (node.level - 1)] + parts
+            module = ".".join(parts)
+            if module:
+                yield node.lineno, module
             for alias in node.names:
-                yield node.lineno, f"{node.module}.{alias.name}"
+                yield node.lineno, f"{module}.{alias.name}" if module else alias.name
 
 
 def _is_private_snapshot(module: str) -> bool:
@@ -146,44 +166,78 @@ def _has_marker(node: ast.AST) -> bool:
     return False
 
 
-def _has_slice(node: ast.AST) -> bool:
+def _slices(node: ast.AST, *, head: bool) -> bool:
+    """True if ``node`` holds a slice that keeps a head (``[:n]``) or a tail (``[-n:]``)."""
+    for child in ast.walk(node):
+        if isinstance(child, ast.Subscript) and isinstance(child.slice, ast.Slice):
+            lower, upper = child.slice.lower, child.slice.upper
+            if head and upper is not None:
+                return True
+            if not head and upper is None and isinstance(lower, ast.UnaryOp):
+                return isinstance(lower.op, ast.USub)
+    return False
+
+
+def _parts(node: ast.AST) -> list[ast.AST]:
+    """The pieces joined in order: the operands of an ``a + b + c`` chain or an f-string."""
+    if isinstance(node, ast.JoinedStr):
+        return list(node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _parts(node.left) + _parts(node.right)
+    return [node]
+
+
+def _is_cut(node: ast.AST) -> bool:
+    """A marker right after a head slice (``text[:200] + "..."``) or before a tail slice."""
+    parts = _parts(node)
     return any(
-        isinstance(child, ast.Subscript) and isinstance(child.slice, ast.Slice)
-        for child in ast.walk(node)
+        (_slices(left, head=True) and _has_marker(right))
+        or (_has_marker(left) and _slices(right, head=False))
+        for left, right in zip(parts, parts[1:], strict=False)
     )
 
 
+def _module_aliases(tree: ast.Module, module: str) -> set[str]:
+    """Names bound to ``module`` by ``import module`` or ``import module as name``."""
+    return {
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.name == module
+    }
+
+
 def _hand_rolled_sites(tree: ast.Module) -> list[tuple[int, str]]:
-    """Lines that cut text by hand: slice-plus-marker, ``textwrap.shorten``, ``reprlib``."""
-    sites: dict[int, str] = {}
+    """Cuts by hand, one per expression: slice-plus-marker, ``textwrap.shorten``, ``reprlib``."""
+    sites: dict[tuple[int, int], str] = {}
     nested: set[int] = set()
+    textwrap_names = _module_aliases(tree, "textwrap")
     for node in ast.walk(tree):
+        where = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names = [alias.name for alias in node.names]
             module = getattr(node, "module", None) or ""
             if "reprlib" in names or module == "reprlib":
-                sites[node.lineno] = "reprlib"
+                sites[where] = "reprlib"
             if module == "textwrap" and "shorten" in names:
-                sites[node.lineno] = "textwrap.shorten"
+                sites[where] = "textwrap.shorten"
         elif isinstance(node, ast.Attribute):
             if (
                 node.attr == "shorten"
                 and isinstance(node.value, ast.Name)
-                and node.value.id == "textwrap"
+                and node.value.id in textwrap_names
             ):
-                sites[node.lineno] = "textwrap.shorten"
+                sites[where] = "textwrap.shorten"
         elif isinstance(node, ast.JoinedStr) or (
             isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)
         ):
-            if id(node) in nested:
+            if id(node) in nested or not _is_cut(node):
                 continue
             # One site per outermost expression: `a[:5] + "..." + b` is one cut.
-            for child in ast.walk(node):
-                if child is not node and isinstance(child, (ast.JoinedStr, ast.BinOp)):
-                    nested.add(id(child))
-            if _has_slice(node) and _has_marker(node):
-                sites.setdefault(node.lineno, "slice joined to a marker")
-    return sorted(sites.items())
+            nested.update(id(child) for child in ast.walk(node))
+            sites[where] = "slice joined to a marker"
+    return [(line, what) for (line, _), what in sorted(sites.items())]
 
 
 def _is_positive_int(node: ast.AST) -> bool:
@@ -195,8 +249,18 @@ def _is_positive_int(node: ast.AST) -> bool:
 
 
 def _literal_limit_sites(tree: ast.Module) -> list[tuple[int, str]]:
-    """Calls that pass a number as ``head=``/``tail=`` or to ``Limits(...)``."""
+    """Positive integer literals passed as ``head=``/``tail=`` or to ``Limits(...)``.
+
+    Each is reported on its own line, so an exemption comment covers one argument.
+    """
     sites: list[tuple[int, str]] = []
+    limits_names = {"Limits"} | {
+        alias.asname
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("nooa.snapshot")
+        for alias in node.names
+        if alias.name == "Limits" and alias.asname
+    }
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -208,25 +272,28 @@ def _literal_limit_sites(tree: ast.Module) -> list[tuple[int, str]]:
             if isinstance(callee, ast.Attribute)
             else ""
         )
-        if name == "Limits":
+        if name in limits_names:
             literal = [arg for arg in node.args if _is_positive_int(arg)]
-            literal += [kw.value for kw in node.keywords if _is_positive_int(kw.value)]
-            if literal:
-                sites.append((node.lineno, "Limits(...) with a literal number"))
+            literal += [kw for kw in node.keywords if _is_positive_int(kw.value)]
+            sites += [(arg.lineno, "Limits(...) with a literal number") for arg in literal]
             continue
         for keyword in node.keywords:
             if keyword.arg in ("head", "tail") and _is_positive_int(keyword.value):
-                sites.append((node.lineno, f"{keyword.arg}= with a literal number"))
+                sites.append((keyword.lineno, f"{keyword.arg}= with a literal number"))
     return sites
 
 
 def _allowed_lines(text: str) -> set[int]:
-    """Lines marked ``# snapshot: allow <reason>``: a size limit that is not a cut for a reader."""
+    """Lines with a ``# snapshot: allow <reason>`` comment: a size limit that is not a cut.
+
+    Only real comments count (not the same text inside a string), and the reason is required.
+    """
     allowed: set[int] = set()
-    for number, line in enumerate(text.splitlines(), start=1):
-        _, marker, reason = line.partition(ALLOW_MARKER)
-        if marker and reason.strip():  # the reason is required
-            allowed.add(number)
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.type == tokenize.COMMENT:
+            _, marker, reason = token.string.partition(ALLOW_MARKER)
+            if marker and reason.strip():
+                allowed.add(token.start[0])
     return allowed
 
 
@@ -269,7 +336,7 @@ def _ratchet_problems(
 def test_private_snapshot_modules_stay_private() -> None:
     problems: list[str] = []
     for relative, path in _production_files():
-        for line, module in _imported_modules(_parse(path)):
+        for line, module in _imported_modules(_parse(path), relative):
             if _is_private_snapshot(module) and not relative.startswith(SNAPSHOT_DIR):
                 problems.append(
                     f"{relative}:{line}: imports {module}. Private to nooa.snapshot; import the "
@@ -312,6 +379,17 @@ def test_no_new_literal_limits() -> None:
         ('x = "..." + name', 0),
         ('x = f"{text[:200]}"', 0),
         ("x = cut(text, head=limit, tail=0)", 0),
+        # An alias of textwrap is still textwrap; an unrelated `tw` is not.
+        ("import textwrap as tw\nx = tw.shorten(text, 80)", 1),
+        ("from textwrap import shorten as short", 1),
+        ("x = tw.shorten(text, 80)", 0),
+        # The marker must label the sliced value, not sit anywhere in the expression.
+        ('x = f"Loading ... {path.suffix[1:]}"', 0),
+        ('x = "..." + text[-200:]', 1),
+        ('x = f"…{text[-200:]}"', 1),
+        ("x = f\"{text[:200] + '...'}\"", 1),
+        # Two cuts on one line are two sites.
+        ('pair = (left[:5] + "...", right[:5] + "...")', 2),
     ],
 )
 def test_hand_rolled_detector(source: str, expected: int) -> None:
@@ -328,18 +406,45 @@ def test_hand_rolled_detector(source: str, expected: int) -> None:
         ("Limits(max_chars=config.max_chars)", 0),
         ("cut(text, head=0, tail=0)", 0),
         ("frame.head(n=5)", 0),
+        ("from nooa.snapshot import Limits as SnapshotLimits\nSnapshotLimits(max_chars=50_000)", 1),
+        ("SnapshotLimits(max_chars=50_000)", 0),
     ],
 )
 def test_literal_limit_detector(source: str, expected: int) -> None:
     assert len(_literal_limit_sites(ast.parse(source))) == expected
 
 
+def test_literal_limit_is_reported_on_its_argument_line() -> None:
+    source = "cut(\n    text,\n    head=80,  # snapshot: allow protocol ceiling\n    tail=40,\n)\n"
+    sites = _literal_limit_sites(ast.parse(source))
+    assert sites == [(3, "head= with a literal number"), (4, "tail= with a literal number")]
+    assert [line for line, _ in sites if line not in _allowed_lines(source)] == [4]
+
+
 def test_allow_marker_needs_a_reason() -> None:
     text = (
         "a = b[:9] + '...'  # snapshot: allow protocol ceiling\n"
         "c = d[:9] + '...'  # snapshot: allow\n"
+        "e = f[:9] + '... # snapshot: allow example'\n"
+        "g = (  # snapshot: allow \n"
+        "    h[:9] + '...'\n"
+        ")\n"
     )
     assert _allowed_lines(text) == {1}
+
+
+@pytest.mark.parametrize(
+    ("source", "relative", "module"),
+    [
+        ("from ..snapshot._keys import key_text", "src/nooa/runtime/x.py", "nooa.snapshot._keys"),
+        ("from ..snapshot import _keys", "src/nooa/runtime/x.py", "nooa.snapshot._keys"),
+        ("from .. import _bounded_text", "src/nooa/runtime/x.py", "nooa._bounded_text"),
+        ("from . import _x", "src/nooa/snapshot/__init__.py", "nooa.snapshot._x"),
+        ("from .agent import Agent", "packages/a/src/nooa_atom/b.py", "nooa_atom.agent"),
+    ],
+)
+def test_relative_imports_are_resolved(source: str, relative: str, module: str) -> None:
+    assert module in [name for _, name in _imported_modules(ast.parse(source), relative)]
 
 
 @pytest.mark.parametrize(

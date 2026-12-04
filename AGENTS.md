@@ -265,8 +265,9 @@ The fields and the override API are in `docs/concepts/prompts-and-context.md`.
 
 `tests/test_snapshot_convention.py` enforces this section. It fails on a
 private `nooa.snapshot._*` import, on a new slice joined to a marker
-(`text[:200] + "..."`), `textwrap.shorten` or `reprlib`, and on a literal
-`head=`, `tail=` or `Limits(...)` number. Its per-file baseline holds the older
+(`text[:200] + "..."`), `textwrap.shorten` or `reprlib`, and on a positive
+integer literal passed as `head=`, `tail=` or a `Limits(...)` argument (`0` is
+allowed: it turns that end off). Its per-file baseline holds the older
 hand-written cuts and may only go down: remove a site, lower its number.
 
 ### Quality & Testing
