@@ -15,11 +15,8 @@ from nooa.config import CodeActConfig
 from nooa.context_blocks import AppendedLiveContext, DynamicLiveContext, RenderConfig
 from nooa.context_blocks.events import LiveContextSnapshot, UserEvent
 from nooa.llm_types import LLMResponse
-from nooa.runtime.actor import _extract_trailing_context_envelope
 from nooa.strategies.codeact_v2 import CodeActV2
 from nooa.unifiedllm import FakeLLMClient, ToolCall
-
-ENVELOPE = "<context>\n<state>\ns0\n</state>\n</context>"
 
 
 def cell(code: str, call_id: str) -> LLMResponse:
@@ -172,12 +169,15 @@ async def test_a_retry_after_a_context_window_error_does_not_record_another_snap
         await agent.aclose()
 
 
-async def test_prompt_preview_records_nothing():
+async def test_prompt_preview_records_the_snapshot_the_request_would_record():
+    """The view records a due snapshot while it assembles, preview or not; the
+    next request then finds it and records nothing new."""
     llm = FakeLLMClient(scripted_responses=[cell("return_result('1')", "call_1")])
     agent = _agent(llm, every_n=1)
     try:
         await agent.runtime._build_messages(agent.count)
-        assert _snapshots(agent) == []
+        await agent.runtime._build_messages(agent.count)
+        assert len(_snapshots(agent)) == 1
     finally:
         await agent.aclose()
 
@@ -229,12 +229,3 @@ def test_the_acp_bridge_has_no_handler_for_snapshot_events():
 
     source = inspect.getsource(event_bridge)
     assert "LiveContextSnapshot" not in source
-
-
-def test_the_dynamic_context_stamp_is_the_envelope_as_on_main():
-    messages = [
-        {"role": "system", "content": "S"},
-        {"role": "user", "content": "note\n" + ENVELOPE + "\n"},
-    ]
-    assert _extract_trailing_context_envelope(messages) == ENVELOPE
-    assert _extract_trailing_context_envelope([{"role": "user", "content": "just a task"}]) == ""

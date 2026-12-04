@@ -5,7 +5,7 @@
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextvars import ContextVar
 from typing import Any
 
@@ -921,7 +921,7 @@ def _sendable_block(kind, block, audio_formats=INPUT_AUDIO_FORMATS):
 def filter_media_messages(
     messages,
     enabled: tuple[MediaInput, ...],
-    excluded=frozenset(),
+    excluded: Collection[Any] = frozenset(),
     audio_formats: frozenset[str] | None = INPUT_AUDIO_FORMATS,
 ):
     """Return a copy of ``messages`` with media that is not ``enabled`` replaced.
@@ -1042,7 +1042,7 @@ def check_replayed_native_media(
     if enabled is None:
         return
     content = native.get("content")
-    kinds = ["audio"] if native.get("audio") is not None else []
+    kinds: list[str | None] = ["audio"] if native.get("audio") is not None else []
     if isinstance(content, (list, tuple)):
         kinds.extend(attachment_kind(block) for block in content if isinstance(block, Mapping))
     if any(kind is not None and kind not in enabled for kind in kinds):
