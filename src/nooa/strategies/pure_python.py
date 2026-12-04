@@ -549,7 +549,9 @@ class PurePythonStrategy(CompositeStrategy):
             return
 
         truncation_config = self._get_truncation_config(runtime)
-        code = self.prefill.get_code(call, config=truncation_config)
+        from nooa.strategies.prefill import with_agent
+
+        code = self.prefill.get_code(with_agent(call, runtime.agent), config=truncation_config)
         if not code:
             logger.debug("[PURE_PYTHON] Prefill returned no code, skipping")
             return
