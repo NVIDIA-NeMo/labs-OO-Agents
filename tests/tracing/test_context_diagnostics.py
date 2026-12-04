@@ -399,7 +399,7 @@ async def test_real_generation_method_config_is_applied_at_observation(traced, e
             ...
 
     client = FakeLLMClient.with_tool_call(
-        "execute_python", {"code": "return_result(7)"}, strict_exhaustion=True
+        "execute_python", {"code": 'self.events.get("1"); return_result(7)'}, strict_exhaustion=True
     )
     agent = Limited(llm=client)
     try:
@@ -409,7 +409,9 @@ async def test_real_generation_method_config_is_applied_at_observation(traced, e
         report = build_context_diagnostics(_normalized(exporter))
         if enabled:
             [capture] = report["captures"]
-            assert capture["metadata_complete"] and len(capture["operations"]) == 1
+            assert capture["expected_operations"] == 2
+            assert capture["omitted_operations"] == 1
+            assert not capture["metadata_complete"] and len(capture["operations"]) == 1
             assert len(report["calls"]) == 1
         else:
             assert report["captures"] == []
@@ -675,3 +677,308 @@ async def test_predict_joins_explicit_zero_usage_and_failed_logical_calls(traced
         assert report["captures"][0]["metadata_complete"]
     finally:
         await agent.aclose()
+
+
+def test_reference_configuration_cannot_exceed_reader_work_cap():
+    """Every validated collector limit must be readable by the report parser."""
+    from nooa.trace_explorer.context_diagnostics import _MAX_REFERENCE_ITEMS
+
+    assert (
+        TruncationConfig(trace_context_max_refs=_MAX_REFERENCE_ITEMS).trace_context_max_refs
+        == _MAX_REFERENCE_ITEMS
+    )
+    with pytest.raises(ValueError, match="trace_context_max_refs"):
+        TruncationConfig(trace_context_max_refs=_MAX_REFERENCE_ITEMS + 1)
+
+
+async def test_non_traceable_generation_keeps_unknown_turn_without_poisoning_report(traced):
+    """Retain unnumbered requests alongside normal calls, without guessed joins."""
+    from nooa.llm_types import LLMResponse
+    from nooa.strategies.predict import PredictStrategy
+
+    exporter = traced()
+
+    class UnnumberedPredict(PredictStrategy):
+        traceable = False
+
+    class Prediction(Agent):
+        @strategy(UnnumberedPredict())
+        async def unnumbered(self) -> int:
+            """Return a number without a metrics session."""
+            ...
+
+        @strategy(PredictStrategy())
+        async def numbered(self) -> int:
+            """Return a number with ordinary logical-turn metrics."""
+            ...
+
+    agent = Prediction(
+        llm=FakeLLMClient(
+            [LLMResponse(content="7"), LLMResponse(content="8")], strict_exhaustion=True
+        )
+    )
+    try:
+        with context_diagnostics():
+            assert await agent.unnumbered() == 7
+            assert await agent.numbered() == 8
+        spans = _normalized(exporter)
+        report = build_context_diagnostics(spans)
+        [capture] = report["captures"]
+        assert capture["metadata_complete"]
+        unknown, known = capture["operations"]
+        assert unknown["turn_number"] is None and unknown["logical_call_span_id"] is None
+        assert known["turn_number"] == 1 and known["logical_call_span_id"]
+        assert len(report["calls"]) == 1
+        request_attrs = [
+            s["attributes"] for s in spans if s["attributes"].get(P + "operation") == "request"
+        ]
+        assert "nooa.llm.turn_index" not in request_attrs[0]
+        assert "turn unknown" in format_context_diagnostics(report)
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.parametrize("middleware", [False, True])
+async def test_context_window_recovery_has_one_pre_middleware_logical_request(traced, middleware):
+    """A real recovery retry must not add another logical request boundary."""
+    from litellm.exceptions import ContextWindowExceededError
+
+    from nooa.config import PredictConfig
+    from nooa.llm_types import LLMResponse
+    from nooa.strategies.predict import PredictStrategy
+
+    exporter = traced()
+
+    class Flaky(FakeLLMClient):
+        attempts = 0
+
+        async def acall(self, messages, **kwargs):
+            """Reject the first request, then let real runtime recovery retry."""
+            self.attempts += 1
+            if self.attempts == 1:
+                raise ContextWindowExceededError(
+                    "This model's maximum context length is 128000 tokens. "
+                    "However, you requested 64000 output tokens and your prompt "
+                    "contains at least 70000 input tokens.",
+                    "fake",
+                    "fake",
+                )
+            return await super().acall(messages, **kwargs)
+
+    class Prediction(Agent):
+        @strategy(PredictStrategy(config=PredictConfig(max_tokens=64000)))
+        async def predict(self) -> int:
+            """Return a number after any context-window recovery."""
+            ...
+
+    client = Flaky([LLMResponse(content="7")], strict_exhaustion=True)
+    agent = Prediction(llm=client)
+    for _ in range(8):
+        agent.event_manager.add(Task(prompt="synthetic recoverable history"))
+    if middleware:
+
+        async def passthrough(ctx, nxt):
+            """Exercise the real middleware recovery path without other changes."""
+            return await nxt(ctx)
+
+        agent.event_manager.intercept("llm_call", passthrough)
+    try:
+        with context_diagnostics():
+            assert await agent.predict() == 7
+        assert client.attempts == 2
+        report = build_context_diagnostics(_normalized(exporter))
+        rows = report["captures"][0]["operations"]
+        assert [r["operation"] for r in rows] == ["request", "collapse"]
+        assert rows[0]["turn_number"] == 1 and rows[0]["logical_call_span_id"]
+        assert rows[1]["next_request_sequence"] is None
+        assert len(report["calls"]) == 1
+    finally:
+        await agent.aclose()
+
+
+def test_incomplete_scan_cannot_resolve_a_possibly_ambiguous_call(traced, monkeypatch):
+    """A competing match outside the scan must not leave resolved usage inside it."""
+    import importlib
+
+    reporter = importlib.import_module("nooa.trace_explorer.context_diagnostics")
+    spans = _with_request(traced)
+    competing = copy.deepcopy(next(s for s in spans if s["name"] == "llm_call"))
+    competing["span_id"] = "f" * 16
+    monkeypatch.setattr(reporter, "_MAX_INPUT_SPANS", len(spans))
+    report = build_context_diagnostics([*spans, competing])
+    assert report["input_scan_limited"]
+    assert report["calls"] == []
+    assert all(row["next_call_span_id"] is None for row in report["captures"][0]["operations"])
+
+
+def test_summary_subscribers_are_not_delayed_by_compaction_span_export(traced, monkeypatch):
+    """Complete the runtime notification before optional synchronous export runs."""
+    import threading
+
+    exporter = traced()
+    agent = _seed()
+    notified = threading.Event()
+    at_export = []
+    original_export = exporter.export
+
+    def export(spans):
+        """Inspect notification state at the exact synchronous export boundary."""
+        for span in spans:
+            if span.attributes.get(P + "operation") == "collapse":
+                at_export.append(notified.is_set())
+        return original_export(spans)
+
+    monkeypatch.setattr(exporter, "export", export)
+    agent.event_manager.on("Summary", lambda event: notified.set())
+    with context_diagnostics():
+        agent.events.collapse("1", "2", SECRET)
+    assert at_export == [True]
+
+
+async def test_blocked_compaction_export_has_already_delivered_summary_notification(
+    traced, monkeypatch
+):
+    """A stalled exporter may delay return, but cannot hold back the notification."""
+    import threading
+
+    exporter = traced()
+    agent = _seed()
+    notified, exporting, release = threading.Event(), threading.Event(), threading.Event()
+    original_export = exporter.export
+    released = []
+
+    def export(spans):
+        """Block only the diagnostic compaction export until the test releases it."""
+        if any(s.attributes.get(P + "operation") == "collapse" for s in spans):
+            exporting.set()
+            released.append(release.wait(timeout=10))
+        return original_export(spans)
+
+    monkeypatch.setattr(exporter, "export", export)
+    agent.event_manager.on("Summary", lambda event: notified.set())
+    with context_diagnostics():
+        pending = asyncio.create_task(asyncio.to_thread(agent.events.collapse, "1", "2", SECRET))
+        try:
+            assert await asyncio.to_thread(exporting.wait, 5)
+            assert notified.is_set()
+            assert not pending.done()
+        finally:
+            release.set()
+            assert await pending == "1..2"
+    assert released == [True]
+    assert _capture(exporter)["metadata_complete"]
+
+
+@pytest.mark.parametrize(
+    "failure", [RuntimeError("subscriber failure"), asyncio.CancelledError("subscriber failure")]
+)
+def test_notification_failure_still_finishes_compaction_metadata_without_masking_error(
+    traced, monkeypatch, failure
+):
+    """Deferred metadata preserves the original notification outcome and ordering."""
+    exporter = traced()
+    agent = _seed()
+
+    def fail(summary):
+        """Read an original in the notification path before injecting a failure."""
+        assert agent.events.get("1") is not None
+        raise failure
+
+    monkeypatch.setattr(agent.event_manager, "_emit", fail)
+    with context_diagnostics(), pytest.raises(type(failure), match="subscriber failure"):
+        agent.events.collapse("1", "2", SECRET)
+    capture = _capture(exporter)
+    assert capture["metadata_complete"]
+    assert [r["operation"] for r in capture["operations"]] == ["collapse", "get"]
+    assert capture["operations"][0]["later_original_read_operations"] == 1
+
+
+def test_custom_deferred_observer_failure_is_fail_open(traced, caplog):
+    """A custom observer's completion cannot replace a successful notification."""
+    traced()
+    agent = _seed()
+    notified = []
+    agent.event_manager.on("Summary", lambda event: notified.append(event.tag))
+
+    def observe(**kwargs):
+        """Return a deliberately broken completion callback."""
+
+        def fail():
+            """Keep private observer error text out of the application and logs."""
+            raise RuntimeError(SECRET)
+
+        return fail
+
+    token = _observer.set(observe)
+    try:
+        assert agent.events.collapse("1", "2", SECRET) == "1..2"
+    finally:
+        _observer.reset(token)
+    assert notified == ["1..2"]
+    assert "RuntimeError" in caplog.text and SECRET not in caplog.text
+
+
+@pytest.mark.parametrize("short_circuit", [False, True])
+async def test_logical_request_precedes_middleware_even_without_provider_dispatch(
+    traced, short_circuit
+):
+    """The boundary is logical-call start, not reaching the core client function."""
+    from nooa.llm_types import LLMResponse
+    from nooa.strategies.predict import PredictStrategy
+
+    exporter = traced()
+
+    class Prediction(Agent):
+        @strategy(PredictStrategy())
+        async def predict(self) -> int:
+            """Return a number after application middleware."""
+            ...
+
+    client = FakeLLMClient([LLMResponse(content="7")], strict_exhaustion=True)
+    agent = Prediction(llm=client)
+    for _ in range(3):
+        agent.event_manager.add(Task(prompt=SECRET))
+
+    async def middleware(ctx, nxt):
+        """Compact before dispatch, optionally satisfying the call from the app."""
+        agent.event_manager.collapse("1", "2", SECRET)
+        if short_circuit:
+            ctx.response = LLMResponse(content="7")
+            return ctx
+        return await nxt(ctx)
+
+    agent.event_manager.intercept("llm_call", middleware)
+    try:
+        with context_diagnostics():
+            assert await agent.predict() == 7
+        assert client.call_count == (0 if short_circuit else 1)
+        report = build_context_diagnostics(_normalized(exporter))
+        assert [r["operation"] for r in report["captures"][0]["operations"]] == [
+            "request",
+            "collapse",
+        ]
+        assert len(report["calls"]) == 1
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.parametrize("turn", [None, 0, -1, True, 1.5])
+def test_missing_or_unusable_turn_identity_never_guesses_a_call(traced, turn):
+    """Legacy zero turns and unavailable identities retain rows without usage links."""
+    spans = _with_request(traced)
+    request = next(s for s in spans if s["attributes"].get(P + "operation") == "request")
+    attrs = request["attributes"]
+    if turn is None:
+        del attrs["nooa.llm.turn_index"]
+    else:
+        attrs["nooa.llm.turn_index"] = turn
+    metadata = {
+        k: v
+        for k, v in attrs.items()
+        if (k.startswith(P) and k != P + "digest") or k in ("generation.id", "nooa.llm.turn_index")
+    }
+    attrs[P + "digest"] = metadata_digest(metadata)
+    report = build_context_diagnostics(spans)
+    assert report["captures"][0]["metadata_complete"]
+    assert report["captures"][0]["operations"][-1]["turn_number"] is None
+    assert report["calls"] == []

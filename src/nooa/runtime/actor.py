@@ -1239,6 +1239,14 @@ class ActorRuntime:
 
         has_mw = bool(em._middleware.get("llm_call"))
         with _gen_hm.timer("time_llm_call"):
+            # One logical boundary, before middleware and recovery retries.
+            # This is not an observation of each dispatched provider attempt.
+            observe_context(
+                em,
+                "request",
+                generation_id=current_generation_id or "",
+                turn_number=_llm_event_meta["turn_number"],
+            )
             if has_mw:
                 from nooa.runtime.middleware import LLMCallContext
 
@@ -1264,12 +1272,6 @@ class ActorRuntime:
 
                 async def _core_llm(ctx: LLMCallContext) -> LLMCallContext:
                     self._update_context_limits(ctx.client, ctx.params)
-                    observe_context(
-                        em,
-                        "request",
-                        generation_id=current_generation_id or "",
-                        turn_number=_llm_event_meta["turn_number"],
-                    )
                     # Tracing hook fires AFTER middleware pre-processing,
                     # so it sees the final (possibly modified) messages.
                     call_before_hook(
@@ -1353,12 +1355,6 @@ class ActorRuntime:
                     )
             else:
                 # Fast path — no middleware registered
-                observe_context(
-                    em,
-                    "request",
-                    generation_id=current_generation_id or "",
-                    turn_number=_llm_event_meta["turn_number"],
-                )
                 call_before_hook(
                     "on_messages_built",
                     agent=self.agent,

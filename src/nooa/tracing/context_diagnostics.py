@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from itertools import islice
 from typing import Any
@@ -41,7 +41,7 @@ class _Capture:
         self.closed = False
         self.lock = threading.RLock()
 
-    def __call__(self, **operation: Any) -> None:
+    def __call__(self, **operation: Any) -> Callable[[], None] | None:
         """Record metadata only; isolate every observation failure from execution."""
         # asyncio.to_thread and explicit copy_context also propagate observers.
         # Serialize those observations with close(), including the weak map.
@@ -52,7 +52,7 @@ class _Capture:
             try:
                 config = effective(TruncationConfig)
                 if self.total <= config.trace_context_max_operations:
-                    self._record(config=config, **operation)
+                    return self._record(config=config, **operation)
             except (Exception, asyncio.CancelledError):
                 self.errors += 1
 
@@ -69,7 +69,8 @@ class _Capture:
         requested_count: int | None,
         generation_id: str | None,
         turn_number: int | None,
-    ) -> None:
+        defer_export: bool,
+    ) -> Callable[[], None] | None:
         """Emit a normal span so SDK event-count limits do not discard operations."""
         from nooa.tracing import capture_trace_context
 
@@ -88,9 +89,9 @@ class _Capture:
             attrs[_PREFIX + "requested_count"] = requested_count
         if action is not None:
             attrs[_PREFIX + "action"] = action
-        if generation_id is not None:
+        if self._identity(generation_id):
             attrs["generation.id"] = generation_id
-        if turn_number is not None:
+        if type(turn_number) is int and turn_number > 0:
             attrs["nooa.llm.turn_index"] = turn_number
         if summary is not None:
             if not self._identity(summary.id) or not self._identity(summary.tag):
@@ -118,11 +119,29 @@ class _Capture:
         attrs[_PREFIX + "omitted_refs"] = total - len(refs)
         attrs[_PREFIX + "digest"] = metadata_digest(attrs)
         attrs["openinference.span.kind"] = "CHAIN"
-        with self.tracer.start_as_current_span(
-            "context_operation", context=capture_trace_context(), attributes=attrs
-        ) as span:
-            if span.is_recording():
-                self.recorded += 1
+        parent_context = capture_trace_context()
+
+        def emit() -> None:
+            """Export prepared identity metadata, possibly after Summary notification."""
+            with self.lock:
+                if self.closed:
+                    return
+                try:
+                    with self.tracer.start_as_current_span(
+                        "context_operation",
+                        context=parent_context,
+                        attributes=attrs,
+                        record_exception=False,
+                        set_status_on_exception=False,
+                    ) as span:
+                        if span.is_recording():
+                            self.recorded += 1
+                except (Exception, asyncio.CancelledError):
+                    self.errors += 1
+
+        if defer_export:
+            return emit
+        emit()
 
     @staticmethod
     def _identity(value: Any) -> bool:

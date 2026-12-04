@@ -48,6 +48,9 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+# Shared producer/parser protocol work cap, not a content preview limit.
+_MAX_TRACE_CONTEXT_REFS = 100_000
+
 
 class CaptureConfig(BaseModel):
     """Char budgets for raw text streams captured at execution time.
@@ -311,6 +314,7 @@ class TruncationConfig(BaseModel):
         int,
         Field(
             gt=0,
+            le=_MAX_TRACE_CONTEXT_REFS,
             description="Most event identity references collected per context operation. Omitted references are counted; no event text is collected.",
         ),
     ] = 32
