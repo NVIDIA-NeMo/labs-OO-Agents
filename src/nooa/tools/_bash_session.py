@@ -21,6 +21,7 @@ exits).
 
 import asyncio
 import base64
+import codecs
 import logging
 import os
 import secrets
@@ -542,6 +543,12 @@ class BashSession:
         # while watching the control fd for the sentinel.
         stdout_queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue()
         stderr_queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue()
+        # One decoder per stream, so a character split across two reads is held
+        # back until the rest arrives instead of becoming two U+FFFD (#719).
+        decoders = {
+            name: codecs.getincrementaldecoder("utf-8")(errors="replace")
+            for name in ("stdout", "stderr")
+        }
 
         async def _read_stream(stream, name, queue):
             try:
@@ -549,7 +556,8 @@ class BashSession:
                     chunk = await stream.read(4096)
                     if not chunk:
                         break
-                    queue.put_nowait((name, chunk.decode("utf-8", errors="replace")))
+                    if text := decoders[name].decode(chunk):
+                        queue.put_nowait((name, text))
             except asyncio.CancelledError:
                 pass
             except Exception:
@@ -585,9 +593,13 @@ class BashSession:
                     chunk = await asyncio.wait_for(stream.read(4096), timeout=_DRAIN_TIMEOUT)
                     if not chunk:
                         break
-                    yield (name, chunk.decode("utf-8", errors="replace"))
+                    if text := decoders[name].decode(chunk):
+                        yield (name, text)
                 except (TimeoutError, Exception):
                     break
+            # Whatever is still held back was never completed: show it as U+FFFD.
+            if text := decoders[name].decode(b"", final=True):
+                yield (name, text)
 
         # Parse exit code
         exit_code = -1 if not ctrl_lines else 0

@@ -38,6 +38,16 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   folder and loads its skills without a restart. `write_settings_updates` now
   locks and replaces the file atomically. **Existing users must trust their
   folders once.**
+- `nooa-atom`: `nooa atom` now ends a `session/prompt` with `end_turn` by
+  default when its turn ends `Waiting`, instead of keeping it open until a
+  later turn ends. The turns the awaited work starts stream as ordinary
+  `session/update` notifications. This suits ACP clients such as T3 Code
+  that show an open prompt as running and send the next message as a steer.
+  Opt out with `--keep-prompt-open-on-waiting` (or
+  `NOOA_ATOM_KEEP_PROMPT_OPEN_ON_WAITING=1`).
+  `AtomACPAgent(end_turn_on_waiting=True)` is the server default;
+  `Session.waiting_ends_outcome` (still `False` on a bare Session) is the
+  Session side.
 
 - `nooa-atom`: compatibility with the removed native TUI is deleted. Atom no
   longer reads the `tui:` settings section (`tui.additional_skills_dirs`,

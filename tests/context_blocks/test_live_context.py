@@ -1,130 +1,84 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Live-context policies: how the cached renderer sends the live ``<context>``.
+"""Live-context policies: how the default context views send the live blocks.
 
-``dynamic`` is the existing behaviour (covered by test_cached_renderer.py).
-``off`` drops the live context after the boundary. ``append`` replays each
-response's stamped snapshot before it and sends a fresh one every N turns.
+``dynamic`` sends them after the cache boundary on every request. ``off`` leaves
+them out. ``append`` records them as a ``LiveContextSnapshot`` in the history
+when one is due, so every request extends the previous one.
 """
 
 import pytest
 from pydantic import ValidationError
 
+from nooa import Agent, Block, collect_context_items
 from nooa.context_blocks import (
     AppendedLiveContext,
     DynamicLiveContext,
-    LiveContextPolicy,
     NoLiveContext,
     RenderConfig,
     coerce_live_context,
     snapshot_preface,
 )
 from nooa.context_blocks.events import LiveContextSnapshot, UserEvent
-from nooa.context_blocks.formatter import OpenAIProviderFormatter
+from nooa.context_blocks.formatter import OpenAIProviderFormatter, XMLBlockFormatter
 from nooa.context_blocks.live_context import snapshot_due
-from nooa.context_blocks.models import BlockMetadata, ResolvedBlock, Role
 from nooa.context_blocks.renderer import render_context
-from nooa.context_blocks.renderers.cached import CachedBlockFormatter, live_blocks, snapshot_event
+from nooa.default_context_view import ManagedContextView
 from nooa.llm_types import AssistantText, LLMResponse
+from nooa.strategies.current_call import CurrentCall
 from nooa.unifiedllm import CacheBoundary
 
 
-def _static(key: str, content: str) -> ResolvedBlock:
-    return ResolvedBlock(
-        key=key, content=content, role=Role.SYSTEM, metadata=BlockMetadata(static=True)
+class LiveAgent(Agent, llm=object()):
+    """You are X."""
+
+    status: str = "s0"
+
+    async def run(self): ...
+
+
+def _call(agent):
+    return CurrentCall(
+        id="live-call",
+        method_name="run",
+        decorator="plan",
+        agent=agent,
+        _method=type(agent).run,
+        _context_format=agent._truncation.context_block_format,
     )
 
 
-def _dynamic(key: str, content: str) -> ResolvedBlock:
-    """A fixed user block in the volatile suffix, with the metadata the context builder
-    gives it (``expr`` names how to read it back; it is not ``source_dynamic``)."""
-    return ResolvedBlock(
-        key=key,
-        content=content,
-        role=Role.SYSTEM,
-        metadata=BlockMetadata(expr=f'self.context["{key}"]', static=False, user_block=True),
-    )
+def _agent(**kwargs) -> LiveAgent:
+    agent = LiveAgent(**kwargs)
+    agent.event_manager.add(UserEvent(content="do the task"))
+    return agent
 
 
-def _expression(key: str, content: str) -> ResolvedBlock:
-    """A ``Context(expr=...)`` block: re-evaluated every turn."""
-    return ResolvedBlock(
-        key=key,
-        content=content,
-        role=Role.SYSTEM,
-        metadata=BlockMetadata(
-            expr=f"self.{key}", static=False, user_block=True, source_dynamic=True
-        ),
-    )
+async def _request(view, agent) -> tuple:
+    return await collect_context_items(view, agent, _call(agent))
 
 
-def _user(tag: str, text: str) -> ResolvedBlock:
-    event = UserEvent(content=text)
-    event.tag = tag
-    return ResolvedBlock(
-        key=f"event_{tag}", content="", role=Role.USER, metadata=BlockMetadata(tag=tag), event=event
-    )
+def _snapshots(agent) -> list[LiveContextSnapshot]:
+    return [e for e in agent.event_manager.values() if isinstance(e, LiveContextSnapshot)]
 
 
-def _response(tag: str, text: str, *, dynamic_context: str = "") -> ResolvedBlock:
-    event = LLMResponse(
-        parts=(AssistantText(text=text),),
-        tag=tag,
-        dynamic_context=dynamic_context,
-    )
-    return ResolvedBlock(
-        key=f"event_{tag}",
-        content=text,
-        role=Role.ASSISTANT,
-        metadata=BlockMetadata(tag=tag),
-        event=event,
-    )
+def _after_boundary(items) -> list:
+    return list(items[items.index(CacheBoundary()) + 1 :])
 
 
-def _roles(rendered) -> list[str]:
-    """Role labels of a rendered request: dicts, replayed LLMResponse objects, boundaries."""
-    labels = []
-    for message in rendered:
-        if isinstance(message, dict):
-            labels.append(message["role"])
-        elif isinstance(message, LLMResponse):
-            labels.append("assistant")
-        else:
-            assert message == CacheBoundary()
-            labels.append("boundary")
-    return labels
+def _respond(agent, text="reply") -> None:
+    agent.event_manager.add(LLMResponse(parts=(AssistantText(text=text),)))
 
 
-def _render_default(blocks) -> list:
+def _render(items) -> list:
     return render_context(
-        blocks, block_formatter=CachedBlockFormatter(), provider_formatter=OpenAIProviderFormatter()
+        items, block_formatter=XMLBlockFormatter(), provider_formatter=OpenAIProviderFormatter()
     ).output
-
-
-def _render(blocks, policy: LiveContextPolicy) -> list:
-    return render_context(
-        blocks,
-        block_formatter=CachedBlockFormatter(live_context=policy),
-        provider_formatter=OpenAIProviderFormatter(),
-    ).output
-
-
-def _trailing(policy: LiveContextPolicy, blocks) -> str:
-    """The trailing user message the renderer sends, as the runtime stamps it."""
-    rendered = _render(blocks, policy)
-    last = rendered[-1]
-    assert last["role"] == "user" and "<context>" in last["content"]
-    return last["content"]
-
-
-BASE = [_static("sys", "You are X."), _user("1", "do the task"), _dynamic("state", "s0")]
 
 
 class TestPolicy:
     def test_default_is_append_every_five_turns(self):
         assert AppendedLiveContext().every_n_turns == 5
-        assert CachedBlockFormatter().live_context == AppendedLiveContext()
-        assert RenderConfig().block_formatter.live_context == AppendedLiveContext()
         assert RenderConfig().live_context == AppendedLiveContext()
 
     def test_each_kind_carries_only_its_own_parameters(self):
@@ -152,11 +106,6 @@ class TestPolicy:
     def test_coercion_accepts_objects_dicts_and_kind_names(self, value, expected):
         assert coerce_live_context(value) == expected
 
-    def test_a_bare_formatter_renders_history_then_the_boundary(self):
-        """Under append the renderer adds nothing after the boundary: the live context is history."""
-        rendered = _render_default(BASE)
-        assert _roles(rendered) == ["system", "user", "boundary"]
-
     @pytest.mark.parametrize(
         "bad",
         [
@@ -172,132 +121,92 @@ class TestPolicy:
         with pytest.raises((ValidationError, ValueError)):
             coerce_live_context(bad)
 
-    def test_render_config_builds_the_formatter_with_the_policy(self):
-        policy = AppendedLiveContext(every_n_turns=4)
-        config = RenderConfig(live_context=policy)
-        assert isinstance(config.block_formatter, CachedBlockFormatter)
-        assert config.block_formatter.live_context == policy
-        assert RenderConfig(live_context={"kind": "off"}).block_formatter.live_context.kind == "off"
-
     def test_render_config_reads_the_policy_from_any_mapping(self):
         from collections import UserDict
 
         config = RenderConfig.model_validate(UserDict({"live_context": {"kind": "off"}}))
         assert config.live_context == NoLiveContext()
 
-    def test_a_policy_and_a_formatter_together_are_refused(self):
-        formatter = CachedBlockFormatter(live_context=DynamicLiveContext())
-        with pytest.raises(ValidationError, match="not both"):
-            RenderConfig(block_formatter=formatter, live_context=NoLiveContext())
-        assert RenderConfig(block_formatter=formatter).live_context == DynamicLiveContext()
 
+class TestViewPlacement:
+    async def test_dynamic_sends_the_live_blocks_after_the_boundary_and_records_nothing(self):
+        agent = _agent()
+        items = await _request(ManagedContextView(live_context=DynamicLiveContext()), agent)
+        assert [b.key for b in _after_boundary(items)] == ["state"]
+        assert _snapshots(agent) == []
 
-class TestOff:
-    def test_history_then_boundary_and_nothing_else(self):
-        rendered = _render(BASE, NoLiveContext())
-        assert _roles(rendered) == ["system", "user", "boundary"]
-        assert rendered[-1] == CacheBoundary()
-        assert "<state>" not in rendered[0]["content"]
-        assert "s0" not in str(rendered)
+    async def test_off_leaves_the_live_blocks_out(self):
+        agent = _agent()
+        items = await _request(ManagedContextView(live_context=NoLiveContext()), agent)
+        assert _after_boundary(items) == []
+        assert not any(isinstance(i, Block) and i.key == "state" for i in items)
+        assert _snapshots(agent) == []
 
-    def test_static_less_agents_keep_fixed_text_and_drop_expression_blocks(self):
-        """Without static blocks, fixed text stays in SYSTEM; live expressions follow ``off``."""
-        blocks = [_dynamic("plan", "P"), _expression("status", "busy"), _user("1", "go")]
-        rendered = _render(blocks, NoLiveContext())
-        assert rendered[0]["role"] == "system" and "<plan>" in rendered[0]["content"]
-        assert "<status" not in str(rendered)
-        assert rendered[-1] == CacheBoundary()
+    async def test_append_records_a_snapshot_and_sends_it_as_history(self):
+        agent = _agent()
+        items = await _request(ManagedContextView(), agent)
+        (snapshot,) = _snapshots(agent)
+        assert items[items.index(CacheBoundary()) - 1] is snapshot
+        assert _after_boundary(items) == []
+        assert snapshot.content.startswith(snapshot_preface(5) + "\n<context>\n")
+        assert snapshot.content.endswith("\n</context>")
+        assert list(snapshot.comparable) == ["state"]
 
-    def test_a_fixed_block_set_through_context_is_kept_without_static_blocks(self):
-        """``context["plan"] = "..."`` gets ``expr='self.context["plan"]'`` from the builder;
-        it is fixed content and ``off`` must not drop it."""
-        plan = ResolvedBlock(
-            key="plan",
-            content="write tests",
-            role=Role.SYSTEM,
-            metadata=BlockMetadata(expr='self.context["plan"]', static=False, user_block=True),
-        )
-        rendered = _render([plan, _user("1", "go")], NoLiveContext())
-        assert rendered[0]["role"] == "system" and "write tests" in rendered[0]["content"]
+    async def test_the_snapshot_renders_raw_as_the_user_message_the_model_saw(self):
+        agent = _agent()
+        rendered = _render(await _request(ManagedContextView(), agent))
+        (snapshot,) = _snapshots(agent)
+        assert rendered[-2] == {"role": "user", "content": snapshot.content}
 
-    def test_description_drops_the_expr_sentence(self):
-        assert (
-            "expr=" in CachedBlockFormatter(live_context=DynamicLiveContext()).format_description()
-        )
-        assert "expr=" in CachedBlockFormatter().format_description()
-        assert (
-            "expr=" not in CachedBlockFormatter(live_context=NoLiveContext()).format_description()
-        )
-
-
-class TestStaticLessFallback:
-    """Agents with no static block: ``dynamic`` keeps today's all-SYSTEM shape, the
-    other policies apply only to expression-backed blocks."""
-
-    BLOCKS = [_dynamic("plan", "P"), _expression("status", "busy"), _user("1", "go")]
-
-    def test_dynamic_puts_every_system_block_in_the_head(self):
-        rendered = _render(self.BLOCKS, DynamicLiveContext())
-        assert _roles(rendered) == ["system", "user"]
-        assert "<plan>" in rendered[0]["content"] and "<status" in rendered[0]["content"]
-
-    def test_append_keeps_fixed_text_and_treats_expression_blocks_as_live(self):
-        rendered = _render(self.BLOCKS, AppendedLiveContext(every_n_turns=1))
-        assert _roles(rendered) == ["system", "user", "boundary"]
-        assert "<plan>" in rendered[0]["content"] and "<status" not in rendered[0]["content"]
-        assert [b.key for b in live_blocks(self.BLOCKS)] == ["status"]
+    async def test_the_view_option_wins_over_the_agents_render_config(self):
+        agent = _agent(render_config=RenderConfig(live_context=NoLiveContext()))
+        items = await _request(ManagedContextView(live_context="dynamic"), agent)
+        assert [b.key for b in _after_boundary(items)] == ["state"]
+        await _request(ManagedContextView(), agent)  # the agent's ``off``
+        assert _snapshots(agent) == []
 
 
 class TestAppend:
-    def test_append_renders_exactly_like_off(self):
-        blocks = [*BASE[:-1], _response("2", "reply"), BASE[-1]]
-        assert _render(blocks, AppendedLiveContext()) == _render(blocks, NoLiveContext())
-        assert _roles(_render(blocks, AppendedLiveContext())) == [
-            "system",
-            "user",
-            "assistant",
-            "boundary",
-        ]
+    async def test_a_rebuild_records_nothing_new(self):
+        agent = _agent()
+        view = ManagedContextView()
+        first = await _request(view, agent)
+        assert await _request(view, agent) == first
+        assert len(_snapshots(agent)) == 1
 
-    def test_live_blocks_are_the_formatters_dynamic_partition(self):
-        assert [b.key for b in live_blocks(BASE)] == ["state"]
-        assert live_blocks([_static("sys", "S"), _user("1", "go")]) == []
+    async def test_a_due_snapshot_records_only_when_a_live_block_changed(self):
+        agent = _agent()
+        view = ManagedContextView(live_context=AppendedLiveContext(every_n_turns=2))
+        await _request(view, agent)
+        _respond(agent)
+        _respond(agent)
+        await _request(view, agent)  # due, but nothing changed
+        assert len(_snapshots(agent)) == 1
+        agent.status = "s1"
+        await _request(view, agent)
+        assert len(_snapshots(agent)) == 2
+        assert "s1" in _snapshots(agent)[-1].content
 
-    def test_snapshot_event_carries_the_envelope_and_each_block(self):
-        event = snapshot_event(live_blocks(BASE), 5)
-        assert event.content.startswith(snapshot_preface(5) + "\n<context>\n")
-        assert event.content.endswith("\n</context>")
-        assert event.comparable == {"state": "<state>\ns0\n</state>"}
+    async def test_not_due_before_n_responses_even_when_state_changed(self):
+        agent = _agent()
+        view = ManagedContextView(live_context=AppendedLiveContext(every_n_turns=3))
+        await _request(view, agent)
+        _respond(agent)
+        agent.status = "s1"
+        await _request(view, agent)
+        assert len(_snapshots(agent)) == 1
 
-    def test_the_snapshot_event_renders_raw_as_the_user_message_the_model_saw(self):
-        event = snapshot_event(live_blocks(BASE), 5)
-        event.tag = "2"
-        block = ResolvedBlock(
-            key="event_2", content="", role=Role.USER, metadata=BlockMetadata(tag="2"), event=event
-        )
-        rendered = _render([*BASE[:-1], block, BASE[-1]], AppendedLiveContext())
-        assert _roles(rendered) == ["system", "user", "user", "boundary"]
-        assert rendered[2]["content"] == event.content  # no <sys tag> wrapper, no repr
-
-    def test_dynamic_stamps_from_an_old_session_are_not_replayed(self):
-        """A session saved under dynamic (stamps on every response) rendered under append."""
-        stamp = _trailing(DynamicLiveContext(), BASE)
-        responses = [_response(str(i + 2), f"r{i}", dynamic_context=stamp) for i in range(6)]
-        rendered = _render([*BASE[:-1], *responses, BASE[-1]], AppendedLiveContext())
-        assert sum(1 for m in rendered if isinstance(m, dict) and m.get("content") == stamp) == 0
-        assert _roles(rendered) == ["system", "user", *["assistant"] * 6, "boundary"]
-
-    def test_dynamic_mode_still_regenerates_on_every_request(self):
-        dynamic = DynamicLiveContext()
-        stamp = _trailing(dynamic, BASE)
-        blocks = [
-            *BASE[:-1],
-            _response("2", "reply", dynamic_context=stamp),
-            _dynamic("state", "s1"),
-        ]
-        rendered = _render(blocks, dynamic)
-        assert _roles(rendered) == ["system", "user", "assistant", "boundary", "user"]
-        assert "s1" in rendered[-1]["content"] and stamp not in str(rendered[:-1])
+    async def test_every_request_extends_the_previous_one(self):
+        agent = _agent()
+        view = ManagedContextView(live_context=AppendedLiveContext(every_n_turns=1))
+        previous: list = []
+        for turn in range(4):
+            agent.status = f"s{turn}"
+            rendered = [m for m in _render(await _request(view, agent)) if m != CacheBoundary()]
+            assert rendered[: len(previous)] == previous
+            previous = rendered
+            _respond(agent, f"r{turn}")
+        assert len(_snapshots(agent)) == 4
 
 
 class TestSnapshotDue:
