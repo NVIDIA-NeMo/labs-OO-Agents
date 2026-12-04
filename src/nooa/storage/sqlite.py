@@ -302,6 +302,8 @@ class SQLiteEventBackend:
         if event_type == "LLMOutput":
             raw["event_type"] = "LLMResponse"
             return LLMResponse.model_validate(raw, context={"archive": True})
+        if event_type == "Summary":  # stored before summaries recorded provenance: unknown
+            raw.setdefault("source_call_ids", [])
         cls = self._registry.get(event_type)
         if cls is None:
             # Fall back to the global auto-registration registry
