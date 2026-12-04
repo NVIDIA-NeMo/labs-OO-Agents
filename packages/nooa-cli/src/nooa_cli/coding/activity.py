@@ -8,6 +8,7 @@ import asyncio
 import logging
 import re
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from difflib import unified_diff
 from functools import wraps
 from pathlib import Path
@@ -23,7 +24,7 @@ from nooa.context_blocks import EventBase
 from nooa.context_blocks.roles import Role
 from nooa.runtime.event_manager import EventManager
 from nooa.skill import Skill
-from nooa.snapshot import TextStream, cut, render_output, render_python
+from nooa.snapshot import Text, TextStream, cut, merge, render_output, render_python
 from nooa.tools._bash_session import BashSession
 from nooa.tools._results import StreamDone, StreamEvent
 from nooa.tools.shell_tools import (
@@ -48,7 +49,7 @@ def _event_text(text: str) -> str:
     return render_python(cut(text, head=_MAX_EVENT_TEXT_CHARS - tail, tail=tail))
 
 
-def _output_stream() -> TextStream:
+def _card_split() -> tuple[int, int]:
     """One stream of a terminal card: half of ``capture.max_shell_output``, both ends kept.
 
     The shell's per-stream limit of the config in force
@@ -56,14 +57,36 @@ def _output_stream() -> TextStream:
     """
     limit = effective(TruncationConfig).capture.max_shell_output // 2
     tail = limit // 2
-    return TextStream(unit="chars", head=limit - tail, tail=tail)
+    return limit - tail, tail
+
+
+def _output_stream() -> TextStream:
+    """One stream of a terminal card, fed as output arrives (``_card_split()``)."""
+    head, tail = _card_split()
+    return TextStream(unit="chars", head=head, tail=tail)
+
+
+def _card_text(text: Text | None, rendered: str) -> Text:
+    """One stream of a ``run`` result, shortened to the card's ``_card_split()``.
+
+    Same rule as ``nooa_atom.agent.activity._card_text``: the card's omitted
+    count comes from the original output (``text``), never from ``rendered``
+    (#686).
+    """
+    head, tail = _card_split()
+    if text is None or text.complete:
+        # ``rendered`` is the whole output here, so cutting it counts honestly.
+        return cut(rendered, head=head, tail=tail)
+    # Shorten the Text itself: ``length`` stays the original. ``merge`` keeps a
+    # file only when both inputs share it, so give back the shell's file.
+    shorter = merge(text, Text(head=text.head[:0], length=0, unit=text.unit), head, tail)
+    return replace(shorter, full=text.full)
 
 
 def _command_output(
-    command_id: str, stdout: TextStream, stderr: TextStream
+    command_id: str, out: Text, err: Text
 ) -> tuple[TerminalCommandOutput | None, bool]:
     """The card's output event (``None`` when nothing was written) and whether it was cut."""
-    out, err = stdout.snapshot(), stderr.snapshot()
     truncated = not (out.complete and err.complete)
     if not (out.length or err.length):
         return None, truncated
@@ -345,11 +368,12 @@ class ActivityShellTools(Skill):
             )
             raise
 
-        stdout_buffer = _output_stream()
-        stderr_buffer = _output_stream()
-        stdout_buffer.write(result.stdout)
-        stderr_buffer.write(result.stderr)
-        output, output_truncated = _command_output(command_id, stdout_buffer, stderr_buffer)
+        # Shorten the shell's Text, not the string rendered from it (#686).
+        output, output_truncated = _command_output(
+            command_id,
+            _card_text(result.stdout_text, result.stdout),
+            _card_text(result.stderr_text, result.stderr),
+        )
         if output is not None:
             self._emit(output)
         self._emit(
@@ -395,7 +419,7 @@ class ActivityShellTools(Skill):
             async for item in stream:
                 if isinstance(item, StreamDone):
                     output, output_truncated = _command_output(
-                        command_id, stdout_buffer, stderr_buffer
+                        command_id, stdout_buffer.snapshot(), stderr_buffer.snapshot()
                     )
                     if output is not None:
                         self._emit(output)
@@ -414,7 +438,9 @@ class ActivityShellTools(Skill):
                 yield item
         except BaseException as error:
             if not finished:
-                output, output_truncated = _command_output(command_id, stdout_buffer, stderr_buffer)
+                output, output_truncated = _command_output(
+                    command_id, stdout_buffer.snapshot(), stderr_buffer.snapshot()
+                )
                 if output is not None:
                     self._emit(output)
                 cancelled = isinstance(error, asyncio.CancelledError)

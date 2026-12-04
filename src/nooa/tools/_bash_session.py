@@ -30,8 +30,9 @@ import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-from nooa._bounded_text import cut_text
+from nooa._bounded_text import cut_halves
 from nooa._platform import require_posix
+from nooa.snapshot import Text, render_output
 from nooa.tools._bash_process import _BashProcess
 
 logger = logging.getLogger(__name__)
@@ -41,19 +42,28 @@ _SIGTERM_GRACE = 5.0  # Seconds to wait for sentinel after SIGTERM
 _SIGKILL_GRACE = 2.0  # Seconds to wait for sentinel after SIGKILL
 
 
-def _bounded(text: str) -> str:
-    """``text`` cut to ``capture.max_shell_output``: its head and tail around ``render_output``'s line.
+def _cut(text: str) -> Text:
+    """``text`` as a ``Text`` cut to ``capture.max_shell_output``: its head and tail.
 
     ``HEAD``, ``[... N chars omitted; full output not kept]``, ``TAIL`` (half
     of the limit each). The limit is ``TruncationConfig.capture.max_shell_output``
     of the config in force (``nooa.config.effective(TruncationConfig)``; 30,000 by
     default). The tail matters as much as the head: a failing command usually
-    ends with its error.
+    ends with its error. The ``Text`` keeps the original ``length``.
     """
     from nooa.config.effective import effective
     from nooa.config.truncation_config import TruncationConfig
 
-    return cut_text(text, effective(TruncationConfig).capture.max_shell_output)
+    return cut_halves(text, effective(TruncationConfig).capture.max_shell_output)
+
+
+def _bounded(text: str) -> str:
+    """``text`` cut to ``capture.max_shell_output``, in ``render_output``'s notation.
+
+    ``HEAD``, ``[... N chars omitted; full output not kept]``, ``TAIL``: what
+    the model sees (``_cut``'s ``Text``, rendered).
+    """
+    return render_output(_cut(text))
 
 
 def _process_start_time(pid: int) -> str | None:
@@ -383,6 +393,19 @@ class BashSession:
         async with self._lock:
             return await self._run_unlocked(command, timeout)
 
+    async def run_texts_with_timeout_flag(
+        self, command: str, timeout: float = 30.0
+    ) -> tuple[Text, Text, int, bool]:
+        """Like ``run_with_timeout_flag``, but stdout and stderr stay ``Text``.
+
+        ``render_output(text).strip()`` gives ``run_with_timeout_flag``'s
+        strings; the ``Text`` also keeps the original length, for anything
+        that shortens the output again.
+        """
+        self._ensure_lock_on_current_loop()
+        async with self._lock:
+            return await self._run_texts_unlocked(command, timeout)
+
     def is_busy(self) -> bool:
         """True while a command runs in the session or bash is starting.
 
@@ -440,6 +463,20 @@ class BashSession:
         the output is returned whole instead of cut to ``capture.max_shell_output``
         (for internal reads such as ``snapshot_cwd_env`` that must be complete).
         """
+        out, err, exit_code, timed_out = await self._run_texts_unlocked(
+            command, timeout, bounded=bounded
+        )
+        return render_output(out).strip(), render_output(err).strip(), exit_code, timed_out
+
+    async def _run_texts_unlocked(
+        self, command: str, timeout: float, *, bounded: bool = True
+    ) -> tuple[Text, Text, int, bool]:
+        """``_run_unlocked``, keeping each stream as the ``Text`` it was cut to.
+
+        The ``Text`` holds the original ``length``, so a reader that shortens
+        it again (a terminal card) still reports what the command really
+        printed. ``render_output(text).strip()`` is ``_run_unlocked``'s string.
+        """
         if not self._ready:
             await self.start()
         elif self._started_on_loop is not asyncio.get_running_loop():
@@ -471,14 +508,17 @@ class BashSession:
                 )
 
         if bounded:
-            stdout, stderr = _bounded(stdout), _bounded(stderr)
+            out, err = _cut(stdout), _cut(stderr)
+        else:
+            out = Text(head=stdout, length=len(stdout), unit="chars")
+            err = Text(head=stderr, length=len(stderr), unit="chars")
 
         if timed_out:
             exit_code = 124
         elif ctrl_lines:
             self._last_successful_command = time.time()
 
-        return stdout.strip(), stderr.strip(), exit_code, timed_out
+        return out, err, exit_code, timed_out
 
     async def run_stream(
         self, command: str, timeout: float = 30.0
