@@ -1,0 +1,677 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Real runtime operations, bounded collection, and conservative trace joins."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import gc
+import json
+import weakref
+from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
+
+import pytest
+from opentelemetry import trace
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
+
+from nooa import Agent, strategy
+from nooa.agentdoc import doc
+from nooa.config import TruncationConfig
+from nooa.events import Task
+from nooa.runtime._context_observation import _observer, metadata_digest
+from nooa.runtime.hooks import set_hooks
+from nooa.trace_explorer.context_diagnostics import (
+    build_context_diagnostics,
+    format_context_diagnostics,
+)
+from nooa.trace_explorer.explorer import _normalize_otlp_span
+from nooa.tracing import context_diagnostics
+from nooa.tracing._hooks_impl import OpenInferenceHooks
+from nooa.tracing._otlp_serialize import build_resource_spans
+from nooa.tracing.context_diagnostics import _Capture
+from nooa.unifiedllm import FakeLLMClient
+
+P = "nooa.context."
+SECRET = "SOURCE-QUERY-SUMMARY-TEXT-MUST-NOT-BE-IN-DIAGNOSTICS"
+
+
+def _normalized(exporter):
+    """Exercise the production OTLP serializer and existing Explorer normalizer."""
+    return [
+        _normalize_otlp_span(span)
+        for resource in build_resource_spans(exporter.get_finished_spans())
+        for scope in resource["scopeSpans"]
+        for span in scope["spans"]
+    ]
+
+
+@pytest.fixture
+def traced(monkeypatch):
+    """Use isolated OTel providers without replacing any runtime event API."""
+    providers = []
+
+    def create(*, limits=None, sampler=None):
+        """Install one isolated provider with optional SDK limits/sampling."""
+        kwargs = {"span_limits": limits} if limits is not None else {}
+        if sampler is not None:
+            kwargs["sampler"] = sampler
+        provider = TracerProvider(shutdown_on_exit=False, **kwargs)
+        exporter = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        tracer = provider.get_tracer("context-diagnostics-test")
+        monkeypatch.setattr(trace, "get_tracer", lambda *a, **kw: tracer)
+        set_hooks(OpenInferenceHooks(tracer=tracer))
+        providers.append(provider)
+        return exporter
+
+    yield create
+    set_hooks(None)
+    for provider in providers:
+        provider.shutdown()
+
+
+def _seed(count=3):
+    """Create an ordinary agent with stable numeric tags and private content."""
+    agent = Agent(llm=FakeLLMClient([]))
+    for _ in range(count):
+        agent.event_manager.add(Task(prompt=SECRET))
+    return agent
+
+
+def _capture(exporter):
+    """Return a single complete report capture for assertions."""
+    [capture] = build_context_diagnostics(_normalized(exporter))["captures"]
+    return capture
+
+
+def test_compaction_and_all_public_reads_preserve_actual_return_semantics(traced):
+    """Only public returns count, including misses and all-or-nothing failures."""
+    exporter = traced()
+    agent = _seed()
+    before_doc = doc(agent.events)
+    with context_diagnostics():
+        assert agent.events.collapse("1", "2", SECRET) == "1..2"
+        agent.events.collapse("1", "2", SECRET + " rewrite")
+        agent.events.collapse("1", "2", SECRET + " rewrite")
+        assert agent.events.get("2").prompt == SECRET
+        assert len(agent.events.get(["1", "2", "999"])) == 2
+        assert agent.events.get("999") is None
+        assert agent.events["2"].prompt == SECRET
+        assert len(agent.events[["1", "2"]]) == 2
+        assert agent.events.query(query=SECRET)
+        with pytest.raises(KeyError):
+            agent.events[["1", "999"]]
+        with pytest.raises(KeyError):
+            agent.events["999"]
+        assert "1" in agent.events
+        agent.events.keys()
+        agent.event_manager.get("1")
+        with pytest.raises(ValueError):
+            agent.events.collapse("999", "1000")
+    capture = _capture(exporter)
+    rows = capture["operations"]
+    assert [r["operation"] for r in rows] == ["collapse"] * 3 + [
+        "get",
+        "get",
+        "get",
+        "getitem",
+        "getitem",
+        "query",
+        "getitem",
+        "getitem",
+    ]
+    assert [r["action"] for r in rows[:3]] == ["create", "rewrite", "noop"]
+    assert [r["returned_or_child_count"] for r in rows[3:8]] == [1, 2, 0, 1, 2]
+    assert all(r["refs"] == [] and r["status"] == "error" for r in rows[-2:])
+    assert rows[-2]["requested_count"] == 2
+    assert capture["metadata_complete"] and capture["references_complete"]
+    assert capture["repeated_original_returns"] > 0
+    assert SECRET not in json.dumps(build_context_diagnostics(_normalized(exporter)))
+    assert SECRET not in json.dumps(_normalized(exporter))
+    assert doc(agent.events) == before_doc
+
+
+def test_compaction_is_observed_before_summary_subscriber_reads(traced):
+    """Synchronous event subscribers must see the causal compaction first."""
+    exporter = traced()
+    agent = _seed()
+    agent.event_manager.on("Summary", lambda event: agent.events.get("1"))
+    with context_diagnostics():
+        agent.events.collapse("1", "2", SECRET)
+    rows = _capture(exporter)["operations"]
+    assert [r["operation"] for r in rows] == ["collapse", "get"]
+    assert rows[0]["later_original_read_operations"] == 1
+
+
+def test_nested_summary_graph_and_repeated_returns_are_archive_local(traced):
+    """Overlapping numeric tags on two agents never conflate their archives."""
+    exporter = traced()
+    first, second = _seed(), _seed()
+    with context_diagnostics():
+        first.events.collapse("1", "2", SECRET)
+        first.events.collapse("1..2", "3", SECRET)
+        second.events.collapse("1", "2", SECRET)
+        first.events.get(["1", "1"])
+        first.events.get("1")
+        first.events.get("1..3")  # A Summary is not an original-event return.
+    capture = _capture(exporter)
+    rows = capture["operations"]
+    assert [r["later_original_read_operations"] for r in rows[:3]] == [2, 2, 0]
+    assert rows[-1]["observed_archived_originals"] == 0
+    assert capture["repeated_original_returns"] == 1
+    assert capture["references_complete"]
+
+
+async def test_scopes_are_task_local_nested_and_finite(traced):
+    """Nested windows restore parents; detached tasks cannot extend sealed scopes."""
+    exporter = traced()
+    agent = _seed()
+    release = asyncio.Event()
+
+    async def late_read():
+        """Read only after the original observation window closes."""
+        await release.wait()
+        agent.events.get("1")
+
+    with context_diagnostics():
+        agent.events.get("1")
+        with context_diagnostics():
+            agent.events.get("2")
+        child = asyncio.create_task(late_read())
+        agent.events.get("3")
+    release.set()
+    await child
+    captures = build_context_diagnostics(_normalized(exporter))["captures"]
+    assert sorted(len(c["operations"]) for c in captures) == [1, 2]
+    assert all(c["metadata_complete"] for c in captures)
+    assert _observer.get() is None
+
+    async def independent():
+        """Create a separate capture in each concurrent task."""
+        with context_diagnostics():
+            await asyncio.sleep(0)
+            agent.events.get("1")
+
+    exporter.clear()
+    await asyncio.gather(independent(), independent())
+    captures = build_context_diagnostics(_normalized(exporter))["captures"]
+    assert len(captures) == 2 and all(len(c["operations"]) == 1 for c in captures)
+
+
+@pytest.mark.parametrize("failure", [RuntimeError(SECRET), asyncio.CancelledError(SECRET)])
+def test_observer_and_close_failures_cannot_change_results_or_leak_text(
+    traced, monkeypatch, failure
+):
+    """Observation is fail-open, even for a cancellation raised by instrumentation."""
+    exporter = traced()
+    agent = _seed()
+
+    def fail(*args, **kwargs):
+        """Inject a collector failure independently of application outcomes."""
+        raise failure
+
+    monkeypatch.setattr(_Capture, "_record", fail)
+    with context_diagnostics():
+        assert agent.events.get("1").prompt == SECRET
+    capture = _capture(exporter)
+    assert capture["observer_errors"] == 1 and not capture["metadata_complete"]
+    assert SECRET not in json.dumps(_normalized(exporter))
+    monkeypatch.setattr(_Capture, "close", fail)
+    with context_diagnostics():
+        assert agent.events.get("1") is not None
+    assert _observer.get() is None
+
+
+def test_app_exception_is_not_copied_to_diagnostic_scope(traced):
+    """New diagnostic spans do not duplicate arbitrary exception content."""
+    exporter = traced()
+    with pytest.raises(RuntimeError, match=SECRET), context_diagnostics():
+        raise RuntimeError(SECRET)
+    assert SECRET not in json.dumps(_normalized(exporter))
+
+
+def test_disabled_and_unsampled_scopes_emit_no_diagnostics(traced):
+    """Default behavior and nonrecording providers install no observer."""
+    exporter = traced(sampler=ALWAYS_OFF)
+    agent = _seed()
+    agent.events.get("1")
+    with context_diagnostics():
+        assert _observer.get() is None
+        agent.events.get("1")
+    assert exporter.get_finished_spans() == ()
+
+
+def test_capture_does_not_retain_agents(traced):
+    """Long-lived captures retain only weak archive identities."""
+    traced()
+    with context_diagnostics():
+        agent = _seed()
+        ref = weakref.ref(agent.event_manager)
+        agent.events.get("1")
+        del agent
+        gc.collect()
+        assert ref() is None
+
+
+def test_collection_limits_and_reporting_limits_are_explicit(traced, monkeypatch):
+    """Dropped operations and references cannot support complete-coverage claims."""
+    import importlib
+
+    collector = importlib.import_module("nooa.tracing.context_diagnostics")
+    reporter = importlib.import_module("nooa.trace_explorer.context_diagnostics")
+    exporter = traced()
+    config = TruncationConfig(trace_context_max_operations=2, trace_context_max_refs=1)
+    monkeypatch.setattr(collector, "effective", lambda _: config)
+    agent = _seed()
+    with context_diagnostics():
+        agent.events.collapse("1", "3", SECRET)
+        agent.events.get(["1", "2", "3"])
+        for _ in range(20):
+            agent.events.get("1")
+    capture = _capture(exporter)
+    assert capture["expected_operations"] == 22
+    assert capture["omitted_operations"] == 20
+    assert not capture["metadata_complete"] and not capture["references_complete"]
+    assert all(r["omitted_refs"] == 2 for r in capture["operations"])
+    monkeypatch.setattr(
+        reporter, "effective", lambda _: TruncationConfig(trace_context_max_operations=1)
+    )
+    report = build_context_diagnostics(_normalized(exporter))
+    assert report["output_limited"] and len(report["captures"][0]["operations"]) == 1
+    assert "partial" in format_context_diagnostics(report)
+
+
+@pytest.mark.parametrize(
+    "limits", [SpanLimits(max_attribute_length=8), SpanLimits(max_attributes=5)]
+)
+def test_sdk_attribute_loss_is_detected_not_silently_joined(traced, limits):
+    """SDK cuts cannot silently turn distinct event identities into matching ones."""
+    exporter = traced(limits=limits)
+    agent = _seed()
+    with context_diagnostics():
+        agent.events.get("1")
+    with pytest.raises(ValueError, match="identity|metadata|counter|version"):
+        build_context_diagnostics(_normalized(exporter))
+
+
+def _with_request(traced):
+    """Construct a real observed request plus one matching existing call span."""
+    from nooa.runtime._context_observation import observe_context
+
+    exporter = traced()
+    agent = _seed()
+    with context_diagnostics():
+        agent.events.collapse("1", "2", SECRET)
+        agent.events.get("2")
+        observe_context(agent.event_manager, "request", generation_id="gen-one", turn_number=2)
+        with trace.get_tracer(__name__).start_as_current_span(
+            "llm_call",
+            attributes={
+                "generation.id": "gen-one",
+                "nooa.llm.turn_index": 2,
+                "nooa.llm.success": True,
+                "gen_ai.usage.input_tokens": 0,
+                "nooa.llm.latency_ms": 12.5,
+            },
+        ):
+            pass
+    return _normalized(exporter)
+
+
+def test_request_links_use_exact_identity_not_timestamps_and_keep_unknowns(traced):
+    """Only the same trace, generation and logical turn can supply call metrics."""
+    spans = _with_request(traced)
+    report = build_context_diagnostics(spans)
+    [call] = report["calls"]
+    assert call["recorded_input_tokens"] == 0
+    assert call["recorded_output_tokens"] is None
+    assert call["recorded_cache_read_tokens"] is None
+    assert call["logical_call_latency_ms"] == 12.5
+    assert all(
+        r["next_call_span_id"] == call["span_id"] for r in report["captures"][0]["operations"]
+    )
+    llm = next(s for s in spans if s["name"] == "llm_call")
+    for field in ("trace_id", "generation.id", "nooa.llm.turn_index"):
+        other = copy.deepcopy(spans)
+        candidate = next(s for s in other if s["name"] == "llm_call")
+        target = candidate if field == "trace_id" else candidate["attributes"]
+        target[field] = 99 if field.endswith("turn_index") else "other"
+        assert build_context_diagnostics(other)["calls"] == []
+    duplicate = copy.deepcopy(llm)
+    duplicate["span_id"] = "f" * 16
+    assert build_context_diagnostics([*spans, duplicate])["calls"] == []
+    assert build_context_diagnostics([*reversed(spans), *spans]) == report
+
+
+def test_missing_scope_or_operation_cannot_claim_complete_metadata(traced):
+    """Root counts detect dropped records; missing roots make coverage unknown."""
+    spans = _with_request(traced)
+    for name in ("context_diagnostics", "context_operation"):
+        other = copy.deepcopy(spans)
+        other.remove(next(s for s in other if s["name"] == name))
+        capture = build_context_diagnostics(other)["captures"][0]
+        assert not capture["metadata_complete"]
+    assert "Absence of metadata" in format_context_diagnostics(build_context_diagnostics([]))
+
+
+@pytest.mark.parametrize(
+    "mutation", ["digest", "counts", "sequence", "arrays", "version", "conflict"]
+)
+def test_corrupt_metadata_fails_explicitly(traced, mutation):
+    """Do not report authoritative relationships from malformed records."""
+    spans = _with_request(traced)
+    op = next(s for s in spans if s["name"] == "context_operation")
+    attrs = op["attributes"]
+    if mutation == "digest":
+        attrs[P + "digest"] = "bad"
+    elif mutation == "conflict":
+        other = copy.deepcopy(op)
+        other["attributes"][P + "status"] = "error"
+        spans.append(other)
+    else:
+        key, value = {
+            "counts": ("ref_count", 999),
+            "sequence": ("sequence", 0),
+            "arrays": ("ref_tags", []),
+            "version": ("version", True),
+        }[mutation]
+        attrs[P + key] = value
+        metadata = {k: v for k, v in attrs.items() if k.startswith(P) and k != P + "digest"}
+        attrs[P + "digest"] = metadata_digest(metadata)
+    with pytest.raises(ValueError):
+        build_context_diagnostics(spans)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_real_generation_method_config_is_applied_at_observation(traced, enabled):
+    """Real method overrides control capture limits without replacing APIs."""
+    exporter = traced()
+
+    class Limited(Agent):
+        @strategy(truncation=TruncationConfig(trace_context_max_operations=1))
+        async def run(self) -> int:
+            """Return the scripted result."""
+            ...
+
+    client = FakeLLMClient.with_tool_call(
+        "execute_python", {"code": "return_result(7)"}, strict_exhaustion=True
+    )
+    agent = Limited(llm=client)
+    try:
+        with context_diagnostics() if enabled else nullcontext():
+            assert await agent.run() == 7
+        assert client.call_count == 1
+        report = build_context_diagnostics(_normalized(exporter))
+        if enabled:
+            [capture] = report["captures"]
+            assert capture["metadata_complete"] and len(capture["operations"]) == 1
+            assert len(report["calls"]) == 1
+        else:
+            assert report["captures"] == []
+    finally:
+        await agent.aclose()
+
+
+def test_many_operations_do_not_hit_sdk_per_span_event_limit(traced):
+    """Operations use spans, so 128 SDK events is not a hidden capture limit."""
+    exporter = traced()
+    agent = _seed()
+    with context_diagnostics():
+        for _ in range(500):
+            agent.events.get("1")
+    capture = _capture(exporter)
+    assert len(capture["operations"]) == 500 and capture["metadata_complete"]
+
+
+def test_summary_observation_does_not_recursively_load_the_archive(traced, monkeypatch):
+    """One compaction inspects only the bounded immediate-child identities."""
+    import importlib
+
+    collector = importlib.import_module("nooa.tracing.context_diagnostics")
+    monkeypatch.setattr(
+        collector, "effective", lambda _: TruncationConfig(trace_context_max_refs=2)
+    )
+    traced()
+    agent = _seed(100)
+    seen = []
+    original_get = agent.event_manager.get
+
+    def counted_get(tag):
+        """Measure archive reads introduced by diagnostic collection."""
+        seen.append(tag)
+        return original_get(tag)
+
+    monkeypatch.setattr(agent.event_manager, "get", counted_get)
+    with context_diagnostics():
+        agent.events.collapse("1", "100", SECRET)
+    assert seen == ["1", "2"]
+
+
+def test_collector_handles_invalid_identities_with_explicit_omissions(traced):
+    """Long identities are omitted, never shortened into false matches."""
+    from nooa.runtime._context_observation import observe_context
+
+    exporter = traced()
+    agent = _seed()
+    bad = Task(id="x" * 129, prompt=SECRET)
+    with context_diagnostics():
+        observe_context(agent.event_manager, "get", events=(bad,))
+    capture = _capture(exporter)
+    assert not capture["references_complete"]
+    assert capture["operations"][0]["omitted_refs"] == 1
+
+
+def test_dropped_call_records_stay_unknown_without_borrowing_usage(traced):
+    """A nearby unrelated call must not fill a missing logical-call record."""
+    spans = _with_request(traced)
+    call = next(s for s in spans if s["name"] == "llm_call")
+    call["attributes"]["nooa.llm.turn_index"] = 3
+    report = build_context_diagnostics(spans)
+    assert report["calls"] == []
+    assert all(r["next_call_span_id"] is None for r in report["captures"][0]["operations"])
+
+
+@pytest.mark.parametrize("value", [-1, True, 1.5, float("nan"), float("inf"), "unknown"])
+def test_invalid_usage_is_unknown_not_a_recorded_count(traced, value):
+    """Malformed numeric measurements cannot become credible usage totals."""
+    spans = _with_request(traced)
+    call = next(s for s in spans if s["name"] == "llm_call")
+    call["attributes"]["gen_ai.usage.input_tokens"] = value
+    assert build_context_diagnostics(spans)["calls"][0]["recorded_input_tokens"] is None
+
+
+def test_exporter_failure_does_not_change_runtime_results(traced, monkeypatch):
+    """SDK exporter exceptions are isolated from agent execution."""
+    exporter = traced()
+
+    def fail(spans):
+        """Simulate a failing installed exporter."""
+        raise RuntimeError("simulated exporter failure")
+
+    monkeypatch.setattr(exporter, "export", fail)
+    agent = _seed()
+    with context_diagnostics():
+        agent.events.collapse("1", "2", SECRET)
+        assert agent.events.get("2").prompt == SECRET
+    assert _observer.get() is None
+
+
+def test_graph_cycles_and_missing_summary_children_mark_references_unverified(traced):
+    """Incomplete or cyclic ancestry must terminate and cannot certify absence."""
+    exporter = traced()
+    agent = _seed()
+    with context_diagnostics():
+        agent.events.collapse("1", "2", SECRET)
+        agent.events.collapse("1..2", "3", SECRET)
+        agent.events.get("1")
+    spans = _normalized(exporter)
+    inner = next(s for s in spans if s["attributes"].get(P + "summary_tag") == "1..2")
+    outer = next(s for s in spans if s["attributes"].get(P + "summary_tag") == "1..3")
+    without_inner = [s for s in spans if s is not inner]
+    assert not build_context_diagnostics(without_inner)["captures"][0]["references_complete"]
+    attrs = inner["attributes"]
+    attrs[P + "ref_ids"][0] = outer["attributes"][P + "summary_id"]
+    attrs[P + "ref_summaries"][0] = True
+    attrs[P + "digest"] = metadata_digest(
+        {k: v for k, v in attrs.items() if k.startswith(P) and k != P + "digest"}
+    )
+    assert not build_context_diagnostics(spans)["captures"][0]["references_complete"]
+
+
+def test_report_scan_budget_is_explicit(traced, monkeypatch):
+    """A limited input scan cannot masquerade as a complete-file report."""
+    import importlib
+
+    reporter = importlib.import_module("nooa.trace_explorer.context_diagnostics")
+    spans = _with_request(traced)
+    monkeypatch.setattr(reporter, "_MAX_INPUT_SPANS", 1)
+    report = build_context_diagnostics(spans)
+    assert report["input_scan_limited"]
+    assert "partial view" in format_context_diagnostics(report)
+
+
+@pytest.mark.parametrize("field", ["trace_context_max_operations", "trace_context_max_refs"])
+@pytest.mark.parametrize("value", [0, -1])
+def test_invalid_collection_budgets_are_rejected(field, value):
+    """Collection bounds must be positive at configuration time."""
+    with pytest.raises(ValueError):
+        TruncationConfig(**{field: value})
+
+
+def test_only_typed_journal_envelopes_are_skipped_by_existing_reader(tmp_path):
+    """Mixed portable journals retain OTLP spans without inventing message spans."""
+    from nooa.trace_explorer.explorer import _load_spans
+
+    path = tmp_path / "portable.nooa.jsonl"
+    journal = {"nooaJournal": {"format": "nooa.message_journal", "version": 1, "type": "manifest"}}
+    span = {"spanId": "a" * 16, "traceId": "b" * 32, "name": "existing"}
+    path.write_text(
+        "\n".join(
+            json.dumps(record)
+            for record in [
+                journal,
+                {"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]},
+                journal,
+            ]
+        )
+    )
+    [loaded] = _load_spans(path)
+    assert loaded["name"] == "existing"
+
+
+async def test_explicit_thread_context_propagation_has_consistent_counters(traced):
+    """to_thread copies context; its observations share one synchronized window."""
+    exporter = traced()
+    agent = _seed()
+
+    def read_many():
+        """Issue public reads from a propagated worker-thread context."""
+        for _ in range(40):
+            assert agent.events.get("1") is not None
+
+    with context_diagnostics():
+        await asyncio.gather(*(asyncio.to_thread(read_many) for _ in range(8)))
+    capture = _capture(exporter)
+    assert capture["expected_operations"] == 320
+    assert capture["metadata_complete"] and len(capture["operations"]) == 320
+
+
+def test_runtime_observer_exception_is_isolated_and_logs_only_type(traced, caplog):
+    """A custom observer cannot leak its exception message into logs or results."""
+    traced()
+    agent = _seed()
+
+    def fail(**kwargs):
+        """Throw a private exception message from an optional observer."""
+        raise asyncio.CancelledError(SECRET)
+
+    token = _observer.set(fail)
+    try:
+        assert agent.events.get("1").prompt == SECRET
+    finally:
+        _observer.reset(token)
+    assert "CancelledError" in caplog.text and SECRET not in caplog.text
+
+
+@pytest.mark.parametrize("stage", ["lookup", "enter", "exit"])
+def test_broken_tracing_scope_cannot_replace_application_outcomes(traced, monkeypatch, stage):
+    """Provider failures at scope boundaries must not mask real results/errors."""
+    traced()
+    reached = []
+
+    @contextmanager
+    def broken_span(*args, **kwargs):
+        """Fail at one chosen provider span-lifecycle boundary."""
+        reached.append("enter")
+        if stage == "enter":
+            raise RuntimeError(SECRET)
+        try:
+            yield SimpleNamespace(is_recording=lambda: False)
+        finally:
+            reached.append("exit")
+            if stage == "exit":
+                raise RuntimeError(SECRET)
+
+    def broken_tracer(*args, **kwargs):
+        """Record the provider path so a test cannot pass on an unrelated error."""
+        reached.append("lookup")
+        if stage == "lookup":
+            raise RuntimeError(SECRET)
+        return SimpleNamespace(start_as_current_span=broken_span)
+
+    monkeypatch.setattr(trace, "get_tracer", broken_tracer)
+    with context_diagnostics():
+        assert _observer.get() is None
+    with pytest.raises(LookupError, match="application failure"), context_diagnostics():
+        raise LookupError("application failure")
+    assert (
+        reached
+        == {
+            "lookup": ["lookup"] * 2,
+            "enter": ["lookup", "enter"] * 2,
+            "exit": ["lookup", "enter", "exit"] * 2,
+        }[stage]
+    )
+
+
+async def test_predict_joins_explicit_zero_usage_and_failed_logical_calls(traced):
+    """Prediction uses the same request boundary, including failure metadata."""
+    from nooa.llm_types import LLMResponse, LLMUsage
+    from nooa.strategies.predict import PredictStrategy
+
+    exporter = traced()
+
+    class Prediction(Agent):
+        @strategy(PredictStrategy())
+        async def predict(self) -> int:
+            """Return a number."""
+            ...
+
+    response = LLMResponse(
+        content="7", usage=LLMUsage(input_tokens=0, output_tokens=0, cached_input_tokens=0)
+    )
+    agent = Prediction(llm=FakeLLMClient([response], strict_exhaustion=True))
+    try:
+        with context_diagnostics():
+            assert await agent.predict() == 7
+        [call] = build_context_diagnostics(_normalized(exporter))["calls"]
+        assert call["usage_reported"] is True and call["recorded_input_tokens"] == 0
+        assert call["recorded_cache_read_tokens"] == 0
+    finally:
+        await agent.aclose()
+
+    exporter.clear()
+    agent = Prediction(llm=FakeLLMClient([], strict_exhaustion=True))
+    try:
+        with context_diagnostics(), pytest.raises(Exception, match="scripted response|failed"):
+            await agent.predict()
+        report = build_context_diagnostics(_normalized(exporter))
+        assert report["calls"] and all(call["success"] is False for call in report["calls"])
+        assert report["captures"][0]["metadata_complete"]
+    finally:
+        await agent.aclose()

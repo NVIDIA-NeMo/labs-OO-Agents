@@ -26,7 +26,12 @@ from nooa.events import (
     EventBase,
     Summary,
 )
-from nooa.runtime.context_vars import _current_event_format_var, _generation_call_var
+from nooa.runtime._context_observation import observe_context
+from nooa.runtime.context_vars import (
+    _current_event_format_var,
+    _generation_call_var,
+    _get_agent_call_stack,
+)
 from nooa.runtime.event_backend import EventBackend, InMemoryBackend
 
 if TYPE_CHECKING:
@@ -704,6 +709,7 @@ class EventManager:
         # is an error that leaves history unchanged.
         if tags_to_collapse == [summary_tag]:
             existing = self._backend.get(summary_tag)
+            changed = False
             if (start_num, end_num) != (actual_start, actual_end):
                 raise ValueError(
                     f"Events '{start_tag}'..'{end_tag}' are already collapsed into "
@@ -716,6 +722,13 @@ class EventManager:
                 and summary_text != existing.summary_text
             ):
                 self._backend.update(summary_tag, summary_text=summary_text)
+                changed = True
+            observe_context(
+                self,
+                "collapse",
+                summary=existing if isinstance(existing, Summary) else None,
+                action="rewrite" if changed else "noop",
+            )
             return summary_tag
         if self._backend.get(summary_tag) is not None:
             raise ValueError(
@@ -769,6 +782,7 @@ class EventManager:
 
         # Emit symmetrically with add() so "Summary" subscribers actually
         # see collapses. Historically collapse() was silent.
+        observe_context(self, "collapse", summary=summary, action="create")
         self._emit(summary)
 
         return summary_tag

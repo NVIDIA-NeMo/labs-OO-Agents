@@ -113,6 +113,111 @@ timing and nesting that the agent does not need in its prompt.
 Use events for conversational memory and agent-visible feedback. Use traces for
 debugging latency, retries, tool calls, generated code, and control flow.
 
+## Diagnose compaction and archived-event reads
+
+Ordinary traces show executed code and model calls. To follow successful
+compactions and the original events returned by the public EventsApi, opt in
+around a finite unit of work:
+
+```python
+from nooa.tracing import context_diagnostics, enable_tracing, exporters, flush_traces
+
+enable_tracing(exporters=[exporters.jsonl("traces")])
+
+with context_diagnostics():
+    result = await agent.task()
+
+flush_traces()
+```
+
+The scope adds `context_diagnostics` and `context_operation` spans to ordinary
+tracing. It does not replace `self.events`, change its documentation, add model
+calls, or change compaction policy. Without a recording tracer it is a no-op.
+It works with `exporters.journal_file(...)` instead of `exporters.jsonl(...)`
+too; do not export both to the same imported session.
+
+Inspect the exported file with the existing Trace Explorer:
+
+```bash
+uv run trace-explorer traces/SESSION.jsonl --context-diagnostics
+uv run trace-explorer traces/SESSION.jsonl --context-diagnostics --json
+```
+
+The report also works with portable `SESSION.nooa.jsonl` files. It reads their
+OTLP spans and skips typed journal records; it does not reconstruct messages.
+The Python API returns the same information:
+
+```python
+from nooa.trace_explorer import TraceExplorer
+
+trace = await TraceExplorer.from_file("traces/SESSION.jsonl")
+data = await trace.get_context_diagnostics_data()
+print(await trace.get_context_diagnostics())
+```
+
+### What the report can establish
+
+Each capture lists successful compactions (`create`, same-range `rewrite`, or
+`noop`), public `get`, indexing and `query` operations, and logical request
+boundaries in recorded order. Batch reads are one operation. A missing `get`
+returns zero references; failed all-or-nothing indexing records an error with
+no returned references. Membership checks, `keys()`, and direct backend reads
+are not evidence returns and are not observed.
+
+References carry event IDs, tags, archive status and whether the returned event
+is a Summary. Compactions record their immediate children, allowing the report
+to follow observed nested-summary relationships without scanning the archive
+recursively. Archive IDs are capture-local, so agents with overlapping tags
+remain separate. The report counts repeated archived-original returns across
+operations, not duplicate entries within one batch.
+
+For each operation, the report identifies the next recorded request for that
+archive. It links requests to existing `llm_call` spans by trace ID, generation
+ID and turn number, not timestamp proximity. Missing or ambiguous matches stay
+unknown. The call table references existing logical-call usage and latency;
+it is not a provider-attempt ledger and does not add token totals. Missing
+usage stays unknown, and a normalized cache-read zero does not establish that
+the provider explicitly reported zero cache hits.
+
+### Limits and interpretation
+
+The added metadata contains no source text, summary text, query string,
+generated code, or model response. Event identities are still identifiers:
+applications should not encode sensitive text in IDs or tags. Existing tracing
+exporters retain their own content-recording behavior; this scope is not a
+redaction layer for the rest of the trace.
+
+Collection is bounded by `TruncationConfig.trace_context_max_operations`
+(default 1,000 per scope) and `trace_context_max_refs` (default 32 per
+operation). The config in force is read at each operation, honoring the usual
+method, instance and class overrides. For example, configure the agent with
+`truncation=TruncationConfig(trace_context_max_refs=64)`. The operation budget
+is shared across callers in that scope; a later operation is recorded only if
+its sequence fits its currently effective budget. These settings also bound
+retained report rows/references; report generation outside an agent uses the
+defaults. Omitted operations and references are counted explicitly.
+
+Await child tasks within the scope. A child that outlives it is not part of
+that sealed observation window. Nested scopes are independent captures, not
+duplicate records in their parent. Threads participate only when the Python
+context is propagated (for example, `asyncio.to_thread`); those observations
+are serialized with scope closure. Other threads and separate processes need
+their own scope. No cross-process coordination is introduced.
+
+Capture counters and reference checks distinguish complete metadata *within
+the observed public-API window* from partial or unverified metadata. Sampling,
+export loss, missing scope records, collection limits, and report limits can
+leave that window incomplete. The reader rejects conflicting or damaged
+diagnostic metadata, including detectable SDK attribute cuts. It scans at
+most 100,000 already-loaded spans; the ordinary tolerant, in-memory file
+loader is not a streaming or whole-file completeness validator.
+
+**An API return does not prove model delivery, use, or correctness.** A report
+cannot infer why compaction happened, whether an answer is right, or whether
+retrieval saved tokens. Absence of recorded reads is not proof that no other
+retrieval path was used. Use the recorded sequence to locate the prompt or
+execution boundary to investigate next.
+
 ## Keep important work inside the trace boundary
 
 Logic inside agent methods becomes part of the nested call tree. Significant
