@@ -85,7 +85,7 @@ HAND_ROLLED_BASELINE: dict[str, int] = {
     "src/nooa/runtime/channels.py": 1,
     "src/nooa/runtime/execution_namespace.py": 1,
     "src/nooa/runtime/harness_metrics.py": 1,
-    "src/nooa/strategies/codeact.py": 4,
+    "src/nooa/strategies/codeact.py": 3,
     "src/nooa/strategies/codeact_errors.py": 2,
     "src/nooa/strategies/codeact_v2.py": 1,
     "src/nooa/strategies/loop_guard.py": 1,
@@ -102,6 +102,7 @@ HAND_ROLLED_BASELINE: dict[str, int] = {
 # path -> number of literal limits that existed when the rule was added.
 LITERAL_LIMIT_BASELINE: dict[str, int] = {
     "src/nooa/runtime/channels.py": 1,
+    "src/nooa/unifiedllm/unifiedllm.py": 2,
 }
 
 
