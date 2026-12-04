@@ -595,3 +595,44 @@ def test_a_child_keeps_the_grant_over_an_mcp_json_written_after_the_root_connect
     assert child.tool("granted") is tool and child.state("granted") == "active"
     assert child.is_approved("granted")
     assert child.approval_request("granted").config["url"] == "https://mcp.example.com/mcp"
+
+
+def test_loading_settings_tells_once_about_an_unusable_name(servers):
+    (servers.project_dir / "settings.yaml").write_text(
+        json.dumps({"atom": {"mcp_servers": {"MaaS NVBugs (web)": {"url": "https://x/mcp"}}}})
+    )
+    servers.refresh_settings()
+    servers.refresh_settings()
+    [note] = servers.notes
+    assert note.startswith("MCP server name 'MaaS NVBugs (web)' can't be used: ")
+    assert note.endswith("Rename it, for example to 'MaaS-NVBugs-web'.")
+    assert servers.name_problems() == {"MaaS NVBugs (web)": note}
+
+
+@pytest.mark.parametrize(
+    ("name", "suggested"),
+    [
+        ("MaaS NVBugs (web)", "MaaS-NVBugs-web"),
+        ("_private", "private"),
+        ("1password", "mcp-1password"),
+        ("class", "class-server"),
+        ("!!!", "mcp-server"),
+    ],
+)
+def test_an_unusable_name_gets_a_usable_suggestion(name, suggested):
+    from nooa_atom.skills.mcp_servers import name_problem, suggest_name
+
+    assert name_problem(name) is not None
+    assert suggest_name(name) == suggested
+    assert name_problem(suggested) is None
+
+
+def test_an_unknown_name_names_the_closest_configured_server(servers):
+    save(servers, "probe-command")
+    servers.refresh_settings()
+    with pytest.raises(ValueError, match=r"^No MCP server named 'PROBE'\. Did you mean 'probe'\?$"):
+        servers.approval_request("PROBE")
+    with pytest.raises(
+        ValueError, match=r"^No MCP server named 'zzz'\. Configured servers: 'probe'\.$"
+    ):
+        servers.approval_request("zzz")
