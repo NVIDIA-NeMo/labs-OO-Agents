@@ -359,3 +359,20 @@ class TestModuleLevelFunctionSignatures:
             )
         # Sorted bare names, no exception propagated.
         assert out == "alpha, beta"
+
+
+def test_deprecated_module_name_cannot_be_reused_by_dynamic_class(monkeypatch):
+    agent, module = _make_agent_in_fresh_module()
+
+    def legacy():
+        return "old function"
+
+    legacy.__deprecated__ = "Use current"
+    monkeypatch.setattr(module, "legacy", legacy, raising=False)
+    agent.tool = type("legacy", (), {"__module__": "dynamic_tools"})()
+    agent.other_tool = type("NewTool", (), {"__module__": "dynamic_tools"})()
+    strategy = CodeActStrategy()
+    context = strategy._extract_module_context(module, agent=agent)
+    assert "legacy" not in context
+    assert context["NewTool"] is type(agent.other_tool)
+    assert module.legacy() == "old function"

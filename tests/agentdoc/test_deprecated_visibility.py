@@ -284,3 +284,38 @@ def test_pep702_metadata_on_either_side_of_descriptor(descriptor, outer):
     assert "old(" not in doc(tools)
     assert "old(" not in doc(tools())
     assert tools.old() == "old"
+
+
+def test_intermediate_deprecation_preserves_codec_type_priority(monkeypatch):
+    from dataclasses import make_dataclass
+
+    from nooa.runtime.sandbox import wire
+
+    first = make_dataclass("Result", [("value", int)], namespace={"__module__": "result_types"})
+    second = make_dataclass("Result", [("value", int)], namespace={"__module__": "result_types"})
+    assert wire.type_key(first) == wire.type_key(second)
+    modules = [types.ModuleType(f"codec_order_{i}") for i in range(3)]
+    parent = object
+    for module in modules:
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        module.Tools = type("Tools", (parent,), {"__module__": module.__name__})
+        parent = module.Tools
+    base, middle, leaf = modules
+    base.Result = first
+    base.Rival = second
+    middle.Result = lambda: None
+    leaf.Result = first
+    agent = leaf.Tools()
+    before = filter_mro_module_globals(type(agent))
+    registry = wire.agent_types(agent)
+    assert registry[wire.type_key(first)] is second
+
+    deprecated("Use the leaf binding", category=None)(middle.Result)
+    after = filter_mro_module_globals(type(agent))
+    assert list(after.items()) == list(before.items())
+    assert wire.agent_types(agent)[wire.type_key(first)] is second
+    codec = wire.Codec(wire.agent_types(agent))
+    value = second(3)
+    decoded = codec.loads(codec.dumps(value))
+    assert type(decoded) is second
+    assert decoded == value

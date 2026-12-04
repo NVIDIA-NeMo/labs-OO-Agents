@@ -340,14 +340,21 @@ def filter_mro_module_globals(agent_class: type) -> dict[str, Any]:
     ``filter_module_globals`` used to build generated-code globals for agents
     that inherit across modules.
     """
+    return _filter_mro_module_globals(agent_class, include_deprecated=False)
+
+
+def _filter_mro_module_globals(agent_class: type, *, include_deprecated: bool) -> dict[str, Any]:
+    """Overlay module bindings before filtering, preserving name positions and winners."""
     result: dict[str, Any] = {}
     for module in iter_agent_mro_modules(agent_class):
-        # Preserve module-local hiding: private bindings never replace public parents.
-        # Only otherwise-visible deprecated bindings reserve their names, preventing
-        # a newly filtered override from exposing a different ancestor callable/type.
-        for name, value in _filter_module_globals(module, include_deprecated=True).items():
-            if callable(value) and not isinstance(value, type) and _is_deprecated_callable(value):
-                result.pop(name, None)
-            else:
-                result[name] = value
-    return result
+        # Private bindings never replace public parents. Retain otherwise-visible
+        # deprecated bindings through the whole merge, so later overrides keep
+        # their original insertion position (also used for sandbox type priority).
+        result.update(_filter_module_globals(module, include_deprecated=True))
+    if include_deprecated:
+        return result
+    return {
+        name: value
+        for name, value in result.items()
+        if not (callable(value) and not isinstance(value, type) and _is_deprecated_callable(value))
+    }
