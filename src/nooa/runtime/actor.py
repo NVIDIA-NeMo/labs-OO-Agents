@@ -522,6 +522,18 @@ def _render_capture(stream: Any, capture: "CaptureConfig") -> str:
     return render_output(stream.snapshot(), note=capture.unrecoverable_hint)
 
 
+@dataclasses.dataclass(frozen=True)
+class _BuiltRequest:
+    """One request as the view built it: the messages and what they were built from."""
+
+    messages: list[dict[str, Any] | LLMResponse | CacheBoundary]
+    # Ids of the events the view placed in this request.
+    event_ids: frozenset[str]
+    # The trailing context, as recorded on the response for tracing.
+    dynamic_context: str
+    stats: "ContextWindowStats"
+
+
 class _TopLevelReturnFinder(ast.NodeVisitor):
     """Find return statements at the top level, not inside nested functions/classes.
 
@@ -617,9 +629,8 @@ class ActorRuntime:
         # isolation, read stats from the on_messages_built hook's context_stats kwarg.
         self._last_context_stats: ContextWindowStats | None = None
         self._last_prompt_tokens_actual: int | None = None
-        self._last_dynamic_context_snapshot = ""
-        # Ids of the events the view placed in the last built request. Read it
-        # right after awaiting _build_messages, before any other await.
+        # Ids of the events the view placed in the last built request, for
+        # recoveries that inspect it (generate() uses its own _BuiltRequest).
         self._last_context_event_ids: frozenset[str] = frozenset()
         self._event_format_cache: dict[tuple[tuple[str, Any], ...], Any] = {}
         self._event_format_cache_max_entries = 32
@@ -1099,21 +1110,28 @@ class ActorRuntime:
         # No proactive clamping — recovery is error-driven. If the API rejects
         # with ContextWindowExceededError, the except handler archives events,
         # rebuilds messages, and retries.
-        async def build() -> list[Any]:
-            return await self._build_messages(
+        # Each build replaces the whole request: messages, event ids, trailing
+        # context and stats always come from the same render.
+        async def build(
+            params: dict[str, Any] = kwargs,
+            *,
+            call_tools: list[Any] | None = tools,
+            client: Any = None,
+        ) -> _BuiltRequest:
+            return await self._build_request(
                 self._current_method,
                 call_args=self._current_call.args if self._current_call else (),
                 call_kwargs=self._current_call.kwargs if self._current_call else {},
-                tools=tools,
-                request_params=kwargs,
+                tools=call_tools,
+                request_params=params,
+                llm_client=client,
             )
 
-        messages = await build()
+        request = await build()
         # A limit a recovery learned earlier in this session (e.g. images): keep
         # this request under it. Recoveries see the events the view selected.
         if [recovery for recovery in self._request_recoveries if recovery.before_send()]:
-            messages = await build()
-        context_event_ids = self._last_context_event_ids
+            request = await build()
         _gen_hm = get_harness_metrics()
 
         # Get LLM client from context var (set by _execute_with_generation)
@@ -1125,8 +1143,7 @@ class ActorRuntime:
 
         # Record the system prompt and keep the trailing context captured at
         # render time (both consumed by the ATIF exporter).
-        _record_system_prompt(self.event_manager, messages, current_generation_id or "")
-        _dynamic_context = self._last_dynamic_context_snapshot
+        _record_system_prompt(self.event_manager, request.messages, current_generation_id or "")
 
         # --- Middleware: llm_call -------------------------------------------
         # record_turn() first so turn_count reflects THIS turn (1-indexed) —
@@ -1187,13 +1204,13 @@ class ActorRuntime:
                 if output_model is not None:
                     params["output_model"] = output_model
                 ctx = LLMCallContext(
-                    messages=messages,
+                    messages=request.messages,
                     params=params,
                     agent=self.agent,
                     runtime=self,
                     client=llm_client,
                     context_view=_current_context_view_var.get(),
-                    event_ids=context_event_ids,
+                    event_ids=request.event_ids,
                 )
 
                 async def _core_llm(ctx: LLMCallContext) -> LLMCallContext:
@@ -1206,7 +1223,7 @@ class ActorRuntime:
                         method_name=self._current_method.__name__,
                         messages=ctx.messages,
                         generation_id=current_generation_id or "",
-                        context_stats=self._last_context_stats,
+                        context_stats=request.stats,
                     )
                     om = ctx.params.get("output_model", None)
                     call_params = {k: v for k, v in ctx.params.items() if k != "output_model"}
@@ -1229,20 +1246,15 @@ class ActorRuntime:
                 _emit_llm_start()
 
                 async def _rebuild_middleware_messages() -> None:
-                    nonlocal _dynamic_context
-                    ctx.messages = await self._build_messages(
-                        self._current_method,
-                        call_args=self._current_call.args if self._current_call else (),
-                        call_kwargs=self._current_call.kwargs if self._current_call else {},
-                        tools=ctx.params.get("tools"),
-                        request_params=ctx.params,
-                        llm_client=ctx.client,
+                    nonlocal request
+                    request = await build(
+                        ctx.params, call_tools=ctx.params.get("tools"), client=ctx.client
                     )
-                    ctx.event_ids = self._last_context_event_ids
+                    ctx.messages = request.messages
+                    ctx.event_ids = request.event_ids
                     _record_system_prompt(
                         self.event_manager, ctx.messages, current_generation_id or ""
                     )
-                    _dynamic_context = self._last_dynamic_context_snapshot
 
                 async def _run_middleware() -> LLMCallContext:
                     return await em.run_middleware("llm_call", ctx, _core_llm)
@@ -1287,9 +1299,9 @@ class ActorRuntime:
                     "on_messages_built",
                     agent=self.agent,
                     method_name=self._current_method.__name__,
-                    messages=messages,
+                    messages=request.messages,
                     generation_id=current_generation_id or "",
-                    context_stats=self._last_context_stats,
+                    context_stats=request.stats,
                 )
                 # Default prompt_cache_key to per-(agent, strategy) so:
                 #   - Parallel agents (same prefix) get distinct shards by
@@ -1315,20 +1327,15 @@ class ActorRuntime:
                 _emit_llm_start()
 
                 async def _rebuild_messages() -> None:
-                    nonlocal messages, _dynamic_context
-                    messages = await self._build_messages(
-                        self._current_method,
-                        call_args=self._current_call.args if self._current_call else (),
-                        call_kwargs=self._current_call.kwargs if self._current_call else {},
-                        tools=tools,
-                        request_params=_kwargs,
+                    nonlocal request
+                    request = await build(_kwargs)
+                    _record_system_prompt(
+                        self.event_manager, request.messages, current_generation_id or ""
                     )
-                    _record_system_prompt(self.event_manager, messages, current_generation_id or "")
-                    _dynamic_context = self._last_dynamic_context_snapshot
 
                 async def _call_llm() -> Any:
                     return await llm_client.acall(
-                        messages, tools=tools, output_model=output_model, **_kwargs
+                        request.messages, tools=tools, output_model=output_model, **_kwargs
                     )
 
                 def _recover_window(_cw_exc: BaseException) -> bool:
@@ -1378,7 +1385,7 @@ class ActorRuntime:
             )
         response.model_name = getattr(llm_client, "model", "") or response.model_name
         response.generation_id = current_generation_id or ""
-        response.dynamic_context = _dynamic_context
+        response.dynamic_context = request.dynamic_context
         _notify_llm_call(response=response)
         usage = response.usage
         if usage is not None and usage.input_tokens > 0:
@@ -3080,7 +3087,30 @@ class ActorRuntime:
         request_params: dict[str, Any] | None = None,
         llm_client: Any = None,
     ) -> list[dict[str, Any] | LLMResponse | CacheBoundary]:
-        """Build messages for LLM API.
+        """Build the messages for one LLM request (see ``_build_request``)."""
+        request = await self._build_request(
+            method,
+            call_args,
+            call_kwargs,
+            tools=tools,
+            max_output_tokens=max_output_tokens,
+            request_params=request_params,
+            llm_client=llm_client,
+        )
+        return request.messages
+
+    async def _build_request(
+        self,
+        method: Any,
+        call_args: tuple[Any, ...] = (),
+        call_kwargs: dict[str, Any] | None = None,
+        *,
+        tools: list[Any] | None = None,
+        max_output_tokens: int | None = None,
+        request_params: dict[str, Any] | None = None,
+        llm_client: Any = None,
+    ) -> _BuiltRequest:
+        """Build one LLM request: its messages and what they were built from.
 
         Calls _prepare_context() to gather and resolve all blocks,
         then render_context() to format them using the agent's configured
@@ -3193,18 +3223,19 @@ class ActorRuntime:
         # generate() writes that actual value back into _last_context_stats after
         # the call. Until then, keep render_context's local estimate as a fallback
         # for diagnostics and context-window error recovery.
-        self._last_dynamic_context_snapshot = _dynamic_context_trace_snapshot(
-            tuple(blocks), result.messages
+        request = _BuiltRequest(
+            messages=result.output,
+            event_ids=frozenset(item.id for item in blocks if isinstance(item, EventBase)),
+            dynamic_context=_dynamic_context_trace_snapshot(tuple(blocks), result.messages),
+            stats=result.stats.model_copy(
+                update={
+                    "max_context_tokens": effective_context_limit,
+                    "output_reserve_is_fallback": limits.reserve_is_fallback,
+                }
+            ),
         )
-        messages = result.output
-        self._last_context_event_ids = frozenset(
-            item.id for item in blocks if isinstance(item, EventBase)
-        )
-        self._last_context_stats = result.stats.model_copy(
-            update={
-                "max_context_tokens": effective_context_limit,
-                "output_reserve_is_fallback": limits.reserve_is_fallback,
-            }
-        )
+        # Mirrors of the latest request for agent.context_stats and recoveries.
+        self._last_context_event_ids = request.event_ids
+        self._last_context_stats = request.stats
         self._last_prompt_tokens_actual = None
-        return messages
+        return request
