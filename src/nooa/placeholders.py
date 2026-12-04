@@ -4,7 +4,7 @@
 
 One rule for every docstring that expands placeholders: method docstrings and
 Task prompts (``ActorRuntime.expand_variables``) and the class-docstring system
-prompt (``Agent._resolve_system_prompt``).
+prompt (``resolve_agent_system_prompt`` in ``nooa.default_context_view``).
 
 - ``{expr}`` with no conversion and no format spec: a ``str`` value is raw
   text, cut to the agent's ``TruncationConfig.placeholder_chars``

@@ -15,11 +15,14 @@ from typing import Any
 
 import pytest
 
-from nooa import strategy
+from nooa import Agent, Context, DynamicContext, strategy
 from nooa.llm_types import AssistantReasoning, AssistantText
 from nooa.runtime.event_manager import EventManager
 from nooa.strategies import PredictStrategy
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
+
+# These tests inspect live blocks in the assembled request: the dynamic policy.
+pytestmark = pytest.mark.usefixtures("dynamic_live_context")
 
 
 def _resp(
@@ -263,6 +266,58 @@ class TestLLMResponseEvent:
         assert len(recorded) == 1
         ev = recorded[0]
         assert ev.usage is None
+
+    @pytest.mark.asyncio
+    async def test_dynamic_context_contains_rendered_blocks_without_synthetic_envelope(
+        self,
+    ) -> None:
+        """Trailing view blocks remain available to ATIF without changing prompts."""
+        recorded: list[LLMResponse] = []
+        fake_llm = FakeLLMClient(scripted_responses=[_resp(content='{"v":1}')])
+
+        class TestAgent(
+            Agent,
+            llm=fake_llm,
+            context={"live": DynamicContext("'current-value'")},
+        ):
+            @strategy(PredictStrategy())
+            async def run(self) -> dict:
+                """Return one value."""
+                ...
+
+        agent = TestAgent()
+        agent.event_manager.on("LLMResponse", lambda event: recorded.append(event))
+        await agent.run()
+
+        assert len(recorded) == 1
+        assert recorded[0].dynamic_context.startswith("<state")
+        assert "<live expr=\"'current-value'\">\ncurrent-value\n</live>" in (
+            recorded[0].dynamic_context
+        )
+        assert "<context>" not in recorded[0].dynamic_context
+        assert "</context>" not in recorded[0].dynamic_context
+        assert recorded[0].dynamic_context == fake_llm.last_messages[-1]["content"]
+
+    @pytest.mark.asyncio
+    async def test_block_named_context_does_not_replace_dynamic_context(self) -> None:
+        """A user block keyed "context" is one trailing block among the others."""
+        recorded: list[LLMResponse] = []
+        fake_llm = FakeLLMClient(scripted_responses=[_resp(content='{"v":1}')])
+
+        class TestAgent(Agent, llm=fake_llm):
+            # Decorator Context blocks come last, so this one ends the request.
+            @strategy(PredictStrategy(), context={"context": Context("only-me")})
+            async def run(self) -> dict:
+                """Return one value."""
+                ...
+
+        agent = TestAgent()
+        agent.event_manager.on("LLMResponse", lambda event: recorded.append(event))
+        await agent.run()
+
+        assert recorded[0].dynamic_context.endswith("<context>\nonly-me\n</context>")
+        assert "<state" in recorded[0].dynamic_context
+        assert recorded[0].dynamic_context == fake_llm.last_messages[-1]["content"]
 
 
 class TestAtifExporterContextVar:
