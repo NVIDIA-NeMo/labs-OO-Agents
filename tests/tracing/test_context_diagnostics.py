@@ -75,12 +75,36 @@ def traced(monkeypatch):
         provider.shutdown()
 
 
-def _seed(count=3):
+def _seed(count=3, *, backend=None):
     """Create an ordinary agent with stable numeric tags and private content."""
     agent = Agent(llm=FakeLLMClient([]))
+    if backend is not None:
+        agent.event_manager.set_backend(backend)
     for _ in range(count):
         agent.event_manager.add(Task(prompt=SECRET))
     return agent
+
+
+@pytest.fixture(params=["memory", "sqlite"])
+def notification_seed(request, tmp_path):
+    """Exercise notification ordering with memory and real file-backed storage."""
+    from nooa.storage.sqlite import SQLiteStorageManager
+
+    stores = []
+
+    def create():
+        """Give each archive independent storage, including propagated threads."""
+        if request.param == "memory":
+            return _seed()
+        store = SQLiteStorageManager(
+            tmp_path / f"archive-{len(stores)}.sqlite3", check_same_thread=False
+        )
+        stores.append(store)
+        return _seed(backend=store.event_backend)
+
+    yield create
+    for store in stores:
+        store.close()
 
 
 def _capture(exporter):
@@ -1219,3 +1243,303 @@ def test_deferred_completion_is_one_shot_and_closed_scopes_ignore_it(traced):
     capture = _capture(exporter)
     assert len(capture["operations"]) == 1
     assert capture["recorded_operations"] == capture["omitted_operations"] == 1
+
+
+async def test_slow_diagnostic_child_reads_precede_commit_and_do_not_lock_other_archives(
+    traced, monkeypatch, notification_seed
+):
+    """A slow metadata lookup must precede mutation and release the capture lock."""
+    import threading
+
+    exporter = traced()
+    first, second = notification_seed(), notification_seed()
+    reading, release, notified = threading.Event(), threading.Event(), threading.Event()
+    original_get = first.event_manager.get
+    states = []
+
+    def slow_get(tag):
+        """Hold a diagnostic-only read, inspecting the archive at that boundary."""
+        if tag == "1":
+            states.append(first.event_manager._backend.get("1..2") is None)
+            reading.set()
+            assert release.wait(timeout=10)
+        return original_get(tag)
+
+    monkeypatch.setattr(first.event_manager, "get", slow_get)
+    second.event_manager.on("Summary", lambda event: notified.set())
+    pending = None
+    try:
+        with context_diagnostics():
+            pending = asyncio.create_task(
+                asyncio.to_thread(first.events.collapse, "1", "2", SECRET)
+            )
+            assert await asyncio.to_thread(reading.wait, 5)
+            assert (
+                await asyncio.wait_for(
+                    asyncio.to_thread(second.events.collapse, "1", "2", SECRET), timeout=2
+                )
+                == "1..2"
+            )
+            assert notified.is_set()
+            release.set()
+            assert await pending == "1..2"
+    finally:
+        release.set()
+        if pending is not None:
+            await pending
+    assert states == [True]
+    capture = _capture(exporter)
+    assert capture["metadata_complete"] and capture["references_complete"]
+    assert all(ref["archived"] for row in capture["operations"] for ref in row["refs"])
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError, asyncio.CancelledError])
+async def test_subscriber_read_export_waits_until_all_summary_and_wildcard_handlers_finish(
+    traced, monkeypatch, failure, notification_seed
+):
+    """A subscriber's diagnostic export must not hold back later subscribers."""
+    import threading
+
+    exporter = traced()
+    agent = notification_seed()
+    exporting, release = threading.Event(), threading.Event()
+    original_export = exporter.export
+    notified = []
+
+    def export(spans):
+        """Block the subscriber read's span, not the compaction's own span."""
+        if any(s.attributes.get(P + "operation") == "get" for s in spans):
+            exporting.set()
+            assert release.wait(timeout=10)
+        return original_export(spans)
+
+    def read(summary):
+        """Return an original before optionally failing like an ordinary handler."""
+        assert agent.events.get("1").prompt == SECRET
+        notified.append("reader")
+        if failure is not None:
+            raise failure("subscriber failure")
+
+    monkeypatch.setattr(exporter, "export", export)
+    agent.event_manager.on("Summary", read)
+    agent.event_manager.on("Summary", lambda event: notified.append("later"))
+    agent.event_manager.on("*", lambda event: notified.append("wildcard"))
+    pending = None
+    try:
+        with context_diagnostics():
+            pending = asyncio.create_task(
+                asyncio.to_thread(agent.events.collapse, "1", "2", SECRET)
+            )
+            assert await asyncio.to_thread(exporting.wait, 5)
+            assert notified == ["reader", "later", "wildcard"]
+            assert not pending.done()
+            release.set()
+            assert await pending == "1..2"
+    finally:
+        release.set()
+        if pending is not None:
+            await pending
+    capture = _capture(exporter)
+    assert capture["metadata_complete"] and capture["references_complete"]
+    assert [row["operation"] for row in capture["operations"]] == ["collapse", "get"]
+
+
+def test_nested_summary_notification_defers_all_diagnostic_exports(
+    traced, monkeypatch, notification_seed
+):
+    """Inner collapse/read exports wait for outer type and wildcard callbacks too."""
+    exporter = traced()
+    first, second = notification_seed(), notification_seed()
+    notified, at_export, child_reads = [], [], []
+    original_export = exporter.export
+    original_get = second.event_manager.get
+
+    def get(tag):
+        """Count required public reads separately from any diagnostic-only reads."""
+        child_reads.append(tag)
+        return original_get(tag)
+
+    def export(spans):
+        """Inspect the complete notification chain at every operation export."""
+        if any(s.name == "context_operation" for s in spans):
+            at_export.append(list(notified))
+        return original_export(spans)
+
+    def outer(summary):
+        """Trigger a second archive's compaction while notifying the first."""
+        second.events.collapse("1", "2", SECRET)
+        first.events.get("1")
+
+    monkeypatch.setattr(exporter, "export", export)
+    monkeypatch.setattr(second.event_manager, "get", get)
+    first.event_manager.on("Summary", outer)
+    first.event_manager.on("Summary", lambda event: notified.append("outer"))
+    first.event_manager.on("*", lambda event: notified.append("outer wildcard"))
+    second.event_manager.on("Summary", lambda event: second.events.get("1"))
+    second.event_manager.on("Summary", lambda event: notified.append("inner"))
+    second.event_manager.on("*", lambda event: notified.append("inner wildcard"))
+    with context_diagnostics():
+        first.events.collapse("1", "2", SECRET)
+    expected = ["inner", "inner wildcard", "outer", "outer wildcard"]
+    assert notified == expected and at_export == [expected] * 4
+    assert child_reads == ["1"]  # The inner subscriber's public read only.
+    capture = _capture(exporter)
+    assert capture["metadata_complete"] and not capture["references_complete"]
+    assert capture["operations"][1]["omitted_refs"] == 2
+
+
+async def test_counter_sealing_can_precede_serialized_scope_export(traced, monkeypatch):
+    """Scope exit can wait on synchronous export after counters are already sealed."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    exporter = traced()
+    agent = _seed()
+    exporting, scope_exporting, release = threading.Event(), threading.Event(), threading.Event()
+    serial = threading.Lock()
+    original_export = exporter.export
+    captures = []
+
+    def export(spans):
+        """Simulate an exporter that serializes the operation and scope writes."""
+        if any(s.name == "context_diagnostics" for s in spans):
+            scope_exporting.set()
+        with serial:
+            if any(s.name == "context_operation" for s in spans):
+                exporting.set()
+                assert release.wait(timeout=10)
+            return original_export(spans)
+
+    def run():
+        """Exit the scope on a worker so synchronous I/O cannot block the test loop."""
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with context_diagnostics():
+                captures.append(_observer.get())
+                read = pool.submit(copy_context().run, agent.events.get, "1")
+                assert exporting.wait(timeout=5)
+            assert read.result().prompt == SECRET
+
+    monkeypatch.setattr(exporter, "export", export)
+    pending = asyncio.create_task(asyncio.to_thread(run))
+    try:
+        assert await asyncio.to_thread(scope_exporting.wait, 5)
+        [capture] = captures
+        assert capture.closed and not pending.done()
+        assert (capture.total, capture.recorded, capture.errors) == (1, 0, 0)
+    finally:
+        release.set()
+        await pending
+    assert not _capture(exporter)["metadata_complete"]
+
+
+def test_failed_storage_commit_does_not_export_a_successful_compaction(traced, monkeypatch):
+    """Prepared metadata for an aborted mutation is omitted, never a success span."""
+    exporter = traced()
+    agent = _seed()
+
+    def fail(*args):
+        """Fail the first archive mutation after metadata preparation."""
+        raise RuntimeError("storage failure")
+
+    monkeypatch.setattr(agent.event_manager._backend, "set_status", fail)
+    with context_diagnostics(), pytest.raises(RuntimeError, match="storage failure"):
+        agent.events.collapse("1", "2", SECRET)
+    assert not any(s["name"] == "context_operation" for s in _normalized(exporter))
+
+
+def test_compaction_child_identities_survive_subscriber_archive_replacement(
+    traced, notification_seed
+):
+    """Capture original child identities before handlers can remove or reuse tags."""
+    exporter = traced()
+    agent = notification_seed()
+    original_ids = [agent.event_manager.get(tag).id for tag in ("1", "2")]
+
+    def replace(summary):
+        """Reuse numeric tags for unrelated events during Summary notification."""
+        agent.event_manager.clear()
+        for _ in range(2):
+            agent.event_manager.add(Task(prompt=SECRET))
+        agent.events.get("1")
+
+    agent.event_manager.on("Summary", replace)
+    with context_diagnostics():
+        agent.events.collapse("1", "2", SECRET)
+    capture = _capture(exporter)
+    compaction, read = capture["operations"]
+    assert [ref["id"] for ref in compaction["refs"]] == original_ids
+    assert read["refs"][0]["id"] not in original_ids
+    assert read["observed_archived_originals"] == 0
+    assert capture["metadata_complete"] and capture["references_complete"]
+
+
+async def test_child_inheriting_finished_notification_exports_normally(traced):
+    """A child task must not append a later read into an already drained queue."""
+    exporter = traced()
+    agent = _seed()
+    pending = []
+
+    async def later():
+        """Run only after the synchronous notification and its export drain return."""
+        from nooa.runtime._context_observation import context_exports_deferred
+
+        await asyncio.sleep(0)
+        assert not context_exports_deferred()
+        agent.events.get("1")
+
+    agent.event_manager.on("Summary", lambda event: pending.append(asyncio.create_task(later())))
+    with context_diagnostics():
+        agent.events.collapse("1", "2", SECRET)
+        await asyncio.gather(*pending)
+    capture = _capture(exporter)
+    assert len(capture["operations"]) == 2 and capture["metadata_complete"]
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+def test_notification_drain_failure_preserves_body_error_and_default_fast_path(failure, caplog):
+    """A bad completion cannot replace the body error or leave a deferral active."""
+    from nooa.runtime._context_observation import _deferred_exports, defer_context_exports
+
+    def fail():
+        """Simulate a completion that fails outside the observer's own guard."""
+        raise failure(SECRET)
+
+    error = LookupError("application failure")
+    with pytest.raises(LookupError) as raised, defer_context_exports(fail):
+        raise error
+    assert raised.value is error
+    assert failure.__name__ in caplog.text and SECRET not in caplog.text
+    assert _deferred_exports.get() is None
+    with defer_context_exports():
+        assert _deferred_exports.get() is None
+
+
+def test_notification_operation_budget_bounds_pending_exports(traced, monkeypatch):
+    """The deferral window retains only completions within the capture budget."""
+    import importlib
+
+    from nooa.runtime._context_observation import _deferred_exports
+
+    collector = importlib.import_module("nooa.tracing.context_diagnostics")
+    monkeypatch.setattr(
+        collector, "effective", lambda _: TruncationConfig(trace_context_max_operations=2)
+    )
+    exporter = traced()
+    agent = _seed()
+    pending_counts = []
+
+    def read(summary):
+        """Produce many valid public returns but retain only two completions."""
+        for _ in range(100):
+            agent.events.get("1")
+            pending_counts.append(len(_deferred_exports.get().pending))
+
+    agent.event_manager.on("Summary", read)
+    with context_diagnostics():
+        agent.events.collapse("1", "2", SECRET)
+    capture = _capture(exporter)
+    assert max(pending_counts) == 2
+    assert capture["expected_operations"] == 101
+    assert capture["recorded_operations"] == 2 and capture["omitted_operations"] == 99
+    assert not capture["metadata_complete"]

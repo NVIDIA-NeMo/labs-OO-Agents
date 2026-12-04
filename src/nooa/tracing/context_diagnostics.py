@@ -18,7 +18,11 @@ from opentelemetry import trace
 from nooa.config import TruncationConfig, effective
 from nooa.context_blocks import EventStatus
 from nooa.events import EventBase, Summary
-from nooa.runtime._context_observation import _observer, metadata_digest
+from nooa.runtime._context_observation import (
+    _observer,
+    context_exports_deferred,
+    metadata_digest,
+)
 
 _PREFIX = "nooa.context."
 # Protocol work/identity bounds, not previews of user values. Oversize identities
@@ -46,27 +50,42 @@ class _Capture:
     ) -> Callable[[], None] | None:
         """Record metadata only; isolate every observation failure from execution."""
         # asyncio.to_thread and explicit copy_context also propagate observers.
-        # Serialize metadata reservation with close(), but never span export.
-        finish = None
+        # Serialize identities/counters with close(), never storage or span I/O.
         with self.lock:
             if self.closed:
                 return
             self.total += 1
             try:
                 config = effective(TruncationConfig)
-                if self.total <= config.trace_context_max_operations:
-                    finish = self._record(config=config, **operation)
+                if self.total > config.trace_context_max_operations:
+                    return
+                sequence = self.total
+                manager = operation["manager"]
+                manager_id = self.managers.get(manager)
+                if manager_id is None:
+                    manager_id = self.managers[manager] = uuid4().hex
             except (Exception, asyncio.CancelledError):
                 self.errors += 1
-        if finish is not None:
-            if defer_export:
-                return finish
-            finish()
+                return
+        try:
+            finish = self._record(
+                config=config, sequence=sequence, manager_id=manager_id, **operation
+            )
+        except (Exception, asyncio.CancelledError):
+            with self.lock:
+                if not self.closed:
+                    self.errors += 1
+            return
+        if defer_export:
+            return finish
+        finish()
 
     def _record(
         self,
         *,
         config: TruncationConfig,
+        sequence: int,
+        manager_id: str,
         manager: Any,
         operation: str,
         events: Sequence[EventBase],
@@ -80,13 +99,10 @@ class _Capture:
         """Prepare a normal span so SDK event-count limits do not discard operations."""
         from nooa.tracing import capture_trace_context
 
-        manager_id = self.managers.get(manager)
-        if manager_id is None:
-            manager_id = self.managers[manager] = uuid4().hex
         attrs: dict[str, Any] = {
             _PREFIX + "version": 1,
             _PREFIX + "capture_id": self.id,
-            _PREFIX + "sequence": self.total,
+            _PREFIX + "sequence": sequence,
             _PREFIX + "manager_id": manager_id,
             _PREFIX + "operation": operation,
             _PREFIX + "status": status,
@@ -107,9 +123,16 @@ class _Capture:
             attrs[_PREFIX + "summary_tag"] = summary.tag
             total = len(summary.children_tags)
             # snapshot: metadata collection budget, not an event-content preview.
-            events = [
-                manager.get(tag) for tag in summary.children_tags[: config.trace_context_max_refs]
-            ]
+            # Nested compaction must not add diagnostic storage I/O between
+            # another Summary's handlers. Keep its missing references explicit.
+            events = (
+                []
+                if context_exports_deferred()
+                else [
+                    manager.get(tag)
+                    for tag in summary.children_tags[: config.trace_context_max_refs]
+                ]
+            )
         else:
             total = len(events)
         refs = []
@@ -120,7 +143,11 @@ class _Capture:
             refs.append(event)
         attrs[_PREFIX + "ref_ids"] = [event.id for event in refs]
         attrs[_PREFIX + "ref_tags"] = [event.tag for event in refs]
-        attrs[_PREFIX + "ref_archived"] = [event.status == EventStatus.ARCHIVED for event in refs]
+        # Creation metadata is prepared before mutation and emitted only after
+        # success. Those children are archived by the committed compaction.
+        attrs[_PREFIX + "ref_archived"] = [
+            summary is not None or event.status == EventStatus.ARCHIVED for event in refs
+        ]
         attrs[_PREFIX + "ref_summaries"] = [isinstance(event, Summary) for event in refs]
         attrs[_PREFIX + "ref_count"] = total
         attrs[_PREFIX + "omitted_refs"] = total - len(refs)

@@ -26,7 +26,7 @@ from nooa.events import (
     EventBase,
     Summary,
 )
-from nooa.runtime._context_observation import observe_context
+from nooa.runtime._context_observation import defer_context_exports, observe_context
 from nooa.runtime.context_vars import _current_event_format_var, _get_agent_call_stack
 from nooa.runtime.event_backend import EventBackend, InMemoryBackend
 
@@ -748,23 +748,8 @@ class EventManager:
                 f"summary tag '{summary_tag}' already exists"
             )
 
-        # Archive the events and remove from active list
-        for tag in tags_to_collapse:
-            self._backend.set_status(tag, EventStatus.ARCHIVED)
-            self._backend.remove_active_tag(tag)
-
-        # Find insertion point (where first collapsed tag was)
-        first_collapsed_start = self._parse_tag_start(tags_to_collapse[0])
-        insert_idx = 0
-        active_tags = self._backend.active_tags()
-        for i, tag in enumerate(active_tags):
-            if self._parse_tag_start(tag) > first_collapsed_start:
-                insert_idx = i
-                break
-        else:
-            insert_idx = len(active_tags)
-
-        # Create the Summary
+        # Prepare diagnostic child identities before any archive updates. Slow
+        # optional storage reads must not separate a commit from notification.
         summary = Summary(
             summary_tag=summary_tag,
             replaced_range=(actual_start, actual_end),
@@ -781,6 +766,25 @@ class EventManager:
             ),
         )
         summary.tag = summary_tag
+        finish = observe_context(
+            self, "collapse", summary=summary, action="create", defer_export=True
+        )
+
+        # Archive the events and remove from active list
+        for tag in tags_to_collapse:
+            self._backend.set_status(tag, EventStatus.ARCHIVED)
+            self._backend.remove_active_tag(tag)
+
+        # Find insertion point (where first collapsed tag was)
+        first_collapsed_start = self._parse_tag_start(tags_to_collapse[0])
+        insert_idx = 0
+        active_tags = self._backend.active_tags()
+        for i, tag in enumerate(active_tags):
+            if self._parse_tag_start(tag) > first_collapsed_start:
+                insert_idx = i
+                break
+        else:
+            insert_idx = len(active_tags)
 
         # Store via backend (this adds to events list and tag mapping)
         # But we need to insert at specific position, so use lower-level methods
@@ -793,14 +797,10 @@ class EventManager:
 
         # Emit symmetrically with add() so "Summary" subscribers actually
         # see collapses. Historically collapse() was silent.
-        finish = observe_context(
-            self, "collapse", summary=summary, action="create", defer_export=True
-        )
-        try:
+        # This also defers diagnostic reads' exports through all nested type
+        # and wildcard handlers, without changing their order or error policy.
+        with defer_context_exports(finish):
             self._emit(summary)
-        finally:
-            if finish is not None:
-                finish()
 
         return summary_tag
 
