@@ -23,7 +23,7 @@ from pathlib import Path
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
-from nooa.tracing._file_locks import FileLocks
+from nooa.tracing._file_locks import file_locks
 from nooa.tracing._otlp_serialize import build_resource_spans
 
 log = logging.getLogger(__name__)
@@ -48,7 +48,10 @@ class OtlpJsonFileExporter(SpanExporter):
         self.trace_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.Lock()
-        self._file_locks = FileLocks()
+        self._idle = threading.Condition(self._lock)
+        self._active_exports = 0
+        self._shutdown = False
+        self._file_locks = file_locks
         self._initialized_files: set[Path] = set()
         self._default_file: Path | None = None
 
@@ -63,6 +66,10 @@ class OtlpJsonFileExporter(SpanExporter):
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         """Export spans, routing each to the file matching its ``session.id``."""
+        with self._idle:
+            if self._shutdown:
+                return SpanExportResult.FAILURE
+            self._active_exports += 1
         try:
             by_file: dict[Path, list[ReadableSpan]] = {}
             for span in spans:
@@ -80,6 +87,10 @@ class OtlpJsonFileExporter(SpanExporter):
         except Exception as e:
             log.warning("Error exporting spans: %s", e, exc_info=True)
             return SpanExportResult.FAILURE
+        finally:
+            with self._idle:
+                self._active_exports -= 1
+                self._idle.notify_all()
         return SpanExportResult.SUCCESS
 
     def _target_file(self, span: ReadableSpan) -> Path:
@@ -117,8 +128,10 @@ class OtlpJsonFileExporter(SpanExporter):
         return f"otlp-file:{self.trace_dir / name}"
 
     def shutdown(self) -> None:
-        """Drop initialization metadata; active writes retain their target locks."""
-        with self._lock:
+        """Stop accepting exports, then wait for active appends before handoff."""
+        with self._idle:
+            self._shutdown = True
+            self._idle.wait_for(lambda: self._active_exports == 0)
             self._initialized_files.clear()
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:

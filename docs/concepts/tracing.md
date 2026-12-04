@@ -236,6 +236,11 @@ completion runs after that scope has sealed. The report records the expected
 operation and omission, not a false absence of reads. Its trace context detaches
 immediately; the scope span's export also waits for notification, with its end
 timestamp anchored to lexical scope exit. Nonrecording scopes queue no export.
+As an internal work bound, each notification window admits at most 128 recording
+scopes, including empty ones. Excess scopes still run their bodies, but start no
+diagnostic span and do not spill observations into a parent capture. Such work
+has no capture coverage; a report does not certify these untraced scopes.
+Nonrecording scopes return their admission slots.
 
 Threads participate only when the Python context is propagated (for example,
 `asyncio.to_thread`); those observations
@@ -248,12 +253,17 @@ write. A late operation span can still arrive, so that report remains partial.
 Other threads and separate processes need their own scope. No cross-process
 coordination is introduced.
 
-The JSONL and portable-journal file exporters serialize writes per actual target
-file, including path aliases. A stalled file does not hold a cross-session I/O
+The JSONL and portable-journal file exporters in one process share locks per
+stable target file, including relative, symbolic and configured hard-link
+aliases. JSONL exporter shutdown stops accepting new exports and waits for
+active appends before returning, preserving live-reconfiguration handoff.
+A stalled file does not hold a cross-session I/O
 lock against concurrent exports to other files. This is not general resource
 isolation: same-file writes remain serialized, a single multi-session export
 batch is processed in order, and custom processors/exporters or the filesystem
-can introduce their own blocking. File-lock entries are reclaimed after use.
+can introduce their own blocking. Changing links or renaming targets during an
+active write is not coordinated; this is not a cross-process file-locking
+protocol. File-lock entries are reclaimed after use.
 
 Capture counters and reference checks distinguish complete metadata *within
 the observed public-API window* from partial or unverified metadata. Sampling,

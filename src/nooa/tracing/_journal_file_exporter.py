@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
-from nooa.tracing._file_locks import FileLocks
+from nooa.tracing._file_locks import file_locks
 from nooa.tracing._otlp_serialize import build_resource_spans
 
 if TYPE_CHECKING:
@@ -43,7 +43,7 @@ class JournalFileWriter:
         self.trace_dir = Path(trace_dir)
         self.trace_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._file_locks = FileLocks()
+        self._file_locks = file_locks
         self._initialized_files: set[Path] = set()
         self._default_session: str | None = None
 

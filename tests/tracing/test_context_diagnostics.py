@@ -1653,6 +1653,7 @@ def test_handler_owned_capture_counts_deferred_read_as_omitted(traced, outer_cap
     exporter = traced()
     agent = _seed()
     identities = {}
+    returned = []
     with context_diagnostics():
         identities["outside"] = _observer.get().id
         assert agent.events.get("1").prompt == SECRET
@@ -1662,12 +1663,16 @@ def test_handler_owned_capture_counts_deferred_read_as_omitted(traced, outer_cap
         before = trace.get_current_span()
         with context_diagnostics():
             identities["inside"] = _observer.get().id
-            assert agent.events.get("1").prompt == SECRET
+            returned.append(agent.events.get("1"))
         assert trace.get_current_span() is before
 
     agent.event_manager.on("Summary", inside)
     with context_diagnostics() if outer_capture else nullcontext():
         agent.events.collapse("1", "2", SECRET)
+    from nooa.context_blocks import EventStatus
+
+    assert len(returned) == 1 and returned[0] is not None
+    assert returned[0].prompt == SECRET and returned[0].status == EventStatus.ARCHIVED
     captures = {
         c["capture_id"]: c for c in build_context_diagnostics(_normalized(exporter))["captures"]
     }
@@ -1769,11 +1774,23 @@ def test_creation_rewrite_and_noop_have_distinct_storage_ordering(traced, monkey
     assert _capture(exporter)["metadata_complete"]
 
 
-def test_unsampled_handler_scopes_do_not_accumulate_export_completions(traced):
+def test_unsampled_handler_scopes_do_not_accumulate_export_completions(traced, monkeypatch):
     """A nonrecording tracer stays a no-op even inside a notification window."""
     from nooa.runtime._context_observation import _deferred_exports
 
     exporter = traced(sampler=ALWAYS_OFF)
+    import nooa.runtime._context_observation as observation
+
+    monkeypatch.setattr(observation, "_MAX_DEFERRED_SCOPES", 2)
+    original_tracer = trace.get_tracer
+    attempted = []
+
+    def get_tracer(*args, **kwargs):
+        """Nonrecording scopes must refund admission rather than exhaust the cap."""
+        attempted.append(1)
+        return original_tracer(*args, **kwargs)
+
+    monkeypatch.setattr(trace, "get_tracer", get_tracer)
     agent = _seed()
     pending_counts = []
 
@@ -1788,4 +1805,49 @@ def test_unsampled_handler_scopes_do_not_accumulate_export_completions(traced):
     agent.event_manager.on("Summary", read)
     agent.events.collapse("1", "2", SECRET)
     assert pending_counts == [0] * 100
+    assert len(attempted) == 100
     assert _normalized(exporter) == []
+
+
+@pytest.mark.parametrize("read", [False, True])
+@pytest.mark.parametrize("outer_capture", [False, True])
+def test_handler_scope_admission_bounds_empty_and_nonempty_scopes(
+    traced, monkeypatch, read, outer_capture
+):
+    """Refused scopes still run their bodies, without synchronous export or spillover."""
+    import nooa.runtime._context_observation as observation
+
+    monkeypatch.setattr(observation, "_MAX_DEFERRED_SCOPES", 2, raising=False)
+    exporter = traced()
+    agent = _seed()
+    body_captures, results, notified, at_export = [], [], [], []
+    original_export = exporter.export
+
+    def export(spans):
+        """Any scope export must wait for every subscriber, including wildcard."""
+        at_export.append(list(notified))
+        return original_export(spans)
+
+    def scopes(summary):
+        """Open many independent scopes, including ones with no observations."""
+        for _ in range(100):
+            with context_diagnostics():
+                capture = _observer.get()
+                body_captures.append(capture.id if capture else None)
+                if read:
+                    results.append(agent.events.get("1"))
+        notified.append("scopes")
+
+    monkeypatch.setattr(exporter, "export", export)
+    agent.event_manager.on("Summary", scopes)
+    agent.event_manager.on("Summary", lambda event: notified.append("later"))
+    agent.event_manager.on("*", lambda event: notified.append("wildcard"))
+    with context_diagnostics() if outer_capture else nullcontext():
+        agent.events.collapse("1", "2", SECRET)
+    assert len(body_captures) == 100
+    assert len({value for value in body_captures if value is not None}) == 2
+    assert body_captures[2:] == [None] * 98
+    assert len(results) == (100 if read else 0)
+    assert all(result is not None and result.prompt == SECRET for result in results)
+    assert at_export and all(row == ["scopes", "later", "wildcard"] for row in at_export)
+    assert _observer.get() is None
