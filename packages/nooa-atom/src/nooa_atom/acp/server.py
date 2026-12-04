@@ -153,6 +153,56 @@ INJECT_SOURCE = "acp:inject"
 _CANCELLED = object()  # a client request stopped by session/cancel
 _DISMISSED = object()  # the person declined or dismissed a local form
 
+
+# MCP sign-in forms (``_form_sign_in``): the one field, and how often a form
+# is shown again after an empty or wrong address.
+_SIGN_IN_FIELD = "address"
+_SIGN_IN_FORMS = 3
+
+
+def _sign_in_form(name: str, url: str) -> tuple[str, ElicitationSchema]:
+    """The message and schema of an MCP sign-in form: the link and one address box.
+
+    One optional ``type: "string"`` property: clients such as T3 Code show
+    its title as the header and its description (Markdown) as the question.
+    """
+    from nooa_atom.skills.mcp_servers import PASTE_HINT
+
+    # Keep the Markdown link target whole: a ")" or a space would end it.
+    target = url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+    link = f"[Open the sign-in page]({target})"
+    message = f"Sign in to MCP server {name!r}: {link}\n\n{PASTE_HINT}"
+    field = ElicitationStringPropertySchema(
+        type="string",
+        title="Sign-in address",
+        description=f"{link}. If the page doesn't load after you sign in, paste its address here.",
+    )
+    return message, ElicitationSchema(properties={_SIGN_IN_FIELD: field})
+
+
+async def _withdrawable(conn: Any, request: Any) -> Any:
+    """Await ``request`` (one request to the client); when cancelled, withdraw it.
+
+    The acp library only forgets a cancelled outgoing request, so this sends
+    the ACP ``$/cancel_request`` notification itself: the client then closes
+    the dialog of that request. Its id is the connection's next request id,
+    read with no suspension before ``request`` takes it (``send_request``
+    allocates the id synchronously). Clients without a JSON-RPC connection
+    (in-process ones) are only cancelled.
+    """
+    inner = getattr(conn, "_conn", None)
+    request_id = getattr(inner, "_next_request_id", None)
+    try:
+        return await request
+    except asyncio.CancelledError:
+        if isinstance(request_id, int) and not isinstance(request_id, bool):
+            with suppress(Exception):
+                await asyncio.shield(
+                    inner.send_notification("$/cancel_request", {"requestId": request_id})
+                )
+        raise
+
+
 _CONNECT_TEXT = (
     "Connecting a model provider needs the terminal for now: run `nooa connect` in a "
     "shell, then pick the new model alias here."
@@ -990,14 +1040,24 @@ class AtomACPAgent:
             and capabilities.elicitation.url is not None
         )
 
+    def _signs_in_by_form(self) -> bool:
+        """Whether MCP sign-ins go to the client as one form: link plus address box.
+
+        The client advertised ``elicitation.form``. Pool keeps the URL flow
+        (or the pasted text): its own form dialect is for choices.
+        """
+        return self._client_shows_forms() and not self._pool_forms
+
     def _install_url_sign_in(self, session: Session) -> None:
-        """Hand the session's MCP sign-ins to the client as URL elicitations, if it can.
+        """Hand the session's MCP sign-ins to the client as a form or URL elicitation, if it can.
 
         Root sessions only: a child session's MCP servers keep the pasted
         sign-in (``/mcp auth``), since its sign-in prompt has no client
         session of its own to go to.
         """
-        if session.parent_id is not None or not self._client_opens_urls():
+        if session.parent_id is not None or not (
+            self._signs_in_by_form() or self._client_opens_urls()
+        ):
             return
         servers = session.mcp_servers()
         install = getattr(servers, "set_url_sign_in", None)
@@ -1005,7 +1065,11 @@ class AtomACPAgent:
             return
 
         def handler(name: str, url: str) -> None:
-            self._spawn(self._url_sign_in(session, servers, name, url), name="nooa-acp-mcp-sign-in")
+            if self._signs_in_by_form():
+                sign_in = self._form_sign_in(session, servers, name, url)
+            else:
+                sign_in = self._url_sign_in(session, servers, name, url)
+            self._spawn(sign_in, name="nooa-acp-mcp-sign-in")
 
         install(handler)
 
@@ -1050,6 +1114,100 @@ class AtomACPAgent:
             await conn.complete_elicitation(elicitation_id=elicitation_id)
         except Exception:
             logger.warning("elicitation/complete failed in session %s", session.id, exc_info=True)
+        if not servers.finished_by_paste(name):
+            await self._publish_text(session, text)
+
+    async def _form_sign_in(self, session: Session, servers: Any, name: str, url: str) -> None:
+        """Show one sign-in form: the link and a box for the address the browser ended on.
+
+        The form stays open while the sign-in waits. The loopback listener
+        (or a pasted prompt) finishing it first withdraws the form with
+        ``$/cancel_request``. accept with an address finishes the sign-in
+        like a pasted prompt; an empty or wrong address says so and shows the
+        form again (up to ``_SIGN_IN_FORMS`` times, then the sign-in waits
+        with the paste instructions). decline/cancel (or Stop): cancel the
+        sign-in. A failed request: publish the paste instructions.
+        """
+        from nooa_atom.skills.mcp_servers import paste_sign_in_text
+
+        conn = self._require_conn()
+        message, schema = _sign_in_form(name, url)
+        waiter = asyncio.ensure_future(servers.wait_sign_in(name))
+        try:
+            for _ in range(_SIGN_IN_FORMS):
+                request = _withdrawable(
+                    conn,
+                    conn.create_elicitation(
+                        message=message,
+                        mode=ElicitationFormSessionMode(
+                            session_id=session.id, requested_schema=schema
+                        ),
+                    ),
+                )
+                ask = asyncio.ensure_future(self._client_call(session.id, request))
+                try:
+                    await asyncio.wait({ask, waiter}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    if not ask.done():
+                        # The sign-in ended first (or this task was cancelled):
+                        # withdraw the form; a late answer is dropped.
+                        ask.cancel()
+                        await asyncio.gather(ask, return_exceptions=True)
+                if not ask.done() or ask.cancelled() or waiter.done():
+                    await self._publish_sign_in_outcome(session, servers, name, waiter)
+                    return
+                response = ask.result()
+                if response is None:
+                    await self._publish_text(session, paste_sign_in_text(name, url))
+                    return
+                if isinstance(response, dict):
+                    action, content = response.get("action"), response.get("content")
+                else:
+                    action = getattr(response, "action", None)
+                    content = getattr(response, "content", None)
+                if response is _CANCELLED or action != "accept":
+                    # Not when a pasted address finished it while the form was open.
+                    if await servers.cancel_sign_in(name):
+                        await self._publish_text(
+                            session, f"Sign-in to MCP server {name!r} cancelled."
+                        )
+                    return
+                value = content.get(_SIGN_IN_FIELD) if isinstance(content, dict) else None
+                address = value.strip() if isinstance(value, str) else ""
+                if address and servers.pasted_sign_in_name(address) == name:
+                    outcome = await servers.pasted_sign_in(address)
+                    servers.finished_by_paste(name)  # read once: this form reports it
+                    if outcome is not None:
+                        await self._publish_text(session, outcome)
+                        return
+                await asyncio.sleep(0)  # the listener may have finished it meanwhile
+                if waiter.done():
+                    await self._publish_sign_in_outcome(session, servers, name, waiter)
+                    return
+                if address:
+                    note = (
+                        f"That is not the address the sign-in of MCP server {name!r} "
+                        "ended on. Copy the whole address from the browser's address bar "
+                        "after you sign in."
+                    )
+                else:
+                    note = f"The sign-in of MCP server {name!r} has not finished yet."
+                await self._publish_text(session, note)
+            await self._publish_text(session, paste_sign_in_text(name, url))
+            await self._publish_sign_in_outcome(session, servers, name, waiter)
+        finally:
+            if not waiter.done():
+                waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+
+    async def _publish_sign_in_outcome(
+        self, session: Session, servers: Any, name: str, waiter: asyncio.Future[Any]
+    ) -> None:
+        """Publish how a sign-in ended (a pasted prompt already showed its own)."""
+        try:
+            text = await asyncio.shield(waiter)
+        except Exception as exc:
+            text = f"MCP server {name!r} did not connect after the sign-in: {exc}"
         if not servers.finished_by_paste(name):
             await self._publish_text(session, text)
 
