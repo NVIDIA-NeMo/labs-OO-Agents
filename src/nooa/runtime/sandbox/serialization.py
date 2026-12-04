@@ -17,21 +17,21 @@ into a picklable :class:`ResultDTO` and reconstructs a faithful
 
 from __future__ import annotations
 
+import hmac
 import pickle
 from dataclasses import asdict, dataclass, field
 from typing import Any, Protocol
 
-from nooa.agentdoc import TruncatingStringIO
 from nooa.config.truncation_config import DEFAULT_TRUNCATION_CONFIG
-from nooa.errors.formatting import _diagnostic_budget, _hard_bound_text
+from nooa.errors.formatting import _cut_text, _diagnostic_budget, _hard_bound_text
 from nooa.runtime.sandbox.errors import CellSerializationError, SandboxExecutionError
 from nooa.runtime.sandbox.wire import HINT, Codec
 
 _CODEC = Codec()  # encode-only; decoding needs the agent's types (see executor)
 
-# ``TruncatingStringIO`` adds a human-readable envelope around retained
-# head/tail content. Sandbox IPC has a fixed safety ceiling independent of a
-# caller's configured capture budget.
+# A cut keeps its head and tail around ``render_output``'s one-line notice,
+# which adds a few dozen chars. Sandbox IPC has a fixed safety ceiling
+# independent of a caller's configured capture budget.
 _MAX_ERROR_CONTENT = DEFAULT_TRUNCATION_CONFIG.capture.max_error
 _MAX_ERROR_TRANSPORT = _MAX_ERROR_CONTENT + 1_024
 
@@ -71,20 +71,14 @@ def _bounded_error_message(
     _, effective_tail = _diagnostic_budget(content_limit, tail_chars)
     if len(value) <= content_limit:
         return value
-    stream = TruncatingStringIO(limit=content_limit, tail_chars=effective_tail)
-    stream.write(value)
-    return _hard_bound_text(stream.getvalue(), _MAX_ERROR_TRANSPORT)
+    return _hard_bound_text(_cut_text(value, content_limit, effective_tail), _MAX_ERROR_TRANSPORT)
 
 
 def _bounded_diagnostic(value: str, *, max_error: int | None = None) -> str:
     """Enforce the IPC ceiling after the worker formatter applies capture policy."""
     content_limit = effective_error_limit(max_error)
     transport_limit = min(_MAX_ERROR_TRANSPORT, content_limit + 1_024)
-    return _hard_bound_text(
-        value.rstrip(),
-        transport_limit,
-        closing="\n</truncated-output>",
-    )
+    return _hard_bound_text(value.rstrip(), transport_limit)
 
 
 def is_picklable(value: Any) -> bool:
@@ -102,6 +96,13 @@ class ErrorDTO:
     type_name: str
     message: str
     diagnostic: str = ""
+    parent_error_token: str = ""
+
+
+def _parent_error_token(message: str, key: bytes) -> str:
+    """Authenticate a bounded queue-full message using the active cell's secret."""
+    payload = b"AdmissionQueueFullError\0" + message.encode("utf-8", errors="surrogatepass")
+    return hmac.digest(key, payload, "sha256").hex()
 
 
 @dataclass
@@ -165,6 +166,7 @@ def dto_from_wire(data: Any) -> ResultDTO:
             for reason in dto.truncation_reasons
         )
         ok = ok and (dto.error is None or all(isinstance(v, str) for v in vars(dto.error).values()))
+        ok = ok and (dto.error is None or len(dto.error.parent_error_token) <= 64)
         ok = ok and (dto.signal is None or isinstance(dto.signal.result, bytes))
         # Exactly one outcome, as result_to_dto produces.
         ok = ok and (dto.error is not None) + (dto.signal is not None) + dto.has_return <= 1
@@ -229,6 +231,10 @@ def result_to_dto(
         except BaseException:
             diagnostic = f"{error_type}: {message}"
 
+        try:
+            token = getattr(err, "_nooa_parent_error_token", "")
+        except BaseException:
+            token = ""
         dto.error = ErrorDTO(
             type_name=error_type,
             message=_bounded_error_message(
@@ -240,6 +246,7 @@ def result_to_dto(
                 diagnostic,
                 max_error=effective_max_error,
             ),
+            parent_error_token=token if type(token) is str and len(token) == 64 else "",
         )
         return dto
 
@@ -274,12 +281,24 @@ def result_to_dto(
     return dto
 
 
-def _reconstruct_error(err: ErrorDTO) -> Exception:
+def _reconstruct_error(err: ErrorDTO, *, parent_error_key: bytes | None = None) -> Exception:
     """Rebuild an exception and wrap worker diagnostics in a typed boundary."""
     import builtins as _bi
 
-    if err.type_name == "CellSerializationError":
-        original: Exception = CellSerializationError(err.message)
+    original: Exception
+    if (
+        parent_error_key is not None
+        and err.type_name == "AdmissionQueueFullError"
+        and hmac.compare_digest(
+            err.parent_error_token.encode("utf-8", errors="surrogatepass"),
+            _parent_error_token(err.message, parent_error_key).encode("ascii"),
+        )
+    ):
+        from nooa.unifiedllm.admission import AdmissionQueueFullError
+
+        original = AdmissionQueueFullError(err.message)
+    elif err.type_name == "CellSerializationError":
+        original = CellSerializationError(err.message)
     elif err.type_name == "SandboxStateError":
         from nooa.runtime.sandbox.readonly import SandboxStateError
 
@@ -310,18 +329,26 @@ def _reconstruct_error(err: ErrorDTO) -> Exception:
     )
 
 
-def dto_to_result(dto: ResultDTO, *, signal_factory: Any = None, codec: Codec | None = None) -> Any:
+def dto_to_result(
+    dto: ResultDTO,
+    *,
+    signal_factory: Any = None,
+    codec: Codec | None = None,
+    parent_error_key: bytes | None = None,
+) -> Any:
     """Reconstruct a parent-side ``ExecutionResult`` from a :class:`ResultDTO`.
 
     ``signal_factory(payload) -> ExecutionSignal`` rebuilds the ``return_result``
     signal from its payload. ``codec`` decodes the worker's payload bytes and
     carries the agent's declared data types; without it only value types decode.
+    ``parent_error_key`` authenticates queue-full errors issued by the parent
+    during this cell; worker-supplied names or tokens alone confer no authority.
     """
     from nooa.events import _NO_RETURN, ExecutionResult
 
     error: Exception | None = None
     if dto.error is not None:
-        error = _reconstruct_error(dto.error)
+        error = _reconstruct_error(dto.error, parent_error_key=parent_error_key)
 
     codec = codec or _CODEC
     signal = None

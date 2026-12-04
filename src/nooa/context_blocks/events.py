@@ -26,6 +26,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from nooa.agentdoc import spec
 from nooa.context_blocks.roles import Role
 
 _logger = logging.getLogger(__name__)
@@ -78,6 +79,9 @@ class ResultStatus(StrEnum):
 # === Base Event ===
 
 
+# pformat leaves out empty fields (``None``, ``''``, ``[]``...) of every event, as
+# ``__instance_values__`` does for doc() and search: nooa.snapshot reads this.
+@spec(hide_empty=True)
 class EventBase(BaseModel):
     """Durable record with identity, lifecycle, and public searchable fields.
 
@@ -325,14 +329,14 @@ class Metadata(EventBase):
 
     Example::
 
-        class TUISessionStart(Metadata):
+        class HostSessionStart(Metadata):
             model: str = ""
             working_dir: str = ""
-            # event_type auto-derived as "TUISessionStart"
+            # event_type auto-derived as "HostSessionStart"
 
         # Or with explicit event_type:
-        class TUISessionStart(Metadata):
-            event_type: Literal["tui_session_start"] = "tui_session_start"
+        class HostSessionStart(Metadata):
+            event_type: Literal["host_session_start"] = "host_session_start"
             model: str = ""
             working_dir: str = ""
     """

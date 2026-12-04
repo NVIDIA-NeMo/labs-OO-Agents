@@ -189,7 +189,7 @@ async def test_library_directory_can_be_scoped_by_the_host(tmp_path):
 
     SkillWriting puts it on sys.path and imports from it, so a shared one
     leaks agent-authored code between concurrent sessions. The default is
-    unchanged for single-workspace hosts like the TUI.
+    unchanged for single-workspace hosts.
     """
     libs_dir = tmp_path / "scoped" / "libs"
     agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path, libs_dir=libs_dir)
@@ -258,14 +258,16 @@ def test_repository_instructions_are_read_boundedly(tmp_path, monkeypatch):
             assert 0 <= size <= 101
             return self.stream.read(size)
 
-    monkeypatch.setattr(instructions, "_MAX_INSTRUCTION_FILE_CHARS", 100)
+    from nooa_atom.limits import AtomLimits
+
     monkeypatch.setattr(instructions.os, "fdopen", BoundedStream)
 
-    rendered = instructions.render_agent_instructions(tmp_path)
+    config = AtomLimits(instructions_file_chars=100)
+    rendered = instructions.render_agent_instructions(tmp_path, config)
 
     assert reads == [101]
-    assert "[... truncated ...]" in rendered
-    assert len(rendered) <= instructions._MAX_INSTRUCTION_TOTAL_CHARS
+    assert "x" * 100 + "\n[... 900 bytes omitted; full output not kept]" in rendered
+    assert len(rendered) <= config.instructions_total_chars
 
 
 def test_repository_instructions_allow_a_symlinked_workspace(tmp_path):

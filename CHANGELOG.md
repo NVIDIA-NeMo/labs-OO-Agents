@@ -6,6 +6,203 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Media (#597): more ways one attachment could fail every later request are
+  fixed. More provider refusals count as media rejections (image size and
+  dimension limits, a 413 about the attachment, Anthropic's `media_type`
+  error, "Could not process image" also as HTTP 500, OpenAI's
+  `input_audio.format` error, "unsupported MIME type", PDF page limits and
+  invalid, corrupt or password-protected PDFs, and a remote image URL that
+  cannot be downloaded, `litellm.ImageFetchError`). Wording that sounds
+  transient (timeouts, connection resets, "unavailable", "overloaded",
+  "temporarily", "try again later") never counts, and a 5xx counts for a
+  PDF only when it says "PDF". The endpoint retry layer and the media
+  recovery share one predicate; a media-worded 5xx is not retried only when
+  the request really sent that kind of media. Plain 5xx, 429, timeouts and
+  network errors are unchanged. Recovery no longer drops every attachment
+  of a kind on its second try: it tries the newest attachment, then bisects
+  to find the bad one(s), also across kinds (a bad image and a bad PDF). It
+  keeps exclusions only when the final request succeeds, tries them only
+  inside its own requests (a concurrent call on the same client is not
+  affected), never sends the same request twice, and sends at most
+  `min(12, 4 * max_retries)` requests, each without endpoint retries. When
+  no rule matches, a non-transient 400/415/422 on a request with media that
+  is not about tools, parameters, the model or a schema is re-sent once
+  unchanged; only if it fails again does one probe go out without media,
+  and if the probe fails too the original error is raised and nothing
+  changes. `Image.from_url` no longer sends an invented `image/jpeg` type
+  (it guesses from the URL or sends none), and a remote SVG, BMP, TIFF or
+  HEIC URL gets the same note as an inline one. On OpenAI-style audio routes
+  (OpenAI, Azure, OpenAI-compatible chat) audio formats are sent as
+  `mp3`/`wav` (`audio/mpeg`, `audio/x-wav`) and other formats get a note;
+  other routes such as Gemini receive the audio unchanged. `Audio.from_url`
+  clips (a URL is not base64 audio) are replaced by a note on every route.
+  Images of unknown type are recognised from their first bytes; the note
+  for one that is still unknown says it is an image. Images inside
+  Anthropic `tool_result` blocks are filtered and recoverable, an unsendable
+  image in replayed native assistant content falls back to the portable
+  replay, and the image-limit recovery counts only images that are sent.
+  `show()` says at once when an attachment cannot be sent. New harness
+  counters: `media.unsendable_replaced`, `media.recovery_probes` (one per
+  recovery request); `media.rejected_retry` now counts only exclusions that
+  were kept. Counters are totals, not the length of their bounded sample
+  lists. A retried recovery request waits the `RetryConfig` backoff and
+  calls `on_retry`; a reply with `finish_reason="error"` never counts as a
+  successful recovery request; when the budget runs out after a recovery
+  request succeeded, that reply is returned and nothing is excluded.
+- API change: `Image.from_url(url)` without `media_type` now leaves
+  `media_type` as `""` when the URL is not a `data:` URL and has no known
+  image file extension (it used to claim `image/jpeg`). Code that reads
+  `.media_type` must accept `""`. `nooa.decisions` accepts an image without
+  a type only for an `http://` or `https://` URL.
+- nooa-atom's `BenchmarkPolicyGuard` is an `InstrumentationHooks`: every hook it
+  does not use is the protocol's no-op, so composing it with other hooks no
+  longer logs "Hook before_generation failed" (and the like) on each call.
+- `nooa_atom.gym.AtomHarness` takes `mcp_servers={name: {"url", "headers",
+  "transport", "required"}}`: MCP servers NeMo Gym grants a rollout. The
+  harness approves them for that session only (in memory, nothing written to
+  the user's approval store, token file or settings), connects and activates
+  them before the first prompt, so the model sees `self.<name>` and child
+  sessions inherit them. A required server that does not connect fails the
+  solve with `MCPGrantError` (under the benchmark guard: as the cause of the
+  `BenchmarkPolicyViolation`); an optional one logs a warning. Granted servers
+  connect with their headers only, without OAuth.
+- `AtomHarness` trusts its workspace while it runs (`trust_workspace=True` by
+  default, also under a benchmark policy, whose receipt records it and the
+  granted server names under `inputs`; the home folder and
+  filesystem roots are never trusted): the benchmark chose the folder, so the skills and settings it put
+  there load as in a trusted folder. The trust is in memory, scoped to the
+  rollout's context (its agents are built and its session loops run with it;
+  a concurrent session in the same process does not see it), through the new
+  `nooa.workspace_trust.host_trusted(folder)` context manager and
+  `adopt_host_trust`; nothing is written to the user's settings. A grant whose
+  name the workspace already configures is refused, and granted servers never
+  fall back to a cached OAuth token on a 401.
+- nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
+  `render_output`'s line (`[... N bytes omitted; full output not kept] Read
+  the file for the rest.`) instead of `[... truncated ...]`; the line is not
+  counted against `AtomLimits.instructions_file_chars`, only the total.
+- New config fields with today's values as defaults:
+  `TruncationConfig.trace_code_preview_chars` (10,000: each string of a
+  `code_execution` trace span's code preview) and nooa-atom's
+  `AtomLimits.deadline_command_chars` (80: the command quoted in a cell
+  deadline's note). Both are read with `nooa.config.effective(...)`.
+- `TextStream.close(delete=True)` (and `SharedTextStream.close`) deletes the
+  overflow file even when the text is cut, for a stream whose path no reader
+  was given. nooa-atom's `Shell` uses it for a stream a background process
+  still writes after a result that named no file, so no unnamed file takes a
+  slot in the shared 20-file folder.
+- **Breaking:** `TemplateStrategy` takes no `placeholder_chars` argument: a
+  template inserts each placeholder whole (`expand_variables(...,
+  placeholder_chars=None)`). An agent method's docstring is still expanded
+  under `TruncationConfig.placeholder_chars` before the template runs; the
+  built-in strategy templates bound what they insert (Predict's validation
+  errors are cut to `event_format.max_string`).
+- Method-level config overrides belong to the agent whose generated call set
+  them. A child agent read or run inside that call uses its own config instead
+  of inheriting the parent's `@strategy(truncation=...)` or `configs=[...]`
+  overrides; `effective(ConfigType, child)` follows the same rule.
+
+- `truncating_pformat(value, max_chars=N)` captures a non-string value within
+  an `N`-char budget, so its memory and time follow the output, not the
+  input (capture's own work; the time and memory of a value's custom
+  `__repr__`, which this model-facing preview may call, and of a registered
+  shape's accessors are not bounded, only what is kept of their result; see
+  `docs/snapshot-model.md`): the result is a bounded snapshot preview (`list(len=100000,
+  [:27]=[...], [-k:]=[...])`), cut again to `N` chars (head and tail around
+  `[... N chars omitted; full output not kept]`) only if its rendering is
+  still longer. Without `max_chars` it is `pformat`, unchanged.
+- Trace span `input.value` / `output.value` are `nooa.snapshot` previews:
+  `render_trace(capture(value))` JSON (a standalone value is at most 50,000
+  chars, always `application/json`), with `nooa.{input,output}.preview.*` attributes saying
+  what was cut. A call's `{"args", "kwargs"}` and a code execution's
+  `{"stdout", "stderr", "returned_value"}` bound each field on its own (50,000
+  chars and 2,000 nodes each, as each field had its own cap before), so a
+  full stdout or a large positional argument leaves `stderr` and `kwargs`
+  whole. Values are read without running their code, so an unknown type
+  shows as `"<opaque: Type>"` instead of its repr. ACP and CLI activity cards
+  cut output with `render_output`'s line instead of `<truncated-output>`.
+- **Behaviour change:** a docstring placeholder `{expr}` (method docstrings,
+  Task prompts, the class-docstring system prompt) with no conversion and no
+  format spec inserts a non-string value in its bounded snapshot notation
+  (`render_python`, under the agent's `prefill_format` limits, read without
+  running the value's code) instead of `str(value)`. A string, number, `None`,
+  bool, or small list, tuple or dict reads as before, but
+  `{self.workdir}` with `Path("/w/r")` now gives `PosixPath('/w/r')` (was
+  `/w/r`), a `Decimal("1.50")` gives `Decimal('1.50')` (was `1.50`), a
+  `date(2026, 11, 30)` gives `datetime.date(2026, 11, 30)` (was `2026-11-30`),
+  an exception gives `ValueError('bad')` (was `bad`), and a 40-item list is
+  elided (`list(len=40, [:13]=[...], [-12:]=[...])`). To keep the `str()` text,
+  write `{expr!s}` or `{str(expr)}` (`/w/r`, `1.50`, `2026-11-30`, `bad`);
+  `{expr!r}` gives `repr()`, and a format spec (`{self.price:.1f}` gives `1.5`) is
+  applied as before. Every placeholder's text is then cut to
+  `TruncationConfig.placeholder_chars` (50,000; `None`: whole). See
+  `nooa.runtime.placeholders`.
+- `nooa.agentdoc.TruncatingStringIO` and `FileBackedTruncatingStringIO` (and
+  their `nooa.runtime` re-exports) are removed: use `nooa.snapshot.TextStream`
+  and `render_output`. `LineSplitter` and `bounded_lines` move from
+  `nooa.agentdoc` to `nooa_atom.agent.lines`.
+
+- The output the model reads goes through `nooa.snapshot` (limits unchanged;
+  only the cut markers change, to `render_output`'s one line): `Shell`
+  results (`[... N bytes omitted; full output: PATH]`), `ShellProgress`
+  merges (`[... N bytes omitted; full output not kept]` instead of
+  `[... progress omitted ...]`), cell stdout/stderr
+  (a `nooa.snapshot.SharedTextStream` per stream: `[... N chars omitted; ...]`
+  instead of the `<truncated-output>` envelope; Atom writes them to the
+  session's folder), job output tails and the core bash tool. Prefill string
+  cuts render through `render_python` (same text). Cell errors (and the
+  sandbox's error messages), pyp's stderr and `truncating_pformat(max_chars=)`
+  keep their head and tail around `[... N chars omitted; full output not
+  kept]` instead of `<truncated-output>`; past the sandbox's transport ceiling an
+  error keeps its head before that line instead of ending in `...<truncated>`.
+  A job line longer than 8,000 characters (run progress, `tail`, the done
+  update's tail) is its head, then `[... N chars omitted; full output not
+  kept]` on its own line, instead of `[... N chars of this line omitted]`;
+  a job's done-update tail is the last 20,000 characters of that line-framed
+  output.
+- Two `Shell` result changes besides the markers: (a) the first 256 KiB and
+  last 768 KiB of a stream are kept in memory whatever `max_output` is, so
+  with a small `max_output` (say 1,000) an output up to 1 MiB comes back
+  whole, and a longer one keeps its head and tail (before, the head came from
+  the `max_output`-byte file: a 900,000-byte output came back as 787,582
+  bytes); (b) the cut is UTF-8-safe: the head ends on a code point boundary,
+  so no replacement character appears there (the omitted count then includes
+  the trimmed bytes: 151,425 instead of 151,424 bytes for 400,000 `漢`).
+- Output files are bounded per agent and live in a new standalone package,
+  `nooa.overflow` (`OverflowDir`, `OverflowWriter`; see `docs/overflow.md`): in
+  an Atom session one `OverflowDir` (20 files of up to 64 MiB, newest kept)
+  holds every output file of that agent: its `Shell`s' direct runs, the
+  commands inside its launched jobs and its cell output, each file capped at
+  its `Shell`'s `max_output`. Its files last until the session closes (closing
+  a `Shell` or pruning a job no longer removes them); an evicted path raises
+  `FileNotFoundError`. A `Shell` used outside an agent keeps one private
+  folder for its direct runs and its launched commands, removed when the
+  `Shell` closes (before, every command in a job had its own folder, so the
+  20-file cap never bound). Files are never deleted by garbage collection: a
+  `Shell` dropped unclosed keeps its files until interpreter exit.
+
+- `import nooa` no longer redirects faulthandler: when the host already enabled
+  it (e.g. to a log file), `install_debug_handler()` leaves it alone, so a
+  crash dump still goes to the host's file.
+- Text skills (`TextSkill(path=...)`) now have a `files: list[SkillFile]`
+  manifest and a skill-local `ShellTools` that starts in the skill root. The
+  `read_file()` / `run_script()` helpers are removed; use `skill.shell.read()` /
+  `skill.shell.run()` instead. Unlike `read_file()`, the shell does not restrict
+  paths to the skill directory, and it keeps its state between calls,
+  including `cd`. Its `detach()` is now async and closes the shell, so a text
+  skill you construct yourself needs `await skill.detach()`, and
+  `SkillRegistry.register()` refuses an instance that is still attached to
+  another agent.
+- `ExecutionResult.model_dump(mode="json")` no longer raises: a result without
+  a return value dumps `returned_value` as `None`, a return value JSON cannot
+  encode (such as a user class instance) dumps as a bounded `pformat` string,
+  as `PythonOutput.value` does, and `error` dumps as `"Type: message"`.
+  Python-mode `model_dump()` is unchanged.
+- A `BashSession` dropped without `close()` now reliably ends its bash when it
+  is garbage collected or the interpreter exits, honouring
+  `keep_background_on_close` (now also a settable property). One internal
+  owner holds the process across restarts, so a cancelled `close()` no longer
+  leaks it.
 - The NeMo Relay middleware works with nemo-relay 0.9: the `nemo-relay` extra
   requires `>=0.9.3,<0.10` (was `>=0.6,<0.7`). Code cells run through Relay
   again (0.9 failed every one), with the model's `tool_call_id`.
@@ -59,6 +256,54 @@ to follow semantic versioning.
   codec on such a machine is now decoded as UTF-8. Ruff rule `PLW1514`
   (unspecified-encoding) is on, so new text I/O must name its encoding.
 
+- Workspace trust (#231). NOOA Atom (`nooa atom`) and the `nooa-acp` coding
+  agent load no skills from a folder you have not trusted: nothing in its
+  `.nooa/skills`, `.agents/skills`, `.cursor/skills`, `.claude/skills` and
+  `.claude/commands` loads (code skills, `SKILL.md` text skills and their
+  slash commands), skill directories and `active_skills` named by the folder's
+  own `.nooa/settings.yaml` are ignored, and (Atom) the
+  folder's `llm_config.yaml` is not used. `AGENTS.md` still loads, and skills
+  the agent writes in the session still work. The agent sees nothing about
+  trust; you get one message at session start ("This folder isn't trusted, so
+  its skills are off. Type /trust to allow."). Your own skills
+  (`~/.agents/skills`, `~/.claude/skills`, `~/.claude/commands`, absolute
+  user-level `additional_skills_dirs`) load in every folder. Trust a folder
+  with `/trust`, by answering the question Atom asks at the first prompt, or
+  by listing it under `trusted_folders` in your user `settings.yaml` (or in a
+  `NEMO_OO_SETTINGS` file, for CI); a trusted folder trusts its subfolders.
+  The home folder and filesystem roots cannot be trusted with `/trust`.
+  **Existing users must trust their folders once.** `nooa acp` and `nooa atom`
+  load `secrets.yaml` themselves and skip its project layer when the launch
+  directory is not trusted. New core API: `nooa.workspace_trust`
+  (`is_trusted`, `trust`, `can_trust`, `is_inside`, `untrusted_notice`);
+  `SkillWriting(load_existing=False)`; `SkillRegistry.discover_libs(names=...)`;
+  `include_project` on `layered_paths`, `load_layered_yaml`,
+  `llm_config_chain` and `load_secrets_into_env`. Plain agents and the
+  registry used directly are not affected. See `docs/workspace-trust.md`.
+- Leftovers of the native TUI (`nooa tui` / `nooa term`, removed earlier) are
+  deleted, with no deprecation period:
+  - `nooa.tools.web_publisher` (`WebPublisher`, `RichOutput`) and the
+    `nemo.web` skill entry point are removed.
+  - `nooa.runtime.debug_handler.get_activity` and `attach_activity_tracking`
+    are removed.
+  - `Channel.set_on_get()` and `Channel.pop_last()` are removed; pass
+    `on_get=` when the channel is created (`QueueManager.queue(name, on_get=...)`).
+  - The `tui:` section of `settings.yaml` is no longer read by any host. For
+    NOOA Atom, move its keys to `atom:`: `tui.default_model`,
+    `tui.mcp_servers`, `tui.active_skills`, `tui.additional_skills_dirs` and
+    the other behaviour settings. For nooa-acp, only
+    `additional_skills_dirs` has a `coding:` equivalent; configure MCP servers
+    in the ACP client, and `default_model` and `active_skills` do not apply.
+    Edit `settings.yaml` directly to move the keys.
+  - `.nooa/config.toml` (`[tui].libs_dirs`) is no longer read; use
+    `additional_skills_dirs` in `.nooa/settings.yaml`.
+  - Sessions written by the old TUI are no longer listed or resumable:
+    `TUISessionStart`, `TUISessionRename`, `TUIUserInput` and
+    `TUIAgentMessage` rows are not read, stored `TuiSessionResumed` /
+    `TuiSessionCleared` rows load as generic events, and the `TUIAgent` /
+    `ExperimentalTUIAgent` agent specs no longer resolve.
+  - `nooa config show` summarizes the `atom`, `coding` and `agent` sections
+    (it named `tui` before).
 - Dependency security update. LiteLLM is now locked at 1.100.5
   (CVE-2026-114612); the `litellm` requirement starts at 1.100.4 and excludes
   the unfixed 1.101-1.103 releases. LiteLLM now requires boto3. Chat
