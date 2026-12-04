@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 from acp import PROTOCOL_VERSION
+from nooa_atom.acp import terminal_auth
 from nooa_atom.acp.framing import FRAME_LIMIT, Frame, encode, read_frame
 from nooa_atom.acp.router import INIT_REQUEST_ID, Router, WorkerProcess
 from nooa_atom.acp.server import initialize_response
@@ -288,7 +289,7 @@ async def test_initialize_offers_terminal_auth_to_clients_that_run_it(harness):
             "name": "Connect a model",
             "description": "Set up a model provider in a terminal",
             "type": "terminal",
-            "args": ["--connect"],
+            "args": ["--connect", "--connect-attempt", terminal_auth.attempt_id()],
         }
     ]
     assert harness.spawned == []

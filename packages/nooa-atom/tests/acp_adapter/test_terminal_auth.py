@@ -38,7 +38,7 @@ METHOD = {
     "name": "Connect a model",
     "description": "Set up a model provider in a terminal",
     "type": "terminal",
-    "args": ["--connect"],
+    "args": ["--connect", "--connect-attempt", terminal_auth.attempt_id()],
 }
 
 
@@ -199,7 +199,7 @@ def test_connect_binds_the_save_to_the_newest_request(wizard, no_server, user_di
     terminal_auth.record_request(session_id="older", workspace="/w", now=time.time() - 60)
     terminal_auth.record_request(session_id="newer", workspace="/w")
     terminal_auth.record_request(session_id="stale", workspace="/w", now=time.time() - 3600)
-    assert _connect().exit_code == 0
+    assert _connect(terminal_auth.ATTEMPT_ARG, terminal_auth.attempt_id()).exit_code == 0
     assert _results(user_dir) == [f"result-{session_key('newer')}.json"]
     # The claimed and the stale requests are gone; the other one waits for its own run.
     requests = sorted((user_dir / terminal_auth.HANDOFF_DIR).glob("request-*"))
@@ -231,6 +231,57 @@ def test_claim_request_reserves_the_key_so_a_second_claim_gets_none(no_server, u
     terminal_auth.record_request(session_id="only", workspace="/w")
     assert terminal_auth.claim_request() == session_key("only")
     assert terminal_auth.claim_request() == ANY
+
+
+def _record_for(attempt, session_id, monkeypatch, **kwargs):
+    """A request written by the agent process ``attempt`` (another window's agent)."""
+    monkeypatch.setattr(terminal_auth, "_ATTEMPT", attempt)
+    terminal_auth.record_request(session_id=session_id, workspace="/w", **kwargs)
+
+
+def test_the_terminal_command_carries_this_agent_processs_id():
+    method = terminal_auth.connect_auth_method()
+    assert method.args == [
+        terminal_auth.CONNECT_ARG,
+        terminal_auth.ATTEMPT_ARG,
+        terminal_auth.attempt_id(),
+    ]
+
+
+def test_a_window_claims_its_own_request_not_a_newer_one_of_another_window(
+    no_server, user_dir, monkeypatch
+):
+    # Window A asks first, window B a moment later, then A's terminal starts.
+    _record_for("window-a", "a", monkeypatch, now=time.time() - 30)
+    _record_for("window-b", "b", monkeypatch)
+    assert terminal_auth.claim_request("window-a") == session_key("a")
+    assert terminal_auth.claim_request("window-b") == session_key("b")
+
+
+def test_the_wizard_binds_the_save_to_the_window_that_ran_it(
+    wizard, no_server, user_dir, monkeypatch
+):
+    _record_for("window-a", "a", monkeypatch, now=time.time() - 30)
+    _record_for("window-b", "b", monkeypatch)
+    assert _connect(terminal_auth.ATTEMPT_ARG, "window-a").exit_code == 0
+    assert _results(user_dir) == [f"result-{session_key('a')}.json"]
+
+
+@pytest.mark.parametrize("attempt", [None, "a-command-from-before-a-restart"])
+def test_an_unmatched_run_never_takes_one_of_several_windows_requests(
+    no_server, user_dir, monkeypatch, attempt
+):
+    _record_for("window-a", "a", monkeypatch, now=time.time() - 30)
+    _record_for("window-b", "b", monkeypatch)
+    assert terminal_auth.claim_request(attempt) == ANY
+    assert len(list((user_dir / terminal_auth.HANDOFF_DIR).glob("request-*.json"))) == 2
+
+
+def test_an_unmatched_run_takes_the_only_pending_request(no_server, user_dir, monkeypatch):
+    # A client that kept the command of an earlier agent process still works
+    # when only one window is waiting.
+    _record_for("window-a", "a", monkeypatch)
+    assert terminal_auth.claim_request("an-older-process") == session_key("a")
 
 
 def test_connect_exits_0_when_only_the_note_cannot_be_written(

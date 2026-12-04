@@ -16,8 +16,9 @@ files in ``acp_connect/`` in the user's NOOA directory:
   session asked (``/connect`` or a prompt without a model), or, for a
   ``session/new`` without any model, which workspace.
 - A *result*, written by ``nooa atom --connect`` (:func:`run_terminal_connect`)
-  after a save. The wizard claims the newest fresh request and binds its
-  result to that session (or workspace), so another window cannot take it.
+  after a save. The terminal command carries the asking agent process's id
+  (``--connect-attempt``); the wizard claims that process's request and binds
+  its result to that session (or workspace), so another window cannot take it.
 
 The session that asked picks its result up when it is loaded again (the
 model is switched before queued work starts; the result is kept, marked
@@ -34,6 +35,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import time
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -43,11 +45,30 @@ from acp.schema import ClientCapabilities, TerminalAuthMethod
 
 CONNECT_METHOD_ID = "nooa-connect"
 CONNECT_ARG = "--connect"
+ATTEMPT_ARG = "--connect-attempt"
 HANDOFF_DIR = "acp_connect"
 RESULT_MAX_AGE = 15 * 60
 """Seconds a request or a saved result stays valid."""
 ANY = "any"
 """The key of a result saved when no request was pending (``nooa atom --connect`` run by hand)."""
+ATTEMPT_ENV = "NOOA_ATOM_CONNECT_ATTEMPT"
+"""Holds this agent's id so the router's worker processes (which inherit it) share it."""
+_ATTEMPT: str | None = None
+
+
+def attempt_id() -> str:
+    """This agent's id, in its requests and in the terminal command it offers.
+
+    Each client window talks to its own agent (the router and its workers),
+    so the wizard a window runs claims only that window's requests, never
+    another window's newer one. The router makes the id and puts it in its
+    environment before any worker starts; workers read it from there.
+    """
+    global _ATTEMPT
+    if _ATTEMPT is None:
+        _ATTEMPT = os.environ.get(ATTEMPT_ENV) or secrets.token_hex(8)
+        os.environ[ATTEMPT_ENV] = _ATTEMPT
+    return _ATTEMPT
 
 
 def connect_auth_method() -> TerminalAuthMethod:
@@ -57,7 +78,7 @@ def connect_auth_method() -> TerminalAuthMethod:
         id=CONNECT_METHOD_ID,
         name="Connect a model",
         description="Set up a model provider in a terminal",
-        args=[CONNECT_ARG],
+        args=[CONNECT_ARG, ATTEMPT_ARG, attempt_id()],
     )
 
 
@@ -165,13 +186,21 @@ def record_request(
             "key": key,
             "session_id": session_id,
             "workspace": str(workspace),
+            "attempt": attempt_id(),
             "requested_at": time.time() if now is None else now,
         },
     )
 
 
-def claim_request(*, now: float | None = None) -> str:
-    """Take the newest fresh request and return its key (``ANY`` without one); drop stale ones.
+def claim_request(attempt: str | None = None, *, now: float | None = None) -> str:
+    """Take the request of the agent process ``attempt`` and return its key; drop stale ones.
+
+    The terminal command a client runs carries the id of the agent process
+    that asked (``--connect-attempt``), so the wizard claims that process's
+    newest fresh request. Without a match (no id, or a client that reuses an
+    older command) it takes a request only when exactly one is pending: with
+    several it cannot tell which window it runs for and returns ``ANY``, so
+    no window is handed another window's choice.
 
     Reserves the file with ``os.replace`` before returning its key, the way
     :func:`consume_result` reserves a result, so two terminal processes can
@@ -182,6 +211,7 @@ def claim_request(*, now: float | None = None) -> str:
     except OSError:
         return ANY
     candidates: list[tuple[float, str, Path]] = []
+    matching: list[tuple[float, str, Path]] = []
     for path in paths:
         data = _read(path)
         stamp = data.get("requested_at") if data else None
@@ -190,8 +220,15 @@ def claim_request(*, now: float | None = None) -> str:
             path.unlink(missing_ok=True)
             continue
         candidates.append((stamp, key, path))
-    candidates.sort(key=lambda candidate: candidate[0], reverse=True)
-    for _, key, path in candidates:
+        if attempt and data.get("attempt") == attempt:
+            matching.append((stamp, key, path))
+    if matching:
+        chosen = sorted(matching, key=lambda candidate: candidate[0], reverse=True)
+    elif len(candidates) == 1:
+        chosen = candidates
+    else:
+        return ANY
+    for _, key, path in chosen:
         claimed = path.with_name(f".{path.name}.claimed.{os.getpid()}.{time.monotonic_ns()}")
         try:
             os.replace(path, claimed)
@@ -336,18 +373,19 @@ def _saved_entry(alias: str, path: Path) -> SavedEntry:
     return SavedEntry(str(entry.get("model_name") or ""), str(server), entry_fingerprint(entry))
 
 
-def run_terminal_connect() -> int:
+def run_terminal_connect(attempt: str | None = None) -> int:
     """Run ``nooa connect`` (its defaults, no arguments) here; 0 only when it saved an entry.
 
     The ``nooa connect`` command itself runs (with no arguments) and returns
     what the wizard saved, so its option-to-wizard mapping and defaults
-    cannot drift. Errors and Ctrl-C propagate (click turns them into a
-    non-zero exit).
+    cannot drift. ``attempt`` is the id from ``--connect-attempt``: the
+    request of that agent process is the one the save is for. Errors and
+    Ctrl-C propagate (click turns them into a non-zero exit).
     """
     import click
     from nooa_cli.commands import connect as connect_command
 
-    key = claim_request()
+    key = claim_request(attempt)
     discard_result(key)  # an older save for the same session must not count
     saved = connect_command.command.main(args=[], prog_name="nooa connect", standalone_mode=False)
     if not saved:
@@ -371,9 +409,12 @@ def run_terminal_connect() -> int:
 
 __all__ = [
     "ANY",
+    "ATTEMPT_ARG",
+    "ATTEMPT_ENV",
     "CONNECT_ARG",
     "CONNECT_METHOD_ID",
     "RESULT_MAX_AGE",
+    "attempt_id",
     "claim_request",
     "connect_auth_method",
     "consume_result",

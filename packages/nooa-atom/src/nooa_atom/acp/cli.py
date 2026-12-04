@@ -172,6 +172,7 @@ def _resolve_agent_spec(_ctx: click.Context, _param: click.Parameter, value: str
         "when a model was saved. ACP clients run this for terminal authentication."
     ),
 )
+@click.option("--connect-attempt", "connect_attempt", default=None, hidden=True)
 @click.option("--worker-fd", type=int, default=None, hidden=True)
 @click.option("--id-base", type=int, default=None, hidden=True)
 @click.pass_context
@@ -188,6 +189,7 @@ def command(
     allowed_origins: tuple[str, ...],
     no_auth: bool,
     connect: bool,
+    connect_attempt: str | None,
     worker_fd: int | None,
     id_base: int | None,
 ) -> None:
@@ -209,7 +211,7 @@ def command(
         # Before reserve_stdio_for_acp: the wizard needs the real terminal.
         from nooa_atom.acp.terminal_auth import run_terminal_connect
 
-        ctx.exit(run_terminal_connect())
+        ctx.exit(run_terminal_connect(connect_attempt))
     reserve_stdio_for_acp()
     from nooa.secrets import load_secrets_into_env
 
