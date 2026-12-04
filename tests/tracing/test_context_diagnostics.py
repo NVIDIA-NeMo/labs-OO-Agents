@@ -172,6 +172,28 @@ def test_compaction_is_observed_before_summary_subscriber_reads(traced):
     assert rows[0]["later_original_read_operations"] == 1
 
 
+def test_diagnostic_compactions_preserve_nested_call_provenance(traced, notification_seed):
+    """Keep the redesigned runtime's provenance through observed summary operations."""
+    exporter = traced()
+    agent = notification_seed()
+    for tag, call_id in zip(("1", "2", "3"), ("B", "A", "C"), strict=True):
+        assert agent.event_manager.update(tag, call_id=call_id)
+    with context_diagnostics():
+        first = agent.events.collapse("1", "2", "first summary")
+        assert agent.events.get(first).source_call_ids == ["A", "B"]
+        assert agent.events.collapse("1", "2", "rewritten summary") == first
+        final = agent.events.collapse(first, "3", "nested summary")
+        summary = agent.events.get(final)
+        related = agent.events.query(related_call_ids={"A"})
+    assert summary.source_call_ids == ["A", "B", "C"]
+    assert {event.tag for event in related} == {"2", first, final}
+    capture = _capture(exporter)
+    assert capture["metadata_complete"] and capture["references_complete"]
+    compactions = [row for row in capture["operations"] if row["operation"] == "collapse"]
+    assert [row["action"] for row in compactions] == ["create", "rewrite", "create"]
+    assert compactions[-1]["summary_id"] == summary.id
+
+
 def test_nested_summary_graph_and_repeated_returns_are_archive_local(traced):
     """Overlapping numeric tags on two agents never conflate their archives."""
     exporter = traced()

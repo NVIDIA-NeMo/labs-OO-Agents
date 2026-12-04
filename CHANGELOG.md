@@ -6,6 +6,89 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Breaking: context views decide what the model sees. A `ContextView` yields
+  the `Block`s, events and `CacheBoundary` of one request; a method or call
+  selects one with `context_view=`, otherwise the strategy's default
+  (`CodeActView`, `PredictView`, `DecisionContextView`) applies. See
+  `docs/context.md`.
+  - Views own their blocks (system prompt, `self`, events API, state, strategy
+    instructions). `self.context` only adds blocks: a `None` value suppresses
+    user, skill and decorator/scoped blocks, never a view's own; `None` on a
+    view's own block warns.
+    `remove_protected()`, `set_static_protected()`, `set_dynamic_protected()`,
+    `ProtectedBlockError` and `DynamicNotResolvedError` are removed.
+  - View options are constructor arguments, such as `CodeActView(state=False)`;
+    anything else, including a custom system prompt, is a custom view.
+    `Agent._resolve_system_prompt()` and `_events_api_prompt()` are removed.
+  - `EventQuery`, agent `event_query=`, `ScopedContext(events=...)` and manager
+    query overrides are removed: event selection is view code
+    (`history()`), and `self.events.query()` remains for inspection.
+  - Caching is explicit: a view places at most one `CacheBoundary`, and without
+    one NOOA adds no `cache_control` marker. `CachedBlockFormatter` is removed
+    and `cache_control_injection_points` raises `ValueError`.
+  - The renderer no longer evicts: `render_context()` takes no context limit,
+    and `BlockMetadata.truncated` is renamed `evicted` (the view marks it).
+  - A new bare decorator or scoped value is rendered in the volatile suffix;
+    use `Context(..., prefix=True)` to place it in the cached prefix.
+  - `Skill.context_block` is `(key, Context(...))`, evaluated with `self`
+    bound to the skill; the `(key, "expression")` form raises `TypeError`.
+  - A skill that a `SkillRegistry` registers or loads stays hidden, from
+    `doc(self)` and from context, until it is activated.
+  - Errors that escape a view's `assemble()` raise `ContextAssemblyError`
+    and are not retried. `RequestRecovery.before_request()` is replaced by
+    `before_send()`, called after the messages are built.
+- Events carry a typed `call_id` (it was `metadata["call_id"]`), and a
+  `Summary` requires `source_call_ids`. Stored sessions are not migrated:
+  older events keep their call id only in `metadata`, and older summaries
+  load with empty `source_call_ids`, so views that filter by call leave them out.
+- Media (#597): more ways one attachment could fail every later request are
+  fixed. More provider refusals count as media rejections (image size and
+  dimension limits, a 413 about the attachment, Anthropic's `media_type`
+  error, "Could not process image" also as HTTP 500, OpenAI's
+  `input_audio.format` error, "unsupported MIME type", PDF page limits and
+  invalid, corrupt or password-protected PDFs, and a remote image URL that
+  cannot be downloaded, `litellm.ImageFetchError`). Wording that sounds
+  transient (timeouts, connection resets, "unavailable", "overloaded",
+  "temporarily", "try again later") never counts, and a 5xx counts for a
+  PDF only when it says "PDF". The endpoint retry layer and the media
+  recovery share one predicate; a media-worded 5xx is not retried only when
+  the request really sent that kind of media. Plain 5xx, 429, timeouts and
+  network errors are unchanged. Recovery no longer drops every attachment
+  of a kind on its second try: it tries the newest attachment, then bisects
+  to find the bad one(s), also across kinds (a bad image and a bad PDF). It
+  keeps exclusions only when the final request succeeds, tries them only
+  inside its own requests (a concurrent call on the same client is not
+  affected), never sends the same request twice, and sends at most
+  `min(12, 4 * max_retries)` requests, each without endpoint retries. When
+  no rule matches, a non-transient 400/415/422 on a request with media that
+  is not about tools, parameters, the model or a schema is re-sent once
+  unchanged; only if it fails again does one probe go out without media,
+  and if the probe fails too the original error is raised and nothing
+  changes. `Image.from_url` no longer sends an invented `image/jpeg` type
+  (it guesses from the URL or sends none), and a remote SVG, BMP, TIFF or
+  HEIC URL gets the same note as an inline one. On OpenAI-style audio routes
+  (OpenAI, Azure, OpenAI-compatible chat) audio formats are sent as
+  `mp3`/`wav` (`audio/mpeg`, `audio/x-wav`) and other formats get a note;
+  other routes such as Gemini receive the audio unchanged. `Audio.from_url`
+  clips (a URL is not base64 audio) are replaced by a note on every route.
+  Images of unknown type are recognised from their first bytes; the note
+  for one that is still unknown says it is an image. Images inside
+  Anthropic `tool_result` blocks are filtered and recoverable, an unsendable
+  image in replayed native assistant content falls back to the portable
+  replay, and the image-limit recovery counts only images that are sent.
+  `show()` says at once when an attachment cannot be sent. New harness
+  counters: `media.unsendable_replaced`, `media.recovery_probes` (one per
+  recovery request); `media.rejected_retry` now counts only exclusions that
+  were kept. Counters are totals, not the length of their bounded sample
+  lists. A retried recovery request waits the `RetryConfig` backoff and
+  calls `on_retry`; a reply with `finish_reason="error"` never counts as a
+  successful recovery request; when the budget runs out after a recovery
+  request succeeded, that reply is returned and nothing is excluded.
+- API change: `Image.from_url(url)` without `media_type` now leaves
+  `media_type` as `""` when the URL is not a `data:` URL and has no known
+  image file extension (it used to claim `image/jpeg`). Code that reads
+  `.media_type` must accept `""`. `nooa.decisions` accepts an image without
+  a type only for an `http://` or `https://` URL.
 - nooa-atom's `BenchmarkPolicyGuard` is an `InstrumentationHooks`: every hook it
   does not use is the protocol's no-op, so composing it with other hooks no
   longer logs "Hook before_generation failed" (and the like) on each call.
@@ -88,7 +171,7 @@ to follow semantic versioning.
   `{expr!r}` gives `repr()`, and a format spec (`{self.price:.1f}` gives `1.5`) is
   applied as before. Every placeholder's text is then cut to
   `TruncationConfig.placeholder_chars` (50,000; `None`: whole). See
-  `nooa.runtime.placeholders`.
+  `nooa.placeholders`.
 - `nooa.agentdoc.TruncatingStringIO` and `FileBackedTruncatingStringIO` (and
   their `nooa.runtime` re-exports) are removed: use `nooa.snapshot.TextStream`
   and `render_output`. `LineSplitter` and `bounded_lines` move from
@@ -171,14 +254,16 @@ to follow semantic versioning.
   (exactly every 5 when nothing is archived) instead of being regenerated on
   every request. `RenderConfig(live_context=...)` takes one of
   three policy classes: `AppendedLiveContext(every_n_turns=5)` (`kind: append`,
-  default: right before a due request the runtime records the live context as
+  default: right before a due request the default context view records the live context as
   a `LiveContextSnapshot` event, a prefaced `<context>` envelope that stays in
   the history, so requests are append-only and prefix-stable; a snapshot is due
   when no snapshot is visible or five or more responses follow the last one,
   and is skipped only when no live block changed), `DynamicLiveContext()` (`kind: dynamic`, the
   previous trailing message on every request) or `NoLiveContext()` (`kind:
-  off`, static prefix and history only). `RenderConfig` is the only place the
-  policy lives: a policy object, its dict form or a bare kind name, and
+  off`, static prefix and history only). The default context views apply the
+  policy: `CodeActView(live_context=...)` sets it for one view, otherwise the
+  agent's `RenderConfig(live_context=...)` applies, as a policy object, its
+  dict form or a bare kind name, and
   `Agent(render_config=...)` also accepts the mapping form
   (`{"live_context": "off"}`); Atom reads the `render_config` key under `atom` in
   `settings.yaml` (overridden by `SessionOptions.render_config`, which
@@ -187,10 +272,8 @@ to follow semantic versioning.
   Gym sets
   `init_kwargs.render_config.live_context.kind=off`. In `off` and
   `append` the cache boundary follows the last event. The `dynamic_context` stamp on
-  responses is unchanged (observability only). `RenderConfig(live_context=...)`
-  configures its formatter and refuses an explicit `block_formatter` alongside;
-  `render_config.live_context` reads the formatter's policy back. Without static blocks, fixed text
-  stays in the system message while expression-backed blocks follow the policy.
+  responses is unchanged (observability only). The live blocks are the blocks
+  the view places outside the cached prefix.
 - Dependency security update. Pydantic is now locked at 2.14.3 with
   pydantic-core 2.50.4, and the `pydantic` requirement starts at 2.14.2, the
   first release that fixes CVE-2026-133276, CVE-2026-133421 and

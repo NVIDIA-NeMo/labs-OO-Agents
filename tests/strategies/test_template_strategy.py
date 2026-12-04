@@ -131,10 +131,10 @@ class TestTemplateStrategy:
         strategy = TemplateStrategy()
         assert strategy.requires_lock is False
 
-    def test_block_overrides_is_empty(self):
-        """TemplateStrategy should have empty block overrides (no LLM prompting)."""
+    async def test_default_view_has_no_instructions(self):
+        """TemplateStrategy does not add model instructions."""
         strategy = TemplateStrategy()
-        assert strategy.get_block_overrides() == {}
+        assert await strategy.default_context_view.instruction_blocks(None, None) == {}
 
     def test_takes_no_placeholder_chars(self):
         """A template cuts nothing: there is no per-placeholder limit to set."""
