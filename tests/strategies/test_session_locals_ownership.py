@@ -207,6 +207,23 @@ async def test_names_a_helper_binds_via_global_join_the_inventory():
 
 
 @pytest.mark.asyncio
+async def test_the_inventory_shows_a_helpers_docstring_summary():
+    """``python_cell_state()`` lets the model find its helpers by what they do."""
+    shared = _shared()
+    long = "x" * 300
+    code = (
+        'def total(rows):\n    """Return the sum of the rows."""\n    return sum(rows)\n'
+        f'def wordy():\n    """{long}"""\n'
+        "plain = 3\nreturn_result(x)"
+    )
+    assert await _codeact_agent([lambda: code], namespace=shared).go(x=1) == 1
+    names = shared.inventory()["names"]
+    assert names["total"] == "function: Return the sum of the rows."
+    assert names["plain"] == "int"
+    assert len(names["wordy"]) <= len("function: ") + 100
+
+
+@pytest.mark.asyncio
 async def test_a_write_without_binding_syntax_writes_back():
     """A namespace write no cell spells out (``globals()[...]``, exec) is still a change.
 

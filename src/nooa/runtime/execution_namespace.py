@@ -529,6 +529,25 @@ def write_back_session_locals(call: Any) -> None:
     call.namespace_before = {}
 
 
+def helper_summary(value: Any, *, max_chars: int = 100) -> str:
+    """The first docstring line of a ``def`` or ``class`` bound in a cell, else ``""``.
+
+    Reads the docstring straight from the function or the class's own
+    ``__dict__`` (no ``getattr`` on arbitrary objects, so no properties or
+    ``__getattr__`` run), and cuts it to ``max_chars``.
+    """
+    if isinstance(value, types.FunctionType):
+        doc = value.__doc__
+    elif isinstance(value, type):
+        doc = type.__getattribute__(value, "__dict__").get("__doc__")
+    else:
+        return ""
+    if not isinstance(doc, str):
+        return ""
+    line = next((part.strip() for part in doc.strip().splitlines() if part.strip()), "")
+    return line if len(line) <= max_chars else line[: max_chars - 1] + "…"
+
+
 class ExecutionNamespace:
     """Experimental per-owner namespace. Values are never snapshot state.
 
@@ -766,7 +785,11 @@ class ExecutionNamespace:
         return changed
 
     def inventory(self) -> dict[str, Any]:
-        """Bounded names/types only, newest binding first; no repr, deep walks or callbacks."""
+        """Bounded names/types, newest binding first; no repr, deep walks or callbacks.
+
+        A ``def`` or ``class`` with a docstring shows as ``"function: <first
+        docstring line>"`` so the model can find its own helpers again.
+        """
         bound_in = self._bound_in
         names = sorted(
             (name for name in self.user_names if name in self.globals),
@@ -776,7 +799,11 @@ class ExecutionNamespace:
         budget = 1800  # leaves room for dict punctuation and omitted count (<2 KB)
         for index, name in enumerate(names[:20]):
             label = name if len(name) <= 80 else name[:70] + f"…#{index}"
-            kind = type.__getattribute__(type(self.globals[name]), "__name__")[:80]
+            value = self.globals[name]
+            kind = type.__getattribute__(type(value), "__name__")[:80]
+            summary = helper_summary(value)
+            if summary:
+                kind = f"{kind}: {summary}"
             cost = len(label) + len(kind) + 8
             if cost > budget:
                 break

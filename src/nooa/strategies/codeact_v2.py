@@ -4,11 +4,12 @@
 
 import inspect
 from html import escape
-from types import ModuleType
+from types import FunctionType, ModuleType
 from typing import TYPE_CHECKING, Any
 
 from nooa.context_blocks import DynamicContext
 from nooa.decorators import strategy
+from nooa.runtime.execution_namespace import helper_summary
 from nooa.strategies.base import RuntimeServices
 from nooa.strategies.codeact import (
     CodeActStrategy,
@@ -146,9 +147,17 @@ class CodeActV2(CodeActStrategy):
                 if isinstance(value, ModuleType):
                     import_names[name] = value.__name__
                     continue
-                if isinstance(value, type) or callable(value):
+                kind = type(value).__name__
+                if isinstance(value, (type, FunctionType)):
+                    # A helper the cell defined; imported ones are left out.
+                    if getattr(value, "__module__", None) != live_locals.get("__name__"):
+                        continue
+                    summary = helper_summary(value)
+                    if summary:
+                        kind = f"{kind}: {summary}"
+                elif callable(value):
                     continue
-                local_types[name] = type(value).__name__
+                local_types[name] = kind
         return {"cell_locals": local_types, "cell_imports": import_names}
 
     async def python_cell_state_context(self, runtime: RuntimeServices) -> str:
