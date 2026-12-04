@@ -275,11 +275,15 @@ def _literal_limit_sites(tree: ast.Module) -> list[tuple[int, str]]:
         if name in limits_names:
             literal = [arg for arg in node.args if _is_positive_int(arg)]
             literal += [kw for kw in node.keywords if _is_positive_int(kw.value)]
-            sites += [(arg.lineno, "Limits(...) with a literal number") for arg in literal]
+            # Report a keyword on its value's line: that is where its exemption comment sits.
+            sites += [
+                (getattr(arg, "value", arg).lineno, "Limits(...) with a literal number")
+                for arg in literal
+            ]
             continue
         for keyword in node.keywords:
             if keyword.arg in ("head", "tail") and _is_positive_int(keyword.value):
-                sites.append((keyword.lineno, f"{keyword.arg}= with a literal number"))
+                sites.append((keyword.value.lineno, f"{keyword.arg}= with a literal number"))
     return sites
 
 
@@ -418,6 +422,16 @@ def test_literal_limit_is_reported_on_its_argument_line() -> None:
     source = "cut(\n    text,\n    head=80,  # snapshot: allow protocol ceiling\n    tail=40,\n)\n"
     sites = _literal_limit_sites(ast.parse(source))
     assert sites == [(3, "head= with a literal number"), (4, "tail= with a literal number")]
+    assert [line for line, _ in sites if line not in _allowed_lines(source)] == [4]
+
+
+def test_split_keyword_is_reported_on_its_value_line() -> None:
+    source = (
+        "cut(\n    head=\n        80,  # snapshot: allow protocol ceiling\n    tail=40,\n)\n"
+        "Limits(\n    max_chars=\n        50_000,  # snapshot: allow protocol ceiling\n)\n"
+    )
+    sites = _literal_limit_sites(ast.parse(source))
+    assert [line for line, _ in sites] == [3, 4, 8]
     assert [line for line, _ in sites if line not in _allowed_lines(source)] == [4]
 
 
