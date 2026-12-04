@@ -69,6 +69,23 @@ async def _drain_remaining(
             yield index, chunk
 
 
+def _signal_processes(targets: dict[int, str | None], sig: int) -> bool:
+    """Send ``sig`` to ``targets`` (PID to start time), descendants first; True if any got it.
+
+    On Linux a PID whose start time no longer matches is skipped: it is another process now.
+    """
+    killed_any = False
+    for pid, identity in reversed(list(targets.items())):
+        if sys.platform == "linux" and (identity is None or _process_start_time(pid) != identity):
+            continue
+        try:
+            os.kill(pid, sig)
+            killed_any = True
+        except (ProcessLookupError, OSError):
+            pass
+    return killed_any
+
+
 def _bounded(text: str) -> str:
     """``text`` cut to ``capture.max_shell_output``: its head and tail around ``render_output``'s line.
 
@@ -156,6 +173,9 @@ class BashSession:
         # cancelled, maybe after the command answered but before its leftover processes were
         # killed and its output dropped. Neither can be redone, so the next call resets.
         self._recovering = False
+        # Processes a timeout sent SIGTERM and has yet to SIGKILL. A cancel in between must not
+        # lose them: a child may have outlived its parent, out of reach of a later snapshot.
+        self._unkilled: dict[int, str | None] = {}
         from nooa.tools.shell_lifecycle import _current_scope
 
         if scope := _current_scope.get():
@@ -887,24 +907,9 @@ class BashSession:
                 )
                 return {}
 
-        def kill_children(targets: dict[int, str | None], sig: int) -> bool:
-            killed_any = False
-            # Signal descendants before their parents. Keep the captured PIDs
-            # through escalation even if the shell sentinel has already arrived.
-            for pid, identity in reversed(list(targets.items())):
-                if sys.platform == "linux" and (
-                    identity is None or _process_start_time(pid) != identity
-                ):
-                    continue
-                try:
-                    os.kill(pid, sig)
-                    killed_any = True
-                except (ProcessLookupError, OSError):
-                    pass
-            return killed_any
-
         targets = await snapshot_children()
-        if not kill_children(targets, signal.SIGTERM):
+        self._unkilled = targets
+        if not _signal_processes(targets, signal.SIGTERM):
             # A shell builtin may be waiting without any command children.
             try:
                 os.kill(proc.pid, signal.SIGINT)
@@ -914,7 +919,8 @@ class BashSession:
         # Refresh reachable descendants, but retain orphaned original targets.
         for pid, identity in (await snapshot_children()).items():
             targets.setdefault(pid, identity)
-        kill_children(targets, signal.SIGKILL)
+        _signal_processes(targets, signal.SIGKILL)
+        self._unkilled = {}
         if recovered:
             return True
         if await try_drain(_SIGKILL_GRACE):
@@ -923,6 +929,9 @@ class BashSession:
 
     async def _finish_abandoned_command(self) -> None:
         """Before a command: end what a cancelled call, or a cancelled recovery, left behind."""
+        if self._unkilled:
+            _signal_processes(self._unkilled, signal.SIGKILL)
+            self._unkilled = {}
         if self._outstanding_sentinel is not None:
             await self._recover_abandoned_command()
         elif self._recovering:
