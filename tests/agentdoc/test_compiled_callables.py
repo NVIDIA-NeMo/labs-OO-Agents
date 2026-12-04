@@ -231,4 +231,6 @@ def test_python_subclass_of_boost_class_is_not_compiled():
 
 def test_compiled_copy_method_is_listed():
     text = doc(collections.deque)
-    assert "def copy(self):" in text
+    # Python 3.13+ gives deque.copy a text signature ("def copy(self):");
+    # 3.12 has none ("def copy(...):"). Either way the method is listed.
+    assert "def copy(" in text
