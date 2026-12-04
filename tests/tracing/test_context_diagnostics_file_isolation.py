@@ -57,7 +57,7 @@ def file_tracing(request, tmp_path, monkeypatch):
         set_session(old_session)
 
 
-@pytest.mark.parametrize("phase", ["resolve", "initialize", "write"])
+@pytest.mark.parametrize("phase", ["resolve", "stat", "initialize", "write"])
 def test_stalled_diagnostic_file_does_not_block_an_uninstrumented_session(
     file_tracing, monkeypatch, phase
 ):
@@ -68,6 +68,7 @@ def test_stalled_diagnostic_file_does_not_block_an_uninstrumented_session(
     blocked, release = threading.Event(), threading.Event()
     real_open, real_touch = builtins.open, Path.touch
     real_resolve = Path.resolve
+    real_stat = Path.stat
 
     if phase == "write":
         old = get_session()
@@ -112,6 +113,12 @@ def test_stalled_diagnostic_file_does_not_block_an_uninstrumented_session(
             stall()
         return real_resolve(path, *args, **kwargs)
 
+    def stat(path, *args, **kwargs):
+        """Physical identity lookup must also happen outside the shared guard."""
+        if phase == "stat" and path.absolute() == slow:
+            stall()
+        return real_stat(path, *args, **kwargs)
+
     def diagnostic():
         """Use the actual opt-in runtime observer and synchronous file exporter."""
         set_session("diagnostic")
@@ -130,6 +137,7 @@ def test_stalled_diagnostic_file_does_not_block_an_uninstrumented_session(
     monkeypatch.setattr(f.module, "open", open_file, raising=False)
     monkeypatch.setattr(Path, "touch", touch)
     monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "stat", stat)
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending = pool.submit(diagnostic)
         other = None
@@ -147,17 +155,22 @@ def test_stalled_diagnostic_file_does_not_block_an_uninstrumented_session(
     assert "context_operation" in {s["name"] for s in read_otlp_jsonl_spans(slow)}
 
 
-@pytest.mark.parametrize("alias", ["same", "relative", "symlink"])
+@pytest.mark.parametrize("alias", ["same", "relative", "symlink", "hardlink"])
 def test_same_target_file_keeps_complete_lines_and_one_manifest(file_tracing, monkeypatch, alias):
     """Per-file isolation must still serialize concurrent writes to path aliases."""
     f = file_tracing
     (f.directory / "sub").mkdir()
     if alias == "symlink":
         (f.directory / "alias").symlink_to(f.directory, target_is_directory=True)
+    if alias == "hardlink":
+        shared = f.directory / ("shared" + f.suffix)
+        shared.touch()
+        (f.directory / ("linked" + f.suffix)).hardlink_to(shared)
     sessions = {
         "same": ("shared", "shared"),
         "relative": ("shared", "sub/../shared"),
         "symlink": ("shared", "alias/shared"),
+        "hardlink": ("shared", "linked"),
     }[alias]
     real_open = builtins.open
 
@@ -244,3 +257,88 @@ def test_failed_file_write_releases_target_for_retry(file_tracing, monkeypatch):
     path = f.directory / ("retry" + f.suffix)
     assert failed
     assert [s["name"] for s in read_otlp_jsonl_spans(path)] == ["successful-retry"]
+
+
+def test_exporter_replacement_preserves_an_inflight_append(file_tracing, monkeypatch):
+    """Retired/replacement instances serialize one file; JSONL shutdown waits too."""
+    f = file_tracing
+    replacement = (exporters.journal_file if f.journal else exporters.jsonl)(f.directory)
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(replacement))
+    tracer = provider.get_tracer("replacement")
+    blocked, release, started, finished = (threading.Event() for _ in range(4))
+    shutdown_started, shutdown_finished = threading.Event(), threading.Event()
+    real_open = builtins.open
+
+    class File:
+        def __init__(self, handle):
+            """Pause the old instance in the middle of an actual span write."""
+            self.handle = handle
+
+        def write(self, value):
+            """Make missing cross-instance serialization observable as corruption."""
+            if '"name":"retiring"' in value:
+                middle = len(value) // 2
+                self.handle.write(value[:middle])
+                self.handle.flush()
+                blocked.set()
+                assert release.wait(timeout=10)
+                self.handle.write(value[middle:])
+                return len(value)
+            return self.handle.write(value)
+
+    @contextmanager
+    def open_file(path, *args, **kwargs):
+        """Retain real file creation, append and close semantics."""
+        with real_open(path, *args, **kwargs) as handle:
+            yield File(handle)
+
+    def retire():
+        """Keep the current exporter busy on its real routed target."""
+        set_session("handoff")
+        with f.tracer.start_as_current_span("retiring"):
+            pass
+
+    def replace():
+        """The replacement instance uses the very same session target."""
+        started.set()
+        with tracer.start_as_current_span("replacement", attributes={"session.id": "handoff"}):
+            pass
+        finished.set()
+
+    def shutdown():
+        """Model the retired JSONL exporter's live-reconfiguration shutdown."""
+        shutdown_started.set()
+        f.exporter.shutdown()
+        shutdown_finished.set()
+
+    monkeypatch.setattr(f.module, "open", open_file, raising=False)
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            old = pool.submit(retire)
+            try:
+                assert blocked.wait(timeout=5)
+                new = pool.submit(replace)
+                assert started.wait(timeout=5)
+                replacement_overtook = finished.wait(timeout=0.2)
+                stopped = None
+                if not f.journal:
+                    stopped = pool.submit(shutdown)
+                    assert shutdown_started.wait(timeout=5)
+                    shutdown_overtook = shutdown_finished.wait(timeout=0.2)
+            finally:
+                release.set()
+                old.result(timeout=10)
+            new.result(timeout=10)
+            if stopped is not None:
+                stopped.result(timeout=10)
+        assert not replacement_overtook
+        if not f.journal:
+            assert not shutdown_overtook
+            from opentelemetry.sdk.trace.export import SpanExportResult
+
+            assert f.exporter.export([]) is SpanExportResult.FAILURE
+        spans = read_otlp_jsonl_spans(f.directory / ("handoff" + f.suffix))
+        assert [span["name"] for span in spans] == ["retiring", "replacement"]
+    finally:
+        provider.shutdown()

@@ -25,6 +25,7 @@ from nooa.runtime._context_observation import (
     complete_context_export,
     context_exports_deferred,
     metadata_digest,
+    reserve_context_scope,
 )
 
 _PREFIX = "nooa.context."
@@ -221,6 +222,8 @@ def context_diagnostics() -> Iterator[None]:
     Reads queued by an outer Summary notification count as omitted if this
     scope closes before that notification finishes. Its span context detaches
     immediately; exporting the scope span is also deferred during notification.
+    A notification window admits at most 128 recording scopes, including empty
+    ones. Additional scopes run their bodies untraced rather than export inline.
 
     API returns do not establish model delivery, interpretation or correctness.
     Direct backend reads and membership checks are not public evidence returns.
@@ -231,27 +234,35 @@ def context_diagnostics() -> Iterator[None]:
     recording = False
     capture = None
     token = None
+    release_scope = None
     try:
         try:
-            tracer = trace.get_tracer(__name__)
-            span = scope.enter_context(
-                tracer.start_as_current_span(
-                    "context_diagnostics",
-                    record_exception=False,
-                    set_status_on_exception=False,
-                    end_on_exit=False,
+            admitted, release_scope = reserve_context_scope()
+            if admitted:
+                tracer = trace.get_tracer(__name__)
+                span = scope.enter_context(
+                    tracer.start_as_current_span(
+                        "context_diagnostics",
+                        record_exception=False,
+                        set_status_on_exception=False,
+                        end_on_exit=False,
+                    )
                 )
-            )
-            recording = span.is_recording()
-            if recording:
-                capture = _Capture(tracer, span)
-                token = _observer.set(capture)
+                recording = span.is_recording()
+                if recording:
+                    capture = _Capture(tracer, span)
+                    token = _observer.set(capture)
+            else:
+                # Preserve independent-scope semantics, not spill into a parent.
+                token = _observer.set(None)
         except (Exception, asyncio.CancelledError):
             pass  # A broken tracing provider must not prevent the work from running.
         yield
     finally:
         if token is not None:
             _observer.reset(token)
+        if release_scope is not None and not recording:
+            release_scope()
         if capture is not None:
             try:
                 capture.close()

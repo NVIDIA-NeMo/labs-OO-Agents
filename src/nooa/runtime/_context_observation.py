@@ -18,6 +18,8 @@ _observer: ContextVar[Callable[..., Callable[[], None] | None] | None] = Context
     "nooa_context_observer", default=None
 )
 _log = logging.getLogger(__name__)
+# Internal notification-work cap, not a user-content preview or display limit.
+_MAX_DEFERRED_SCOPES = 128
 
 
 class _DeferredExports:
@@ -27,7 +29,23 @@ class _DeferredExports:
         """Synchronize propagated threads without holding a lock during export."""
         self.pending: list[Callable[[], None]] | None = []
         self.owners = 1
+        self.scopes = 0
         self.lock = threading.Lock()
+
+    def reserve_scope(self) -> bool | None:
+        """Reserve before starting a span; None identifies a drained window."""
+        with self.lock:
+            if self.pending is None:
+                return None
+            if self.scopes >= _MAX_DEFERRED_SCOPES:
+                return False
+            self.scopes += 1
+            return True
+
+    def release_scope(self) -> None:
+        """Refund a reservation that did not start a recording span."""
+        with self.lock:
+            self.scopes -= 1
 
     def acquire(self, finish: Callable[[], None] | None) -> bool:
         """Join a still-open notification chain for this notification's lifetime."""
@@ -73,6 +91,15 @@ def context_exports_deferred() -> bool:
     """Identify an active notification without reviving inherited closed windows."""
     window = _deferred_exports.get()
     return window is not None and window.add(None)
+
+
+def reserve_context_scope() -> tuple[bool, Callable[[], None] | None]:
+    """Bound deferred recording scopes without starting refused spans."""
+    window = _deferred_exports.get()
+    admitted = window.reserve_scope() if window is not None else None
+    if admitted is None:
+        return True, None
+    return admitted, window.release_scope if admitted and window is not None else None
 
 
 def complete_context_export(finish: Callable[[], None]) -> None:
