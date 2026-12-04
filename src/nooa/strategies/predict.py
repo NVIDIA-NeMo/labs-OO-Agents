@@ -36,6 +36,7 @@ from nooa.strategies.base import (
     GenerationStrategy,
     RuntimeServices,
     build_sampling_kwargs,
+    strategy_config,
 )
 from nooa.strategies.template import TemplateStrategy
 
@@ -75,9 +76,24 @@ class PredictStrategy(GenerationStrategy):
         Args:
             config: PredictConfig with retry limits and sampling params.
         """
-        from nooa.config.strategy_config import PredictConfig as _PC
+        # Only the fields this strategy sets; ``config`` reads the one in force.
+        self._config = config
 
-        self.config = config or _PC()
+    @property
+    def config(self) -> "PredictConfig":
+        """The PredictConfig in force: this strategy's ``config=`` over the method's, agent's and defaults.
+
+        Method level (``@strategy(configs=[PredictConfig(...)])``) > agent instance >
+        agent class (``configs=[PredictConfig(...)]``) > defaults; the ``config=`` given
+        here is merged over all of them (``nooa.config.effective``).
+        """
+        from nooa.config.strategy_config import PredictConfig as _T
+
+        return strategy_config(self, _T)
+
+    @config.setter
+    def config(self, value: "PredictConfig | None") -> None:
+        self._config = value
 
     def _build_sampling_kwargs(self) -> dict[str, Any]:
         """Build sampling kwargs for llm calls, excluding None values."""

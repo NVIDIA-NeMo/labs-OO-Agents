@@ -6,6 +6,19 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Every core config model resolves through `nooa.config.effective()` (#698):
+  `CodeActConfig`, `PredictConfig`, `ReflexionConfig`, `TokenBudgetConfig`,
+  `MethodSummarizerConfig`, `ExecutionConfig` and nooa-memory's `MemoryConfig`
+  take class / instance `configs=[...]` and method `@strategy(configs=[...])`
+  overrides with the method > instance > class > defaults precedence and
+  owner scoping of `TruncationConfig`. A strategy's own `config=` (and
+  `MemoryManager.install(config=...)`) is the most specific level, merged over
+  them; `strategy.config` returns the config in force. `execution=` is the
+  class-level `ExecutionConfig` entry and is now inherited by subclasses.
+  Each model's `merge_with()` is a deprecated wrapper (`DeprecationWarning`)
+  over `nooa.config.merge_config()`; `MemoryConfig.merge_with(**kw)` keeps its
+  top-level replacement rule until it is removed.
+
 - nooa-atom's `BenchmarkPolicyGuard` is an `InstrumentationHooks`: every hook it
   does not use is the protocol's no-op, so composing it with other hooks no
   longer logs "Hook before_generation failed" (and the like) on each call.
