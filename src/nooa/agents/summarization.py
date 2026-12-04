@@ -21,6 +21,7 @@ Example:
     TokenBudgetSummarizer.install(agent, config=TokenBudgetConfig(max_tokens=80_000))
 """
 
+import ast
 import asyncio
 import contextvars
 import json
@@ -39,6 +40,79 @@ logger = logging.getLogger(__name__)
 
 # Inherited by the background task, never shared with concurrent parent work.
 _in_summary_fork = contextvars.ContextVar("in_summary_fork", default=False)
+
+
+# CodeAct tools whose ``code`` argument may carry a final ``return_result``.
+_CODE_TOOL_NAMES = frozenset({"python_cell", "execute_python"})
+# Longest pause, in eligible parent calls, after repeated failed forks.
+_MAX_FORK_PAUSE = 32
+
+
+@hidden
+def _literal_final_text(code: str) -> str | None:
+    """Return the string of ``return_result(Done(message="..."))`` or ``return_result("...")``.
+
+    The code is parsed, never executed. It must be that one statement, and the
+    text must be a string literal; anything else (other statements, names,
+    calls, f-strings) returns None.
+    """
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return None
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr):
+        return None
+    call = tree.body[0].value
+
+    def sole_value(node: ast.AST, name: str, keyword: str) -> ast.AST | None:
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+            return None
+        if node.func.id != name:
+            return None
+        keywords = {k.arg: k.value for k in node.keywords}
+        if None in keywords:  # **kwargs
+            return None
+        if len(node.args) == 1 and keyword not in keywords:
+            return node.args[0]
+        if not node.args:
+            return keywords.get(keyword)
+        return None
+
+    value = sole_value(call, "return_result", "value")
+    if value is None:
+        return None
+    message = sole_value(value, "Done", "message")
+    if message is not None:
+        value = message
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return value.value
+    return None
+
+
+@hidden
+def _final_text_from_tool_calls(tool_calls: Any) -> Any:
+    """Read a summary delivered as CodeAct's final answer, as data only.
+
+    Accepts one ``return_result`` tool call (CodeAct) or one ``python_cell`` /
+    ``execute_python`` call whose code is only a literal ``return_result``
+    (CodeAct v2, where ``return_result`` exists only inside the cell). Returns
+    None for any other reply; nothing is ever executed.
+    """
+    if len(tool_calls) != 1:
+        return None
+    call = tool_calls[0]
+    try:
+        arguments = json.loads(call.arguments or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(arguments, dict):
+        return None
+    if call.name == "return_result":
+        return arguments.get("result")
+    code = arguments.get("code")
+    if call.name in _CODE_TOOL_NAMES and isinstance(code, str):
+        return _literal_final_text(code)
+    return None
 
 
 @hidden
@@ -657,6 +731,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
     _pending_source: Annotated[tuple[tuple[str, str], ...] | None, hidden] = None
     _warned_filtered: Annotated[bool, hidden] = False
     _failed_forks: Annotated[int, hidden] = 0
+    _fork_pause: Annotated[int, hidden] = 0
     _automatic_context_budget: Annotated[bool, hidden] = False
     _automatic_context_budget_percent: Annotated[float, hidden] = 0.8
 
@@ -724,6 +799,9 @@ class TokenBudgetSummarizer(SummarizationAgent):
             or usage.input_tokens <= self.config.max_tokens
         ):
             return ctx
+        if self._fork_pause > 0:
+            self._fork_pause -= 1
+            return ctx
         start, end = source[0][0], source[-1][0]
         if ctx.filtered_history:
             self._warn_filtered_history()
@@ -788,22 +866,37 @@ class TokenBudgetSummarizer(SummarizationAgent):
         params = _copy_request_containers(ctx.params)
         try:
 
-            async def dispatch(request: Any) -> Any:
-                request.response = await client.acall(
-                    _copy_request_containers(messages), **_copy_request_containers(params)
-                )
-                return request
+            async def ask(request: Any, sent_params: dict[str, Any]) -> Any:
+                async def dispatch(request: Any) -> Any:
+                    request.response = await client.acall(
+                        _copy_request_containers(messages), **_copy_request_containers(sent_params)
+                    )
+                    return request
 
-            result = await self.target_event_manager.run_middleware("llm_call", ctx, dispatch)
-            response = result.response
-            if response is None:
-                raise ValueError("Summary middleware returned no response")
+                result = await self.target_event_manager.run_middleware(
+                    "llm_call", request, dispatch
+                )
+                if result.response is None:
+                    raise ValueError("Summary middleware returned no response")
+                return result.response
+
+            response = await ask(ctx, params)
             text = response.content
             if response.tool_calls:
                 # Read CodeAct's final value as data, never as an invocation.
-                if len(response.tool_calls) != 1 or response.tool_calls[0].name != "return_result":
+                text = _final_text_from_tool_calls(response.tool_calls)
+                if not (isinstance(text, str) and text.strip()) and params.get("tools"):
+                    # Same messages and tools; only tool calls are switched off for
+                    # this one retry, which may change what the provider caches.
+                    logger.info("Summary fork answered with a tool call; retrying without tools")
+                    retry_params = {**params, "tool_choice": "none"}
+                    retry = ctx.model_copy(update={"params": retry_params, "response": None})
+                    response = await ask(retry, retry_params)
+                    text = response.content
+                    if response.tool_calls:
+                        text = _final_text_from_tool_calls(response.tool_calls)
+                if text is None:
                     raise ValueError("Summary fork requested executable tools")
-                text = json.loads(response.tool_calls[0].arguments).get("result")
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("Summary fork must return nonempty text")
             if response.finish_reason in {"length", "error"}:
@@ -814,11 +907,14 @@ class TokenBudgetSummarizer(SummarizationAgent):
             logger.warning("Summary fork failed; history is unchanged", exc_info=True)
             self._pending_summary = None
             self._failed_forks += 1
-            if self._failed_forks >= 2 and self._unsub_llm is not None:
-                self._unsub_llm()
-                self._unsub_llm = None
+            if self._failed_forks >= 2:
+                # Pause rather than stop: a run that keeps growing needs summaries
+                # later, and the pause doubles so repeated failures stay cheap.
+                self._fork_pause = min(2 ** (self._failed_forks - 1), _MAX_FORK_PAUSE)
                 logger.warning(
-                    "Token-budget summarization disabled after two consecutive failed forks; history is unchanged. Fix the reported failure before reinstalling."
+                    "Token-budget summarization paused for %d eligible calls after %d consecutive failed forks; history is unchanged.",
+                    self._fork_pause,
+                    self._failed_forks,
                 )
         finally:
             _in_summary_fork.reset(token)

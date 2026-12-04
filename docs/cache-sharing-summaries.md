@@ -36,12 +36,19 @@ original event IDs still match.
 
 ## If a summary fails
 
-The summary can be plain text or one `return_result` call containing a nonempty
-string. That call is read as data, never executed. Empty, malformed, truncated,
-errored or executable-tool replies leave the history unchanged and log a warning.
-After two consecutive failures, automatic summaries stop, with another warning,
-to avoid repeatedly paying for unusable summaries.
-Fix the reported cause before reinstalling the summarizer.
+The summary can be plain text, one `return_result` call containing a nonempty
+string, or, for CodeAct v2 agents such as Atom, one `python_cell` (or
+`execute_python`) call whose code is only `return_result(Done(message="..."))`
+or `return_result("...")` with a string literal. Such calls are parsed as data,
+never executed. If the reply is any other tool call, or its result is not a
+nonempty string, the summary is asked once more with the same messages and
+tools but `tool_choice="none"`. That retry changes the request, so the provider
+may not reuse its cached prefix. Empty, malformed, truncated, errored or executable-tool
+replies leave the history unchanged and log a warning.
+After two consecutive failures, automatic summaries pause, with another warning,
+to avoid repeatedly paying for unusable summaries. The pause counts calls that
+would have summarized: 2 after the second failure, then 4, 8 and so on up to 32.
+A successful summary resets it.
 
 A summary failure does not itself truncate history. If a later main model call
 exceeds the context window, the agent's existing overflow recovery can archive older
@@ -58,9 +65,10 @@ same, including typed `return_result` schemas; an incompatible reply is rejected
 The fork retains tool choice, tools, instructions, output schemas and all history.
 A stronger appended instruction requests a text summary; executable-tool replies
 are rejected without execution. Final dispatch restores the original snapshot if
-middleware rewrites it. Changing tool choice to `none` is deliberately avoided:
-the NVIDIA live probe reported a smaller prompt with that flag despite retained
-tool definitions, so request-message equality alone was insufficient.
+middleware rewrites it. The first fork request keeps the parent's tool choice:
+the NVIDIA live probe reported a smaller prompt with `tool_choice="none"` despite
+retained tool definitions, so equal messages and tools do not prove an equal
+provider prefix. Only the single retry above sets `tool_choice="none"`.
 Provider cache hits depend on routing and the backend, but the prompt prefix
 is append-only.
 
