@@ -108,8 +108,9 @@ def _is_type_checking(test: ast.expr) -> bool:
 def _load_time_imports(tree: ast.Module, package: str = "") -> list[tuple[int, str]]:
     """``(line, module)`` for each import that runs when the module loads.
 
-    Walks module-level statements and the bodies of ``if``/``try``/``with`` blocks,
-    skips ``if TYPE_CHECKING:``, and does not enter functions or classes. A
+    Walks module-level statements and the bodies of ``if``/``try``/``with``/loop/
+    ``match`` blocks and of classes (a class body runs at load time), skips
+    ``if TYPE_CHECKING:``, and does not enter functions. A
     relative import is resolved against ``package``, the package of the module
     being read (``from .runtime import x`` in ``nooa`` is ``nooa.runtime``).
     """
@@ -143,8 +144,14 @@ def _load_time_imports(tree: ast.Module, package: str = "") -> list[tuple[int, s
                     visit(handler.body)
                 visit(node.orelse)
                 visit(node.finalbody)
-            elif isinstance(node, ast.With):
+            elif isinstance(node, (ast.With, ast.ClassDef)):
+                visit(node.body)  # a class body runs when the module loads
+            elif isinstance(node, (ast.For, ast.While)):
                 visit(node.body)
+                visit(node.orelse)
+            elif isinstance(node, ast.Match):
+                for case in node.cases:
+                    visit(case.body)
 
     visit(tree.body)
     return found
@@ -238,6 +245,10 @@ def test_call_detector(source: str, expected: int) -> None:
         ("from .runtime.actor import Actor", ["nooa.runtime.actor", "nooa.runtime.actor.Actor"]),
         ("from . import runtime", ["nooa", "nooa.runtime"]),
         ("from .. import above", []),
+        ("class V:\n    from nooa.agent import Agent", ["nooa.agent", "nooa.agent.Agent"]),
+        ("class V:\n    def f(self):\n        from nooa.agent import Agent", []),
+        ("for _ in range(1):\n    import nooa.runtime", ["nooa.runtime"]),
+        ("match 1:\n    case 1:\n        import nooa.strategies", ["nooa.strategies"]),
     ],
 )
 def test_load_time_import_detector(source: str, expected: list[str]) -> None:
