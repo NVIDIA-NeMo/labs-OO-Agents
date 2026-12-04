@@ -15,7 +15,7 @@ test) and fails on three ways of going around that split:
    ``nooa.default_context_view`` import nothing from ``nooa.runtime``,
    ``nooa.strategies`` or ``nooa.agent`` when they load. A view receives its owner
    and call as arguments; an import under ``TYPE_CHECKING`` or inside a function is
-   fine.
+   fine. Relative imports count too.
 
 Each allow-list names a file and says why it is allowed. A new caller does not get
 an entry: write a ``ContextView`` instead (skills/nooa-context-views/SKILL.md).
@@ -105,21 +105,34 @@ def _is_type_checking(test: ast.expr) -> bool:
     )
 
 
-def _load_time_imports(tree: ast.Module) -> list[tuple[int, str]]:
+def _load_time_imports(tree: ast.Module, package: str = "") -> list[tuple[int, str]]:
     """``(line, module)`` for each import that runs when the module loads.
 
     Walks module-level statements and the bodies of ``if``/``try``/``with`` blocks,
-    skips ``if TYPE_CHECKING:``, and does not enter functions or classes.
+    skips ``if TYPE_CHECKING:``, and does not enter functions or classes. A
+    relative import is resolved against ``package``, the package of the module
+    being read (``from .runtime import x`` in ``nooa`` is ``nooa.runtime``).
     """
     found: list[tuple[int, str]] = []
+
+    def absolute(node: ast.ImportFrom) -> str | None:
+        if node.level == 0:
+            return node.module
+        parts = package.split(".") if package else []
+        if node.level - 1 > len(parts):
+            return None  # points above the top-level package
+        base = parts[: len(parts) - (node.level - 1)]
+        return ".".join([*base, *([node.module] if node.module else [])]) or None
 
     def visit(statements: list[ast.stmt]) -> None:
         for node in statements:
             if isinstance(node, ast.Import):
                 found.extend((node.lineno, alias.name) for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                found.append((node.lineno, node.module))
-                found.extend((node.lineno, f"{node.module}.{a.name}") for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                module = absolute(node)
+                if module is not None:
+                    found.append((node.lineno, module))
+                    found.extend((node.lineno, f"{module}.{a.name}") for a in node.names)
             elif isinstance(node, ast.If):
                 if not _is_type_checking(node.test):
                     visit(node.body)
@@ -135,6 +148,12 @@ def _load_time_imports(tree: ast.Module) -> list[tuple[int, str]]:
 
     visit(tree.body)
     return found
+
+
+def _package_of(relative: str) -> str:
+    """The package a source file belongs to: ``src/nooa/context_view.py`` -> ``nooa``."""
+    parts = Path(relative).with_suffix("").parts
+    return ".".join(parts[parts.index("src") + 1 : -1])
 
 
 def _is_under(module: str, package: str) -> bool:
@@ -182,7 +201,7 @@ def test_view_modules_do_not_import_the_runtime(relative: str) -> None:
     problems = [
         f"{relative}:{line}: imports {module} when the module loads. A view gets its owner "
         "and call as arguments; import under TYPE_CHECKING or inside the function that needs it."
-        for line, module in _load_time_imports(_parse(REPO_ROOT / relative))
+        for line, module in _load_time_imports(_parse(REPO_ROOT / relative), _package_of(relative))
         if any(_is_under(module, package) for package in FORBIDDEN_FOR_VIEWS)
     ]
     assert not problems, "\n".join(problems)
@@ -215,11 +234,27 @@ def test_call_detector(source: str, expected: int) -> None:
         ("if typing.TYPE_CHECKING:\n    from nooa.agent import Agent", []),
         ("def f():\n    from nooa.agent import Agent", []),
         ("try:\n    import nooa.strategies\nexcept ImportError:\n    pass", ["nooa.strategies"]),
-        ("from . import sibling", []),
+        ("from . import sibling", ["nooa", "nooa.sibling"]),
+        ("from .runtime.actor import Actor", ["nooa.runtime.actor", "nooa.runtime.actor.Actor"]),
+        ("from . import runtime", ["nooa", "nooa.runtime"]),
+        ("from .. import above", []),
     ],
 )
 def test_load_time_import_detector(source: str, expected: list[str]) -> None:
-    assert [module for _, module in _load_time_imports(ast.parse(source))] == expected
+    found = _load_time_imports(ast.parse(source), "nooa")
+    assert [module for _, module in found] == expected
+
+
+@pytest.mark.parametrize(
+    ("relative", "package"),
+    [
+        ("src/nooa/context_view.py", "nooa"),
+        ("src/nooa/decisions/context_view.py", "nooa.decisions"),
+        ("packages/nooa-atom/src/nooa_atom/agent/agent.py", "nooa_atom.agent"),
+    ],
+)
+def test_package_of(relative: str, package: str) -> None:
+    assert _package_of(relative) == package
 
 
 @pytest.mark.parametrize(
