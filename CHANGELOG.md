@@ -6,6 +6,11 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Connect: `connect.openrouter_entry(record)` returns the entry Connect saves
+  for an OpenRouter catalogue record, without test calls, and
+  `connect.saved_entry(entry)` the form `write()` saves (normalised, without
+  `provenance`); `write()` uses it. `connect.catalogue()` takes `timeout=`
+  and `outputs=` (defaults unchanged: 30 seconds, `"text,decisions"`).
 - nooa-atom's `BenchmarkPolicyGuard` is an `InstrumentationHooks`: every hook it
   does not use is the protocol's no-op, so composing it with other hooks no
   longer logs "Hook before_generation failed" (and the like) on each call.
