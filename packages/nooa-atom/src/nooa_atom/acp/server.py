@@ -778,6 +778,22 @@ class AtomACPAgent:
     # ---- prompt and cancel ---------------------------------------------
 
     async def prompt(self, session_id: str, prompt: list[Any], **kwargs: Any) -> PromptResponse:
+        """Run a prompt; it stays open while a sign-in dialog it started is open.
+
+        Clients tie a dialog to the turn it was asked in and drop it when
+        that turn ends (T3 does), so whichever way the prompt ended (a turn,
+        or a command such as ``/mcp approve``), it answers only after them.
+        """
+        response = await self._prompt(session_id, prompt, **kwargs)
+        if response.stop_reason == "end_turn" and self._sign_ins.get(session_id):
+            if not await self._wait_sign_ins(session_id):
+                response = PromptResponse(stop_reason="cancelled")
+            bridge = self._bridges.get(session_id)
+            if bridge is not None:
+                await bridge.flush()
+        return response
+
+    async def _prompt(self, session_id: str, prompt: list[Any], **kwargs: Any) -> PromptResponse:
         """Run a prompt; a prompt sent while a turn runs is queued behind it.
 
         The text is submitted on ``user_messages`` and the request waits for
@@ -892,10 +908,6 @@ class AtomACPAgent:
         await bridge.flush()
         if isinstance(outcome, TurnCancelledOutcome):
             return PromptResponse(stop_reason="cancelled")
-        if not await self._wait_sign_ins(session.id):
-            await bridge.flush()
-            return PromptResponse(stop_reason="cancelled")
-        await bridge.flush()
         return PromptResponse(stop_reason="end_turn")
 
     async def _wait_sign_ins(self, session_id: str) -> bool:
