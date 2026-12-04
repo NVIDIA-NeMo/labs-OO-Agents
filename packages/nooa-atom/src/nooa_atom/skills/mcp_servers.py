@@ -23,14 +23,15 @@ until the person pastes the address the browser ended on
 are stored per user, so later connections need no sign-in.
 
 A host whose client opens links on this machine (ACP URL elicitation)
-installs ``set_url_sign_in(handler)``. A server without a configured
-``oauth_client_id`` or ``oauth_redirect_uri`` then signs in through a
-one-off loopback listener (``mcp_auth.LoopbackCallback``): the redirect
-address is ``http://127.0.0.1:<port>/callback``, ``handler(name, url)`` is
-told the link, and ``MCPSignInRequired.via_url`` is set so callers show a
-short line instead of the paste instructions. ``wait_sign_in`` waits for
-such a sign-in and ``cancel_sign_in`` stops it. If the listener cannot bind,
-the sign-in is the pasted one.
+installs ``set_url_sign_in(handler)``. Every sign-in is then told to
+``handler(name, url)`` (the client shows the link) and
+``MCPSignInRequired.via_url`` is set so callers show a short line instead of
+the paste instructions. A server without a configured ``oauth_client_id`` or
+``oauth_redirect_uri`` signs in through a one-off loopback listener
+(``mcp_auth.LoopbackCallback``, redirect ``http://127.0.0.1:<port>/callback``)
+that catches the browser's return; for the others, or if the listener cannot
+bind, ``MCPSignInRequired.paste`` is set and the pasted address finishes it.
+``wait_sign_in`` waits for a sign-in and ``cancel_sign_in`` stops it.
 """
 
 from __future__ import annotations
@@ -110,18 +111,22 @@ def tool_names(tool: Any) -> list[str]:
 class MCPSignInRequired(RuntimeError):
     """A server needs the person to sign in; ``url`` is the sign-in link.
 
-    ``via_url``: the host's client was handed the link (URL elicitation) and
-    a loopback listener catches the redirect, so nothing needs pasting.
+    ``via_url``: the host's client was handed the link (URL elicitation).
+    ``paste``: no loopback listener catches the redirect (a server with a
+    fixed client id or redirect address), so the person pastes the address.
     """
 
-    def __init__(self, name: str, url: str, *, via_url: bool = False) -> None:
+    def __init__(self, name: str, url: str, *, via_url: bool = False, paste: bool = False) -> None:
         self.name = name
         self.url = url
         self.via_url = via_url
+        self.paste = paste
         if via_url:
             text = (
                 f"MCP server {name!r} needs a sign-in; your client opened a sign-in prompt for it."
             )
+            if paste:
+                text += " " + PASTE_HINT
         else:
             text = paste_sign_in_text(name, url)
         super().__init__(text)
@@ -258,9 +263,10 @@ class MCPServers:
     def set_url_sign_in(self, handler: Callable[[str, str], None] | None) -> None:
         """Hand sign-ins to the host's client: ``handler(name, url)`` (``None``: paste).
 
-        Only servers without ``oauth_client_id`` and ``oauth_redirect_uri``
-        use it, and only when the loopback listener binds; ``handler`` is
-        called before ``connect`` raises ``MCPSignInRequired(via_url=True)``.
+        Every sign-in uses it; ``handler`` is called before ``connect`` raises
+        ``MCPSignInRequired(via_url=True)``. Only servers without
+        ``oauth_client_id`` and ``oauth_redirect_uri`` get the loopback
+        listener; for the others the pasted address finishes the sign-in.
         The host follows the sign-in with ``wait_sign_in`` and stops it with
         ``cancel_sign_in``.
         """
@@ -580,16 +586,17 @@ class MCPServers:
             )
             url = signin.url or ""
             handler = self._url_sign_in
-            via_url = (
-                handler is not None and signin.listener is not None and not signin.listener.closed
-            )
+            # The client shows the link either way; without a listener (a fixed
+            # client id or redirect address) the pasted address finishes it.
+            paste = signin.listener is None or signin.listener.closed
+            via_url = handler is not None
             if via_url:
                 try:
                     handler(name, url)
                 except Exception:
                     logger.warning("The host could not take the sign-in of %r", name, exc_info=True)
                     via_url = False
-            raise MCPSignInRequired(name, url, via_url=via_url)
+            raise MCPSignInRequired(name, url, via_url=via_url, paste=paste)
         try:
             return opening.result()
         except Exception as exc:
