@@ -105,6 +105,11 @@ class CodeActConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _reject_removed_sandbox_options(cls, value: Any) -> Any:
+        return cls._check_removed_sandbox_options(value)
+
+    @staticmethod
+    def _check_removed_sandbox_options(value: Any) -> Any:
+        """Reject legacy isolation inputs during parsing and before execution."""
         if isinstance(value, Mapping):
             if "sandbox" in value or (
                 "execution_backend" in value and value["execution_backend"] != "inprocess"

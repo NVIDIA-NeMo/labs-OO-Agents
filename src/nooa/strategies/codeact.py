@@ -1091,6 +1091,9 @@ Standard Python builtins and agent instance (`self`) are available."""
         <nooa.agent.Agent.execution_namespace_for>` (called once per call; a
         fresh namespace per call by default).
         """
+        # model_construct/model_copy can bypass Pydantic validation.
+        # Never turn a retained legacy isolation request into in-process execution.
+        self.config._check_removed_sandbox_options(vars(self.config))
         with enter_call_namespace(runtime.agent, call) as namespace:
             call.execution_namespace = namespace
             return await self._run_generation(runtime, call)

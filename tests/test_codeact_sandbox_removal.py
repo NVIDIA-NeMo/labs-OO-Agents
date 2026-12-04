@@ -13,7 +13,12 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from nooa import Agent
 from nooa.config import CodeActConfig
+from nooa.strategies.codeact import CodeActStrategy
+from nooa.strategies.codeact_v2 import CodeActV2
+from nooa.strategies.current_call import CurrentCall
+from nooa.unifiedllm import FakeLLMClient
 
 ARC = Path(__file__).resolve().parents[1] / "examples/arc_agi_3"
 
@@ -43,6 +48,43 @@ def test_explicit_inprocess_and_unrelated_extra_policy_are_preserved():
     assert CodeActConfig(unrelated_extra="historically ignored", prefill=None) == CodeActConfig(
         prefill=None
     )
+
+
+@pytest.mark.parametrize("strategy_type", [CodeActStrategy, CodeActV2])
+@pytest.mark.parametrize(
+    "construction,settings",
+    [
+        ("construct", {"execution_backend": "sandbox"}),
+        ("copy", {"execution_backend": "sandbox"}),
+        ("copy", {"sandbox": None}),
+        ("copy", {"sandbox": {"require": False}}),
+    ],
+)
+async def test_prebuilt_legacy_config_fails_before_namespace_or_prefill(
+    strategy_type, construction, settings, monkeypatch
+):
+    config = CodeActConfig()
+    if construction == "construct":
+        config = CodeActConfig.model_construct(**settings)
+    elif construction == "copy":
+        config = config.model_copy(update=settings)
+    strategy = strategy_type(config=config)
+
+    def enter_namespace(*args, **kwargs):
+        pytest.fail("Legacy configuration reached namespace entry")
+
+    monkeypatch.setattr("nooa.strategies.codeact.enter_call_namespace", enter_namespace)
+    llm = FakeLLMClient([])
+    agent = Agent(llm=llm)
+    state = {"untouched": 1}
+    call = CurrentCall(
+        id="legacy-config", method_name="task", decorator="strategy", session_locals=state
+    )
+    with pytest.raises(ValueError, match="OS sandbox backend.*removed"):
+        await strategy.execute(agent.runtime, call)
+    assert not llm.calls
+    assert state == {"untouched": 1}
+    assert call.execution_namespace is None
 
 
 @pytest.fixture

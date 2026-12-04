@@ -44,6 +44,14 @@ worker-specific handling of `SandboxExecutionError.original_type`,
 `original_error` and `diagnostic`. Source-aware error formatting, output capture,
 namespace persistence, result validation and cancellation remain available.
 
+Caller-owned `_session_locals` also change when migrating from the worker:
+in-process cells can add, replace or delete entries in that mapping through
+session-locals write-back, including on some terminal generation failures.
+A failed generation does not roll state back. Whole-agent isolation does not
+restore the worker's lack of write-back; pass disposable or appropriately
+copied state if those changes must not reach the caller. See
+[session-locals seeding and write-back](../src/nooa/runtime/README.md#session_locals-seeding-and-write-back).
+
 Remove test invocations of `tests/runtime/sandbox/` and `pytest -m sandbox`:
 the worker tests and marker are removed. Continue testing the in-process
 contracts your integration uses, and verify your external isolation separately.
