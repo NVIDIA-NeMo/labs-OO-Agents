@@ -322,6 +322,31 @@ async def test_rejected_tool_reply_retries_once_without_tool_calls(retry_reply, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unusable", ["return_result('')", "return_result(42)"])
+async def test_empty_or_non_string_final_answer_retries_without_tool_calls(unusable):
+    agent, summarizer, ctx = setup()
+    ctx.params["tools"] = [{"type": "function", "name": "python_cell"}]
+    agent.llm.acall = AsyncMock(
+        side_effect=[
+            response("", tool_calls=[python_cell(unusable)]),
+            response("retried summary"),
+        ]
+    )
+
+    async def core(request):
+        request.response = response("parent")
+        return request
+
+    await agent.event_manager.run_middleware("llm_call", ctx, core)
+    await summarizer._pending_task
+    assert summarizer._pending_summary == "retried summary"
+    assert agent.llm.acall.await_count == 2
+    assert agent.llm.acall.call_args_list[1].kwargs["tool_choice"] == "none"
+    assert summarizer._failed_forks == 0
+    await summarizer.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("missing", ["history", "client"])
 async def test_unavailable_fork_preserves_history_without_fallback(missing, caplog):
     agent, summarizer, ctx = setup()

@@ -885,9 +885,9 @@ class TokenBudgetSummarizer(SummarizationAgent):
             if response.tool_calls:
                 # Read CodeAct's final value as data, never as an invocation.
                 text = _final_text_from_tool_calls(response.tool_calls)
-                if text is None and params.get("tools"):
-                    # Same messages and tools, so the cached prefix still applies;
-                    # only tool calls are switched off for this one retry.
+                if not (isinstance(text, str) and text.strip()) and params.get("tools"):
+                    # Same messages and tools; only tool calls are switched off for
+                    # this one retry, which may change what the provider caches.
                     logger.info("Summary fork answered with a tool call; retrying without tools")
                     retry_params = {**params, "tool_choice": "none"}
                     retry = ctx.model_copy(update={"params": retry_params, "response": None})
