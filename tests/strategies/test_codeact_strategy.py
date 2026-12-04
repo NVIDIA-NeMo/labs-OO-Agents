@@ -2669,7 +2669,9 @@ def mock_runtime():
             """Execute nested strategy (for @strategy methods)."""
             return await strategy.execute(self, call)
 
-        async def expand_variables(self, template, extra_context=None, error_mode="raise"):
+        async def expand_variables(
+            self, template, extra_context=None, error_mode="raise", placeholder_chars="config"
+        ):
             """Simple variable expansion for templates."""
             context = extra_context or {}
             result = template
