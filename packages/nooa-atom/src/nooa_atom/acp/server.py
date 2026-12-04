@@ -166,20 +166,30 @@ def _sign_in_form(name: str, url: str) -> tuple[str, ElicitationSchema]:
     """The message and schema of an MCP sign-in form: the link and one address box.
 
     One optional ``type: "string"`` property: clients such as T3 Code show
-    its title as the header and its description (Markdown) as the question.
+    its title as the header and its description as the question. Both carry
+    the bare URL on its own line, no Markdown: some clients (Roy) show them
+    as plain text, where only a terminal that detects URLs makes it
+    clickable. The clickable link goes to the thread (``_sign_in_link_text``).
     """
     from nooa_atom.skills.mcp_servers import PASTE_HINT
 
-    # Keep the Markdown link target whole: a ")" or a space would end it.
-    target = url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
-    link = f"[Open the sign-in page]({target})"
-    message = f"Sign in to MCP server {name!r}: {link}\n\n{PASTE_HINT}"
+    message = f"Sign in to MCP server {name!r}:\n{url}\n\n{PASTE_HINT}"
     field = ElicitationStringPropertySchema(
         type="string",
         title="Sign-in address",
-        description=f"{link}. If the page doesn't load after you sign in, paste its address here.",
+        description=(
+            f"Sign-in page:\n{url}\n\n"
+            "If the page doesn't load after you sign in, paste its address here."
+        ),
     )
     return message, ElicitationSchema(properties={_SIGN_IN_FIELD: field})
+
+
+def _sign_in_link_text(name: str, url: str) -> str:
+    """The agent message a form sign-in starts with: a Markdown link, then the bare URL."""
+    # Keep the Markdown link target whole: a ")" or a space would end it.
+    target = url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+    return f"Sign in to MCP server {name!r}: [Open the sign-in page]({target})\n\n{url}"
 
 
 def _form_elicitation(conn: Any, session_id: str, message: str, schema: Any) -> Any:
@@ -1194,6 +1204,9 @@ class AtomACPAgent:
 
         conn = self._require_conn()
         message, schema = _sign_in_form(name, url)
+        # Once per sign-in, not per form: the thread shows a clickable link
+        # where the form (plain text in some clients) may not.
+        await self._publish_text(session, _sign_in_link_text(name, url))
         waiter = asyncio.ensure_future(servers.wait_sign_in(name))
         try:
             for _ in range(_SIGN_IN_FORMS):

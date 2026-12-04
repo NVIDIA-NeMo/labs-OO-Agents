@@ -274,11 +274,15 @@ async def test_a_form_client_gets_one_form_with_the_link_and_an_address_box(
     fake_servers.handler("remote", URL)
     await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
     [(_, message, mode)] = _elicitations(client)
-    link = f"[Open the sign-in page]({URL})"
+    # The form is plain text in some clients (Roy): the bare URL, no Markdown.
     assert message == (
-        f"Sign in to MCP server 'remote': {link}\n\n"
+        f"Sign in to MCP server 'remote':\n{URL}\n\n"
         "If the page doesn't load after you sign in, copy its address and paste it here."
     )
+    # The clickable link goes to the thread first.
+    assert _texts(client, session_id) == [
+        f"Sign in to MCP server 'remote': [Open the sign-in page]({URL})\n\n{URL}"
+    ]
     assert isinstance(mode, ElicitationFormSessionMode)
     # What goes on the wire (the acp library's serialization).
     payload = serialize_params(_create_elicitation_request(message, mode, None))
@@ -293,8 +297,8 @@ async def test_a_form_client_gets_one_form_with_the_link_and_an_address_box(
                 "address": {
                     "type": "string",
                     "title": "Sign-in address",
-                    "description": f"{link}. If the page doesn't load after you sign in, "
-                    "paste its address here.",
+                    "description": f"Sign-in page:\n{URL}\n\n"
+                    "If the page doesn't load after you sign in, paste its address here.",
                 }
             },
         },
@@ -344,6 +348,9 @@ async def test_an_empty_or_wrong_address_says_so_and_shows_the_form_again(
         lambda: any("is connected" in t for t in _texts(client, session_id)), TIMEOUT
     )
     assert len(_elicitations(client)) == 2
+    # The link goes to the thread once per sign-in, not once per form.
+    links = [t for t in _texts(client, session_id) if "[Open the sign-in page]" in t]
+    assert len(links) == 1
     expected = "has not finished yet" if not answer else "is not the address"
     assert any(expected in t for t in _texts(client, session_id))
     assert fake_servers.pasted == [PASTED]

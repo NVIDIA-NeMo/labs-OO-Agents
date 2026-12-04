@@ -45,6 +45,7 @@ import json
 import keyword
 import logging
 import os
+import re
 import textwrap
 from collections.abc import Callable
 from datetime import timedelta
@@ -101,6 +102,47 @@ def _file_state(path: Path) -> tuple[int, int, int] | None:
 def attr_name(name: str) -> str:
     """The agent attribute of a server: hyphens and spaces become underscores."""
     return name.replace("-", "_").replace(" ", "_")
+
+
+ALLOWED_NAME_TEXT = (
+    "letters, digits, '-', '_' and spaces; not starting with a digit or '_'; not a Python keyword"
+)
+
+
+def name_problem(name: str) -> str | None:
+    """Why ``name`` cannot become ``self.<attr>`` (``None``: it can)."""
+    attr = attr_name(name)
+    if not attr.isidentifier():
+        return f"it maps to self.{attr}, which is not a Python identifier"
+    if keyword.iskeyword(attr):
+        return f"it maps to self.{attr}, a Python keyword"
+    if attr.startswith("_"):
+        return f"it maps to self.{attr}, a private attribute"
+    return None
+
+
+def suggest_name(name: str) -> str:
+    """A safe server name close to ``name``: other characters become ``-``."""
+    safe = re.sub(r"[^0-9A-Za-z_-]+", "-", name)
+    safe = re.sub(r"-{2,}", "-", safe).strip("-_")
+    if not safe:
+        return "mcp-server"
+    if safe[0].isdigit():
+        safe = "mcp-" + safe
+    if keyword.iskeyword(attr_name(safe)):
+        safe += "-server"
+    return safe
+
+
+def name_problem_text(name: str) -> str | None:
+    """The person-facing note for an unusable server name, with a suggested one."""
+    problem = name_problem(name)
+    if problem is None:
+        return None
+    return (
+        f"MCP server name {_safe_display(name)!r} can't be used: {problem}. "
+        f"Allowed: {ALLOWED_NAME_TEXT}. Rename it, for example to {suggest_name(name)!r}."
+    )
 
 
 def tool_names(tool: Any) -> list[str]:
@@ -254,6 +296,8 @@ class MCPServers:
         self._url_sign_in: Callable[[str, str], None] | None = None
         # Servers whose sign-in a pasted address finished (pasted_sign_in).
         self._pasted_names: set[str] = set()
+        # Unusable server names already told about (refresh_settings).
+        self._told_name_problems: set[str] = set()
 
     def bind(self, agent: Any, notify: Callable[[str], None] | None = None) -> None:
         """Set the agent that gets ``self.<server>``, and where notices for it go."""
@@ -332,7 +376,22 @@ class MCPServers:
         # soon as the saved settings contain it.
         self._registered_server_names.difference_update(fresh)
         self._settings_server_names = set(fresh)
+        for name in sorted(fresh):
+            text = name_problem_text(name)
+            told = self._told_name_problems
+            if text is not None and name not in told and self._notify is not None:
+                told.add(name)
+                self._tell(text)
         return sorted(fresh)
+
+    def name_problems(self) -> dict[str, str]:
+        """Each configured server whose name can't be used, with the note why."""
+        problems: dict[str, str] = {}
+        for name in self.discovered():
+            text = name_problem_text(name)
+            if text is not None:
+                problems[name] = text
+        return problems
 
     def adopt(self, name: str, definition: dict[str, Any]) -> None:
         """Use ``definition`` for ``name`` as saved, without treating it as a change."""
@@ -1062,8 +1121,9 @@ class MCPServers:
     def _validate_attach_name(self, name: str) -> None:
         """Refuse unusable names and collisions before any transport starts."""
         attr = attr_name(name)
-        if not attr.isidentifier() or keyword.iskeyword(attr) or attr.startswith("_"):
-            raise ValueError(f"MCP server name {name!r} does not map to a safe agent attribute")
+        problem = name_problem_text(name)
+        if problem is not None:
+            raise ValueError(problem)
         for connected_name in self._connected:
             if connected_name != name and attr_name(connected_name) == attr:
                 raise ValueError(

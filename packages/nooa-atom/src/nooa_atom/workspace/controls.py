@@ -385,20 +385,24 @@ class MCPControl(BehaviorControl):
         return False, f"Usage: /mcp {self.usage}"
 
     async def execute(self, args: list[str]) -> ControlResult:
-        from .mcp_approval import _safe_display
+        from .mcp_approval import _safe_display, unknown_server_message
 
         servers = getattr(getattr(self.agent, "skills", None), "mcp", None)
         if servers is None:
             return ControlResult.err("This agent has no MCP servers.")
         servers.refresh_settings()
+        problems = servers.name_problems()
         if not args or args[0] == "status":
             rows = []
             for name in servers.discovered():
-                try:
-                    approval = "approved" if servers.is_approved(name) else "approval required"
-                except ValueError:
-                    # One bad server config must not blank out the status of the others.
-                    approval = "invalid configuration"
+                if name in problems:
+                    approval = "unusable name"
+                else:
+                    try:
+                        approval = "approved" if servers.is_approved(name) else "approval required"
+                    except ValueError:
+                        # One bad server config must not blank out the status of the others.
+                        approval = "invalid configuration"
                 rows.append([_safe_display(name), approval, servers.state(name)])
             return ControlResult.ok(
                 ControlTable(
@@ -406,8 +410,16 @@ class MCPControl(BehaviorControl):
                 ),
                 # The person also sees each server's endpoint and transport.
                 ControlMessage(servers.details()),
+                *(ControlMessage(text, "warning") for text in problems.values()),
             )
         name = args[1]
+        configured = servers.discovered()
+        if name not in configured and args[0] in ("approve", "forget-auth"):
+            # revoke may clear approvals of a server no longer configured, and
+            # auth may finish a sign-in that is already waiting.
+            return ControlResult.err(unknown_server_message(name, configured))
+        if name in problems and args[0] in ("approve", "auth"):
+            return ControlResult.err(problems[name])
         # Connection APIs accept globs; these commands name one exact definition.
         pattern = "".join({"[": "[[]", "*": "[*]", "?": "[?]"}.get(c, c) for c in name)
         if args[0] == "forget-auth":
@@ -424,13 +436,20 @@ class MCPControl(BehaviorControl):
             )
         if args[0] == "revoke":
             # Revoke before disconnect so a transport failure cannot retain permission.
-            servers.revoke(name)
+            revoked = servers.revoke(name)
             await servers.disconnect([pattern])
+            if not revoked and name not in configured:
+                return ControlResult.err(unknown_server_message(name, configured))
             return ControlResult.ok(
                 ControlMessage(f"Revoked approvals for {_safe_display(name)}.", "success")
             )
         if args[0] == "auth":
-            message = await servers.complete_sign_in(name, args[2])
+            try:
+                message = await servers.complete_sign_in(name, args[2])
+            except ValueError:
+                if name not in configured:
+                    return ControlResult.err(unknown_server_message(name, configured))
+                raise
             return ControlResult.ok(ControlMessage(message, "success"))
         if len(args) == 2:
             request = servers.approval_request(name)

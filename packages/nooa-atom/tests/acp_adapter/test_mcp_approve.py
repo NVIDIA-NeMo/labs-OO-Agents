@@ -130,3 +130,70 @@ async def test_a_client_that_fails_the_request_gets_the_code_line(
     assert not [e for e in client.log if e[0] == "permission"]
     assert _servers(session).is_approved("probe")
     assert probe == ["probe-command"]
+
+
+async def _run_command(adapter, workspace, text):
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    await asyncio.wait_for(adapter.prompt(session_id, [text_block(text)]), TIMEOUT)
+    return session_id
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("/mcp approve Probe", "No MCP server named 'Probe'. Did you mean 'probe'?"),
+        ("/mcp approve prob", "No MCP server named 'prob'. Did you mean 'probe'?"),
+        ("/mcp forget-auth prbe", "No MCP server named 'prbe'. Did you mean 'probe'?"),
+        ("/mcp revoke Probe", "No MCP server named 'Probe'. Did you mean 'probe'?"),
+        (
+            "/mcp approve github",
+            "No MCP server named 'github'. Configured servers: 'probe'.",
+        ),
+    ],
+)
+async def test_an_unknown_name_suggests_the_closest_configured_one(
+    atom_adapter, workspace, client, probe, command, expected
+):
+    adapter = await atom_adapter([])
+    session_id = await _run_command(adapter, workspace, command)
+    [text] = [t for t in client.texts(AgentMessageChunk, session_id) if "No MCP server" in t]
+    assert expected in text
+    assert "valid configuration mapping" not in text
+    assert not [e for e in client.log if e[0] == "permission"]
+    assert probe == []
+
+
+@pytest.fixture
+def bad_name(workspace, monkeypatch):
+    """A saved server whose name can't become an agent attribute."""
+    settings = workspace / ".nooa" / "settings.yaml"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    servers = {"MaaS NVBugs (web)": {"url": "https://mcp.example/mcp"}}
+    settings.write_text(json.dumps({"atom": {"mcp_servers": servers}}))
+
+
+BAD_NAME_TEXT = (
+    "MCP server name 'MaaS NVBugs (web)' can't be used: it maps to self.MaaS_NVBugs_(web), "
+    "which is not a Python identifier. Allowed: letters, digits, '-', '_' and spaces; "
+    "not starting with a digit or '_'; not a Python keyword. "
+    "Rename it, for example to 'MaaS-NVBugs-web'."
+)
+
+
+async def test_status_reports_an_unusable_name_with_a_suggestion(
+    atom_adapter, workspace, client, bad_name
+):
+    adapter = await atom_adapter([])
+    session_id = await _run_command(adapter, workspace, "/mcp status")
+    texts = client.texts(AgentMessageChunk, session_id)
+    assert any(BAD_NAME_TEXT in t for t in texts)
+    assert any("unusable name" in t for t in texts)
+
+
+async def test_approve_of_an_unusable_name_says_why_before_any_review(
+    atom_adapter, workspace, client, bad_name
+):
+    adapter = await atom_adapter([])
+    session_id = await _run_command(adapter, workspace, "/mcp approve 'MaaS NVBugs (web)'")
+    assert any(BAD_NAME_TEXT in t for t in client.texts(AgentMessageChunk, session_id))
+    assert not [e for e in client.log if e[0] == "permission"]
