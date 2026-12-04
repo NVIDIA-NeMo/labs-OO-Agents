@@ -182,6 +182,28 @@ def _sign_in_form(name: str, url: str) -> tuple[str, ElicitationSchema]:
     return message, ElicitationSchema(properties={_SIGN_IN_FIELD: field})
 
 
+def _form_elicitation(conn: Any, session_id: str, message: str, schema: Any) -> Any:
+    """``elicitation/create`` in form mode, with ``requestedSchema.type`` on the wire.
+
+    The acp library serializes with ``exclude_defaults``, which drops the
+    schema's ``"type": "object"``; stock T3 then fails the request
+    ("Internal error"). Sent as a raw request when the connection allows it.
+    """
+    rpc = getattr(conn, "_conn", None)
+    send = getattr(rpc, "send_request", None)
+    if not callable(send):
+        return conn.create_elicitation(
+            message=message,
+            mode=ElicitationFormSessionMode(session_id=session_id, requested_schema=schema),
+        )
+    requested = schema.model_dump(mode="json", by_alias=True, exclude_none=True)
+    requested["type"] = "object"
+    return send(
+        "elicitation/create",
+        {"sessionId": session_id, "mode": "form", "message": message, "requestedSchema": requested},
+    )
+
+
 async def _withdrawable(conn: Any, request: Any) -> Any:
     """Await ``request`` (one request to the client); when cancelled, withdraw it.
 
@@ -1184,15 +1206,7 @@ class AtomACPAgent:
         waiter = asyncio.ensure_future(servers.wait_sign_in(name))
         try:
             for _ in range(_SIGN_IN_FORMS):
-                request = _withdrawable(
-                    conn,
-                    conn.create_elicitation(
-                        message=message,
-                        mode=ElicitationFormSessionMode(
-                            session_id=session.id, requested_schema=schema
-                        ),
-                    ),
-                )
+                request = _withdrawable(conn, _form_elicitation(conn, session.id, message, schema))
                 ask = asyncio.ensure_future(self._client_call(session.id, request))
                 try:
                     await asyncio.wait({ask, waiter}, return_when=asyncio.FIRST_COMPLETED)
