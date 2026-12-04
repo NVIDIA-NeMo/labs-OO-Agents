@@ -1260,7 +1260,12 @@ async def test_slow_diagnostic_child_reads_precede_commit_and_do_not_lock_other_
     def slow_get(tag):
         """Hold a diagnostic-only read, inspecting the archive at that boundary."""
         if tag == "1":
-            states.append(first.event_manager._backend.get("1..2") is None)
+            states.append(
+                (
+                    first.event_manager._backend.get("1..2") is None,
+                    original_get("1").status,
+                )
+            )
             reading.set()
             assert release.wait(timeout=10)
         return original_get(tag)
@@ -1287,7 +1292,9 @@ async def test_slow_diagnostic_child_reads_precede_commit_and_do_not_lock_other_
         release.set()
         if pending is not None:
             await pending
-    assert states == [True]
+    from nooa.context_blocks import EventStatus
+
+    assert states == [(True, EventStatus.ACTIVE)]
     capture = _capture(exporter)
     assert capture["metadata_complete"] and capture["references_complete"]
     assert all(ref["archived"] for row in capture["operations"] for ref in row["refs"])
@@ -1437,15 +1444,29 @@ def test_failed_storage_commit_does_not_export_a_successful_compaction(traced, m
     """Prepared metadata for an aborted mutation is omitted, never a success span."""
     exporter = traced()
     agent = _seed()
+    original_set_status = agent.event_manager._backend.set_status
+    mutations = []
 
-    def fail(*args):
-        """Fail the first archive mutation after metadata preparation."""
+    def fail(tag, status):
+        """Commit the first child update, then fail the next archive mutation."""
+        mutations.append(tag)
+        if len(mutations) == 1:
+            return original_set_status(tag, status)
         raise RuntimeError("storage failure")
 
     monkeypatch.setattr(agent.event_manager._backend, "set_status", fail)
     with context_diagnostics(), pytest.raises(RuntimeError, match="storage failure"):
         agent.events.collapse("1", "2", SECRET)
     assert not any(s["name"] == "context_operation" for s in _normalized(exporter))
+    from nooa.context_blocks import EventStatus
+
+    assert mutations == ["1", "2"]
+    assert agent.event_manager.get("1").status == EventStatus.ARCHIVED
+    assert agent.event_manager.get("2").status == EventStatus.ACTIVE
+    capture = _capture(exporter)
+    assert capture["expected_operations"] == 1
+    assert capture["recorded_operations"] == 0 and capture["omitted_operations"] == 1
+    assert not capture["metadata_complete"]
 
 
 def test_compaction_child_identities_survive_subscriber_archive_replacement(
@@ -1497,7 +1518,7 @@ async def test_child_inheriting_finished_notification_exports_normally(traced):
 
 
 @pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
-def test_notification_drain_failure_preserves_body_error_and_default_fast_path(failure, caplog):
+def test_notification_drain_failure_preserves_body_error_and_restores_window(failure, caplog):
     """A bad completion cannot replace the body error or leave a deferral active."""
     from nooa.runtime._context_observation import _deferred_exports, defer_context_exports
 
@@ -1512,7 +1533,8 @@ def test_notification_drain_failure_preserves_body_error_and_default_fast_path(f
     assert failure.__name__ in caplog.text and SECRET not in caplog.text
     assert _deferred_exports.get() is None
     with defer_context_exports():
-        assert _deferred_exports.get() is None
+        assert _deferred_exports.get() is not None
+    assert _deferred_exports.get() is None
 
 
 def test_notification_operation_budget_bounds_pending_exports(traced, monkeypatch):
@@ -1543,3 +1565,227 @@ def test_notification_operation_budget_bounds_pending_exports(traced, monkeypatc
     assert capture["expected_operations"] == 101
     assert capture["recorded_operations"] == 2 and capture["omitted_operations"] == 99
     assert not capture["metadata_complete"]
+
+
+@pytest.mark.parametrize("parent_waits", [False, True])
+@pytest.mark.parametrize("failure", [None, RuntimeError, asyncio.CancelledError])
+async def test_overlapping_notification_lifetimes_keep_worker_reads_deferred(
+    traced, monkeypatch, notification_seed, parent_waits, failure
+):
+    """Every participating notification keeps deferral alive until it finishes."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    exporter = traced()
+    first, second = notification_seed(), notification_seed()
+    started, proceed, exporting, release = (threading.Event() for _ in range(4))
+    notified, workers = [], []
+    original_export = exporter.export
+
+    def export(spans):
+        """Stall the worker's read only after its complete notification chain."""
+        if any(s.attributes.get(P + "operation") == "get" for s in spans):
+            exporting.set()
+            assert release.wait(timeout=10)
+        return original_export(spans)
+
+    def read(summary):
+        """Stay inside the worker notification after the parent may have returned."""
+        started.set()
+        assert proceed.wait(timeout=10)
+        second.events.get("1")
+        notified.append("reader")
+        if failure is not None:
+            raise failure("subscriber failure")
+
+    monkeypatch.setattr(exporter, "export", export)
+    second.event_manager.on("Summary", read)
+    second.event_manager.on("Summary", lambda event: notified.append("child"))
+    second.event_manager.on("*", lambda event: notified.append("child wildcard"))
+    parent = None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def launch(summary):
+            """Propagate the active capture and notification into another thread."""
+            worker = pool.submit(copy_context().run, second.events.collapse, "1", "2", SECRET)
+            workers.append(worker)
+            assert started.wait(timeout=5)
+            if parent_waits:
+                assert worker.result(timeout=5) == "1..2"
+
+        first.event_manager.on("Summary", launch)
+        first.event_manager.on("Summary", lambda event: notified.append("parent"))
+        first.event_manager.on("*", lambda event: notified.append("parent wildcard"))
+        try:
+            with context_diagnostics():
+                parent = asyncio.create_task(
+                    asyncio.to_thread(first.events.collapse, "1", "2", SECRET)
+                )
+                assert await asyncio.to_thread(started.wait, 5)
+                if not parent_waits:
+                    assert await asyncio.wait_for(asyncio.shield(parent), 5) == "1..2"
+                proceed.set()
+                assert await asyncio.to_thread(exporting.wait, 5)
+                assert set(notified) == {
+                    "reader",
+                    "child",
+                    "child wildcard",
+                    "parent",
+                    "parent wildcard",
+                }
+                release.set()
+                assert await parent == "1..2"
+                assert await asyncio.to_thread(workers[0].result, 5) == "1..2"
+        finally:
+            proceed.set()
+            release.set()
+            if parent is not None:
+                await parent
+            for worker in workers:
+                worker.result(timeout=10)
+    assert _capture(exporter)["metadata_complete"]
+
+
+@pytest.mark.parametrize("outer_capture", [False, True])
+def test_handler_owned_capture_counts_deferred_read_as_omitted(traced, outer_capture):
+    """Closing a handler-owned capture before the notification drains stays partial."""
+    exporter = traced()
+    agent = _seed()
+    identities = {}
+    with context_diagnostics():
+        identities["outside"] = _observer.get().id
+        assert agent.events.get("1").prompt == SECRET
+
+    def inside(summary):
+        """Make the same successful public read inside a shorter observation scope."""
+        before = trace.get_current_span()
+        with context_diagnostics():
+            identities["inside"] = _observer.get().id
+            assert agent.events.get("1").prompt == SECRET
+        assert trace.get_current_span() is before
+
+    agent.event_manager.on("Summary", inside)
+    with context_diagnostics() if outer_capture else nullcontext():
+        agent.events.collapse("1", "2", SECRET)
+    captures = {
+        c["capture_id"]: c for c in build_context_diagnostics(_normalized(exporter))["captures"]
+    }
+    outside, inside = (captures[identities[k]] for k in ("outside", "inside"))
+    assert outside["metadata_complete"] and len(outside["operations"]) == 1
+    assert inside["expected_operations"] == inside["omitted_operations"] == 1
+    assert inside["recorded_operations"] == 0 and inside["operations"] == []
+    assert not inside["metadata_complete"]
+
+
+@pytest.mark.parametrize("outer_capture", [False, True])
+async def test_handler_owned_scope_export_does_not_block_later_subscribers(
+    traced, monkeypatch, outer_capture
+):
+    """Detach the inner span immediately, but export it after all notifications."""
+    import threading
+    from time import time_ns
+
+    exporter = traced()
+    agent = _seed()
+    exporting, release = threading.Event(), threading.Event()
+    notified, inner_ids, scope_returned = [], [], []
+    original_export = exporter.export
+
+    def export(spans):
+        """Block precisely the scope span opened by the first subscriber."""
+        if any(s.attributes.get(P + "capture_id") in inner_ids for s in spans):
+            exporting.set()
+            assert release.wait(timeout=10)
+        return original_export(spans)
+
+    def read(summary):
+        """End a nested diagnostic scope without leaving its trace context attached."""
+        before = trace.get_current_span()
+        with context_diagnostics():
+            inner_ids.append(_observer.get().id)
+            assert agent.events.get("1").prompt == SECRET
+        scope_returned.append(time_ns())
+        assert trace.get_current_span() is before
+        notified.append("reader")
+
+    monkeypatch.setattr(exporter, "export", export)
+    agent.event_manager.on("Summary", read)
+    agent.event_manager.on("Summary", lambda event: notified.append("later"))
+    agent.event_manager.on("*", lambda event: notified.append("wildcard"))
+    pending = None
+    try:
+        with context_diagnostics() if outer_capture else nullcontext():
+            pending = asyncio.create_task(
+                asyncio.to_thread(agent.events.collapse, "1", "2", SECRET)
+            )
+            assert await asyncio.to_thread(exporting.wait, 5)
+            assert notified == ["reader", "later", "wildcard"]
+            release.set()
+            assert await pending == "1..2"
+    finally:
+        release.set()
+        if pending is not None:
+            await pending
+    [inner] = [
+        span
+        for span in exporter.get_finished_spans()
+        if span.name == "context_diagnostics" and span.attributes.get(P + "capture_id") in inner_ids
+    ]
+    assert inner.end_time <= scope_returned[0]
+
+
+def test_creation_rewrite_and_noop_have_distinct_storage_ordering(traced, monkeypatch):
+    """Only creation reserves child identities before archive mutation."""
+    from nooa.context_blocks import EventStatus
+
+    exporter = traced()
+    agent = _seed()
+    original = _Capture._record
+    observations = []
+
+    def record(capture, **kwargs):
+        """Inspect the already stored summary and child at the observation boundary."""
+        stored = agent.event_manager.get("1..2")
+        observations.append(
+            (
+                kwargs["action"],
+                stored.summary_text if stored else None,
+                agent.event_manager.get("1").status,
+            )
+        )
+        return original(capture, **kwargs)
+
+    monkeypatch.setattr(_Capture, "_record", record)
+    with context_diagnostics():
+        agent.events.collapse("1", "2", "first")
+        agent.events.collapse("1", "2", "replacement")
+        agent.events.collapse("1", "2", "replacement")
+    assert observations == [
+        ("create", None, EventStatus.ACTIVE),
+        ("rewrite", "replacement", EventStatus.ARCHIVED),
+        ("noop", "replacement", EventStatus.ARCHIVED),
+    ]
+    assert _capture(exporter)["metadata_complete"]
+
+
+def test_unsampled_handler_scopes_do_not_accumulate_export_completions(traced):
+    """A nonrecording tracer stays a no-op even inside a notification window."""
+    from nooa.runtime._context_observation import _deferred_exports
+
+    exporter = traced(sampler=ALWAYS_OFF)
+    agent = _seed()
+    pending_counts = []
+
+    def read(summary):
+        """Repeatedly enter nonrecording scopes without retaining no-op endings."""
+        for _ in range(100):
+            with context_diagnostics():
+                assert _observer.get() is None
+                assert agent.events.get("1") is not None
+            pending_counts.append(len(_deferred_exports.get().pending))
+
+    agent.event_manager.on("Summary", read)
+    agent.events.collapse("1", "2", SECRET)
+    assert pending_counts == [0] * 100
+    assert _normalized(exporter) == []
