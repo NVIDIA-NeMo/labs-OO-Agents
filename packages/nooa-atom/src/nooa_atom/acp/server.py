@@ -361,6 +361,9 @@ class AtomACPAgent:
         # ``_poolside/session_steer`` meanwhile (receipt, text), in order:
         # the prompt stays open until they are handled (see ``_finish``).
         self._open: dict[str, int] = {}
+        # Sign-in dialogs each session's open prompt waits for (_wait_sign_ins).
+        self._sign_ins: dict[str, set[asyncio.Task[Any]]] = {}
+        self._stopped_sign_ins: set[str] = set()
         self._followers: dict[str, list[tuple[Receipt, str]]] = {}
         # Receipts of injected messages, by session and item id, for revoke.
         self._injects: dict[str, dict[str, Receipt]] = {}
@@ -889,7 +892,25 @@ class AtomACPAgent:
         await bridge.flush()
         if isinstance(outcome, TurnCancelledOutcome):
             return PromptResponse(stop_reason="cancelled")
+        if not await self._wait_sign_ins(session.id):
+            await bridge.flush()
+            return PromptResponse(stop_reason="cancelled")
+        await bridge.flush()
         return PromptResponse(stop_reason="end_turn")
+
+    async def _wait_sign_ins(self, session_id: str) -> bool:
+        """Keep the prompt open while the session's sign-in dialogs are open.
+
+        A client drops a dialog when the turn it was asked in ends, so the
+        prompt that started a sign-in answers only after it (Submit,
+        Dismiss, or the browser coming back). False: Stop ended them.
+        """
+        while pending := self._sign_ins.get(session_id):
+            self._stopped_sign_ins.discard(session_id)
+            await asyncio.wait(set(pending))
+            if session_id in self._stopped_sign_ins:
+                return False
+        return True
 
     async def _ask_verbosity(self, session: Session, question: str) -> Any:
         """Ask the client to pick a verbosity level in a form of its own.
@@ -1071,7 +1092,12 @@ class AtomACPAgent:
                 sign_in = self._form_sign_in(session, servers, name, url)
             else:
                 sign_in = self._url_sign_in(session, servers, name, url)
-            self._spawn(sign_in, name="nooa-acp-mcp-sign-in")
+            task = self._spawn(sign_in, name="nooa-acp-mcp-sign-in")
+            # The open prompt waits for it: clients tie a dialog to the turn
+            # it was asked in and drop it when that turn ends (T3 does).
+            pending = self._sign_ins.setdefault(session.id, set())
+            pending.add(task)
+            task.add_done_callback(pending.discard)
 
         install(handler)
 
@@ -1481,6 +1507,11 @@ class AtomACPAgent:
         if session is None or session_id not in self._bridges:
             return  # a notification: nothing to answer
         self._cancel_client_calls(session_id)
+        # Stop also ends the sign-in dialogs the open prompt waits for.
+        if pending := self._sign_ins.get(session_id):
+            self._stopped_sign_ins.add(session_id)
+            for task in list(pending):
+                task.cancel()
         # A prompt request must be answered: a prompt whose message no turn
         # took is withdrawn and returns "cancelled"; the one the running turn
         # took returns "cancelled" with it. Injected messages stay queued.
@@ -1812,7 +1843,7 @@ class AtomACPAgent:
 
         self._spawn(publish(), name="nooa-acp-bootstrap")
 
-    def _spawn(self, coroutine: Any, *, name: str) -> None:
+    def _spawn(self, coroutine: Any, *, name: str) -> asyncio.Task[Any]:
         task = asyncio.ensure_future(coroutine)
         task.set_name(name)
         self._background.add(task)
@@ -1823,6 +1854,7 @@ class AtomACPAgent:
                 logger.debug("%s failed", name, exc_info=done.exception())
 
         task.add_done_callback(finished)
+        return task
 
     @staticmethod
     def _replay(bridge: ACPEventBridge, session: Session, *, pool: bool = False) -> None:
