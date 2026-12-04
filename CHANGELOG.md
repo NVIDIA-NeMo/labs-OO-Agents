@@ -112,6 +112,23 @@ to follow semantic versioning.
   `adopt_host_trust`; nothing is written to the user's settings. A grant whose
   name the workspace already configures is refused, and granted servers never
   fall back to a cached OAuth token on a 401.
+- A shell call (`ShellTools.run`, `BashSession.run`/`run_stream`) cancelled
+  while its command runs, for example by a cell timeout, no longer breaks the
+  shell. Before, every later command returned empty output, and the first one
+  waited behind the abandoned command until its own timeout. Now the next call
+  stops that command as a timeout does, unless it has finished, drops its
+  output, and runs in the same bash: the directory, variables, functions and
+  earlier background jobs are kept, also with `keep_background_on_close`.
+  While such a command is pending, `BashSession.snapshot_cwd_env()` returns
+  `None` at once.
+- A background job that writes output without pause no longer stalls every
+  later `BashSession` command: the read of a command's remaining output stops
+  after 0.5 s per stream.
+- A `BashSession` call cancelled while it reads a finished command's last
+  output still records the background jobs that command started, so a later
+  command's timeout no longer kills them.
+- `BashSession`'s `[BASH_DEATH]` log and its shell-death telemetry give the
+  last command's length instead of its text, which may carry credentials.
 - nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
   `render_output`'s line (`[... N bytes omitted; full output not kept] Read
   the file for the rest.`) instead of `[... truncated ...]`; the line is not
