@@ -6,6 +6,10 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `doc()` no longer fails when a module member is a placeholder for a missing
+  optional dependency (such as trimesh's `ExceptionWrapper` for Pillow, which
+  raises on any attribute access). The page renders, and the member shows as
+  `name = <unavailable: ModuleNotFoundError: No module named 'PIL'>` (#704).
 - nooa-atom's `BenchmarkPolicyGuard` is an `InstrumentationHooks`: every hook it
   does not use is the protocol's no-op, so composing it with other hooks no
   longer logs "Hook before_generation failed" (and the like) on each call.
