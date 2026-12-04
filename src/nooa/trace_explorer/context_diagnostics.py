@@ -196,7 +196,12 @@ def _relate(capture: dict[str, Any]) -> None:
                     compaction["later_original_read_operations"] += 1
     capture["repeated_original_returns"] = sum(max(0, count - 1) for count in repeated.values())
     next_request: dict[str, dict[str, Any]] = {}
+    following_sequence = None
     for row in reversed(rows):
+        if following_sequence is not None and row["sequence"] + 1 != following_sequence:
+            # A missing operation could be an earlier request for any archive.
+            next_request.clear()
+        following_sequence = row["sequence"]
         if row["operation"] == "request":
             row["next_request_sequence"] = row["sequence"]
             row["next_logical_turn"] = row["turn_number"]

@@ -18,6 +18,14 @@ _observer: ContextVar[Callable[..., Callable[[], None] | None] | None] = Context
 _log = logging.getLogger(__name__)
 
 
+def _warn_failure(exc: BaseException) -> None:
+    """Log only the type, without letting a broken handler affect execution."""
+    try:
+        _log.warning("Context observer failed (%s)", type(exc).__name__)
+    except (Exception, asyncio.CancelledError):
+        pass
+
+
 def metadata_digest(attributes: dict[str, Any]) -> str:
     """Hash identity metadata only, so SDK attribute cuts can be detected."""
     import hashlib
@@ -73,9 +81,9 @@ def observe_context(
                 try:
                     finish()
                 except (Exception, asyncio.CancelledError) as exc:
-                    _log.warning("Context observer failed (%s)", type(exc).__name__)
+                    _warn_failure(exc)
 
             return finish_safely
     except (Exception, asyncio.CancelledError) as exc:
         # Do not log an exception message that could contain source/query text.
-        _log.warning("Context observer failed (%s)", type(exc).__name__)
+        _warn_failure(exc)

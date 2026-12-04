@@ -41,10 +41,13 @@ class _Capture:
         self.closed = False
         self.lock = threading.RLock()
 
-    def __call__(self, **operation: Any) -> Callable[[], None] | None:
+    def __call__(
+        self, *, defer_export: bool = False, **operation: Any
+    ) -> Callable[[], None] | None:
         """Record metadata only; isolate every observation failure from execution."""
         # asyncio.to_thread and explicit copy_context also propagate observers.
-        # Serialize those observations with close(), including the weak map.
+        # Serialize metadata reservation with close(), but never span export.
+        finish = None
         with self.lock:
             if self.closed:
                 return
@@ -52,9 +55,13 @@ class _Capture:
             try:
                 config = effective(TruncationConfig)
                 if self.total <= config.trace_context_max_operations:
-                    return self._record(config=config, **operation)
+                    finish = self._record(config=config, **operation)
             except (Exception, asyncio.CancelledError):
                 self.errors += 1
+        if finish is not None:
+            if defer_export:
+                return finish
+            finish()
 
     def _record(
         self,
@@ -69,9 +76,8 @@ class _Capture:
         requested_count: int | None,
         generation_id: str | None,
         turn_number: int | None,
-        defer_export: bool,
-    ) -> Callable[[], None] | None:
-        """Emit a normal span so SDK event-count limits do not discard operations."""
+    ) -> Callable[[], None]:
+        """Prepare a normal span so SDK event-count limits do not discard operations."""
         from nooa.tracing import capture_trace_context
 
         manager_id = self.managers.get(manager)
@@ -89,6 +95,7 @@ class _Capture:
             attrs[_PREFIX + "requested_count"] = requested_count
         if action is not None:
             attrs[_PREFIX + "action"] = action
+        # snapshot: allow reject oversized protocol identities; shortening would create false joins
         if self._identity(generation_id):
             attrs["generation.id"] = generation_id
         if type(turn_number) is int and turn_number > 0:
@@ -120,28 +127,34 @@ class _Capture:
         attrs[_PREFIX + "digest"] = metadata_digest(attrs)
         attrs["openinference.span.kind"] = "CHAIN"
         parent_context = capture_trace_context()
+        started = False
 
         def emit() -> None:
             """Export prepared identity metadata, possibly after Summary notification."""
+            nonlocal started
             with self.lock:
-                if self.closed:
+                if self.closed or started:
                     return
-                try:
-                    with self.tracer.start_as_current_span(
-                        "context_operation",
-                        context=parent_context,
-                        attributes=attrs,
-                        record_exception=False,
-                        set_status_on_exception=False,
-                    ) as span:
-                        if span.is_recording():
-                            self.recorded += 1
-                except (Exception, asyncio.CancelledError):
-                    self.errors += 1
+                started = True
+            try:
+                with self.tracer.start_as_current_span(
+                    "context_operation",
+                    context=parent_context,
+                    attributes=attrs,
+                    record_exception=False,
+                    set_status_on_exception=False,
+                ) as span:
+                    recording = span.is_recording()
+            except (Exception, asyncio.CancelledError):
+                with self.lock:
+                    if not self.closed:
+                        self.errors += 1
+            else:
+                with self.lock:
+                    if not self.closed and recording:
+                        self.recorded += 1
 
-        if defer_export:
-            return emit
-        emit()
+        return emit
 
     @staticmethod
     def _identity(value: Any) -> bool:
@@ -149,20 +162,21 @@ class _Capture:
         return isinstance(value, str) and 0 < len(value) <= _MAX_IDENTITY_CHARS
 
     def close(self) -> None:
-        """Seal the finite window; detached children cannot mutate its counters."""
+        """Seal without waiting for exports; unfinished operations count as omitted."""
         with self.lock:
+            if self.closed:
+                return
             self.closed = True
             self.managers.clear()
-            self.span.set_attributes(
-                {
-                    _PREFIX + "version": 1,
-                    _PREFIX + "capture_id": self.id,
-                    _PREFIX + "expected_operations": self.total,
-                    _PREFIX + "recorded_operations": self.recorded,
-                    _PREFIX + "omitted_operations": self.total - self.recorded,
-                    _PREFIX + "observer_errors": self.errors,
-                }
-            )
+            attrs = {
+                _PREFIX + "version": 1,
+                _PREFIX + "capture_id": self.id,
+                _PREFIX + "expected_operations": self.total,
+                _PREFIX + "recorded_operations": self.recorded,
+                _PREFIX + "omitted_operations": self.total - self.recorded,
+                _PREFIX + "observer_errors": self.errors,
+            }
+        self.span.set_attributes(attrs)
 
 
 @contextmanager
