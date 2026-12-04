@@ -114,9 +114,7 @@ async def test_url_mode_signs_in_through_the_loopback_listener(servers, oauth_se
         await servers.connect(["remote"])
     try:
         assert needed.value.via_url
-        assert str(needed.value) == (
-            "MCP server 'remote' needs a sign-in; your client opened a sign-in prompt for it."
-        )
+        assert str(needed.value) == ("MCP server 'remote' needs a sign-in.")
         [(name, url)] = shown
         assert name == "remote" and url == servers.sign_in_url("remote")
         redirect = _redirect_of(url)
@@ -181,7 +179,7 @@ async def test_a_configured_redirect_or_client_id_shows_the_prompt_and_is_pasted
     try:
         assert needed.value.via_url and needed.value.paste
         assert [name for name, _ in shown] == ["remote"]
-        assert "copy its address and paste it here" in str(needed.value)
+        assert str(needed.value) == "MCP server 'remote' needs a sign-in."
         assert not _redirect_of(servers.sign_in_url("remote")).startswith("http://127.0.0.1:")
     finally:
         await servers.aclose()
@@ -262,9 +260,7 @@ async def test_the_agent_facing_line_says_the_client_opened_a_prompt():
     manager._owner = SimpleNamespace(message=sent.append)
     manager.mcp = Servers()
     text = await manager._connect(SimpleNamespace(key="remote"))
-    assert sent == [
-        "MCP server 'remote' needs a sign-in; your client opened a sign-in prompt for it."
-    ]
+    assert sent == ["MCP server 'remote' needs a sign-in."]
     assert "client opened a sign-in prompt" in text and "/mcp auth" not in text
     assert "you get a notice when it connects" in text
 

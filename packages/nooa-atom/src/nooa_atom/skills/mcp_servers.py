@@ -104,33 +104,32 @@ def attr_name(name: str) -> str:
     return name.replace("-", "_").replace(" ", "_")
 
 
-ALLOWED_NAME_TEXT = (
-    "letters, digits, '-', '_' and spaces; not starting with a digit or '_'; not a Python keyword"
-)
+ALLOWED_NAME_TEXT = "letters, digits, spaces, '-' and '_', not starting with a digit or '_'"
 
 
 def name_problem(name: str) -> str | None:
-    """Why ``name`` cannot become ``self.<attr>`` (``None``: it can)."""
+    """Why ``name`` cannot become ``self.<attr>``, in plain words (``None``: it can)."""
     attr = attr_name(name)
-    if not attr.isidentifier():
-        return f"it maps to self.{attr}, which is not a Python identifier"
-    if keyword.iskeyword(attr):
-        return f"it maps to self.{attr}, a Python keyword"
-    if attr.startswith("_"):
-        return f"it maps to self.{attr}, a private attribute"
-    return None
+    if attr.isidentifier() and not keyword.iskeyword(attr) and not attr.startswith("_"):
+        return None
+    bad = sorted({ch for ch in name if not (ch.isalnum() or ch in " -_")})
+    if bad:
+        return "it contains " + ", ".join(repr(ch) for ch in bad)
+    if not name or name[0].isdigit() or attr.startswith("_"):
+        return "it starts with a digit or '_'"
+    return "it is a reserved word"
 
 
 def suggest_name(name: str) -> str:
-    """A safe server name close to ``name``: other characters become ``-``."""
-    safe = re.sub(r"[^0-9A-Za-z_-]+", "-", name)
-    safe = re.sub(r"-{2,}", "-", safe).strip("-_")
+    """A usable server name close to ``name``: other characters become spaces."""
+    safe = re.sub(r"[^0-9A-Za-z _-]+", " ", name)
+    safe = re.sub(r" {2,}", " ", safe).strip(" -_")
     if not safe:
         return "mcp-server"
     if safe[0].isdigit():
-        safe = "mcp-" + safe
+        safe = "mcp " + safe
     if keyword.iskeyword(attr_name(safe)):
-        safe += "-server"
+        safe += " server"
     return safe
 
 
@@ -164,11 +163,8 @@ class MCPSignInRequired(RuntimeError):
         self.via_url = via_url
         self.paste = paste
         if via_url:
-            text = (
-                f"MCP server {name!r} needs a sign-in; your client opened a sign-in prompt for it."
-            )
-            if paste:
-                text += " " + PASTE_HINT
+            # The client shows the link (and, for a form, the address box) itself.
+            text = f"MCP server {name!r} needs a sign-in."
         else:
             text = paste_sign_in_text(name, url)
         super().__init__(text)

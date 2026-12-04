@@ -265,23 +265,29 @@ def _texts(client, session_id):
     return [t.strip() for t in client.texts(AgentMessageChunk, session_id)]
 
 
-@pytest.mark.parametrize("capabilities", [FORM_CAPABLE, BOTH_CAPABLE], ids=["form", "form+url"])
+@pytest.mark.parametrize(
+    ("capabilities", "client_name"),
+    [(FORM_CAPABLE, ""), (BOTH_CAPABLE, "t3-code")],
+    ids=["form", "t3-code form+url"],
+)
 async def test_a_form_client_gets_one_form_with_the_link_and_an_address_box(
-    make_adapter, workspace, client, fake_servers, capabilities
+    make_adapter, workspace, client, fake_servers, capabilities, client_name
 ):
     adapter, session_id = await _session(make_adapter, workspace, capabilities)
+    adapter._client_name = client_name
     client.elicitation_gate = asyncio.Event()
     fake_servers.handler("remote", URL)
     await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
     [(_, message, mode)] = _elicitations(client)
     # The form is plain text in some clients (Roy): the bare URL, no Markdown.
     assert message == (
-        f"Sign in to MCP server 'remote':\n{URL}\n\n"
-        "If the page doesn't load after you sign in, copy its address and paste it here."
+        f"Sign in to MCP server 'remote' in your browser:\n{URL}\n\n"
+        "The sign-in finishes on its own once you're signed in. If the page doesn't load "
+        "afterwards, copy its address from the browser and paste it below."
     )
     # The clickable link goes to the thread first.
     assert _texts(client, session_id) == [
-        f"Sign in to MCP server 'remote': [Open the sign-in page]({URL})\n\n{URL}"
+        f"Sign in to MCP server 'remote': [open the sign-in page]({URL})."
     ]
     assert isinstance(mode, ElicitationFormSessionMode)
     # What goes on the wire (the acp library's serialization).
@@ -297,8 +303,9 @@ async def test_a_form_client_gets_one_form_with_the_link_and_an_address_box(
                 "address": {
                     "type": "string",
                     "title": "Sign-in address",
-                    "description": f"Sign-in page:\n{URL}\n\n"
-                    "If the page doesn't load after you sign in, paste its address here.",
+                    "description": (
+                        "The whole address from the browser's address bar after you sign in."
+                    ),
                 }
             },
         },
@@ -349,9 +356,9 @@ async def test_an_empty_or_wrong_address_says_so_and_shows_the_form_again(
     )
     assert len(_elicitations(client)) == 2
     # The link goes to the thread once per sign-in, not once per form.
-    links = [t for t in _texts(client, session_id) if "[Open the sign-in page]" in t]
+    links = [t for t in _texts(client, session_id) if "[open the sign-in page]" in t]
     assert len(links) == 1
-    expected = "has not finished yet" if not answer else "is not the address"
+    expected = "hasn't finished yet" if not answer else "isn't the address"
     assert any(expected in t for t in _texts(client, session_id))
     assert fake_servers.pasted == [PASTED]
 
@@ -544,3 +551,31 @@ async def test_the_form_goes_out_with_the_schema_type():
     assert params["mode"] == "form" and params["sessionId"] == "sess_1"
     assert params["requestedSchema"]["type"] == "object"
     assert params["requestedSchema"]["properties"]["address"]["type"] == "string"
+
+
+PASTE_URL = "https://auth.example/authorize?redirect_uri=http%3A%2F%2Flocalhost%2Fcallback"
+
+
+@pytest.mark.parametrize(
+    ("client_name", "url", "form"),
+    [
+        ("zed", URL, False),
+        ("zed", PASTE_URL, True),
+        ("t3-code", URL, True),
+        ("t3-code-provider-auth", URL, True),
+    ],
+)
+async def test_a_client_with_both_gets_its_link_dialog_unless_t3_or_a_paste_is_needed(
+    make_adapter, workspace, client, fake_servers, client_name, url, form
+):
+    adapter, session_id = await _session(make_adapter, workspace, BOTH_CAPABLE)
+    adapter._client_name = client_name
+    client.elicitation_gate = asyncio.Event()
+    fake_servers.handler("remote", url)
+    await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
+    [(_, message, mode)] = _elicitations(client)
+    expected = ElicitationFormSessionMode if form else ElicitationUrlSessionMode
+    assert isinstance(mode, expected)
+    if form:
+        assert "the page won't load: that's expected" in message or url == URL
+    client.elicitation_gate.set()

@@ -162,6 +162,20 @@ _FORM_LEFT_OPEN = "If the sign-in dialog is still open, you can close it."
 _SIGN_IN_FORMS = 3
 
 
+def _returns_by_itself(url: str) -> bool:
+    """Whether the browser's return from the sign-in at ``url`` reaches NOOA itself.
+
+    True for a loopback redirect (``http://127.0.0.1:<port>/…``: the
+    listener catches it); a fixed redirect such as ``http://localhost/callback``
+    (MaaS) is pasted.
+    """
+    from urllib.parse import parse_qs, urlsplit
+
+    redirect = (parse_qs(urlsplit(url).query).get("redirect_uri") or [""])[0]
+    parts = urlsplit(redirect)
+    return parts.scheme == "http" and parts.hostname == "127.0.0.1" and parts.port is not None
+
+
 def _sign_in_form(name: str, url: str) -> tuple[str, ElicitationSchema]:
     """The message and schema of an MCP sign-in form: the link and one address box.
 
@@ -171,25 +185,30 @@ def _sign_in_form(name: str, url: str) -> tuple[str, ElicitationSchema]:
     as plain text, where only a terminal that detects URLs makes it
     clickable. The clickable link goes to the thread (``_sign_in_link_text``).
     """
-    from nooa_atom.skills.mcp_servers import PASTE_HINT
-
-    message = f"Sign in to MCP server {name!r}:\n{url}\n\n{PASTE_HINT}"
+    if _returns_by_itself(url):
+        after = (
+            "The sign-in finishes on its own once you're signed in. If the page "
+            "doesn't load afterwards, copy its address from the browser and paste it below."
+        )
+    else:
+        after = (
+            "After you sign in, the page won't load: that's expected. Copy its address "
+            "from the browser's address bar and paste it below."
+        )
+    message = f"Sign in to MCP server {name!r} in your browser:\n{url}\n\n{after}"
     field = ElicitationStringPropertySchema(
         type="string",
         title="Sign-in address",
-        description=(
-            f"Sign-in page:\n{url}\n\n"
-            "If the page doesn't load after you sign in, paste its address here."
-        ),
+        description="The whole address from the browser's address bar after you sign in.",
     )
     return message, ElicitationSchema(properties={_SIGN_IN_FIELD: field})
 
 
 def _sign_in_link_text(name: str, url: str) -> str:
-    """The agent message a form sign-in starts with: a Markdown link, then the bare URL."""
+    """The agent message a form sign-in starts with: a Markdown link to the sign-in page."""
     # Keep the Markdown link target whole: a ")" or a space would end it.
     target = url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
-    return f"Sign in to MCP server {name!r}: [Open the sign-in page]({target})\n\n{url}"
+    return f"Sign in to MCP server {name!r}: [open the sign-in page]({target})."
 
 
 def _form_elicitation(conn: Any, session_id: str, message: str, schema: Any) -> Any:
@@ -393,6 +412,7 @@ class AtomACPAgent:
         # ``_poolside/session_steer`` meanwhile (receipt, text), in order:
         # the prompt stays open until they are handled (see ``_finish``).
         self._open: dict[str, int] = {}
+        self._client_name: str = ""
         # Sign-in dialogs each session's open prompt waits for (_wait_sign_ins).
         self._sign_ins: dict[str, set[asyncio.Task[Any]]] = {}
         self._stopped_sign_ins: set[str] = set()
@@ -461,6 +481,8 @@ class AtomACPAgent:
         del kwargs
         self.client_capabilities = client_capabilities
         self._pool_dialects = pool_dialects(client_info)
+        # T3 Code shows URL elicitations only in its settings: sign-ins go to it as forms.
+        self._client_name = (getattr(client_info, "name", None) or "") if client_info else ""
         self._pool_client = bool(self._pool_dialects)
         self._pool_forms = self._pool_client
         return initialize_response(protocol_version, client_info)
@@ -1115,6 +1137,20 @@ class AtomACPAgent:
         """
         return self._client_shows_forms() and not self._pool_forms
 
+    def _sign_in_uses_form(self, url: str) -> bool:
+        """Form (link plus address box) or URL elicitation for the sign-in at ``url``.
+
+        A form for T3 Code (``clientInfo.name`` ``t3-code…``: it shows URL
+        elicitations only in its settings), for a sign-in whose browser
+        return nothing catches (the address must be pasted), and for a client
+        without URL elicitation. Otherwise the client's own link dialog.
+        """
+        if not self._signs_in_by_form():
+            return False
+        if not self._client_opens_urls() or self._client_name.startswith("t3-code"):
+            return True
+        return not _returns_by_itself(url)
+
     def _install_url_sign_in(self, session: Session) -> None:
         """Hand the session's MCP sign-ins to the client as a form or URL elicitation, if it can.
 
@@ -1132,7 +1168,7 @@ class AtomACPAgent:
             return
 
         def handler(name: str, url: str) -> None:
-            if self._signs_in_by_form():
+            if self._sign_in_uses_form(url):
                 sign_in = self._form_sign_in(session, servers, name, url)
             else:
                 sign_in = self._url_sign_in(session, servers, name, url)
@@ -1257,12 +1293,15 @@ class AtomACPAgent:
                     return
                 if address:
                     note = (
-                        f"That is not the address the sign-in of MCP server {name!r} "
-                        "ended on. Copy the whole address from the browser's address bar "
-                        "after you sign in."
+                        f"That isn't the address the sign-in of MCP server {name!r} "
+                        "ended on. After you sign in, copy the whole address from the "
+                        "browser's address bar and paste it again."
                     )
                 else:
-                    note = f"The sign-in of MCP server {name!r} has not finished yet."
+                    note = (
+                        f"The sign-in of MCP server {name!r} hasn't finished yet. Sign in "
+                        "in the browser first; paste the address only if the page doesn't load."
+                    )
                 await self._publish_text(session, note)
             await self._publish_text(session, paste_sign_in_text(name, url))
             await self._publish_sign_in_outcome(session, servers, name, waiter)

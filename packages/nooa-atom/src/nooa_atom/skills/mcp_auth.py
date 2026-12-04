@@ -422,9 +422,11 @@ class PastedSignIn:
             return await asyncio.wait_for(asyncio.shield(self._pasted), self._timeout)
         except TimeoutError:
             self.cancel()
+            minutes = self._timeout / 60
+            waited = f"{minutes:g} minutes" if minutes >= 1 else f"{self._timeout:g} seconds"
             raise SignInTimeoutError(
-                f"The sign-in was not completed within {self._timeout:g} seconds; "
-                "connect again to start a new one."
+                f"the sign-in was not finished within {waited}; approve or connect the "
+                "server again for a new sign-in link"
             ) from None
         except asyncio.CancelledError:
             self.cancel()
