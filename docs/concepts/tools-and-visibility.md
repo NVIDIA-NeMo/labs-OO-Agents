@@ -94,6 +94,15 @@ class SearchAgent(Agent, llm=llm):
 `@hidden` affects model visibility, not whether Python can call the method or
 whether tracing can record it.
 
+Deprecated methods and functions are excluded from API discovery automatically.
+Declare deprecation with the standard `@warnings.deprecated(...)` decorator
+(`typing_extensions.deprecated` on Python 3.12), or a `.. deprecated::` docstring
+directive. This applies to ordinary classes, agents, and skills; deprecated
+module functions are also excluded from generated-code globals. Python callers
+can still call the original functions, with their existing warning behavior.
+Types remain available for API annotations and structured results.
+An ordinary mention of deprecated inputs in a docstring does not hide a method.
+
 ## Progressive disclosure with `doc()`
 
 NOOA renders the agent's visible API with `doc(type(self))`. CodeAct also has a

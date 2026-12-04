@@ -3674,8 +3674,15 @@ Standard Python builtins and agent instance (`self`) are available."""
         # "defined here" check below treats any MRO module as own, not just the
         # leaf module. Fall back to the single (leaf) module when no agent
         # instance is available.
+        deprecated_names: frozenset[str] = frozenset()
         if agent is not None:
+            from nooa.agentdoc._visibility import _filter_mro_module_globals
+
             filtered = filter_mro_module_globals(type(agent))
+            # A removed callable must not turn into an unrelated dynamic class
+            # under the same name. Explicitly hidden bindings keep prior behavior.
+            declared = _filter_mro_module_globals(type(agent), include_deprecated=True)
+            deprecated_names = frozenset(declared).difference(filtered)
             own_module_names = {m.__name__ for m in iter_agent_mro_modules(type(agent))}
         else:
             filtered = filter_module_globals(agent_module)
@@ -3713,7 +3720,9 @@ Standard Python builtins and agent instance (`self`) are available."""
 
         # 3. Auto-import classes for skill/tool instances found on the agent
         if agent is not None:
-            self._import_dynamic_classes(agent, agent_module, context)
+            self._import_dynamic_classes(
+                agent, agent_module, context, reserved_names=deprecated_names
+            )
 
         # Note: Return type annotations are automatically included by steps 1-2
         # since they must be known symbols in the module namespace
@@ -3741,7 +3750,11 @@ Standard Python builtins and agent instance (`self`) are available."""
 
     @staticmethod
     def _import_dynamic_classes(
-        agent: Any, agent_module: types.ModuleType, context: dict[str, Any]
+        agent: Any,
+        agent_module: types.ModuleType,
+        context: dict[str, Any],
+        *,
+        reserved_names: frozenset[str] = frozenset(),
     ) -> None:
         """Auto-import classes for agent attributes not already in the execution context.
 
@@ -3760,7 +3773,7 @@ Standard Python builtins and agent instance (`self`) are available."""
 
             seen = set(context.keys())
             call = getattr(getattr(agent, "runtime", None), "current_call", None)
-            reserved = RUNTIME_NAMES | frozenset(getattr(call, "kwargs", {}))
+            reserved = RUNTIME_NAMES | reserved_names | frozenset(getattr(call, "kwargs", {}))
             if call is None:
                 # Out-of-call discovery (e.g. a host's context preview) uses the
                 # agent's declared turn entry when one exists. No method runs.

@@ -1547,12 +1547,13 @@ def _extract_methods(obj: type) -> list[CallableInfo]:
     """Extract public methods as CallableInfo objects.
 
     Filters out framework methods (Pydantic BaseModel methods, etc.)
-    and methods marked with @hidden.
+    and hidden or deprecated methods.
     """
-    from nooa.agentdoc._visibility import is_hidden_method
+    from nooa.agentdoc._visibility import _is_deprecated_callable, is_hidden_method
 
     methods = []
     seen_names = set()
+    documented_names = set()
 
     # Walk the MRO dictionaries directly instead of inspect.getmembers().
     # inspect.getmembers() calls getattr() for every name and can execute arbitrary
@@ -1565,24 +1566,30 @@ def _extract_methods(obj: type) -> list[CallableInfo]:
             if not inspect.isfunction(value) and not inspect.ismethod(value):
                 continue
 
+            if name in seen_names:
+                continue
+            if is_hidden_method(value) or is_hidden_method(raw):
+                # Python lookup stops at this override, even when discovery hides it.
+                # Falling back to a base method would document an implementation
+                # that calling obj.<name>() would not reach.
+                seen_names.add(name)
+                continue
+
             explicitly_shown = (
                 getattr(value, "_agentdoc_hidden", None) is False
                 or getattr(raw, "_agentdoc_hidden", None) is False
             )
             if name.startswith("_") and not explicitly_shown:
                 continue
-            if name in seen_names:
-                continue
             # Skip Pydantic BaseModel methods
             if name in _PYDANTIC_METHODS:
-                continue
-            if is_hidden_method(value) or is_hidden_method(raw):
                 continue
             seen_names.add(name)
             info = extract_callable_info(value)
             if isinstance(raw, classmethod):
                 info = dataclasses.replace(info, is_classmethod=True)
             methods.append(info)
+            documented_names.add(name)
 
     # Third pass: class-level metadata (covers C-extension methods that can't have
     # _agentdoc_hidden set directly — e.g. list.__init__ stored via __objclass__)
@@ -1595,10 +1602,13 @@ def _extract_methods(obj: type) -> list[CallableInfo]:
     for name, meta in fields_meta.items():
         if meta.get("hidden") is not False:
             continue
-        if name in seen_names:
+        if name in documented_names:
             continue
         value = getattr(obj, name, None)
-        if value is None or not callable(value):
+        # Explicit metadata may restore @hidden methods, including inherited ones.
+        # Deprecation remains excluded even when visibility is explicitly enabled.
+        raw = inspect.getattr_static(obj, name, None)
+        if value is None or not callable(value) or _is_deprecated_callable(raw):
             continue
         seen_names.add(name)
         methods.append(extract_callable_info(value))

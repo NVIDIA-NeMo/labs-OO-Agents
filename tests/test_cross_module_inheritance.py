@@ -15,6 +15,7 @@ import json
 import pytest
 
 from nooa.agentdoc.visibility import (
+    filter_module_globals,
     filter_mro_module_globals,
     iter_agent_mro_modules,
 )
@@ -82,6 +83,21 @@ def test_hidden_parent_symbols_stay_hidden():
     assert "API_KEY" not in g  # Annotated[str, hidden]
     assert "hidden_parent_util" not in g  # @hidden
     assert "HIDDEN_PARENT_SECRET" not in g  # with hidden:
+
+
+@pytest.mark.parametrize("name", ["ParentModel", "shared_util"])
+@pytest.mark.parametrize("same_object", [False, True])
+def test_private_binding_keeps_public_parent_binding(monkeypatch, name, same_object):
+    value = getattr(cross_module_parent, name)
+    private_value = value if same_object else type("PrivateBinding", (), {})
+    monkeypatch.setattr(cross_module_child, name, private_value, raising=False)
+    hidden_names = set(getattr(cross_module_child, "_agentdoc_hidden_names", set()))
+    monkeypatch.setattr(
+        cross_module_child, "_agentdoc_hidden_names", hidden_names | {name}, raising=False
+    )
+
+    assert name not in filter_module_globals(cross_module_child)
+    assert filter_mro_module_globals(ChildAgent)[name] is value
 
 
 def test_single_module_parent_still_works():

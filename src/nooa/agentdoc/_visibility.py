@@ -10,6 +10,9 @@ Explicitly hide with:
 - Annotated[T, hidden] on variables (module-level or fields)
 - ``with hidden:`` for imports and unannotated names at module level.
 
+Deprecated callables are also excluded, using PEP 702 metadata or Sphinx
+deprecation directives rather than an additional visibility annotation.
+
 filter_module_globals() returns all module names except those hidden by the above.
 Blocked modules are still stripped by the runtime after filtering.
 """
@@ -18,6 +21,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import re
 import sys
 import threading
 import types
@@ -85,22 +89,46 @@ def _is_dunder(name: str) -> bool:
     return name.startswith("__") and name.endswith("__")
 
 
-def is_hidden_method(func: Any) -> bool:
-    """Check if a method is marked with @hidden.
+def _is_deprecated_callable(func: Any) -> bool:
+    """Inspect deprecation separately so explicit visibility can override @hidden."""
+    if isinstance(getattr(func, "__deprecated__", None), str):
+        return True
+    docstring = getattr(func, "__doc__", None)
+    if isinstance(docstring, str) and re.search(
+        r"^\s*\.\. deprecated::(?:\s|$)", docstring, re.MULTILINE
+    ):
+        return True
+    if isinstance(func, property) and func.fget is not None:
+        return _is_deprecated_callable(func.fget)
+    if isinstance(func, functools.cached_property):
+        return _is_deprecated_callable(func.func)
+    if isinstance(func, (classmethod, staticmethod)):
+        return _is_deprecated_callable(func.__func__)
+    return False
 
-    Also checks the underlying function for descriptors where @hidden is
-    applied as the inner decorator — e.g. ``@property @hidden def foo``
-    stores the marker on ``property.fget``, not on the property wrapper.
-    """
+
+def _is_explicitly_hidden_callable(func: Any) -> bool:
+    """Check explicit hiding independently from deprecation metadata."""
     if getattr(func, "_agentdoc_hidden", False) is True:
         return True
-    # @property @hidden: hidden marker lives on fget, not the property object
     if isinstance(func, property) and func.fget is not None:
-        return getattr(func.fget, "_agentdoc_hidden", False) is True
-    # @cached_property @hidden: hidden marker lives on func
+        return _is_explicitly_hidden_callable(func.fget)
     if isinstance(func, functools.cached_property):
-        return getattr(func.func, "_agentdoc_hidden", False) is True
+        return _is_explicitly_hidden_callable(func.func)
+    if isinstance(func, (classmethod, staticmethod)):
+        return _is_explicitly_hidden_callable(func.__func__)
     return False
+
+
+def is_hidden_method(func: Any) -> bool:
+    """Check if a callable is explicitly hidden or deprecated.
+
+    Deprecation is declared through PEP 702's ``__deprecated__`` metadata or
+    a Sphinx ``.. deprecated::`` docstring directive. Ordinary mentions of
+    deprecated inputs do not affect visibility. Descriptors are inspected
+    through their underlying functions without invoking them.
+    """
+    return _is_explicitly_hidden_callable(func) or _is_deprecated_callable(func)
 
 
 def explicit_field_visibility(obj: Any, name: str) -> bool | None:
@@ -237,9 +265,14 @@ def filter_module_globals(module: types.ModuleType) -> dict[str, Any]:
     ``@hidden``, ``Annotated[T, hidden]``, or ``with hidden:``.
 
     Excludes names added to ``_agentdoc_hidden_names`` (via ``with hidden:``),
-    callables marked ``@hidden``, variables annotated ``Annotated[T, hidden]``,
+    hidden or deprecated callables, variables annotated ``Annotated[T, hidden]``,
     and internal agentdoc/dunder names.
     """
+    return _filter_module_globals(module, include_deprecated=False)
+
+
+def _filter_module_globals(module: types.ModuleType, *, include_deprecated: bool) -> dict[str, Any]:
+    """Apply module-local hiding, optionally retaining deprecated bindings for merging."""
     hidden_names: set[str] = getattr(module, "_agentdoc_hidden_names", set())
     result: dict[str, Any] = {}
     # Snapshot items to avoid "dictionary changed size during iteration" (e.g. lazy module attrs)
@@ -249,8 +282,14 @@ def filter_module_globals(module: types.ModuleType) -> dict[str, Any]:
             continue
         if _is_dunder(k) or k.startswith("_agentdoc_"):
             continue
-        if callable(v) and getattr(v, "_agentdoc_hidden", False) is True:
-            continue
+        if callable(v):
+            # Preserve module bindings' direct-marker semantics; descriptor
+            # unwrapping applies to class-member discovery instead.
+            if getattr(v, "_agentdoc_hidden", False) is True:
+                continue
+            # API types remain available for annotations and sandbox transport.
+            if not include_deprecated and not isinstance(v, type) and _is_deprecated_callable(v):
+                continue
         if is_hidden_module_variable(module, k):
             continue
         result[k] = v
@@ -301,7 +340,21 @@ def filter_mro_module_globals(agent_class: type) -> dict[str, Any]:
     ``filter_module_globals`` used to build generated-code globals for agents
     that inherit across modules.
     """
+    return _filter_mro_module_globals(agent_class, include_deprecated=False)
+
+
+def _filter_mro_module_globals(agent_class: type, *, include_deprecated: bool) -> dict[str, Any]:
+    """Overlay module bindings before filtering, preserving name positions and winners."""
     result: dict[str, Any] = {}
     for module in iter_agent_mro_modules(agent_class):
-        result.update(filter_module_globals(module))
-    return result
+        # Private bindings never replace public parents. Retain otherwise-visible
+        # deprecated bindings through the whole merge, so later overrides keep
+        # their original insertion position (also used for sandbox type priority).
+        result.update(_filter_module_globals(module, include_deprecated=True))
+    if include_deprecated:
+        return result
+    return {
+        name: value
+        for name, value in result.items()
+        if not (callable(value) and not isinstance(value, type) and _is_deprecated_callable(value))
+    }
