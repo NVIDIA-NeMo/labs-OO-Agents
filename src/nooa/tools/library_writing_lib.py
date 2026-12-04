@@ -122,10 +122,10 @@ class SkillWriting(Skill):
     - **Return value = agent prompt.** Don't just dump data — frame it.
       Tell the agent what the data means and what actions are available.
     - **``completions``** — tuple of subcommand names for tab-completion.
-      The TUI autocompletes ``/check <tab>`` → ``deps``, ``lint``, ``tests``.
+      A host can autocomplete ``/check <tab>`` → ``deps``, ``lint``, ``tests``.
     - **``argument_hint``** — shown in ``/help`` and tab-completion display.
     - **``output_to_agent=False``** — show the command's output to the user
-      in the TUI only, without spending an agent turn (useful for read-only
+      in the host only, without spending an agent turn (useful for read-only
       list/status commands).
     - Slash commands are discovered automatically when a skill is activated
       or hot-reloaded. No manual registration needed.
@@ -180,11 +180,20 @@ class SkillWriting(Skill):
 
     requires = ("nemo.shell",)
 
-    def __init__(self, agent: Any, path: Path, *, shell: Any = None) -> None:
+    def __init__(
+        self, agent: Any, path: Path, *, shell: Any = None, load_existing: bool = True
+    ) -> None:
         """Save new skills in ``path`` and load the skills already there.
 
         ``run_tests()`` runs in ``shell`` (an object with an async ``run()``);
         without one it uses the agent's ``nemo.shell`` skill, ``agent.shell``.
+
+        ``load_existing=False`` (needs the agent's SkillRegistry) loads none of
+        the skills already in ``path`` and does not put ``path`` on
+        ``sys.path``; a skill loads when ``create()`` or ``reload()`` is called
+        for it. Hosts pass it for an untrusted workspace
+        (``nooa.workspace_trust``) and call ``_load_existing()`` once the
+        workspace is trusted.
         """
         self._agent = agent
         self._shell = shell
@@ -192,6 +201,15 @@ class SkillWriting(Skill):
             self.requires = ()
         self._path = Path(path)
         self._path.mkdir(parents=True, exist_ok=True)
+        registry = self._registry()
+        if registry is None or load_existing:
+            self._load_existing()
+        elif _has_legacy_libs_dir(self._path):
+            registry.add_notice(LEGACY_LIBS_NOTICE)
+        super().__init__()
+
+    def _load_existing(self) -> None:
+        """Put ``path`` on ``sys.path``, then load and activate the skills in it."""
         if str(self._path) not in sys.path:
             sys.path.insert(0, str(self._path))
         # Discover and register skills via the SkillRegistry if the agent has
@@ -204,7 +222,6 @@ class SkillWriting(Skill):
                 registry.add_notice(LEGACY_LIBS_NOTICE)
         else:
             LibraryManager.install(self._agent, libs_dir=self._path)
-        super().__init__()
 
     def _registry(self) -> Any:
         """The agent's SkillRegistry, or None."""
@@ -344,7 +361,7 @@ class SkillWriting(Skill):
             if f"local.{lib_name}" in registry.loaded():
                 await registry.reload(f"local.{lib_name}")
             else:
-                registry.discover_libs(self._path)
+                registry.discover_libs(self._path, names=[lib_name])
             registry.activate([f"local.{lib_name}"])
             if f"local.{lib_name}" not in registry.loaded():
                 return (
@@ -360,7 +377,7 @@ class SkillWriting(Skill):
             description = "{first_line}"
             dependencies = []
         """)
-        (lib_dir / "pyproject.toml").write_text(pyproject)
+        (lib_dir / "pyproject.toml").write_text(pyproject, encoding="utf-8")
 
         # Scaffold a Skill subclass so doc(self.<lib>) shows methods.
         class_name = "".join(w.capitalize() for w in lib_name.split("_"))
@@ -370,7 +387,7 @@ class SkillWriting(Skill):
             f"class {class_name}(Skill):\n"
             f'    """{first_line}"""\n'
         )
-        (lib_dir / "__init__.py").write_text(init_content)
+        (lib_dir / "__init__.py").write_text(init_content, encoding="utf-8")
 
         return f"Created skill '{lib_name}' at {lib_dir}"
 
@@ -397,7 +414,7 @@ class SkillWriting(Skill):
         for py_file in lib_dir.rglob("*.py"):
             if py_file.name == "__init__.py":
                 continue
-            source = py_file.read_text()
+            source = py_file.read_text(encoding="utf-8")
             report = self._lint_source(source)
             rel = py_file.relative_to(lib_dir)
             all_errors.extend(f"{rel}: {e}" for e in report.errors)
@@ -425,7 +442,7 @@ class SkillWriting(Skill):
         if registry is not None:
             if f"local.{lib_name}" not in registry.loaded() and not is_code:
                 # A text skill (SKILL.md only): register it from its directory.
-                registry.discover_libs(lib_dir.parent)
+                registry.discover_libs(lib_dir.parent, names=[lib_name])
                 registry.activate([f"local.{lib_name}"])
                 if f"local.{lib_name}" in registry.loaded():
                     return f"Reloaded local.{lib_name}"
@@ -447,7 +464,15 @@ class SkillWriting(Skill):
         if conflict is not None:
             return f"Not loaded: {conflict}; choose another name for the skill"
         mgr = LibraryManager(self._agent, lib_dir.parent)
-        mgr._reload(lib_name)
+        entry = str(lib_dir.parent)
+        added = entry not in sys.path  # load_existing=False: only while importing this skill
+        if added:
+            sys.path.insert(0, entry)
+        try:
+            mgr._reload(lib_name)
+        finally:
+            if added and entry in sys.path:
+                sys.path.remove(entry)
         return f"Reloaded local.{lib_name}"
 
     async def repo_tree(self, directory: str = ".") -> str:
@@ -545,7 +570,7 @@ class SkillWriting(Skill):
         pyproject_path = self._path / lib_name / "pyproject.toml"
         if not pyproject_path.exists():
             return set()
-        return set(self._parse_pyproject_deps(pyproject_path.read_text()))
+        return set(self._parse_pyproject_deps(pyproject_path.read_text(encoding="utf-8")))
 
     def _parse_pyproject_deps(self, content: str) -> Sequence[str]:
         """Extract dependency names from pyproject.toml content."""
