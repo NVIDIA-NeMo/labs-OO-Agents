@@ -1,19 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MCP sign-ins go to a client that opens URLs as ACP URL elicitations."""
+"""MCP sign-ins go to the client as ACP form (link plus address box) or URL elicitations."""
 
 import asyncio
 
 import pytest
 from acp import PROTOCOL_VERSION, text_block
+from acp.agent.connection import _create_elicitation_request
 from acp.schema import (
     AgentMessageChunk,
     ClientCapabilities,
     ElicitationCapabilities,
     ElicitationFormCapabilities,
+    ElicitationFormSessionMode,
     ElicitationUrlCapabilities,
     ElicitationUrlSessionMode,
 )
+from acp.utils import serialize_params
 from atom_test_agents import ScriptedModels
 from nooa_atom.session.session import Session
 
@@ -60,6 +63,9 @@ class FakeServers:
         self.by_paste = True
         self.finished.set()
         return "Signed in; MCP server 'remote' is connected (tools: echo)."
+
+    def pasted_sign_in_name(self, text):
+        return "remote" if f"state={self.paste_state}" in text else None
 
     def finished_by_paste(self, name):
         by_paste, self.by_paste = self.by_paste, False
@@ -169,18 +175,8 @@ async def test_a_failed_elicitation_shows_the_paste_instructions(
     assert fake_servers.cancelled == []
 
 
-@pytest.mark.parametrize(
-    "capabilities",
-    [
-        None,
-        ClientCapabilities(elicitation=ElicitationCapabilities(form=ElicitationFormCapabilities())),
-    ],
-    ids=["no-capabilities", "forms-only"],
-)
-async def test_without_url_elicitation_the_sign_in_stays_pasted(
-    make_adapter, workspace, fake_servers, capabilities
-):
-    await _session(make_adapter, workspace, capabilities)
+async def test_without_elicitation_the_sign_in_stays_pasted(make_adapter, workspace, fake_servers):
+    await _session(make_adapter, workspace, None)
     assert fake_servers.handler is None
 
 
@@ -241,3 +237,249 @@ async def test_an_address_with_another_state_goes_to_the_model(
         await adapter.prompt(session_id, [text_block(other)])
     assert fake_servers.pasted == []
     assert other in submitted
+
+
+FORM_CAPABLE = ClientCapabilities(
+    elicitation=ElicitationCapabilities(form=ElicitationFormCapabilities())
+)
+BOTH_CAPABLE = ClientCapabilities(
+    elicitation=ElicitationCapabilities(
+        form=ElicitationFormCapabilities(), url=ElicitationUrlCapabilities()
+    )
+)
+
+
+class FakeRpc:
+    """The JSON-RPC connection under the fake client: request ids and notifications."""
+
+    def __init__(self, client) -> None:
+        self.client = client
+        self._next_request_id = 7
+
+    async def send_notification(self, method, params=None):
+        self.client.log.append(("notification", method, params))
+        self.client.changed.set()
+
+
+def _texts(client, session_id):
+    return [t.strip() for t in client.texts(AgentMessageChunk, session_id)]
+
+
+@pytest.mark.parametrize("capabilities", [FORM_CAPABLE, BOTH_CAPABLE], ids=["form", "form+url"])
+async def test_a_form_client_gets_one_form_with_the_link_and_an_address_box(
+    make_adapter, workspace, client, fake_servers, capabilities
+):
+    adapter, session_id = await _session(make_adapter, workspace, capabilities)
+    client.elicitation_gate = asyncio.Event()
+    fake_servers.handler("remote", URL)
+    await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
+    [(_, message, mode)] = _elicitations(client)
+    link = f"[Open the sign-in page]({URL})"
+    assert message == (
+        f"Sign in to MCP server 'remote': {link}\n\n"
+        "If the page doesn't load after you sign in, copy its address and paste it here."
+    )
+    assert isinstance(mode, ElicitationFormSessionMode)
+    # What goes on the wire (the acp library's serialization).
+    payload = serialize_params(_create_elicitation_request(message, mode, None))
+    assert payload == {
+        "sessionId": session_id,
+        "message": message,
+        "mode": "form",
+        # The library leaves out the schema's default "type": "object", as for
+        # every other form (_ask_choice).
+        "requestedSchema": {
+            "properties": {
+                "address": {
+                    "type": "string",
+                    "title": "Sign-in address",
+                    "description": f"{link}. If the page doesn't load after you sign in, "
+                    "paste its address here.",
+                }
+            },
+        },
+    }
+    [prop] = payload["requestedSchema"]["properties"].values()
+    assert prop["type"] == "string" and "enum" not in prop and "oneOf" not in prop
+    assert not payload["requestedSchema"].get("required")
+    client.elicitation_answers = [{"action": "cancel"}]
+    client.elicitation_gate.set()
+    await client.wait_for(lambda: fake_servers.cancelled == ["remote"], TIMEOUT)
+
+
+async def test_a_pasted_address_in_the_form_finishes_the_sign_in_without_the_model(
+    make_adapter, workspace, client, fake_servers
+):
+    adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
+    session = adapter.session(session_id)
+    client.elicitation_answers = [{"action": "accept", "content": {"address": f" {PASTED} "}}]
+    fake_servers.handler("remote", URL)
+    await client.wait_for(
+        lambda: any("is connected" in t for t in _texts(client, session_id)), TIMEOUT
+    )
+    await asyncio.sleep(0.05)
+    assert fake_servers.pasted == [PASTED]
+    assert [t for t in _texts(client, session_id) if "is connected" in t] == [
+        "Signed in; MCP server 'remote' is connected (tools: echo)."
+    ]
+    assert len(_elicitations(client)) == 1
+    assert fake_servers.cancelled == []
+    assert session.info.turn_count == 0
+    assert not session.handle.events.filter(type="ItemAdmitted")
+    assert "CODE_SENTINEL" not in str(session.transcript())
+    assert "CODE_SENTINEL" not in str(client.log[1:])
+
+
+@pytest.mark.parametrize("answer", ["", "http://127.0.0.1:5/callback?code=C&state=OTHER"])
+async def test_an_empty_or_wrong_address_says_so_and_shows_the_form_again(
+    make_adapter, workspace, client, fake_servers, answer
+):
+    adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
+    client.elicitation_answers = [
+        {"action": "accept", "content": {"address": answer}},
+        {"action": "accept", "content": {"address": PASTED}},
+    ]
+    fake_servers.handler("remote", URL)
+    await client.wait_for(
+        lambda: any("is connected" in t for t in _texts(client, session_id)), TIMEOUT
+    )
+    assert len(_elicitations(client)) == 2
+    expected = "has not finished yet" if not answer else "is not the address"
+    assert any(expected in t for t in _texts(client, session_id))
+    assert fake_servers.pasted == [PASTED]
+
+
+@pytest.mark.parametrize("action", ["decline", "cancel"])
+async def test_declining_the_form_cancels_the_sign_in(
+    make_adapter, workspace, client, fake_servers, action
+):
+    adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
+    client.elicitation_answers = [{"action": action}]
+    fake_servers.handler("remote", URL)
+    await client.wait_for(
+        lambda: any("cancelled" in t for t in _texts(client, session_id)), TIMEOUT
+    )
+    assert fake_servers.cancelled == ["remote"]
+    assert _texts(client, session_id)[-1] == "Sign-in to MCP server 'remote' cancelled."
+
+
+async def test_the_loopback_finishing_first_withdraws_the_form(
+    make_adapter, workspace, client, fake_servers
+):
+    adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
+    client._conn = FakeRpc(client)
+    client.elicitation_gate = asyncio.Event()
+    fake_servers.handler("remote", URL)
+    await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
+    fake_servers.finished.set()
+    await client.wait_for(
+        lambda: any("is connected" in t for t in _texts(client, session_id)), TIMEOUT
+    )
+    assert ("notification", "$/cancel_request", {"requestId": 7}) in client.log
+    # The withdrawal goes before the outcome.
+    withdrawn = client.log.index(("notification", "$/cancel_request", {"requestId": 7}))
+    [connected] = [
+        i
+        for i, e in enumerate(client.log)
+        if e[0] == "update"
+        and "is connected" in getattr(getattr(e[2], "content", None), "text", "")
+    ]
+    assert withdrawn < connected
+    # A late answer from the client is harmless.
+    client.elicitation_answers = [{"action": "cancel"}]
+    client.elicitation_gate.set()
+    await asyncio.sleep(0.05)
+    assert fake_servers.cancelled == []
+    assert [t for t in _texts(client, session_id) if "is connected" in t] == [
+        "Signed in; MCP server 'remote' is connected (tools: echo)."
+    ]
+
+
+async def test_a_composer_paste_withdraws_the_form_and_reports_once(
+    make_adapter, workspace, client, fake_servers
+):
+    adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
+    client._conn = FakeRpc(client)
+    client.elicitation_gate = asyncio.Event()
+    fake_servers.handler("remote", URL)
+    await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
+    response = await adapter.prompt(session_id, [text_block(PASTED)])
+    assert response.stop_reason == "end_turn"
+    await client.wait_for(
+        lambda: ("notification", "$/cancel_request", {"requestId": 7}) in client.log, TIMEOUT
+    )
+    await asyncio.sleep(0.05)
+    assert [t for t in _texts(client, session_id) if "is connected" in t] == [
+        "Signed in; MCP server 'remote' is connected (tools: echo)."
+    ]
+
+
+async def test_a_failed_form_request_shows_the_paste_instructions(
+    make_adapter, workspace, client, fake_servers, monkeypatch
+):
+    adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
+
+    async def fail(message, mode, **kwargs):
+        raise RuntimeError("no forms after all")
+
+    monkeypatch.setattr(client, "create_elicitation", fail)
+    fake_servers.handler("remote", URL)
+    await client.wait_for(
+        lambda: any("paste it here" in t for t in _texts(client, session_id)), TIMEOUT
+    )
+    assert URL in _texts(client, session_id)[-1]
+    assert fake_servers.cancelled == []
+
+
+async def test_withdrawing_sends_cancel_request_over_a_real_acp_connection():
+    """``_withdrawable`` with the acp library: the request's own id is cancelled."""
+    import json
+    import socket
+    from types import SimpleNamespace
+
+    from acp.agent.connection import AgentSideConnection
+    from acp.schema import ElicitationSchema
+    from nooa_atom.acp.server import _withdrawable
+
+    left, right = socket.socketpair()
+    agent_reader, agent_writer = await asyncio.open_connection(sock=left)
+    client_reader, client_writer = await asyncio.open_connection(sock=right)
+    conn = AgentSideConnection(
+        SimpleNamespace(on_connect=lambda conn: None),
+        agent_writer,
+        agent_reader,
+        listening=False,
+        use_unstable_protocol=True,
+    )
+    conn._conn._next_request_id = 40
+    listener = asyncio.ensure_future(conn.listen())
+    try:
+        request = _withdrawable(
+            conn,
+            conn.create_elicitation(
+                message="m",
+                mode=ElicitationFormSessionMode(
+                    session_id="s", requested_schema=ElicitationSchema()
+                ),
+            ),
+        )
+        task = asyncio.ensure_future(request)
+        sent = json.loads(await asyncio.wait_for(client_reader.readline(), TIMEOUT))
+        assert sent["method"] == "elicitation/create" and sent["id"] == 40
+        task.cancel()
+        withdrawn = json.loads(await asyncio.wait_for(client_reader.readline(), TIMEOUT))
+        assert withdrawn["method"] == "$/cancel_request"
+        assert withdrawn["params"] == {"requestId": 40}
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # A late answer to the withdrawn request is dropped.
+        late = {"jsonrpc": "2.0", "id": 40, "result": {"action": "accept"}}
+        client_writer.write((json.dumps(late) + "\n").encode())
+        await client_writer.drain()
+        await asyncio.sleep(0.05)
+        assert not listener.done()
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+        await conn.close()
+        client_writer.close()

@@ -7,6 +7,18 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `nooa-atom`: MCP sign-in as one form dialog. When the client advertises
+  `elicitation.form` (and is not Pool), an MCP server's sign-in in a root
+  session is one `elicitation/create` with `mode: "form"`: the message has
+  the Markdown sign-in link and the paste hint, and the form one optional
+  string field `address` ("Sign-in address") for the address the browser
+  ended on. A pasted address finishes the sign-in without the model; an
+  empty or wrong one says so and shows the form again (three forms at
+  most, then the paste text). Declining cancels the sign-in. When the
+  loopback listener (or a pasted prompt) finishes it first, the form is
+  withdrawn with `$/cancel_request` and the outcome is posted; a late answer
+  is ignored. URL-only clients keep the URL elicitation.
+
 - `nooa-atom`: MCP sign-in through ACP URL elicitation. When the client
   advertises `elicitation.url`, an MCP server's OAuth sign-in in a root
   session is sent as `elicitation/create` with `mode: "url"` (its message
