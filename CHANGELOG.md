@@ -34,6 +34,24 @@ to follow semantic versioning.
   signatures) and sends them back unchanged, and turns every SDK and HTTP
   error into an `LLMFailure` kind. It passes the adapter contract suite on
   responses hand-written in the shape the API returns. Nothing uses it yet.
+- `nooa.llm.adapters.openai_responses` adds the `openai-responses` adapter for
+  the OpenAI Responses API, built on the `openai` SDK with SDK retries off,
+  and its config schema `OpenAIResponsesSettings` (model, address, key
+  variable, and the sampling, reasoning, reasoning-summary, reply-ceiling,
+  `store`, `truncation`, prompt-caching and safety settings fixed at load).
+  Instructions stay at their place as developer or system messages; images
+  and PDFs go inline or as links, also inside tool results. Earlier outputs
+  go back as the exact items the API returned, so reasoning carries across
+  turns: with `store` off (the default) the adapter asks for encrypted
+  reasoning when the model reasons or the request sends reasoning back, and
+  sends it back. It maps tool choice,
+  output types (strict JSON schema when the endpoint offers it and the
+  schema allows it; a reply that calls tools is not parsed), explicit
+  prompt-cache breakpoints, failed responses and every SDK and HTTP error to
+  an `LLMFailure` kind, and passes the adapter contract suite on responses
+  hand-written in the shape the API returns. The helpers both OpenAI
+  adapters share (key and client options, strict schemas, answer parsing,
+  error mapping) move to one private module. Nothing uses it yet.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default

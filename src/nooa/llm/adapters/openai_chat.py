@@ -60,19 +60,27 @@ Retries are the ``LLM`` class's job: the SDK clients are built with
 
 from __future__ import annotations
 
-import json
-import math
-import os
-import re
 from collections.abc import Mapping
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 
 import httpx
 import openai
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from nooa.llm.adapters._openai_common import (
+    CODE_KINDS,
+    DEFAULT_BASE_URL,
+    PromptCacheOptions,
+    check_tool_name,
+    client_options,
+    failure,
+    json_instruction,
+    keep_last_breakpoints,
+    parse_answer,
+    plain,
+    schema_name,
+    strict_schema,
+)
 from nooa.llm.capabilities import Capabilities
 from nooa.llm.errors import FailureKind, LLMFailure
 from nooa.llm.types import (
@@ -95,8 +103,6 @@ from nooa.media import Audio, File, Image, Media, Video
 __all__ = ["ADAPTER_NAME", "OpenAIChatAdapter", "OpenAIChatSettings", "PromptCacheOptions"]
 
 ADAPTER_NAME = "openai-chat"
-_DEFAULT_BASE_URL = "https://api.openai.com/v1"
-_TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _AUDIO_FORMATS = {
     "audio/wav": "wav",
     "audio/x-wav": "wav",
@@ -105,21 +111,6 @@ _AUDIO_FORMATS = {
     "audio/mp3": "mp3",
 }
 _STRUCTURED_FORMATS = frozenset({"json_schema", "json_object"})
-_MAX_BREAKPOINTS = 4  # explicit prompt_cache_breakpoint marks the API takes per request
-
-
-class PromptCacheOptions(BaseModel):
-    """The request's ``prompt_cache_options``.
-
-    ``mode`` ``explicit`` turns OpenAI's own (implicit) breakpoint off; the
-    adapter then marks the end of the prompt before each ``CacheBoundary``.
-    Fields left ``None`` are not sent.
-    """
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    mode: Literal["implicit", "explicit"] | None = None
-    ttl: Literal["30m"] | None = None
 
 
 class OpenAIChatSettings(BaseModel):
@@ -133,7 +124,7 @@ class OpenAIChatSettings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     model: str = Field(min_length=1, description="Model name the server knows")
-    base_url: str = Field(default=_DEFAULT_BASE_URL, min_length=1)
+    base_url: str = Field(default=DEFAULT_BASE_URL, min_length=1)
     api_key_env: str | None = Field(
         default="OPENAI_API_KEY",
         description="Environment variable holding the API key; None for servers without keys",
@@ -197,23 +188,7 @@ class OpenAIChatAdapter:
         sync_http_client: httpx.Client | None = None,
     ) -> None:
         _check_capabilities(capabilities)
-        api_key = "no-key"  # the SDK needs some key; each request then drops the header
-        if settings.api_key_env is not None:
-            api_key = os.environ.get(settings.api_key_env, "")
-            if not api_key:
-                raise LLMFailure(
-                    "config",
-                    f"{ADAPTER_NAME}: the API key variable {settings.api_key_env} is not set",
-                )
-        options: dict[str, Any] = {
-            "api_key": api_key,
-            "organization": settings.organization,
-            "project": settings.project,
-            "base_url": settings.base_url,
-            "timeout": settings.timeout,
-            "max_retries": 0,  # the LLM class is the only retry owner
-            "default_headers": settings.default_headers or None,
-        }
+        options = client_options(ADAPTER_NAME, settings)  # SDK retries off
         self.settings = settings
         self.capabilities = capabilities
         self.replay_scope = f"{ADAPTER_NAME}:{settings.base_url}:{settings.model}"
@@ -261,7 +236,7 @@ class OpenAIChatAdapter:
                 if part is not None and all(part is not mark for mark in marks):
                     marks.append(part)
             # otherwise OpenAI caches prompt prefixes on its own
-        _keep_last_breakpoints(marks)
+        keep_last_breakpoints(marks)
         body: dict[str, Any] = {"model": settings.model, "messages": messages}
         if request.tools:
             body["tools"] = [_tool(tool) for tool in request.tools]
@@ -303,11 +278,11 @@ class OpenAIChatAdapter:
         schema = output_type.model_json_schema()
         formats = self.capabilities.structured_output
         if "json_schema" in formats:
-            strict = _strict_schema(schema)
+            strict = strict_schema(schema)
             body["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
-                    "name": _schema_name(output_type),
+                    "name": schema_name(output_type),
                     "schema": strict if strict is not None else schema,
                     "strict": strict is not None,
                 },
@@ -316,11 +291,7 @@ class OpenAIChatAdapter:
         if "json_object" in formats:
             body["response_format"] = {"type": "json_object"}
         body["messages"].append(
-            {
-                "role": self.settings.instruction_role,
-                "content": "Answer with only one JSON object that fits this JSON schema, "
-                "with no other text:\n" + json.dumps(schema),
-            }
+            {"role": self.settings.instruction_role, "content": json_instruction(schema)}
         )
 
     # ---- response ----
@@ -378,8 +349,13 @@ class OpenAIChatAdapter:
         finish = _finish_reason(reason, has_calls)
         parsed = None
         if request.output_type is not None and not has_calls:
-            parsed = _parse(
-                request.output_type, content, refusal, finish, reason == "content_filter"
+            parsed = parse_answer(
+                ADAPTER_NAME,
+                request.output_type,
+                content or "",
+                refusal or "",
+                finish,
+                filtered=reason == "content_filter",
             )
         return LLMResponse(
             output=Output(parts=tuple(parts), replay_scope=self.replay_scope),
@@ -502,27 +478,18 @@ def _assistant_message(turn: Output) -> dict[str, Any] | None:
                 "function": {"name": part.name, "arguments": part.arguments},
             }
             if isinstance(part.native, Mapping):
-                call = {**_plain(part.native), **call}
+                call = {**plain(part.native), **call}
             calls.append(call)
     if not text and not calls:
         return None  # it held only reasoning, which needs a message to go with
     message: dict[str, Any] = {}
     for part in turn.parts:
         if isinstance(part, Reasoning) and isinstance(part.native, Mapping):
-            message.update(_plain(part.native))
+            message.update(plain(part.native))
     message.update({"role": "assistant", "content": text or None})
     if calls:
         message["tool_calls"] = calls
     return message
-
-
-def _plain(value: Any) -> Any:
-    """A JSON value of ``native`` data (kept frozen) as plain dicts and lists."""
-    if isinstance(value, Mapping):
-        return {key: _plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    return value
 
 
 _BREAKPOINT_PARTS = frozenset({"text", "image_url", "input_audio", "file"})
@@ -548,24 +515,10 @@ def _mark_cache_breakpoint(messages: list[dict[str, Any]]) -> dict[str, Any] | N
     return None
 
 
-def _keep_last_breakpoints(marks: list[dict[str, Any]]) -> None:
-    """Take the mark off all but the last ``_MAX_BREAKPOINTS`` of ``marks`` (in prompt order).
-
-    The API takes at most four breakpoints per request; the last ones cover
-    the longest prefixes, so they are the ones kept.
-    """
-    for part in marks[: max(0, len(marks) - _MAX_BREAKPOINTS)]:
-        part.pop("prompt_cache_breakpoint", None)
-
-
 def _tool(tool: Any) -> dict[str, Any]:
-    if not _TOOL_NAME.fullmatch(tool.name):
-        raise LLMFailure(
-            "bad_request",
-            f"{ADAPTER_NAME}: tool name {tool.name!r} must be 1-64 letters, digits, '_' or '-'",
-        )
+    check_tool_name(ADAPTER_NAME, tool.name)
     schema = tool.parameters_model.model_json_schema()
-    strict = _strict_schema(schema)
+    strict = strict_schema(schema)
     function: dict[str, Any] = {
         "name": tool.name,
         "description": tool.description,
@@ -580,97 +533,6 @@ def _tool_choice(choice: str) -> Any:
     if choice in ("auto", "required", "none"):
         return choice
     return {"type": "function", "function": {"name": choice}}
-
-
-class _NotStrict(Exception):
-    """The schema can't be sent in strict mode."""
-
-
-def _strict_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
-    """``schema`` made fit for strict mode, or ``None`` when it can't be.
-
-    Strict mode needs every object to list all its properties as required and
-    to forbid others. Like the openai SDK's own conversion, this walks only
-    the schema's keywords (``$defs``, ``properties``, ``items``, ``anyOf``,
-    ``allOf``), sets ``additionalProperties: false`` on nodes of type
-    ``object``, drops ``null`` defaults and replaces a ``$ref`` that has other
-    keys beside it (a nested model with a description, or the root of a
-    recursive model) with the schema it points to. Unlike the SDK it does not
-    make optional fields required, which would change the type: a schema with
-    optional fields or open objects (such as ``dict`` fields), or a ``$ref``
-    with other keys inside the schema it points to, is sent as it is,
-    without strict mode. Plain ``$ref`` nodes are kept, so recursive models
-    stay strict.
-    """
-    root = json.loads(json.dumps(schema))  # a deep copy; the walk changes it in place
-    try:
-        return _strict_node(root, root, ())
-    except _NotStrict:
-        return None
-
-
-def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) -> dict[str, Any]:
-    if not isinstance(node, dict):
-        raise _NotStrict("a schema that is not an object")
-    for keyword in ("$defs", "definitions"):
-        defs = node.get(keyword)
-        if isinstance(defs, dict):
-            for name, sub in defs.items():
-                defs[name] = _strict_node(sub, root, expanding)
-    ref = node.get("$ref")
-    if isinstance(ref, str) and len(node) > 1:
-        if ref in expanding:
-            raise _NotStrict(f"{ref} expands into itself")
-        target = json.loads(json.dumps(_resolve_ref(root, ref)))  # copied before node changes
-        rest = {key: value for key, value in node.items() if key != "$ref"}
-        node.clear()
-        node.update({**target, **rest})  # the node's own keys win
-        return _strict_node(node, root, (*expanding, ref))
-    if node.get("type") == "object":
-        properties = node.get("properties", {})
-        if not isinstance(properties, dict):
-            raise _NotStrict("properties that are not an object")
-        if set(node.get("required", ())) != set(properties):
-            raise _NotStrict("an optional property")
-        if node.get("additionalProperties", False) is not False:
-            raise _NotStrict("an open object")
-        node["additionalProperties"] = False
-    properties = node.get("properties")
-    if isinstance(properties, dict):
-        for name, sub in properties.items():
-            properties[name] = _strict_node(sub, root, expanding)
-    items = node.get("items")
-    if isinstance(items, dict):
-        node["items"] = _strict_node(items, root, expanding)
-    for keyword in ("anyOf", "allOf"):
-        variants = node.get(keyword)
-        if isinstance(variants, list):
-            node[keyword] = [_strict_node(sub, root, expanding) for sub in variants]
-    all_of = node.get("allOf")
-    if isinstance(all_of, list) and len(all_of) == 1:
-        node.pop("allOf")
-        node.update(all_of[0])
-    if "default" in node and node["default"] is None:
-        node.pop("default")
-    return node
-
-
-def _resolve_ref(root: dict[str, Any], ref: str) -> dict[str, Any]:
-    if not ref.startswith("#/"):
-        raise _NotStrict(f"a $ref outside the schema: {ref}")
-    target: Any = root
-    for key in ref[2:].split("/"):
-        if not isinstance(target, dict) or key not in target:
-            raise _NotStrict(f"a $ref that points nowhere: {ref}")
-        target = target[key]
-    if not isinstance(target, dict):
-        raise _NotStrict(f"a $ref to something that is not a schema: {ref}")
-    return target
-
-
-def _schema_name(output_type: type[BaseModel]) -> str:
-    name = re.sub(r"[^A-Za-z0-9_-]", "_", output_type.__name__)[:64]
-    return name or "answer"
 
 
 # ---- response helpers ----
@@ -713,45 +575,6 @@ def _finish_reason(reason: object, has_tool_calls: bool) -> FinishReason:
     return "error"
 
 
-def _parse(
-    output_type: type[BaseModel],
-    content: str | None,
-    refusal: str | None,
-    finish: FinishReason,
-    filtered: bool,
-) -> BaseModel:
-    """The answer validated into ``output_type``, or the failure that explains why not."""
-    if refusal and not content:
-        raise LLMFailure("bad_request", f"{ADAPTER_NAME}: the model refused: {refusal}")
-    text = _strip_fence(content or "")
-    try:
-        return output_type.model_validate_json(text)
-    except ValidationError as exc:
-        if finish == "length":
-            raise LLMFailure(
-                "output_limit",
-                f"{ADAPTER_NAME}: the answer was cut off at the reply ceiling "
-                f"before it fit {output_type.__name__}",
-            ) from exc
-        if filtered:
-            raise LLMFailure(
-                "bad_request",
-                f"{ADAPTER_NAME}: the content filter stopped the answer "
-                f"before it fit {output_type.__name__}",
-            ) from exc
-        raise LLMFailure(
-            "bad_request",
-            f"{ADAPTER_NAME}: the answer does not fit {output_type.__name__}: "
-            f"{exc.error_count()} validation error(s)",
-        ) from exc
-
-
-def _strip_fence(text: str) -> str:
-    """The JSON inside a Markdown code fence, for answers without a response format."""
-    match = re.fullmatch(r"\s*```(?:json)?\s*\n(.*)\n\s*```\s*", text, re.DOTALL)
-    return match.group(1) if match else text
-
-
 def _usage(usage: Any) -> LLMUsage | None:
     if usage is None:
         return None
@@ -771,14 +594,7 @@ def _usage(usage: Any) -> LLMUsage | None:
 # ---- errors ----
 
 _CODE_KINDS: dict[str, FailureKind] = {
-    "context_length_exceeded": "context_window",
-    "string_above_max_length": "context_window",
-    "model_not_found": "config",
-    "unsupported_parameter": "config",
-    "unsupported_value": "config",
-    "insufficient_quota": "config",
-    "billing_hard_limit_reached": "config",
-    "billing_not_active": "config",
+    **CODE_KINDS,
     "invalid_image": "media_rejected",
     "invalid_image_format": "media_rejected",
     "invalid_image_url": "media_rejected",
@@ -788,128 +604,11 @@ _CODE_KINDS: dict[str, FailureKind] = {
     "image_too_large": "media_limit",
     "too_many_images": "media_limit",
 }
-_CONTEXT_PHRASES = (
-    "maximum context length",
-    "context length",
-    "context_length",
-    "context window",
-    "prompt is too long",
-    "too many tokens",
-)
+_CEILING_FIELDS = ("max_tokens", "max_completion_tokens")
 
 
 def _failure(exc: openai.OpenAIError | httpx.HTTPError, request: LLMRequest) -> LLMFailure:
-    """The ``LLMFailure`` that stands for an SDK or HTTP exception.
-
-    Only those are mapped; any other exception is a bug and propagates (the
-    ``LLM`` class reports it).
-    """
-    if isinstance(exc, openai.APIStatusError):
-        status = exc.status_code
-        code, message = _error_details(exc.body)
-        kind = _status_kind(status, code, message, request)
-        if kind in ("transient", "timeout") and _should_not_retry(exc.response.headers):
-            kind = "bad_request"
-        detail = f": {message}" if message else ""
-        return LLMFailure(
-            kind,
-            f"{ADAPTER_NAME}: HTTP {status}{f' {code}' if code else ''}{detail}",
-            retry_after=_retry_after(exc.response.headers),
-            status_code=status,
-        )
-    if isinstance(exc, (openai.APITimeoutError, httpx.TimeoutException)):
-        return LLMFailure("timeout", f"{ADAPTER_NAME}: the request timed out")
-    if isinstance(exc, (openai.APIConnectionError, httpx.TransportError)):
-        cause = exc.__cause__ or exc
-        return LLMFailure("transient", f"{ADAPTER_NAME}: connection failed: {cause}")
-    return LLMFailure(
-        "bad_request", f"{ADAPTER_NAME}: the call failed: {type(exc).__name__}: {exc}"
+    """The ``LLMFailure`` for an SDK or HTTP exception; other exceptions propagate."""
+    return failure(
+        exc, request, adapter=ADAPTER_NAME, code_kinds=_CODE_KINDS, ceiling_fields=_CEILING_FIELDS
     )
-
-
-def _should_not_retry(headers: Mapping[str, str]) -> bool:
-    """True when the server says, with ``x-should-retry: false``, that a retry can't help.
-
-    The SDK honours that header in its own retry loop. A status that is
-    otherwise transient (408, 409, 5xx) then maps to ``bad_request``, which
-    the ``LLM`` class does not retry; 429 stays ``rate_limit``.
-    """
-    return headers.get("x-should-retry", "").strip().lower() == "false"
-
-
-def _error_details(body: object) -> tuple[str, str]:
-    """The error code (or type) and message of an error body."""
-    if isinstance(body, Mapping) and isinstance(body.get("error"), Mapping):
-        body = body["error"]
-    if not isinstance(body, Mapping):
-        return "", str(body or "")
-    code = body.get("code") or body.get("type") or ""
-    message = body.get("message") or ""
-    return str(code), str(message)
-
-
-def _status_kind(status: int, code: str, message: str, request: LLMRequest) -> FailureKind:
-    if code in _CODE_KINDS:
-        return _CODE_KINDS[code]
-    if status == 429:
-        return "rate_limit"
-    if status == 408:
-        return "timeout"
-    if status == 409 or status >= 500:
-        return "transient"
-    if status in (401, 403):
-        return "auth"
-    if status == 404:
-        return "config"
-    if status == 413:
-        return "media_limit" if _has_media(request) else "context_window"
-    text = message.lower()
-    if any(phrase in text for phrase in _CONTEXT_PHRASES):
-        return "context_window"
-    if ("max_tokens" in text or "max_completion_tokens" in text) and (
-        "too large" in text or "at most" in text or "exceed" in text
-    ):
-        return "config"  # the reply ceiling set at load is above what the model allows
-    if "image" in text:
-        if "too large" in text or "too many" in text or "exceed" in text:
-            return "media_limit"
-        if "invalid" in text or "unsupported" in text or "could not" in text:
-            return "media_rejected"
-    return "bad_request"
-
-
-def _has_media(request: LLMRequest) -> bool:
-    for turn in request.turns:
-        if not isinstance(turn, Input):
-            continue
-        for part in turn.parts:
-            content = part.content if isinstance(part, ToolResult) else (part,)
-            if isinstance(content, tuple) and any(isinstance(c, Media) for c in content):
-                return True
-    return False
-
-
-def _retry_after(headers: Mapping[str, str]) -> float | None:
-    """Seconds to wait from ``retry-after-ms`` or ``retry-after`` (seconds or a date)."""
-    raw_ms = headers.get("retry-after-ms")
-    if raw_ms is not None:
-        try:
-            value = float(raw_ms) / 1000
-        except ValueError:
-            value = math.nan
-        if math.isfinite(value) and value >= 0:
-            return value
-    raw = headers.get("retry-after")
-    if raw is None:
-        return None
-    try:
-        value = float(raw)
-    except ValueError:
-        try:
-            date = parsedate_to_datetime(raw)
-        except (TypeError, ValueError):
-            return None
-        if date.tzinfo is None:
-            return None
-        value = max(0.0, (date - datetime.now(UTC)).total_seconds())
-    return value if math.isfinite(value) and value >= 0 else None

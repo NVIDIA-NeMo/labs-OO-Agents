@@ -949,6 +949,6 @@ def test_a_self_expanding_ref_falls_back_to_a_loose_schema() -> None:
         },
         "$ref": "#/$defs/A",
     }
-    from nooa.llm.adapters.openai_chat import _strict_schema
+    from nooa.llm.adapters._openai_common import strict_schema as _strict_schema
 
     assert _strict_schema(schema) is None
