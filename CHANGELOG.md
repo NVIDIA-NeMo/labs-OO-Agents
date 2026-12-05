@@ -21,6 +21,31 @@ to follow semantic versioning.
   into `LLMFailure` (timeouts and connection errors are retried, unexpected
   exceptions become `bad_request` and are not), and an `observe` hook per
   call. Adds an adapter contract test suite. Nothing uses it yet.
+- `nooa.llm.adapters.litellm_chat` adds the `litellm-chat` adapter: any model
+  LiteLLM routes, called through `litellm.acompletion` / `litellm.completion`
+  in the Chat Completions format, with LiteLLM's and the provider SDK's
+  retries off (also against a process-wide `litellm.num_retries`), and its
+  config schema `LiteLLMChatSettings` (LiteLLM model string, endpoint, key
+  variable, API version, timeout, headers, the sampling settings
+  `temperature`, `top_p`, `top_k`, `frequency_penalty`, `presence_penalty`,
+  `stop`, `seed` and `user`, and the reasoning, reply-ceiling, tool and
+  caching settings fixed at load, plus checked `litellm_params` for
+  LiteLLM's provider options such as `vertex_project` or `aws_region_name`).
+  It maps instructions, inputs with images, audio, PDFs and video, tool
+  calls and results (ids a strict provider would reject are replaced by a
+  stable hash), tool choice, output types (strict JSON schema when the
+  endpoint offers it and the schema allows it; a reply that calls tools is
+  not parsed) and cache boundaries (`cache_control` on the last four; none
+  for Gemini and Vertex AI, where LiteLLM would create a billed context
+  cache), keeps the reasoning LiteLLM returns (Anthropic's signed thinking
+  blocks, `reasoning_content`, Gemini's thought signatures) and sends it
+  back unchanged, reports an empty reply as finish reason `error`, reports
+  cached, cache-write and reasoning tokens and LiteLLM's cost estimate, and
+  turns every LiteLLM and HTTP error into an `LLMFailure` kind from the
+  provider's real HTTP status and error body. It passes the adapter
+  contract suite for an OpenAI and an Anthropic model, with LiteLLM's own
+  translation running on responses hand-written in each API's shape.
+  Nothing uses it yet.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default
