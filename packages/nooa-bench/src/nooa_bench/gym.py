@@ -1027,6 +1027,10 @@ async def run_gym_episode(
             terminal_response_id=terminal_response_id,
             compactions=compactions,
         )
+        # A harness may report what it did outside the model's view (``gym_runtime``).
+        notes = getattr(agent, "gym_runtime", None)
+        if isinstance(notes, dict):
+            episode.runtime.update({str(key): str(value) for key, value in notes.items()})
         nonlocal gap_receipt
         if required or client._required_episode_policy is not None:
             guard = client._required_episode_policy

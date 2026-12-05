@@ -838,6 +838,8 @@ async def test_atom_phases_calls_the_environment_between_phases(tmp_path, wire, 
     assert episode.stop_reason == "completed", episode.error
     # Called once, after the first session's only model call and before the second session's.
     assert order == ["boundary after phase 0; model calls so far: 1"]
+    # The result says so too, for a reader who has only Gym's records.
+    assert episode.runtime["phases_run"] == "2" and episode.runtime["between_phases_calls"] == "1"
     first, second = (json.dumps(body) for body, _ in calls)
     # The model never sees the harness's own tool, in either session; it sees the other one.
     assert "session_boundary" not in first and "session_boundary" not in second

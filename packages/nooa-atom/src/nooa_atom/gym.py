@@ -643,6 +643,9 @@ class AtomPhases:
         self._gym_skill: tuple[Any, str] | None = None
         self.between_phases_tool = between_phases_tool
         self._between_phases: Any = None
+        # What this harness did that no model call shows. The Gym worker copies it into the
+        # result, so a reader of Gym's records can check it without the environment's own log.
+        self.gym_runtime: dict[str, str] = {"phases_run": "0", "between_phases_calls": "0"}
         # When the session now running started. The Gym worker reads it: the rollout's final
         # answer, and the response id Gym attributes it to, belong to the last session.
         self.root_since: float | None = None
@@ -691,8 +694,10 @@ class AtomPhases:
                     reply = await self._between_phases(completed_phase=index - 1)
                     if isinstance(reply, dict) and reply.get("error"):
                         raise RuntimeError(f"{self.between_phases_tool} failed: {reply['error']}")
+                    self.gym_runtime["between_phases_calls"] = str(index)
                 self.root_since = time.time()
                 result = await harness.solve(phase)
+                self.gym_runtime["phases_run"] = str(index + 1)
         finally:
             if self._owned_root is not None:
                 shutil.rmtree(self._owned_root, ignore_errors=True)
