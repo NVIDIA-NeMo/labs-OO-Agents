@@ -40,6 +40,9 @@ class _FrozenObject(Mapping):
     def __deepcopy__(self, memo):
         return self
 
+    def __reduce__(self):
+        return (_FrozenObject, (dict(self._values),))
+
 
 def freeze(value):
     """Return an immutable JSON value while rejecting lossy inputs."""
