@@ -11,6 +11,16 @@ to follow semantic versioning.
   `Text`, `ToolCall`, `Reasoning`, `LLMResponse`, `LLMUsage`, `Tool`,
   `CacheBoundary`) and the `LLMFailure` error. Nothing uses it yet;
   `nooa.unifiedllm` is unchanged.
+- `nooa.llm` gains the `LLM` class, the `Adapter` protocol and `Capabilities`.
+  `LLM` wraps one adapter and owns the behavior shared by every provider: the
+  history rule (media and tool turns the model can't take, and the reasoning
+  of outputs another adapter or model wrote, told apart by
+  `Output.replay_scope`, are masked in the request only), request checks,
+  retries with backoff and Retry-After (`RetrySettings`; rate limits are
+  counted apart from other retryable failures), turning every other exception
+  into `LLMFailure` (timeouts and connection errors are retried, unexpected
+  exceptions become `bad_request` and are not), and an `observe` hook per
+  call. Adds an adapter contract test suite. Nothing uses it yet.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default

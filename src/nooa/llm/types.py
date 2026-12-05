@@ -328,7 +328,8 @@ class LLMResponse(BaseModel):
     """What one model call returned.
 
     Append ``output`` to the history for the next request. ``parsed`` is set
-    when the request gave an ``output_type``; ``raw_response`` is the
+    when the request gave an ``output_type`` and the reply is the answer
+    (``None`` when the reply calls tools instead); ``raw_response`` is the
     provider's own response, for tracing and the adapters. Both are live
     objects: they are left out of dumps and ``repr``.
     """
