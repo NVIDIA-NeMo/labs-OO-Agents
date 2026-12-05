@@ -21,6 +21,29 @@ to follow semantic versioning.
   into `LLMFailure` (timeouts and connection errors are retried, unexpected
   exceptions become `bad_request` and are not), and an `observe` hook per
   call. Adds an adapter contract test suite. Nothing uses it yet.
+- `nooa.llm` gains the loader: `load_llm(alias, require=..., temperature=...,
+  reasoning_level=..., max_output_tokens=...)` reads an entry from the usual
+  `llm_config.yaml` files (or a given path or mapping) and returns a checked
+  `LLM` without contacting the endpoint. An entry names its adapter with the
+  required `adapter:` key, states what the endpoint supports in a
+  `capabilities:` block, and everything else is validated by that adapter's
+  config schema (unknown keys are named). Load settings go to each adapter's
+  own field; a reasoning level the model doesn't offer, a reply ceiling above
+  its limit and unmet requirements (`Need` flags and `Requirements`) fail at
+  load as `config` failures; a reasoning level set in the entry is checked
+  the same way, and a setting the adapter's API lacks (such as temperature
+  for `anthropic-messages`) fails at load. When no reply ceiling is set,
+  an adapter default above the model's limit is lowered to the limit.
+  The project's `llm_config.yaml` is read only when `include_project` is
+  true; hosts set the process default once with
+  `nooa.llm.loader.set_default_include_project` (default `True`; hosts for
+  untrusted workspaces must set `False`). `nooa.llm` exports `load_llm`,
+  `Need` and `Requirements`; the adapter table (`nooa.llm.registry`) imports
+  adapters only when used, and `nooa.llm.loader` keeps the helpers for
+  Connect and tests. `adapter_options` passes per-adapter constructor
+  options (for hosts and tests). Not yet: connection reuse across loads,
+  and traces and model identity, which come with the runtime wiring.
+  Nothing uses the loader yet; the old loaders are unchanged.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default
