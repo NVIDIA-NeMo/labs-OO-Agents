@@ -8,7 +8,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from tests.llm.adapters.litellm_chat_recordings import INSTALLED
+from tests.llm.adapters.litellm_replay import INSTALLED
 
 
 @pytest.fixture(autouse=True)

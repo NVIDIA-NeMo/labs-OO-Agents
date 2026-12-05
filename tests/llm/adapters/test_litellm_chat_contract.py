@@ -22,9 +22,8 @@ from tests.llm.adapters.litellm_chat_recordings import (
     ANTHROPIC_RECORDINGS,
     OPENAI_MODEL,
     OPENAI_RECORDINGS,
-    Replay,
-    install_replay,
 )
+from tests.llm.adapters.litellm_replay import Replay, install_replay
 from tests.llm.contract.suite import HTTP_ERRORS, SDK_RETRIED_CASES, AdapterContract
 
 KEY_ENV = "NOOA_TEST_LITELLM_KEY"

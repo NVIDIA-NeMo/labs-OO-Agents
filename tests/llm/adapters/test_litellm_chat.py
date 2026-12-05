@@ -50,15 +50,14 @@ from tests.llm.adapters.litellm_chat_recordings import (
     OPENAI_MODEL,
     SIGNATURE,
     THINKING,
-    Replay,
     anthropic_error,
     anthropic_lookup,
     completion,
-    install_replay,
     message,
     openai_error,
     text_block,
 )
+from tests.llm.adapters.litellm_replay import Replay, install_replay
 from tests.llm.contract.suite import PNG, PNG_BASE64, Answer, LookupArgs
 
 KEY_ENV = "NOOA_TEST_LITELLM_KEY"
