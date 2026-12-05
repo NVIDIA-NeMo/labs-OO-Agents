@@ -46,6 +46,44 @@ to follow semantic versioning.
   contract suite for an OpenAI and an Anthropic model, with LiteLLM's own
   translation running on responses hand-written in each API's shape.
   Nothing uses it yet.
+- `nooa.llm.adapters.litellm_responses` adds the `litellm-responses`
+  adapter: models LiteLLM routes, called through `litellm.aresponses` /
+  `litellm.responses` with OpenAI Responses input items. It is meant for
+  providers LiteLLM sends to their own Responses API (OpenAI, Azure, vLLM,
+  xAI, OpenRouter, a LiteLLM proxy); other providers go through LiteLLM's
+  chat bridge, which works but loses `store`, `include`, `truncation`,
+  `service_tier`, verbosity, the reasoning summary setting and the reason a
+  reply was incomplete (the adapter says so in its docstring and reads
+  whether a model is bridged the way LiteLLM's own dispatch does, from the
+  model string and `custom_llm_provider`, not `api_base`; the route is part
+  of the replay scope). Its config schema
+  `LiteLLMResponsesSettings` has the LiteLLM model string, endpoint, key
+  variable, API version, timeout and headers, and the settings fixed at
+  load: `max_output_tokens`, `temperature`, `top_p`, `reasoning_effort`,
+  `reasoning_summary`, `verbosity`, `instruction_role`, `store` (off by
+  default), `truncation`, `parallel_tool_calls`, `service_tier`, `user`,
+  `drop_params`, `cache_control`, `extra_body` and checked `litellm_params`.
+  Instructions stay at their place as developer (or system) messages; inputs
+  map to user messages and `function_call_output` items with images and
+  PDFs; earlier outputs go back as the exact items LiteLLM returned
+  (reasoning with its encrypted content, which with `store` off is asked for
+  when the model reasons; Anthropic's signed thinking and Gemini's thought
+  signatures through the bridge); tool-call ids a strict provider would
+  reject are hashed; cache boundaries mark the last four boundaries through
+  the bridge only. Responses map text (commentary is not the answer),
+  refusals, tool calls, reasoning, finish reasons (`length` for
+  `max_output_tokens`, and for an incomplete reply without a reason that
+  used all of a set `max_output_tokens`, so set it through the bridge or use
+  `litellm-chat`; an empty reply is `error`), usage and LiteLLM's cost;
+  failed, unfinished and malformed replies fail with a clear kind. The
+  helpers that are the same for both LiteLLM adapters (retry options, key
+  lookup, the `litellm_params` check, tool ids and names, strict schemas,
+  answer parsing, cost and the error mapping) move to
+  `nooa.llm.adapters._litellm_common`; `litellm-chat` imports them, unchanged
+  in behavior. It passes the adapter contract suite for an OpenAI model
+  (native) and an Anthropic model (through the bridge), with LiteLLM's own
+  translation running on responses hand-written in each API's shape.
+  Nothing uses it yet.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default

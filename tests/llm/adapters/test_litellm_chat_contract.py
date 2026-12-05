@@ -24,9 +24,8 @@ from tests.llm.adapters.litellm_chat_recordings import (
     OPENAI_ERROR_STATUS,
     OPENAI_MODEL,
     OPENAI_RECORDINGS,
-    Replay,
-    install_replay,
 )
+from tests.llm.adapters.litellm_replay import Replay, install_replay
 from tests.llm.contract.suite import ALL_KINDS, AdapterContract
 
 KEY_ENV = "NOOA_TEST_LITELLM_KEY"
