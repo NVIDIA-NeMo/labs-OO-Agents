@@ -11,6 +11,8 @@ Covers:
 import base64
 from pathlib import Path
 
+import pytest
+
 from nooa.media import Image, Video
 
 
@@ -97,6 +99,18 @@ class TestBaseBase64Data:
         result = img._base64_data()
 
         assert result == url
+
+    def test_base64_data_returns_the_inline_payload(self):
+        """base64_data() returns the payload of a base64 data URL."""
+        img = Image.from_bytes(b"hello", media_type="image/png")
+
+        assert base64.b64decode(img.base64_data()) == b"hello"
+
+    def test_base64_data_rejects_links_and_non_base64_data_urls(self):
+        """base64_data() raises ValueError for content that is not inline base64."""
+        for url in ("https://example.com/image.png", "data:image/svg+xml,<svg/>"):
+            with pytest.raises(ValueError, match="not an inline base64 data URL"):
+                Image.from_url(url, media_type="image/png").base64_data()
 
 
 class TestVideo:

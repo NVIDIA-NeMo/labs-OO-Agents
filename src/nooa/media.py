@@ -119,6 +119,16 @@ class Media:
             return self._data_url.split(",", 1)[1]
         return self._data_url
 
+    def base64_data(self) -> str:
+        """The base64 payload of inline content (a ``data:...;base64,`` URL).
+
+        Raises ``ValueError`` for a link or a data URL that is not base64.
+        """
+        header, comma, data = self._data_url.partition(",")
+        if not (comma and header[:5].lower() == "data:" and header.lower().endswith(";base64")):
+            raise ValueError(f"{type(self).__name__} content is not an inline base64 data URL")
+        return data
+
     @property
     def content_hash(self) -> str:
         """Short SHA-256 hash (8 hex chars) identifying this media's content."""
