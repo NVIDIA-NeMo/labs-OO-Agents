@@ -6,6 +6,14 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- New package `nooa.llm` with the request and response types of the new LLM
+  interface (`LLMRequest`, `Instructions`, `Input`, `ToolResult`, `Output`,
+  `Text`, `ToolCall`, `Reasoning`, `LLMResponse`, `LLMUsage`, `Tool`,
+  `CacheBoundary`) and the errors: `LLMFailure` with one subclass per
+  cause (`LLMRateLimited`, `LLMTransient`, `LLMTimeout`,
+  `LLMContextExceeded`, `LLMMediaLimit`, `LLMMediaRejected`,
+  `LLMOutputLimit`, `LLMBadRequest`, `LLMAuthError`, `LLMConfigError`).
+  Nothing uses it yet; `nooa.unifiedllm` is unchanged.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default
