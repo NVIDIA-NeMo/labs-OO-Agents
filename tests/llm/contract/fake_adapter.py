@@ -1,0 +1,270 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""A small in-repo adapter for a made-up chat API, used to run the contract suite.
+
+It works like a real adapter: it turns a request into a JSON body, sends it
+through a transport (here a fake one that replays recorded responses), maps
+the reply back and maps every transport error to an ``LLMFailure`` subclass. Real adapters
+replace ``FakeTransport`` with a fake HTTP layer serving recorded responses
+(see the contract suite's module docstring).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+from pydantic import ValidationError
+
+from nooa.llm import (
+    CacheBoundary,
+    Capabilities,
+    Input,
+    Instructions,
+    LLMAuthError,
+    LLMBadRequest,
+    LLMConfigError,
+    LLMContextExceeded,
+    LLMFailure,
+    LLMMediaLimit,
+    LLMMediaRejected,
+    LLMOutputLimit,
+    LLMRateLimited,
+    LLMRequest,
+    LLMResponse,
+    LLMTimeout,
+    LLMTransient,
+    LLMUsage,
+    Output,
+    Reasoning,
+    Text,
+    ToolCall,
+    ToolResult,
+)
+from nooa.media import Media
+
+
+class FakeSDKError(Exception):
+    """What the fake SDK raises for an HTTP error; ``status`` is the HTTP status."""
+
+    def __init__(self, message: str, *, status: int, body: Any = None, headers: Any = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.body = body or {}
+        self.headers = headers or {}
+
+
+class FakeConnectionError(Exception):
+    """What the fake SDK raises when the connection fails."""
+
+
+class FakeTimeoutError(Exception):
+    """What the fake SDK raises when the transport times out."""
+
+
+_TRANSPORT_ERRORS = {"connection": FakeConnectionError, "timeout": FakeTimeoutError}
+_SDK_RETRIED_STATUS = frozenset({408, 409, 429})
+
+
+class FakeTransport:
+    """Replays recorded responses in order and keeps every request body it got.
+
+    A recording is a response body, ``{"error": {...}}`` for an HTTP error
+    (``headers`` in it are the response headers) or ``{"raise": "connection"}``
+    / ``{"raise": "timeout"}`` for a transport failure. ``max_retries`` mimics
+    an SDK's own retry loop, which retries 408, 409, 429, 5xx and transport
+    failures; adapters must set it to 0.
+    """
+
+    def __init__(self, recordings: list[dict[str, Any]], *, max_retries: int = 2) -> None:
+        self._recordings = list(recordings)
+        self.max_retries = max_retries
+        self.requests: list[dict[str, Any]] = []
+
+    def post(self, body: dict[str, Any]) -> dict[str, Any]:
+        for attempt in range(self.max_retries + 1):
+            self.requests.append(json.loads(json.dumps(body)))
+            recording = self._recordings.pop(0)
+            retry = attempt < self.max_retries
+            if "raise" in recording:
+                if retry:
+                    continue
+                raise _TRANSPORT_ERRORS[recording["raise"]](recording.get("message", ""))
+            if "error" in recording:
+                error = recording["error"]
+                status = error["status"]
+                if retry and (status in _SDK_RETRIED_STATUS or status >= 500):
+                    continue
+                raise FakeSDKError(
+                    "HTTP error", status=status, body=error, headers=error.get("headers")
+                )
+            return recording
+        raise AssertionError("unreachable")
+
+
+_BY_CODE: dict[str, type[LLMFailure]] = {
+    "context_length_exceeded": LLMContextExceeded,
+    "media_too_large": LLMMediaLimit,
+    "media_rejected": LLMMediaRejected,
+    "max_tokens": LLMOutputLimit,
+    "unknown_model": LLMConfigError,
+}
+
+
+def _status_failure(status: int, code: str) -> type[LLMFailure]:
+    if code in _BY_CODE:
+        return _BY_CODE[code]
+    if status == 429:
+        return LLMRateLimited
+    if status == 408:
+        return LLMTimeout
+    if status in (401, 403):
+        return LLMAuthError
+    if status >= 500:
+        return LLMTransient
+    return LLMBadRequest
+
+
+def _retry_after(headers: dict[str, str]) -> float | None:
+    """Seconds from a ``Retry-After`` header given in seconds; ``None`` when absent or a date."""
+    value = {k.lower(): v for k, v in headers.items()}.get("retry-after")
+    try:
+        return max(0.0, float(value)) if value is not None else None
+    except ValueError:
+        return None
+
+
+class FakeChatAdapter:
+    """Adapter for the made-up ``fake-chat`` API."""
+
+    def __init__(self, capabilities: Capabilities, transport: FakeTransport, *, model: str) -> None:
+        self.capabilities = capabilities
+        self._transport = transport
+        self._transport.max_retries = 0  # the LLM class is the only retry owner
+        self._model = model
+        self.replay_scope = f"fake-chat:{model}"
+
+    async def send(self, request: LLMRequest) -> LLMResponse:
+        body = self._body(request)
+        await asyncio.sleep(0)
+        return self._reply(request, self._post(body))
+
+    def send_sync(self, request: LLMRequest) -> LLMResponse:
+        return self._reply(request, self._post(self._body(request)))
+
+    # ---- request ----
+
+    def _body(self, request: LLMRequest) -> dict[str, Any]:
+        messages: list[dict[str, Any]] = []
+        for turn in request.turns:
+            if isinstance(turn, Instructions):
+                messages.append({"role": "system", "content": turn.text})
+            elif isinstance(turn, Input):
+                messages.extend(self._input(turn))
+            elif isinstance(turn, Output):
+                messages.append(self._output(turn))
+            elif isinstance(turn, CacheBoundary) and messages:
+                messages[-1]["cache"] = True
+        body: dict[str, Any] = {"model": self._model, "messages": messages}
+        if request.tools:
+            body["tools"] = [
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "schema": tool.parameters_model.model_json_schema(),
+                }
+                for tool in request.tools
+            ]
+            choice = request.tool_choice
+            named = choice not in ("auto", "required", "none")
+            body["tool_choice"] = {"type": "tool", "name": choice} if named else choice
+        if request.output_type is not None:
+            body["response_schema"] = request.output_type.model_json_schema()
+        return body
+
+    def _content(self, items: Any) -> list[dict[str, Any]]:
+        blocks = []
+        for item in items:
+            if isinstance(item, Media):
+                blocks.append(
+                    {"type": item.modality, "mime": item.media_type, "url": item.data_url}
+                )
+            else:
+                blocks.append({"type": "text", "text": item})
+        return blocks
+
+    def _input(self, turn: Input) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = []
+        user: list[Any] = []
+        for part in turn.parts:
+            if isinstance(part, ToolResult):
+                content = [part.content] if isinstance(part.content, str) else part.content
+                messages.append(
+                    {"role": "tool", "id": part.tool_call_id, "content": self._content(content)}
+                )
+            else:
+                user.append(part)
+        if user:
+            messages.append({"role": "user", "content": self._content(user)})
+        return messages
+
+    def _output(self, turn: Output) -> dict[str, Any]:
+        message: dict[str, Any] = {"role": "assistant", "content": ""}
+        for part in turn.parts:
+            if isinstance(part, Text):
+                message["content"] += part.text
+            elif isinstance(part, ToolCall):
+                call = {"id": part.id, "name": part.name, "arguments": part.arguments}
+                message.setdefault("tool_calls", []).append(call)
+            elif isinstance(part, Reasoning) and part.native is not None:
+                message["reasoning"] = {"summary": part.text, "signature": part.native["signature"]}
+        return message
+
+    # ---- response ----
+
+    def _post(self, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return self._transport.post(body)
+        except FakeTimeoutError as exc:
+            raise LLMTimeout(f"fake-chat timed out: {exc}") from exc
+        except FakeConnectionError as exc:
+            raise LLMTransient(f"fake-chat connection failed: {exc}") from exc
+        except FakeSDKError as exc:
+            code = str(exc.body.get("code", ""))
+            raise _status_failure(exc.status, code)(
+                f"fake-chat returned HTTP {exc.status} {code}".strip(),
+                retry_after=_retry_after(exc.headers),
+                status_code=exc.status,
+            ) from exc
+
+    def _reply(self, request: LLMRequest, reply: dict[str, Any]) -> LLMResponse:
+        message = reply["message"]
+        parts: list[Text | ToolCall | Reasoning] = []
+        if "reasoning" in message:
+            reasoning = message["reasoning"]
+            native = {"signature": reasoning["signature"]}
+            parts.append(Reasoning(text=reasoning["summary"], native=native))
+        if message.get("content"):
+            parts.append(Text(text=message["content"]))
+        for call in message.get("tool_calls", []):
+            parts.append(ToolCall(id=call["id"], name=call["name"], arguments=call["arguments"]))
+        parsed = None
+        # a turn that calls tools is not the answer yet: nothing to parse
+        if request.output_type is not None and not message.get("tool_calls"):
+            try:
+                parsed = request.output_type.model_validate_json(message.get("content") or "")
+            except ValidationError as exc:
+                raise LLMBadRequest("the answer does not fit the output type") from exc
+        usage = reply.get("usage", {})
+        return LLMResponse(
+            output=Output(parts=tuple(parts), replay_scope=self.replay_scope),
+            parsed=parsed,
+            finish_reason=reply["finish"],
+            usage=LLMUsage(
+                input_tokens=usage.get("in", 0),
+                output_tokens=usage.get("out", 0),
+                cached_input_tokens=usage.get("cached", 0),
+            ),
+            model_name=reply["model"],
+        )
