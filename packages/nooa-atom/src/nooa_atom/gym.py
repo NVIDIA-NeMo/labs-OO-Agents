@@ -30,8 +30,8 @@ from tempfile import mkdtemp
 from typing import Any
 from urllib.parse import urlsplit
 
-from nooa import Agent
-from nooa.agentdoc import hidden
+from nooa import Agent, Context
+from nooa.agentdoc import doc, hidden
 from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
@@ -357,6 +357,13 @@ class AtomHarness(Agent):
                 raise ValueError(f"cannot bind Gym tools as self.{attr}: Atom already defines it")
             setattr(agent, attr, skill)
             skill.attach(agent)
+            # Atom reads its own API from doc(self), which does not list an attribute added
+            # after construction: say what the environment provides, in the cached prefix.
+            agent.context["environment_tools"] = Context(
+                "Tools the environment provides for this task. Call them from a cell, for "
+                f"example `await self.{attr}.<name>(...)`.\n\n{doc(skill)}",
+                prefix=True,
+            )
         await _connect_mcp_grants(session, self._mcp_grants)
 
     @hidden
@@ -615,6 +622,7 @@ class AtomPhases:
         llm: Any,
         *,
         separator: str = "\n---PHASE---\n",
+        between_phases_tool: str | None = None,
         workdir: str | Path | None = None,
         sessions_dir: str | Path | None = None,
         **atom_kwargs: Any,
@@ -633,18 +641,37 @@ class AtomPhases:
         self.sessions_dir = Path(sessions_dir) if sessions_dir else self._owned_root / "sessions"
         self._atom_kwargs = atom_kwargs
         self._gym_skill: tuple[Any, str] | None = None
+        self.between_phases_tool = between_phases_tool
+        self._between_phases: Any = None
         # When the session now running started. The Gym worker reads it: the rollout's final
         # answer, and the response id Gym attributes it to, belong to the last session.
         self.root_since: float | None = None
 
     def bind_gym_skill(self, skill: Any, *, attr: str = "gym") -> None:
-        """The environment's tools, given to every session's agent."""
+        """The environment's tools, given to every session's agent.
+
+        ``between_phases_tool`` names one of them that this harness calls itself, after a phase's
+        session has closed and before the next one starts. The model never sees that tool.
+        """
+        name = self.between_phases_tool
+        if name is not None:
+            call = getattr(skill, name, None)
+            if not callable(call):
+                raise ValueError(
+                    f"between_phases_tool {name!r} is not a tool the environment offers"
+                )
+            self._between_phases = call  # bound to the skill; survives the removal below
+            delattr(type(skill), name)
         self._gym_skill = (skill, attr)
 
     async def solve(self, task: str) -> TaskResult:
         phases = [part for part in task.split(self.separator) if part.strip()]
         if not phases:
             raise ValueError("the task has no phase to run")
+        if self.between_phases_tool is not None and self._between_phases is None:
+            raise ValueError(
+                f"between_phases_tool {self.between_phases_tool!r} is set, but the environment offered no tools"
+            )
         result: TaskResult | None = None
         try:
             for index, phase in enumerate(phases):
@@ -658,6 +685,12 @@ class AtomPhases:
                 if self._gym_skill is not None:
                     skill, attr = self._gym_skill
                     harness.bind_gym_skill(skill, attr=attr)
+                if index and self._between_phases is not None:
+                    # The earlier session is closed and the next has not started: the environment
+                    # may change the workspace here, for example what the agent will find in it.
+                    reply = await self._between_phases(completed_phase=index - 1)
+                    if isinstance(reply, dict) and reply.get("error"):
+                        raise RuntimeError(f"{self.between_phases_tool} failed: {reply['error']}")
                 self.root_since = time.time()
                 result = await harness.solve(phase)
         finally:

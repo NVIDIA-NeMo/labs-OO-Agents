@@ -731,6 +731,10 @@ async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path,
     )
     assert episode.stop_reason == "completed", episode.error
     assert sent == ["which day?"]
+    # The model is told what the environment provides and how to call it.
+    first = json.dumps(calls[0][0])
+    assert "self.gym" in first and "message_user" in first
+    assert "Send a message to the user and return the reply." in first
     # The reply reached the model: the second request shows the cell's printed output.
     assert "the user says: Tuesday" in json.dumps(calls[1][0])
     receipt = json.loads(receipt_path.read_text())
@@ -781,3 +785,77 @@ def test_atom_phases_refuses_a_benchmark_policy():
 
     with pytest.raises(ValueError, match="without a benchmark policy"):
         AtomPhases(object(), benchmark_policy=POLICY)
+
+
+async def test_atom_phases_calls_the_environment_between_phases(tmp_path, wire, monkeypatch):
+    from nooa_atom.gym import AtomPhases
+    from nooa_bench.gym import run_gym_episode
+    from pydantic import BaseModel, Field
+
+    from nooa.unifiedllm import Tool
+
+    class BoundaryArgs(BaseModel):
+        completed_phase: int = Field(description="Index of the phase that just ended")
+
+    monkeypatch.chdir(tmp_path)
+    scripts, calls, _ = wire
+    order: list[str] = []
+
+    async def session_boundary(**arguments):
+        order.append(
+            f"boundary after phase {arguments['completed_phase']}; model calls so far: {len(calls)}"
+        )
+        (tmp_path / "AGENTS.md").write_text("Remembered from last week: the user prefers tea.")
+        return {"ok": True}
+
+    async def message_user(**arguments):
+        return "hello"
+
+    scripts.extend([DONE, DONE])
+    episode = await run_gym_episode(
+        lambda llm: AtomPhases(
+            llm,
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            between_phases_tool="session_boundary",
+        ),
+        lambda agent: agent.solve("first session\n---PHASE---\nsecond session"),
+        model_url="http://policy.invalid/v1",
+        tools=[
+            Tool(
+                name="session_boundary",
+                description="Internal.",
+                callable=session_boundary,
+                parameters_model=BoundaryArgs,
+            ),
+            Tool(
+                name="message_user",
+                description="Send a message to the user.",
+                callable=message_user,
+            ),
+        ],
+    )
+    assert episode.stop_reason == "completed", episode.error
+    # Called once, after the first session's only model call and before the second session's.
+    assert order == ["boundary after phase 0; model calls so far: 1"]
+    first, second = (json.dumps(body) for body, _ in calls)
+    # The model never sees the harness's own tool, in either session; it sees the other one.
+    assert "session_boundary" not in first and "session_boundary" not in second
+    assert "message_user" in first and "message_user" in second
+    # What the environment wrote at the boundary is what the second session starts with.
+    assert "the user prefers tea" in second and "the user prefers tea" not in first
+
+
+async def test_atom_phases_refuses_a_between_phases_tool_the_environment_does_not_offer(
+    tmp_path, wire
+):
+    from nooa_atom.gym import AtomPhases
+    from nooa_bench.gym import run_gym_episode
+
+    episode = await run_gym_episode(
+        lambda llm: AtomPhases(llm, workdir=str(tmp_path), between_phases_tool="session_boundary"),
+        lambda agent: agent.solve("one\n---PHASE---\ntwo"),
+        model_url="http://policy.invalid/v1",
+    )
+    assert episode.stop_reason == "error" and "offered no tools" in (episode.error or "")
+    assert not wire[1]  # refused before any model call
