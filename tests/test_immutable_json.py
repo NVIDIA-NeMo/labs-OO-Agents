@@ -88,3 +88,14 @@ def test_existing_unsupported_leaf_types_remain_rejected(bad):
     """The stricter checks retain rejection of other non-JSON leaves."""
     with pytest.raises(TypeError, match="JSON values only"):
         freeze({"bad": bad})
+
+
+def test_json_containers_copies_every_container():
+    """Mappings, tuples and lists all come back as fresh dicts and lists."""
+    source = {"a": ({"b": 1},), "c": [{"d": [2]}], "e": "f"}
+    copied = json_containers(source)
+
+    assert copied == {"a": [{"b": 1}], "c": [{"d": [2]}], "e": "f"}
+    copied["a"][0]["b"] = 3
+    copied["c"][0]["d"].append(4)
+    assert source == {"a": ({"b": 1},), "c": [{"d": [2]}], "e": "f"}
