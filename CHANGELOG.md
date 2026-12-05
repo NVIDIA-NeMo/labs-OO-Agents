@@ -21,6 +21,30 @@ to follow semantic versioning.
   into `LLMFailure` (timeouts and connection errors are retried, unexpected
   exceptions become `bad_request` and are not), and an `observe` hook per
   call. Adds an adapter contract test suite. Nothing uses it yet.
+- `nooa.llm.adapters.anthropic_messages` adds the `anthropic-messages` adapter
+  for the Anthropic Messages API and gateways that speak it, built on the
+  official `anthropic` SDK (now a direct dependency) with SDK retries and SDK
+  tracing off, and its config schema `AnthropicMessagesSettings` (model,
+  address, key variable, reply ceiling, thinking, effort, stop sequences,
+  prompt-cache lifetime and automatic caching, where late instructions go,
+  parallel tool use, service tier, end-user id, extra headers and body). It
+  puts leading instructions in the `system` field and keeps later ones at
+  their place as a user text block (or, by setting, in `system`), merges
+  turns so roles alternate, maps images and PDFs (inline or by URL, also in
+  tool results), tool calls and results (ids the API can't take become a
+  stable hash), tool choice, strict tool schemas and output types
+  (`output_config.format` when the endpoint offers JSON schemas and the
+  schema fits, else an instruction; a reply that calls tools is not parsed),
+  cache boundaries (`cache_control` on the block before each, the last four
+  kept), sends thinking and redacted-thinking blocks back exactly as received,
+  reports input tokens including cached ones, and turns every SDK and HTTP
+  error into an `LLMFailure` kind. A keyless gateway keeps the auth header it
+  sets itself; an effort the model does not offer fails at load; a request
+  with no message fails before sending; a missing or unknown stop reason, or
+  a reply with nothing but server-tool blocks, finishes with `error`; a reply
+  without the API's shape is `bad_request`, while bugs in the mapping
+  propagate. It passes the adapter contract suite on responses hand-written
+  in the shape the API returns. Nothing uses it yet.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default
