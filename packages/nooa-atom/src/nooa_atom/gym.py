@@ -224,6 +224,8 @@ class AtomHarness(Agent):
     """
 
     benchmark_policy_required = True
+    # The environment's tools reach Atom's session agent as a skill, and the receipt names them.
+    benchmark_policy_gym_tools = True
 
     def __init__(
         self,
@@ -299,6 +301,7 @@ class AtomHarness(Agent):
                 self.benchmark_guard.finish(None, "construction_error")
                 raise
         self._used = False
+        self._gym_skill: tuple[Any, str] | None = None
         # The benchmark chose the workspace, so its own skills and settings are part of the
         # task: trust it for the rollout (in memory, this rollout's context; nothing is saved).
         self.trust_workspace = True if trust_workspace is None else trust_workspace
@@ -331,9 +334,28 @@ class AtomHarness(Agent):
         )
 
     @hidden
+    def bind_gym_skill(self, skill: Any, *, attr: str = "gym") -> None:
+        """Take the environment's tools (one skill, a method per tool) for the root session's agent.
+
+        Called by the Gym worker before ``solve``. Under a benchmark policy the receipt records
+        the tool names, because they change what the rollout can do.
+        """
+        self._gym_skill = (skill, attr)
+        if self.benchmark_guard is not None:
+            names = sorted(name for name in vars(type(skill)) if not name.startswith("_"))
+            self.benchmark_guard.record_inputs(gym_tools=names)
+
+    @hidden
     async def _prepare_root(self, session: Any) -> None:
-        """The root's ``prepare`` step: trace under the harness, then connect granted MCP servers."""
+        """The root's ``prepare`` step: trace under the harness, attach tools, connect MCP grants."""
         await _trace_root_under_harness(session)
+        if self._gym_skill is not None:
+            skill, attr = self._gym_skill
+            agent = session._agent
+            if hasattr(agent, attr):
+                raise ValueError(f"cannot bind Gym tools as self.{attr}: Atom already defines it")
+            setattr(agent, attr, skill)
+            skill.attach(agent)
         await _connect_mcp_grants(session, self._mcp_grants)
 
     @hidden
@@ -573,3 +595,68 @@ class AtomHarness(Agent):
             raise RuntimeError(
                 f"Atom returned while {len(unfinished)} child session(s) had unfinished work: {ids}"
             )
+
+
+class AtomPhases:
+    """Several Atom sessions in one Gym rollout, one after another on one workspace.
+
+    The task text is split at ``separator``; each part runs in a fresh Atom session, so a later
+    session starts with an empty conversation and sees only what earlier ones left in the
+    workspace. Use it for experiments on what carries over between sessions. The result is the
+    last session's. It runs without a benchmark policy: a policy receipt covers one session.
+
+    Select it with ``agent: nooa_atom.gym:AtomPhases``; other ``agent_kwargs`` go to each
+    session's :class:`AtomHarness`.
+    """
+
+    def __init__(
+        self,
+        llm: Any,
+        *,
+        separator: str = "\n---PHASE---\n",
+        workdir: str | Path | None = None,
+        sessions_dir: str | Path | None = None,
+        **atom_kwargs: Any,
+    ) -> None:
+        guarded = [key for key in atom_kwargs if key.startswith("benchmark_")]
+        if guarded:
+            raise ValueError(
+                f"AtomPhases runs without a benchmark policy; remove {sorted(guarded)}"
+            )
+        if not separator:
+            raise ValueError("separator must not be empty")
+        self.llm = llm
+        self.separator = separator
+        self.workspace = Path(workdir or Path.cwd()).resolve()
+        self._owned_root = None if sessions_dir else Path(mkdtemp(prefix="gym-atom-phases-"))
+        self.sessions_dir = Path(sessions_dir) if sessions_dir else self._owned_root / "sessions"
+        self._atom_kwargs = atom_kwargs
+        self._gym_skill: tuple[Any, str] | None = None
+
+    def bind_gym_skill(self, skill: Any, *, attr: str = "gym") -> None:
+        """The environment's tools, given to every session's agent."""
+        self._gym_skill = (skill, attr)
+
+    async def solve(self, task: str) -> TaskResult:
+        phases = [part for part in task.split(self.separator) if part.strip()]
+        if not phases:
+            raise ValueError("the task has no phase to run")
+        result: TaskResult | None = None
+        try:
+            for index, phase in enumerate(phases):
+                harness = AtomHarness(
+                    self.llm,
+                    workdir=self.workspace,
+                    # One folder per session: a later session must not read an earlier one's record.
+                    sessions_dir=self.sessions_dir / f"phase-{index}",
+                    **self._atom_kwargs,
+                )
+                if self._gym_skill is not None:
+                    skill, attr = self._gym_skill
+                    harness.bind_gym_skill(skill, attr=attr)
+                result = await harness.solve(phase)
+        finally:
+            if self._owned_root is not None:
+                shutil.rmtree(self._owned_root, ignore_errors=True)
+        assert result is not None
+        return result

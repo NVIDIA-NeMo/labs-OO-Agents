@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
@@ -37,6 +38,7 @@ import httpx
 from pydantic import BaseModel
 
 from nooa import Agent, strategy
+from nooa.agents.summarization import summary_fork_active
 from nooa.context_blocks.events import ResultStatus, ToolCallEvent, ToolResult
 from nooa.errors import (
     GenerationError,
@@ -44,6 +46,7 @@ from nooa.errors import (
     LoopDetectedError,
     RetryLimitExceeded,
 )
+from nooa.events import BeforeTurn
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
 from nooa.skill import Skill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
@@ -85,6 +88,9 @@ class ModelCallRecord:
     status_code: int | None = None
     started_at: float = 0.0
     completed_at: float | None = None
+    # "policy" for the agent's own calls; "compaction" for a summarizer's helper call, which
+    # Gym reports as a context-compaction event and never counts as a policy turn.
+    purpose: str = "policy"
 
 
 @dataclass(slots=True)
@@ -97,6 +103,24 @@ class ToolCallRecord:
     started_at: float
     completed_at: float
     status: str  # completed | failed
+
+
+@dataclass(slots=True)
+class CompactionRecord:
+    """One collapse of an agent's history into a summary, however it was started.
+
+    Every compaction ends in ``EventManager.collapse``: a summarizer applying its helper
+    call's summary, the agent calling ``self.events.collapse()`` from its own code, or a
+    runtime policy such as the image limit.
+    """
+
+    invocation_id: str
+    trigger: str  # automatic | agent
+    summary: str | None  # None when the range was dropped without a summary text
+    collapsed_tags: list[str]
+    at: float
+    # The served response id of the summarizer's helper call, when one produced the summary.
+    helper_response_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -116,24 +140,50 @@ class GymEpisode:
     resource_cookies: dict[str, str] = field(default_factory=dict)
     # Where the agent ran (interpreter path, version, host), filled in by the worker.
     runtime: dict[str, str] = field(default_factory=dict)
+    compactions: list[CompactionRecord] = field(default_factory=list)
 
-    def to_json(self) -> str:
+    def to_json(self, *, requests: bool = True) -> str:
+        """The episode as JSON. ``requests=False`` leaves out each model call's request body.
+
+        Every request repeats the conversation so far, so a result that keeps them all grows
+        with the square of the rollout's length. Gym's model server holds the authoritative
+        copy of each call; a reader that needs only outcomes can do without them here.
+        """
+
         def default(value: Any) -> Any:
             if isinstance(value, BaseModel):
                 return value.model_dump(mode="json")
             return str(value)
 
-        return json.dumps(asdict(self), default=default)
+        data = asdict(self)
+        if not requests:
+            for call in data["model_calls"]:
+                call["request"] = {}
+        return json.dumps(data, default=default)
 
     @classmethod
     def from_json(cls, text: str) -> GymEpisode:
         data = json.loads(text)
         data["model_calls"] = [ModelCallRecord(**m) for m in data["model_calls"]]
         data["tool_calls"] = [ToolCallRecord(**t) for t in data["tool_calls"]]
+        data["compactions"] = [CompactionRecord(**c) for c in data.get("compactions", [])]
         return cls(**data)
 
 
 _current_invocation: ContextVar[str] = ContextVar("nooa_gym_invocation", default="root")
+# True while a tool call or a model-authored code cell runs in this context.
+_in_execution: ContextVar[bool] = ContextVar("nooa_gym_in_execution", default=False)
+
+
+def _response_text(response: dict[str, Any] | None) -> str:
+    """The text of a Responses reply's message items."""
+    parts: list[str] = []
+    for item in (response or {}).get("output") or []:
+        if isinstance(item, dict) and item.get("type") == "message":
+            parts += [
+                str(c.get("text", "")) for c in item.get("content") or [] if isinstance(c, dict)
+            ]
+    return "".join(parts)
 
 
 class _PolicySlot:
@@ -253,7 +303,10 @@ class _RecordingClient(ResponsesClient):
                 guard.refuse("client_policy_guard_missing")
             guard.check_dispatch(_current_invocation.get(), body)
         record = ModelCallRecord(
-            invocation_id=_current_invocation.get(), request=body, started_at=time.time()
+            invocation_id=_current_invocation.get(),
+            request=body,
+            started_at=time.time(),
+            purpose="compaction" if summary_fork_active() else "policy",
         )
         self._pending[id(request)] = record
         self._records.append(record)
@@ -434,6 +487,11 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "gym") -> None:
     """
     if not tools:
         return
+    # A harness that builds its task agent later (Atom's session agent) takes the skill itself.
+    take = getattr(agent, "bind_gym_skill", None)
+    if callable(take):
+        take(gym_tools_skill(tools), attr=attr)
+        return
     if hasattr(agent, attr) and not isinstance(getattr(agent, attr), Skill):
         raise ValueError(f"cannot bind Gym tools as agent.{attr}: the agent already defines it")
     skill = gym_tools_skill(tools)
@@ -470,7 +528,21 @@ class ToolLoopStrategy(GenerationStrategy):
     async def execute(self, runtime: RuntimeServices, call: CurrentCall) -> Any:
         by_name = self._tools(runtime.agent)
         tools = list(by_name.values())
-        for _ in range(self.max_iterations):
+        generation_id = runtime.get_generation_id() or ""
+        parent_generation_id = runtime.get_parent_generation_id()
+        for turn_number in range(1, self.max_iterations + 1):
+            # Every turn announces itself, as CodeAct and Predict do: summarizers and other
+            # event-management policies apply their pending work at this boundary.
+            runtime.event_manager.add(
+                BeforeTurn(
+                    method_name=call.method_name,
+                    strategy=self.name,
+                    generation_id=generation_id,
+                    parent_generation_id=parent_generation_id,
+                    turn_number=turn_number,
+                ),
+                record=False,
+            )
             response, _event_id = await runtime.generate(tools=tools, tool_choice="auto")
             if not response.tool_calls:
                 return response.content
@@ -535,12 +607,66 @@ class ToolLoopStrategy(GenerationStrategy):
 class _ToolHooks:
     """Record tool executions, including delegated children, through NOOA's hooks."""
 
-    def __init__(self, records: list[ToolCallRecord]) -> None:
+    def __init__(
+        self,
+        records: list[ToolCallRecord],
+        *,
+        compactions: list[CompactionRecord] | None = None,
+        model_calls: list[ModelCallRecord] | None = None,
+    ) -> None:
         self.records = records
+        self.compactions = compactions if compactions is not None else []
+        self._model_calls = model_calls if model_calls is not None else []
         self._open: dict[str, tuple[ToolCallRecord, str]] = {}
+        self._watched: dict[int, Callable[[], None]] = {}
+        self._execution_tokens: dict[int, Any] = {}
 
-    def before_agent_call(self, *, call_id: str, **_: Any) -> Any:
+    def before_agent_call(self, *, call_id: str, agent: Any = None, **_: Any) -> Any:
+        self._watch(agent)
         return _current_invocation.set(call_id)
+
+    def _watch(self, agent: Any) -> None:
+        """Record every collapse on this agent's history, once per event manager."""
+        manager = getattr(agent, "event_manager", None)
+        subscribe = getattr(manager, "on", None)
+        if not callable(subscribe) or id(manager) in self._watched:
+            return
+        self._watched[id(manager)] = subscribe("Summary", self._on_summary)
+
+    def _on_summary(self, summary: Any) -> None:
+        # Runs synchronously inside collapse(), so the context is the collapsing caller's.
+        invocation_id = _current_invocation.get()
+        text = getattr(summary, "summary_text", None)
+        helper = None
+        if text:
+            linked = {c.helper_response_id for c in self.compactions}
+            for call in reversed(self._model_calls):
+                response_id = (call.response or {}).get("id")
+                if (
+                    call.purpose == "compaction"
+                    and call.invocation_id == invocation_id
+                    and response_id
+                    and str(response_id) not in linked
+                    and text in _response_text(call.response)
+                ):
+                    helper = str(response_id)
+                    break
+        self.compactions.append(
+            CompactionRecord(
+                invocation_id=invocation_id,
+                # Model-authored code is running: the agent collapsed its own history.
+                trigger="agent" if helper is None and _in_execution.get() else "automatic",
+                summary=text,
+                collapsed_tags=[str(tag) for tag in getattr(summary, "children_tags", None) or ()],
+                at=time.time(),
+                helper_response_id=helper,
+            )
+        )
+
+    def close(self) -> None:
+        for unsubscribe in self._watched.values():
+            unsubscribe()
+        self._watched.clear()
 
     def after_agent_call(self, *, context: Any, **_: Any) -> None:
         if context is not None:
@@ -549,6 +675,9 @@ class _ToolHooks:
     def before_tool_execution(
         self, *, tool_name: str, arguments: dict[str, Any], execution_id: str, **kw: Any
     ) -> Any:
+        if tool_name == "return_result":
+            # NOOA validating the value a cell returns, inside that cell: not a tool call of its own.
+            return None
         record = ToolCallRecord(
             invocation_id=_current_invocation.get(),
             tool_call_id=str(kw.get("tool_call_id") or execution_id),
@@ -560,12 +689,19 @@ class _ToolHooks:
             status="incomplete",
         )
         self.records.append(record)
+        self._execution_tokens[id(record)] = _in_execution.set(True)
         return record
 
     def after_tool_execution(
         self, *, context: Any, result: Any, exception: BaseException | None, **_: Any
     ) -> None:
         if isinstance(context, ToolCallRecord):
+            token = self._execution_tokens.pop(id(context), None)
+            if token is not None:
+                try:
+                    _in_execution.reset(token)
+                except ValueError:  # finished in another context; nothing to restore here
+                    pass
             context.output = result
             context.completed_at = time.time()
             context.status = "failed" if exception is not None else "completed"
@@ -584,9 +720,11 @@ class _ToolHooks:
     ) -> None:
         output = result
         if result is not None and not isinstance(result, (str, int, float, bool, list, dict)):
-            output = str(
-                getattr(result, "stdout", None) or getattr(result, "output", None) or result
-            )
+            # A cell's printed output, even when empty; only an unknown result type is shown whole.
+            printed = getattr(result, "stdout", None)
+            if printed is None:
+                printed = getattr(result, "output", None)
+            output = str(result if printed is None else printed)
         self.after_tool_execution(context=context, result=output, exception=exception)
 
     # The remaining hooks are not needed here.
@@ -600,9 +738,24 @@ class _ToolHooks:
 class ShellAgent(Agent):
     """The smallest useful Gym harness: one shell tool, a tool-call loop, a text answer."""
 
-    def __init__(self, llm: Any, run_command: Callable[[str], Awaitable[str]], **_: Any) -> None:
+    def __init__(
+        self,
+        llm: Any,
+        run_command: Callable[[str], Awaitable[str]],
+        *,
+        summarize_above: int | None = None,
+        **_: Any,
+    ) -> None:
         super().__init__(llm=llm)
         self._run_command = run_command
+        if summarize_above is not None:
+            # Compact old history once a request's input exceeds this many tokens.
+            from nooa.agents.summarization import TokenBudgetSummarizer
+            from nooa.config.summarizer_config import TokenBudgetConfig
+
+            TokenBudgetSummarizer.install(
+                self, config=TokenBudgetConfig(max_tokens=summarize_above)
+            )
         # Function tools the environment binds for the tool-call loop (see bind_gym_tools).
         self.extra_tools: list[Tool] = []
 
@@ -646,7 +799,12 @@ def _terminal(records: list[ModelCallRecord]) -> tuple[list[dict], list[dict], s
     runs under its own invocation id and may finish after the root; its calls are
     captured like any other but never define the rollout's terminal response.
     """
-    done = [r for r in records if r.response is not None and (r.status_code or 500) < 400]
+    # A summarizer's helper call is never the rollout's answer.
+    done = [
+        r
+        for r in records
+        if r.response is not None and (r.status_code or 500) < 400 and r.purpose == "policy"
+    ]
     if not done:
         return [], [], None
     root = records[0].invocation_id
@@ -654,12 +812,72 @@ def _terminal(records: list[ModelCallRecord]) -> tuple[list[dict], list[dict], s
     history = last.request.get("input") or []
     if isinstance(history, str):
         history = [{"role": "user", "content": history}]
+    # A summarizer may have collapsed old tool calls out of the last request. They still
+    # happened: keep every typed item an earlier request of this agent carried, oldest first.
+    present = {
+        json.dumps(item, sort_keys=True, default=str) for item in history if isinstance(item, dict)
+    }
+    collapsed: list[dict] = []
+    for record in done:
+        if record is last or record.invocation_id != last.invocation_id:
+            continue
+        earlier = record.request.get("input") or []
+        for item in earlier if isinstance(earlier, list) else []:
+            if not (isinstance(item, dict) and item.get("type")):
+                continue
+            key = json.dumps(item, sort_keys=True, default=str)
+            if key not in present:
+                present.add(key)
+                collapsed.append(item)
+    # Cell outputs are role messages, which a collapse drops: read them from every request.
+    seen = [
+        item
+        for record in done
+        if record.invocation_id == last.invocation_id
+        for item in (record.request.get("input") or [])
+        if isinstance(record.request.get("input"), list)
+    ]
+    history = _with_cell_outputs([*collapsed, *history], seen)
     output = list(last.response.get("output") or [])
     # Response output holds typed items only: policy-authored items and tool
     # outputs. Role messages (the task, rendered context) stay in the conversation.
     typed = [item for item in history if isinstance(item, dict) and item.get("type")]
     response_id = last.response.get("id")
     return [*typed, *output], [*history, *output], str(response_id) if response_id else None
+
+
+_CELL_OUTPUT = re.compile(r"PythonOutput\(tool_call_id='([^']+)',")
+
+
+def _with_cell_outputs(history: list[dict], seen: list[dict]) -> list[dict]:
+    """Give each code cell's tool output the result the model was shown.
+
+    CodeAct acknowledges a cell at once (``status: accepted``) and reports its execution in a
+    later user-side ``PythonOutput`` message. A reader that joins a tool call to its output by
+    call id would keep only the acknowledgement, so the output item carries the reported text.
+    """
+    shown: dict[str, str] = {}
+    for item in seen:
+        if not (isinstance(item, dict) and item.get("role") == "user"):
+            continue
+        content = item.get("content")
+        text = (
+            content
+            if isinstance(content, str)
+            else "".join(str(p.get("text", "")) for p in content or [] if isinstance(p, dict))
+        )
+        for call_id in _CELL_OUTPUT.findall(text):
+            shown.setdefault(call_id, text)
+    if not shown:
+        return history
+    return [
+        {**item, "output": shown[item["call_id"]]}
+        if isinstance(item, dict)
+        and item.get("type") == "function_call_output"
+        and item.get("call_id") in shown
+        else item
+        for item in history
+    ]
 
 
 def _missing_policy_receipt(path: str | Path | None) -> dict[str, Any]:
@@ -744,6 +962,7 @@ async def run_gym_episode(
     """
     model_calls: list[ModelCallRecord] = []
     tool_calls: list[ToolCallRecord] = []
+    compactions: list[CompactionRecord] = []
     client = _RecordingClient(
         f"openai/{model_name}",
         api_base=model_url,
@@ -766,6 +985,28 @@ async def run_gym_episode(
 
     def render(stop: str, *, error: str | None = None, return_value: Any = None) -> GymEpisode:
         output_items, conversation, terminal_response_id = _terminal(model_calls)
+        # A finished run's last tool calls ran, but no later request carried their outputs.
+        answered = {
+            item.get("call_id")
+            for item in conversation
+            if isinstance(item, dict) and item.get("type") == "function_call_output"
+        }
+        by_id = {t.tool_call_id: t for t in tool_calls}
+        for item in list(output_items) if stop == "completed" else ():
+            if not (isinstance(item, dict) and item.get("type") == "function_call"):
+                continue
+            ran = by_id.get(str(item.get("call_id")))
+            if ran is None or ran.status == "incomplete" or item.get("call_id") in answered:
+                continue
+            result = {
+                "type": "function_call_output",
+                "call_id": item["call_id"],
+                "output": ran.output
+                if isinstance(ran.output, str)
+                else json.dumps(ran.output, default=str),
+            }
+            output_items.append(result)
+            conversation.append(result)
         episode = GymEpisode(
             output_items=output_items,
             conversation=conversation,
@@ -776,6 +1017,7 @@ async def run_gym_episode(
             error=error,
             resource_cookies=dict(resource_cookies or {}),
             terminal_response_id=terminal_response_id,
+            compactions=compactions,
         )
         nonlocal gap_receipt
         if required or client._required_episode_policy is not None:
@@ -828,8 +1070,14 @@ async def run_gym_episode(
                 guard.refuse("client_policy_not_bound_by_harness")
         if tools:
             bind_tools(agent, list(tools))
-        with hooks_scope(_ToolHooks(tool_calls)):
-            return_value = await invoke(agent)
+        hooks = _ToolHooks(tool_calls, compactions=compactions, model_calls=model_calls)
+        # The root agent's first turn can already collapse: watch it before it is called.
+        hooks._watch(agent)
+        try:
+            with hooks_scope(hooks):
+                return_value = await invoke(agent)
+        finally:
+            hooks.close()
     except PolicyCallBudgetExceeded as exc:
         stop_reason, error = "policy_budget_exceeded", str(exc)
     except OutputTokenLimitExceeded as exc:

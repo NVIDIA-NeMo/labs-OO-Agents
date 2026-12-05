@@ -479,10 +479,18 @@ async def test_worker_entry_and_startup_environment_names_only(tmp_path, wire, m
     assert "otlp_endpoint" not in episode.runtime and not wire[1]
 
 
-@pytest.mark.parametrize("updates", [{"tool_binding": "unsupported:bind"}, {"tools": [{}]}])
-async def test_atom_worker_rejects_unbound_gym_tools_before_inference(tmp_path, wire, updates):
+@pytest.mark.parametrize(
+    ("updates", "message"),
+    [
+        ({"tool_binding": "unsupported:bind"}, "requires tool_binding=null"),
+        ({"tools": [{}]}, "without tool_access"),
+    ],
+)
+async def test_atom_worker_rejects_unbound_gym_tools_before_inference(
+    tmp_path, wire, updates, message
+):
     _, inputs, output = payload(tmp_path, **updates)
-    with pytest.raises(ValueError, match="requires no Gym tools"):
+    with pytest.raises(ValueError, match=message):
         await main(inputs, output)
     assert not wire[1] and not output.exists()
 
@@ -677,3 +685,95 @@ async def test_worker_rejects_removed_namespace_selector_before_model_call(
     episode, receipt = read(output)
     assert episode.stop_reason == "error" and receipt["verdict"] == "fail"
     assert receipt["phase"] == "final" and not receipt["sessions"] and not wire[1]
+
+
+async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path, wire):
+    from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import run_gym_episode
+    from pydantic import BaseModel, Field
+
+    from nooa.unifiedllm import Tool
+
+    class MessageArgs(BaseModel):
+        text: str = Field(description="What to say to the user")
+
+    sent: list[str] = []
+
+    async def message_user(**arguments):
+        sent.append(arguments["text"])
+        return "the user says: Tuesday"
+
+    scripts, calls, _ = wire
+    scripts.extend(["print(await self.gym.message_user(text='which day?'))", DONE])
+    receipt_path = tmp_path / "output.json.atom-policy.json"
+    episode = await run_gym_episode(
+        lambda llm: AtomHarness(
+            llm,
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(receipt_path),
+        ),
+        lambda agent: agent.solve("ask the user which day it is"),
+        model_url="http://policy.invalid/v1",
+        tools=[
+            Tool(
+                name="message_user",
+                description="Send a message to the user and return the reply.",
+                callable=message_user,
+                parameters_model=MessageArgs,
+            )
+        ],
+        policy_required=True,
+        policy_path=receipt_path,
+    )
+    assert episode.stop_reason == "completed", episode.error
+    assert sent == ["which day?"]
+    # The reply reached the model: the second request shows the cell's printed output.
+    assert "the user says: Tuesday" in json.dumps(calls[1][0])
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["verdict"] == "pass"
+    assert "message_user" in json.dumps(receipt)
+
+
+async def test_atom_phases_runs_one_fresh_session_per_phase_on_one_workspace(
+    tmp_path, wire, monkeypatch
+):
+    from nooa_atom.gym import AtomPhases
+    from nooa_bench.gym import run_gym_episode
+
+    # The worker runs with its working directory in the task workspace; cells resolve paths there.
+    monkeypatch.chdir(tmp_path)
+    scripts, calls, _ = wire
+    scripts.extend(
+        [
+            "from pathlib import Path\nPath('note.txt').write_text('the code is 4217')\n" + DONE,
+            "from pathlib import Path\nprint(Path('note.txt').read_text())",
+            DONE,
+        ]
+    )
+    episode = await run_gym_episode(
+        lambda llm: AtomPhases(llm, workdir=str(tmp_path), sessions_dir=str(tmp_path / "sessions")),
+        lambda agent: agent.solve(
+            "remember the code SECRET_PHASE_ONE\n---PHASE---\nwhat was the code?"
+        ),
+        model_url="http://policy.invalid/v1",
+    )
+    assert episode.stop_reason == "completed", episode.error
+    assert len(calls) == 3
+    first, second, third = (json.dumps(body) for body, _ in calls)
+    # The second session starts with an empty conversation: nothing of the first one's task or cells.
+    assert "SECRET_PHASE_ONE" in first and "SECRET_PHASE_ONE" not in second
+    assert "note.txt').write_text" not in second
+    # What carries over is the workspace: the file the first session wrote.
+    assert "the code is 4217" in third
+    assert episode.return_value.report == "accepted"
+
+
+def test_atom_phases_refuses_a_benchmark_policy():
+    from nooa_atom.gym import AtomPhases
+
+    with pytest.raises(ValueError, match="without a benchmark policy"):
+        AtomPhases(object(), benchmark_policy=POLICY)

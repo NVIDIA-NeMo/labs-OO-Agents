@@ -1340,3 +1340,188 @@ async def test_a_local_shell_command_that_finishes_returns_its_output(tmp_path):
     assert await _local_shell("echo hi", cwd=str(tmp_path), timeout=10) == "hi\n[exit 0]"
     with pytest.raises(RuntimeError, match=r"\[exit 3\]"):
         await _local_shell("exit 3", cwd=str(tmp_path), timeout=10)
+
+
+# --- context compaction -----------------------------------------------------------------------
+
+
+def _summary_reply(text: str, *, response_id: str, invocation: str = "root") -> ModelCallRecord:
+    record = _record(
+        [],
+        [{"type": "message", "content": [{"type": "output_text", "text": text}]}],
+        invocation=invocation,
+        response_id=response_id,
+    )
+    record.purpose = "compaction"
+    return record
+
+
+def _watched_agent(model_calls: list[ModelCallRecord] | None = None):
+    """A Counter with three events, watched for collapses the way run_gym_episode watches it."""
+    from nooa_bench.gym import _ToolHooks
+
+    from nooa.events import Task
+
+    agent = Counter(llm=FakeLLMClient([]))
+    for index in range(3):
+        agent.event_manager.add(Task(prompt=f"step {index}"))
+    hooks = _ToolHooks([], model_calls=model_calls)
+    hooks._watch(agent)
+    return agent, hooks
+
+
+def test_a_collapse_from_model_authored_code_is_an_agent_compaction():
+    from nooa_bench.gym import _in_execution
+
+    agent, hooks = _watched_agent()
+    tags = agent.event_manager.keys()
+    token = _in_execution.set(True)  # what the tool and code-cell hooks set while they run
+    try:
+        agent.events.collapse(tags[0], tags[1], "the agent's own notes")
+    finally:
+        _in_execution.reset(token)
+    [record] = hooks.compactions
+    assert (record.trigger, record.summary, record.helper_response_id) == (
+        "agent",
+        "the agent's own notes",
+        None,
+    )
+    assert record.collapsed_tags == tags[:2]
+
+
+def test_a_runtime_collapse_is_automatic_and_has_no_helper_call():
+    agent, hooks = _watched_agent()
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[1])  # truncation: no summary text
+    [record] = hooks.compactions
+    assert (record.trigger, record.summary, record.helper_response_id) == ("automatic", None, None)
+
+
+def test_a_summarizers_collapse_names_its_helper_call_once():
+    calls = [
+        _summary_reply("first summary", response_id="resp_a"),
+        _summary_reply("second summary", response_id="resp_b"),
+    ]
+    agent, hooks = _watched_agent(calls)
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[0], "first summary")
+    agent.event_manager.collapse(tags[1], tags[1], "second summary")
+    assert [(c.trigger, c.helper_response_id) for c in hooks.compactions] == [
+        ("automatic", "resp_a"),
+        ("automatic", "resp_b"),
+    ]
+
+
+def test_an_agent_is_watched_once_and_released_on_close():
+    agent, hooks = _watched_agent()
+    hooks._watch(agent)  # a second call from before_agent_call must not double-subscribe
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[0], "one")
+    assert len(hooks.compactions) == 1
+    hooks.close()
+    agent.event_manager.collapse(tags[1], tags[1], "two")
+    assert len(hooks.compactions) == 1
+
+
+def test_a_compaction_helper_call_never_defines_the_terminal_response():
+    final = [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}]
+    records = [
+        _record([{"role": "user", "content": "task"}], final, invocation="root", response_id="r1"),
+        _summary_reply("summary", response_id="helper"),
+    ]
+    _, _, terminal = _terminal(records)
+    assert terminal == "r1"
+
+
+def test_the_conversation_keeps_tool_calls_a_summary_collapsed():
+    call = {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{}"}
+    result = {"type": "function_call_output", "call_id": "c1", "output": "ran"}
+    final = [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}]
+    records = [
+        _record([{"role": "user", "content": "task"}, call, result], [], invocation="root"),
+        # After the collapse the request carries the summary in place of the tool call.
+        _record([{"role": "user", "content": "summary of earlier work"}], final, invocation="root"),
+    ]
+    output_items, conversation, _ = _terminal(records)
+    assert [call, result] == conversation[:2] == output_items[:2]
+    assert conversation[-1] == final[0]
+
+
+def test_episode_json_round_trip_keeps_compactions():
+    from nooa_bench.gym import CompactionRecord
+
+    episode = GymEpisode(
+        output_items=[],
+        conversation=[],
+        model_calls=[_summary_reply("summary", response_id="helper")],
+        tool_calls=[],
+        return_value=None,
+        stop_reason="completed",
+        compactions=[CompactionRecord("root", "automatic", "summary", ["1", "2"], 1.0, "helper")],
+    )
+    restored = GymEpisode.from_json(episode.to_json())
+    assert restored == episode
+    assert restored.model_calls[0].purpose == "compaction"
+    # A result written by a worker that predates compaction records still loads.
+    legacy = json.loads(episode.to_json())
+    del legacy["compactions"]
+    assert GymEpisode.from_json(json.dumps(legacy)).compactions == []
+
+
+async def test_tool_loop_announces_each_turn():
+    llm = FakeLLMClient([_tool_turn("shell", command="ls"), LLMResponse(content="done")])
+    agent = Counter(llm=llm)
+    turns: list[int] = []
+    agent.event_manager.on("BeforeTurn", lambda event: turns.append(event.turn_number))
+    assert await agent.solve("task") == "done"
+    assert turns == [1, 2]
+
+
+def test_a_cells_tool_output_is_what_the_model_was_shown():
+    from nooa_bench.gym import _with_cell_outputs
+
+    call = {"type": "function_call", "call_id": "c1", "name": "python_cell", "arguments": "{}"}
+    accepted = {"type": "function_call_output", "call_id": "c1", "output": "status: accepted"}
+    shown = {
+        "role": "user",
+        "content": [{"type": "input_text", "text": "PythonOutput(tool_call_id='c1', stdout='4')"}],
+    }
+    other = {"type": "function_call_output", "call_id": "c2", "output": "plain tool result"}
+    history = _with_cell_outputs([call, accepted, other], [call, accepted, shown, other])
+    assert history[1]["output"] == "PythonOutput(tool_call_id='c1', stdout='4')"
+    assert history[2] == other  # a tool that reports its result directly is untouched
+
+
+def test_return_result_is_not_recorded_as_a_tool_call():
+    from nooa_bench.gym import _ToolHooks
+
+    records: list[ToolCallRecord] = []
+    hooks = _ToolHooks(records)
+    assert (
+        hooks.before_tool_execution(tool_name="return_result", arguments={}, execution_id="x")
+        is None
+    )
+    hooks.after_tool_execution(context=None, result="value", exception=None)
+    assert records == []
+
+
+def test_a_result_without_requests_keeps_everything_else():
+    history = [{"role": "user", "content": "x" * 10_000}]
+    episode = GymEpisode(
+        output_items=[],
+        conversation=[],
+        model_calls=[_record(history, [], response_id=f"r{index}") for index in range(20)],
+        tool_calls=[],
+        return_value=None,
+        stop_reason="completed",
+    )
+    full, slim = episode.to_json(), episode.to_json(requests=False)
+    assert len(slim) < len(full) / 50
+    restored = GymEpisode.from_json(slim)
+    assert [call.request for call in restored.model_calls] == [{}] * 20
+    assert [call.response for call in restored.model_calls] == [
+        c.response for c in episode.model_calls
+    ]
+    assert episode.model_calls[0].request == {
+        "input": history
+    }  # the episode in memory is untouched

@@ -20,6 +20,8 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
 * ``artifacts_dir`` with ``atif`` / ``trace_jsonl`` flags: NOOA's own trajectory export and
   OTLP span files are written there for Gym to collect after the episode. ``otlp_endpoint``
   additionally ships the same spans live to a collector (NOOA's native OTLP tracing).
+* ``omit_requests``: write the result without each model call's request body. Requests repeat
+  the conversation, so a result that keeps them grows with the square of the rollout's length.
 * ``model_url``, ``model_name``, ``max_policy_calls``, ``headers``, ``cookies``,
   ``context_window``, ``replay_reasoning``, ``media_inputs``: the model seam.
 
@@ -43,11 +45,11 @@ import shlex
 import signal
 import socket
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from nooa_bench.gym import bind_gym_tools, resource_tools, run_gym_episode
+from nooa_bench.gym import GymEpisode, bind_gym_tools, resource_tools, run_gym_episode
 
 
 def _kill_process_group(process: asyncio.subprocess.Process) -> None:
@@ -251,8 +253,21 @@ def _enable_artifacts(payload: dict[str, Any]) -> dict[str, str]:
     return enabled
 
 
-async def main(input_path: Path, output_path: Path) -> None:
-    payload = json.loads(input_path.read_text(encoding="utf-8"))
+async def run_payload(
+    payload: dict[str, Any],
+    output_path: Path,
+    *,
+    run_command: Callable[[str], Awaitable[str]] | None = None,
+    handle_sigterm: bool = True,
+) -> GymEpisode:
+    """Run one episode from a payload, write the result to ``output_path``, and return it.
+
+    ``main`` calls this inside the task sandbox. A Gym agent server that runs NOOA in its own
+    process calls it too, with ``run_command`` set to its shell into the task sandbox and
+    ``handle_sigterm=False`` (the server's own signal handling stays in place). Both paths
+    therefore construct the agent, bind tools, enforce the benchmark policy and write
+    artifacts the same way.
+    """
     trace_env = ",".join(sorted(name for name in os.environ if name.startswith(("OTLP_", "OTEL_"))))
     agent_cls = _import(payload["agent"])
     turn_method = payload.get("turn_method") or "solve"
@@ -260,8 +275,10 @@ async def main(input_path: Path, output_path: Path) -> None:
     shell_timeout = float(payload.get("shell_timeout_seconds") or 180)
     artifacts = _enable_artifacts(payload)
 
-    async def run_command(command: str) -> str:
-        return await _local_shell(command, cwd=workdir, timeout=shell_timeout)
+    if run_command is None:
+
+        async def run_command(command: str) -> str:
+            return await _local_shell(command, cwd=workdir, timeout=shell_timeout)
 
     # Gym Resources tools, granted over direct HTTP for this episode only.
     resource_cookies: dict[str, str] = dict((payload.get("tool_access") or {}).get("cookies") or {})
@@ -279,8 +296,14 @@ async def main(input_path: Path, output_path: Path) -> None:
         getattr(agent_cls, "benchmark_policy_required", False) is True
         or "benchmark_policy" in supplied
     )
-    if policy_required and (payload.get("tools") or payload.get("tool_binding") is not None):
-        raise ValueError("Atom benchmark requires no Gym tools and tool_binding=null")
+    if policy_required and payload.get("tool_binding") is not None:
+        raise ValueError("a benchmark-policy harness requires tool_binding=null")
+    if policy_required and payload.get("tools"):
+        # Under a policy no offered tool may be dropped silently: bind them all or refuse.
+        if getattr(agent_cls, "benchmark_policy_gym_tools", False) is not True:
+            raise ValueError("this benchmark-policy harness does not take Gym tools")
+        if not payload.get("tool_access"):
+            raise ValueError("Gym tools were offered without tool_access, so they cannot be bound")
     if "benchmark_policy_path" in supplied:
         raise ValueError("benchmark_policy_path is worker-owned, not an agent_kwargs override")
     policy_path = (
@@ -327,7 +350,9 @@ async def main(input_path: Path, output_path: Path) -> None:
             **({"stop_signal": stop["signal"]} if stop["signal"] else {}),
         )
         tmp = output_path.with_suffix(".tmp")
-        tmp.write_text(episode.to_json(), encoding="utf-8")
+        tmp.write_text(
+            episode.to_json(requests=not payload.get("omit_requests", False)), encoding="utf-8"
+        )
         tmp.replace(output_path)
 
     def on_sigterm() -> None:
@@ -337,7 +362,8 @@ async def main(input_path: Path, output_path: Path) -> None:
         )
 
     loop = asyncio.get_running_loop()
-    loop.add_signal_handler(signal.SIGTERM, on_sigterm)
+    if handle_sigterm:
+        loop.add_signal_handler(signal.SIGTERM, on_sigterm)
     try:
         episode = await run_gym_episode(
             lambda llm: agent_cls(llm=llm, **kwargs),
@@ -359,8 +385,14 @@ async def main(input_path: Path, output_path: Path) -> None:
             policy_path=policy_path,
         )
     finally:
-        loop.remove_signal_handler(signal.SIGTERM)
+        if handle_sigterm:
+            loop.remove_signal_handler(signal.SIGTERM)
     write(episode)
+    return episode
+
+
+async def main(input_path: Path, output_path: Path) -> None:
+    await run_payload(json.loads(input_path.read_text(encoding="utf-8")), output_path)
 
 
 if __name__ == "__main__":
