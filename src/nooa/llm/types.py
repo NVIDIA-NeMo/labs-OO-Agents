@@ -120,8 +120,10 @@ class Tool(BaseModel):
 
     A name is 1 to 64 letters, digits, ``_`` or ``-`` and starts with a letter
     or ``_``: the rule every adapter accepts, so the same tools keep working after a switch to another model.
-    ``Tool`` checks it. Tool names in one request must be unique. A ``Tool``
-    is not JSON-serializable: ``parameters_model`` is a class.
+    ``Tool`` checks it. Tool names in one request must be unique.
+    ``parameters_model`` must describe an object of named arguments (a
+    ``RootModel`` of a list, for example, is rejected). A ``Tool`` is not
+    JSON-serializable: ``parameters_model`` is a class.
     """
 
     model_config = _FROZEN
@@ -158,6 +160,23 @@ class Tool(BaseModel):
         if parameters_model is None:
             parameters_model = _parameters_model(fn, tool_name)
         return cls(name=tool_name, description=description, parameters_model=parameters_model)
+
+    @model_validator(mode="after")
+    def _check_parameters_object(self) -> Tool:
+        if not _describes_object(self.parameters_model.model_json_schema()):
+            raise ValueError(
+                f"tool {self.name!r}: parameters_model must describe an object of named arguments"
+            )
+        return self
+
+
+def _describes_object(schema: dict[str, Any]) -> bool:
+    """Whether a JSON schema's top level is an object (following a top-level ``$ref``)."""
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        target = schema.get("$defs", {}).get(ref.removeprefix("#/$defs/"))
+        return isinstance(target, dict) and target.get("type") == "object"
+    return schema.get("type") == "object"
 
 
 def _parameters_model(fn: Callable[..., Any], tool_name: str) -> type[BaseModel]:
@@ -412,7 +431,8 @@ class LLMResponse(BaseModel):
     the model made are its ``ToolCall`` parts. A response is always a complete
     reply: a reply cut off at its ceiling raises ``OutputLimit`` and a refused
     one ``Refused``, each with the partial response. ``parsed`` is set
-    when the request gave an ``output_type``; ``raw_response`` is the
+    when the request gave an ``output_type`` and the reply is the answer
+    (``None`` when the reply calls tools instead); ``raw_response`` is the
     provider's own response, for tracing and the adapters. Both are live
     objects: they are left out of dumps and ``repr``.
     """
