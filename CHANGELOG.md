@@ -21,6 +21,19 @@ to follow semantic versioning.
   into `LLMFailure` (timeouts and connection errors are retried, unexpected
   exceptions become `bad_request` and are not), and an `observe` hook per
   call. Adds an adapter contract test suite. Nothing uses it yet.
+- `nooa.llm.adapters.openai_chat` adds the `openai-chat` adapter for the
+  OpenAI Chat Completions API and compatible servers, built on the official
+  `openai` SDK (now a direct dependency) with SDK retries off, and its config
+  schema `OpenAIChatSettings` (model, address, key variable, and the sampling,
+  reasoning, reply-ceiling, prompt-caching and storage settings fixed at
+  load). It maps instructions, inputs with images, audio, PDFs and video,
+  tool calls and results, tool choice, output types (strict JSON schema when
+  the endpoint offers it and the schema allows it; a reply that calls tools
+  is not parsed) and explicit prompt-cache breakpoints, keeps the fields that
+  compatible servers add to a reply (such as reasoning details or thought
+  signatures) and sends them back unchanged, and turns every SDK and HTTP
+  error into an `LLMFailure` kind. It passes the adapter contract suite on
+  responses hand-written in the shape the API returns. Nothing uses it yet.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default

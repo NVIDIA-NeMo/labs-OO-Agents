@@ -43,6 +43,8 @@ dependencies = [
         !=1.108.0rc1,!=1.108.0,!=1.108.1""",
     # from mcp-nemo-oo-agents (now internal)
     "httpx>=0.27.0",
+    # the openai-chat adapter of nooa.llm calls the OpenAI SDK directly
+    "openai>=2.54.0",
     "openinference-instrumentation-litellm>=0.1.30",
     "msgpack>=1.2.1",
     # `nooa connect` locks its registry with fcntl on POSIX and with filelock on
