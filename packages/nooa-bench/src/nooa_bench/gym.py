@@ -792,12 +792,17 @@ def _classify(exc: BaseException) -> tuple[str, str]:
     return "error", f"{type(exc).__name__}: {exc}"
 
 
-def _terminal(records: list[ModelCallRecord]) -> tuple[list[dict], list[dict], str | None]:
+def _terminal(
+    records: list[ModelCallRecord], *, since: float | None = None
+) -> tuple[list[dict], list[dict], str | None]:
     """The root agent's last completed call: its conversation, the output items, and its response id.
 
     The root agent is the one that made the first model call. A sub-agent spawned later
     runs under its own invocation id and may finish after the root; its calls are
     captured like any other but never define the rollout's terminal response.
+
+    A harness that runs several agents one after another (``AtomPhases``) says when the last
+    one started (``since``); the root is then the agent that made the first call from there on.
     """
     # A summarizer's helper call is never the rollout's answer.
     done = [
@@ -807,7 +812,8 @@ def _terminal(records: list[ModelCallRecord]) -> tuple[list[dict], list[dict], s
     ]
     if not done:
         return [], [], None
-    root = records[0].invocation_id
+    current = [r for r in records if since is not None and r.started_at >= since] or records
+    root = current[0].invocation_id
     last = next((r for r in reversed(done) if r.invocation_id == root), done[-1])
     history = last.request.get("input") or []
     if isinstance(history, str):
@@ -984,7 +990,9 @@ async def run_gym_episode(
     gap_receipt: dict[str, Any] | None = None
 
     def render(stop: str, *, error: str | None = None, return_value: Any = None) -> GymEpisode:
-        output_items, conversation, terminal_response_id = _terminal(model_calls)
+        output_items, conversation, terminal_response_id = _terminal(
+            model_calls, since=getattr(agent, "root_since", None)
+        )
         # A finished run's last tool calls ran, but no later request carried their outputs.
         answered = {
             item.get("call_id")

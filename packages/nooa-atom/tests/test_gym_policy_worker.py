@@ -770,6 +770,10 @@ async def test_atom_phases_runs_one_fresh_session_per_phase_on_one_workspace(
     # What carries over is the workspace: the file the first session wrote.
     assert "the code is 4217" in third
     assert episode.return_value.report == "accepted"
+    # Gym gets the last session as the rollout's answer: its response id and its conversation.
+    assert episode.terminal_response_id == "resp_3"
+    conversation = json.dumps(episode.conversation)
+    assert "what was the code?" in conversation and "SECRET_PHASE_ONE" not in conversation
 
 
 def test_atom_phases_refuses_a_benchmark_policy():

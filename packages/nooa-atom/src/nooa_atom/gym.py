@@ -22,6 +22,7 @@ import keyword
 import logging
 import re
 import shutil
+import time
 from collections.abc import Mapping
 from contextlib import nullcontext
 from pathlib import Path
@@ -632,6 +633,9 @@ class AtomPhases:
         self.sessions_dir = Path(sessions_dir) if sessions_dir else self._owned_root / "sessions"
         self._atom_kwargs = atom_kwargs
         self._gym_skill: tuple[Any, str] | None = None
+        # When the session now running started. The Gym worker reads it: the rollout's final
+        # answer, and the response id Gym attributes it to, belong to the last session.
+        self.root_since: float | None = None
 
     def bind_gym_skill(self, skill: Any, *, attr: str = "gym") -> None:
         """The environment's tools, given to every session's agent."""
@@ -654,6 +658,7 @@ class AtomPhases:
                 if self._gym_skill is not None:
                     skill, attr = self._gym_skill
                     harness.bind_gym_skill(skill, attr=attr)
+                self.root_since = time.time()
                 result = await harness.solve(phase)
         finally:
             if self._owned_root is not None:
