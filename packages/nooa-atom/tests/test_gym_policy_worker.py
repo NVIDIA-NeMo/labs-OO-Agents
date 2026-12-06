@@ -866,7 +866,7 @@ async def test_atom_phases_refuses_a_between_phases_tool_the_environment_does_no
     assert not wire[1]  # refused before any model call
 
 
-@pytest.mark.parametrize("presentation", ["prefix", "skill"])
+@pytest.mark.parametrize("presentation", ["prefix", "index", "skill", "deferred"])
 async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_the_prompt(
     tmp_path, wire, monkeypatch, presentation
 ):
@@ -907,15 +907,21 @@ async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_th
     )
     assert episode.stop_reason == "completed", episode.error
     first, second = (json.dumps(body) for body, _ in calls)
-    # Either way the skill is active under a name the model can find.
-    assert "task_tools, todo" in first
+    # Except when deferred, the skill is active under a name the model can find.
+    assert ("task_tools, todo" in first) is (presentation != "deferred")
     # Only the prefix presentation spells the API out before the model asks.
-    assert ("<task_tools>" in first) is (presentation == "prefix")
-    assert ("Send a message to the user and return the reply." in first) is (
-        presentation == "prefix"
-    )
+    described = "Send a message to the user and return the reply." in first
+    assert described is (presentation == "prefix")
+    # The index names the skill, its tools and the lookup; deferred names only the search.
+    index_line = "`task_tools`: Tools provided for this task: message_user. Call them from"
+    assert (index_line in first) is (presentation == "index")
+    assert ("self.skills.doc('task_tools')" in first) is (presentation == "index")
+    assert ("tools that are not listed here" in first) is (presentation == "deferred")
+    if presentation == "deferred":
+        assert "message_user" not in json.dumps(calls[0][0]["input"])
     # Looking the skill up prints its API, and the tool works.
-    assert "task_tools (code, active)" in second and "async def message_user" in second
+    state = "available" if presentation == "deferred" else "active"
+    assert f"task_tools (code, {state})" in second and "async def message_user" in second
     assert "the user says: Tuesday" in second
 
 
@@ -975,5 +981,5 @@ async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
 def test_an_unknown_presentation_is_refused():
     from nooa_atom.gym import AtomHarness
 
-    with pytest.raises(ValueError, match="'prefix' or 'skill'"):
+    with pytest.raises(ValueError, match="one of: prefix, index, skill, deferred"):
         AtomHarness(object(), task_tools_presentation="banner")

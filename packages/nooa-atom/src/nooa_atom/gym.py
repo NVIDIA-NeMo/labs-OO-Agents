@@ -217,6 +217,10 @@ async def _trace_root_under_harness(session: Any) -> None:
     trace_under_caller(session)
 
 
+# How Atom is told about the task's tools, from most to least in the prompt.
+TASK_TOOLS_PRESENTATIONS = ("prefix", "index", "skill", "deferred")
+
+
 class AtomHarness(Agent):
     """One Atom session per Gym rollout; the task agent is Atom's own session agent.
 
@@ -306,8 +310,10 @@ class AtomHarness(Agent):
         self._gym_skill: tuple[Any, str] | None = None
         # How the task's tools are shown to the model: "prefix" spells their API out in the
         # prompt; "skill" only names the skill, and the model looks the API up when it needs it.
-        if task_tools_presentation not in ("prefix", "skill"):
-            raise ValueError("task_tools_presentation must be 'prefix' or 'skill'")
+        if task_tools_presentation not in TASK_TOOLS_PRESENTATIONS:
+            raise ValueError(
+                "task_tools_presentation must be one of: " + ", ".join(TASK_TOOLS_PRESENTATIONS)
+            )
         self.task_tools_presentation = task_tools_presentation
         # The benchmark chose the workspace, so its own skills and settings are part of the
         # task: trust it for the rollout (in memory, this rollout's context; nothing is saved).
@@ -363,17 +369,28 @@ class AtomHarness(Agent):
                 raise ValueError(
                     f"cannot bind the task's tools as self.{attr}: Atom already defines it"
                 )
-            # Atom's own way to add a skill: registered and active, so it is self.<attr>, it is
-            # named in the <skills> block, and self.skills.doc(attr) prints its API.
-            agent.skills.registry.activate({attr: skill})
-            if self.task_tools_presentation == "prefix":
-                # Also spell the API out in the cached prefix, so the model can use the tools
-                # without first looking them up.
-                agent.context["task_tools"] = Context(
-                    "Tools provided for this task. Call them from a cell, for "
-                    f"example `await self.{attr}.<name>(...)`.\n\n{doc(skill)}",
-                    prefix=True,
-                )
+            # Atom's own way to add a skill. Registered, it is self.<attr> and skill search
+            # finds it; active, it is also named in the <skills> block.
+            presentation = self.task_tools_presentation
+            if presentation == "deferred":
+                agent.skills.registry.register(attr, skill)
+            else:
+                agent.skills.registry.activate({attr: skill})
+            note = {
+                # The whole API in the cached prefix: usable without a lookup.
+                "prefix": "Tools provided for this task. Call them from a cell, for "
+                f"example `await self.{attr}.<name>(...)`.\n\n{doc(skill)}",
+                # One line: what the skill is and how to read its API.
+                "index": f"`{attr}`: {(type(skill).__doc__ or '').strip()} Before the first call, "
+                f"read the API with `print(self.skills.doc({attr!r}))`.",
+                # Only named among the active skills.
+                "skill": None,
+                # Not named at all: the agent has to search for what it needs.
+                "deferred": "This task provides tools that are not listed here. Find them with "
+                "`self.skills.search('<what you need to do>')`.",
+            }[presentation]
+            if note is not None:
+                agent.context["task_tools"] = Context(note, prefix=True)
         await _connect_mcp_grants(session, self._mcp_grants)
 
     @hidden
