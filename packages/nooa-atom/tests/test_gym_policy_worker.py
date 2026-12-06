@@ -704,7 +704,7 @@ async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path,
         return "the user says: Tuesday"
 
     scripts, calls, _ = wire
-    scripts.extend(["print(await self.gym.message_user(text='which day?'))", DONE])
+    scripts.extend(["print(await self.task_tools.message_user(text='which day?'))", DONE])
     receipt_path = tmp_path / "output.json.atom-policy.json"
     episode = await run_gym_episode(
         lambda llm: AtomHarness(
@@ -733,8 +733,11 @@ async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path,
     assert sent == ["which day?"]
     # The model is told what the environment provides and how to call it.
     first = json.dumps(calls[0][0])
-    assert "self.gym" in first and "message_user" in first
+    assert "self.task_tools" in first and "message_user" in first
     assert "Send a message to the user and return the reply." in first
+    # Apart from the skill's import path, nothing the model reads names the benchmark framework.
+    prompt = json.dumps(calls[0][0]["input"]).lower()
+    assert "gym" not in prompt.replace("nooa_bench.gym", "")
     # The reply reached the model: the second request shows the cell's printed output.
     assert "the user says: Tuesday" in json.dumps(calls[1][0])
     receipt = json.loads(receipt_path.read_text())
@@ -861,3 +864,63 @@ async def test_atom_phases_refuses_a_between_phases_tool_the_environment_does_no
     )
     assert episode.stop_reason == "error" and "offered no tools" in (episode.error or "")
     assert not wire[1]  # refused before any model call
+
+
+@pytest.mark.parametrize("presentation", ["prefix", "skill"])
+async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_the_prompt(
+    tmp_path, wire, monkeypatch, presentation
+):
+    from nooa_atom.gym import AtomPhases
+    from nooa_bench.gym import run_gym_episode
+
+    from nooa.unifiedllm import Tool
+
+    monkeypatch.chdir(tmp_path)
+
+    async def message_user(**arguments):
+        return "the user says: Tuesday"
+
+    scripts, calls, _ = wire
+    scripts.extend(
+        [
+            "print(self.skills.doc('task_tools'))\n"
+            "print(await self.task_tools.message_user(text='which day?'))",
+            DONE,
+        ]
+    )
+    episode = await run_gym_episode(
+        lambda llm: AtomPhases(
+            llm,
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            task_tools_presentation=presentation,
+        ),
+        lambda agent: agent.solve("ask the user which day it is"),
+        model_url="http://policy.invalid/v1",
+        tools=[
+            Tool(
+                name="message_user",
+                description="Send a message to the user and return the reply.",
+                callable=message_user,
+            )
+        ],
+    )
+    assert episode.stop_reason == "completed", episode.error
+    first, second = (json.dumps(body) for body, _ in calls)
+    # Either way the skill is active under a name the model can find.
+    assert "task_tools, todo" in first
+    # Only the prefix presentation spells the API out before the model asks.
+    assert ("<task_tools>" in first) is (presentation == "prefix")
+    assert ("Send a message to the user and return the reply." in first) is (
+        presentation == "prefix"
+    )
+    # Looking the skill up prints its API, and the tool works.
+    assert "task_tools (code, active)" in second and "async def message_user" in second
+    assert "the user says: Tuesday" in second
+
+
+def test_an_unknown_presentation_is_refused():
+    from nooa_atom.gym import AtomHarness
+
+    with pytest.raises(ValueError, match="'prefix' or 'skill'"):
+        AtomHarness(object(), task_tools_presentation="banner")

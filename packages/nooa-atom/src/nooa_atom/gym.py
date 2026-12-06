@@ -246,6 +246,7 @@ class AtomHarness(Agent):
         render_config: RenderConfig | Mapping[str, Any] | None = None,
         mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
         trust_workspace: bool | None = None,
+        task_tools_presentation: str = "prefix",
         **extra: Any,
     ) -> None:
         if turn_method not in TURN_METHODS:
@@ -303,6 +304,11 @@ class AtomHarness(Agent):
                 raise
         self._used = False
         self._gym_skill: tuple[Any, str] | None = None
+        # How the task's tools are shown to the model: "prefix" spells their API out in the
+        # prompt; "skill" only names the skill, and the model looks the API up when it needs it.
+        if task_tools_presentation not in ("prefix", "skill"):
+            raise ValueError("task_tools_presentation must be 'prefix' or 'skill'")
+        self.task_tools_presentation = task_tools_presentation
         # The benchmark chose the workspace, so its own skills and settings are part of the
         # task: trust it for the rollout (in memory, this rollout's context; nothing is saved).
         self.trust_workspace = True if trust_workspace is None else trust_workspace
@@ -335,7 +341,7 @@ class AtomHarness(Agent):
         )
 
     @hidden
-    def bind_gym_skill(self, skill: Any, *, attr: str = "gym") -> None:
+    def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
         """Take the environment's tools (one skill, a method per tool) for the root session's agent.
 
         Called by the Gym worker before ``solve``. Under a benchmark policy the receipt records
@@ -354,16 +360,20 @@ class AtomHarness(Agent):
             skill, attr = self._gym_skill
             agent = session._agent
             if hasattr(agent, attr):
-                raise ValueError(f"cannot bind Gym tools as self.{attr}: Atom already defines it")
-            setattr(agent, attr, skill)
-            skill.attach(agent)
-            # Atom reads its own API from doc(self), which does not list an attribute added
-            # after construction: say what the environment provides, in the cached prefix.
-            agent.context["environment_tools"] = Context(
-                "Tools the environment provides for this task. Call them from a cell, for "
-                f"example `await self.{attr}.<name>(...)`.\n\n{doc(skill)}",
-                prefix=True,
-            )
+                raise ValueError(
+                    f"cannot bind the task's tools as self.{attr}: Atom already defines it"
+                )
+            # Atom's own way to add a skill: registered and active, so it is self.<attr>, it is
+            # named in the <skills> block, and self.skills.doc(attr) prints its API.
+            agent.skills.registry.activate({attr: skill})
+            if self.task_tools_presentation == "prefix":
+                # Also spell the API out in the cached prefix, so the model can use the tools
+                # without first looking them up.
+                agent.context["task_tools"] = Context(
+                    "Tools provided for this task. Call them from a cell, for "
+                    f"example `await self.{attr}.<name>(...)`.\n\n{doc(skill)}",
+                    prefix=True,
+                )
         await _connect_mcp_grants(session, self._mcp_grants)
 
     @hidden
@@ -650,7 +660,7 @@ class AtomPhases:
         # answer, and the response id Gym attributes it to, belong to the last session.
         self.root_since: float | None = None
 
-    def bind_gym_skill(self, skill: Any, *, attr: str = "gym") -> None:
+    def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
         """The environment's tools, given to every session's agent.
 
         ``between_phases_tool`` names one of them that this harness calls itself, after a phase's

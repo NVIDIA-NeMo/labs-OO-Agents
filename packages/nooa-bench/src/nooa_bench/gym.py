@@ -14,7 +14,7 @@ The agent is reached by configuration, not by inheritance: Gym names a class
 ``llm=`` and awaits the method with the task text. The only things the runner
 injects beyond that are the model client and the environment's tools. Tools
 arrive as Gym function schemas and are translated into the NOOA interface by
-:func:`bind_gym_tools`: a Skill of async callables on the agent (``self.gym``)
+:func:`bind_gym_tools`: a Skill of async callables on the agent (``self.task_tools``)
 for CodeAct agents, and ``Tool`` objects on ``agent.extra_tools`` for agents
 that drive a function-calling loop. A harness may replace that translation with
 its own binder.
@@ -465,19 +465,19 @@ def _skill_method(tool: Tool) -> Callable[..., Awaitable[Any]]:
     return call
 
 
-def gym_tools_skill(tools: list[Tool], *, name: str = "GymTools") -> Skill:
+def gym_tools_skill(tools: list[Tool], *, name: str = "TaskTools") -> Skill:
     """The environment's tools as one NOOA Skill: one async method per tool, documented.
 
     A CodeAct agent discovers it through ``doc(self)`` and calls the methods from its cells,
     the same way it uses any other skill on the agent.
     """
     methods = {tool.name: _skill_method(tool) for tool in tools}
-    doc = "Tools provided by the environment for this task. Call them from your code."
+    doc = "Tools provided for this task. Call them from your code."
     skill_cls = type(name, (Skill,), {"__doc__": doc, **methods})
     return skill_cls()
 
 
-def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "gym") -> None:
+def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -> None:
     """Default translation of Gym tools into the NOOA interface.
 
     Attaches :func:`gym_tools_skill` as ``agent.<attr>`` so code-writing agents can call the
@@ -493,7 +493,9 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "gym") -> None:
         take(gym_tools_skill(tools), attr=attr)
         return
     if hasattr(agent, attr) and not isinstance(getattr(agent, attr), Skill):
-        raise ValueError(f"cannot bind Gym tools as agent.{attr}: the agent already defines it")
+        raise ValueError(
+            f"cannot bind the task's tools as agent.{attr}: the agent already defines it"
+        )
     skill = gym_tools_skill(tools)
     setattr(agent, attr, skill)
     skill.attach(agent)

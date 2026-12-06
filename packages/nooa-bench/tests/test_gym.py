@@ -327,8 +327,8 @@ async def test_bind_gym_tools_attaches_a_skill_and_extends_function_tools():
     agent = ShellAgent(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
     tools = _two_tools([])
     bind_gym_tools(agent, tools)
-    assert "gym: GymTools" in doc(agent)  # a CodeAct cell discovers self.gym through doc(self)
-    assert agent.gym._agent is agent
+    assert "task_tools: TaskTools" in doc(agent)  # a CodeAct cell discovers it through doc(self)
+    assert agent.task_tools._agent is agent
     assert [t.name for t in agent.extra_tools] == [
         "read_file",
         "ping",
@@ -337,7 +337,7 @@ async def test_bind_gym_tools_attaches_a_skill_and_extends_function_tools():
 
 def test_bind_gym_tools_refuses_to_shadow_an_agent_attribute():
     agent = ShellAgent(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
-    agent.gym = "mine"
+    agent.task_tools = "mine"
     with pytest.raises(ValueError, match="already defines"):
         bind_gym_tools(agent, _two_tools([]))
 
@@ -345,7 +345,7 @@ def test_bind_gym_tools_refuses_to_shadow_an_agent_attribute():
 def test_bind_gym_tools_with_no_tools_changes_nothing():
     agent = ShellAgent(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
     bind_gym_tools(agent, [])
-    assert not hasattr(agent, "gym") and agent.extra_tools == []
+    assert not hasattr(agent, "task_tools") and agent.extra_tools == []
 
 
 async def test_run_gym_episode_binds_tools_with_the_given_binder():
