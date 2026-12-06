@@ -465,21 +465,25 @@ def _skill_method(tool: Tool) -> Callable[..., Awaitable[Any]]:
     return call
 
 
-def gym_tools_skill(tools: list[Tool], *, name: str = "TaskTools") -> Skill:
+def gym_tools_skill(
+    tools: list[Tool], *, name: str = "TaskTools", attr: str = "task_tools"
+) -> Skill:
     """The environment's tools as one NOOA Skill: one async method per tool, documented.
 
     A CodeAct agent discovers it through ``doc(self)`` and calls the methods from its cells,
     the same way it uses any other skill on the agent.
     """
     methods = {tool.name: _skill_method(tool) for tool in tools}
-    skill_cls = type(name, (Skill,), {"__doc__": _task_tools_doc(list(methods)), **methods})
+    skill_cls = type(name, (Skill,), {"__doc__": _task_tools_doc(list(methods), attr), **methods})
+    skill_cls._task_tools_attr = attr
     skill_cls._task_tool_names = list(methods)
     return skill_cls()
 
 
-def _task_tools_doc(names: list[str]) -> str:
-    # The first line is what a skill search matches and shows, so it names the tools.
-    return f"Tools provided for this task: {', '.join(names)}. Call them from your code."
+def _task_tools_doc(names: list[str], attr: str) -> str:
+    # The first line is what a skill search matches and shows. It gives the call path first: an agent
+    # that read only "call them from your code" wrote `task_tools.<name>(...)` half the time.
+    return f"Tools provided for this task, called as `await self.{attr}.<name>(...)`: {', '.join(names)}."
 
 
 def remove_task_tool(skill: Skill, name: str) -> Callable[..., Awaitable[Any]]:
@@ -494,7 +498,7 @@ def remove_task_tool(skill: Skill, name: str) -> Callable[..., Awaitable[Any]]:
         raise ValueError(f"{name!r} is not a tool the environment offers")
     delattr(cls, name)
     cls._task_tool_names = [other for other in cls._task_tool_names if other != name]
-    cls.__doc__ = _task_tools_doc(cls._task_tool_names)
+    cls.__doc__ = _task_tools_doc(cls._task_tool_names, cls._task_tools_attr)
     return call
 
 
@@ -511,13 +515,13 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -
     # A harness that builds its task agent later (Atom's session agent) takes the skill itself.
     take = getattr(agent, "bind_gym_skill", None)
     if callable(take):
-        take(gym_tools_skill(tools), attr=attr)
+        take(gym_tools_skill(tools, attr=attr), attr=attr)
         return
     if hasattr(agent, attr) and not isinstance(getattr(agent, attr), Skill):
         raise ValueError(
             f"cannot bind the task's tools as agent.{attr}: the agent already defines it"
         )
-    skill = gym_tools_skill(tools)
+    skill = gym_tools_skill(tools, attr=attr)
     setattr(agent, attr, skill)
     skill.attach(agent)
     extra = getattr(agent, "extra_tools", None)

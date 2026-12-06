@@ -913,7 +913,10 @@ async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_th
     described = "Send a message to the user and return the reply." in first
     assert described is (presentation == "prefix")
     # The index names the skill, its tools and the lookup; deferred names only the search.
-    index_line = "`task_tools`: Tools provided for this task: message_user. Call them from"
+    index_line = (
+        "`task_tools`: Tools provided for this task, called as "
+        "`await self.task_tools.<name>(...)`: message_user."
+    )
     assert (index_line in first) is (presentation == "index")
     assert ("self.skills.doc('task_tools')" in first) is (presentation == "index")
     assert ("tools that are not listed here" in first) is (presentation == "deferred")
@@ -965,7 +968,10 @@ async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
     output = json.dumps(calls[1][0]).split("stdout=", 1)[1]
     found = dict(part.split(":END")[0].split("=", 1) for part in output.split("Q:")[1:])
     # The skill's own line names its tools.
-    skill_line = "task_tools (code, active): Tools provided for this task: message_user, bash."
+    skill_line = (
+        "task_tools (code, active): Tools provided for this task, called as "
+        "`await self.task_tools.<name>(...)`: message_user, bash."
+    )
     assert skill_line in found["tools"]
     # A word of a tool's name finds the tool and how to call it.
     assert "task_tools has message_user (method: self.task_tools.message_user)" in found["message"]
