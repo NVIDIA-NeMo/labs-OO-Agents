@@ -47,13 +47,7 @@ async def _run(shell, method: str, script: str) -> None:
 @pytest.mark.parametrize("method", ["run", "run_stream"])
 @pytest.mark.parametrize("stream", ["stdout", "stderr"])
 @pytest.mark.parametrize("fill", ["X", "é"])
-async def test_card_counts_what_the_command_printed(request, tmp_path, method, stream, fill):
-    if method == "run_stream" and fill != "X":
-        # run_stream decodes each chunk alone, so a character split across
-        # chunks becomes two U+FFFD. Strict: remove this once #719 is fixed.
-        request.applymarker(
-            pytest.mark.xfail(strict=True, reason="#719: run_stream splits multi-byte characters")
-        )
+async def test_card_counts_what_the_command_printed(tmp_path, method, stream, fill):
     printed = "BEGIN" + fill * 50_000 + "END"
     script = f"import sys; sys.{stream}.write('BEGIN' + {fill!r} * 50_000 + 'END')"
     shell, events = _observed(ShellTools(cwd=str(tmp_path)))
