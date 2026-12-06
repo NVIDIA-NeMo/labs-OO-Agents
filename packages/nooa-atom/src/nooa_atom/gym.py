@@ -668,13 +668,13 @@ class AtomPhases:
         """
         name = self.between_phases_tool
         if name is not None:
-            call = getattr(skill, name, None)
-            if not callable(call):
-                raise ValueError(
-                    f"between_phases_tool {name!r} is not a tool the environment offers"
-                )
-            self._between_phases = call  # bound to the skill; survives the removal below
-            delattr(type(skill), name)
+            from nooa_bench.gym import remove_task_tool
+
+            try:
+                # Bound to the skill, so it stays callable after the removal.
+                self._between_phases = remove_task_tool(skill, name)
+            except ValueError as exc:
+                raise ValueError(f"between_phases_tool {exc}") from None
         self._gym_skill = (skill, attr)
 
     async def solve(self, task: str) -> TaskResult:

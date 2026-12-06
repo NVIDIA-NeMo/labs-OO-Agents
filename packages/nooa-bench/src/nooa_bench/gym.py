@@ -472,9 +472,30 @@ def gym_tools_skill(tools: list[Tool], *, name: str = "TaskTools") -> Skill:
     the same way it uses any other skill on the agent.
     """
     methods = {tool.name: _skill_method(tool) for tool in tools}
-    doc = "Tools provided for this task. Call them from your code."
-    skill_cls = type(name, (Skill,), {"__doc__": doc, **methods})
+    skill_cls = type(name, (Skill,), {"__doc__": _task_tools_doc(list(methods)), **methods})
+    skill_cls._task_tool_names = list(methods)
     return skill_cls()
+
+
+def _task_tools_doc(names: list[str]) -> str:
+    # The first line is what a skill search matches and shows, so it names the tools.
+    return f"Tools provided for this task: {', '.join(names)}. Call them from your code."
+
+
+def remove_task_tool(skill: Skill, name: str) -> Callable[..., Awaitable[Any]]:
+    """Take the tool ``name`` off ``skill`` and return it, still callable.
+
+    For a tool the harness calls itself: the agent no longer sees it in the skill's
+    methods or in its description.
+    """
+    cls = type(skill)
+    call = getattr(skill, name, None)
+    if name not in getattr(cls, "_task_tool_names", ()) or not callable(call):
+        raise ValueError(f"{name!r} is not a tool the environment offers")
+    delattr(cls, name)
+    cls._task_tool_names = [other for other in cls._task_tool_names if other != name]
+    cls.__doc__ = _task_tools_doc(cls._task_tool_names)
+    return call
 
 
 def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -> None:

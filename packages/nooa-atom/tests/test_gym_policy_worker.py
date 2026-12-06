@@ -919,6 +919,59 @@ async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_th
     assert "the user says: Tuesday" in second
 
 
+async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
+    tmp_path, wire, monkeypatch
+):
+    from nooa_atom.gym import AtomPhases
+    from nooa_bench.gym import run_gym_episode
+
+    from nooa.unifiedllm import Tool
+
+    monkeypatch.chdir(tmp_path)
+
+    async def tool(**arguments):
+        return "ok"
+
+    queries = ["tools", "message", "reply", "shell command"]
+    scripts, calls, _ = wire
+    scripts.extend(
+        [f"for q in {queries!r}:\n    print('Q:' + q + '=' + self.skills.search(q) + ':END')", DONE]
+    )
+    episode = await run_gym_episode(
+        lambda llm: AtomPhases(
+            llm,
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            task_tools_presentation="skill",
+        ),
+        lambda agent: agent.solve("find the tools"),
+        model_url="http://policy.invalid/v1",
+        tools=[
+            Tool(
+                name="message_user",
+                description="Send a message to the user and return the reply.",
+                callable=tool,
+            ),
+            Tool(name="bash", description="Run a shell command in the workspace.", callable=tool),
+        ],
+    )
+    assert episode.stop_reason == "completed", episode.error
+    output = json.dumps(calls[1][0]).split("stdout=", 1)[1]
+    found = dict(part.split(":END")[0].split("=", 1) for part in output.split("Q:")[1:])
+    # The skill's own line names its tools.
+    skill_line = "task_tools (code, active): Tools provided for this task: message_user, bash."
+    assert skill_line in found["tools"]
+    # A word of a tool's name finds the tool and how to call it.
+    assert "task_tools has message_user (method: self.task_tools.message_user)" in found["message"]
+    # A word that is only in a tool's description finds it too, and shows the description.
+    assert (
+        "task_tools has message_user (method: self.task_tools.message_user): "
+        "Send a message to the user and return the reply." in found["reply"]
+    )
+    by_description = "task_tools has bash (method: self.task_tools.bash): Run a shell command"
+    assert by_description in found["shell command"]
+
+
 def test_an_unknown_presentation_is_refused():
     from nooa_atom.gym import AtomHarness
 
