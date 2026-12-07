@@ -908,7 +908,9 @@ class BashSession:
                 return {}
 
         targets = await snapshot_children()
-        self._unkilled = targets
+        # Kept for the next call if a cancel interrupts the escalation. Only on Linux, where
+        # the start time shows whether a PID still names the same process by then.
+        self._unkilled = targets if sys.platform == "linux" else {}
         if not _signal_processes(targets, signal.SIGTERM):
             # A shell builtin may be waiting without any command children.
             try:

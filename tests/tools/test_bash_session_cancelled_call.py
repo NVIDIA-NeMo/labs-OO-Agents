@@ -14,6 +14,7 @@ import signal
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -267,6 +268,36 @@ async def test_a_child_orphaned_by_a_cancelled_recovery_is_killed_by_the_next_ca
 
         assert (out, err, code) == ("third", "", 0)
         assert await _wait_dead(orphan, 2)
+    finally:
+        await s.close()
+
+
+async def test_without_process_identities_the_next_call_kills_no_retained_pid(
+    tmp_path, reap, monkeypatch
+):
+    """Off Linux a PID has no recorded start time: by the next call it may name another process."""
+    monkeypatch.setattr(bash_session, "_SIGTERM_GRACE", 1.0)
+    monkeypatch.setattr(bash_session, "sys", SimpleNamespace(platform="darwin"))
+    s = BashSession(cwd=tmp_path)
+    pid_file = tmp_path / "child.pid"
+    ignores_term = (
+        "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    )
+    try:
+        child = f"{shlex.quote(sys.executable)} -c {shlex.quote(ignores_term)}"
+        parent = f"trap 'sleep 1; exit 0' TERM; {child} & wait; wait"
+        await _abandon(s, f"sh -c {shlex.quote(parent)}", ready=pid_file)
+        orphan = int(pid_file.read_text())
+        reap.append(orphan)
+        with pytest.raises(TimeoutError):  # cancelled within the SIGTERM grace
+            await asyncio.wait_for(s.run("echo second", timeout=10), timeout=0.5)
+        await asyncio.sleep(1.5)
+
+        out, err, code = await s.run("echo third", timeout=10)
+
+        assert (out, err, code) == ("third", "", 0)
+        assert _alive(orphan)  # as on main: not signalled, since its PID may have been reused
     finally:
         await s.close()
 
