@@ -1760,15 +1760,17 @@ Standard Python builtins and agent instance (`self`) are available."""
         return _ToolCallsResult()
 
     @staticmethod
-    def _record_tool_call_failure(runtime: RuntimeServices, tag: str, exc: Exception) -> None:
+    def _record_tool_call_failure(runtime: RuntimeServices, event_id: str, exc: Exception) -> None:
         """Record an escaping error without rewriting a visible cell receipt."""
         manager = runtime.event_manager
-        event = manager.get(tag)
+        event = manager.get(event_id)
+        if event is None:
+            return  # History was cleared while the call was running.
         assert isinstance(event, ToolCallEvent)
         content = f"Tool call failed: {type(exc).__name__}: {exc}"
         receipt = event.result
         manager.update(
-            tag,
+            event_id,
             result=ToolResult(
                 tool_call_id=event.tool_call_id,
                 content=receipt.content if receipt is not None else content,
@@ -2052,15 +2054,14 @@ Standard Python builtins and agent instance (`self`) are available."""
             return _ToolCallsResult()
 
         # Add ToolCallEvent to record the tool call (result will be nested later)
-        tool_call_event_id = runtime.event_manager.add(
-            ToolCallEvent(
-                tool_call_id=tool_call.id,
-                name=tool_call.name,
-                arguments=args,
-                llm_response_id=llm_response_id,
-                result=None,  # Will be updated after execution
-            )
+        event = ToolCallEvent(
+            tool_call_id=tool_call.id,
+            name=tool_call.name,
+            arguments=args,
+            llm_response_id=llm_response_id,
+            result=None,
         )
+        tool_call_event_id = runtime.event_manager.add(event)
 
         try:
             return await self._execute_recorded_tool_call(
@@ -2070,7 +2071,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             raise  # The exhausted call already recorded its result.
         except Exception as exc:
             try:
-                self._record_tool_call_failure(runtime, tool_call_event_id, exc)
+                self._record_tool_call_failure(runtime, event.id, exc)
             except Exception:
                 logger.exception("Failed to record tool-call failure")
             raise

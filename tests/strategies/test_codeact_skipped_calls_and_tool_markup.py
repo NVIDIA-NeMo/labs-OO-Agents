@@ -228,6 +228,31 @@ async def test_postcondition_failure_updates_archived_call_by_tag():
         await agent.aclose()
 
 
+async def test_failure_after_history_reset_leaves_replacement_call_untouched():
+    def reset_then_fail(agent, result, call):
+        manager = agent.event_manager
+        tag = next(tag for tag in manager.keys() if isinstance(manager.get(tag), ToolCallEvent))
+        manager.clear()
+        for _ in range(int(tag) - 1):
+            manager.add(Error(content="new history"))
+        replacement = ToolCallEvent(tool_call_id="c0", name="replacement", arguments={})
+        assert manager.add(replacement) == tag
+        raise TypeError("broken postcondition")
+
+    agent, _ = _agent(
+        [_cells("execute_python", "return_result('done')")],
+        CodeActStrategy,
+        postconditions=[reset_then_fail],
+    )
+    try:
+        with pytest.raises(RuntimeError, match="postcondition") as raised:
+            await agent.answer()
+        assert isinstance(raised.value.__cause__, TypeError)
+        assert _results(agent)["c0"].result is None
+    finally:
+        await agent.aclose()
+
+
 async def test_recording_failure_preserves_original_postcondition_error(monkeypatch, caplog):
     def broken_postcondition(agent, result, call):
         raise TypeError("broken postcondition")
