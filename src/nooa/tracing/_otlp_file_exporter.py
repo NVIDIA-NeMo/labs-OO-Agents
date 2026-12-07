@@ -49,7 +49,8 @@ class OtlpJsonFileExporter(SpanExporter):
 
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
-        self._active_exports = 0
+        self._active_exports: dict[int, int] = {}
+        self._generation = 0
         self._shutdown = False
         self._file_locks = file_locks
         self._initialized_files: set[Path] = set()
@@ -69,7 +70,8 @@ class OtlpJsonFileExporter(SpanExporter):
         with self._idle:
             if self._shutdown:
                 return SpanExportResult.FAILURE
-            self._active_exports += 1
+            generation = self._generation
+            self._active_exports[generation] = self._active_exports.get(generation, 0) + 1
         error = None
         try:
             by_file: dict[Path, list[ReadableSpan]] = {}
@@ -89,7 +91,9 @@ class OtlpJsonFileExporter(SpanExporter):
             error = e
         finally:
             with self._idle:
-                self._active_exports -= 1
+                self._active_exports[generation] -= 1
+                if not self._active_exports[generation]:
+                    del self._active_exports[generation]
                 self._idle.notify_all()
         if error is not None:
             log.warning("Error exporting spans: %s", error, exc_info=error)
@@ -130,12 +134,29 @@ class OtlpJsonFileExporter(SpanExporter):
         name = f"{session_id}.jsonl" if session_id else "*.jsonl"
         return f"otlp-file:{self.trace_dir / name}"
 
-    def shutdown(self) -> None:
-        """Stop accepting exports, then wait for active appends before handoff."""
+    def _activate(self) -> None:
+        """Start a new generation when a retired exporter is selected again."""
+        with self._idle:
+            if self._shutdown:
+                self._generation += 1
+                self._shutdown = False
+
+    def _begin_shutdown(self) -> int:
+        """Stop admission and capture the generation that must drain."""
         with self._idle:
             self._shutdown = True
-            self._idle.wait_for(lambda: self._active_exports == 0)
-            self._initialized_files.clear()
+            return self._generation
+
+    def _finish_shutdown(self, generation: int) -> None:
+        """Drain prior generations without stopping a newer activation."""
+        with self._idle:
+            self._idle.wait_for(lambda: not any(g <= generation for g in self._active_exports))
+            if self._shutdown and self._generation == generation:
+                self._initialized_files.clear()
+
+    def shutdown(self) -> None:
+        """Stop accepting exports, then wait for admitted appends to finish."""
+        self._finish_shutdown(self._begin_shutdown())
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         # No-op: export() opens files in append mode and closes them immediately,

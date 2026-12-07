@@ -459,3 +459,87 @@ def test_failed_export_can_reconfigure_in_logging_handler(tmp_path, monkeypatch)
     finally:
         module.log.removeHandler(handler)
         provider.shutdown()
+
+
+def test_reselect_and_duplicate_file_exporter(tmp_path, monkeypatch):
+    """Retired JSONL exporters can be selected again, including duplicate inputs."""
+    import nooa.tracing as tracing
+    from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter
+
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SessionSpanProcessor())
+    first = OtlpJsonFileExporter(tmp_path / "first")
+    second = OtlpJsonFileExporter(tmp_path / "second")
+    monkeypatch.setattr(tracing, "_provider", provider)
+    monkeypatch.setattr(tracing, "_enabled", True)
+    tracer = provider.get_tracer("reselect")
+    set_session("reselect")
+    tracing.enable_tracing(exporters=[first, first])
+    tracing.enable_tracing(exporters=[first])
+    with tracer.start_as_current_span("after-duplicate"):
+        pass
+    tracing.enable_tracing(exporters=[second])
+    tracing.enable_tracing(exporters=[first])
+    with tracer.start_as_current_span("after-reselect"):
+        pass
+    assert [s["name"] for s in read_otlp_jsonl_spans(tmp_path / "first" / "reselect.jsonl")] == [
+        "after-duplicate",
+        "after-reselect",
+    ]
+    provider.shutdown()
+
+
+def test_reselect_while_retired_export_is_draining(tmp_path, monkeypatch):
+    """An old drain cannot shut down a reselected exporter or wait for new work."""
+    import nooa.tracing as tracing
+    from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter
+
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SessionSpanProcessor())
+    first = OtlpJsonFileExporter(tmp_path / "first")
+    second = OtlpJsonFileExporter(tmp_path / "second")
+    monkeypatch.setattr(tracing, "_provider", provider)
+    monkeypatch.setattr(tracing, "_enabled", True)
+    tracing.enable_tracing(exporters=[first])
+    tracer = provider.get_tracer("concurrent-reselect")
+    blocked, release = threading.Event(), threading.Event()
+    original = first._ensure_file
+
+    def slow(path):
+        if path.name == "slow.jsonl":
+            blocked.set()
+            assert release.wait(timeout=10)
+        original(path)
+
+    monkeypatch.setattr(first, "_ensure_file", slow)
+
+    def write_slow():
+        set_session("slow")
+        with tracer.start_as_current_span("old"):
+            pass
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        inflight = pool.submit(write_slow)
+        assert blocked.wait(timeout=5)
+        retired = pool.submit(tracing.enable_tracing, exporters=[second])
+        try:
+            for _ in range(500):
+                if first._shutdown:
+                    break
+                time.sleep(0.01)
+            assert first._shutdown
+            tracing.enable_tracing(exporters=[first])
+            set_session("new")
+            with tracer.start_as_current_span("new"):
+                pass
+        finally:
+            release.set()
+        inflight.result(timeout=5)
+        retired.result(timeout=5)
+    with tracer.start_as_current_span("after-drain"):
+        pass
+    assert [s["name"] for s in read_otlp_jsonl_spans(tmp_path / "first" / "new.jsonl")] == [
+        "new",
+        "after-drain",
+    ]
+    provider.shutdown()

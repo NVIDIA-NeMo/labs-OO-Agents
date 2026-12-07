@@ -538,11 +538,16 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
     from nooa.tracing._secret_scrubber import SecretScrubSpanProcessor
 
     multi = provider._active_span_processor
+    drains: list[tuple[OtlpJsonFileExporter, int]] = []
     with getattr(multi, "_lock", contextlib.nullcontext()):
         old = list(getattr(multi, "_span_processors", []))
         keep: list[SpanProcessor] = [proc for proc in old if isinstance(proc, SessionSpanProcessor)]
         retired = [proc for proc in old if not isinstance(proc, SessionSpanProcessor)]
+        selected: set[int] = set()
         for exp in exporters:
+            if id(exp) in selected:
+                continue
+            selected.add(id(exp))
             existing = next(
                 (
                     proc
@@ -556,8 +561,25 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
                 retired.remove(existing)
                 keep.append(existing)
             else:
+                if isinstance(exp, OtlpJsonFileExporter):
+                    exp._activate()
                 keep.append(_exporter_processor(exp))
+        # Stop admission to old JSONL processors before publishing. Their
+        # in-flight appends drain outside the provider lock; a later selection
+        # can activate a fresh exporter generation while that drain continues.
+        for proc in retired[:]:
+            if not isinstance(proc, SecretScrubSpanProcessor):
+                continue
+            inner = proc.inner
+            exp = getattr(inner, "span_exporter", None)
+            if isinstance(inner, SimpleSpanProcessor) and isinstance(exp, OtlpJsonFileExporter):
+                inner._shutdown = True
+                if id(exp) not in selected:
+                    drains.append((exp, exp._begin_shutdown()))
+                retired.remove(proc)
         multi._span_processors = tuple(keep)
+    for exp, generation in drains:
+        exp._finish_shutdown(generation)
     for proc in retired:
         with contextlib.suppress(Exception):
             proc.shutdown()
