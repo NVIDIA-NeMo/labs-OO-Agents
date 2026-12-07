@@ -484,6 +484,88 @@ async def test_callers_waiting_on_one_opening_refused_with_401_share_one_refresh
     await close_tool(tool)
 
 
+class _RefusedAfterGate(_Client):
+    """Refuses every opening with HTTP 401 once ``gate`` is set."""
+
+    @asynccontextmanager
+    async def connect_to_server(self):
+        self.opened += 1
+        await self.gate.wait()
+        raise _http_401()
+        yield
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_starts_while_a_refresh_runs_waits_for_it_and_uses_the_new_client():
+    # It opened on the old client, was refused too, and refreshed once more: a second new
+    # client and a second session.
+    refused = _RefusedAfterGate()
+    refused.gate = asyncio.Event()
+    refused.gate.set()
+    rebuilt: list[_Client] = []
+    refreshing, finish = asyncio.Event(), asyncio.Event()
+    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+
+    async def refresh():
+        refreshing.set()
+        await finish.wait()
+        client = _Client()
+        rebuilt.append(client)
+        tool._client = client
+        return True
+
+    tool._refresh_access_token = refresh
+    first = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.wait_for(refreshing.wait(), 2)
+    late = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.05)
+    assert refused.opened == 1  # the late call did not open on the old client
+    finish.set()
+    assert sorted(await asyncio.gather(first, late)) == ["bump:1", "bump:2"]
+    assert len(rebuilt) == 1 and rebuilt[0].opened == 1
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_an_opening_refused_after_the_client_was_replaced_opens_on_the_new_one_unrefreshed():
+    # The token was refreshed while this opening ran (for example on another event loop).
+    refused = _RefusedAfterGate()
+    refused.gate = asyncio.Event()
+    refreshes = 0
+    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+
+    async def refresh():
+        nonlocal refreshes
+        refreshes += 1
+        return False
+
+    tool._refresh_access_token = refresh
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: refused.opened == 1)
+    new = _Client()
+    tool._client = new
+    refused.gate.set()
+    assert await asyncio.wait_for(call, 2) == "bump:1"
+    assert refreshes == 0 and new.opened == 1
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_callers_waiting_on_an_opening_whose_client_was_replaced_open_on_the_new_client():
+    # The next caller replaced the opening on the old client: its owner was cancelled and the
+    # callers waiting on it failed with "closed while it opened", though nothing was sent.
+    old, new = _Client(), _Client()
+    old.gate = asyncio.Event()  # the opening hangs
+    tool = _tool(old)
+    waiting = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: tool._session_slot().by_loop)
+    tool._client = new  # what a token refresh does
+    assert await tool._call_tool("bump") == "bump:1"
+    assert await asyncio.wait_for(waiting, 2) == "bump:2"
+    assert old.opened == 0 and new.opened == 1
+    await close_tool(tool)
+
+
 @pytest.mark.asyncio
 async def test_a_replaced_client_leaves_the_calls_in_flight_on_the_old_session_to_finish():
     old, new = _Client(), _Client()
@@ -1543,6 +1625,26 @@ async def test_the_watch_reports_a_complete_reply_that_is_not_json_rpc():
         assert watch.failed.done() is ends, (content_type, body, sent)
         if ends:
             assert "not a JSON-RPC message" in str(watch.failed.result())
+
+
+@pytest.mark.asyncio
+async def test_the_watch_reads_sse_data_as_the_sdk_decodes_it():
+    # ``httpx_sse`` reads the reply as text and replaces bytes it cannot decode: the SDK takes a
+    # reply with a Latin-1 byte in a string, so the watch must not end the session over it.
+    reply = b'{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"caf\xe9"}]}}'
+    for content_type, ends in [
+        ("text/event-stream", False),
+        ("application/json", True),  # the SDK parses the bytes and fails, as the watch does
+    ]:
+        body = b"event: message\ndata: " + reply + b"\n\n" if "event" in content_type else reply
+        request = httpx.Request("POST", "https://example/mcp", content=_CALL)
+        response = httpx.Response(
+            200, request=request, headers={"content-type": content_type}, stream=_Body(body)
+        )
+        watch = SessionWatch()
+        await watch._response(response)
+        await response.aread()
+        assert watch.failed.done() is ends, content_type
 
 
 @pytest.mark.asyncio

@@ -30,14 +30,17 @@ to follow semantic versioning.
     SDK's `tools/list` after the reply), or when its session failed while it
     opened (`nooa.mcp.SessionOpenFailed`, or a 401 at the opening after the
     token was refreshed). The callers waiting on one opening refused with
-    401 share one refresh and one new session; a session whose client was
-    replaced closes after the calls in flight on it.
+    401 share one refresh and one new session, and a call that starts while
+    that refresh runs waits for it and uses the new client. A session whose
+    client was replaced closes after the calls in flight on it; the callers
+    still waiting for it to open sent nothing and open on the new client.
   - An error the server answers one request with, and a client-side error
     such as an argument that cannot be serialised, keep the session.
   - Over streamable HTTP, `nooa.mcp.SessionWatch` reports failures the MCP
     SDK drops, so a call fails at once instead of at its read timeout: a
     reply body that breaks off, a complete reply to a request that is not a
-    JSON-RPC message (a JSON body, or an SSE `message` event's data), and an
+    JSON-RPC message (a JSON body, or an SSE `message` event's data, read as
+    text the way the SDK decodes it), and an
     HTTP 404 to a message that is not a request (the client's reply to a
     server's `roots/list`). A request's POST
     waits for its reply twice the tool-call timeout plus 5 s, so that one

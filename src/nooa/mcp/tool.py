@@ -683,6 +683,10 @@ _OWNER_REPORT_SECONDS = 2.0
 # How long ``close_tool`` waits for a session to close before it cancels the owner's teardown.
 _CLOSE_SECONDS = 5.0
 
+# How often one call opens again because its tool's client was replaced while its session opened.
+# Each replacement is a token refresh; this only bounds a loop that should not happen.
+_MAX_OPENINGS_REPLACED = 3
+
 
 @dataclass
 class _RequestCount:
@@ -723,6 +727,10 @@ def _session_failure(session: Any) -> asyncio.Future[Any] | None:
     """The future a session's client sets to the error that ended it (``SessionWatch``), if any."""
     failed = getattr(session, "nooa_failed", None)
     return failed if isinstance(failed, asyncio.Future) else None
+
+
+class _OpeningReplaced(SessionOpenFailed):
+    """A session that had not opened yet was stopped because its tool's client was replaced."""
 
 
 class _HeldSession:
@@ -876,6 +884,20 @@ class _HeldSession:
         except RuntimeError:  # the loop closed in between
             pass
 
+    def replace(self) -> None:
+        """Stop an opening whose client was replaced; the callers waiting for it may resend.
+
+        Nothing was sent on a session that has not opened: its waiters get ``_OpeningReplaced``
+        and open again on the new client.
+        """
+        if self.ready.done():
+            return  # open: the calls in flight on it finish first (``MCPTool._retire_session``)
+        self.ready.set_exception(
+            _OpeningReplaced("the MCP session was replaced while it opened (a new client)")
+        )
+        self.stop()
+        self.task.cancel()  # ``stop`` cancels only an opening whose ``ready`` is still pending
+
     def _close_on_loop(self) -> None:
         if not self.closed.done():
             self.closed.set_result(None)
@@ -911,6 +933,9 @@ class _SessionSlot:
         self.retired = False
         # Sessions that take no new call and close after the calls in flight on them.
         self.draining: set[_HeldSession] = set()
+        # Per event loop, the answer to a failed opening that is still pending (``_open_again``),
+        # such as a token refresh: a call that starts meanwhile waits for it and its new client.
+        self.reopening: dict[int, asyncio.Future[bool]] = {}
 
     def take_all(self) -> list[_HeldSession]:
         held = [*self.by_loop.values(), *self.draining]
@@ -1218,7 +1243,15 @@ class MCPTool:
         A call is sent again, once, only when it provably was not sent: its session failed while
         it opened, or the write of its request found the stream closed.
         """
-        for attempt in (1, 2):
+        attempt = 0
+        replaced = 0
+        while True:
+            attempt += 1
+            # A failed opening's refresh in progress: wait for it and take the new client, instead
+            # of opening on the old one and refreshing again.
+            pending = self._session_slot().reopening.get(id(asyncio.get_running_loop()))
+            if pending is not None and not pending.done():
+                await asyncio.wait({pending})
             held = self._hold_session()
             held.waiters += 1
             try:
@@ -1230,6 +1263,15 @@ class MCPTool:
                     # The owner stops the opening on its own; the caller does not wait for it.
                     self._drop_session(held)
                 raise  # Otherwise the opening goes on for the other callers.
+            except _OpeningReplaced:
+                # Not sent: the client changed while the session opened. Open on the new client;
+                # only another refresh replaces it again, so this repeats a bounded number of times.
+                replaced += 1
+                if replaced > _MAX_OPENINGS_REPLACED:
+                    raise
+                attempt -= 1
+                await held.wait_closed(_OWNER_REPORT_SECONDS)
+                continue
             except Exception as exc:
                 self._drop_session(held)
                 if attempt == 1 and await self._open_again_once(held, exc):
@@ -1282,7 +1324,6 @@ class MCPTool:
                     # No new call on this session; the calls in flight on it get their answers.
                     self._retire_session(held)
                 raise self._ended_under_a_call(held, exc) from (held.error or exc)
-        raise AssertionError("unreachable")  # pragma: no cover
 
     async def _open_again_once(self, held: _HeldSession, exc: BaseException) -> bool:
         """``_open_again`` once per failed opening: the callers that waited on it share its answer.
@@ -1290,11 +1331,17 @@ class MCPTool:
         Each refresh rebuilds the client; one per opening keeps the callers on one new session.
         """
         if held.reopen is None:
-            held.reopen = asyncio.ensure_future(self._open_again(exc))
+            held.reopen = asyncio.ensure_future(self._open_again(held, exc))
+            reopening = self._session_slot().reopening
+            key = id(held.loop)
+            reopening[key] = held.reopen
+            held.reopen.add_done_callback(
+                lambda done: reopening.get(key) is done and reopening.pop(key, None)
+            )
         # One caller's cancellation must not take the answer from the others.
         return await asyncio.shield(held.reopen)
 
-    async def _open_again(self, exc: BaseException) -> bool:
+    async def _open_again(self, held: _HeldSession, exc: BaseException) -> bool:
         """Whether a call whose session failed to open may go to a new session (it was not sent).
 
         Yes when the client saw the opening fail (``SessionOpenFailed``), and when the server
@@ -1302,6 +1349,8 @@ class MCPTool:
         """
         if _open_failed(exc):
             return True
+        if self._refresh_ctx and _unauthorized(exc) and self._client is not held.client:
+            return True  # the token was refreshed since this opening began: use the new client
         return bool(self._refresh_ctx) and _unauthorized(exc) and await self._refresh_access_token()
 
     def _ended_under_a_call(
@@ -1342,7 +1391,10 @@ class MCPTool:
             return held
         if held is not None:
             # A replaced client, such as after a token refresh: the calls in flight on the old
-            # session get their answers before it closes.
+            # session get their answers before it closes. Callers still waiting for it to open
+            # sent nothing: they open again on the new client (``_OpeningReplaced``).
+            if held.client is not self._client:
+                held.replace()
             self._retire_session(held)
         held = slot.by_loop[id(loop)] = _HeldSession(self._client)
         if slot.retired:

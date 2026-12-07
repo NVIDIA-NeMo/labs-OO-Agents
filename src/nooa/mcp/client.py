@@ -64,8 +64,12 @@ class _WatchedBody(httpx.AsyncByteStream):
         inner: Any,
         on_failure: Callable[[BaseException], None],
         reply: Literal["json", "sse"] | None = None,
+        encoding: str = "utf-8",
     ) -> None:
         self._inner = inner
+        # The SDK reads an SSE reply as text (``httpx_sse`` over ``Response.aiter_text``), which
+        # decodes with this encoding and replaces bytes it cannot decode: data is checked the same.
+        self._encoding = encoding
         self._on_failure = on_failure
         self._resumable = False
         self._line = b""
@@ -78,7 +82,7 @@ class _WatchedBody(httpx.AsyncByteStream):
         self._event = b"message"
         self._data: list[bytes] = []
 
-    def _malformed(self, data: bytes) -> None:
+    def _malformed(self, data: bytes | str) -> None:
         """Fail the session if ``data`` is not a JSON-RPC message, as the SDK would parse it."""
         try:
             JSONRPCMessage.model_validate_json(data)
@@ -110,7 +114,8 @@ class _WatchedBody(httpx.AsyncByteStream):
                     self._resumable = True
                 data = b"\n".join(self._data)
                 if self._reply == "sse" and self._event == b"message" and data:
-                    self._malformed(data)  # an event without data primes resumption
+                    # An event without data primes resumption.
+                    self._malformed(data.decode(self._encoding, errors="replace"))
                 self._event, self._data = b"message", []
             elif line.startswith(b"id:") and line[3:].strip():
                 self._pending_id = True
@@ -243,7 +248,9 @@ class SessionWatch:
                     reply = "json"
                 elif content_type.startswith("text/event-stream"):
                     reply = "sse"
-            response.stream = _WatchedBody(response.stream, self.fail, reply)
+            response.stream = _WatchedBody(
+                response.stream, self.fail, reply, response.encoding or "utf-8"
+            )
 
 
 class MCPBaseClient(ABC):
