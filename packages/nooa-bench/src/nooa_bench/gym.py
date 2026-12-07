@@ -1090,6 +1090,12 @@ async def run_gym_episode(
                 benchmark_policy_run_id=receipt["run_id"],
                 benchmark_policy_phase=receipt["phase"],
                 benchmark_policy_verdict=receipt["verdict"],
+                benchmark_policy_outcome=str(receipt.get("outcome")),
+                # Which rules were broken, so a failed verdict can be read from Gym's records
+                # after the sandbox that holds the receipt is gone.
+                benchmark_policy_violations=",".join(
+                    sorted({str(v.get("code")) for v in receipt.get("violations") or []})
+                )[:300],
             )
             if receipt["phase"] != "final" or receipt["verdict"] != "pass":
                 episode.stop_reason, episode.return_value = "error", None

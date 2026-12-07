@@ -331,7 +331,8 @@ async def run_payload(
         )
         if policy_failed:
             episode.stop_reason, episode.return_value = "error", None
-            episode.error = "benchmark policy verdict missing, failed, or incomplete"
+            codes = episode.runtime.get("benchmark_policy_violations") or "none recorded"
+            episode.error = f"benchmark policy verdict missing, failed, or incomplete ({codes})"
         if stop["signal"] and episode.stop_reason != "timeout_exceeded" and not policy_failed:
             # The run wound down after the stop as something else (the agent swallowed the
             # cancellation, or its teardown raised). The stop still classifies the episode; what
