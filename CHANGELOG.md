@@ -18,9 +18,13 @@ to follow semantic versioning.
   - A session that fails is replaced. A timeout, a closed connection, an HTTP
     session the server no longer knows and a transport error end it; an error
     the server answers one request with, and a client-side error, keep it. A
-    call that provably was not sent (a write to a closed stream) is tried once
-    more on the new session; any other failed call is reported and not
-    repeated, and the next call uses the new session.
+    call that provably did not run is tried once more on the new session: a
+    write to a closed stream, or a call the HTTP client itself saw refused
+    with 404 (`nooa.mcp.RefusedToolCalls` records them). Any other failed call
+    is reported and not repeated, and the next call uses the new session. A
+    tool the server does not list is never repeated.
+  - A call that timed out does not fail the other calls in flight on its
+    session: the session takes no new call and closes after them.
   - A call fails at once, with the cause, when its session ends under it. A
     401 in the middle of a session reaches the token refresh as before. When
     several calls were in flight, none is sent again: the others may have run.
@@ -34,7 +38,8 @@ to follow semantic versioning.
     to open stops the opening, so a sign-in does not outlive the turn that
     asked for it. With other callers waiting, the opening goes on.
   - After nooa-atom disconnects a server, a reference to its tool that
-    somebody kept raises `ConnectionError`; it does not reopen the server.
+    somebody kept fails (a tool method raises `RuntimeError`, caused by a
+    `ConnectionError`); it does not reopen the server.
   - A server tool named like a member of `MCPTool` is refused when the
     server connects; before, it replaced the member and broke every call.
   - A call that is cancelled no longer ends the server's work on it: the
