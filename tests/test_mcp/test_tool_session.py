@@ -397,6 +397,53 @@ async def test_a_call_that_failed_before_the_transport_reported_still_counts_as_
 
 
 @pytest.mark.asyncio
+async def test_a_failed_call_is_not_retried_because_a_sibling_succeeded_meanwhile(monkeypatch):
+    # Call A fails with its session and waits for the owner's report. Call B, which overlapped
+    # with A, finishes in that time and the count starts anew. The owner then reports a 401.
+    # A overlapped with B when it failed, so it may have run and must not be sent again.
+    client = _Client()
+    tool = _tool(client, refresh_ctx={"server_url": "https://example/mcp"})
+    refreshed = []
+
+    async def refresh() -> bool:
+        refreshed.append(True)
+        return True
+
+    tool._refresh_access_token = refresh
+    assert await tool._call_tool("bump") == "bump:1"
+    held = tool._hold_session()
+
+    async def report_late(timeout=None):
+        # What happens while A waits: B has left and the count was reset, then the cause arrives.
+        held.overlap = 0
+        held.error = _http_401()
+
+    monkeypatch.setattr(held, "wait_closed", report_late)
+    client.script.extend(["hang", _answer(CONNECTION_CLOSED, "Connection closed")])
+    sibling = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.01)
+    with pytest.raises(RuntimeError, match="the call may have run"):
+        await tool._call_tool("bump")  # call A
+    assert refreshed == []
+    assert client.sessions[0].calls == 3  # A was sent once
+    sibling.cancel()
+    await asyncio.gather(sibling, return_exceptions=True)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_session_is_unusable_at_once_for_other_calls_on_the_same_loop():
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    held = tool._hold_session()
+    tool._drop_session(held)
+    assert not held.usable  # not only after the loop has run its callbacks
+    assert tool._hold_session() is not held
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
 async def test_the_overlap_of_calls_is_remembered_after_one_of_them_has_left():
     # What decides whether a failed call may be sent again is how many calls overlapped, not how
     # many are still waiting when the owner reports the cause.
@@ -412,7 +459,7 @@ async def test_the_overlap_of_calls_is_remembered_after_one_of_them_has_left():
         await tool._call_tool("bump")  # an ordinary error; this call has left
     assert not held.error and held.overlap == 2 and len(held.calls) == 1
     held.error = _http_401()  # the transport now fails under the call that is still waiting
-    assert "the call may have run" in str(tool._ended_under_a_call(held))
+    assert "the call may have run" in str(tool._ended_under_a_call(held, overlapped=True))
     waiting.cancel()
     await asyncio.gather(waiting, return_exceptions=True)
     await close_tool(tool)

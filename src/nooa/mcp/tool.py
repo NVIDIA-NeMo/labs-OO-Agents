@@ -769,6 +769,14 @@ class _HeldSession:
         if self.loop.is_closed():
             return
         try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self.loop:
+            # At once, so that no other call on this loop takes the session for usable meanwhile.
+            self._stop_on_loop()
+            return
+        try:
             self.loop.call_soon_threadsafe(self._stop_on_loop)
         except RuntimeError:  # the loop closed in between
             pass
@@ -1131,11 +1139,14 @@ class MCPTool:
                 raise
             finally:
                 held.calls.discard(call)
+            # Whether other calls shared the session with this one. Read now: later calls may
+            # finish and start the count anew while this one waits for the owner's report.
+            overlapped = held.overlap > 1
             if not call.done():
                 call.cancel()
                 await asyncio.gather(call, return_exceptions=True)
                 self._drop_session(held)
-                raise self._ended_under_a_call(held)
+                raise self._ended_under_a_call(held, overlapped=overlapped)
             try:
                 result = call.result()
                 self._call_left_a_live_session(held)
@@ -1151,11 +1162,11 @@ class MCPTool:
                 if not _timed_out(exc):
                     # The owner may be about to report why the transport ended.
                     await held.wait_closed(_OWNER_REPORT_SECONDS)
-                if attempt == 1 and held.error is None and held.overlap <= 1:
+                if attempt == 1 and held.error is None and not overlapped:
                     if _never_sent(exc, session):
                         continue
                 if held.error is not None:
-                    raise self._ended_under_a_call(held) from exc
+                    raise self._ended_under_a_call(held, overlapped=overlapped) from exc
                 raise
         raise AssertionError("unreachable")  # pragma: no cover
 
@@ -1169,14 +1180,18 @@ class MCPTool:
         if not held.calls and held.usable:
             held.overlap = 0
 
-    def _ended_under_a_call(self, held: _HeldSession) -> BaseException:
-        """What a call reports when its session ended while it waited for the reply."""
+    def _ended_under_a_call(self, held: _HeldSession, *, overlapped: bool) -> BaseException:
+        """What a call reports when its session ended while it waited for the reply.
+
+        ``overlapped`` says whether other calls shared the session with this one, as seen when
+        this call ended.
+        """
         closed = ConnectionError(
             f"the session with MCP server {self._server_name!r} was closed during the call"
         )
         if held.error is None:
             return closed
-        if held.overlap <= 1:
+        if not overlapped:
             # The only request in flight is the one the transport failed on, for example the one
             # an expired token was refused for: the caller may refresh the token and send it again.
             return held.error
