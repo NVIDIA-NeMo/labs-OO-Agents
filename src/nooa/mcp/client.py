@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import asyncio
 import json
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from importlib.metadata import version as distribution_version
@@ -23,6 +24,10 @@ from mcp.client.streamable_http import streamable_http_client
 # Establishing the connection is not a tool call, so it keeps its own short budget.
 # Matches the connect timeout the MCP SDK's own SSE transport defaults to.
 CONNECT_TIMEOUT_SECONDS = 5.0
+
+# Closing a streamable-HTTP session sends a DELETE. A server that hangs must not hold the close,
+# and with it the caller of ``close_tool``, for a whole tool-call timeout.
+TERMINATE_TIMEOUT_SECONDS = 2.0
 
 # MCP 1.x accepts ``timedelta`` while MCP 2.x accepts numeric seconds. Keep
 # NOOA's public timeout API stable and adapt only at the SDK boundary.
@@ -67,6 +72,103 @@ class RefusedToolCalls:
             return False
         self._by_tool[tool_name] -= 1
         return True
+
+
+def _json_rpc_request(request: httpx.Request) -> bool:
+    """Whether ``request`` carries a JSON-RPC request (it has a method and an id)."""
+    try:
+        message = json.loads(request.content)
+    except Exception:  # a streamed or unexpected body
+        return False
+    return isinstance(message, dict) and "method" in message and "id" in message
+
+
+class _WatchedBody(httpx.AsyncByteStream):
+    """A POST's response body that reports a failure while it is read.
+
+    The MCP SDK drops such a failure: an SSE reply that breaks off without an event id is not
+    resumed and reported to nobody, and a JSON reply's error goes to the session, which ignores
+    it. A call would wait for its read timeout. A body that sent an event id is left alone: the
+    SDK resumes that stream with the id.
+    """
+
+    def __init__(self, inner: Any, on_failure: Callable[[BaseException], None]) -> None:
+        self._inner = inner
+        self._on_failure = on_failure
+        self._resumable = False
+        self._line = b""
+
+    def _scan(self, chunk: bytes) -> None:
+        """Look for an SSE ``id:`` field, which makes the SDK resume a broken stream."""
+        if self._resumable:
+            return
+        *lines, self._line = (self._line + chunk).split(b"\n")
+        self._resumable = any(line.startswith(b"id:") and line[3:].strip() for line in lines)
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in self._inner:
+                self._scan(chunk)
+                yield chunk
+        except httpx.TimeoutException:
+            raise  # the session's own read timeout reports a reply that is late
+        except Exception as exc:
+            if not self._resumable:
+                self._on_failure(exc)
+            raise
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+class SessionWatch:
+    """Watches the HTTP traffic of one streamable-HTTP session for failures the SDK drops.
+
+    Its ``event_hooks`` go on the session's ``httpx.AsyncClient``; ``attach`` puts on the SDK
+    session what ``MCPTool`` reads: ``nooa_take_refused_call`` (see ``RefusedToolCalls``) and
+    ``nooa_failed``, a future whose result is the error that ended the session. It is set when
+    a reply body breaks off (the server went away mid reply), or when the server answers a
+    message that is not a request (the client's reply to a server's request, or a
+    notification) with HTTP 404: it no longer knows the session, and the SDK only drops such a
+    message. The session's DELETE at close gets a short timeout.
+    """
+
+    def __init__(self) -> None:
+        self.refused = RefusedToolCalls()
+        self.failed: asyncio.Future[BaseException] = asyncio.get_running_loop().create_future()
+
+    def fail(self, exc: BaseException) -> None:
+        """Report that the session ended with ``exc``; the first report counts."""
+        if not self.failed.done():
+            self.failed.set_result(exc)
+
+    @property
+    def event_hooks(self) -> dict[str, list[Callable[..., Any]]]:
+        return {"request": [self._request], "response": [self.refused.note, self._response]}
+
+    def attach(self, session: Any) -> None:
+        session.nooa_take_refused_call = self.refused.take
+        session.nooa_failed = self.failed
+
+    async def _request(self, request: httpx.Request) -> None:
+        if request.method == "DELETE":
+            request.extensions["timeout"] = httpx.Timeout(TERMINATE_TIMEOUT_SECONDS).as_dict()
+
+    async def _response(self, response: httpx.Response) -> None:
+        if response.request.method != "POST":
+            return
+        if response.status_code == httpx.codes.NOT_FOUND:
+            if not _json_rpc_request(response.request):
+                # A request refused with 404 gets the SDK's "Session terminated" error itself.
+                self.fail(
+                    ConnectionError(
+                        "the MCP server no longer knows the session: it answered a message "
+                        "the client sent with HTTP 404; a call in flight may have run"
+                    )
+                )
+            return
+        if response.is_success:
+            response.stream = _WatchedBody(response.stream, self.fail)
 
 
 class MCPBaseClient(ABC):
@@ -349,7 +451,9 @@ class MCPStreamableHTTPClient(MCPBaseClient):
         # stream httpx already abandoned and the caller waits forever.
         # A server that no longer knows the session answers 404, which the SDK turns into an
         # error that a server could also send itself. Seeing the 404 here tells the two apart.
-        refused = RefusedToolCalls()
+        # The SDK also drops a reply that breaks off and a 404 to the client's own reply: the
+        # watch reports both, so that a call does not wait for its read timeout.
+        watch = SessionWatch()
 
         http_client = httpx.AsyncClient(
             headers=self._headers if self._headers else None,
@@ -357,7 +461,7 @@ class MCPStreamableHTTPClient(MCPBaseClient):
                 self._tool_call_timeout.total_seconds(),
                 connect=CONNECT_TIMEOUT_SECONDS,
             ),
-            event_hooks={"response": [refused.note]},
+            event_hooks=watch.event_hooks,
         )
 
         try:
@@ -375,8 +479,8 @@ class MCPStreamableHTTPClient(MCPBaseClient):
                     read_timeout_seconds=_session_read_timeout(self._tool_call_timeout),
                 ) as session:
                     await session.initialize()
-                    # Read by MCPTool: whether a call of this tool was refused with 404.
-                    session.nooa_take_refused_call = refused.take  # type: ignore[attr-defined]
+                    # Read by MCPTool: refused calls, and the failures the SDK drops.
+                    watch.attach(session)
                     yield session
         finally:
             # Clear the session ID callback when disconnected

@@ -655,9 +655,11 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
             calls += 1
             return httpx.Response(status, json={"error": "synthetic"})
         if payload["method"] == "tools/list":
-            # A tool's session lists the server's tools when it opens.
+            # A tool's session lists the server's tools when it opens. ``echo`` is listed, so its
+            # call is one request and the failure is that call's own: a 401 may be refreshed.
+            tool = {"name": "echo", "inputSchema": {"type": "object"}}
             return httpx.Response(
-                200, json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": []}}
+                200, json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": [tool]}}
             )
         return httpx.Response(202)
 
@@ -882,3 +884,106 @@ async def test_the_sign_in_client_keeps_a_session_over_streamable_http_only(tmp_
         storage.server_url, provider=provider, signin=PastedSignIn(), transport="sse"
     )
     assert kept.reuse_session is True and per_call.reuse_session is False
+
+
+def _synthetic_server(monkeypatch, tools, on_call):
+    """Answer the sign-in client's streamable-HTTP requests; ``on_call`` answers tools/call."""
+    original_client = httpx.AsyncClient
+
+    async def respond(request):
+        if request.method != "POST":
+            return httpx.Response(405)
+        payload = json.loads(request.content)
+        method = payload.get("method")
+        if method == "initialize":
+            result = {
+                "protocolVersion": payload["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "synthetic", "version": "1"},
+            }
+        elif method == "tools/list":
+            result = {
+                "tools": [{"name": name, "inputSchema": {"type": "object"}} for name in tools]
+            }
+        elif method == "tools/call":
+            return await on_call(payload)
+        else:
+            return httpx.Response(202)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+    def mock_client(*args, **kwargs):
+        return original_client(
+            *args, **kwargs, transport=httpx.MockTransport(respond), trust_env=False
+        )
+
+    monkeypatch.setattr(mcp_auth.httpx, "AsyncClient", mock_client)
+
+
+def _text_reply(payload, text):
+    result = {"content": [{"type": "text", "text": text}]}
+    return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+
+async def test_overlapping_calls_on_a_signed_in_session_that_failed_may_have_run(monkeypatch):
+    # The sign-in client hands its transport's error to the calls in flight. The tool must still
+    # learn it as the reason its session ended, and report every overlapping call as one that
+    # may have run (as for any other client), not as the bare error of one of them.
+    release = asyncio.Event()
+    ran: list[str] = []
+
+    async def on_call(payload):
+        name = payload["params"]["name"]
+        ran.append(name)
+        if name == "slow":
+            await release.wait()
+            return _text_reply(payload, "done")
+        return httpx.Response(500, json={"error": "synthetic"})
+
+    _synthetic_server(monkeypatch, ["slow", "boom"], on_call)
+    client = AuthorizedHTTPClient(
+        "https://resource.example/mcp", provider=httpx.Auth(), signin=PastedSignIn()
+    )
+    tool = MCPTool(client, "synthetic")
+    try:
+        slow = asyncio.create_task(tool._call_tool("slow", {}))
+        for _ in range(200):
+            if ran:
+                break
+            await asyncio.sleep(0.01)
+        for call in (tool._call_tool("boom", {}), slow):
+            with pytest.raises(
+                RuntimeError, match="ended during the call .*HTTP 500.*may have run"
+            ):
+                await asyncio.wait_for(call, 5)
+        assert ran == ["slow", "boom"]  # neither was sent again
+    finally:
+        release.set()
+        await asyncio.wait_for(client.aclose(), 5)
+
+
+class _BrokenBody(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        yield b": "
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete body")
+
+
+@pytest.mark.parametrize("content_type", ["text/event-stream", "application/json"])
+async def test_a_signed_in_call_whose_reply_breaks_off_fails_at_once(monkeypatch, content_type):
+    # The SDK drops a failure after the reply's headers; the call waited for its read timeout.
+    ran: list[str] = []
+
+    async def on_call(payload):
+        ran.append(payload["params"]["name"])
+        return httpx.Response(200, headers={"content-type": content_type}, stream=_BrokenBody())
+
+    _synthetic_server(monkeypatch, ["echo"], on_call)
+    client = AuthorizedHTTPClient(
+        "https://resource.example/mcp", provider=httpx.Auth(), signin=PastedSignIn()
+    )
+    tool = MCPTool(client, "synthetic")
+    try:
+        with pytest.raises(RuntimeError, match="RemoteProtocolError"):
+            await asyncio.wait_for(tool._call_tool("echo", {}), 5)  # the read timeout is 60 s
+        assert ran == ["echo"]  # not sent again
+    finally:
+        await asyncio.wait_for(client.aclose(), 5)

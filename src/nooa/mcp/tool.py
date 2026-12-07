@@ -679,6 +679,14 @@ logger = logging.getLogger(__name__)
 _SESSION_OWNERS: set[asyncio.Task[None]] = set()
 # How long a failed call waits for the owner of its session to report why the session ended.
 _OWNER_REPORT_SECONDS = 2.0
+# How long ``close_tool`` waits for a session to close before it cancels the owner's teardown.
+_CLOSE_SECONDS = 5.0
+
+
+def _session_failure(session: Any) -> asyncio.Future[Any] | None:
+    """The future a session's client sets to the error that ended it (``SessionWatch``), if any."""
+    failed = getattr(session, "nooa_failed", None)
+    return failed if isinstance(failed, asyncio.Future) else None
 
 
 class _HeldSession:
@@ -711,6 +719,9 @@ class _HeldSession:
         # The callers waiting for the session to open.
         self.waiters = 0
         self._stop = asyncio.Event()
+        # Done when the tool's owner closes the session (``close_tool``): calls in flight fail at
+        # once, without waiting for the transport's teardown, which a hung server can hold up.
+        self.closed: asyncio.Future[None] = self.loop.create_future()
         self.task = self.loop.create_task(self._own())
         _SESSION_OWNERS.add(self.task)
         self.task.add_done_callback(_SESSION_OWNERS.discard)
@@ -740,7 +751,12 @@ class _HeldSession:
                         self.listed = frozenset()
                         logger.debug("MCP tool listing at session open failed", exc_info=exc)
                 self.ready.set_result(session)
-                await self._stop.wait()
+                failure = await self._stopped_or_failed(session)
+                if failure is not None:
+                    # The client saw the session end where the SDK reports it to nobody, for
+                    # example a reply that broke off: that is the reason, whoever asked since.
+                    self.error = failure
+                    raise failure
                 asked = True
         except asyncio.CancelledError:
             if not self.ready.done():
@@ -760,7 +776,8 @@ class _HeldSession:
                 return
             # The transport failed under an open session, for example an HTTP 401 or a server that
             # went away. Its errors arrive here, not in the call that was in flight: keep them for it.
-            self.error = exc
+            # A failure the client reported is kept as it is, not as the teardown wraps it.
+            self.error = self.error or exc
             logger.debug("MCP session ended by its transport", exc_info=exc)
         except BaseException as exc:
             # A KeyboardInterrupt or SystemExit raised inside the SDK's task groups arrives as a
@@ -771,6 +788,27 @@ class _HeldSession:
             else:
                 self.error = failure
             raise
+
+    async def _stopped_or_failed(self, session: Any) -> BaseException | None:
+        """Wait until asked to stop, or until the client reports that the session ended.
+
+        Returns the reported error, also when a stop was asked meanwhile: a call that fails with
+        the transport asks to stop a moment before the owner gets to run.
+        """
+        failed = _session_failure(session)
+        if failed is None:
+            await self._stop.wait()
+            return None
+        stop = asyncio.ensure_future(self._stop.wait())
+        try:
+            await asyncio.wait({stop, failed}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop.cancel()
+        if failed.done() and not failed.cancelled():
+            result = failed.result()
+            if isinstance(result, BaseException):
+                return result
+        return None
 
     @property
     def usable(self) -> bool:
@@ -807,6 +845,27 @@ class _HeldSession:
         except RuntimeError:  # the loop closed in between
             pass
 
+    def close(self) -> None:
+        """Close the session for its tool's owner: calls in flight fail at once. Any thread."""
+        if self.loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self.loop:
+            self._close_on_loop()
+            return
+        try:
+            self.loop.call_soon_threadsafe(self._close_on_loop)
+        except RuntimeError:  # the loop closed in between
+            pass
+
+    def _close_on_loop(self) -> None:
+        if not self.closed.done():
+            self.closed.set_result(None)
+        self._stop_on_loop()
+
     def _stop_on_loop(self) -> None:
         self._stop.set()
         if not self.ready.done():
@@ -818,6 +877,14 @@ class _HeldSession:
         if self.loop is not asyncio.get_running_loop() or asyncio.current_task() is self.task:
             return
         await asyncio.wait({self.task}, timeout=timeout)
+
+    async def finish_closing(self) -> None:
+        """Wait for the close, and cancel a teardown that takes longer than ``_CLOSE_SECONDS``."""
+        await self.wait_closed(_CLOSE_SECONDS)
+        if self.loop is asyncio.get_running_loop() and not self.task.done():
+            logger.debug("MCP session teardown took too long; cancelling it")
+            self.task.cancel()
+            await self.wait_closed(_OWNER_REPORT_SECONDS)
 
 
 class _SessionSlot:
@@ -837,7 +904,7 @@ class _SessionSlot:
 
     def stop_all(self) -> None:
         for held in self.take_all():
-            held.stop()
+            held.close()
 
 
 # The exact errors the MCP SDK raises itself, as opposed to a server's JSON-RPC answer. A server
@@ -946,9 +1013,9 @@ async def close_tool(tool: Any) -> None:
         return
     held = slot.take_all()
     for session in held:
-        session.stop()
-    for session in held:
-        await session.wait_closed()
+        session.close()
+    # A server that hangs can hold the transport's teardown; the close does not wait for it.
+    await asyncio.gather(*(session.finish_closing() for session in held))
 
 
 def release_tool(tool: Any, *, retire: bool = False) -> None:
@@ -1161,7 +1228,9 @@ class MCPTool:
             try:
                 # The transport's errors reach the session's owner, not this call: without the
                 # race a call would wait for its read timeout after the session is already gone.
-                await asyncio.wait({call, held.task}, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait(
+                    {call, held.task, held.closed}, return_when=asyncio.FIRST_COMPLETED
+                )
             except asyncio.CancelledError:
                 call.cancel()
                 held.calls.discard(call)

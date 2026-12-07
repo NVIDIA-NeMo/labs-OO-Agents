@@ -28,6 +28,20 @@ to follow semantic versioning.
   - A call fails at once, with the cause, when its session ends under it. A
     401 in the middle of a session reaches the token refresh as before. When
     several calls were in flight, none is sent again: the others may have run.
+    nooa-atom's sign-in client reports overlapping calls the same way.
+  - Over streamable HTTP, `nooa.mcp.SessionWatch` (on the `httpx` client of
+    `MCPStreamableHTTPClient` and nooa-atom's sign-in client) reports failures
+    the MCP SDK drops, so a call fails at once instead of waiting for its
+    read timeout: a reply body that breaks off (the server died or the
+    connection broke mid reply, with SSE or JSON replies), and an HTTP 404 to
+    a message that is not a request, such as the client's reply to a server's
+    `roots/list`. Neither call is sent again. Known limit: an SSE reply that
+    ends cleanly without an answer, or a resumable one (with event ids) whose
+    resumption fails, still waits for the read timeout.
+  - `close_tool` fails a call in flight at once with `ConnectionError`, also
+    when the server hangs, and returns within a few seconds: the session's
+    closing DELETE gets a 2 s timeout, and a teardown that takes more than
+    5 s is cancelled.
   - A client sets `reuse_session = False` to get a session per call. The SSE
     clients do, because the SDK's SSE transport does not report a refused
     request. Everything else keeps its session: stdio servers, streamable-HTTP

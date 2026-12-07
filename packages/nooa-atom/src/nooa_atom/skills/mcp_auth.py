@@ -56,7 +56,7 @@ from mcp.types import ErrorData
 from pydantic import AnyHttpUrl
 
 from nooa._platform import require_posix
-from nooa.mcp import MCPBaseClient, RefusedToolCalls
+from nooa.mcp import MCPBaseClient, SessionWatch
 from nooa.paths import get_user_dir
 
 try:  # mcp < 2 spells it McpError and constructs it from ErrorData
@@ -1017,6 +1017,9 @@ class _SessionConnection:
         self.closing = False
         self.error: BaseException | None = None
         self.session: Any = None
+        # Read by MCPTool (see SessionWatch): set to the error that ended the session, so that the
+        # tool's own record of the session tells why its calls failed, as with any other client.
+        self.nooa_failed: asyncio.Future[BaseException] = self.ready.get_loop().create_future()
         self.task = asyncio.create_task(self._run(), name="nooa-mcp-session-owner")
         self.task.add_done_callback(self._finished)
 
@@ -1031,10 +1034,20 @@ class _SessionConnection:
         if not self.ready.done():
             self.ready.set_exception(RuntimeError("MCP session closed while opening"))
 
+    def _fail(self, exc: BaseException) -> None:
+        if not self.nooa_failed.done():
+            self.nooa_failed.set_result(exc)
+
     async def _run(self) -> None:
         try:
             async with self.client._connect_transport() as session:
                 self.session = session
+                watched = getattr(session, "nooa_failed", None)
+                if isinstance(watched, asyncio.Future):
+                    # A failure the HTTP watch saw, which the SDK reports to nobody.
+                    watched.add_done_callback(
+                        lambda done: done.cancelled() or self._fail(done.result())
+                    )
                 async with anyio.create_task_group() as group:
                     self.ready.set_result(self)
                     while True:
@@ -1047,6 +1060,9 @@ class _SessionConnection:
         except BaseException as exc:
             if not isinstance(exc, asyncio.CancelledError):
                 self.error = exc
+                if not self.closing:
+                    # Before the calls in flight get the error below: the tool reads it from here.
+                    self._fail(exc)
             if not self.ready.done():
                 self.ready.set_exception(
                     self.error or RuntimeError("MCP session closed while opening")
@@ -1240,13 +1256,14 @@ class AuthorizedHTTPClient(MCPBaseClient):
                 await session.initialize()
                 yield session
             return
-        # Lets a tool tell a call the server refused (HTTP 404, session unknown) from one it ran.
-        refused = RefusedToolCalls()
+        # Lets a tool tell a call the server refused (HTTP 404, session unknown) from one it ran,
+        # and reports the failures the SDK drops (a reply that breaks off, a 404 to a reply).
+        watch = SessionWatch()
         http_client = httpx.AsyncClient(
             headers=self._headers or None,
             timeout=httpx.Timeout(seconds, connect=_CONNECT_TIMEOUT_SECONDS),
             auth=self._provider,
-            event_hooks={"response": [refused.note]},
+            event_hooks=watch.event_hooks,
         )
         async with (
             http_client,
@@ -1254,5 +1271,5 @@ class AuthorizedHTTPClient(MCPBaseClient):
             _AuthorizedSession(streams[0], streams[1], self._signin, seconds) as session,
         ):
             await session.initialize()
-            session.nooa_take_refused_call = refused.take  # type: ignore[attr-defined]
+            watch.attach(session)
             yield session
