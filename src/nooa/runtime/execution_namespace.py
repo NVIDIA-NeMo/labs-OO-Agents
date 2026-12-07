@@ -39,6 +39,7 @@ from typing import Any
 from uuid import uuid4
 
 from nooa.runtime import cells
+from nooa.snapshot import cut
 
 _INTERNAL = "_nooa_ns_"
 _SOURCE = _INTERNAL + "source"
@@ -532,20 +533,31 @@ def write_back_session_locals(call: Any) -> None:
 def helper_summary(value: Any, *, max_chars: int = 100) -> str:
     """The first docstring line of a ``def`` or ``class`` bound in a cell, else ``""``.
 
-    Reads the docstring straight from the function or the class's own
-    ``__dict__`` (no ``getattr`` on arbitrary objects, so no properties or
-    ``__getattr__`` run), and cuts it to ``max_chars``.
+    Reads only the value's real type and, through the built-in descriptors,
+    the function's ``__doc__`` or the class's own ``__dict__``: no
+    ``__class__``, metaclass property or ``__getattr__`` of the value runs.
+    Unreadable metadata gives ``""``. The line is cut with ``nooa.snapshot.cut``.
     """
-    if isinstance(value, types.FunctionType):
-        doc = value.__doc__
-    elif isinstance(value, type):
-        doc = type.__getattribute__(value, "__dict__").get("__doc__")
-    else:
+    kind = type(value)
+    try:
+        if kind is types.FunctionType:
+            doc = _FUNCTION_DOC.__get__(value, kind)
+        elif issubclass(kind, type):
+            doc = _CLASS_DICT.__get__(value, kind).get("__doc__")
+        else:
+            return ""
+    except Exception:
         return ""
     if not isinstance(doc, str):
         return ""
     line = next((part.strip() for part in doc.strip().splitlines() if part.strip()), "")
-    return line if len(line) <= max_chars else line[: max_chars - 1] + "…"
+    text = cut(line, head=max(max_chars - 1, 0), tail=0)
+    return text.head if text.complete else f"{text.head}…"
+
+
+# The built-in descriptors themselves, so a subclass or metaclass cannot replace them.
+_FUNCTION_DOC = types.FunctionType.__dict__["__doc__"]
+_CLASS_DICT = type.__dict__["__dict__"]
 
 
 class ExecutionNamespace:
