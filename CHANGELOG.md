@@ -18,8 +18,9 @@ to follow semantic versioning.
   - A session that fails is replaced. A timeout, a closed connection, an HTTP
     session the server no longer knows and a transport error end it; an error
     the server answers one request with, and a client-side error, keep it. A
-    call that provably did not reach the server is tried once more on the new
-    session; any other failed call is reported and not repeated.
+    call that provably was not sent (a write to a closed stream) is tried once
+    more on the new session; any other failed call is reported and not
+    repeated, and the next call uses the new session.
   - A call fails at once, with the cause, when its session ends under it. A
     401 in the middle of a session reaches the token refresh as before. When
     several calls were in flight, none is sent again: the others may have run.

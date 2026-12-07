@@ -260,13 +260,17 @@ async def test_a_session_that_stopped_answering_is_replaced_and_the_call_is_not_
 
 
 @pytest.mark.asyncio
-async def test_a_session_the_server_no_longer_knows_is_replaced_within_the_call():
+async def test_a_session_the_server_no_longer_knows_is_replaced_and_the_call_is_not_repeated():
     # A streamable-HTTP server that restarted answers 404, which the SDK reports as this error.
-    # The server refused the request, so sending it again on a new session is safe.
+    # A server could also send the same answer itself after running the tool, so the call is
+    # never sent again on this evidence; the next call uses a new session.
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
     client.script.append(_answer(32600, "Session terminated"))
+    with pytest.raises(RuntimeError, match="Session terminated"):
+        await tool._call_tool("bump")
+    assert client.sessions[0].calls == 2 and client.opened == 1  # not sent a second time
     assert await tool._call_tool("bump") == "bump:1"
     assert (client.opened, client.open_now) == (2, 1)
     await close_tool(tool)
@@ -351,6 +355,55 @@ async def test_a_401_with_several_calls_in_flight_sends_none_of_them_again():
 
 
 @pytest.mark.asyncio
+async def test_a_call_that_failed_before_the_transport_reported_still_counts_as_overlapping():
+    # One of two calls fails with "Connection closed" while the owner is still unwinding the
+    # 401. It has left before the cause is known, yet the other call was not alone: it may have
+    # run, and must not be sent again.
+    client = _Client()
+    tool = _tool(client, refresh_ctx={"server_url": "https://example/mcp"})
+    refreshed = []
+
+    async def refresh() -> bool:
+        refreshed.append(True)
+        return True
+
+    tool._refresh_access_token = refresh
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script.extend(["hang", _answer(CONNECTION_CLOSED, "Connection closed")])
+    waiting = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.01)
+    early = asyncio.create_task(tool._call_tool("bump"))
+    for call in (early, waiting):
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(call, 5)
+    assert refreshed == []
+    assert client.sessions[0].calls == 3 and client.opened == 1  # nothing was sent twice
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_the_overlap_of_calls_is_remembered_after_one_of_them_has_left():
+    # What decides whether a failed call may be sent again is how many calls overlapped, not how
+    # many are still waiting when the owner reports the cause.
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    held = tool._hold_session()
+    assert held.overlap == 0  # idle after a success
+    client.script.extend(["hang", _answer(-32602, "unknown argument")])
+    waiting = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.01)
+    with pytest.raises(RuntimeError, match="unknown argument"):
+        await tool._call_tool("bump")  # an ordinary error; this call has left
+    assert not held.error and held.overlap == 2 and len(held.calls) == 1
+    held.error = _http_401()  # the transport now fails under the call that is still waiting
+    assert "the call may have run" in str(tool._ended_under_a_call(held))
+    waiting.cancel()
+    await asyncio.gather(waiting, return_exceptions=True)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "answer",
     [
@@ -358,8 +411,15 @@ async def test_a_401_with_several_calls_in_flight_sends_none_of_them_again():
         _answer(-32000, "upstream gateway: Session terminated by peer"),
         _answer(-32603, "Connection closed"),
         _answer(-32000, "internal server error"),
+        _answer(httpx.codes.REQUEST_TIMEOUT, "the upstream service did not answer"),
     ],
-    ids=["timed-out-text", "session-terminated-text", "connection-closed-text", "generic-code"],
+    ids=[
+        "timed-out-text",
+        "session-terminated-text",
+        "connection-closed-text",
+        "generic-code",
+        "code-408-from-the-server",
+    ],
 )
 async def test_a_server_answer_that_only_resembles_a_dead_session_keeps_the_session(answer):
     # -32000 is JSON-RPC's generic "server error", and servers word their errors freely. Only the
@@ -751,7 +811,7 @@ async def test_an_http_server_keeps_state_for_the_session(http_server):
 
 
 @pytest.mark.asyncio
-async def test_an_http_server_that_restarted_is_reached_again_within_the_call(http_server):
+async def test_an_http_server_that_restarted_is_reached_again_on_the_next_call(http_server):
     tool = _http_tool(http_server["url"])
     try:
         assert _number(await tool._call_tool("bump")) == 1
@@ -760,10 +820,13 @@ async def test_an_http_server_that_restarted_is_reached_again_within_the_call(ht
         http_server["process"] = _start_http(
             http_server["script"], http_server["port"], http_server["flag"]
         )
-        # The new server does not know the old session. The call still succeeds.
+        # The new server does not know the old session. That call fails at once and is not
+        # repeated; the next one uses a new session.
         started = time.monotonic()
-        assert _number(await tool._call_tool("bump")) == 1
+        with pytest.raises(RuntimeError, match="Session terminated"):
+            await tool._call_tool("bump")
         assert time.monotonic() - started < 15
+        assert _number(await tool._call_tool("bump")) == 1
         assert _number(await tool._call_tool("bump")) == 2
     finally:
         await close_tool(tool)

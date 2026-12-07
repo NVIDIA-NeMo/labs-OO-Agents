@@ -698,9 +698,10 @@ class _HeldSession:
         self.ready.add_done_callback(lambda done: done.cancelled() or done.exception())
         # Why the session ended, when the transport or the server ended it.
         self.error: BaseException | None = None
-        # The calls waiting for a reply, and how many there were when the transport failed.
+        # The calls waiting for a reply, and the most that waited at once since the session was
+        # last idle after a success. More than one means a failure cannot be pinned on one call.
         self.calls: set[asyncio.Future[Any]] = set()
-        self.calls_at_failure = 0
+        self.overlap = 0
         # The callers waiting for the session to open.
         self.waiters = 0
         self._stop = asyncio.Event()
@@ -729,7 +730,6 @@ class _HeldSession:
             # The transport failed under an open session, for example an HTTP 401 or a server that
             # went away. Its errors arrive here, not in the call that was in flight: keep them for it.
             self.error = exc
-            self.calls_at_failure = len(self.calls)
             logger.debug("MCP session ended by its transport", exc_info=exc)
         except BaseException as exc:
             # A KeyboardInterrupt or SystemExit raised inside the SDK's task groups arrives as a
@@ -739,7 +739,6 @@ class _HeldSession:
                 self.ready.set_exception(failure)
             else:
                 self.error = failure
-                self.calls_at_failure = len(self.calls)
             raise
 
     @property
@@ -795,6 +794,7 @@ class _SessionSlot:
 # the code and the SDK's own message must match.
 _SDK_CONNECTION_CLOSED = (CONNECTION_CLOSED, "Connection closed")
 _SDK_SESSION_UNKNOWN = (32600, "Session terminated")
+_SDK_TIMEOUT_MESSAGE = "Timed out while waiting for response"
 
 
 def _sdk_error(exc: BaseException) -> tuple[int | None, str] | None:
@@ -813,15 +813,21 @@ def _sdk_error(exc: BaseException) -> tuple[int | None, str] | None:
 
 
 def _timed_out(exc: BaseException) -> bool:
-    """Whether the SDK gave up waiting for the reply (it reports that as code 408)."""
+    """Whether the SDK gave up waiting for the reply (code 408 with the SDK's own message)."""
     return any(
-        (found := _sdk_error(leaf)) is not None and found[0] == httpx.codes.REQUEST_TIMEOUT
+        (found := _sdk_error(leaf)) is not None
+        and found[0] == httpx.codes.REQUEST_TIMEOUT
+        and found[1].startswith(_SDK_TIMEOUT_MESSAGE)
         for leaf in _flatten_exceptions(exc)
     )
 
 
 def _session_unknown(exc: BaseException) -> bool:
-    """Whether a streamable-HTTP server answered that it does not know this session (HTTP 404)."""
+    """Whether the session is unknown to a streamable-HTTP server (the SDK's report of an HTTP 404).
+
+    A server could send the same code and words as its own answer, after running the tool. The
+    session is then gone either way, but the call is never repeated on this evidence.
+    """
     return any(_sdk_error(leaf) == _SDK_SESSION_UNKNOWN for leaf in _flatten_exceptions(exc))
 
 
@@ -853,13 +859,13 @@ def _session_failed(exc: BaseException) -> bool:
 
 
 def _never_sent(exc: BaseException) -> bool:
-    """Whether the request provably did not reach a server that ran it, so trying again is safe.
+    """Whether the request provably did not leave this process, so trying again is safe.
 
-    A write to a closed stream fails before anything is sent. A server that does not know the
-    session refuses the request. A connection that closes while the reply is awaited is not in
-    this list: the tool may have run.
+    A write to a closed stream fails before anything is sent. Nothing else is in this list: a
+    connection that closes while the reply is awaited, and an answer that the session is
+    unknown, can both follow a tool that ran.
     """
-    return _session_unknown(exc) or any(
+    return any(
         isinstance(leaf, anyio.ClosedResourceError | anyio.BrokenResourceError)
         for leaf in _flatten_exceptions(exc)
     )
@@ -905,8 +911,8 @@ class MCPTool:
     state per session (a browser's page, a shell's working directory, a stdio process) sees
     one session, not a new one for every call. ``await nooa.mcp.close_tool(tool)`` closes it;
     a tool that is dropped closes it too. A session that fails is replaced: a call that
-    provably did not reach the server is tried once more on the new session, any other
-    failed call is reported and the next call uses the new session. A client that manages
+    provably was not sent is tried once more on the new session, any other failed call is
+    reported and the next call uses the new session. A client that manages
     the lifetime of its own sessions sets ``reuse_session = False`` and gets one per call.
 
     Example Usage:
@@ -1078,6 +1084,7 @@ class MCPTool:
                 continue
             call = asyncio.ensure_future(session.call_tool(tool_name, clean_args))
             held.calls.add(call)
+            held.overlap = max(held.overlap, len(held.calls))
             try:
                 # The transport's errors reach the session's owner, not this call: without the
                 # race a call would wait for its read timeout after the session is already gone.
@@ -1093,7 +1100,10 @@ class MCPTool:
                 self._drop_session(held)
                 raise self._ended_under_a_call(held)
             try:
-                return call.result()
+                result = call.result()
+                if not held.calls:
+                    held.overlap = 0  # idle after a success: the next failure starts a new count
+                return result
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
@@ -1118,12 +1128,13 @@ class MCPTool:
         )
         if held.error is None:
             return closed
-        if held.calls_at_failure <= 1:
+        if held.overlap <= 1:
             # The only request in flight is the one the transport failed on, for example the one
             # an expired token was refused for: the caller may refresh the token and send it again.
             return held.error
-        # Several calls were in flight and the transport failed on one of them. The others may
-        # have run on the server, so none is reported in a way that would send it again.
+        # Several calls overlapped and the transport failed on one of them. The others may have
+        # run on the server, so none is reported in a way that would send it again. The count is
+        # kept across calls that already failed, which leave before the owner reports the cause.
         details = _describe_exceptions(_flatten_exceptions(held.error))
         return ConnectionError(
             f"the session with MCP server {self._server_name!r} ended during the call"
