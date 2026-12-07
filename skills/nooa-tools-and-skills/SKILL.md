@@ -111,7 +111,10 @@ class ConfluenceAgent(Agent, llm=llm):
 MCP tools appear alongside regular methods — the LLM calls them like any other attribute. Servers are configured in `.mcp.json` (VS Code/Claude Code format). Transports: stdio, SSE, streamable-http; OAuth supported (`nooa.mcp.OAuthConfig`).
 
 Each returned `MCPTool` owns a client/connection. Treat it as stateful and keep
-it per agent instance, just like `ShellTools`.
+it per agent instance, just like `ShellTools`. It keeps one session with its
+server open from its first call, so the server's per-session state (a browser
+page, a stdio process) lasts across calls. Close it with
+`await nooa.mcp.close_tool(tool)`; a tool that is dropped closes its session too.
 
 Agent documentation parses `__init__` and infers direct constructor assignments
 such as `self.shell = ShellTools(...)` or `self.frontend = TextSkill(...)`.

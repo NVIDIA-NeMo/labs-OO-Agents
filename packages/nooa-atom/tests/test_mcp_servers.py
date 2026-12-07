@@ -253,6 +253,32 @@ def test_share_from_skips_a_server_this_view_defines_differently(tmp_path, monke
     assert "probe" not in other.connected()
 
 
+def test_disconnect_closes_the_session_of_a_server_this_view_opened_not_a_shared_one(
+    tmp_path, monkeypatch
+):
+    from nooa.mcp import tool as mcp_tool
+
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    released = []
+    monkeypatch.setattr(mcp_tool._SessionSlot, "stop_all", lambda slot: released.append(slot))
+
+    class _Tool:
+        def __init__(self):
+            self._sessions = mcp_tool._SessionSlot()
+
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    tool = _Tool()
+    parent._attach("probe", tool)
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    assert child.share_from(parent) == [] and child.tool("probe") is tool
+    # The child gives the server back; the parent still uses the session.
+    child._detach("probe")
+    assert released == []
+    # The view that opened the server closes its session (for a stdio server, the process).
+    parent._detach("probe")
+    assert released == [tool._sessions]
+
+
 def test_share_from_skips_a_server_this_view_defines_invalidly(tmp_path, monkeypatch):
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
     parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})

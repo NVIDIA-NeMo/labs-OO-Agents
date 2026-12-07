@@ -6,14 +6,28 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
-- MCP tools keep one session open. An `MCPTool` used to open a new session
-  for every tool call, so a server that keeps state per session (a browser's
-  page, a stdio process) lost it between two calls. It now keeps one session
-  from its first call until `await tool.aclose()`, replaces a session that
-  breaks on the next call, and closes it when the tool is dropped. Set
-  `keep_session = False` on a tool for a session per call. A client that
-  manages its own sessions sets `reuse_session = False`; Atom's OAuth client
-  does, so its behaviour is unchanged.
+- Behaviour change: MCP tools keep one session open. An `MCPTool` used to open
+  a new session for every tool call, so a server that keeps state per session
+  (a browser's page, a stdio process, which was started again for each call)
+  lost it between two calls. A tool now keeps one session per event loop from
+  its first call.
+  - Close it with `await nooa.mcp.close_tool(tool)`, or without waiting with
+    `nooa.mcp.release_tool(tool)`. A tool that is dropped closes its session
+    when it is collected. nooa-atom closes a server's session when the view
+    that opened it disconnects it.
+  - A session that fails is replaced. A timeout, a closed connection, an HTTP
+    session the server no longer knows and a transport error end it; an error
+    the server answers one request with, and a client-side error, keep it. A
+    call that provably did not reach the server is tried once more on the new
+    session; any other failed call is reported and not repeated.
+  - A call fails at once, with the cause, when its session ends under it. A
+    401 in the middle of a session reaches the token refresh as before.
+  - A client that manages its own sessions sets `reuse_session = False` and
+    gets a session per call. nooa-atom's OAuth client does, so the HTTP and
+    SSE servers a user configures in Atom behave as before; stdio servers and
+    servers granted by a host keep their session.
+  - A call that is cancelled no longer ends the server's work on it: the
+    session stays open for the next call.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default

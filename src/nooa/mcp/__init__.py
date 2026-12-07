@@ -14,7 +14,7 @@ from .client import (
     create_mcp_client,
 )
 from .oauth import OAuthConfig, OAuthHandler, OAuthToken, handle_mcp_oauth
-from .tool import MCPManager, MCPTool, MCPToolError, MCPToolSpec
+from .tool import MCPManager, MCPTool, MCPToolError, MCPToolSpec, close_tool, release_tool
 
 __all__ = [
     # Client
@@ -33,4 +33,6 @@ __all__ = [
     "MCPToolError",
     "MCPManager",
     "MCPToolSpec",
+    "close_tool",
+    "release_tool",
 ]

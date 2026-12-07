@@ -42,7 +42,7 @@ from typing import Any, Literal
 import httpx
 
 from nooa.agentdoc import spec
-from nooa.mcp import MCPManager
+from nooa.mcp import MCPManager, release_tool
 from nooa_atom.skills.mcp_auth import (
     DEFAULT_REDIRECT_URI,
     AuthorizedHTTPClient,
@@ -203,6 +203,8 @@ class MCPServers:
         self._token_path = token_path
         self._discovered_cache: tuple[tuple[Any, ...], list[str]] | None = None
         self._connected: dict[str, Any] = {}
+        # Connected servers this view was given by its parent and must not close.
+        self._borrowed: set[str] = set()
         # The approved definition each connected tool was opened with.
         self._connected_requests: dict[str, MCPApprovalRequest] = {}
         self._activated: set[str] = set()
@@ -877,6 +879,7 @@ class MCPServers:
             except ValueError as exc:
                 warnings.append(f"MCP server {name!r} was not shared: {exc}")
                 continue
+            self._borrowed.add(name)
             if name in parent._connected_requests:
                 self._connected_requests[name] = parent._connected_requests[name]
             if name in parent._trusted:
@@ -1029,7 +1032,12 @@ class MCPServers:
 
     def _detach(self, name: str) -> None:
         self._activated.discard(name)
-        self._connected.pop(name, None)
+        tool = self._connected.pop(name, None)
+        if tool is not None and name not in self._borrowed:
+            # This view opened the server: close the session the tool keeps (for a stdio server,
+            # the process). A server shared from a parent stays the parent's to close.
+            release_tool(tool)
+        self._borrowed.discard(name)
         self._connected_requests.pop(name, None)
         attr = attr_name(name)
         if self.agent is not None and attr in vars(self.agent):

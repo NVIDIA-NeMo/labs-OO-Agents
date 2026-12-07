@@ -1,30 +1,58 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""An MCPTool keeps one session open for its calls."""
+"""An MCPTool keeps one session open for its calls, and replaces a session that fails.
+
+The first part uses a fake client that behaves as the MCP SDK does where it matters: a closed
+session refuses calls, and a transport failure reaches the task that owns the session, not the
+call in flight. The second part runs real stdio and streamable-HTTP servers.
+"""
+
+from __future__ import annotations
 
 import asyncio
+import copy
 import gc
+import os
+import signal
+import socket
+import subprocess
 import sys
 import textwrap
+import time
+import weakref
+from contextlib import asynccontextmanager
+from datetime import timedelta
 
+import anyio
+import httpx
 import pytest
 from mcp.shared.exceptions import McpError
-from mcp.types import ErrorData
+from mcp.types import CONNECTION_CLOSED, ErrorData
 
-from nooa.mcp.client import MCPStdioClient
+from nooa.mcp import close_tool, release_tool
+from nooa.mcp.client import MCPStdioClient, MCPStreamableHTTPClient
 from nooa.mcp.tool import MCPTool
+
+# --- a fake client with the SDK's failure behaviour ---------------------------------------------
 
 
 class _Session:
-    def __init__(self, client):
+    def __init__(self, client: _Client) -> None:
         self.client = client
+        self.closed = False
         self.calls = 0
 
     async def call_tool(self, name, args):
+        if self.closed:
+            raise anyio.ClosedResourceError  # what the SDK's write stream does once closed
         self.calls += 1
-        failure = self.client.failures.pop(0) if self.client.failures else None
-        if failure is not None:
-            raise failure
+        step = self.client.script.pop(0) if self.client.script else None
+        if isinstance(step, BaseException):
+            raise step
+        if step == "hang":
+            await asyncio.Event().wait()
+        if step == "bad-argument":
+            raise TypeError("Object of type object is not JSON serializable")
 
         class _Result:
             content = [type("Text", (), {"text": f"{name}:{self.calls}"})()]
@@ -33,37 +61,67 @@ class _Session:
 
 
 class _Client:
-    """Counts the sessions it opened and the ones still open; records the task that entered and left each."""
+    """Counts sessions opened and still open; ``script`` says what the next calls do."""
 
-    def __init__(self, *, open_delay: float = 0.0):
+    def __init__(self) -> None:
         self.opened = 0
         self.open_now = 0
-        self.failures: list[BaseException | None] = []
-        self.open_delay = open_delay
+        self.script: list[object] = []
+        self.gate: asyncio.Event | None = None  # when set, opening waits for it
+        self.refuse_opening = 0
+        self.sessions: list[_Session] = []
+        self.transports: list[asyncio.Future] = []
         self.tasks: list[tuple[asyncio.Task, asyncio.Task]] = []
 
-    def connect_to_server(self):
-        client = self
+    @asynccontextmanager
+    async def connect_to_server(self):
+        entered = asyncio.current_task()
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.refuse_opening:
+            self.refuse_opening -= 1
+            raise ConnectionRefusedError("nothing listens there")
+        session = _Session(self)
+        failure: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.sessions.append(session)
+        self.transports.append(failure)
+        self.opened += 1
+        self.open_now += 1
 
-        class _Connection:
-            async def __aenter__(self):
-                self.entered = asyncio.current_task()
-                if client.open_delay:
-                    await asyncio.sleep(client.open_delay)
-                client.opened += 1
-                client.open_now += 1
-                return _Session(client)
+        async def transport() -> None:
+            # The SDK runs the transport in a task group of the task that entered the contexts:
+            # an HTTP error or a lost connection is raised there, into the session's owner.
+            raise await failure
 
-            async def __aexit__(self, *exc):
-                client.open_now -= 1
-                client.tasks.append((self.entered, asyncio.current_task()))
-                return False
+        try:
+            async with anyio.create_task_group() as group:
+                group.start_soon(transport)
+                try:
+                    yield session
+                finally:
+                    group.cancel_scope.cancel()
+        finally:
+            session.closed = True
+            self.open_now -= 1
+            self.tasks.append((entered, asyncio.current_task()))
 
-        return _Connection()
+    def break_transport(self, error: BaseException) -> None:
+        self.transports[-1].set_result(error)
 
 
-def _tool(client) -> MCPTool:
-    return MCPTool(client, "server")
+def _tool(client, **kwargs) -> MCPTool:
+    return MCPTool(client, "server", **kwargs)
+
+
+def _answer(code: int, message: str) -> McpError:
+    return McpError(ErrorData(code=code, message=message))
+
+
+def _http_401() -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://example/mcp")
+    return httpx.HTTPStatusError(
+        "401", request=request, response=httpx.Response(401, request=request)
+    )
 
 
 @pytest.mark.asyncio
@@ -72,54 +130,63 @@ async def test_calls_share_one_session_until_the_tool_is_closed():
     tool = _tool(client)
     assert [await tool._call_tool("bump") for _ in range(3)] == ["bump:1", "bump:2", "bump:3"]
     assert (client.opened, client.open_now) == (1, 1)
-    await tool.aclose()
+    await close_tool(tool)
     assert client.open_now == 0
-    # The SDK's contexts must be left by the task that entered them.
+    # The SDK's contexts must be left by the task that entered them, which is not the caller.
     entered, left = client.tasks[0]
     assert entered is left and entered is not asyncio.current_task()
     # A closed tool is not dead: the next call opens a new session.
     assert await tool._call_tool("bump") == "bump:1"
-    assert client.opened == 2
-    await tool.aclose()
+    assert (client.opened, client.open_now) == (2, 1)
+    await close_tool(tool)
 
 
 @pytest.mark.asyncio
 async def test_concurrent_first_calls_open_one_session():
-    client = _Client(open_delay=0.05)
+    client = _Client()
+    client.gate = asyncio.Event()
     tool = _tool(client)
-    results = await asyncio.gather(*(tool._call_tool("bump") for _ in range(5)))
-    assert sorted(results) == [f"bump:{n}" for n in range(1, 6)]
+    calls = [asyncio.create_task(tool._call_tool("bump")) for _ in range(5)]
+    await asyncio.sleep(0)
+    client.gate.set()
+    assert sorted(await asyncio.gather(*calls)) == [f"bump:{n}" for n in range(1, 6)]
     assert client.opened == 1
-    await tool.aclose()
+    await close_tool(tool)
 
 
 @pytest.mark.asyncio
 async def test_a_caller_that_gives_up_while_the_session_opens_does_not_cancel_it_for_the_others():
-    client = _Client(open_delay=0.2)
+    client = _Client()
+    client.gate = asyncio.Event()
     tool = _tool(client)
     impatient = asyncio.create_task(tool._call_tool("bump"))
     patient = asyncio.create_task(tool._call_tool("bump"))
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0)
     impatient.cancel()
     with pytest.raises(asyncio.CancelledError):
         await impatient
+    client.gate.set()
     assert await patient == "bump:1"
-    assert client.opened == 1
-    await tool.aclose()
+    # The session the patient caller used is still open and still the only one.
+    assert (client.opened, client.open_now) == (1, 1)
+    assert await tool._call_tool("bump") == "bump:2"
+    await close_tool(tool)
 
 
 @pytest.mark.asyncio
-async def test_a_broken_session_is_replaced_on_the_next_call():
+async def test_a_call_cancelled_in_flight_keeps_the_session():
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    client.failures.append(ConnectionResetError("the server went away"))
-    with pytest.raises(RuntimeError, match="the server went away"):
-        await tool._call_tool("bump")
-    assert await tool._call_tool("bump") == "bump:1"  # a new session, counted from one
-    assert client.opened == 2
-    await tool.aclose()
-    assert client.open_now == 0
+    client.script.append("hang")
+    slow = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.01)
+    slow.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await slow
+    assert await tool._call_tool("bump") == "bump:3"  # the same session
+    assert client.opened == 1
+    await close_tool(tool)
 
 
 @pytest.mark.asyncio
@@ -127,45 +194,162 @@ async def test_an_error_the_server_answers_one_request_with_keeps_the_session():
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    client.failures.append(McpError(ErrorData(code=-32602, message="unknown argument")))
+    client.script.append(_answer(-32602, "unknown argument"))
     with pytest.raises(RuntimeError, match="unknown argument"):
         await tool._call_tool("bump")
     assert await tool._call_tool("bump") == "bump:3"  # the same session
     assert client.opened == 1
-    await tool.aclose()
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_client_side_error_keeps_the_session():
+    # An argument that cannot be sent is the caller's mistake; the server's state must survive it.
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script.append("bad-argument")
+    with pytest.raises(RuntimeError, match="not JSON serializable"):
+        await tool._call_tool("bump")
+    assert await tool._call_tool("bump") == "bump:3"
+    assert client.opened == 1
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _answer(httpx.codes.REQUEST_TIMEOUT, "Timed out while waiting for response"),
+        _answer(CONNECTION_CLOSED, "Connection closed"),
+    ],
+    ids=["timeout", "connection-closed"],
+)
+async def test_a_session_that_stopped_answering_is_replaced_and_the_call_is_not_repeated(failure):
+    # The SDK reports both as McpError, like a server's own answer. The tool may have run, so the
+    # call fails once; the next call must not go to the same stuck or dead session.
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script.append(failure)
+    with pytest.raises(RuntimeError):
+        await tool._call_tool("bump")
+    assert client.sessions[0].calls == 2  # not sent a second time
+    assert await tool._call_tool("bump") == "bump:1"  # a new session
+    assert (client.opened, client.open_now) == (2, 1)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_session_the_server_no_longer_knows_is_replaced_within_the_call():
+    # A streamable-HTTP server that restarted answers 404, which the SDK reports as this error.
+    # The server refused the request, so sending it again on a new session is safe.
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script.append(_answer(32600, "Session terminated"))
+    assert await tool._call_tool("bump") == "bump:1"
+    assert (client.opened, client.open_now) == (2, 1)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_died_while_idle_is_replaced_within_the_call():
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.sessions[0].closed = True  # the server process went away; nothing has noticed yet
+    assert await tool._call_tool("bump") == "bump:1"
+    assert client.opened == 2
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_transport_failure_fails_the_call_in_flight_at_once_with_its_cause():
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script.append("hang")
+    started = time.monotonic()
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.01)
+    client.break_transport(ConnectionResetError("the server went away"))
+    with pytest.raises(RuntimeError, match="the server went away"):
+        await call
+    assert time.monotonic() - started < 5  # not the 60 s read timeout
+    assert client.open_now == 0
+    assert await tool._call_tool("bump") == "bump:1"
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_401_under_a_held_session_refreshes_the_token_and_retries():
+    client = _Client()
+    tool = _tool(client, refresh_ctx={"server_url": "https://example/mcp"})
+    refreshed = []
+
+    async def refresh() -> bool:
+        refreshed.append(True)
+        return True
+
+    tool._refresh_access_token = refresh
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script.append("hang")
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.01)
+    client.break_transport(_http_401())  # raised in the session's owner, as the SDK does
+    assert await asyncio.wait_for(call, 5) == "bump:1"  # retried on a new session
+    assert refreshed == [True]
+    assert (client.opened, client.open_now) == (2, 1)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_closing_the_tool_fails_a_call_in_flight_at_once():
+    client = _Client()
+    tool = _tool(client)
+    client.script.append("hang")
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.01)
+    started = time.monotonic()
+    await close_tool(tool)
+    with pytest.raises(RuntimeError, match="was closed during the call"):
+        await call
+    assert time.monotonic() - started < 5
+    assert client.open_now == 0
 
 
 @pytest.mark.asyncio
 async def test_a_session_that_cannot_open_fails_the_call_and_the_next_call_tries_again():
-    class _Unreachable(_Client):
-        def connect_to_server(self):
-            if self.opened == 0 and not self.failures:
-                self.failures.append(None)  # marks the first attempt as made
-
-                class _Refused:
-                    async def __aenter__(self):
-                        raise ConnectionRefusedError("nothing listens there")
-
-                    async def __aexit__(self, *exc):
-                        return False
-
-                return _Refused()
-            self.failures.clear()
-            return super().connect_to_server()
-
-    client = _Unreachable()
+    client = _Client()
+    client.refuse_opening = 1
     tool = _tool(client)
     with pytest.raises(RuntimeError, match="nothing listens there"):
         await tool._call_tool("bump")
+    assert (client.opened, client.open_now) == (0, 0)
     assert await tool._call_tool("bump") == "bump:1"
-    await tool.aclose()
+    assert (client.opened, client.open_now) == (1, 1)
+    await close_tool(tool)
 
 
 @pytest.mark.asyncio
-async def test_keep_session_false_opens_a_session_for_each_call():
+async def test_a_replaced_client_gets_a_new_session_and_the_old_one_is_closed():
+    # What a token refresh does: it builds a new client with the new headers.
+    old, new = _Client(), _Client()
+    tool = _tool(old)
+    assert await tool._call_tool("bump") == "bump:1"
+    tool._client = new
+    assert await tool._call_tool("bump") == "bump:1"
+    await asyncio.sleep(0.01)
+    assert (old.open_now, new.open_now) == (0, 1)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_owns_its_sessions_gets_one_per_call():
     client = _Client()
+    client.reuse_session = False
     tool = _tool(client)
-    tool.keep_session = False
     assert [await tool._call_tool("bump") for _ in range(3)] == ["bump:1"] * 3
     assert (client.opened, client.open_now) == (3, 0)
 
@@ -177,11 +361,76 @@ async def test_a_tool_that_is_dropped_closes_its_session():
     assert await tool._call_tool("bump") == "bump:1"
     del tool
     gc.collect()
-    for _ in range(50):
+    for _ in range(200):
         if client.open_now == 0:
             break
         await asyncio.sleep(0.01)
     assert client.open_now == 0
+
+
+@pytest.mark.asyncio
+async def test_releasing_a_tool_closes_its_session_without_waiting():
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    release_tool(tool)
+    for _ in range(200):
+        if client.open_now == 0:
+            break
+        await asyncio.sleep(0.01)
+    assert client.open_now == 0
+    assert await tool._call_tool("bump") == "bump:1"
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_replaced_sessions_do_not_accumulate():
+    client = _Client()
+    tool = _tool(client)
+    held = weakref.WeakSet()
+    for _ in range(30):
+        assert await tool._call_tool("bump") == "bump:1"
+        held.add(tool._hold_session())
+        client.script.append(_answer(CONNECTION_CLOSED, "Connection closed"))
+        with pytest.raises(RuntimeError):
+            await tool._call_tool("bump")
+    await asyncio.sleep(0.05)
+    gc.collect()
+    assert len(held) <= 1  # the tool does not keep the sessions it replaced
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_copy_of_a_tool_starts_without_a_session():
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    shallow = copy.copy(tool)
+    assert await shallow._call_tool("bump") == "bump:1"  # its own session, not the original's
+    assert client.opened == 2
+    assert await tool._call_tool("bump") == "bump:2"
+    await close_tool(shallow)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_with_an_open_session_can_be_deep_copied():
+    class _Plain:
+        """A client with nothing but data, as the real clients are."""
+
+        @asynccontextmanager
+        async def connect_to_server(self):
+            yield _Session(_Client())
+
+    tool = _tool(_Plain())
+    assert await tool._call_tool("bump") == "bump:1"
+    # The open session holds a task and a future, which cannot be copied; the copy leaves it out.
+    deep = copy.deepcopy(tool)
+    assert deep._server_name == "server" and deep._client is not tool._client
+    assert not deep._session_slot().by_loop
+    assert await deep._call_tool("bump") == "bump:1"
+    await close_tool(deep)
+    await close_tool(tool)
 
 
 def test_a_call_on_another_event_loop_opens_its_own_session():
@@ -193,38 +442,87 @@ def test_a_call_on_another_event_loop_opens_its_own_session():
     assert (client.opened, client.open_now) == (2, 0)
 
 
-@pytest.mark.asyncio
-async def test_a_stdio_server_keeps_its_state_between_calls(tmp_path):
-    server = tmp_path / "counter_server.py"
-    server.write_text(
-        textwrap.dedent(
-            """
-            from mcp.server.fastmcp import FastMCP
-
-            app = FastMCP("counter")
-            count = 0
-
-
-            @app.tool()
-            def bump() -> int:
-                '''Add one to a counter that lives as long as this process.'''
-                global count
-                count += 1
-                return count
-
-
-            app.run()
-            """
-        )
-    )
-    tool = MCPTool(MCPStdioClient(command=sys.executable, args=[str(server)]), "counter")
+def test_two_live_event_loops_each_keep_their_own_session():
+    client = _Client()
+    tool = _tool(client)
+    first, second = asyncio.new_event_loop(), asyncio.new_event_loop()
     try:
-        first = await tool._call_tool("bump")
-        second = await tool._call_tool("bump")
+        assert first.run_until_complete(tool._call_tool("bump")) == "bump:1"
+        assert second.run_until_complete(tool._call_tool("bump")) == "bump:1"
+        # Neither loop took the other's session away.
+        assert first.run_until_complete(tool._call_tool("bump")) == "bump:2"
+        assert second.run_until_complete(tool._call_tool("bump")) == "bump:2"
+        assert (client.opened, client.open_now) == (2, 2)
+        first.run_until_complete(close_tool(tool))
+        second.run_until_complete(asyncio.sleep(0.05))
+        assert client.open_now == 0
     finally:
-        await tool.aclose()
-    # With a session per call each call started a new process, and both answers were 1.
-    assert (_number(first), _number(second)) == (1, 2)
+        first.close()
+        second.close()
+
+
+# --- real servers -------------------------------------------------------------------------------
+
+_COUNTER_STDIO = """
+import os
+
+from mcp.server.fastmcp import FastMCP
+
+app = FastMCP("counter")
+count = 0
+
+
+@app.tool()
+def bump() -> int:
+    '''Add one to a counter that lives as long as this process.'''
+    global count
+    count += 1
+    return count
+
+
+@app.tool()
+def pid() -> int:
+    '''The process id of this server.'''
+    return os.getpid()
+
+
+app.run()
+"""
+
+_COUNTER_HTTP = """
+import os
+import sys
+
+import uvicorn
+from mcp.server.fastmcp import Context, FastMCP
+
+app = FastMCP("counter")
+counts = {}
+
+
+@app.tool()
+def bump(ctx: Context) -> int:
+    '''Add one to a counter kept for the caller's session.'''
+    key = id(ctx.session)
+    counts[key] = counts.get(key, 0) + 1
+    return counts[key]
+
+
+inner = app.streamable_http_app()
+unauthorized = sys.argv[2]
+
+
+async def guarded(scope, receive, send):
+    # While the flag file exists every request is answered 401, as with an expired token.
+    if scope["type"] == "http" and os.path.exists(unauthorized):
+        await send({"type": "http.response.start", "status": 401, "headers": []})
+        await send({"type": "http.response.body", "body": b"expired"})
+        return
+    await inner(scope, receive, send)
+
+
+uvicorn.run(guarded, host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")
+"""
 
 
 def _number(value) -> int:
@@ -233,10 +531,144 @@ def _number(value) -> int:
     return int(value)
 
 
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+async def _wait_gone(pid: int) -> bool:
+    for _ in range(100):
+        if not _alive(pid):
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+@pytest.fixture
+def stdio_tool(tmp_path):
+    server = tmp_path / "counter_stdio.py"
+    server.write_text(textwrap.dedent(_COUNTER_STDIO))
+    client = MCPStdioClient(
+        command=sys.executable, args=[str(server)], tool_call_timeout=timedelta(seconds=20)
+    )
+    return MCPTool(client, "counter")
+
+
 @pytest.mark.asyncio
-async def test_a_client_that_owns_its_sessions_gets_one_per_call():
-    client = _Client()
-    client.reuse_session = False
-    tool = _tool(client)
-    assert [await tool._call_tool("bump") for _ in range(2)] == ["bump:1"] * 2
-    assert (client.opened, client.open_now) == (2, 0)
+async def test_a_stdio_server_keeps_its_state_and_its_process_between_calls(stdio_tool):
+    try:
+        first = _number(await stdio_tool._call_tool("bump"))
+        second = _number(await stdio_tool._call_tool("bump"))
+        server = _number(await stdio_tool._call_tool("pid"))
+    finally:
+        await close_tool(stdio_tool)
+    # With a session per call each call started a new process, and both answers were 1.
+    assert (first, second) == (1, 2)
+    assert await _wait_gone(server)  # closing the tool ends the process
+
+
+@pytest.mark.asyncio
+async def test_a_stdio_server_that_was_killed_is_replaced_on_the_next_call(stdio_tool):
+    try:
+        assert _number(await stdio_tool._call_tool("bump")) == 1
+        server = _number(await stdio_tool._call_tool("pid"))
+        os.kill(server, signal.SIGKILL)
+        assert await _wait_gone(server)
+        # The next call does not fail: nothing was sent to the dead process.
+        assert _number(await stdio_tool._call_tool("bump")) == 1
+        assert _number(await stdio_tool._call_tool("pid")) != server
+    finally:
+        await close_tool(stdio_tool)
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _start_http(script, port: int, flag) -> subprocess.Popen:
+    process = subprocess.Popen([sys.executable, str(script), str(port), str(flag)])
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            pytest.fail("the MCP HTTP test server exited during startup")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return process
+        except OSError:
+            time.sleep(0.05)
+    process.kill()
+    pytest.fail("the MCP HTTP test server did not start within 20 seconds")
+
+
+@pytest.fixture
+def http_server(tmp_path):
+    script = tmp_path / "counter_http.py"
+    script.write_text(textwrap.dedent(_COUNTER_HTTP))
+    state = {"port": _free_port(), "flag": tmp_path / "unauthorized", "script": script}
+    state["process"] = _start_http(script, state["port"], state["flag"])
+    state["url"] = f"http://127.0.0.1:{state['port']}/mcp"
+    yield state
+    state["process"].kill()
+    state["process"].wait()
+
+
+def _http_tool(url: str, **kwargs) -> MCPTool:
+    client = MCPStreamableHTTPClient(url=url, tool_call_timeout=timedelta(seconds=20))
+    return MCPTool(client, "counter", **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_an_http_server_keeps_state_for_the_session(http_server):
+    tool = _http_tool(http_server["url"])
+    try:
+        assert [_number(await tool._call_tool("bump")) for _ in range(3)] == [1, 2, 3]
+        await close_tool(tool)
+        assert _number(await tool._call_tool("bump")) == 1  # a new session, counted from one
+    finally:
+        await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_an_http_server_that_restarted_is_reached_again_within_the_call(http_server):
+    tool = _http_tool(http_server["url"])
+    try:
+        assert _number(await tool._call_tool("bump")) == 1
+        http_server["process"].kill()
+        http_server["process"].wait()
+        http_server["process"] = _start_http(
+            http_server["script"], http_server["port"], http_server["flag"]
+        )
+        # The new server does not know the old session. The call still succeeds.
+        started = time.monotonic()
+        assert _number(await tool._call_tool("bump")) == 1
+        assert time.monotonic() - started < 15
+        assert _number(await tool._call_tool("bump")) == 2
+    finally:
+        await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_an_http_401_in_the_middle_of_a_session_refreshes_and_retries(http_server):
+    tool = _http_tool(http_server["url"], refresh_ctx={"server_url": http_server["url"]})
+    refreshed = []
+
+    async def refresh() -> bool:
+        refreshed.append(True)
+        http_server["flag"].unlink()  # the new token is accepted
+        return True
+
+    tool._refresh_access_token = refresh
+    try:
+        assert _number(await tool._call_tool("bump")) == 1
+        http_server["flag"].write_text("")  # the token has expired
+        started = time.monotonic()
+        assert _number(await tool._call_tool("bump")) == 1
+        assert time.monotonic() - started < 15  # not the tool-call timeout
+        assert refreshed == [True]
+    finally:
+        await close_tool(tool)
