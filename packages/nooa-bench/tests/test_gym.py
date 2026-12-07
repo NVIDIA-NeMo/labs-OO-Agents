@@ -88,6 +88,16 @@ async def test_tool_loop_executes_tools_then_returns_text():
     assert [str(e.result.result_status) for e in tool_events] == ["complete", "error"]
 
 
+async def test_tool_loop_tells_the_model_its_task():
+    # Without this the model is asked nothing: it sees the tools and no instruction.
+    long_task = "Create /workspace/hello.txt. " + "Keep every line of this instruction. " * 400
+    agent = Counter(llm=FakeLLMClient([LLMResponse(content="done")]))
+    assert await agent.solve(long_task) == "done"
+    [task] = list(agent.events.query(type="Task"))
+    assert "Do the task." in task.prompt  # the method's own instructions
+    assert long_task in task.prompt  # the argument, whole
+
+
 async def test_tool_loop_stops_at_iteration_limit():
     llm = FakeLLMClient([_tool_turn("shell", command="ls")] * 4)
     with pytest.raises(IterationLimitExceeded):

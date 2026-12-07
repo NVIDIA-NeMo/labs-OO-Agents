@@ -46,7 +46,7 @@ from nooa.errors import (
     LoopDetectedError,
     RetryLimitExceeded,
 )
-from nooa.events import BeforeTurn
+from nooa.events import BeforeTurn, Task
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
 from nooa.skill import Skill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
@@ -557,6 +557,15 @@ class ToolLoopStrategy(GenerationStrategy):
         tools = list(by_name.values())
         generation_id = runtime.get_generation_id() or ""
         parent_generation_id = runtime.get_parent_generation_id()
+        # The model has to be told what to do: the method's instructions and its arguments, whole.
+        # A task text cut short would be a different task.
+        arguments = "\n\n".join(
+            f"{name}:\n{value if isinstance(value, str) else repr(value)}"
+            for name, value in call.bound_parameters().items()
+        )
+        runtime.event_manager.add(
+            Task(prompt=f"# Your task\n{call.docstring}\n\n## Input parameters\n{arguments}")
+        )
         for turn_number in range(1, self.max_iterations + 1):
             # Every turn announces itself, as CodeAct and Predict do: summarizers and other
             # event-management policies apply their pending work at this boundary.
