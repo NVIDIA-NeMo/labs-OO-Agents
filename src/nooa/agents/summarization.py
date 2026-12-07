@@ -72,13 +72,25 @@ def _literal_final_text(code: str) -> str | None:
         return None
     call = tree.body[0].value
 
-    def sole_value(node: ast.AST, name: str, keyword: str) -> ast.AST | None:
+    def sole_value(
+        node: ast.AST, name: str, keyword: str, *, literal_extras: bool = False
+    ) -> ast.AST | None:
+        # One positional argument or the one expected keyword. Other keywords
+        # are refused, except string-literal ones when ``literal_extras`` is set
+        # (``Done(message=..., explanation="...")``); duplicates and ``**`` too.
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
             return None
         if node.func.id != name:
             return None
+        names = [k.arg for k in node.keywords]
+        if None in names or len(set(names)) != len(names):
+            return None
         keywords = {k.arg: k.value for k in node.keywords}
-        if None in keywords:  # **kwargs
+        extras = [value for arg, value in keywords.items() if arg != keyword]
+        if extras and not (
+            literal_extras
+            and all(isinstance(v, ast.Constant) and isinstance(v.value, str) for v in extras)
+        ):
             return None
         if len(node.args) == 1 and keyword not in keywords:
             return node.args[0]
@@ -89,7 +101,7 @@ def _literal_final_text(code: str) -> str | None:
     value = sole_value(call, "return_result", "value")
     if value is None:
         return None
-    message = sole_value(value, "Done", "message")
+    message = sole_value(value, "Done", "message", literal_extras=True)
     if message is not None:
         value = message
     if isinstance(value, ast.Constant) and isinstance(value.value, str):
