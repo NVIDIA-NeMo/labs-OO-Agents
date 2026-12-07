@@ -196,15 +196,25 @@ See `examples/advanced/memory.py` and `examples/quickstart/12_memory.py`.
 - Reading an expression block returns its declaration, not a value:
   `self.context["progress"]` is `Context(expr="self.format_project_state()")`.
   Call `self.format_project_state()` for the current value.
-- `self.context["k"] = None` suppresses a user, skill, `@strategy(context=...)` or `ScopedContext`
-  block from prompt rendering. Use `del self.context["k"]` / `.pop("k")` to
-  remove a user block entirely.
+- `self.context["k"] = None` suppresses a user, skill, `@strategy(context=...)` or
+  `ScopedContext` block and discards any stored user declaration for that key.
+  `del` / `.pop()` only remove stored user blocks; they cannot clear a suppression
+  mask once its user declaration is gone.
+- Restore a suppressed user block by assigning its original value or expression
+  and prefix setting. Retain these separately before suppression, and persist them
+  separately if restoration must survive a restart: a snapshot taken while
+  suppressed preserves the mask, not the discarded declaration.
+- For temporary suppression of a skill, decorator or scoped block, host code can
+  use `agent.context_manager.disable(key)` / `.enable(key)` to preserve its owner.
+  Unmasking restores eligibility while the skill is active or the decorator/scope
+  still applies; view-built blocks use view options instead of these masks.
+  The public `self.context` API has no mask-only restore. Copying a skill's
+  expression into `self.context` creates a user override evaluated with the agent,
+  rather than the skill.
 - A bare `self.context["k"] = value` is fixed content in the volatile suffix.
   Use `Context(value, prefix=True)` for stable, cache-friendly content.
-- Legacy APIs still work but emit `DeprecationWarning`:
-  `set_static("k", v)` → `self.context["k"] = Context(v, prefix=True)`;
-  `set_dynamic("k", e)` → `Context(expr=e)`; `disable("k")` →
-  `self.context["k"] = None`; `DynamicContext(e)` → `Context(expr=e)`.
+- The deprecated ContextApi helpers have been removed. Use
+  `self.context.set(key, expr=...)` or assign `Context(value=...|expr=..., prefix=...)`.
 
 ## Related skills
 

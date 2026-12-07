@@ -5,7 +5,7 @@
 import pytest
 
 from nooa import Agent
-from nooa.context_blocks import Context, DynamicContext
+from nooa.context_blocks import Context
 from nooa.runtime.context import ContextApi
 from nooa.unifiedllm import FakeLLMClient
 
@@ -39,31 +39,21 @@ def test_view_block_names_are_ordinary_user_blocks():
     assert "system_prompt" not in ctx
 
 
-def test_setitem_accepts_dynamic_context_value():
+@pytest.mark.parametrize("name", ["set_dynamic", "set_static", "disable", "enable"])
+def test_deprecated_helpers_are_removed(name):
+    assert not hasattr(_ctx(), name)
+
+
+def test_set_expression_in_cacheable_prefix():
     ctx = _ctx()
-    ctx["dynamic"] = DynamicContext("'expr'")
-    assert "dynamic" in ctx._context
+    ctx.set("live", expr="1 + 1", prefix=True)
+    assert ctx["live"] == Context(expr="1 + 1", prefix=True)
 
 
-def test_set_static_expr_lands_in_static_partition():
-    ctx = _ctx()
-    ctx.set_static("live", expr="1 + 1")
-    # Re-evaluated (DynamicContext marker) yet in the static/cacheable partition.
-    assert ctx._context.is_static("live") is True
-    assert isinstance(ctx._context._blocks["live"], DynamicContext)
-    assert ctx._context._blocks["live"].expr == "1 + 1"
-
-
-def test_set_static_rejects_both_value_and_expr():
+def test_set_rejects_both_value_and_expr():
     ctx = _ctx()
     with pytest.raises(TypeError, match="both"):
-        ctx.set_static("k", "v", expr="1")
-
-
-def test_set_static_rejects_neither():
-    ctx = _ctx()
-    with pytest.raises(TypeError, match="requires"):
-        ctx.set_static("k")
+        ctx.set("k", "v", expr="1")
 
 
 # ── getitem ────────────────────────────────────────────────────────────────────
@@ -77,13 +67,10 @@ def test_getitem_raises_for_missing_key():
 
 def test_getitem_expression_returns_its_declaration():
     ctx = _ctx()
-    ctx.set_dynamic("dyn", "'hello'")
+    ctx.set("dyn", expr="'hello'")
     ctx["pinned"] = Context(expr="'hi'", prefix=True)
     assert ctx["dyn"] == Context(expr="'hello'")
     assert ctx["pinned"] == Context(expr="'hi'", prefix=True)
-
-
-# ── set_dynamic ────────────────────────────────────────────────────────────────
 
 
 # ── delitem ────────────────────────────────────────────────────────────────────
@@ -172,7 +159,7 @@ def test_pop_static_block():
 
 def test_pop_dynamic_block():
     ctx = _ctx()
-    ctx._context._blocks["dyn"] = DynamicContext("'hello'")
+    ctx["dyn"] = Context(expr="'hello'")
     assert ctx.pop("dyn") == Context(expr="'hello'")
     assert "dyn" not in ctx
 
@@ -186,3 +173,19 @@ def test_pop_raises_for_missing_without_default():
     ctx = _ctx()
     with pytest.raises(KeyError):
         ctx.pop("missing")
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("expression", [False, True])
+def test_suppress_and_restore_block(prefix, expression):
+    ctx = _ctx()
+    kwargs = {"expr": "'live'"} if expression else {"value": "fixed"}
+    ctx.set("notes", prefix=prefix, **kwargs)
+    original = ctx["notes"]
+    ctx["notes"] = None
+    assert "notes" not in ctx
+    assert ctx.disabled() == {"notes"}
+    ctx.set("notes", prefix=prefix, **kwargs)
+    assert ctx.is_enabled("notes")
+    assert ctx["notes"] == original
+    assert ctx._context.is_static("notes") is prefix
