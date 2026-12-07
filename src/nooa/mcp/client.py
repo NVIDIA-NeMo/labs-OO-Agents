@@ -90,6 +90,11 @@ class MCPSSEClient(MCPBaseClient):
         headers: Optional custom HTTP headers to include in requests (e.g., for authentication)
     """
 
+    # The SDK's SSE transport does not report a refused request (for example an HTTP 401) to
+    # anyone: it only closes its write stream. A call on a kept session would then wait for its
+    # read timeout, so SSE tools open a session per call.
+    reuse_session = False
+
     def __init__(
         self,
         url: str,

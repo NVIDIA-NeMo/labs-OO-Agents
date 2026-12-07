@@ -21,11 +21,18 @@ to follow semantic versioning.
     call that provably did not reach the server is tried once more on the new
     session; any other failed call is reported and not repeated.
   - A call fails at once, with the cause, when its session ends under it. A
-    401 in the middle of a session reaches the token refresh as before.
+    401 in the middle of a session reaches the token refresh as before. When
+    several calls were in flight, none is sent again: the others may have run.
   - A client that manages its own sessions sets `reuse_session = False` and
-    gets a session per call. nooa-atom's OAuth client does, so the HTTP and
-    SSE servers a user configures in Atom behave as before; stdio servers and
-    servers granted by a host keep their session.
+    gets a session per call. The SSE client does, because the SDK's SSE
+    transport does not report a refused request. nooa-atom's OAuth client
+    does too, so the HTTP and SSE servers a user configures in Atom behave as
+    before; stdio servers and streamable-HTTP servers granted by a host keep
+    their session.
+  - After nooa-atom disconnects a server, a reference to its tool that
+    somebody kept raises `ConnectionError`; it does not reopen the server.
+  - A server tool named like a member of `MCPTool` is refused when the
+    server connects; before, it replaced the member and broke every call.
   - A call that is cancelled no longer ends the server's work on it: the
     session stays open for the next call.
 - Breaking: context views decide what the model sees. A `ContextView` yields

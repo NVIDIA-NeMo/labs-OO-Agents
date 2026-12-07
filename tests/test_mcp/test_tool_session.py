@@ -305,6 +305,104 @@ async def test_a_401_under_a_held_session_refreshes_the_token_and_retries():
 
 
 @pytest.mark.asyncio
+async def test_a_401_with_several_calls_in_flight_sends_none_of_them_again():
+    # The transport failed on one request; the others were accepted and may be running on the
+    # server. Which is which cannot be told, so no call is repeated and none refreshes the token.
+    client = _Client()
+    tool = _tool(client, refresh_ctx={"server_url": "https://example/mcp"})
+    refreshed = []
+
+    async def refresh() -> bool:
+        refreshed.append(True)
+        return True
+
+    tool._refresh_access_token = refresh
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script.extend(["hang", "hang"])
+    first = asyncio.create_task(tool._call_tool("bump"))
+    second = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.01)
+    client.break_transport(_http_401())
+    for call in (first, second):
+        with pytest.raises(RuntimeError, match="the call may have run"):
+            await asyncio.wait_for(call, 5)
+    assert refreshed == []
+    assert client.sessions[0].calls == 3 and client.opened == 1  # nothing was sent twice
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _answer(-32000, "database query timed out"),
+        _answer(-32000, "upstream gateway: Session terminated by peer"),
+        _answer(-32603, "Connection closed"),
+        _answer(-32000, "internal server error"),
+    ],
+    ids=["timed-out-text", "session-terminated-text", "connection-closed-text", "generic-code"],
+)
+async def test_a_server_answer_that_only_resembles_a_dead_session_keeps_the_session(answer):
+    # -32000 is JSON-RPC's generic "server error", and servers word their errors freely. Only the
+    # SDK's own code together with its own message means the session is gone.
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script.append(answer)
+    with pytest.raises(RuntimeError):
+        await tool._call_tool("bump")
+    assert await tool._call_tool("bump") == "bump:3"  # the same session, and no second attempt
+    assert client.opened == 1
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_an_interrupt_while_the_session_opens_fails_the_caller_and_does_not_hang():
+    class _Interrupted:
+        @asynccontextmanager
+        async def connect_to_server(self):
+            # What a KeyboardInterrupt inside the SDK's task groups looks like from outside.
+            raise BaseExceptionGroup("interrupted", [KeyboardInterrupt()])
+            yield  # pragma: no cover
+
+    tool = _tool(_Interrupted())
+    with pytest.raises(RuntimeError, match="the MCP session ended: BaseExceptionGroup"):
+        await asyncio.wait_for(tool._call_tool("bump"), 5)
+
+
+@pytest.mark.asyncio
+async def test_a_retired_tool_does_not_open_a_session_for_a_reference_somebody_kept():
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    release_tool(tool, retire=True)  # what the owner does when it disconnects the server
+    with pytest.raises(RuntimeError, match="was disconnected"):
+        await tool._call_tool("bump")
+    await asyncio.sleep(0.01)
+    assert (client.opened, client.open_now) == (1, 0)
+
+
+def test_sse_tools_open_a_session_per_call():
+    # The SDK's SSE transport reports a refused request to nobody; see MCPSSEClient.
+    from nooa.mcp.client import MCPSSEClient
+
+    assert MCPSSEClient.reuse_session is False
+    assert MCPStdioClient.reuse_session is True and MCPStreamableHTTPClient.reuse_session is True
+
+
+def test_a_server_tool_named_like_a_member_of_the_tool_class_is_refused():
+    from mcp.types import ListToolsResult, Tool
+
+    from nooa.mcp.tool import _create_tool_instance
+
+    listed = ListToolsResult(
+        tools=[Tool(name="_hold_session", description="x", inputSchema={"type": "object"})]
+    )
+    with pytest.raises(ValueError, match="reserved method name"):
+        _create_tool_instance("server", _Client(), listed)
+
+
+@pytest.mark.asyncio
 async def test_closing_the_tool_fails_a_call_in_flight_at_once():
     client = _Client()
     tool = _tool(client)

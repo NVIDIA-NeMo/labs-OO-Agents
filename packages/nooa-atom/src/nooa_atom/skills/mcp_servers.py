@@ -1035,8 +1035,9 @@ class MCPServers:
         tool = self._connected.pop(name, None)
         if tool is not None and name not in self._borrowed:
             # This view opened the server: close the session the tool keeps (for a stdio server,
-            # the process). A server shared from a parent stays the parent's to close.
-            release_tool(tool)
+            # the process), for good, so a reference somebody kept cannot open another one.
+            # A server shared from a parent stays the parent's to close.
+            release_tool(tool, retire=True)
         self._borrowed.discard(name)
         self._connected_requests.pop(name, None)
         attr = attr_name(name)

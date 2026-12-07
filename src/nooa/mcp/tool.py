@@ -614,7 +614,8 @@ def _make_dynamic_class(
         "result (dict) if the server sends one, else the text. MCPToolError is raised "
         "when the server marks the call failed."
     )
-    reserved = {"__doc__", "_tool_method_names", "_tool_output_schemas"}
+    # A tool named like one of MCPTool's own members would replace it and break every call.
+    reserved = {"__doc__", "_tool_method_names", "_tool_output_schemas", *dir(MCPTool)}
     collisions = reserved.intersection(methods)
     if collisions:
         names = ", ".join(sorted(collisions))
@@ -697,10 +698,15 @@ class _HeldSession:
         self.ready.add_done_callback(lambda done: done.cancelled() or done.exception())
         # Why the session ended, when the transport or the server ended it.
         self.error: BaseException | None = None
+        # The calls waiting for a reply, and how many there were when the transport failed.
+        self.calls: set[asyncio.Future[Any]] = set()
+        self.calls_at_failure = 0
         self._stop = asyncio.Event()
         self.task = self.loop.create_task(self._own())
         _SESSION_OWNERS.add(self.task)
         self.task.add_done_callback(_SESSION_OWNERS.discard)
+        # Nobody awaits the owner for its result; what it failed with is kept in ``error``.
+        self.task.add_done_callback(lambda done: done.cancelled() or done.exception())
 
     async def _own(self) -> None:
         try:
@@ -721,7 +727,18 @@ class _HeldSession:
             # The transport failed under an open session, for example an HTTP 401 or a server that
             # went away. Its errors arrive here, not in the call that was in flight: keep them for it.
             self.error = exc
+            self.calls_at_failure = len(self.calls)
             logger.debug("MCP session ended by its transport", exc_info=exc)
+        except BaseException as exc:
+            # A KeyboardInterrupt or SystemExit raised inside the SDK's task groups arrives as a
+            # BaseExceptionGroup. Callers must not wait forever on a session that will never open.
+            failure = ConnectionError(f"the MCP session ended: {type(exc).__name__}")
+            if not self.ready.done():
+                self.ready.set_exception(failure)
+            else:
+                self.error = failure
+                self.calls_at_failure = len(self.calls)
+            raise
 
     @property
     def usable(self) -> bool:
@@ -753,6 +770,8 @@ class _SessionSlot:
 
     def __init__(self) -> None:
         self.by_loop: dict[int, _HeldSession] = {}
+        # Set when the tool's owner disconnected the server: a stale reference must not reopen it.
+        self.retired = False
 
     def take_all(self) -> list[_HeldSession]:
         held, self.by_loop = list(self.by_loop.values()), {}
@@ -761,6 +780,41 @@ class _SessionSlot:
     def stop_all(self) -> None:
         for held in self.take_all():
             held.stop()
+
+
+# The exact errors the MCP SDK raises itself, as opposed to a server's JSON-RPC answer. A server
+# may use the same generic code (-32000 is JSON-RPC's "server error") or similar words, so both
+# the code and the SDK's own message must match.
+_SDK_CONNECTION_CLOSED = (CONNECTION_CLOSED, "Connection closed")
+_SDK_SESSION_UNKNOWN = (32600, "Session terminated")
+
+
+def _sdk_error(exc: BaseException) -> tuple[int | None, str] | None:
+    """The code and message of an ``McpError``, or None for any other exception."""
+    from mcp.shared import exceptions
+
+    kinds = tuple(
+        kind
+        for kind in (getattr(exceptions, "McpError", None), getattr(exceptions, "MCPError", None))
+        if kind is not None
+    )
+    if not isinstance(exc, kinds):
+        return None
+    error = getattr(exc, "error", None)
+    return getattr(error, "code", None), str(getattr(error, "message", ""))
+
+
+def _timed_out(exc: BaseException) -> bool:
+    """Whether the SDK gave up waiting for the reply (it reports that as code 408)."""
+    return any(
+        (found := _sdk_error(leaf)) is not None and found[0] == httpx.codes.REQUEST_TIMEOUT
+        for leaf in _flatten_exceptions(exc)
+    )
+
+
+def _session_unknown(exc: BaseException) -> bool:
+    """Whether a streamable-HTTP server answered that it does not know this session (HTTP 404)."""
+    return any(_sdk_error(leaf) == _SDK_SESSION_UNKNOWN for leaf in _flatten_exceptions(exc))
 
 
 def _session_failed(exc: BaseException) -> bool:
@@ -772,22 +826,12 @@ def _session_failed(exc: BaseException) -> bool:
     else, such as an argument the client could not serialize or a result that failed
     validation, happened around a healthy session.
     """
-    from mcp.shared import exceptions
-
-    answered = tuple(
-        kind
-        for kind in (getattr(exceptions, "McpError", None), getattr(exceptions, "MCPError", None))
-        if kind is not None
-    )
+    if _timed_out(exc) or _session_unknown(exc):
+        return True
     for leaf in _flatten_exceptions(exc):
-        if isinstance(leaf, answered):
-            error = getattr(leaf, "error", None)
-            code, message = getattr(error, "code", None), str(getattr(error, "message", ""))
-            if code in (CONNECTION_CLOSED, httpx.codes.REQUEST_TIMEOUT) or _session_unknown(leaf):
-                return True
-            if "timed out" in message.lower():
-                return True
-        elif isinstance(
+        if _sdk_error(leaf) == _SDK_CONNECTION_CLOSED:
+            return True
+        if isinstance(
             leaf,
             anyio.ClosedResourceError
             | anyio.BrokenResourceError
@@ -800,12 +844,6 @@ def _session_failed(exc: BaseException) -> bool:
     return False
 
 
-def _session_unknown(exc: BaseException) -> bool:
-    """Whether a streamable-HTTP server answered that it does not know this session (HTTP 404)."""
-    message = str(getattr(getattr(exc, "error", None), "message", ""))
-    return "session terminated" in message.lower()
-
-
 def _never_sent(exc: BaseException) -> bool:
     """Whether the request provably did not reach a server that ran it, so trying again is safe.
 
@@ -813,11 +851,9 @@ def _never_sent(exc: BaseException) -> bool:
     session refuses the request. A connection that closes while the reply is awaited is not in
     this list: the tool may have run.
     """
-    leaves = _flatten_exceptions(exc)
-    return any(
+    return _session_unknown(exc) or any(
         isinstance(leaf, anyio.ClosedResourceError | anyio.BrokenResourceError)
-        or _session_unknown(leaf)
-        for leaf in leaves
+        for leaf in _flatten_exceptions(exc)
     )
 
 
@@ -838,10 +874,16 @@ async def close_tool(tool: Any) -> None:
         await session.wait_closed()
 
 
-def release_tool(tool: Any) -> None:
-    """Close the sessions an ``MCPTool`` keeps open without waiting; safe from any thread."""
+def release_tool(tool: Any, *, retire: bool = False) -> None:
+    """Close the sessions an ``MCPTool`` keeps open without waiting; safe from any thread.
+
+    With ``retire=True`` the tool is finished: a later call through a reference somebody kept
+    raises ``ConnectionError`` and does not open a session that nobody would close. The owner
+    of a server uses it when it disconnects the server.
+    """
     slot = getattr(tool, "_sessions", None)
     if isinstance(slot, _SessionSlot):
+        slot.retired = slot.retired or retire
         slot.stop_all()
 
 
@@ -1013,6 +1055,7 @@ class MCPTool:
                 self._drop_session(held)
                 raise
             call = asyncio.ensure_future(session.call_tool(tool_name, clean_args))
+            held.calls.add(call)
             try:
                 # The transport's errors reach the session's owner, not this call: without the
                 # race a call would wait for its read timeout after the session is already gone.
@@ -1020,13 +1063,13 @@ class MCPTool:
             except asyncio.CancelledError:
                 call.cancel()
                 raise
+            finally:
+                held.calls.discard(call)
             if not call.done():
                 call.cancel()
                 await asyncio.gather(call, return_exceptions=True)
                 self._drop_session(held)
-                raise held.error or ConnectionError(
-                    f"the session with MCP server {self._server_name!r} was closed during the call"
-                )
+                raise self._ended_under_a_call(held)
             try:
                 return call.result()
             except asyncio.CancelledError:
@@ -1035,17 +1078,41 @@ class MCPTool:
                 if not (_session_failed(exc) or held.task.done()):
                     raise  # an error around a healthy session, which keeps its state
                 self._drop_session(held)
-                await held.wait_closed(_OWNER_REPORT_SECONDS)
+                if not _timed_out(exc):
+                    # The owner may be about to report why the transport ended.
+                    await held.wait_closed(_OWNER_REPORT_SECONDS)
                 if attempt == 1 and held.error is None and _never_sent(exc):
                     continue
                 if held.error is not None:
-                    raise held.error from exc  # the cause, for example an HTTP 401
+                    raise self._ended_under_a_call(held) from exc
                 raise
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def _ended_under_a_call(self, held: _HeldSession) -> BaseException:
+        """What a call reports when its session ended while it waited for the reply."""
+        closed = ConnectionError(
+            f"the session with MCP server {self._server_name!r} was closed during the call"
+        )
+        if held.error is None:
+            return closed
+        if held.calls_at_failure <= 1:
+            # The only request in flight is the one the transport failed on, for example the one
+            # an expired token was refused for: the caller may refresh the token and send it again.
+            return held.error
+        # Several calls were in flight and the transport failed on one of them. The others may
+        # have run on the server, so none is reported in a way that would send it again.
+        details = _describe_exceptions(_flatten_exceptions(held.error))
+        return ConnectionError(
+            f"the session with MCP server {self._server_name!r} ended during the call"
+            + (f" ({details})" if details else "")
+            + "; the call may have run"
+        )
 
     def _hold_session(self) -> _HeldSession:
         """The session kept open for calls on the running loop, opened on first use and after a failure."""
         slot = self._session_slot()
+        if slot.retired:
+            raise ConnectionError(f"MCP server {self._server_name!r} was disconnected")
         loop = asyncio.get_running_loop()
         for key, other in list(slot.by_loop.items()):
             if other.loop.is_closed() or other.task.done():
