@@ -4,8 +4,9 @@
 
 Tests the interactions between truncation layers:
 
-- **L2** — I/O capture: ``TruncatingStringIO`` head/tail-truncates stdout/stderr
-  during ``execute_code()``, producing ``<truncated-output>`` wrappers.
+- **L2** — I/O capture: a ``nooa.snapshot.TextStream`` head/tail-cuts stdout/stderr
+  during ``execute_code()``, rendered with ``render_output``'s
+  ``[... N chars omitted; ...]`` line.
 - **L3** — Event rendering: ``format_event()`` / ``pformat()`` renders events
   for the LLM context.  ``PythonOutput.stdout`` and ``.stderr`` carry
   ``spec(max_string=None)`` so they pass through verbatim (no re-truncation).
@@ -30,8 +31,10 @@ from nooa.context_blocks import BlockMetadata, ResolvedBlock, Role
 from nooa.context_blocks.events import ResultStatus
 from nooa.context_blocks.formatter import XMLBlockFormatter
 from nooa.context_blocks.renderer import render_context
+from nooa.context_view import Block, apply_context_budget
 from nooa.events import PythonOutput
 from nooa.runtime.actor import _current_llm_var
+from nooa.strategies.current_call import CurrentCall
 from nooa.unifiedllm import FakeLLMClient
 
 # ── Helpers ──────────────────────────────────────────────────────────────
@@ -107,11 +110,54 @@ def _count_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
+def _render_default_budget(blocks, limit):
+    items = tuple(
+        Block(
+            key=block.key,
+            content=block.content,
+            role=block.role,
+            metadata=block.metadata,
+        )
+        for block in blocks
+    )
+    evictable = tuple(
+        block
+        for user_only in (True, False)
+        for block in reversed(items)
+        if not block.metadata.static and block.metadata.user_block is user_only
+    )
+    call = CurrentCall(
+        id="test",
+        method_name="test",
+        decorator="plan",
+        context_budget=limit,
+        _context_token_counter=_count_tokens,
+    )
+    budgeted = apply_context_budget(items, call=call, evictable=evictable)
+    return render_context(
+        budgeted,
+        block_formatter=XMLBlockFormatter(),
+        provider_formatter=_openai_formatter(),
+    )
+
+
 # ── L2 → L3: stdout/stderr truncation → event rendering ─────────────────
 
 
+def _captured(limit: int, text: str) -> str:
+    """``text`` as a cell's capture stream renders it (``limit`` chars kept)."""
+    from nooa.config.truncation_config import TruncationConfig
+    from nooa.runtime.actor import _make_capture_stream, _render_capture
+
+    config = TruncationConfig()
+    stream = _make_capture_stream(limit, config)
+    stream.write(text)
+    stream.close()
+    return _render_capture(stream, config.capture)
+
+
 class TestL2ToL3Interaction:
-    """L2 (TruncatingStringIO) truncates stdout/stderr at capture time.
+    """L2 (a TextStream) truncates stdout/stderr at capture time.
     L3 (format_event / pformat) must render the result *verbatim* — no
     re-truncation of the already-bounded content.
 
@@ -121,24 +167,16 @@ class TestL2ToL3Interaction:
     ``max_string`` setting.
     """
 
-    def test_truncated_stdout_wrapper_survives_rendering(self):
-        """The <truncated-output> wrapper from L2 must appear verbatim in
-        the L3-rendered event — no str(len=...) marker wrapping it."""
-        # Simulate what L2 produces for large output
-        truncated_stdout = (
-            "<truncated-output>\n"
-            "Output too large (200,000 chars). "
-            "Showing first 25,000 and last 25,000 chars.\n\n"
-            + "x" * 25_000
-            + "\n\n... 150,000 chars not shown ...\n\n"
-            + "y" * 25_000
-            + "\n</truncated-output>"
-        )
-        event = _make_python_output(stdout=truncated_stdout)
+    def test_truncated_stdout_survives_rendering(self):
+        """A cut stdout, as the capture produces it, appears verbatim in the
+        L3-rendered event: no str(len=...) marker wrapping it."""
+        stdout = _captured(50_000, "x" * 100_000 + "y" * 100_000)
+        assert "\n[... 150,000 chars omitted; full output not kept]\n" in stdout
+        event = _make_python_output(stdout=stdout)
         rendered = pformat(event, max_string=500)
 
-        # The full truncated_stdout must be present — L3 must NOT re-truncate
-        assert truncated_stdout in rendered
+        # The whole cut stdout must be present: L3 must NOT re-truncate
+        assert stdout in rendered
         assert "str(len=" not in rendered
 
     def test_small_stdout_passes_through_unchanged(self):
@@ -148,20 +186,13 @@ class TestL2ToL3Interaction:
         rendered = pformat(event, max_string=500)
         assert small_output in rendered
 
-    def test_truncated_stderr_wrapper_survives_rendering(self):
-        """Same invariant for stderr — spec(max_string=None) applies."""
-        truncated_stderr = (
-            "<truncated-output>\n"
-            "Output too large (10,000 chars). "
-            "Showing first 1,000 and last 1,000 chars.\n\n"
-            + "W" * 1_000
-            + "\n\n... 8,000 chars not shown ...\n\n"
-            + "E" * 1_000
-            + "\n</truncated-output>"
-        )
-        event = _make_python_output(stderr=truncated_stderr)
+    def test_truncated_stderr_survives_rendering(self):
+        """Same invariant for stderr: spec(max_string=None) applies."""
+        stderr = _captured(2_000, "W" * 5_000 + "E" * 5_000)
+        assert "\n[... 8,000 chars omitted; full output not kept]\n" in stderr
+        event = _make_python_output(stderr=stderr)
         rendered = pformat(event, max_string=500)
-        assert truncated_stderr in rendered
+        assert stderr in rendered
         assert "str(len=" not in rendered
 
     def test_non_exempt_fields_still_truncated(self):
@@ -196,7 +227,7 @@ class TestL2ToL3Interaction:
 
         assert result.success
         # L2 should have truncated
-        assert "Output too large" in result.stdout or len(result.stdout) <= 1_000
+        assert "chars omitted; full output" in result.stdout or len(result.stdout) <= 1_000
 
         # Now render as L3 would
         event = _make_python_output(stdout=result.stdout)
@@ -304,13 +335,7 @@ class TestL4ContextBlockEviction:
                 metadata=BlockMetadata(),
             ),
         ]
-        result = render_context(
-            blocks,
-            block_formatter=XMLBlockFormatter(),
-            provider_formatter=_openai_formatter(),
-            context_limit=50,
-            count_tokens=_count_tokens,
-        )
+        result = _render_default_budget(blocks, 50)
         assert result.stats.context_blocks_dropped > 0
         assert "EVICTED" in str(result.output)
 
@@ -324,13 +349,7 @@ class TestL4ContextBlockEviction:
                 metadata=BlockMetadata(static=True),
             ),
         ]
-        result = render_context(
-            blocks,
-            block_formatter=XMLBlockFormatter(),
-            provider_formatter=_openai_formatter(),
-            context_limit=10,
-            count_tokens=_count_tokens,
-        )
+        result = _render_default_budget(blocks, 10)
         assert result.stats.context_blocks_dropped == 0
 
     def test_newest_blocks_evicted_first(self):
@@ -356,13 +375,7 @@ class TestL4ContextBlockEviction:
             )
 
         # Budget fits ~2 blocks + system_prompt; the rest must be evicted
-        result = render_context(
-            blocks,
-            block_formatter=XMLBlockFormatter(),
-            provider_formatter=_openai_formatter(),
-            context_limit=260,
-            count_tokens=_count_tokens,
-        )
+        result = _render_default_budget(blocks, 260)
         dropped = result.stats.context_blocks_dropped
         assert dropped >= 2, f"Expected at least 2 evicted, got {dropped}"
         # Eviction works from the end — newest blocks (block_4, block_3, ...)
@@ -388,27 +401,21 @@ class TestL4ContextBlockEviction:
                 metadata=BlockMetadata(static=False, user_block=True),
             ),
         ]
-        result = render_context(
-            blocks,
-            block_formatter=XMLBlockFormatter(),
-            provider_formatter=_openai_formatter(),
-            context_limit=60,
-            count_tokens=_count_tokens,
-        )
-        assert result.stats.context_blocks_dropped >= 1, (
-            f"Expected at least one block to be evicted, got {result.stats.context_blocks_dropped}"
-        )
+        result = _render_default_budget(blocks, 150)
+        assert result.stats.context_blocks_dropped == 1
         output_str = str(result.output)
         assert "EVICTED" in output_str
         # User block should be evicted first; framework block should survive
-        assert "framework" in output_str.replace("EVICTED", "")
+        assert "framework " * 50 in output_str
+        assert "user user" not in output_str
 
     def test_boundary_block_just_under_then_second_pushes_over(self):
         """One block fits just under the budget; adding a second pushes
         total over the limit and triggers eviction of the newest block."""
-        # Budget = 100 tokens. Static system prompt ~1 token.
-        # Block A = 380 chars = 95 tokens → fits (1 + 95 = 96 ≤ 100)
-        # Block B = 40 chars = 10 tokens → total 106 > 100 → B gets evicted
+        # Budget = 110 tokens. Static system prompt ~1 token.
+        # Block A = 380 chars = 95 tokens → fits (1 + 95 = 96 ≤ 110)
+        # Block B = 100 chars = 25 tokens → total 121 > 110. Its replacement
+        # notice still leaves A below the limit.
         blocks = [
             ResolvedBlock(
                 key="system_prompt",
@@ -424,23 +431,17 @@ class TestL4ContextBlockEviction:
             ),
             ResolvedBlock(
                 key="block_b",
-                content="b" * 40,  # 10 tokens, pushes total over 100
+                content="b" * 100,
                 role=Role.SYSTEM,
                 metadata=BlockMetadata(),
             ),
         ]
-        result = render_context(
-            blocks,
-            block_formatter=XMLBlockFormatter(),
-            provider_formatter=_openai_formatter(),
-            context_limit=100,
-            count_tokens=_count_tokens,
-        )
+        result = _render_default_budget(blocks, 110)
         output_str = str(result.output)
         # Block A (oldest non-static) should survive
         assert "a" * 380 in output_str, "Block A should survive — it was added first"
         # Block B (newest non-static) should be evicted
-        assert "b" * 40 not in output_str, "Block B should be evicted — it's newest"
+        assert "b" * 100 not in output_str, "Block B should be evicted — it's newest"
         assert result.stats.context_blocks_dropped == 1
         assert "EVICTED" in output_str
 
@@ -463,13 +464,7 @@ class TestL4ContextBlockEviction:
                 metadata=BlockMetadata(),
             ),
         ]
-        result = render_context(
-            blocks,
-            block_formatter=XMLBlockFormatter(),
-            provider_formatter=_openai_formatter(),
-            context_limit=100,
-            count_tokens=_count_tokens,
-        )
+        result = _render_default_budget(blocks, 100)
         assert result.stats.context_blocks_dropped == 0
         assert "EVICTED" not in str(result.output)
         assert "a" * 396 in str(result.output)
@@ -477,13 +472,13 @@ class TestL4ContextBlockEviction:
     def test_events_not_evicted_by_context_block_eviction(self):
         """Event blocks (non-SYSTEM role) are not touched by L4.1 eviction.
         Only SYSTEM-role context blocks are candidates."""
-        system_block = ResolvedBlock(
+        system_block = Block(
             key="system_prompt",
             content="You are helpful.",
             role=Role.SYSTEM,
             metadata=BlockMetadata(static=True),
         )
-        event_block = ResolvedBlock(
+        event_block = Block(
             key="event_1",
             content="big event output " * 100,
             role=Role.USER,
@@ -493,8 +488,6 @@ class TestL4ContextBlockEviction:
             [system_block, event_block],
             block_formatter=XMLBlockFormatter(),
             provider_formatter=_openai_formatter(),
-            context_limit=10,
-            count_tokens=_count_tokens,
         )
         # Context block eviction should not drop events
         assert result.stats.context_blocks_dropped == 0
@@ -598,7 +591,7 @@ class TestCrossLayerPipeline:
         # Execute code that produces large stdout
         result = await agent.runtime.execute_code('print("Z" * 5000)')
         assert result.success
-        assert "Output too large" in result.stdout
+        assert "chars omitted; full output" in result.stdout
 
         # Add as event (simulating what codeact does)
         event = PythonOutput(
@@ -619,9 +612,13 @@ class TestCrossLayerPipeline:
         finally:
             _current_llm_var.reset(token)
 
-        # The L2 truncation wrapper must be present in final context
+        # The cut output itself reaches the context: its own cut line (the
+        # system prompt also mentions the marker text) and its head and tail.
         full_context = str(messages)
-        assert "Output too large" in full_context
+        head, cut_line, tail = result.stdout.rstrip("\n").split("\n")
+        assert cut_line.startswith("[... ") and cut_line in full_context
+        assert head and set(head) == {"Z"} and tail.startswith("Z")
+        assert head + "\\n" + cut_line + "\\n" + tail in full_context
 
     @pytest.mark.asyncio
     async def test_l2_small_output_survives_full_pipeline(self):
@@ -693,38 +690,38 @@ class TestCrossLayerPipeline:
 
     @pytest.mark.asyncio
     async def test_head_tail_structure_preserved_through_pipeline(self):
-        """The head/tail structure from L2's TruncatingStringIO must survive
+        """The head/tail structure from L2's TextStream must survive
         all the way through L3 event rendering into the context."""
-        from nooa.agentdoc import TruncatingStringIO
+        from nooa.snapshot import TextStream, render_output
 
         # Create a head/tail truncated output directly
-        buf = TruncatingStringIO(limit=200)
-        buf.write("HEAD_CONTENT_" * 20)  # 260 chars, exceeds 200
-        buf.write("TAIL_CONTENT_" * 20)  # more tail content
-        truncated = buf.getvalue()
+        stream = TextStream(unit="chars", head=100, tail=100)
+        stream.write("HEAD_CONTENT_" * 20)  # 260 chars, exceeds 200
+        stream.write("TAIL_CONTENT_" * 20)  # more tail content
+        truncated = render_output(stream.close())
 
-        assert "Output too large" in truncated
-        assert "chars not shown" in truncated
+        marker = "[... 320 chars omitted; full output not kept]"
+        assert marker in truncated
 
         # Now render it through L3
         event = _make_python_output(stdout=truncated)
         rendered = pformat(event, max_string=100)
 
-        # The truncation markers must survive
-        assert "Output too large" in rendered
-        assert "chars not shown" in rendered
+        # The truncation marker must survive
+        assert marker in rendered
 
     def test_l3_rendering_preserves_l2_truncation_notice_in_event_format(self):
         """format_event with event_format must preserve the L2 truncation
         notice verbatim, not wrap it in str(len=...) markers."""
-        from nooa.agentdoc import TruncatingStringIO
+        from nooa.snapshot import TextStream, render_output
 
         # Produce realistic L2 output
-        buf = TruncatingStringIO(limit=500)
+        stream = TextStream(unit="chars", head=250, tail=250)
         for i in range(100):
-            buf.write(f"line {i}: " + "x" * 50 + "\n")
-        l2_output = buf.getvalue()
-        assert buf.was_truncated
+            stream.write(f"line {i}: " + "x" * 50 + "\n")
+        text = stream.close()
+        l2_output = render_output(text)
+        assert not text.complete
 
         event = _make_python_output(stdout=l2_output)
         fmt = XMLBlockFormatter()
