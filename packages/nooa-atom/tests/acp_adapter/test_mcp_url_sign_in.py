@@ -528,6 +528,23 @@ async def test_stop_ends_the_sign_in_dialog_the_prompt_waits_for(
     await asyncio.sleep(0.05)
     await adapter.cancel(session_id)
     assert await asyncio.wait_for(waiting, TIMEOUT) is False
+    # Stop ends the sign-in too, not just its form.
+    assert fake_servers.cancelled == ["remote"]
+
+
+async def test_stop_while_waiting_for_a_url_sign_in_cancels_the_sign_in(
+    make_adapter, workspace, client, fake_servers
+):
+    adapter, session_id = await _session(make_adapter, workspace)
+    client.elicitation_answers = [{"action": "accept"}]
+    fake_servers.handler("remote", URL)
+    await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
+    waiting = asyncio.ensure_future(adapter._wait_sign_ins(session_id))
+    await asyncio.sleep(0.05)
+    assert not waiting.done()  # accepted: waiting for the browser
+    await adapter.cancel(session_id)
+    assert await asyncio.wait_for(waiting, TIMEOUT) is False
+    assert fake_servers.cancelled == ["remote"]
 
 
 async def test_the_form_goes_out_with_the_schema_type():

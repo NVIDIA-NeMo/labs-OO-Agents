@@ -1225,6 +1225,10 @@ class AtomACPAgent:
             return
         try:
             text = await servers.wait_sign_in(name)
+        except asyncio.CancelledError:
+            # Stop ends the sign-in too, as decline does.
+            await servers.cancel_sign_in(name)
+            raise
         except Exception as exc:
             text = f"MCP server {name!r} did not connect after the sign-in: {exc}"
         try:
@@ -1314,6 +1318,10 @@ class AtomACPAgent:
                 await self._publish_text(session, note)
             await self._publish_text(session, paste_sign_in_text(name, url))
             await self._publish_sign_in_outcome(session, servers, name, waiter)
+        except asyncio.CancelledError:
+            # Stop ends the sign-in too, as decline does.
+            await servers.cancel_sign_in(name)
+            raise
         finally:
             if not waiter.done():
                 waiter.cancel()

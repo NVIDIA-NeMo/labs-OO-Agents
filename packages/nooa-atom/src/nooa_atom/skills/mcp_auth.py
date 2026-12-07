@@ -24,6 +24,7 @@ answers 401. This module supplies the three pieces it asks for:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import html
 import inspect
 import json
@@ -364,6 +365,13 @@ class FileTokenStorage:
             self._update_locked(**fields)
 
 
+def same_state(expected: str | None, state: str | None) -> bool:
+    """Whether a callback's ``state`` is the waiting sign-in's (constant time, any text)."""
+    if not expected or not state:
+        return False
+    return hmac.compare_digest(expected.encode(), state.encode())
+
+
 class SignInTimeoutError(TimeoutError):
     """The human callback deadline expired (distinct from a network timeout)."""
 
@@ -504,10 +512,11 @@ class LoopbackCallback:
     """A one-off listener on ``127.0.0.1:<ephemeral port>/callback`` for one sign-in.
 
     ``start`` binds it and sets ``redirect_uri``. The first ``GET /callback``
-    goes to ``signin.complete`` (the code and state are checked by the SDK);
-    the browser gets a short page saying whether the sign-in worked, and the
-    listener closes. An address without a code, or with an ``error``,
-    fails the sign-in. ``PastedSignIn`` also closes it when its sign-in ends
+    whose ``state`` is the waiting sign-in's goes to ``signin.complete`` (the
+    SDK checks it again and exchanges the code); the browser gets a short page,
+    and the listener closes. Any other request gets "not found" and the
+    listener keeps waiting. A matching address without a code, or with an
+    ``error``, fails the sign-in. ``PastedSignIn`` also closes it when its sign-in ends
     (completed, cancelled or timed out). Neither the address nor its code is
     logged.
     """
@@ -553,7 +562,10 @@ class LoopbackCallback:
                 await self._reply(writer, 404, "Not found", "Nothing is waiting here.")
                 return
             target = urlsplit(parts[1])
-            if target.path != "/callback":
+            state = parse_qs(target.query).get("state", [None])[0]
+            # Only the waiting sign-in's own redirect may end it: another
+            # local process reaching the port must not.
+            if target.path != "/callback" or not same_state(self._signin.state, state):
                 await self._reply(writer, 404, "Not found", "Nothing is waiting here.")
                 return
             self.close()
@@ -569,8 +581,12 @@ class LoopbackCallback:
                     f"Signing in to {name} did not work: {html.escape(str(exc))}",
                 )
                 return
+            # The SDK still checks the response and exchanges the code.
             await self._reply(
-                writer, 200, "Signed in", f"Signed in to {name}. You can close this tab."
+                writer,
+                200,
+                "Sign-in response received",
+                f"Sign-in response for {name} received. Return to the client for the result.",
             )
         except Exception:  # a broken browser connection must not end the sign-in task
             logger.debug("The sign-in callback listener could not answer a request")

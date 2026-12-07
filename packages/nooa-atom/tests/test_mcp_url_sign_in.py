@@ -14,6 +14,7 @@ from nooa_atom.skills.mcp_auth import (
     FileTokenStorage,
     LoopbackCallback,
     PastedSignIn,
+    same_state,
 )
 from nooa_atom.skills.mcp_servers import MCPSignInRequired
 from test_mcp_servers import approve
@@ -29,6 +30,8 @@ async def _get(url: str) -> httpx.Response:
 
 # ---- the loopback callback ---------------------------------------------
 
+AUTHORIZE = "https://auth.example/authorize?state=the-state"
+
 
 async def test_the_callback_completes_the_sign_in_and_closes():
     signin = PastedSignIn()
@@ -36,11 +39,15 @@ async def test_the_callback_completes_the_sign_in_and_closes():
     redirect = await listener.start()
     assert redirect.startswith("http://127.0.0.1:") and redirect.endswith("/callback")
     assert signin.listener is listener
-    await signin.redirect("https://auth.example/authorize")
+    await signin.redirect(AUTHORIZE)
     waiting = asyncio.create_task(signin.callback())
     response = await _get(f"{redirect}?code=the-code&state=the-state")
     assert response.status_code == 200
-    assert "Signed in to remote. You can close this tab." in response.text
+    # The SDK still exchanges the code: the page does not claim success.
+    assert "Sign-in response for remote received. Return to the client for the result." in (
+        response.text
+    )
+    assert "Signed in" not in response.text
     assert "the-code" not in response.text
     assert await waiting == ("the-code", "the-state")
     assert listener.closed
@@ -50,13 +57,16 @@ async def test_the_callback_completes_the_sign_in_and_closes():
 
 @pytest.mark.parametrize(
     ("query", "reason"),
-    [("state=s", "no authorisation code"), ("error=access_denied", "refused: access_denied")],
+    [
+        ("state=the-state", "no authorisation code"),
+        ("error=access_denied&state=the-state", "refused: access_denied"),
+    ],
 )
 async def test_a_callback_without_a_code_fails_the_sign_in_with_an_error_page(query, reason):
     signin = PastedSignIn()
     listener = LoopbackCallback(signin, "<remote>")
     redirect = await listener.start()
-    await signin.redirect("https://auth.example/authorize")
+    await signin.redirect(AUTHORIZE)
     waiting = asyncio.create_task(signin.callback())
     response = await _get(f"{redirect}?{query}")
     assert response.status_code == 400
@@ -66,11 +76,31 @@ async def test_a_callback_without_a_code_fails_the_sign_in_with_an_error_page(qu
     assert listener.closed
 
 
+@pytest.mark.parametrize(
+    "query",
+    ["", "code=c", "error=access_denied", "code=c&state=other", "code=c&state=%C3%A9"],
+)
+async def test_a_callback_without_the_sign_in_state_is_not_found_and_changes_nothing(query):
+    """Another local process reaching the port cannot end the sign-in."""
+    signin = PastedSignIn()
+    listener = LoopbackCallback(signin, "remote")
+    redirect = await listener.start()
+    await signin.redirect(AUTHORIZE)
+    waiting = asyncio.create_task(signin.callback())
+    response = await _get(f"{redirect}?{query}")
+    assert response.status_code == 404
+    assert not listener.closed and not waiting.done()
+    # The real redirect still finishes it.
+    response = await _get(f"{redirect}?code=the-code&state=the-state")
+    assert response.status_code == 200
+    assert await waiting == ("the-code", "the-state")
+
+
 async def test_other_paths_are_not_found_and_the_listener_keeps_waiting():
     signin = PastedSignIn()
     listener = LoopbackCallback(signin, "remote")
     redirect = await listener.start()
-    await signin.redirect("https://auth.example/authorize")
+    await signin.redirect(AUTHORIZE)
     waiting = asyncio.create_task(signin.callback())
     response = await _get(redirect.replace("/callback", "/favicon.ico"))
     assert response.status_code == 404
@@ -123,7 +153,7 @@ async def test_url_mode_signs_in_through_the_loopback_listener(servers, oauth_se
         location = await asyncio.to_thread(oauth_server.consent, url)
         assert location.startswith(redirect + "?")
         page = await _get(location)
-        assert "Signed in to remote" in page.text
+        assert "Sign-in response for remote received" in page.text
         message = await servers.wait_sign_in("remote")
         assert message.startswith("Signed in; MCP server 'remote' is connected (tools: echo")
         assert await servers.agent.remote.echo(text="hi") == "hi"
@@ -311,12 +341,37 @@ async def test_a_pasted_address_finishes_the_matching_sign_in(servers, oauth_ser
         other = address.replace(_state_of(address), "not-the-state")
         assert servers.pasted_sign_in_name(other) is None
         assert await servers.pasted_sign_in(other) is None
+        # A non-ASCII state is no match, not an error.
+        non_ascii = address.replace(_state_of(address), "%C3%A9")
+        assert servers.pasted_sign_in_name(non_ascii) is None
+        assert await servers.pasted_sign_in(non_ascii) is None
         assert servers.pasted_sign_in_name(f"  {address}\n") == "remote"
         message = await servers.pasted_sign_in(f"  {address}\n")
         assert message.startswith("Signed in; MCP server 'remote' is connected (tools: echo")
         assert servers.finished_by_paste("remote") and not servers.finished_by_paste("remote")
         # Nothing waits any more: the same address is an ordinary message now.
         assert await servers.pasted_sign_in(address) is None
+    finally:
+        await servers.aclose()
+
+
+def test_same_state_compares_any_text_exactly():
+    assert same_state("the-state", "the-state")
+    assert not same_state("the-state", "é")
+    assert not same_state("é", "e")
+    assert same_state("é", "é")
+    assert not same_state(None, "s") and not same_state("s", None) and not same_state("", "")
+
+
+async def test_a_new_sign_in_clears_a_stale_paste_marker(servers, oauth_server):
+    """A paste marker the host never read must not hide the next sign-in's outcome."""
+    servers.register("remote", url=oauth_server.url)
+    approve(servers, "remote")
+    servers._pasted_names.add("remote")  # left by an earlier sign-in nobody reported
+    with pytest.raises(MCPSignInRequired):
+        await servers.connect(["remote"])
+    try:
+        assert not servers.finished_by_paste("remote")
     finally:
         await servers.aclose()
 

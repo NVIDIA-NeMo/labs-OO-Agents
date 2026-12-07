@@ -39,7 +39,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import fnmatch
-import hmac
 import inspect
 import json
 import keyword
@@ -65,6 +64,7 @@ from nooa_atom.skills.mcp_auth import (
     PastedSignIn,
     SignInTimeoutError,
     oauth_provider,
+    same_state,
 )
 from nooa_atom.workspace.mcp_approval import (
     MCPApprovalRequest,
@@ -705,6 +705,8 @@ class MCPServers:
             raise asyncio.CancelledError
         if not opening.done():
             self._signins[name] = pending
+            # A paste marker belongs to one sign-in: a new one starts unmarked.
+            self._pasted_names.discard(name)
             opening.add_done_callback(
                 lambda task: self._signed_in(name, request, environment, task)
             )
@@ -948,8 +950,7 @@ class MCPServers:
             return None
         _code, state = callback
         for name, pending in self._signins.items():
-            expected = pending.signin.state
-            if expected is not None and hmac.compare_digest(expected, state):
+            if same_state(pending.signin.state, state):
                 return name
         return None
 
