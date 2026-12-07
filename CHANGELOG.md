@@ -23,12 +23,15 @@ to follow semantic versioning.
   - A call fails at once, with the cause, when its session ends under it. A
     401 in the middle of a session reaches the token refresh as before. When
     several calls were in flight, none is sent again: the others may have run.
-  - A client that manages its own sessions sets `reuse_session = False` and
-    gets a session per call. The SSE client does, because the SDK's SSE
-    transport does not report a refused request. nooa-atom's OAuth client
-    does too, so the HTTP and SSE servers a user configures in Atom behave as
-    before; stdio servers and streamable-HTTP servers granted by a host keep
-    their session.
+  - A client sets `reuse_session = False` to get a session per call. The SSE
+    clients do, because the SDK's SSE transport does not report a refused
+    request. Everything else keeps its session: stdio servers, streamable-HTTP
+    servers, and in nooa-atom the streamable-HTTP servers a user configures,
+    which go through its sign-in client. Forgetting a sign-in ends the
+    session under the tool.
+  - A caller that is cancelled while it is the only one waiting for a session
+    to open stops the opening, so a sign-in does not outlive the turn that
+    asked for it. With other callers waiting, the opening goes on.
   - After nooa-atom disconnects a server, a reference to its tool that
     somebody kept raises `ConnectionError`; it does not reopen the server.
   - A server tool named like a member of `MCPTool` is refused when the

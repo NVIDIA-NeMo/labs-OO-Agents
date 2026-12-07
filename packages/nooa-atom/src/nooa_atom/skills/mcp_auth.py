@@ -1133,10 +1133,6 @@ class _SessionConnection:
 class AuthorizedHTTPClient(MCPBaseClient):
     """A streamable-HTTP or SSE MCP client whose requests carry the provider's tokens."""
 
-    # This client owns its sessions: it stops and drains every one when the sign-in is
-    # forgotten, and a caller must not hold one open across that. Tools get a session per call.
-    reuse_session = False
-
     def __init__(
         self,
         url: str,
@@ -1175,6 +1171,16 @@ class AuthorizedHTTPClient(MCPBaseClient):
     @property
     def transport(self) -> Literal["sse", "stdio", "streamable-http"]:
         return self._transport
+
+    @property
+    def reuse_session(self) -> bool:
+        """Whether a tool may keep one session open for its calls.
+
+        Yes over streamable HTTP: this client still owns the session, so forgetting the sign-in
+        (``aclose``) stops it under the tool, whose next call then fails as it always did. Not
+        over SSE, where the SDK's transport reports a refused request to nobody.
+        """
+        return self._transport == "streamable-http"
 
     @property
     def server_config(self) -> dict[str, Any]:

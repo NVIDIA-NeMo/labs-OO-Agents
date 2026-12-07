@@ -174,6 +174,25 @@ async def test_a_caller_that_gives_up_while_the_session_opens_does_not_cancel_it
 
 
 @pytest.mark.asyncio
+async def test_the_only_caller_giving_up_while_the_session_opens_stops_the_opening():
+    # An opening can wait for a person to sign in. It must not outlive the turn that asked for it.
+    client = _Client()
+    client.gate = asyncio.Event()
+    tool = _tool(client)
+    only = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.01)
+    only.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await only
+    assert not tool._session_slot().by_loop  # the opening was abandoned, not left running
+    client.gate.set()
+    await asyncio.sleep(0.01)
+    assert (client.opened, client.open_now) == (0, 0)
+    assert await tool._call_tool("bump") == "bump:1"
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
 async def test_a_call_cancelled_in_flight_keeps_the_session():
     client = _Client()
     tool = _tool(client)

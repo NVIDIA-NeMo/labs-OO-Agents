@@ -84,6 +84,31 @@ async def test_signing_in_with_the_pasted_redirect_url_stores_the_tokens(server,
     assert stat.S_IMODE(tokens.stat().st_mode) == 0o600
 
 
+async def test_a_tool_keeps_one_session_on_the_sign_in_client_until_the_sign_in_is_forgotten(
+    server, tmp_path
+):
+    from nooa.mcp import MCPTool
+
+    tokens = tmp_path / "tokens.json"
+    await _sign_in(server, tokens)
+    client = _client(server, PastedSignIn(), tokens)
+    tool = MCPTool(client, "fake")
+    for n in range(3):
+        assert f"t{n}" in str(await tool._call_tool("echo", {"text": f"t{n}"}))
+    # One session served the three calls; before, each call opened and closed its own.
+    [session] = client._sessions
+    # An access token that expires under the kept session is refreshed, as it always was.
+    server.expire_all_tokens()
+    assert "after" in str(await tool._call_tool("echo", {"text": "after"}))
+    assert server.grants == ["authorization_code", "refresh_token"]
+    # Forgetting the sign-in ends the session under the tool, and the tool cannot reopen it.
+    await client.aclose()
+    assert not client._sessions and session.closing
+    with pytest.raises(RuntimeError, match="forgotten"):
+        await tool._call_tool("echo", {"text": "late"})
+    assert not client._sessions
+
+
 async def test_stored_tokens_are_used_without_a_new_sign_in(server, tmp_path):
     tokens = tmp_path / "tokens.json"
     await _sign_in(server, tokens)

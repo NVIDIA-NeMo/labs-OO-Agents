@@ -701,6 +701,8 @@ class _HeldSession:
         # The calls waiting for a reply, and how many there were when the transport failed.
         self.calls: set[asyncio.Future[Any]] = set()
         self.calls_at_failure = 0
+        # The callers waiting for the session to open.
+        self.waiters = 0
         self._stop = asyncio.Event()
         self.task = self.loop.create_task(self._own())
         _SESSION_OWNERS.add(self.task)
@@ -754,9 +756,15 @@ class _HeldSession:
         if self.loop.is_closed():
             return
         try:
-            self.loop.call_soon_threadsafe(self._stop.set)
+            self.loop.call_soon_threadsafe(self._stop_on_loop)
         except RuntimeError:  # the loop closed in between
             pass
+
+    def _stop_on_loop(self) -> None:
+        self._stop.set()
+        if not self.ready.done():
+            # Still opening, perhaps waiting for a person to sign in: the event is not read yet.
+            self.task.cancel()
 
     async def wait_closed(self, timeout: float | None = None) -> None:
         """Wait until the owner has left the session's contexts (on the owner's loop only)."""
@@ -1047,13 +1055,27 @@ class MCPTool:
         """Call the tool on the session this instance keeps open; replace a session that failed."""
         for attempt in (1, 2):
             held = self._hold_session()
+            held.waiters += 1
             try:
                 session = await asyncio.shield(held.ready)
             except asyncio.CancelledError:
-                raise  # This caller gave up; the opening goes on for the others.
+                if held.waiters == 1 and not held.ready.done():
+                    # Nobody else waits for this session: stop opening it. An opening may wait
+                    # for a person to sign in, and must end with the turn that asked for it.
+                    self._drop_session(held)
+                    await held.wait_closed(_OWNER_REPORT_SECONDS)
+                raise  # Otherwise the opening goes on for the other callers.
             except BaseException:
                 self._drop_session(held)
                 raise
+            finally:
+                held.waiters -= 1
+            if getattr(session, "closing", False) is True and attempt == 1:
+                # A client that owns its sessions (nooa-atom's sign-in client) closed this one,
+                # for example after its transport failed. Nothing was sent: use a new session.
+                self._drop_session(held)
+                await held.wait_closed(_OWNER_REPORT_SECONDS)
+                continue
             call = asyncio.ensure_future(session.call_tool(tool_name, clean_args))
             held.calls.add(call)
             try:
@@ -1075,7 +1097,8 @@ class MCPTool:
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
-                if not (_session_failed(exc) or held.task.done()):
+                ended = held.task.done() or getattr(session, "closing", False) is True
+                if not (_session_failed(exc) or ended):
                     raise  # an error around a healthy session, which keeps its state
                 self._drop_session(held)
                 if not _timed_out(exc):

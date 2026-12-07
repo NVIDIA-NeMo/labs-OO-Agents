@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -152,6 +153,32 @@ async def test_a_stdio_server_connects_and_its_tools_are_methods_on_the_agent(se
     assert await servers.disconnect(["probe"]) == ["probe"]
     assert servers.state("probe") == "available"
     assert not hasattr(servers.agent, "probe")
+
+
+async def test_a_stdio_server_is_one_process_for_all_its_calls_and_ends_at_disconnect(
+    servers, tmp_path
+):
+    journal = tmp_path / "journal.jsonl"
+    servers.register("probe", command=sys.executable, args=[str(PROBE), "--journal", str(journal)])
+    approve(servers, "probe")
+    assert await servers.connect(["probe"]) == ["probe"]
+    kept = servers.agent.probe  # a reference somebody holds on to
+    replies = [json.loads(await servers.agent.probe.probe(nonce=f"n-{n}")) for n in range(3)]
+    # Before, every call started the server again: three processes, and no state between calls.
+    assert len({reply["server_token"] for reply in replies}) == 1
+    pid = replies[0]["pid"]
+    assert await servers.disconnect(["probe"]) == ["probe"]
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        pytest.fail("the server process outlived the disconnect")
+    # A disconnected server stays disconnected, also for a reference that was kept.
+    with pytest.raises(RuntimeError, match="was disconnected"):
+        await kept.probe(nonce="late")
 
 
 def test_discovered_reads_the_config_file_again_only_after_it_changes(servers, monkeypatch):
