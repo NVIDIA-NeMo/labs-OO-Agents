@@ -1141,3 +1141,21 @@ def test_guard_is_a_full_instrumentation_hook_so_composed_dispatch_never_warns(t
         "before_code_execution",
         "after_code_execution",
     ]
+
+
+async def test_a_model_call_refused_for_a_closing_session_does_not_fail_the_episode(tmp_path):
+    # A cancelled background job, or a session closed at a time limit, can reach one more model
+    # call before its task stops. The guard refuses the call, so nothing is inferred outside the
+    # policy; the episode's verdict must stay with the sessions that kept to it.
+    parent = (
+        "job = self.jobs.launch(Subagent('work').run('task'), name='kid')\n"
+        "try:\n await job\nexcept BaseException:\n pass\n"
+    )
+    child = "self.session._session._closing = True\n"  # what cancelling the job does first
+    h, client = harness(tmp_path, [cell(parent), cell(child), cell(DONE)])
+    result = await solve(h)
+    assert result.report == "accepted"
+    receipt = h.benchmark_policy_receipt()
+    assert receipt["verdict"] == "pass" and receipt["violations"] == []
+    assert len(client.requests) == 3  # the closing child's next call was never sent
+    assert all(row["closed"] for row in receipt["sessions"])

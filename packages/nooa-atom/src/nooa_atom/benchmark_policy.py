@@ -323,8 +323,14 @@ class BenchmarkPolicyGuard(InstrumentationHooks):
             self.refuse("middleware_missing", session_id=sid)
         if self.identity(session) != entry["initial"]:
             self.refuse("identity_or_title_mutation", session_id=sid)
-        if require_ready and (not entry["ready"] or _session_id.get() != sid or session.closing):
+        if require_ready and (not entry["ready"] or _session_id.get() != sid):
             self.refuse("session_not_ready_in_loop_context", session_id=sid)
+        if require_ready and session.closing:
+            # A session that is being closed (a cancelled background job, a time limit) can
+            # reach one more model call before its task stops. The call is refused here, so no
+            # inference happens. That is the end of a session, not a breach of the policy: it
+            # must not fail an episode whose other sessions kept to it.
+            raise BenchmarkPolicyViolation("model call refused: the session is closing")
 
     def ready(self, session) -> None:
         self.check_session(session, require_ready=False)
