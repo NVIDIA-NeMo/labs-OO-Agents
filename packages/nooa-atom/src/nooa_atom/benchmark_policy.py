@@ -401,7 +401,7 @@ class BenchmarkPolicyGuard(InstrumentationHooks):
                 attempt_id=call_id,
             )
 
-    def check_model(self, invocation_id, output_model=None, *, count=True) -> None:
+    def check_model(self, invocation_id, output_model=None, *, count=True, closing=True) -> None:
         from nooa.runtime.actor import _current_call_var
 
         sid = _session_id.get()
@@ -423,27 +423,34 @@ class BenchmarkPolicyGuard(InstrumentationHooks):
                 invocation_id=invocation_id,
                 attempt_id=getattr(call, "id", None),
             )
-        self.refuse_closing(entry["session"])
         if self.failed:
             raise BenchmarkPolicyViolation("benchmark policy violation already latched")
+        row = None
         if invocation_id is not None:
             row = self.invocations.get(invocation_id)
             if row is None or row["session_id"] != sid:
                 self.refuse(
                     "model_invocation_uncovered", session_id=sid, invocation_id=invocation_id
                 )
-            if count:
-                row["model_attempts"] += 1
+        # Last: every check that can record a violation has run. ``check_dispatch`` has one
+        # more of its own and refuses a closing session itself.
+        if closing:
+            self.refuse_closing(entry["session"])
+        if row is not None and count:
+            row["model_attempts"] += 1
 
     def check_dispatch(self, invocation_id, request) -> None:
-        self.check_model(invocation_id, count=False)
+        self.check_model(invocation_id, count=False, closing=False)
         row = self.invocations[invocation_id]
-        row["http_dispatches"] += 1
         text = request.get("text")
         format_ = text.get("format") if isinstance(text, dict) else None
         forbidden = _SCHEMAS.get(format_.get("name")) if isinstance(format_, dict) else None
         if forbidden:
+            row["http_dispatches"] += 1
             self.refuse(forbidden, session_id=row["session_id"], invocation_id=invocation_id)
+        # A request refused for a closing session is not sent, so it is not counted.
+        self.refuse_closing(self.sessions[row["session_id"]]["session"])
+        row["http_dispatches"] += 1
 
     def bind_client(self, client) -> None:
         self._client = client

@@ -1161,21 +1161,39 @@ async def test_a_model_call_refused_for_a_closing_session_does_not_fail_the_epis
     assert all(row["closed"] for row in receipt["sessions"])
 
 
-async def test_a_forbidden_call_from_a_closing_session_is_still_a_violation(tmp_path):
-    # The refusal for a closing session must not hide what the policy forbids: a request for the
-    # reflection schema is recorded whether or not its session is closing.
+@pytest.mark.parametrize(
+    ("attempt", "code"),
+    [
+        # The forbidden schema as the Python output model.
+        ("guard.check_model(None, type('DoneReflectionPlan', (), {}))", "reflection"),
+        # The forbidden schema in the body of the request that is about to be sent.
+        (
+            "guard.check_dispatch(mine, {'text': {'format': {'name': 'DoneReflectionPlan'}}})",
+            "reflection",
+        ),
+        # A call attributed to an invocation the guard never saw.
+        ("guard.check_model('not-an-invocation')", "model_invocation_uncovered"),
+    ],
+    ids=["output-model", "request-body", "unknown-invocation"],
+)
+async def test_what_the_policy_forbids_is_recorded_for_a_closing_session_too(
+    tmp_path, attempt, code
+):
+    # The refusal for a closing session comes last: it must not hide a violation.
     parent = (
         "job = self.jobs.launch(Subagent('work').run('task'), name='kid')\n"
         "try:\n await job\nexcept BaseException:\n pass\n"
     )
     child = (
-        "self.session._session._closing = True\n"
-        "try:\n self.session._session._benchmark_guard.check_model("
-        "None, type('DoneReflectionPlan', (), {}))\nexcept RuntimeError:\n pass\n"
+        "session = self.session._session\n"
+        "guard = session._benchmark_guard\n"
+        "mine = next(i for i, row in guard.invocations.items() if row['session_id'] == session.id)\n"
+        "session._closing = True\n"
+        f"try:\n {attempt}\nexcept RuntimeError:\n pass\n"
     )
     h, client = harness(tmp_path, [cell(parent), cell(child), cell(DONE)])
     with pytest.raises(BenchmarkPolicyViolation):
         await solve(h)
     receipt = h.benchmark_policy_receipt()
     assert receipt["verdict"] == "fail"
-    assert [row["code"] for row in receipt["violations"]] == ["reflection"]
+    assert [row["code"] for row in receipt["violations"]] == [code]
