@@ -6,6 +6,14 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- MCP tools keep one session open. An `MCPTool` used to open a new session
+  for every tool call, so a server that keeps state per session (a browser's
+  page, a stdio process) lost it between two calls. It now keeps one session
+  from its first call until `await tool.aclose()`, replaces a session that
+  breaks on the next call, and closes it when the tool is dropped. Set
+  `keep_session = False` on a tool for a session per call. A client that
+  manages its own sessions sets `reuse_session = False`; Atom's OAuth client
+  does, so its behaviour is unchanged.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default

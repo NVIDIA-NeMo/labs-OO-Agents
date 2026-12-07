@@ -15,6 +15,7 @@ import copy
 import json
 import time
 import types
+import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -669,11 +670,97 @@ def _prepare_server_config(config: dict[str, Any]) -> dict[str, Any]:
     return copy.deepcopy(config)
 
 
+_SESSION_OWNERS: set[asyncio.Task[None]] = set()
+
+
+class _HeldSession:
+    """One MCP session kept open for a tool's calls.
+
+    The transport and session contexts of the MCP SDK must be entered and left by the same
+    task. One owner task enters them, hands the session out, and leaves them when asked to
+    stop. A caller that is cancelled while the session opens therefore does not cancel the
+    opening for the other callers.
+    """
+
+    def __init__(self, client: Any) -> None:
+        self.client = client
+        self.loop = asyncio.get_running_loop()
+        self.ready: asyncio.Future[Any] = self.loop.create_future()
+        # An opening nobody waited for must not log "exception was never retrieved".
+        self.ready.add_done_callback(lambda done: done.cancelled() or done.exception())
+        self._stop = asyncio.Event()
+        self.task = self.loop.create_task(self._own())
+        # The loop keeps only weak references to tasks; an owner must outlive its tool until it stops.
+        _SESSION_OWNERS.add(self.task)
+        self.task.add_done_callback(_SESSION_OWNERS.discard)
+
+    async def _own(self) -> None:
+        try:
+            async with self.client.connect_to_server() as session:
+                self.ready.set_result(session)
+                await self._stop.wait()
+        except BaseException as exc:
+            if not self.ready.done():
+                # Callers wait on ``ready`` behind a shield: give them an error, not a cancellation.
+                self.ready.set_exception(
+                    ConnectionError("the MCP session was closed while it opened")
+                    if isinstance(exc, asyncio.CancelledError)
+                    else exc
+                )
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            # A session that broke after it opened: the next call sees a finished owner and
+            # opens a new one. The call that was in flight reports its own error.
+
+    @property
+    def usable(self) -> bool:
+        """Whether a call on the running loop can use this session."""
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return running is self.loop and not self.task.done() and not self._stop.is_set()
+
+    def stop(self) -> None:
+        """Ask the owner to close the session; safe from any thread, and after the loop closed."""
+        if self.loop.is_closed():
+            return
+        try:
+            self.loop.call_soon_threadsafe(self._stop.set)
+        except RuntimeError:  # the loop closed in between
+            pass
+
+    async def aclose(self) -> None:
+        """Close the session and wait until its contexts have been left."""
+        self.stop()
+        if self.loop is asyncio.get_running_loop() and asyncio.current_task() is not self.task:
+            await asyncio.shield(asyncio.gather(self.task, return_exceptions=True))
+
+
+def _mcp_request_error(exc: BaseException) -> bool:
+    """Whether ``exc`` is the server's JSON-RPC answer to one request, which leaves the session usable."""
+    from mcp.shared import exceptions
+
+    answered = tuple(
+        kind
+        for kind in (getattr(exceptions, "McpError", None), getattr(exceptions, "MCPError", None))
+        if kind is not None
+    )
+    return isinstance(exc, answered)
+
+
 class MCPTool:
     """Abstract base class for per-server MCP tool instances.
 
     Each instance manages its own MCP connection (1-1 mapping between tool and client).
     Subclasses or dynamically generated classes add one method per MCP tool.
+
+    The instance keeps one session open from its first tool call until ``aclose()``, so a
+    server that keeps state per session (a browser's page, a shell's working directory, a
+    stdio process) sees one session, not a new one for every call. A session that breaks is
+    replaced on the next call. Set ``keep_session = False`` on a subclass or an instance to
+    open a session for each call instead. A client that manages the lifetime of its own
+    sessions says so with ``reuse_session = False``.
 
     Example Usage:
     >>> # Custom child class
@@ -681,6 +768,9 @@ class MCPTool:
     >>>     async def definition(self, filepath: str, line: int) -> Any:
     >>>         return await self._call_tool("definition", {"filepath": filepath, "line": line})
     """
+
+    # One session for the instance's calls; False opens a session per call.
+    keep_session: bool = True
 
     def __init__(
         self,
@@ -701,6 +791,7 @@ class MCPTool:
         self._client = client
         self._server_name = server_name
         self._refresh_ctx = refresh_ctx or {}
+        self._held: _HeldSession | None = None
 
     async def _call_tool(
         self,
@@ -775,8 +866,22 @@ class MCPTool:
 
     async def _invoke(self, tool_name: str, clean_args: dict[str, Any]) -> Any:
         """Single tool-call attempt against the current client/session."""
-        async with self._client.connect_to_server() as session:
-            result = await session.call_tool(tool_name, clean_args)
+        if not (self.keep_session and getattr(self._client, "reuse_session", True)):
+            async with self._client.connect_to_server() as session:
+                result = await session.call_tool(tool_name, clean_args)
+        else:
+            held = self._hold_session()
+            try:
+                session = await asyncio.shield(held.ready)
+                result = await session.call_tool(tool_name, clean_args)
+            except asyncio.CancelledError:
+                raise  # This caller gave up; the session serves the other callers.
+            except BaseException as exc:
+                if not _mcp_request_error(exc):
+                    # The transport or the session failed. Do not reuse it: the next call
+                    # opens a new session.
+                    self._drop_session(held)
+                raise
 
         structured = getattr(result, "structuredContent", None)
         if getattr(result, "isError", None) is True:
@@ -810,6 +915,29 @@ class MCPTool:
             return result.content
 
         return result
+
+    def _hold_session(self) -> _HeldSession:
+        """The session this instance keeps open, opened on first use and after a failure."""
+        held = getattr(self, "_held", None)
+        if held is not None and held.client is self._client and held.usable:
+            return held
+        if held is not None:
+            held.stop()  # a replaced client, a broken session, or another event loop
+        held = self._held = _HeldSession(self._client)
+        # A tool that is dropped without aclose() must not keep its server session open.
+        weakref.finalize(self, held.stop)
+        return held
+
+    def _drop_session(self, held: _HeldSession) -> None:
+        held.stop()
+        if getattr(self, "_held", None) is held:
+            self._held = None
+
+    async def aclose(self) -> None:
+        """Close the session this instance keeps open. A later call opens a new one."""
+        held, self._held = getattr(self, "_held", None), None
+        if held is not None:
+            await held.aclose()
 
     async def _refresh_access_token(self) -> bool:
         """Refresh the OAuth access token and rebuild the client. Returns True on success.

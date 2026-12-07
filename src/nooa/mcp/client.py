@@ -41,6 +41,10 @@ class MCPBaseClient(ABC):
         tool_call_timeout: Timeout for tool calls
     """
 
+    # Whether an MCPTool may keep one session from ``connect_to_server`` open for all its calls.
+    # A client that owns the lifetime of its sessions sets this to False and gets one per call.
+    reuse_session: bool = True
+
     def __init__(
         self,
         tool_call_timeout: timedelta = timedelta(seconds=60),

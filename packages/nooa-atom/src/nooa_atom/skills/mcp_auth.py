@@ -1133,6 +1133,10 @@ class _SessionConnection:
 class AuthorizedHTTPClient(MCPBaseClient):
     """A streamable-HTTP or SSE MCP client whose requests carry the provider's tokens."""
 
+    # This client owns its sessions: it stops and drains every one when the sign-in is
+    # forgotten, and a caller must not hold one open across that. Tools get a session per call.
+    reuse_session = False
+
     def __init__(
         self,
         url: str,
