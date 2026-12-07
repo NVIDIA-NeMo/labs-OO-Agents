@@ -56,7 +56,7 @@ from mcp.types import ErrorData
 from pydantic import AnyHttpUrl
 
 from nooa._platform import require_posix
-from nooa.mcp import MCPBaseClient
+from nooa.mcp import MCPBaseClient, RefusedToolCalls
 from nooa.paths import get_user_dir
 
 try:  # mcp < 2 spells it McpError and constructs it from ErrorData
@@ -1156,9 +1156,21 @@ class AuthorizedHTTPClient(MCPBaseClient):
         """Disable this provider and cancel/drain sessions before forgetting its cache."""
         self._closed = True
         self._signin.cancel()
-        connections = list(self._sessions)
-        for connection in connections:
-            connection.stop()
+        here = asyncio.get_running_loop()
+        connections = []
+        for connection in list(self._sessions):
+            loop = connection.task.get_loop()
+            if loop is here:
+                connection.stop()
+                connections.append(connection)
+            elif not loop.is_closed():
+                # A session another event loop holds: ask that loop to stop it. Its task cannot
+                # be awaited from here. Known limit: with two loops, calls on the other loop can
+                # still stall, because the OAuth provider's anyio lock is shared across loops.
+                try:
+                    loop.call_soon_threadsafe(connection.stop)
+                except RuntimeError:  # the loop closed in between
+                    pass
         current = asyncio.current_task()
         await asyncio.gather(
             *(
@@ -1228,10 +1240,13 @@ class AuthorizedHTTPClient(MCPBaseClient):
                 await session.initialize()
                 yield session
             return
+        # Lets a tool tell a call the server refused (HTTP 404, session unknown) from one it ran.
+        refused = RefusedToolCalls()
         http_client = httpx.AsyncClient(
             headers=self._headers or None,
             timeout=httpx.Timeout(seconds, connect=_CONNECT_TIMEOUT_SECONDS),
             auth=self._provider,
+            event_hooks={"response": [refused.note]},
         )
         async with (
             http_client,
@@ -1239,4 +1254,5 @@ class AuthorizedHTTPClient(MCPBaseClient):
             _AuthorizedSession(streams[0], streams[1], self._signin, seconds) as session,
         ):
             await session.initialize()
+            session.nooa_take_refused_call = refused.take  # type: ignore[attr-defined]
             yield session
