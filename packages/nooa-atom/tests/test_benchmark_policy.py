@@ -1258,11 +1258,10 @@ async def test_records_are_kept_when_a_refusal_was_handled_but_no_result_came(tm
         shutil.rmtree(owned, ignore_errors=True)
 
 
-async def test_records_are_kept_when_the_receipt_is_lost_after_a_handled_refusal(
-    tmp_path, monkeypatch
-):
-    # The rollout returned a TaskResult after a handled refusal, but its final receipt cannot be
-    # read back. The rollout is rejected, so its records must still be there.
+async def test_records_are_kept_when_a_rollout_with_a_handled_refusal_succeeds(tmp_path):
+    # The refusal is not in the receipt, so the session records are the only account of it.
+    # They stay even when the rollout returns its result: whoever accepts the rollout later
+    # (the Gym worker) may still reject it.
     parent = (
         "job = self.jobs.launch(Subagent('work').run('task'), name='kid')\n"
         "try:\n await job\nexcept BaseException:\n pass\n"
@@ -1279,14 +1278,8 @@ async def test_records_are_kept_when_the_receipt_is_lost_after_a_handled_refusal
         experimental_reflection_min_seconds=0,
     )
     owned = h._owned_root
-
-    def lost():
-        raise FileNotFoundError("the receipt was not written")
-
-    monkeypatch.setattr(h.benchmark_guard, "final_receipt", lost)
     try:
-        with pytest.raises(FileNotFoundError):
-            await solve(h)
+        assert (await solve(h)).report == "accepted"
         assert h.benchmark_guard.closing_refusals > 0 and owned.exists()
     finally:
         import shutil
