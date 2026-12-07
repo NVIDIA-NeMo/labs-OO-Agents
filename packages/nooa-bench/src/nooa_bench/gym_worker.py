@@ -17,6 +17,10 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
 * ``tools`` and ``tool_access``: Gym function-tool schemas and the HTTP grant for them.
   ``tool_binding`` names a ``module:callable(agent, tools)`` that replaces the default
   translation (:func:`nooa_bench.gym.bind_gym_tools`).
+* ``mcp_servers``: the MCP servers Gym grants the rollout, ``name -> {url, transport, headers,
+  required}``. An agent whose constructor names ``mcp_servers`` receives them and connects them
+  its own way (Atom: ``self.<server>``). Any other agent gets each connected server as
+  ``agent.<server>`` and, for a tool-calling loop, its tools as ``<server>__<tool>``.
 * ``artifacts_dir`` with ``atif`` / ``trace_jsonl`` flags: NOOA's own trajectory export and
   OTLP span files are written there for Gym to collect after the episode. ``otlp_endpoint``
   additionally ships the same spans live to a collector (NOOA's native OTLP tracing).
@@ -49,7 +53,14 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from nooa_bench.gym import GymEpisode, bind_gym_tools, resource_tools, run_gym_episode
+from nooa_bench.gym import (
+    GymEpisode,
+    bind_gym_tools,
+    bind_mcp_servers,
+    connect_mcp_servers,
+    resource_tools,
+    run_gym_episode,
+)
 
 
 def _kill_process_group(process: asyncio.subprocess.Process) -> None:
@@ -292,10 +303,22 @@ async def run_payload(
             cookies=resource_cookies,
         )
     supplied = payload.get("agent_kwargs") or {}
+    # MCP servers granted to the rollout, known to the agent by the server's own name.
+    mcp_grants = payload.get("mcp_servers") or {}
+    mcp_servers: dict[str, Any] = {}
+    if mcp_grants:
+        if "mcp_servers" in supplied:
+            raise ValueError("mcp_servers is given by Gym's grants, not by agent_kwargs")
+        if "mcp_servers" in inspect.signature(agent_cls).parameters:
+            supplied = {**supplied, "mcp_servers": mcp_grants}  # the agent's own way
+        else:
+            mcp_servers = await connect_mcp_servers(mcp_grants)
     policy_required = (
         getattr(agent_cls, "benchmark_policy_required", False) is True
         or "benchmark_policy" in supplied
     )
+    if policy_required and mcp_servers:
+        raise ValueError("this benchmark-policy harness does not take MCP servers")
     if policy_required and payload.get("tool_binding") is not None:
         raise ValueError("a benchmark-policy harness requires tool_binding=null")
     if policy_required and payload.get("tools"):
@@ -362,12 +385,17 @@ async def run_payload(
             lambda: write(render[0]("timeout_exceeded")) if render else None, run.cancel
         )
 
+    def build(llm: Any) -> Any:
+        agent = agent_cls(llm=llm, **kwargs)
+        bind_mcp_servers(agent, mcp_servers)
+        return agent
+
     loop = asyncio.get_running_loop()
     if handle_sigterm:
         loop.add_signal_handler(signal.SIGTERM, on_sigterm)
     try:
         episode = await run_gym_episode(
-            lambda llm: agent_cls(llm=llm, **kwargs),
+            build,
             lambda agent: getattr(agent, turn_method)(payload["task"]),
             model_url=payload["model_url"],
             model_name=payload.get("model_name", "gym-policy"),

@@ -30,6 +30,8 @@ from nooa_bench.gym import (
     _RecordingClient,
     _terminal,
     bind_gym_tools,
+    bind_mcp_servers,
+    connect_mcp_servers,
     gym_tools_skill,
     resource_tools,
     run_gym_episode,
@@ -1552,3 +1554,156 @@ def test_the_terminal_response_belongs_to_the_agent_that_started_last():
     assert terminal == "r2" and conversation[0]["content"] == "phase two"
     # A boundary after every call changes nothing.
     assert _terminal([first, second], since=99.0)[2] == "r1"
+
+
+# --- MCP servers granted to a rollout -----------------------------------------------------------
+
+_NAMED_MCP_SERVER = """
+import sys
+
+from mcp.server.fastmcp import FastMCP
+
+app = FastMCP(sys.argv[2], host="127.0.0.1", port=int(sys.argv[1]), log_level="WARNING")
+
+
+@app.tool()
+def lookup(key: str) -> str:
+    # The same tool name on every server: the server's name tells them apart.
+    return f"{sys.argv[2]} has {key}"
+
+
+app.run(transport="streamable-http")
+"""
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@pytest.fixture
+def mcp_urls(tmp_path, monkeypatch):
+    """Two real MCP servers, ``docs`` and ``issue-tracker``, each offering ``lookup``."""
+    import subprocess
+    import time
+
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    script = tmp_path / "named_mcp_server.py"
+    script.write_text(_NAMED_MCP_SERVER, encoding="utf-8")
+    processes, urls = [], {}
+    for name in ("docs", "issue-tracker"):
+        port = _free_port()
+        processes.append(subprocess.Popen([sys.executable, str(script), str(port), name]))
+        urls[name] = f"http://127.0.0.1:{port}/mcp"
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                break
+            except OSError:
+                assert time.monotonic() < deadline, "the MCP test server did not start"
+                time.sleep(0.05)
+    yield urls
+    for process in processes:
+        process.kill()
+        process.wait()
+
+
+def _shell_agent(llm=None) -> ShellAgent:
+    return ShellAgent(
+        llm=llm or FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x")
+    )
+
+
+def _text(reply) -> str:
+    return reply.get("result", reply) if isinstance(reply, dict) else reply
+
+
+async def test_granted_mcp_servers_are_known_by_their_own_names(mcp_urls):
+    servers = await connect_mcp_servers({name: {"url": url} for name, url in mcp_urls.items()})
+    assert sorted(servers) == ["docs", "issue_tracker"]  # '-' cannot be in an attribute name
+    agent = _shell_agent()
+    bind_mcp_servers(agent, servers)
+    assert _text(await agent.docs.lookup(key="k")) == "docs has k"
+    assert _text(await agent.issue_tracker.lookup(key="k")) == "issue-tracker has k"
+    # A tool-calling loop gets the same tools as functions; the server's name keeps them apart.
+    assert [tool.name for tool in agent.extra_tools] == ["docs__lookup", "issue_tracker__lookup"]
+
+
+async def test_a_tool_loop_calls_a_granted_mcp_tool(mcp_urls):
+    llm = FakeLLMClient([_tool_turn("docs__lookup", key="spec"), LLMResponse(content="done")])
+    agent = _shell_agent(llm)
+    bind_mcp_servers(agent, await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}}))
+    assert await agent.solve("task") == "done"
+    [event] = list(agent.events.query(type="ToolCallEvent"))
+    assert "docs has spec" in str(event.result.content)
+
+
+async def test_mcp_server_names_that_collide_are_refused(mcp_urls):
+    url = mcp_urls["docs"]
+    with pytest.raises(ValueError, match="would both be self.a_b"):
+        await connect_mcp_servers({"a-b": {"url": url}, "a_b": {"url": url}})
+    with pytest.raises(ValueError, match="invalid MCP server name"):
+        await connect_mcp_servers({"1docs": {"url": url}})
+    with pytest.raises(ValueError, match="Python keyword"):
+        await connect_mcp_servers({"class": {"url": url}})
+    # The agent's own members are not shadowed either.
+    servers = await connect_mcp_servers({"shell": {"url": url}})
+    with pytest.raises(ValueError, match="the agent already defines it"):
+        bind_mcp_servers(_shell_agent(), servers)
+
+
+async def test_an_mcp_server_that_does_not_connect_fails_only_when_required():
+    dead = f"http://127.0.0.1:{_free_port()}/mcp?token=secret"
+    assert await connect_mcp_servers({"gone": {"url": dead, "required": False}}) == {}
+    with pytest.raises(RuntimeError, match="required MCP server 'gone'") as raised:
+        await connect_mcp_servers({"gone": {"url": dead}})
+    assert "secret" not in str(raised.value)  # the URL may carry a credential
+
+
+class GrantReporter(ShellAgent):
+    """Probe: an agent with its own way to take MCP servers is handed the grants, unconnected."""
+
+    def __init__(self, llm, run_command, *, mcp_servers=None, **kwargs):
+        super().__init__(llm, run_command, **kwargs)
+        self.granted = mcp_servers
+
+    async def report(self, task: str) -> str:
+        await self.solve(task)
+        return json.dumps(self.granted)
+
+
+class ServerReporter(ShellAgent):
+    """Probe: answers with what the worker bound for an agent that takes no ``mcp_servers``."""
+
+    async def report(self, task: str) -> str:
+        await self.solve(task)
+        return _text(await self.docs.lookup(key="worker"))
+
+
+async def test_worker_hands_mcp_grants_to_an_agent_that_takes_them(tmp_path):
+    grants = {"docs": {"url": "http://127.0.0.1:1/mcp", "required": True}}
+    episode, _ = await _completed_worker(
+        tmp_path, "test_gym:GrantReporter", turn_method="report", mcp_servers=grants
+    )
+    assert json.loads(episode.return_value) == grants
+
+
+async def test_worker_connects_mcp_grants_for_an_agent_that_does_not(tmp_path, mcp_urls):
+    episode, log = await _completed_worker(
+        tmp_path,
+        "test_gym:ServerReporter",
+        turn_method="report",
+        mcp_servers={"docs": {"url": mcp_urls["docs"]}},
+    )
+    assert episode.return_value == "docs has worker"
+    assert {t["name"] for t in log[0]["body"]["tools"]} == {"shell", "docs__lookup"}

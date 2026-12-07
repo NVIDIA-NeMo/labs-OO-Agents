@@ -25,9 +25,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import keyword
+import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -62,6 +64,8 @@ __all__ = [
     "ToolBinder",
     "ToolLoopStrategy",
     "bind_gym_tools",
+    "bind_mcp_servers",
+    "connect_mcp_servers",
     "gym_tools_skill",
     "resource_tools",
     "run_gym_episode",
@@ -527,6 +531,90 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -
     extra = getattr(agent, "extra_tools", None)
     if isinstance(extra, list):
         extra.extend(tools)
+
+
+logger = logging.getLogger(__name__)
+
+_MCP_SERVER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+
+
+async def connect_mcp_servers(
+    grants: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Connect the MCP servers Gym grants a rollout; return attribute name -> NOOA MCP tool.
+
+    ``grants`` maps a server's name to ``{"url": ..., "transport": ..., "headers": ...,
+    "required": ...}``. A server is known to the agent by its own name (``-`` becomes ``_``),
+    never by a name NOOA invents: a task's instructions refer to its servers by name. Two
+    servers that would share an attribute are refused. A required server that does not
+    connect raises; an optional one is left out with a warning.
+
+    For agents that have no way of their own to take MCP servers. An agent whose constructor
+    names ``mcp_servers`` (Atom's harness) is handed the grants instead; see the worker.
+    """
+    from nooa.mcp import MCPManager
+
+    connected: dict[str, Any] = {}
+    owners: dict[str, str] = {}
+    for name, grant in grants.items():
+        if not isinstance(name, str) or not _MCP_SERVER_NAME.fullmatch(name):
+            raise ValueError(f"invalid MCP server name {name!r}: use letters, digits, '_' or '-'")
+        attr = name.replace("-", "_")
+        if keyword.iskeyword(attr):
+            raise ValueError(f"invalid MCP server name {name!r}: it is a Python keyword")
+        if attr in owners:
+            raise ValueError(f"MCP servers {owners[attr]!r} and {name!r} would both be self.{attr}")
+        owners[attr] = name
+        url = grant.get("url")
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            raise ValueError(f"MCP server {name!r}: 'url' must be an http(s) URL")
+        try:
+            connected[attr] = await MCPManager.create_url_server(
+                name,
+                url,
+                headers=dict(grant.get("headers") or {}),
+                transport=grant.get("transport", "streamable-http"),
+            )
+        except Exception as error:
+            # The message may quote the URL or a header: name the server and the error type only.
+            reason = type(error).__name__
+            if grant.get("required", True):
+                raise RuntimeError(
+                    f"required MCP server {name!r} granted to this rollout did not connect: {reason}"
+                ) from None
+            logger.warning(
+                "Optional MCP server %r granted to this rollout did not connect: %s; continuing",
+                name,
+                reason,
+            )
+    return connected
+
+
+def bind_mcp_servers(agent: Any, servers: Mapping[str, Any]) -> None:
+    """Put connected MCP servers on ``agent`` as ``agent.<server>``, one method per tool.
+
+    An agent that keeps a list of function tools for a tool-calling loop (``extra_tools``) also
+    gets every tool as ``<server>__<tool>``, so two servers may offer tools of the same name.
+    A name the agent already uses is refused, not shadowed.
+    """
+    extra = getattr(agent, "extra_tools", None)
+    taken = {tool.name for tool in extra} if isinstance(extra, list) else set()
+    for attr, server in servers.items():
+        if hasattr(agent, attr):
+            raise ValueError(
+                f"cannot bind MCP server {attr!r} as agent.{attr}: the agent already defines it"
+            )
+        setattr(agent, attr, server)
+        if not isinstance(extra, list):
+            continue
+        for method in sorted(getattr(type(server), "_tool_method_names", ())):
+            call = getattr(server, method)
+            name = f"{attr}__{method}"
+            if name in taken:
+                raise ValueError(f"cannot bind MCP tool {name!r}: a tool of that name exists")
+            taken.add(name)
+            description = (call.__doc__ or method).strip()
+            extra.append(Tool(name=name, description=description, callable=call))
 
 
 class ToolLoopStrategy(GenerationStrategy):

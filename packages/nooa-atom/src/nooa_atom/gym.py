@@ -652,8 +652,12 @@ class AtomPhases:
         between_phases_tool: str | None = None,
         workdir: str | Path | None = None,
         sessions_dir: str | Path | None = None,
+        mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
         **atom_kwargs: Any,
     ) -> None:
+        if mcp_servers:
+            # Named here so the Gym worker hands the grants over; every session connects them.
+            atom_kwargs["mcp_servers"] = mcp_servers
         guarded = [key for key in atom_kwargs if key.startswith("benchmark_")]
         if guarded:
             raise ValueError(
