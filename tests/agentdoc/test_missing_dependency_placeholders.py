@@ -194,3 +194,54 @@ def test_class_page_renders_when_placeholder_also_hides_its_class():
     assert "area" in out
     assert "<unavailable: ImportError: No module named 'networkx'>" in out
     assert "<unavailable: ImportError: No module named 'shapely'>" in out
+
+
+def test_placeholder_shadowing_a_base_method_keeps_the_page_working():
+    class Base:
+        """A base class."""
+
+        def Image(self) -> None:
+            """Open an image."""
+
+    class Child(Base):
+        """Hides Base.Image behind a missing dependency."""
+
+        Image = _MissingEverything(ModuleNotFoundError("No module named 'PIL'"))
+
+        def size(self) -> int:
+            """Size."""
+            return 0
+
+    out = doc(Child)
+
+    assert "size" in out
+    assert "Open an image." not in out
+    assert "<unavailable: ModuleNotFoundError: No module named 'PIL'>" in out
+
+
+async def test_error_preview_limits_come_from_the_config_in_force():
+    from nooa import Agent
+    from nooa.config import TruncationConfig
+    from nooa.unifiedllm import FakeLLMClient
+
+    message = "start-" + "x" * 500 + "-the-end"
+    module = types.ModuleType("fake_long", "A module.")
+    module.Image = _MissingDependency(ModuleNotFoundError(message))
+
+    class Probe(
+        Agent,
+        llm=FakeLLMClient.with_tool_call("execute_python", {"code": "return_result(1)"}),
+        truncation=TruncationConfig(doc_unavailable_head_chars=6, doc_unavailable_tail_chars=8),
+    ):
+        async def page(self) -> str:
+            return doc(module)
+
+    agent = Probe()
+    try:
+        out = await agent.page()
+    finally:
+        await agent.aclose()
+
+    assert "start-" in out
+    assert "-the-end" in out
+    assert "x" * 50 not in out

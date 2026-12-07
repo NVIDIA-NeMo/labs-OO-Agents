@@ -287,9 +287,18 @@ def _unavailable(exc: BaseException) -> str:
         return f"<unavailable: {kind}>"
     # The whole message (it may say how to install the dependency), bounded by
     # the shared snapshot cut, on one line so the member stays one entry.
+    from nooa.config import effective  # noqa: PLC0415
+    from nooa.config.truncation_config import TruncationConfig  # noqa: PLC0415
     from nooa.snapshot import cut, render_output  # noqa: PLC0415
 
-    message = " ".join(render_output(cut(text, head=300, tail=100)).split())
+    limits = effective(TruncationConfig)
+    message = " ".join(
+        render_output(
+            cut(
+                text, head=limits.doc_unavailable_head_chars, tail=limits.doc_unavailable_tail_chars
+            )
+        ).split()
+    )
     return f"<unavailable: {kind}: {message}>"
 
 
@@ -1632,6 +1641,9 @@ def _extract_methods(obj: type) -> list[CallableInfo]:
                 if not inspect.isfunction(value) and not inspect.ismethod(value):
                     continue
             except Exception:  # noqa: BLE001 - a missing-dependency placeholder; the field pass shows it
+                # Record the name so a base-class method of the same name stays
+                # hidden: looking it up on obj would return the placeholder.
+                seen_names.add(name)
                 continue
 
             explicitly_shown = (
