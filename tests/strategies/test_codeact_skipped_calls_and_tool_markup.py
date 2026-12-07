@@ -196,6 +196,38 @@ async def test_postcondition_crash_records_failure_and_skipped_calls(
         await agent.aclose()
 
 
+async def test_postcondition_failure_updates_archived_call_by_tag():
+    call_tag = None
+
+    def collapse_then_fail(agent, result, call):
+        nonlocal call_tag
+        manager = agent.event_manager
+        tags = manager.keys()
+        call_tag = next(tag for tag in tags if isinstance(manager.get(tag), ToolCallEvent))
+        manager.collapse(tags[0], tags[-1])
+        raise TypeError("broken postcondition")
+
+    agent, _ = _agent(
+        [_cells("execute_python", "return_result('done')", "self.bump()")],
+        CodeActStrategy,
+        postconditions=[collapse_then_fail],
+    )
+    try:
+        with pytest.raises(RuntimeError, match="postcondition"):
+            await agent.answer()
+        manager = agent.event_manager
+        assert call_tag is not None and call_tag not in manager.keys()
+        archived = manager.get(call_tag)
+        assert isinstance(archived, ToolCallEvent)
+        assert archived.result is not None
+        assert archived.result.result_status == ResultStatus.ERROR
+        assert archived.result.content == "status: accepted"
+        skipped = _results(agent)["c1"].result
+        assert skipped is not None and skipped.content == _FAILED.format(tool="execute_python")
+    finally:
+        await agent.aclose()
+
+
 async def test_recording_failure_preserves_original_postcondition_error(monkeypatch, caplog):
     def broken_postcondition(agent, result, call):
         raise TypeError("broken postcondition")

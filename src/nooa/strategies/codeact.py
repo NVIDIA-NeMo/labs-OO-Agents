@@ -1729,7 +1729,6 @@ Standard Python builtins and agent instance (`self`) are available."""
         # and would cascade into confusing errors. The calls after it still
         # get a "Not executed" result (see _skip_remaining_tool_calls).
         for index, tool_call in enumerate(tool_calls):
-            first_new = len(runtime.event_manager.keys())
             try:
                 result = await self._process_guarded_tool_call(
                     tool_call, runtime, builtins, session, call, return_type, llm_response_id
@@ -1742,11 +1741,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                     _ToolCallsResult(), tool_calls, index, runtime, llm_response_id
                 )
                 raise
-            except Exception as exc:
+            except Exception:
                 # Infrastructure errors must still propagate, but leave a
                 # complete account of this response before doing so.
                 try:
-                    self._record_tool_call_failure(runtime, tool_call, first_new, exc)
                     self._skip_remaining_tool_calls(
                         _ToolCallsResult(), tool_calls, index, runtime, llm_response_id
                     )
@@ -1762,29 +1760,23 @@ Standard Python builtins and agent instance (`self`) are available."""
         return _ToolCallsResult()
 
     @staticmethod
-    def _record_tool_call_failure(
-        runtime: RuntimeServices, tool_call: Any, first_new: int, exc: Exception
-    ) -> None:
+    def _record_tool_call_failure(runtime: RuntimeServices, tag: str, exc: Exception) -> None:
         """Record an escaping error without rewriting a visible cell receipt."""
         manager = runtime.event_manager
+        event = manager.get(tag)
+        assert isinstance(event, ToolCallEvent)
         content = f"Tool call failed: {type(exc).__name__}: {exc}"
-        # Providers can reuse call ids; only inspect events from this call.
-        for tag in manager.keys()[first_new:]:
-            event = manager.get(tag)
-            if not isinstance(event, ToolCallEvent) or event.tool_call_id != tool_call.id:
-                continue
-            receipt = event.result
-            manager.update(
-                tag,
-                result=ToolResult(
-                    tool_call_id=tool_call.id,
-                    content=receipt.content if receipt is not None else content,
-                    result_status=ResultStatus.ERROR,
-                ),
-            )
-            if receipt is not None:
-                manager.add(Error(content=content))
-            return
+        receipt = event.result
+        manager.update(
+            tag,
+            result=ToolResult(
+                tool_call_id=event.tool_call_id,
+                content=receipt.content if receipt is not None else content,
+                result_status=ResultStatus.ERROR,
+            ),
+        )
+        if receipt is not None:
+            manager.add(Error(content=content))
 
     async def _process_guarded_tool_call(
         self,
@@ -2070,6 +2062,30 @@ Standard Python builtins and agent instance (`self`) are available."""
             )
         )
 
+        try:
+            return await self._execute_recorded_tool_call(
+                tool_call, args, runtime, builtins, session, call, return_type, tool_call_event_id
+            )
+        except GenerationError:
+            raise  # The exhausted call already recorded its result.
+        except Exception as exc:
+            try:
+                self._record_tool_call_failure(runtime, tool_call_event_id, exc)
+            except Exception:
+                logger.exception("Failed to record tool-call failure")
+            raise
+
+    async def _execute_recorded_tool_call(
+        self,
+        tool_call: Any,
+        args: dict[str, Any],
+        runtime: RuntimeServices,
+        builtins: dict[str, Any],
+        session: CodeActSession,
+        call: "CurrentCall",
+        return_type: Any,
+        tool_call_event_id: str,
+    ) -> _ToolCallsResult | None:
         # A provider return_result call without such a tool: the builtin's arguments.
         alias = (
             self._return_result_alias(args, return_type)
