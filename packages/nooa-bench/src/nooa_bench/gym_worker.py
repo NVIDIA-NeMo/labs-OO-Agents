@@ -20,7 +20,7 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
 * ``mcp_servers``: the MCP servers Gym grants the rollout, ``name -> {url, transport, headers,
   required}``. An agent whose constructor names ``mcp_servers`` receives them and connects them
   its own way (Atom: ``self.<server>``). Any other agent gets each connected server as
-  ``agent.<server>`` and, for a tool-calling loop, its tools as ``<server>__<tool>``.
+  ``agent.<server>`` and, for a tool-calling loop, its tools as ``mcp__<server>__<tool>``.
 * ``artifacts_dir`` with ``atif`` / ``trace_jsonl`` flags: NOOA's own trajectory export and
   OTLP span files are written there for Gym to collect after the episode. ``otlp_endpoint``
   additionally ships the same spans live to a collector (NOOA's native OTLP tracing).

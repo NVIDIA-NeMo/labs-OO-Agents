@@ -1636,11 +1636,14 @@ async def test_granted_mcp_servers_are_known_by_their_own_names(mcp_urls):
     assert _text(await agent.docs.lookup(key="k")) == "docs has k"
     assert _text(await agent.issue_tracker.lookup(key="k")) == "issue-tracker has k"
     # A tool-calling loop gets the same tools as functions; the server's name keeps them apart.
-    assert [tool.name for tool in agent.extra_tools] == ["docs__lookup", "issue_tracker__lookup"]
+    assert [tool.name for tool in agent.extra_tools] == [
+        "mcp__docs__lookup",
+        "mcp__issue_tracker__lookup",
+    ]
 
 
 async def test_a_tool_loop_calls_a_granted_mcp_tool(mcp_urls):
-    llm = FakeLLMClient([_tool_turn("docs__lookup", key="spec"), LLMResponse(content="done")])
+    llm = FakeLLMClient([_tool_turn("mcp__docs__lookup", key="spec"), LLMResponse(content="done")])
     agent = _shell_agent(llm)
     bind_mcp_servers(agent, await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}}))
     assert await agent.solve("task") == "done"
@@ -1656,6 +1659,11 @@ async def test_mcp_server_names_that_collide_are_refused(mcp_urls):
         await connect_mcp_servers({"1docs": {"url": url}})
     with pytest.raises(ValueError, match="Python keyword"):
         await connect_mcp_servers({"class": {"url": url}})
+    with pytest.raises(ValueError, match="must not contain '__'"):
+        await connect_mcp_servers({"a__b": {"url": url}})
+    long = await connect_mcp_servers({"s" * 60: {"url": url}})
+    with pytest.raises(ValueError, match="longer than 64 characters"):
+        bind_mcp_servers(_shell_agent(), long)
     # The agent's own members are not shadowed either.
     servers = await connect_mcp_servers({"shell": {"url": url}})
     with pytest.raises(ValueError, match="the agent already defines it"):
@@ -1706,4 +1714,4 @@ async def test_worker_connects_mcp_grants_for_an_agent_that_does_not(tmp_path, m
         mcp_servers={"docs": {"url": mcp_urls["docs"]}},
     )
     assert episode.return_value == "docs has worker"
-    assert {t["name"] for t in log[0]["body"]["tools"]} == {"shell", "docs__lookup"}
+    assert {t["name"] for t in log[0]["body"]["tools"]} == {"shell", "mcp__docs__lookup"}

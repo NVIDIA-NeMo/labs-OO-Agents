@@ -536,6 +536,8 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -
 logger = logging.getLogger(__name__)
 
 _MCP_SERVER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+# What the OpenAI and Anthropic APIs accept for a function name.
+_FUNCTION_NAME_LIMIT = 64
 
 
 async def connect_mcp_servers(
@@ -562,6 +564,9 @@ async def connect_mcp_servers(
         attr = name.replace("-", "_")
         if keyword.iskeyword(attr):
             raise ValueError(f"invalid MCP server name {name!r}: it is a Python keyword")
+        if "__" in attr:
+            # `mcp__<server>__<tool>` must read one way only.
+            raise ValueError(f"invalid MCP server name {name!r}: it must not contain '__'")
         if attr in owners:
             raise ValueError(f"MCP servers {owners[attr]!r} and {name!r} would both be self.{attr}")
         owners[attr] = name
@@ -594,8 +599,10 @@ def bind_mcp_servers(agent: Any, servers: Mapping[str, Any]) -> None:
     """Put connected MCP servers on ``agent`` as ``agent.<server>``, one method per tool.
 
     An agent that keeps a list of function tools for a tool-calling loop (``extra_tools``) also
-    gets every tool as ``<server>__<tool>``, so two servers may offer tools of the same name.
-    A name the agent already uses is refused, not shadowed.
+    gets every tool as ``mcp__<server>__<tool>``, the name Claude Code, Codex and other
+    harnesses give an MCP tool, so two servers may offer tools of the same name. A name the
+    agent already uses is refused, not shadowed, and so is one longer than the 64 characters
+    model APIs accept for a function name.
     """
     extra = getattr(agent, "extra_tools", None)
     taken = {tool.name for tool in extra} if isinstance(extra, list) else set()
@@ -609,9 +616,13 @@ def bind_mcp_servers(agent: Any, servers: Mapping[str, Any]) -> None:
             continue
         for method in sorted(getattr(type(server), "_tool_method_names", ())):
             call = getattr(server, method)
-            name = f"{attr}__{method}"
+            name = f"mcp__{attr}__{method}"
             if name in taken:
                 raise ValueError(f"cannot bind MCP tool {name!r}: a tool of that name exists")
+            if len(name) > _FUNCTION_NAME_LIMIT:
+                raise ValueError(
+                    f"cannot bind MCP tool {name!r}: longer than {_FUNCTION_NAME_LIMIT} characters"
+                )
             taken.add(name)
             description = (call.__doc__ or method).strip()
             extra.append(Tool(name=name, description=description, callable=call))
