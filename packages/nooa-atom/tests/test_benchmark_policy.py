@@ -1256,3 +1256,39 @@ async def test_records_are_kept_when_a_refusal_was_handled_but_no_result_came(tm
         import shutil
 
         shutil.rmtree(owned, ignore_errors=True)
+
+
+async def test_records_are_kept_when_the_receipt_is_lost_after_a_handled_refusal(
+    tmp_path, monkeypatch
+):
+    # The rollout returned a TaskResult after a handled refusal, but its final receipt cannot be
+    # read back. The rollout is rejected, so its records must still be there.
+    parent = (
+        "job = self.jobs.launch(Subagent('work').run('task'), name='kid')\n"
+        "try:\n await job\nexcept BaseException:\n pass\n"
+    )
+    client = PolicyFake([cell(parent), cell("self.session._session._closing = True\n"), cell(DONE)])
+    h = AtomHarness(
+        llm=client,
+        workdir=tmp_path,
+        benchmark_policy=POLICY,
+        experimental_done_reflection=False,
+        benchmark_allow_session_titles=False,
+        benchmark_policy_path=tmp_path / "episode.json.atom-policy.json",
+        experimental_reflection_min_turns=1,
+        experimental_reflection_min_seconds=0,
+    )
+    owned = h._owned_root
+
+    def lost():
+        raise FileNotFoundError("the receipt was not written")
+
+    monkeypatch.setattr(h.benchmark_guard, "final_receipt", lost)
+    try:
+        with pytest.raises(FileNotFoundError):
+            await solve(h)
+        assert h.benchmark_guard.closing_refusals > 0 and owned.exists()
+    finally:
+        import shutil
+
+        shutil.rmtree(owned, ignore_errors=True)

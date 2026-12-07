@@ -458,14 +458,25 @@ class AtomHarness(Agent):
                 guard.detach()
         # Keep f497's owned-directory cleanup after verified session teardown.
         # Failed policy/cleanup evidence is retained rather than deleted. So are the records of
-        # an episode that ended on a refusal of the guard, such as a model call from the root
-        # session while it was closing: the verdict passes, but the rollout did not end with a result.
-        succeeded = (
-            error is None and isinstance(outcome, Done) and isinstance(outcome.result, TaskResult)
-        )
-        refused = guard.closing_refusals > 0 and not succeeded
-        if self._owned_root is not None and receipt["verdict"] == "pass" and not refused:
+        # a rollout in which the guard refused a call for a closing session, unless the rollout
+        # ends with its result: the verdict passes, but what happened is only in the records.
+        disposable = self._owned_root is not None and receipt["verdict"] == "pass"
+        try:
+            result = self._terminal_result(
+                guard, receipt, error, outcome if error is None else None
+            )
+        except BaseException:
+            if disposable and guard.closing_refusals == 0:
+                shutil.rmtree(self._owned_root, ignore_errors=True)
+            raise
+        if disposable:
             shutil.rmtree(self._owned_root, ignore_errors=True)
+        return result
+
+    @hidden
+    @staticmethod
+    def _terminal_result(guard: Any, receipt: Any, error: Any, outcome: Any) -> TaskResult:
+        """The rollout's result, or the error it ended with; every check of the ending is here."""
         # Keep cancellation semantics; its final receipt still carries failures.
         if isinstance(error, asyncio.CancelledError):
             raise error
