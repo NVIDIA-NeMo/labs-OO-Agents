@@ -12,6 +12,7 @@ from .client import (
     MCPStdioClient,
     MCPStreamableHTTPClient,
     RefusedToolCalls,
+    SessionOpenFailed,
     SessionWatch,
     create_mcp_client,
 )
@@ -33,6 +34,7 @@ __all__ = [
     "MCPStdioClient",
     "MCPStreamableHTTPClient",
     "RefusedToolCalls",
+    "SessionOpenFailed",
     "SessionWatch",
     "create_mcp_client",
     # OAuth

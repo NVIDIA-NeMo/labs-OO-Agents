@@ -27,7 +27,7 @@ import anyio
 import httpx
 from mcp.types import CONNECTION_CLOSED, PaginatedRequestParams
 
-from .client import create_mcp_client
+from .client import SessionOpenFailed, create_mcp_client
 from .oauth import handle_mcp_oauth
 
 _MAX_MCP_TOOL_DISCOVERY_PAGES = 10_000
@@ -714,6 +714,11 @@ class _HeldSession:
         # list. The SDK answers a call of a listed tool with one request, and of any other
         # tool with two: the call, then a listing. Only a one-request call can be pinned down.
         self.listed: frozenset[str] | None = None
+        # Calls their callers cancelled whose request may still be in flight: the server may run
+        # them yet, so they overlap later calls until the transport says no request is in flight.
+        self.lingering = 0
+        # The session handed out, whose transport tells when the cancelled calls have ended.
+        self.session: Any = None
         # Set when the session takes no new calls and closes once the calls in flight are done.
         self.draining = False
         # The callers waiting for the session to open.
@@ -741,7 +746,7 @@ class _HeldSession:
                 # listed tool a single request: the SDK caches what it lists.
                 if callable(getattr(session, "list_tools", None)):
                     try:
-                        found = await _list_all_tools(session)
+                        found = await self._list_or_fail(session)
                         self.listed = frozenset(tool.name for tool in found.tools)
                     except Exception as exc:
                         if _session_failed(exc):
@@ -789,6 +794,31 @@ class _HeldSession:
                 self.error = failure
             raise
 
+    @staticmethod
+    async def _list_or_fail(session: Any) -> _DiscoveredTools:
+        """List the tools, or raise ``SessionOpenFailed`` once the client reports the session ended.
+
+        The SDK drops a listing whose reply broke off; it would wait for its read timeout.
+        """
+        failed = _session_failure(session)
+        if failed is None:
+            return await _list_all_tools(session)
+        listing = asyncio.ensure_future(_list_all_tools(session))
+        try:
+            await asyncio.wait({listing, failed}, return_when=asyncio.FIRST_COMPLETED)
+        except BaseException:
+            listing.cancel()
+            raise
+        if listing.done():
+            return listing.result()
+        listing.cancel()
+        await asyncio.gather(listing, return_exceptions=True)
+        failure = failed.result() if not failed.cancelled() else None
+        raise SessionOpenFailed(
+            "the MCP session failed while it opened"
+            + (f": {_describe_exception(failure)}" if isinstance(failure, BaseException) else "")
+        ) from (failure if isinstance(failure, BaseException) else None)
+
     async def _stopped_or_failed(self, session: Any) -> BaseException | None:
         """Wait until asked to stop, or until the client reports that the session ended.
 
@@ -823,6 +853,17 @@ class _HeldSession:
             and not self._stop.is_set()
             and not self.draining
         )
+
+    def settle_lingering(self, session: Any) -> None:
+        """Forget the cancelled calls once the transport has no request in flight.
+
+        A client that cannot tell (stdio, for one) keeps counting them for the session's life.
+        """
+        if not self.lingering:
+            return
+        in_flight = getattr(session, "nooa_requests_in_flight", None)
+        if callable(in_flight) and in_flight() == 0:
+            self.lingering = 0
 
     def one_request(self, tool_name: str) -> bool:
         """Whether a call of ``tool_name`` is a single request on this session."""
@@ -976,6 +1017,11 @@ def _session_failed(exc: BaseException) -> bool:
         ):
             return True
     return False
+
+
+def _open_failed(exc: BaseException) -> bool:
+    """Whether the session failed while it opened (``SessionOpenFailed``), before any call was sent."""
+    return any(isinstance(leaf, SessionOpenFailed) for leaf in _flatten_exceptions(exc))
 
 
 def _write_failed(exc: BaseException) -> bool:
@@ -1211,6 +1257,13 @@ class MCPTool:
                     self._drop_session(held)
                     await held.wait_closed(_OWNER_REPORT_SECONDS)
                 raise  # Otherwise the opening goes on for the other callers.
+            except Exception as exc:
+                self._drop_session(held)
+                if attempt == 1 and _open_failed(exc):
+                    # The client saw the session fail while it opened: the call was not sent.
+                    await held.wait_closed(_OWNER_REPORT_SECONDS)
+                    continue
+                raise
             except BaseException:
                 self._drop_session(held)
                 raise
@@ -1222,9 +1275,13 @@ class MCPTool:
                 self._drop_session(held)
                 await held.wait_closed(_OWNER_REPORT_SECONDS)
                 continue
+            held.session = session
+            if not held.calls:
+                # Cancelled calls whose requests have ended since no longer count.
+                self._call_left_a_live_session(held)
             call = asyncio.ensure_future(session.call_tool(tool_name, clean_args))
             held.calls.add(call)
-            held.overlap = max(held.overlap, len(held.calls))
+            held.overlap = max(held.overlap, len(held.calls) + held.lingering)
             try:
                 # The transport's errors reach the session's owner, not this call: without the
                 # race a call would wait for its read timeout after the session is already gone.
@@ -1234,6 +1291,9 @@ class MCPTool:
             except asyncio.CancelledError:
                 call.cancel()
                 held.calls.discard(call)
+                # Its request may still be in flight, and the server may still run the tool: it
+                # counts as a call that overlaps the next ones until the transport is idle.
+                held.lingering += 1
                 self._call_left_a_live_session(held)
                 raise
             finally:
@@ -1292,7 +1352,9 @@ class MCPTool:
         for the calls that are waiting when the cause is reported.
         """
         if not held.calls and held.usable:
-            held.overlap = 0
+            held.settle_lingering(held.session)
+            if not held.lingering:
+                held.overlap = 0
 
     def _ended_under_a_call(self, held: _HeldSession, *, overlapped: bool) -> BaseException:
         """What a call reports when its session ended while it waited for the reply.

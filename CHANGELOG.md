@@ -24,7 +24,14 @@ to follow semantic versioning.
     is reported and not repeated, and the next call uses the new session. A
     tool the server does not list is never repeated.
   - A call that timed out does not fail the other calls in flight on its
-    session: the session takes no new call and closes after them.
+    session: the session takes no new call and closes after them. Over
+    streamable HTTP the POST of a request waits for its reply for twice the
+    tool-call timeout plus 5 s, so that the SDK's timeout fires first and
+    `httpx` does not end the transport under the other calls (it did with
+    JSON replies). Known limit: in nooa-atom, the MCP SDK's OAuth provider
+    holds its lock until a reply's headers arrive, so with JSON replies a
+    second call is not sent before the first one's reply; it times out on
+    its own and does not run.
   - A call fails at once, with the cause, when its session ends under it. A
     401 in the middle of a session reaches the token refresh as before. When
     several calls were in flight, none is sent again: the others may have run.
@@ -35,9 +42,13 @@ to follow semantic versioning.
     read timeout: a reply body that breaks off (the server died or the
     connection broke mid reply, with SSE or JSON replies), and an HTTP 404 to
     a message that is not a request, such as the client's reply to a server's
-    `roots/list`. Neither call is sent again. Known limit: an SSE reply that
-    ends cleanly without an answer, or a resumable one (with event ids) whose
-    resumption fails, still waits for the read timeout.
+    `roots/list`. Neither call is sent again. A reply that breaks off while
+    the session opens (its `initialize` or its listing of tools) fails the
+    opening at once with `nooa.mcp.SessionOpenFailed`; the call, which was
+    not sent, goes to a new session once. Known limit: an SSE reply that
+    ends cleanly without an answer, or a resumable one (with a complete
+    event that has an id) whose resumption fails, still waits for the read
+    timeout.
   - `close_tool` fails a call in flight at once with `ConnectionError`, also
     when the server hangs, and returns within a few seconds: the session's
     closing DELETE gets a 2 s timeout, and a teardown that takes more than
@@ -57,7 +68,11 @@ to follow semantic versioning.
   - A server tool named like a member of `MCPTool` is refused when the
     server connects; before, it replaced the member and broke every call.
   - A call that is cancelled no longer ends the server's work on it: the
-    session stays open for the next call.
+    session stays open for the next call. Until its request has ended at the
+    transport (`SessionWatch` counts the requests in flight; a stdio session
+    cannot tell, so for its life), it counts as overlapping the next calls: a
+    transport failure under them reports that the call may have run, and
+    none is sent again.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default

@@ -38,6 +38,7 @@ from nooa.mcp.client import (
     MCPStreamableHTTPClient,
     RefusedToolCalls,
     SessionWatch,
+    post_read_timeout,
 )
 from nooa.mcp.tool import MCPTool
 
@@ -51,6 +52,11 @@ class _Session:
         self.calls = 0
         # What ``RefusedToolCalls`` records on a real HTTP client: 404 answers by tool name.
         self.refused: Counter[str] = Counter()
+        # What ``SessionWatch`` counts: requests whose POST has not ended.
+        self.in_flight = 0
+
+    def nooa_requests_in_flight(self) -> int:
+        return self.in_flight
 
     def nooa_take_refused_call(self, name: str) -> bool:
         if self.refused[name] <= 0:
@@ -61,6 +67,25 @@ class _Session:
     async def call_tool(self, name, args):
         if self.closed:
             raise anyio.ClosedResourceError  # what the SDK's write stream does once closed
+        self.in_flight += 1
+        lingers = False
+        try:
+            return await self._call(name, args)
+        except asyncio.CancelledError:
+            # A request the caller gave up stays in flight on the server until ``linger`` is set.
+            lingers = self.client.linger is not None and not self.client.linger.is_set()
+            raise
+        finally:
+            if lingers:
+                asyncio.ensure_future(self._end_later())
+            else:
+                self.in_flight -= 1
+
+    async def _end_later(self) -> None:
+        await self.client.linger.wait()
+        self.in_flight -= 1
+
+    async def _call(self, name, args):
         self.calls += 1
         number = self.calls
         step = self.client.script.pop(0) if self.client.script else None
@@ -97,6 +122,9 @@ class _ListingSession(_Session):
     """A session that lists the server's tools in pages, as the SDK's does."""
 
     async def list_tools(self, params=None):
+        if self.client.list_hangs:
+            self.client.list_hangs -= 1
+            await asyncio.Event().wait()  # its reply broke off, which the SDK reports to nobody
         index = 0 if params is None else int(params.cursor)
         page = self.client.pages[index]
         if isinstance(page, BaseException):
@@ -123,6 +151,10 @@ class _Client:
         self.watched = False
         self.transports: list[asyncio.Future] = []
         self.tasks: list[tuple[asyncio.Task, asyncio.Task]] = []
+        # When set, a call that is cancelled stays in flight until the event is set.
+        self.linger: asyncio.Event | None = None
+        # How many of the next listings never get their reply.
+        self.list_hangs = 0
 
     @asynccontextmanager
     async def connect_to_server(self):
@@ -871,7 +903,7 @@ async def test_calls_that_were_cancelled_do_not_count_against_a_later_lone_call(
     for call in pair:
         call.cancel()
     await asyncio.gather(*pair, return_exceptions=True)
-    assert tool._hold_session().overlap == 0  # the session is idle again and unharmed
+    await _until(lambda: client.sessions[0].in_flight == 0)  # their requests ended too
     # A lone call that now meets a 401 is the request the transport failed on: it is retried.
     client.script.append("hang")
     lone = asyncio.create_task(tool._call_tool("bump"))
@@ -1517,8 +1549,11 @@ import anyio
 import uvicorn
 from mcp.server.fastmcp import Context, FastMCP
 
-port, journal, mode = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+port, journal = int(sys.argv[1]), sys.argv[2]
+mode, _, extra = sys.argv[3].partition("+")
 app = FastMCP("fragile", json_response=mode == "json")
+# With "+droplist", the reply to the first tools/list breaks off.
+lists_to_drop = 1 if extra == "droplist" else 0
 
 
 def note(what):
@@ -1537,6 +1572,14 @@ async def slow(seconds: float) -> str:
     note("slow")
     await anyio.sleep(seconds)
     return "done"
+
+
+@app.tool()
+async def slow_broken(seconds: float) -> str:
+    # Runs for a while; then the connection breaks while its reply is sent (see ``guarded``).
+    note("slow_broken")
+    await anyio.sleep(seconds)
+    return "ok"
 
 
 @app.tool()
@@ -1588,7 +1631,15 @@ async def guarded(scope, receive, send):
         replayed = True
         return {"type": "http.request", "body": body, "more_body": False}
 
-    if name == "broken_reply":
+    global lists_to_drop
+    if request.get("method") == "tools/list" and lists_to_drop:
+        lists_to_drop -= 1
+        kind = b"application/json" if mode == "json" else b"text/event-stream"
+        headers = [(b"content-type", kind), (b"content-length", b"100")]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": b"", "more_body": True})
+        raise RuntimeError("the connection breaks during the listing")
+    if name in ("broken_reply", "slow_broken"):
 
         async def swallow(message):
             pass
@@ -1800,3 +1851,195 @@ async def test_a_failure_the_client_reports_fails_the_call_in_flight_at_once_and
     assert client.opened == 1  # not sent again on a new session
     assert await tool._call_tool("bump") == "bump:1"
     await close_tool(tool)
+
+
+# --- round 6: an opening that breaks off, a timeout's POST, a cancelled call still in flight ----
+
+
+@pytest.mark.asyncio
+async def test_a_listing_whose_reply_broke_off_at_open_sends_the_call_on_a_new_session_at_once():
+    # The SDK drops the broken listing; the call waited for its whole read timeout before.
+    client = _Client()
+    client.pages = [["bump"]]
+    client.watched = True
+    client.list_hangs = 1
+    tool = _tool(client)
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: client.sessions)
+    started = time.monotonic()
+    client.sessions[0].nooa_failed.set_result(httpx.RemoteProtocolError("the reply broke off"))
+    assert await asyncio.wait_for(call, 5) == "bump:1"
+    assert time.monotonic() - started < 1
+    assert client.opened == 2 and client.sessions[0].calls == 0  # never sent on the first one
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_an_opening_that_breaks_off_twice_fails_the_call_and_sends_nothing():
+    client = _Client()
+    client.pages = [["bump"]]
+    client.watched = True
+    client.list_hangs = 2
+    tool = _tool(client)
+    call = asyncio.create_task(tool._call_tool("bump"))
+    for index in range(2):
+        await _until(lambda opened=index + 1: len(client.sessions) >= opened)
+        client.sessions[index].nooa_failed.set_result(httpx.RemoteProtocolError("broke off"))
+    with pytest.raises(RuntimeError, match="failed while it opened.*broke off"):
+        await asyncio.wait_for(call, 5)
+    assert client.opened == 2 and all(session.calls == 0 for session in client.sessions)
+    assert await tool._call_tool("bump") == "bump:1"  # the next call tries again
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_call_still_in_flight_counts_as_overlapping_until_its_request_ends():
+    client = _Client()
+    client.linger = asyncio.Event()
+    tool = _tool(client, refresh_ctx={"server_url": "https://example/mcp"})
+    refreshed = []
+
+    async def refresh() -> bool:
+        refreshed.append(True)
+        return True
+
+    tool._refresh_access_token = refresh
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script.append("hang")
+    cancelled = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: client.sessions[0].calls == 2)
+    cancelled.cancel()
+    await asyncio.gather(cancelled, return_exceptions=True)
+    # Its request is still in flight, so the server may run it yet. A transport failure (here
+    # a 401, perhaps on that request) under the next call may concern it: nothing is sent again.
+    client.script.append("hang")
+    lone = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: client.sessions[0].calls == 3)
+    client.break_transport(_http_401())
+    with pytest.raises(RuntimeError, match="may have run"):
+        await asyncio.wait_for(lone, 5)
+    assert refreshed == [] and client.sessions[-1].calls == 3
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_call_stops_counting_once_the_transport_has_no_request_in_flight():
+    client = _Client()
+    client.linger = asyncio.Event()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script.append("hang")
+    cancelled = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: client.sessions[0].calls == 2)
+    cancelled.cancel()
+    await asyncio.gather(cancelled, return_exceptions=True)
+    held = tool._hold_session()
+    assert held.lingering == 1 and held.overlap >= 1
+    client.linger.set()
+    await _until(lambda: client.sessions[0].in_flight == 0)
+    assert await tool._call_tool("bump") == "bump:3"
+    assert held.lingering == 0 and held.overlap == 0
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_the_watch_waits_longer_for_a_requests_reply_than_the_call_does():
+    # httpx's read timeout on a JSON reply fired with the SDK's, on the POST of the call that
+    # timed out, and ended the transport with every sibling in flight on it.
+    watch = SessionWatch(5.0)
+    post = httpx.Request(
+        "POST", "https://example/mcp", content=_CALL, extensions={"timeout": {"read": 5.0}}
+    )
+    notice = httpx.Request(
+        "POST", "https://example/mcp", content=b'{"jsonrpc":"2.0","method":"notifications/x"}'
+    )
+    notice.extensions["timeout"] = {"read": 5.0}
+    for request in (post, notice):
+        await watch._request(request)
+    assert post.extensions["timeout"]["read"] == post_read_timeout(5.0) > 2 * 5.0
+    assert notice.extensions["timeout"] == {"read": 5.0}
+
+
+@pytest.mark.asyncio
+async def test_the_watch_counts_the_requests_whose_post_has_not_ended():
+    watch = SessionWatch()
+    first = httpx.Request("POST", "https://example/mcp", content=_CALL)
+    second = httpx.Request("POST", "https://example/mcp", content=_CALL)
+    notice = httpx.Request("POST", "https://example/mcp", content=b'{"method":"notifications/x"}')
+    for request in (first, second, notice):
+        await watch._request(request)
+    assert watch.requests_in_flight() == 2
+    answered = httpx.Response(200, request=first, stream=_Body(b"data: {}\n\n"))
+    await watch._response(answered)
+    assert watch.requests_in_flight() == 2  # the reply is still being read
+    await answered.aread()
+    await answered.aclose()
+    assert watch.requests_in_flight() == 1
+    await watch._response(httpx.Response(500, request=second))
+    assert watch.requests_in_flight() == 0
+
+
+@pytest.mark.asyncio
+async def test_the_watch_reports_a_reply_that_breaks_off_inside_the_event_that_carries_an_id():
+    # The SDK takes an event's id only once the event is complete: nothing to resume from.
+    request = httpx.Request("POST", "https://example/mcp", content=b"{}")
+    broken = httpx.RemoteProtocolError("peer closed connection")
+    watch = SessionWatch()
+    partial = _Body(b"event: message\nid: 7\ndata: {", broken)
+    await _read_watched(watch, httpx.Response(200, request=request, stream=partial))
+    assert watch.failed.done() and watch.failed.result() is broken
+    watch = SessionWatch()
+    complete = _Body(b"event: message\r\nid: 7\r\ndata: {}\r\n\r\n", broken)
+    await _read_watched(watch, httpx.Response(200, request=request, stream=complete))
+    assert not watch.failed.done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fragile_server", ["sse+droplist", "json+droplist"], indirect=True)
+async def test_a_real_listing_that_breaks_off_at_open_does_not_hold_the_call(fragile_server):
+    tool = _http_tool(fragile_server["url"])
+    try:
+        started = time.monotonic()
+        assert await tool._call_tool("bump") == "ok"  # on a second session
+        assert time.monotonic() - started < 5  # the read timeout is 20 s
+        assert _runs(fragile_server).count("bump") == 1
+    finally:
+        await close_tool(tool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fragile_server", ["sse", "json"], indirect=True)
+async def test_a_real_call_that_times_out_leaves_a_sibling_in_flight_to_finish(fragile_server):
+    tool = MCPTool(
+        MCPStreamableHTTPClient(url=fragile_server["url"], tool_call_timeout=timedelta(seconds=2)),
+        "fragile",
+    )
+    try:
+        assert await tool._call_tool("bump") == "ok"
+        late = asyncio.create_task(tool._call_tool("slow", {"seconds": 30}))
+        await asyncio.sleep(1)
+        sibling = asyncio.create_task(tool._call_tool("slow", {"seconds": 1.5}))
+        with pytest.raises(RuntimeError, match="Timed out"):
+            await late
+        assert await sibling == "done"  # due 0.5 s after the other call timed out
+    finally:
+        await close_tool(tool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fragile_server", ["json"], indirect=True)
+async def test_a_real_cancelled_call_that_later_fails_the_transport_makes_the_next_say_may_have_run(
+    fragile_server,
+):
+    tool = _http_tool(fragile_server["url"])
+    try:
+        assert await tool._call_tool("bump") == "ok"
+        cancelled = asyncio.create_task(tool._call_tool("slow_broken", {"seconds": 1.5}))
+        await _until(lambda: "slow_broken" in _runs(fragile_server), 10)
+        cancelled.cancel()
+        await asyncio.gather(cancelled, return_exceptions=True)
+        with pytest.raises(RuntimeError, match="may have run"):
+            await tool._call_tool("slow", {"seconds": 5})
+        assert _runs(fragile_server).count("slow") == 1  # and it was not sent again
+    finally:
+        await close_tool(tool)

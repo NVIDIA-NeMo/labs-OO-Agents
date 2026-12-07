@@ -11,9 +11,11 @@ import sys
 import textwrap
 import threading
 import time
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fake_oauth_mcp import FakeOAuthServer
 from mcp.shared.auth import OAuthToken
@@ -811,3 +813,179 @@ def test_a_child_keeps_the_grant_over_an_mcp_json_written_after_the_root_connect
     assert child.tool("granted") is tool and child.state("granted") == "active"
     assert child.is_approved("granted")
     assert child.approval_request("granted").config["url"] == "https://mcp.example.com/mcp"
+
+
+_FRAGILE_HTTP = """
+import json
+import sys
+
+import anyio
+import uvicorn
+from mcp.server.fastmcp import FastMCP
+
+port, journal, drop_list = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+app = FastMCP("fragile", json_response=True)
+lists = 0
+
+
+def note(what):
+    with open(journal, "a") as runs:
+        print(what, file=runs)
+
+
+@app.tool()
+def bump() -> str:
+    note("bump")
+    return "ok"
+
+
+@app.tool()
+async def slow(seconds: float) -> str:
+    note("slow")
+    await anyio.sleep(seconds)
+    return "done"
+
+
+@app.tool()
+async def slow_broken(seconds: float) -> str:
+    # Runs for a while; then the connection breaks while its reply is sent (see ``guarded``).
+    note("slow_broken")
+    await anyio.sleep(seconds)
+    return "ok"
+
+
+inner = app.streamable_http_app()
+
+
+async def guarded(scope, receive, send):
+    global lists
+    if scope["type"] != "http" or scope["method"] != "POST":
+        return await inner(scope, receive, send)
+    body, more = b"", True
+    while more:
+        message = await receive()
+        body += message.get("body", b"")
+        more = message.get("more_body", False)
+    request = json.loads(body)
+    replayed = False
+
+    async def replay():
+        nonlocal replayed
+        if replayed:
+            return await receive()
+        replayed = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    broken = request.get("method") == "tools/list" and (lists := lists + 1) == drop_list
+    if request.get("method") == "tools/call" and request["params"]["name"] == "slow_broken":
+
+        async def swallow(message):
+            pass
+
+        await inner(scope, replay, swallow)
+        broken = True
+    if broken:
+        headers = [(b"content-type", b"application/json"), (b"content-length", b"100")]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": b"", "more_body": True})
+        raise RuntimeError("the connection breaks during the reply")
+    await inner(scope, replay, send)
+
+
+uvicorn.run(guarded, host="127.0.0.1", port=port, log_level="critical")
+"""
+
+
+@pytest.fixture
+def fragile_server(tmp_path, monkeypatch, request):
+    for name in _PROXY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    script = tmp_path / "fragile_http.py"
+    script.write_text(textwrap.dedent(_FRAGILE_HTTP))
+    journal = tmp_path / "journal"
+    port = _free_port()
+    drop_list = str(getattr(request, "param", 0))
+    process = subprocess.Popen(
+        [sys.executable, str(script), str(port), str(journal), drop_list],
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            assert time.monotonic() < deadline, "the MCP HTTP test server did not start"
+            time.sleep(0.05)
+    runs = lambda: journal.read_text().splitlines() if journal.exists() else []  # noqa: E731
+    yield {"url": f"http://127.0.0.1:{port}/mcp", "runs": runs}
+    process.kill()
+    process.wait()
+
+
+# The connect lists on a session of its own; the second listing is the one the tool's session
+# makes when it opens.
+@pytest.mark.parametrize("fragile_server", [2], indirect=True)
+async def test_a_listing_that_breaks_off_when_the_tools_session_opens_does_not_hold_the_call(
+    servers, fragile_server
+):
+    servers.register("remote", url=fragile_server["url"])
+    approve(servers, "remote")
+    assert await servers.connect(["remote"]) == ["remote"]
+    try:
+        started = time.monotonic()
+        # The call waited for the whole 60 s timeout before; now it goes to a new session.
+        assert await servers.agent.remote.bump() == "ok"
+        assert time.monotonic() - started < 5
+        assert fragile_server["runs"]().count("bump") == 1
+    finally:
+        await servers.aclose()
+
+
+async def test_a_cancelled_call_that_later_fails_the_transport_makes_the_next_say_may_have_run(
+    servers, fragile_server
+):
+    servers.register("remote", url=fragile_server["url"])
+    approve(servers, "remote")
+    assert await servers.connect(["remote"]) == ["remote"]
+    remote = servers.agent.remote
+    try:
+        assert await remote.bump() == "ok"
+        cancelled = asyncio.create_task(remote.slow_broken(seconds=1.5))
+        for _ in range(200):
+            if "slow_broken" in fragile_server["runs"]():
+                break
+            await asyncio.sleep(0.05)
+        cancelled.cancel()
+        await asyncio.gather(cancelled, return_exceptions=True)
+        with pytest.raises(RuntimeError, match="may have run"):
+            await remote.slow(seconds=5)
+    finally:
+        await servers.aclose()
+
+
+async def test_the_sign_in_client_waits_longer_for_a_requests_reply_than_the_call_does(
+    monkeypatch,
+):
+    # httpx's own read timeout must not fire first and end the transport under other calls.
+    from nooa_atom.skills import mcp_auth
+
+    seen = []
+
+    class _Watch(mcp_auth.SessionWatch):
+        def __init__(self, tool_call_seconds=None):
+            seen.append(tool_call_seconds)
+            super().__init__(tool_call_seconds)
+
+    monkeypatch.setattr(mcp_auth, "SessionWatch", _Watch)
+    client = mcp_auth.AuthorizedHTTPClient(
+        "http://127.0.0.1:9/mcp",
+        provider=httpx.Auth(),
+        signin=mcp_auth.PastedSignIn(),
+        tool_call_timeout=timedelta(seconds=7),
+    )
+    with pytest.raises(BaseException) as failed:  # noqa: PT011 - nothing listens there
+        async with client._connect_transport():
+            pass
+    assert failed.value is not None
+    assert seen == [7.0]

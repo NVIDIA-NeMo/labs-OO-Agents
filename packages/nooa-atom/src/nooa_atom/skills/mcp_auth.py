@@ -1258,7 +1258,7 @@ class AuthorizedHTTPClient(MCPBaseClient):
             return
         # Lets a tool tell a call the server refused (HTTP 404, session unknown) from one it ran,
         # and reports the failures the SDK drops (a reply that breaks off, a 404 to a reply).
-        watch = SessionWatch()
+        watch = SessionWatch(seconds)
         http_client = httpx.AsyncClient(
             headers=self._headers or None,
             timeout=httpx.Timeout(seconds, connect=_CONNECT_TIMEOUT_SECONDS),
@@ -1270,6 +1270,6 @@ class AuthorizedHTTPClient(MCPBaseClient):
             streamable_http_client(self._url, http_client=http_client) as streams,
             _AuthorizedSession(streams[0], streams[1], self._signin, seconds) as session,
         ):
-            await session.initialize()
+            await watch.guard(session.initialize())
             watch.attach(session)
             yield session
