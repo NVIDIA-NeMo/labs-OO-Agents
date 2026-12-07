@@ -1225,3 +1225,34 @@ async def test_an_episode_that_ends_on_a_closing_refusal_keeps_its_session_recor
         import shutil
 
         shutil.rmtree(owned, ignore_errors=True)
+
+
+async def test_records_are_kept_when_a_refusal_was_handled_but_no_result_came(tmp_path):
+    # A child was refused while closing and the parent handled it, but the root then ended
+    # without a TaskResult. No exception was captured, yet the rollout did not succeed.
+    parent = (
+        "job = self.jobs.launch(Subagent('work').run('task'), name='kid')\n"
+        "try:\n await job\nexcept BaseException:\n pass\n"
+        "return_result(Done(explanation='no result', result='text, not a TaskResult'))\n"
+    )
+    client = PolicyFake([cell(parent), cell("self.session._session._closing = True\n")])
+    h = AtomHarness(
+        llm=client,
+        workdir=tmp_path,
+        benchmark_policy=POLICY,
+        experimental_done_reflection=False,
+        benchmark_allow_session_titles=False,
+        benchmark_policy_path=tmp_path / "episode.json.atom-policy.json",
+        experimental_reflection_min_turns=1,
+        experimental_reflection_min_seconds=0,
+    )
+    owned = h._owned_root
+    try:
+        with pytest.raises(RuntimeError, match="without a TaskResult"):
+            await solve(h)
+        assert h.benchmark_guard.closing_refusals > 0
+        assert owned.exists()
+    finally:
+        import shutil
+
+        shutil.rmtree(owned, ignore_errors=True)

@@ -459,8 +459,11 @@ class AtomHarness(Agent):
         # Keep f497's owned-directory cleanup after verified session teardown.
         # Failed policy/cleanup evidence is retained rather than deleted. So are the records of
         # an episode that ended on a refusal of the guard, such as a model call from the root
-        # session while it was closing: the verdict passes, but the rollout is an error.
-        refused = error is not None and guard.closing_refusals > 0
+        # session while it was closing: the verdict passes, but the rollout did not end with a result.
+        succeeded = (
+            error is None and isinstance(outcome, Done) and isinstance(outcome.result, TaskResult)
+        )
+        refused = guard.closing_refusals > 0 and not succeeded
         if self._owned_root is not None and receipt["verdict"] == "pass" and not refused:
             shutil.rmtree(self._owned_root, ignore_errors=True)
         # Keep cancellation semantics; its final receipt still carries failures.
