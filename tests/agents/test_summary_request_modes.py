@@ -287,3 +287,64 @@ async def test_empty_or_non_string_final_answer_retries_without_tool_calls(unusa
         assert summarizer._failed_summaries == 0
     finally:
         await agent.aclose()
+
+
+async def test_blank_text_reply_with_tools_retries_without_tool_calls():
+    agent, summarizer, ctx = cached_setup(
+        [LLMResponse(content="  "), LLMResponse(content="retried summary")]
+    )
+    try:
+        await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
+        assert summarizer._pending_summary == "retried summary"
+        assert agent.llm.acall.call_args_list[1].kwargs["tool_choice"] == "none"
+    finally:
+        await agent.aclose()
+
+
+async def test_retry_follows_tools_that_middleware_added_and_sees_no_earlier_edits():
+    agent, summarizer, ctx = cached_setup(
+        [LLMResponse(tool_calls=[python_cell("print(1)")]), LLMResponse(content="retried")]
+    )
+    ctx.params = {}
+
+    async def add_tools(request, nxt):
+        if summary_fork_active():
+            request.params = {**request.params, "tools": TOOLS}  # replaces the dict
+            request.messages.append({"role": "user", "content": "appended"})  # in place
+        return await nxt(request)
+
+    agent.event_manager.intercept("llm_call", add_tools)
+    try:
+        await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
+        assert summarizer._pending_summary == "retried"
+        first, second = agent.llm.acall.call_args_list
+        assert first.args == second.args  # the retry starts from the unedited request
+        assert sum(m.get("content") == "appended" for m in second.args[0]) == 1
+        assert second.kwargs["tool_choice"] == "none"
+    finally:
+        await agent.aclose()
+
+
+async def test_fork_pause_counts_only_calls_that_would_summarize():
+    agent, summarizer, ctx = cached_setup([LLMResponse(content="summary")])
+    summarizer.config = summarizer.config.model_copy(update={"preserve_recent": 10})
+    summarizer._fork_pause = 1
+    try:
+        await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
+        assert summarizer._fork_pause == 1  # nothing to summarize: the pause is kept
+        summarizer.config = summarizer.config.model_copy(update={"preserve_recent": 1})
+        await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
+        assert summarizer._fork_pause == 0
+        agent.llm.acall.assert_not_awaited()
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["return_result(" + "-" * 200_000 + "1)", "return_result(" + "+".join(["1"] * 100_000) + ")"],
+)
+def test_final_answer_too_deep_to_parse_is_not_a_literal(code):
+    from nooa.agents.summarization import _literal_final_text
+
+    assert _literal_final_text(code) is None

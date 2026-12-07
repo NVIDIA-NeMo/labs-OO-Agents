@@ -66,7 +66,8 @@ def _literal_final_text(code: str) -> str | None:
     """
     try:
         tree = ast.parse(code)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        # Code too deeply nested to parse is not a literal answer either.
         return None
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr):
         return None
@@ -817,11 +818,12 @@ class TokenBudgetSummarizer(SummarizationAgent):
             or ctx.client is None
         ):
             return ctx
-        if self._fork_pause > 0:
-            self._fork_pause -= 1
-            return ctx
         source = self._select_source(pairs)
         if not source:
+            return ctx
+        if self._fork_pause > 0:
+            # Count only calls with something to summarize, and skip rendering.
+            self._fork_pause -= 1
             return ctx
         # Reuse the parent request only when it carries every event to summarize.
         reuse_prefix = all(
@@ -878,13 +880,24 @@ class TokenBudgetSummarizer(SummarizationAgent):
                     ),
                 }
             )
-            fork = ctx.model_copy(update={"messages": messages, "params": params, "response": None})
+
+            def attempt(extra: dict[str, Any]) -> Any:
+                # Fresh copies per attempt: middleware may edit a request in place,
+                # and a retry must not see the first attempt's edits.
+                return ctx.model_copy(
+                    update={
+                        "messages": copy_request_structure(messages),
+                        "params": {**copy_request_structure(params), **extra},
+                        "response": None,
+                    }
+                )
 
             async def dispatch(request: Any) -> Any:
                 request.response = await request.client.acall(request.messages, **request.params)
                 return request
 
-            async def ask(request: Any) -> Any:
+            async def ask(request: Any) -> tuple[Any, bool]:
+                """Return the response and whether the dispatched request offered tools."""
                 assert self.target_event_manager is not None
                 result = cast(
                     LLMCallContext,
@@ -893,25 +906,24 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 response = result.response
                 if response is None or response.finish_reason in {"length", "error"}:
                     raise ValueError("Summary response did not complete")
-                return response
+                return response, bool((result.params or {}).get("tools"))
 
-            response = await ask(fork)
-            text = response.content
-            if response.tool_calls:
-                # Read CodeAct's final value as data, never as an invocation.
-                text = _final_text_from_tool_calls(response.tool_calls)
-                if not (isinstance(text, str) and text.strip()) and params.get("tools"):
-                    # Same messages and tools; only tool calls are switched off for
-                    # this one retry, which may change what the provider caches.
-                    logger.info("Summary answered with a tool call; retrying without tools")
-                    retry_params = {**params, "tool_choice": "none"}
-                    retry = fork.model_copy(update={"params": retry_params, "response": None})
-                    response = await ask(retry)
-                    text = response.content
-                    if response.tool_calls:
-                        text = _final_text_from_tool_calls(response.tool_calls)
-                if text is None:
-                    raise ValueError("Summary requested executable tools")
+            def answer(response: Any) -> Any:
+                if response.tool_calls:
+                    # Read CodeAct's final value as data, never as an invocation.
+                    return _final_text_from_tool_calls(response.tool_calls)
+                return response.content
+
+            response, offered_tools = await ask(attempt({}))
+            text = answer(response)
+            if not (isinstance(text, str) and text.strip()) and offered_tools:
+                # Same messages and tools; only tool calls are switched off for this
+                # one retry, which may change what the provider caches.
+                logger.info("Summary answer was unusable; retrying without tool calls")
+                response, _ = await ask(attempt({"tool_choice": "none"}))
+                text = answer(response)
+            if text is None and response.tool_calls:
+                raise ValueError("Summary requested executable tools")
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("Summary must be nonempty text")
             self._pending_summary = text
