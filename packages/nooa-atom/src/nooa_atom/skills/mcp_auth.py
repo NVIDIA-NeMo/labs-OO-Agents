@@ -21,7 +21,6 @@ answers 401. This module supplies the three pieces it asks for:
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import os
 import re
@@ -999,151 +998,26 @@ class _AuthorizedSession(ClientSession):
             ) from None
 
 
-class _SessionConnection:
-    """One transport owner and its RPC tasks, never the external caller task.
+class _OpenSession:
+    """A session opened through ``AuthorizedHTTPClient.connect_to_server``, for ``aclose``.
 
-    The owner enters/exits every transport/session/AnyIO task-group context.
-    Calls run in its task group so close interrupts only session-owned work;
-    caller futures receive an ordinary connection error instead of cancellation.
+    The task that opened it holds it: ``MCPTool``'s owner of a kept session, or a direct caller
+    such as discovery. ``aclose`` cancels ``scope``, on the session's own loop.
     """
 
-    def __init__(self, client: AuthorizedHTTPClient) -> None:
-        self.client = client
-        self.ready: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-        self.ready.add_done_callback(self._observe_ready)
-        self.queue: asyncio.Queue[Any] = asyncio.Queue()
-        self.pending: set[asyncio.Future[Any]] = set()
-        self.operations: set[asyncio.Task[Any]] = set()
-        self.closing = False
-        self.error: BaseException | None = None
-        self.session: Any = None
-        # Read by MCPTool (see SessionWatch): set to the error that ended the session, so that the
-        # tool's own record of the session tells why its calls failed, as with any other client.
-        self.nooa_failed: asyncio.Future[BaseException] = self.ready.get_loop().create_future()
-        self.task = asyncio.create_task(self._run(), name="nooa-mcp-session-owner")
-        self.task.add_done_callback(self._finished)
+    def __init__(self) -> None:
+        self.task = asyncio.current_task()
+        self.loop = asyncio.get_running_loop()
+        self.scope = anyio.CancelScope()
+        self.closed = asyncio.Event()
 
-    @staticmethod
-    def _observe_ready(future: asyncio.Future[Any]) -> None:
-        if not future.cancelled():
-            future.exception()  # Also observed by openers; avoid abandoned-future warnings.
-
-    def _finished(self, task: asyncio.Task[Any]) -> None:
-        self.closing = True
-        self.client._sessions.discard(self)
-        if not self.ready.done():
-            self.ready.set_exception(RuntimeError("MCP session closed while opening"))
-
-    def _fail(self, exc: BaseException) -> None:
-        if not self.nooa_failed.done():
-            self.nooa_failed.set_result(exc)
-
-    async def _run(self) -> None:
-        try:
-            async with self.client._connect_transport() as session:
-                self.session = session
-                watched = getattr(session, "nooa_failed", None)
-                if isinstance(watched, asyncio.Future):
-                    # A failure the HTTP watch saw, which the SDK reports to nobody.
-                    watched.add_done_callback(
-                        lambda done: done.cancelled() or self._fail(done.result())
-                    )
-                async with anyio.create_task_group() as group:
-                    self.ready.set_result(self)
-                    while True:
-                        item = await self.queue.get()
-                        if item is None:
-                            group.cancel_scope.cancel()
-                            break  # Normal exit preserves the transport's usual __aexit__ path.
-                        method, args, kwargs, result = item
-                        group.start_soon(self._invoke, method, args, kwargs, result)
-        except BaseException as exc:
-            if not isinstance(exc, asyncio.CancelledError):
-                self.error = exc
-                if not self.closing:
-                    # Before the calls in flight get the error below: the tool reads it from here.
-                    self._fail(exc)
-            if not self.ready.done():
-                self.ready.set_exception(
-                    self.error or RuntimeError("MCP session closed while opening")
-                )
-        finally:
-            self.closing = True
-            for result in tuple(self.pending):
-                if not result.done():
-                    result.set_exception(self.error or RuntimeError("MCP session was closed"))
-
-    async def _invoke(
-        self, method: Any, args: Any, kwargs: Any, result: asyncio.Future[Any]
-    ) -> None:
-        task = asyncio.current_task()
-        assert task is not None
-        self.operations.add(task)
-        try:
-            if result.cancelled():
-                return
-            with anyio.CancelScope() as scope:
-
-                def cancelled(future: asyncio.Future[Any]) -> None:
-                    if future.cancelled():
-                        scope.cancel()
-
-                result.add_done_callback(cancelled)
-                try:
-                    value = await method(*args, **kwargs)
-                    if not result.done():
-                        result.set_result(value)
-                except BaseException as exc:
-                    if not result.done():
-                        if not isinstance(exc, asyncio.CancelledError):
-                            result.set_exception(exc)
-                        elif not self.closing and anyio.current_effective_deadline() != float(
-                            "-inf"
-                        ):
-                            # Independent RPC cancellation has no owner failure
-                            # to await. Ancestor-scope/close cancellation instead
-                            # leaves completion to _run after SDK groups drain,
-                            # so their original HTTP/protocol error is retained.
-                            result.set_exception(RuntimeError("MCP request was cancelled"))
-                finally:
-                    result.remove_done_callback(cancelled)
-        finally:
-            self.operations.discard(task)
-
-    def __getattr__(self, name: str) -> Any:
-        method = getattr(self.session, name)
-        if not inspect.iscoroutinefunction(method):
-            return method
-
-        async def call(*args: Any, **kwargs: Any) -> Any:
-            if self.closing:
-                raise RuntimeError("MCP session was closed")
-            result = asyncio.get_running_loop().create_future()
-            self.pending.add(result)
-            self.queue.put_nowait((method, args, kwargs, result))
-            try:
-                return await result
-            finally:
-                self.pending.discard(result)
-
-        return call
-
-    def stop(self, *, cancel: bool = True) -> None:
-        if not self.closing:
-            self.closing = True
-            if cancel:
-                self.task.cancel()  # Exactly once: repeated closes must not interrupt cleanup.
-            else:
-                self.queue.put_nowait(None)
+    def stop(self) -> None:
+        """Close the session under its holder (on the session's loop)."""
+        self.scope.cancel()
 
     async def drain(self) -> None:
-        # A canceled *owner* is a normal close outcome. Cancellation of this
-        # waiter is still external cancellation and must propagate, while the
-        # shield lets the already-stopped owner finish its context cleanup.
-        await asyncio.shield(asyncio.gather(self.task, return_exceptions=True))
-        # A completed task's done callback may still be queued after an RPC
-        # waiter woke up. A successful drain must remove its owner synchronously.
-        self.client._sessions.discard(self)
+        """Wait until the session has left its contexts (on the session's loop)."""
+        await self.closed.wait()
 
 
 class AuthorizedHTTPClient(MCPBaseClient):
@@ -1166,35 +1040,35 @@ class AuthorizedHTTPClient(MCPBaseClient):
         self._provider = provider
         self._signin = signin
         self._closed = False
-        self._sessions: set[_SessionConnection] = set()
+        self._sessions: set[_OpenSession] = set()
 
     async def aclose(self) -> None:
-        """Disable this provider and cancel/drain sessions before forgetting its cache."""
+        """Forget the sign-in: stop every session opened through this client, and wait for them.
+
+        A call in flight on one fails with a connection error, and a later ``connect_to_server``
+        raises without reaching the server. A session the calling task holds itself is not
+        stopped under it: it ends when that task leaves it.
+        """
         self._closed = True
         self._signin.cancel()
         here = asyncio.get_running_loop()
-        connections = []
-        for connection in list(self._sessions):
-            loop = connection.task.get_loop()
-            if loop is here:
-                connection.stop()
-                connections.append(connection)
-            elif not loop.is_closed():
-                # A session another event loop holds: ask that loop to stop it. Its task cannot
-                # be awaited from here. Known limit: with two loops, calls on the other loop can
+        current = asyncio.current_task()
+        waiting = []
+        for opened in list(self._sessions):
+            if opened.task is current:
+                continue
+            if opened.loop is here:
+                opened.stop()
+                waiting.append(opened)
+            elif not opened.loop.is_closed():
+                # A session another event loop holds: ask that loop to stop it. It cannot be
+                # awaited from here. Known limit: with two loops, calls on the other loop can
                 # still stall, because the OAuth provider's anyio lock is shared across loops.
                 try:
-                    loop.call_soon_threadsafe(connection.stop)
+                    opened.loop.call_soon_threadsafe(opened.stop)
                 except RuntimeError:  # the loop closed in between
                     pass
-        current = asyncio.current_task()
-        await asyncio.gather(
-            *(
-                connection.drain()
-                for connection in connections
-                if current is not connection.task and current not in connection.operations
-            )
-        )
+        await asyncio.gather(*(opened.drain() for opened in waiting))
 
     @property
     def transport(self) -> Literal["sse", "stdio", "streamable-http"]:
@@ -1204,9 +1078,8 @@ class AuthorizedHTTPClient(MCPBaseClient):
     def reuse_session(self) -> bool:
         """Whether a tool may keep one session open for its calls.
 
-        Yes over streamable HTTP: this client still owns the session, so forgetting the sign-in
-        (``aclose``) stops it under the tool, whose next call then fails as it always did. Not
-        over SSE, where the SDK's transport reports a refused request to nobody.
+        Yes over streamable HTTP; forgetting the sign-in (``aclose``) stops it under the tool.
+        Not over SSE, where the SDK's transport reports a refused request to nobody.
         """
         return self._transport == "streamable-http"
 
@@ -1216,29 +1089,32 @@ class AuthorizedHTTPClient(MCPBaseClient):
 
     @asynccontextmanager
     async def connect_to_server(self) -> AsyncGenerator[ClientSession, None]:
-        """Yield a session facade whose async calls run in a dedicated owner group.
+        """Open a session in the calling task and yield the SDK's session.
 
-        Transport/SDK contexts enter and exit on the owner task. External
-        callers receive connection errors on close, never task cancellation.
+        ``aclose`` stops it under its holder, which then gets a ``ConnectionError``, not a
+        cancellation of its task.
         """
         if self._closed:
             raise RuntimeError(
                 "MCP authentication was forgotten; connect again for a fresh sign-in"
             )
-        connection = _SessionConnection(self)
-        self._sessions.add(connection)
-        failed = False
+        opened = _OpenSession()
+        self._sessions.add(opened)
+        entered = False
         try:
-            session = await asyncio.shield(connection.ready)
-            yield session
-        except BaseException:
-            failed = True
-            raise
+            with opened.scope:
+                async with self._connect_transport() as session:
+                    entered = True
+                    yield session
         finally:
-            connection.stop(cancel=failed)
-            await connection.drain()
-            if not failed and connection.error is not None:
-                raise connection.error
+            self._sessions.discard(opened)
+            opened.closed.set()
+        if opened.scope.cancelled_caught:
+            raise ConnectionError(
+                "MCP session was closed: MCP authentication was forgotten"
+                if entered
+                else "MCP session closed while opening: MCP authentication was forgotten"
+            )
 
     @asynccontextmanager
     async def _connect_transport(self) -> AsyncGenerator[ClientSession, None]:
@@ -1256,8 +1132,7 @@ class AuthorizedHTTPClient(MCPBaseClient):
                 await session.initialize()
                 yield session
             return
-        # Lets a tool tell a call the server refused (HTTP 404, session unknown) from one it ran,
-        # and reports the failures the SDK drops (a reply that breaks off, a 404 to a reply).
+        # Reports the failures the SDK drops (a reply that breaks off, a 404 to a reply).
         watch = SessionWatch(seconds)
         http_client = httpx.AsyncClient(
             headers=self._headers or None,

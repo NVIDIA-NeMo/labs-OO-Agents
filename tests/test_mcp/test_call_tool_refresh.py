@@ -132,14 +132,53 @@ async def test_401_without_refresh_ctx_raises_actionable():
         await tool._call_tool("x", {})
 
 
+class _RefusedOpeningClient(_FakeClient):
+    """Its first ``fail_opens`` sessions are refused with 401 while they open."""
+
+    def __init__(self, fail_opens: int):
+        super().__init__(fail_times=0)
+        self.fail_opens = fail_opens
+
+    def connect_to_server(self):
+        if self.fail_opens > 0:
+            self.fail_opens -= 1
+
+            class _Refused:
+                async def __aenter__(self):
+                    raise ExceptionGroup("tg", [_http_401()])
+
+                async def __aexit__(self, *a):
+                    return False
+
+            return _Refused()
+        return super().connect_to_server()
+
+
 @pytest.mark.asyncio
-async def test_401_with_refresh_retries_once(monkeypatch):
-    # First call 401s; after a successful refresh the retry succeeds.
-    client = _FakeClient(fail_times=1)
-    tool = _make_tool(client, refresh_ctx={"server_url": "https://example/mcp"})
+async def test_a_401_under_a_kept_session_is_not_resent(monkeypatch):
+    # The call failed under its session: it may have run, so it is not sent again, not even
+    # after a token refresh. The next call opens a new session.
+    tool = _make_tool(_FakeClient(fail_times=1), refresh_ctx={"server_url": "https://example/mcp"})
+    refreshes = []
 
     async def fake_refresh():
-        return True  # pretend the token refreshed; same fake client now succeeds
+        refreshes.append(1)
+        return True
+
+    monkeypatch.setattr(tool, "_refresh_access_token", fake_refresh)
+    with pytest.raises(RuntimeError, match="401 Unauthorized.*may have run"):
+        await tool._call_tool("x", {})
+    assert refreshes == []
+    assert await tool._call_tool("x", {}) == "ok"
+
+
+@pytest.mark.asyncio
+async def test_a_401_while_the_session_opens_refreshes_and_opens_again(monkeypatch):
+    # The opening was refused, so the call was not sent: it goes to a new session once.
+    tool = _make_tool(_RefusedOpeningClient(1), refresh_ctx={"server_url": "https://example/mcp"})
+
+    async def fake_refresh():
+        return True  # pretend the token refreshed; the next opening succeeds
 
     monkeypatch.setattr(tool, "_refresh_access_token", fake_refresh)
     assert await tool._call_tool("x", {}) == "ok"
@@ -147,7 +186,7 @@ async def test_401_with_refresh_retries_once(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_401_refresh_fails_raises_actionable(monkeypatch):
-    tool = _make_tool(_FakeClient(fail_times=2), refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _make_tool(_RefusedOpeningClient(2), refresh_ctx={"server_url": "https://example/mcp"})
 
     async def fake_refresh():
         return False

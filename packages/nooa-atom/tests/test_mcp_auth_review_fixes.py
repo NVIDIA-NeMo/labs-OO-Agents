@@ -282,12 +282,11 @@ async def test_many_session_owners_and_parallel_calls_drain_without_caller_cance
     monkeypatch.setattr(client, "_connect_transport", transport)
 
     async def caller():
-        async with client.connect_to_server() as session:
-            errors = await asyncio.gather(
-                session.call_tool("a", {}), session.call_tool("b", {}), return_exceptions=True
-            )
-            assert all(isinstance(error, RuntimeError) for error in errors)
-            assert asyncio.current_task().cancelling() == 0
+        # Forgetting the sign-in closes the session under its holder: a connection error.
+        with pytest.raises(ConnectionError, match="authentication was forgotten"):
+            async with client.connect_to_server() as session:
+                await asyncio.gather(session.call_tool("a", {}), session.call_tool("b", {}))
+        assert asyncio.current_task().cancelling() == 0
         return "continued"
 
     callers = [asyncio.create_task(caller()) for _ in range(3)]
@@ -354,11 +353,12 @@ async def test_session_opening_and_caller_cleanup_are_owned(tmp_path, monkeypatc
             assert calling.cancelling() == 1
         else:
             await asyncio.wait_for(client.aclose(), 2)
-            with pytest.raises(RuntimeError, match="closed while opening"):
+            with pytest.raises(ConnectionError, match="closed while opening"):
                 await asyncio.wait_for(calling, 2)
             assert calling.cancelling() == 0
     assert exited.is_set()
-    assert all(task.done() for task in owners)
+    # The caller's task holds the session itself (no owner task of the client's own).
+    assert all(task.done() or task is asyncio.current_task() for task in owners)
     assert not client._sessions
     await client.aclose()
 
@@ -438,7 +438,7 @@ async def test_real_sdk_transport_tool_close_keeps_host_turn_running(tmp_path, m
         tool = MCPTool(client, "synthetic")
 
         async def turn():
-            with pytest.raises((RuntimeError, McpError)):
+            with pytest.raises((RuntimeError, McpError, ConnectionError), match="may have run"):
                 await tool._invoke("echo", {"text": "synthetic"})
             assert asyncio.current_task().cancelling() == 0
             return "host continued"
@@ -526,7 +526,7 @@ async def test_owner_close_during_sdk_discovery_preserves_cache_and_host(tmp_pat
     monkeypatch.setattr(client, "_connect_transport", transport)
 
     async def turn():
-        with pytest.raises(RuntimeError, match="closed while opening"):
+        with pytest.raises(ConnectionError, match="closed while opening"):
             async with client.connect_to_server():
                 pass
         return asyncio.current_task().cancelling()
@@ -590,9 +590,10 @@ async def test_cancelling_close_waiter_does_not_recancel_owner_cleanup(tmp_path,
     body_release = asyncio.Event()
 
     async def caller():
-        async with client.connect_to_server():
-            opened.set()
-            await body_release.wait()
+        with pytest.raises(ConnectionError, match="authentication was forgotten"):
+            async with client.connect_to_server():
+                opened.set()
+                await body_release.wait()
         assert asyncio.current_task().cancelling() == 0
 
     calling = asyncio.create_task(caller())
@@ -655,8 +656,7 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
             calls += 1
             return httpx.Response(status, json={"error": "synthetic"})
         if payload["method"] == "tools/list":
-            # A tool's session lists the server's tools when it opens. ``echo`` is listed, so its
-            # call is one request and the failure is that call's own: a 401 may be refreshed.
+            # The SDK may list the tools after a call's reply; ``echo`` is listed.
             tool = {"name": "echo", "inputSchema": {"type": "object"}}
             return httpx.Response(
                 200, json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": [tool]}}
@@ -679,9 +679,9 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
     monkeypatch.setattr(tool, "_refresh_access_token", refresh)
     try:
         if invoke == "_invoke":
-            with pytest.raises(ExceptionGroup) as caught:
+            with pytest.raises(ConnectionError, match="may have run") as caught:
                 await asyncio.wait_for(tool._invoke("echo", {}), 2)
-            leaves = _flatten_exceptions(caught.value)
+            leaves = _flatten_exceptions(caught.value.__cause__)
             assert any(
                 isinstance(leaf, httpx.HTTPStatusError) and leaf.response.status_code == status
                 for leaf in leaves
@@ -690,44 +690,15 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
             with pytest.raises(RuntimeError) as caught:
                 await asyncio.wait_for(tool._call_tool("echo", {}), 2)
             assert f"HTTP {status}" in str(caught.value)
+            assert "may have run" in str(caught.value)
             assert secret not in str(caught.value)
-            assert refreshes == (1 if status == 401 else 0)
+            assert refreshes == 0  # a call that failed under its session is not sent again
         assert calls == 1
         assert asyncio.current_task().cancelling() == 0
         assert not client._sessions
         await asyncio.sleep(0)  # Host continuation, not a canceled turn task.
     finally:
         await asyncio.wait_for(client.aclose(), 2)
-
-
-@pytest.mark.parametrize("cancel", ["raise", "self_cancel"])
-async def test_independently_cancelled_rpc_completes_without_owner_failure(
-    tmp_path, monkeypatch, cancel
-):
-    storage, provider = await seeded_provider(tmp_path)
-    client = AuthorizedHTTPClient(storage.server_url, provider=provider, signin=PastedSignIn())
-
-    class Session:
-        async def call_tool(self, name, args):
-            if name == "cancel":
-                if cancel == "self_cancel":
-                    asyncio.current_task().cancel()
-                    await asyncio.sleep(0)
-                raise asyncio.CancelledError
-            return "still usable"
-
-    @asynccontextmanager
-    async def transport():
-        async with anyio.create_task_group():
-            yield Session()
-
-    monkeypatch.setattr(client, "_connect_transport", transport)
-    async with client.connect_to_server() as session:
-        with pytest.raises(RuntimeError, match="request was cancelled"):
-            await asyncio.wait_for(session.call_tool("cancel", {}), 2)
-        assert await asyncio.wait_for(session.call_tool("normal", {}), 2) == "still usable"
-        assert asyncio.current_task().cancelling() == 0
-    assert not client._sessions
 
 
 @pytest.mark.parametrize("expired", [False, True])
@@ -924,10 +895,8 @@ def _text_reply(payload, text):
     return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
 
 
-async def test_overlapping_calls_on_a_signed_in_session_that_failed_may_have_run(monkeypatch):
-    # The sign-in client hands its transport's error to the calls in flight. The tool must still
-    # learn it as the reason its session ended, and report every overlapping call as one that
-    # may have run (as for any other client), not as the bare error of one of them.
+async def test_calls_on_a_signed_in_session_that_failed_may_have_run(monkeypatch):
+    # The transport fails under two calls: each says that it may have run, none is sent again.
     release = asyncio.Event()
     ran: list[str] = []
 

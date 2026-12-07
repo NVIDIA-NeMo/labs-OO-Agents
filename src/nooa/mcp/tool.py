@@ -706,19 +706,8 @@ class _HeldSession:
         self.ready.add_done_callback(lambda done: done.cancelled() or done.exception())
         # Why the session ended, when the transport or the server ended it.
         self.error: BaseException | None = None
-        # The calls waiting for a reply, and the most that waited at once since the session was
-        # last idle after a success. More than one means a failure cannot be pinned on one call.
+        # The calls waiting for a reply.
         self.calls: set[asyncio.Future[Any]] = set()
-        self.overlap = 0
-        # The tools the server listed when the session opened; None when the session cannot
-        # list. The SDK answers a call of a listed tool with one request, and of any other
-        # tool with two: the call, then a listing. Only a one-request call can be pinned down.
-        self.listed: frozenset[str] | None = None
-        # Calls their callers cancelled whose request may still be in flight: the server may run
-        # them yet, so they overlap later calls until the transport says no request is in flight.
-        self.lingering = 0
-        # The session handed out, whose transport tells when the cancelled calls have ended.
-        self.session: Any = None
         # Set when the session takes no new calls and closes once the calls in flight are done.
         self.draining = False
         # The callers waiting for the session to open.
@@ -740,21 +729,6 @@ class _HeldSession:
         asked = False
         try:
             async with self.client.connect_to_server() as session:
-                # The SDK lists a server's tools after the first reply it has to validate. A
-                # failure of that second request would look like a failed call and send it
-                # again, though the tool ran. Listing here, every page, makes the call of a
-                # listed tool a single request: the SDK caches what it lists.
-                if callable(getattr(session, "list_tools", None)):
-                    try:
-                        found = await self._list_or_fail(session)
-                        self.listed = frozenset(tool.name for tool in found.tools)
-                    except Exception as exc:
-                        if _session_failed(exc):
-                            raise
-                        # The listing only tells which calls can be sent again. A server that
-                        # cannot list, or pages wrongly, still serves calls: none is repeated.
-                        self.listed = frozenset()
-                        logger.debug("MCP tool listing at session open failed", exc_info=exc)
                 self.ready.set_result(session)
                 failure = await self._stopped_or_failed(session)
                 if failure is not None:
@@ -794,31 +768,6 @@ class _HeldSession:
                 self.error = failure
             raise
 
-    @staticmethod
-    async def _list_or_fail(session: Any) -> _DiscoveredTools:
-        """List the tools, or raise ``SessionOpenFailed`` once the client reports the session ended.
-
-        The SDK drops a listing whose reply broke off; it would wait for its read timeout.
-        """
-        failed = _session_failure(session)
-        if failed is None:
-            return await _list_all_tools(session)
-        listing = asyncio.ensure_future(_list_all_tools(session))
-        try:
-            await asyncio.wait({listing, failed}, return_when=asyncio.FIRST_COMPLETED)
-        except BaseException:
-            listing.cancel()
-            raise
-        if listing.done():
-            return listing.result()
-        listing.cancel()
-        await asyncio.gather(listing, return_exceptions=True)
-        failure = failed.result() if not failed.cancelled() else None
-        raise SessionOpenFailed(
-            "the MCP session failed while it opened"
-            + (f": {_describe_exception(failure)}" if isinstance(failure, BaseException) else "")
-        ) from (failure if isinstance(failure, BaseException) else None)
-
     async def _stopped_or_failed(self, session: Any) -> BaseException | None:
         """Wait until asked to stop, or until the client reports that the session ended.
 
@@ -853,21 +802,6 @@ class _HeldSession:
             and not self._stop.is_set()
             and not self.draining
         )
-
-    def settle_lingering(self, session: Any) -> None:
-        """Forget the cancelled calls once the transport has no request in flight.
-
-        A client that cannot tell (stdio, for one) keeps counting them for the session's life.
-        """
-        if not self.lingering:
-            return
-        in_flight = getattr(session, "nooa_requests_in_flight", None)
-        if callable(in_flight) and in_flight() == 0:
-            self.lingering = 0
-
-    def one_request(self, tool_name: str) -> bool:
-        """Whether a call of ``tool_name`` is a single request on this session."""
-        return self.listed is None or tool_name in self.listed
 
     def stop(self) -> None:
         """Ask the owner to close the session; safe from any thread, and after the loop closed."""
@@ -986,8 +920,7 @@ def _timed_out(exc: BaseException) -> bool:
 def _session_unknown(exc: BaseException) -> bool:
     """Whether the session is unknown to a streamable-HTTP server (the SDK's report of an HTTP 404).
 
-    A server could send the same code and words as its own answer, after running the tool. The
-    session is then gone either way, but the call is never repeated on this evidence.
+    A server could send the same code and words as its own answer; the session is gone either way.
     """
     return any(_sdk_error(leaf) == _SDK_SESSION_UNKNOWN for leaf in _flatten_exceptions(exc))
 
@@ -1032,13 +965,12 @@ def _write_failed(exc: BaseException) -> bool:
     )
 
 
-def _take_refused_call(session: Any, tool_name: str) -> bool:
-    """Whether the client itself saw a call of ``tool_name`` refused with HTTP 404; uses the record up.
-
-    See ``RefusedToolCalls``. A session without the record never proves a refusal.
-    """
-    take = getattr(session, "nooa_take_refused_call", None)
-    return callable(take) and take(tool_name) is True
+def _unauthorized(exc: BaseException) -> bool:
+    """Whether the server refused a request with HTTP 401."""
+    return any(
+        isinstance(leaf, httpx.HTTPStatusError) and leaf.response.status_code == 401
+        for leaf in _flatten_exceptions(exc)
+    )
 
 
 def tool_retired(tool: Any) -> bool:
@@ -1086,11 +1018,11 @@ class MCPTool:
     The instance keeps one session open from its first tool call, so a server that keeps
     state per session (a browser's page, a shell's working directory, a stdio process) sees
     one session, not a new one for every call. ``await nooa.mcp.close_tool(tool)`` closes it;
-    a tool that is dropped closes it too. A session that fails is replaced: a call that
-    provably did not run (a write to a closed stream, or a call the HTTP client saw refused
-    with 404) is tried once more on the new session, any other failed call is reported and
-    the next call uses the new session. A client that manages
-    the lifetime of its own sessions sets ``reuse_session = False`` and gets one per call.
+    a tool that is dropped closes it too. A call whose session fails under it fails with
+    ``ConnectionError`` as its cause, saying that it may have run; it is not sent again, and
+    the next call opens a new session. Only a call that provably was not sent (its session
+    failed while it opened, or the write of its request found the stream closed) goes to a
+    new session once. A client sets ``reuse_session = False`` to get a session per call.
 
     Example Usage:
     >>> # Custom child class
@@ -1112,8 +1044,8 @@ class MCPTool:
             server_name: Name of the server this tool instance targets
             refresh_ctx: Optional context for auto-refreshing OAuth on a 401
                 during a tool call (server_url + oauth params + transport bits).
-                When present, ``_call_tool`` silently refreshes the access token
-                and retries once on a 401 instead of surfacing the raw error.
+                When present, a session refused with 401 while it opens refreshes the
+                access token and opens again; the call had not been sent.
         """
         self._client = client
         self._server_name = server_name
@@ -1153,17 +1085,13 @@ class MCPTool:
         except MCPToolError:
             raise  # The server's own error: its message, not a transport failure.
         except Exception as exc:
-            # A cached access token can expire between connect and call. Surface
-            # the *real* cause (a streaming MCP transport otherwise masks a 401
-            # behind ResponseNotRead / an opaque TaskGroup ExceptionGroup), and
-            # if it's a 401 and we have refresh context, transparently refresh
-            # the token and retry ONCE before giving up.
+            # Surface the *real* cause: a streaming MCP transport otherwise masks a 401 behind
+            # ResponseNotRead / an opaque TaskGroup ExceptionGroup.
             leaves = _flatten_exceptions(exc)
-            is_401 = any(
-                isinstance(leaf, httpx.HTTPStatusError) and leaf.response.status_code == 401
-                for leaf in leaves
-            )
-            if is_401 and self._refresh_ctx:
+            is_401 = _unauthorized(exc)
+            if is_401 and self._refresh_ctx and not getattr(self._client, "reuse_session", True):
+                # A session per call: a cached access token can expire between connect and call.
+                # Refresh it and try once more. A kept session refreshes when it opens instead.
                 refreshed = await self._refresh_access_token()
                 if refreshed:
                     try:
@@ -1244,7 +1172,11 @@ class MCPTool:
         return result
 
     async def _call_on_held_session(self, tool_name: str, clean_args: dict[str, Any]) -> Any:
-        """Call the tool on the session this instance keeps open; replace a session that failed."""
+        """Call the tool on the session this instance keeps open; replace a session that failed.
+
+        A call is sent again, once, only when it provably was not sent: its session failed while
+        it opened, or the write of its request found the stream closed.
+        """
         for attempt in (1, 2):
             held = self._hold_session()
             held.waiters += 1
@@ -1259,29 +1191,17 @@ class MCPTool:
                 raise  # Otherwise the opening goes on for the other callers.
             except Exception as exc:
                 self._drop_session(held)
-                if attempt == 1 and _open_failed(exc):
-                    # The client saw the session fail while it opened: the call was not sent.
+                if attempt == 1 and await self._open_again(exc):
                     await held.wait_closed(_OWNER_REPORT_SECONDS)
-                    continue
+                    continue  # the call was not sent
                 raise
             except BaseException:
                 self._drop_session(held)
                 raise
             finally:
                 held.waiters -= 1
-            if getattr(session, "closing", False) is True and attempt == 1:
-                # A client that owns its sessions (nooa-atom's sign-in client) closed this one,
-                # for example after its transport failed. Nothing was sent: use a new session.
-                self._drop_session(held)
-                await held.wait_closed(_OWNER_REPORT_SECONDS)
-                continue
-            held.session = session
-            if not held.calls:
-                # Cancelled calls whose requests have ended since no longer count.
-                self._call_left_a_live_session(held)
             call = asyncio.ensure_future(session.call_tool(tool_name, clean_args))
             held.calls.add(call)
-            held.overlap = max(held.overlap, len(held.calls) + held.lingering)
             try:
                 # The transport's errors reach the session's owner, not this call: without the
                 # race a call would wait for its read timeout after the session is already gone.
@@ -1289,92 +1209,55 @@ class MCPTool:
                     {call, held.task, held.closed}, return_when=asyncio.FIRST_COMPLETED
                 )
             except asyncio.CancelledError:
-                call.cancel()
-                held.calls.discard(call)
-                # Its request may still be in flight, and the server may still run the tool: it
-                # counts as a call that overlaps the next ones until the transport is idle.
-                held.lingering += 1
-                self._call_left_a_live_session(held)
+                call.cancel()  # the session stays open for the next calls
                 raise
             finally:
                 held.calls.discard(call)
                 if held.draining and not held.calls:
                     held.stop()  # the last call of a session that takes no new ones
-            # Whether a failure of the transport cannot be pinned on this call: other calls
-            # shared the session, or this call was more than one request. Read now: later calls
-            # may finish and start the count anew while this one waits for the owner's report.
-            one_request = held.one_request(tool_name)
-            overlapped = held.overlap > 1 or not one_request
             if not call.done():
                 call.cancel()
                 await asyncio.gather(call, return_exceptions=True)
                 self._drop_session(held)
-                raise self._ended_under_a_call(held, overlapped=overlapped)
+                raise self._ended_under_a_call(held) from held.error
             try:
-                result = call.result()
-                self._call_left_a_live_session(held)
-                return result
-            except asyncio.CancelledError:
-                raise
-            except BaseException as exc:
-                ended = held.task.done() or getattr(session, "closing", False) is True
-                if not (_session_failed(exc) or ended):
-                    self._call_left_a_live_session(held)
+                return call.result()
+            except Exception as exc:
+                if not (_session_failed(exc) or held.task.done()):
                     raise  # an error around a healthy session, which keeps its state
-                if _timed_out(exc) or _session_unknown(exc):
-                    # This request got its answer; the other calls in flight get their own. The
-                    # session takes no new call and closes after them.
-                    self._retire_session(held)
-                else:
+                if attempt == 1 and _write_failed(exc):
                     self._drop_session(held)
-                    # The owner may be about to report why the transport ended.
+                    # The owner may be about to report that the transport failed first.
                     await held.wait_closed(_OWNER_REPORT_SECONDS)
-                if attempt == 1 and one_request:
-                    # Trying again is safe only when the server provably did not run the tool,
-                    # and only for a call that is one request: with two, the tool may have run
-                    # before the second one failed.
-                    if _write_failed(exc) and held.error is None:
-                        continue  # nothing was sent, whatever else was in flight
-                    if _session_unknown(exc) and _take_refused_call(session, tool_name):
-                        # The client saw the server refuse a call of this tool with HTTP 404.
-                        # The SDK's error alone is no proof, because a server can send it too.
-                        continue
-                if held.error is not None:
-                    raise self._ended_under_a_call(held, overlapped=overlapped) from exc
-                raise
+                    if held.error is None:
+                        continue  # the request never left
+                else:
+                    # No new call on this session; the calls in flight on it get their answers.
+                    self._retire_session(held)
+                raise self._ended_under_a_call(held, exc) from (held.error or exc)
         raise AssertionError("unreachable")  # pragma: no cover
 
-    @staticmethod
-    def _call_left_a_live_session(held: _HeldSession) -> None:
-        """A call ended while its session lives on: once none is waiting, overlap starts anew.
+    async def _open_again(self, exc: BaseException) -> bool:
+        """Whether a call whose session failed to open may go to a new session (it was not sent).
 
-        A call that leaves because the session failed does not come here, so it still counts
-        for the calls that are waiting when the cause is reported.
+        Yes when the client saw the opening fail (``SessionOpenFailed``), and when the server
+        refused the opening with HTTP 401 and the access token could be refreshed.
         """
-        if not held.calls and held.usable:
-            held.settle_lingering(held.session)
-            if not held.lingering:
-                held.overlap = 0
+        if _open_failed(exc):
+            return True
+        return bool(self._refresh_ctx) and _unauthorized(exc) and await self._refresh_access_token()
 
-    def _ended_under_a_call(self, held: _HeldSession, *, overlapped: bool) -> BaseException:
-        """What a call reports when its session ended while it waited for the reply.
-
-        ``overlapped`` says whether other calls shared the session with this one, as seen when
-        this call ended.
-        """
-        closed = ConnectionError(
-            f"the session with MCP server {self._server_name!r} was closed during the call"
-        )
-        if held.error is None:
-            return closed
-        if not overlapped:
-            # The only request in flight is the one the transport failed on, for example the one
-            # an expired token was refused for: the caller may refresh the token and send it again.
-            return held.error
-        # Several calls overlapped and the transport failed on one of them. The others may have
-        # run on the server, so none is reported in a way that would send it again. The count is
-        # kept across calls that already failed, which leave before the owner reports the cause.
-        details = _describe_exceptions(_flatten_exceptions(held.error))
+    def _ended_under_a_call(
+        self, held: _HeldSession, exc: BaseException | None = None
+    ) -> ConnectionError:
+        """What a call reports when its session ended under it: the server may have run it."""
+        error = held.error or exc
+        if error is None:
+            return ConnectionError(
+                f"the session with MCP server {self._server_name!r} was closed during the call; "
+                "the call may have run"
+            )
+        details = _describe_exceptions(_flatten_exceptions(error))
         return ConnectionError(
             f"the session with MCP server {self._server_name!r} ended during the call"
             + (f" ({details})" if details else "")
@@ -1503,8 +1386,7 @@ def _create_tool_instance(
     Shared by the sync and async factories: from here on the work is pure CPU
     on an already-connected client, so it is identical either way.
 
-    ``refresh_ctx`` is stashed on the instance so ``_call_tool`` can
-    transparently refresh the OAuth token and retry once on a 401 mid-session —
+    ``refresh_ctx`` is stashed on the instance so that a 401 can refresh the OAuth token:
     cached access tokens can expire between connect and call.
     """
     tool_specs = []

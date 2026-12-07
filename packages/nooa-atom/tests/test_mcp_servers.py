@@ -325,10 +325,10 @@ def _count(reply) -> int:
     return int(reply)
 
 
-async def test_an_http_server_that_forgot_the_session_is_reached_again_within_the_call(
+async def test_a_call_to_an_http_server_that_forgot_the_session_fails_and_the_next_one_reconnects(
     servers, counter_server
 ):
-    # A server a user configures goes through the sign-in client, which owns its sessions. An
+    # A server a user configures goes through the sign-in client. An
     # agent pauses for minutes between calls, and servers expire idle sessions meanwhile.
     servers.register("remote", url=counter_server["url"])
     approve(servers, "remote")
@@ -338,7 +338,10 @@ async def test_an_http_server_that_forgot_the_session_is_reached_again_within_th
     try:
         assert [_count(await remote.bump()) for _ in range(2)] == [1, 2]  # one session
         counter_server["restart"]()  # the server no longer knows that session
-        # The client saw the call refused with 404: it is sent again on a new session.
+        # The SDK's 404 error ("Session terminated") alone is no proof that the call did not run:
+        # it fails, and is not sent again. The next call opens a new session.
+        with pytest.raises(RuntimeError, match="may have run"):
+            await remote.bump()
         assert [_count(await remote.bump()) for _ in range(2)] == [1, 2]
     finally:
         await servers.aclose()
@@ -923,10 +926,10 @@ def fragile_server(tmp_path, monkeypatch, request):
     process.wait()
 
 
-# The connect lists on a session of its own; the second listing is the one the tool's session
-# makes when it opens.
+# The connect lists on a session of its own; the second listing is the one the SDK makes on the
+# tool's session after the first reply, to validate it.
 @pytest.mark.parametrize("fragile_server", [2], indirect=True)
-async def test_a_listing_that_breaks_off_when_the_tools_session_opens_does_not_hold_the_call(
+async def test_a_listing_that_breaks_off_after_a_call_fails_it_at_once_and_is_not_resent(
     servers, fragile_server
 ):
     servers.register("remote", url=fragile_server["url"])
@@ -934,10 +937,12 @@ async def test_a_listing_that_breaks_off_when_the_tools_session_opens_does_not_h
     assert await servers.connect(["remote"]) == ["remote"]
     try:
         started = time.monotonic()
-        # The call waited for the whole 60 s timeout before; now it goes to a new session.
-        assert await servers.agent.remote.bump() == "ok"
+        # The call waited for the whole 60 s timeout before; now it fails at once. It ran.
+        with pytest.raises(RuntimeError, match="may have run"):
+            await servers.agent.remote.bump()
         assert time.monotonic() - started < 5
         assert fragile_server["runs"]().count("bump") == 1
+        assert await servers.agent.remote.bump() == "ok"  # the next call: a new session
     finally:
         await servers.aclose()
 

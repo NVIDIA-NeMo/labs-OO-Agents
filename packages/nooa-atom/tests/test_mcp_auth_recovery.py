@@ -397,7 +397,7 @@ async def test_forget_auth_drains_live_alias_and_disables_old_provider(
     else:
         assert servers.connected() == []
     assert calling.done() and not calling.cancelled() and calling.cancelling() == 0
-    with pytest.raises(RuntimeError, match="closed while opening"):
+    with pytest.raises(ConnectionError, match="closed while opening"):
         await calling
     assert not client._sessions and not provider.context.lock.locked()
     assert signin._pasted.cancelled() and storage._entry() == {}
