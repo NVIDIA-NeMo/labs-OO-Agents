@@ -104,26 +104,39 @@ def attr_name(name: str) -> str:
     return name.replace("-", "_").replace(" ", "_")
 
 
-ALLOWED_NAME_TEXT = "letters, digits, spaces, '-' and '_', not starting with a digit or '_'"
+ALLOWED_NAME_TEXT = (
+    "letters, digits, spaces, '-' and '_', not starting with a digit or '_', "
+    "one separator at a time"
+)
 
 
 def name_problem(name: str) -> str | None:
     """Why ``name`` cannot become ``self.<attr>``, in plain words (``None``: it can)."""
     attr = attr_name(name)
-    if attr.isidentifier() and not keyword.iskeyword(attr) and not attr.startswith("_"):
+    if (
+        attr.isidentifier()
+        and not keyword.iskeyword(attr)
+        and not attr.startswith("_")
+        and "__" not in attr
+    ):
         return None
     bad = sorted({ch for ch in name if not (ch.isalnum() or ch in " -_")})
     if bad:
         return "it contains " + ", ".join(repr(ch) for ch in bad)
     if not name or name[0].isdigit() or attr.startswith("_"):
         return "it starts with a digit or '_'"
+    if "__" in attr:
+        # Tool-calling hosts name a tool mcp__<server>__<tool>: it must read one way.
+        return "it has two of ' ', '-' and '_' in a row"
     return "it is a reserved word"
 
 
 def suggest_name(name: str) -> str:
     """A usable server name close to ``name``: other characters become spaces."""
     safe = re.sub(r"[^0-9A-Za-z _-]+", " ", name)
-    safe = re.sub(r" {2,}", " ", safe).strip(" -_")
+    # One separator at a time: "a  b", "a--b" and "a _b" all mean self.a__b.
+    safe = re.sub(r"[ _-]{2,}", lambda run: " " if " " in run.group() else run.group()[0], safe)
+    safe = safe.strip(" -_")
     if not safe:
         return "mcp-server"
     if safe[0].isdigit():

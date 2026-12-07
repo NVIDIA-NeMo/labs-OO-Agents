@@ -174,7 +174,8 @@ def bad_name(workspace, monkeypatch):
 
 BAD_NAME_TEXT = (
     "MCP server name 'MaaS NVBugs (web)' can't be used: it contains '(', ')'. "
-    "Allowed: letters, digits, spaces, '-' and '_', not starting with a digit or '_'. "
+    "Allowed: letters, digits, spaces, '-' and '_', not starting with a digit or '_', "
+    "one separator at a time. "
     "Rename it, for example to 'MaaS NVBugs web'."
 )
 

@@ -617,6 +617,9 @@ def test_loading_settings_tells_once_about_an_unusable_name(servers):
         ("1password", "mcp 1password"),
         ("class", "class server"),
         ("!!!", "mcp-server"),
+        ("a__b", "a_b"),
+        ("MaaS  NVBugs", "MaaS NVBugs"),
+        ("glean--direct", "glean-direct"),
     ],
 )
 def test_an_unusable_name_gets_a_usable_suggestion(name, suggested):
@@ -636,3 +639,12 @@ def test_an_unknown_name_names_the_closest_configured_server(servers):
         ValueError, match=r"^No MCP server named 'zzz'\. Configured servers: 'probe'\.$"
     ):
         servers.approval_request("zzz")
+
+
+@pytest.mark.parametrize("name", ["a__b", "MaaS  NVBugs", "glean--direct", "a _b"])
+def test_two_separators_in_a_row_are_refused(name):
+    from nooa_atom.skills.mcp_servers import name_problem, suggest_name
+
+    # Tool-calling hosts name a tool mcp__<server>__<tool>: it must read one way.
+    assert name_problem(name) == "it has two of ' ', '-' and '_' in a row"
+    assert name_problem(suggest_name(name)) is None
