@@ -388,9 +388,10 @@ class AtomAgentBase(InteractiveAgent):
             self.slash_commands.add_skills_dir(path)
         self._workspace_trusted = True
         notice, self._untrusted_notice = self._untrusted_notice, None
-        if notice is None:
-            return
-        self.skills.registry.remove_notice(notice.status_line)
+        if notice is not None:
+            self.skills.registry.remove_notice(notice.status_line)
+        # Tell the agent after every switch to trusted, also when the folder had
+        # nothing of its own at start: another session may have added a skill.
         text = (
             "This folder is now trusted. Skills in .nooa/skills are active; activate skills "
             "from other directories with self.skills.activate([...])."

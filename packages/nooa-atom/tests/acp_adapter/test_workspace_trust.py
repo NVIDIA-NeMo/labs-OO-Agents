@@ -323,3 +323,30 @@ def test_trust_prompt_switch_values(monkeypatch):
         assert trust_prompt_enabled() is enabled
     monkeypatch.delenv("NOOA_ATOM_TRUST_PROMPT")
     assert trust_prompt_enabled()
+
+
+async def test_a_stop_before_the_start_question_opens_cancels_the_prompt(
+    make_adapter, workspace, client, untrusted, monkeypatch
+):
+    """Stop while the startup question waits for the bootstrap updates: No later must not submit."""
+    from nooa_atom.acp.server import AtomACPAgent
+
+    adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC, capabilities=FORMS)
+    client.elicitation_answers = [_answer(NO)]
+    gate = asyncio.Event()
+    original = AtomACPAgent._trust_at_start
+
+    async def late_start(self, session, bridge, bootstrap):
+        await gate.wait()
+        return await original(self, session, bridge, bootstrap)
+
+    monkeypatch.setattr(AtomACPAgent, "_trust_at_start", late_start)
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    task = asyncio.create_task(adapter.prompt(session_id, [text_block("hello")]))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    await adapter.cancel(session_id)
+    gate.set()
+    response = await asyncio.wait_for(task, timeout=10)
+    assert response.stop_reason == "cancelled"
+    assert len(_forms(client)) == 1

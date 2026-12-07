@@ -587,3 +587,20 @@ async def test_failed_late_load_is_retried_next_turn(user_dir, workspace, monkey
     finally:
         await _close(first)
         await _close(second)
+
+
+async def test_trust_elsewhere_is_told_even_without_a_startup_notice(user_dir, tmp_path):
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    first = _session_agent(bare)
+    second = _session_agent(bare)
+    try:
+        assert second._untrusted_notice is None
+        assert _notifications(second) == []
+        first._trust_folder()
+        _begin_turn(second)
+        assert second._workspace_trusted
+        assert _notifications(second) == [_TRUSTED_NOTICE]
+    finally:
+        await _close(first)
+        await _close(second)

@@ -768,7 +768,12 @@ class AtomACPAgent:
                 handled = await self._run_command(session, bridge, *slash)
                 if handled is not None:
                     return handled
-            if not await self._ask_trust(session, bridge):
+            # A Stop while the prompt waits for the trust question started at
+            # session start may come before that question's form exists, so
+            # cancel() finds nothing to stop; the epoch records it.
+            epoch = self._ask_epochs.get(session_id, 0)
+            trusted_on = await self._ask_trust(session, bridge)
+            if not trusted_on or self._ask_epochs.get(session_id, 0) != epoch:
                 await bridge.flush()
                 return PromptResponse(stop_reason="cancelled")
             await self._request_title(session, text)
