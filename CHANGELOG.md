@@ -9,6 +9,41 @@ to follow semantic versioning.
 - Snapshot restore's skipped-state report now includes non-restorable static
   context blocks under `context:<key>`, alongside skipped attributes under their
   names. Both still warn and allow the remaining state to restore.
+- Breaking: context views decide what the model sees. A `ContextView` yields
+  the `Block`s, events and `CacheBoundary` of one request; a method or call
+  selects one with `context_view=`, otherwise the strategy's default
+  (`CodeActView`, `PredictView`, `DecisionContextView`) applies. See
+  `docs/context.md`.
+  - Views own their blocks (system prompt, `self`, events API, state, strategy
+    instructions). `self.context` only adds blocks: a `None` value suppresses
+    user, skill and decorator/scoped blocks, never a view's own; `None` on a
+    view's own block warns.
+    `remove_protected()`, `set_static_protected()`, `set_dynamic_protected()`,
+    `ProtectedBlockError` and `DynamicNotResolvedError` are removed.
+  - View options are constructor arguments, such as `CodeActView(state=False)`;
+    anything else, including a custom system prompt, is a custom view.
+    `Agent._resolve_system_prompt()` and `_events_api_prompt()` are removed.
+  - `EventQuery`, agent `event_query=`, `ScopedContext(events=...)` and manager
+    query overrides are removed: event selection is view code
+    (`history()`), and `self.events.query()` remains for inspection.
+  - Caching is explicit: a view places at most one `CacheBoundary`, and without
+    one NOOA adds no `cache_control` marker. `CachedBlockFormatter` is removed
+    and `cache_control_injection_points` raises `ValueError`.
+  - The renderer no longer evicts: `render_context()` takes no context limit,
+    and `BlockMetadata.truncated` is renamed `evicted` (the view marks it).
+  - A new bare decorator or scoped value is rendered in the volatile suffix;
+    use `Context(..., prefix=True)` to place it in the cached prefix.
+  - `Skill.context_block` is `(key, Context(...))`, evaluated with `self`
+    bound to the skill; the `(key, "expression")` form raises `TypeError`.
+  - A skill that a `SkillRegistry` registers or loads stays hidden, from
+    `doc(self)` and from context, until it is activated.
+  - Errors that escape a view's `assemble()` raise `ContextAssemblyError`
+    and are not retried. `RequestRecovery.before_request()` is replaced by
+    `before_send()`, called after the messages are built.
+- Events carry a typed `call_id` (it was `metadata["call_id"]`), and a
+  `Summary` requires `source_call_ids`. Stored sessions are not migrated:
+  older events keep their call id only in `metadata`, and older summaries
+  load with empty `source_call_ids`, so views that filter by call leave them out.
 - Media (#597): more ways one attachment could fail every later request are
   fixed. More provider refusals count as media rejections (image size and
   dimension limits, a 413 about the attachment, Anthropic's `media_type`
@@ -139,7 +174,7 @@ to follow semantic versioning.
   `{expr!r}` gives `repr()`, and a format spec (`{self.price:.1f}` gives `1.5`) is
   applied as before. Every placeholder's text is then cut to
   `TruncationConfig.placeholder_chars` (50,000; `None`: whole). See
-  `nooa.runtime.placeholders`.
+  `nooa.placeholders`.
 - `nooa.agentdoc.TruncatingStringIO` and `FileBackedTruncatingStringIO` (and
   their `nooa.runtime` re-exports) are removed: use `nooa.snapshot.TextStream`
   and `render_output`. `LineSplitter` and `bounded_lines` move from
@@ -222,14 +257,16 @@ to follow semantic versioning.
   (exactly every 5 when nothing is archived) instead of being regenerated on
   every request. `RenderConfig(live_context=...)` takes one of
   three policy classes: `AppendedLiveContext(every_n_turns=5)` (`kind: append`,
-  default: right before a due request the runtime records the live context as
+  default: right before a due request the default context view records the live context as
   a `LiveContextSnapshot` event, a prefaced `<context>` envelope that stays in
   the history, so requests are append-only and prefix-stable; a snapshot is due
   when no snapshot is visible or five or more responses follow the last one,
   and is skipped only when no live block changed), `DynamicLiveContext()` (`kind: dynamic`, the
   previous trailing message on every request) or `NoLiveContext()` (`kind:
-  off`, static prefix and history only). `RenderConfig` is the only place the
-  policy lives: a policy object, its dict form or a bare kind name, and
+  off`, static prefix and history only). The default context views apply the
+  policy: `CodeActView(live_context=...)` sets it for one view, otherwise the
+  agent's `RenderConfig(live_context=...)` applies, as a policy object, its
+  dict form or a bare kind name, and
   `Agent(render_config=...)` also accepts the mapping form
   (`{"live_context": "off"}`); Atom reads the `render_config` key under `atom` in
   `settings.yaml` (overridden by `SessionOptions.render_config`, which
@@ -238,10 +275,8 @@ to follow semantic versioning.
   Gym sets
   `init_kwargs.render_config.live_context.kind=off`. In `off` and
   `append` the cache boundary follows the last event. The `dynamic_context` stamp on
-  responses is unchanged (observability only). `RenderConfig(live_context=...)`
-  configures its formatter and refuses an explicit `block_formatter` alongside;
-  `render_config.live_context` reads the formatter's policy back. Without static blocks, fixed text
-  stays in the system message while expression-backed blocks follow the policy.
+  responses is unchanged (observability only). The live blocks are the blocks
+  the view places outside the cached prefix.
 - Dependency security update. Pydantic is now locked at 2.14.3 with
   pydantic-core 2.50.4, and the `pydantic` requirement starts at 2.14.2, the
   first release that fixes CVE-2026-133276, CVE-2026-133421 and
