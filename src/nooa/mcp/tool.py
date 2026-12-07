@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import concurrent.futures
+import contextvars
 import copy
 import json
 import logging
@@ -683,6 +684,41 @@ _OWNER_REPORT_SECONDS = 2.0
 _CLOSE_SECONDS = 5.0
 
 
+@dataclass
+class _RequestCount:
+    """The requests one tool call sent on its session (see ``_count_requests``)."""
+
+    requests: int = 0
+
+
+# The count of the tool call whose task is running, if any.
+_CALL_REQUESTS: contextvars.ContextVar[_RequestCount | None] = contextvars.ContextVar(
+    "nooa_mcp_call_requests", default=None
+)
+
+
+def _count_requests(session: Any) -> None:
+    """Count each request a tool call starts on ``session`` (``_CALL_REQUESTS``).
+
+    The SDK's ``call_tool`` sends the call, then may send ``tools/list`` to validate the result.
+    A write that finds the stream closed proves the call unsent only if it was the call's own.
+    """
+    send = getattr(session, "send_request", None)
+    if not callable(send):
+        return
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        count = _CALL_REQUESTS.get()
+        if count is not None:
+            count.requests += 1
+        return await send(*args, **kwargs)
+
+    try:
+        session.send_request = counted
+    except (AttributeError, TypeError):  # a session that takes no attributes: counts stay 0
+        pass
+
+
 def _session_failure(session: Any) -> asyncio.Future[Any] | None:
     """The future a session's client sets to the error that ended it (``SessionWatch``), if any."""
     failed = getattr(session, "nooa_failed", None)
@@ -712,6 +748,9 @@ class _HeldSession:
         self.draining = False
         # The callers waiting for the session to open.
         self.waiters = 0
+        # Whether a call that this session failed to open may go to a new one (``_open_again``):
+        # asked once, for all the callers that waited on the opening.
+        self.reopen: asyncio.Future[bool] | None = None
         self._stop = asyncio.Event()
         # Done when the tool's owner closes the session (``close_tool``): calls in flight fail at
         # once, without waiting for the transport's teardown, which a hung server can hold up.
@@ -729,6 +768,7 @@ class _HeldSession:
         asked = False
         try:
             async with self.client.connect_to_server() as session:
+                _count_requests(session)
                 self.ready.set_result(session)
                 failure = await self._stopped_or_failed(session)
                 if failure is not None:
@@ -1022,7 +1062,8 @@ class MCPTool:
     ``ConnectionError`` as its cause, saying that it may have run; it is not sent again, and
     the next call opens a new session. Only a call that provably was not sent (its session
     failed while it opened, or the write of its request found the stream closed) goes to a
-    new session once. A client sets ``reuse_session = False`` to get a session per call.
+    new session once (a later write, such as the SDK's listing after the reply, does not count).
+    A client sets ``reuse_session = False`` to get a session per call.
 
     Example Usage:
     >>> # Custom child class
@@ -1186,12 +1227,12 @@ class MCPTool:
                 if held.waiters == 1 and not held.ready.done():
                     # Nobody else waits for this session: stop opening it. An opening may wait
                     # for a person to sign in, and must end with the turn that asked for it.
+                    # The owner stops the opening on its own; the caller does not wait for it.
                     self._drop_session(held)
-                    await held.wait_closed(_OWNER_REPORT_SECONDS)
                 raise  # Otherwise the opening goes on for the other callers.
             except Exception as exc:
                 self._drop_session(held)
-                if attempt == 1 and await self._open_again(exc):
+                if attempt == 1 and await self._open_again_once(held, exc):
                     await held.wait_closed(_OWNER_REPORT_SECONDS)
                     continue  # the call was not sent
                 raise
@@ -1200,7 +1241,11 @@ class MCPTool:
                 raise
             finally:
                 held.waiters -= 1
-            call = asyncio.ensure_future(session.call_tool(tool_name, clean_args))
+            # How many requests the call sent: past its own, a broken write is not "not sent".
+            started = _RequestCount()
+            context = contextvars.copy_context()
+            context.run(_CALL_REQUESTS.set, started)
+            call = held.loop.create_task(session.call_tool(tool_name, clean_args), context=context)
             held.calls.add(call)
             try:
                 # The transport's errors reach the session's owner, not this call: without the
@@ -1225,7 +1270,9 @@ class MCPTool:
             except Exception as exc:
                 if not (_session_failed(exc) or held.task.done()):
                     raise  # an error around a healthy session, which keeps its state
-                if attempt == 1 and _write_failed(exc):
+                # The SDK's call_tool may list the tools after the reply (to validate the result):
+                # a broken write there comes after the call was sent.
+                if attempt == 1 and _write_failed(exc) and started.requests <= 1:
                     self._drop_session(held)
                     # The owner may be about to report that the transport failed first.
                     await held.wait_closed(_OWNER_REPORT_SECONDS)
@@ -1236,6 +1283,16 @@ class MCPTool:
                     self._retire_session(held)
                 raise self._ended_under_a_call(held, exc) from (held.error or exc)
         raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _open_again_once(self, held: _HeldSession, exc: BaseException) -> bool:
+        """``_open_again`` once per failed opening: the callers that waited on it share its answer.
+
+        Each refresh rebuilds the client; one per opening keeps the callers on one new session.
+        """
+        if held.reopen is None:
+            held.reopen = asyncio.ensure_future(self._open_again(exc))
+        # One caller's cancellation must not take the answer from the others.
+        return await asyncio.shield(held.reopen)
 
     async def _open_again(self, exc: BaseException) -> bool:
         """Whether a call whose session failed to open may go to a new session (it was not sent).
@@ -1284,7 +1341,9 @@ class MCPTool:
         if held is not None and held.client is self._client and held.usable:
             return held
         if held is not None:
-            held.stop()  # a replaced client, such as after a token refresh
+            # A replaced client, such as after a token refresh: the calls in flight on the old
+            # session get their answers before it closes.
+            self._retire_session(held)
         held = slot.by_loop[id(loop)] = _HeldSession(self._client)
         if slot.retired:
             # Retired from another thread between the check above and the insert.

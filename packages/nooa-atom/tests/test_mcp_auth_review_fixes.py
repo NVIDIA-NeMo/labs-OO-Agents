@@ -487,6 +487,13 @@ async def test_real_sdk_pending_callback_cleanup_does_not_cancel_host(server, tm
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(calling, 2)
             assert calling.cancelling() == 1  # Only explicit caller cancellation does this.
+
+            # The cancelled caller returns at once; the opening stops in the background.
+            async def opening_stopped():
+                while client._sessions or provider.context.lock.locked():
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(opening_stopped(), 2)
         else:
             if stop == "close":
                 await asyncio.wait_for(client.aclose(), 5)

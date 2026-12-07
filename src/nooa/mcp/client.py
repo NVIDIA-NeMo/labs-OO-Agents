@@ -19,6 +19,7 @@ from mcp import (
 )
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.types import JSONRPCMessage
 
 # Establishing the connection is not a tool call, so it keeps its own short budget.
 # Matches the connect timeout the MCP SDK's own SSE transport defaults to.
@@ -58,21 +59,48 @@ class _WatchedBody(httpx.AsyncByteStream):
     left alone: the SDK resumes that stream with the id.
     """
 
-    def __init__(self, inner: Any, on_failure: Callable[[BaseException], None]) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        on_failure: Callable[[BaseException], None],
+        reply: Literal["json", "sse"] | None = None,
+    ) -> None:
         self._inner = inner
         self._on_failure = on_failure
         self._resumable = False
         self._line = b""
         # An ``id:`` field of the event being read; it counts once the event is complete.
         self._pending_id = False
+        # The reply to a JSON-RPC request, checked as the SDK parses it: a reply it cannot parse
+        # goes to the session, which ignores it, and the call would wait for its read timeout.
+        self._reply = reply
+        self._body = bytearray()
+        self._event = b"message"
+        self._data: list[bytes] = []
+
+    def _malformed(self, data: bytes) -> None:
+        """Fail the session if ``data`` is not a JSON-RPC message, as the SDK would parse it."""
+        try:
+            JSONRPCMessage.model_validate_json(data)
+        except Exception as exc:
+            self._on_failure(
+                ConnectionError(
+                    "the MCP server sent a reply that is not a JSON-RPC message "
+                    f"({type(exc).__name__}); a call in flight may have run"
+                )
+            )
 
     def _scan(self, chunk: bytes) -> None:
         """Look for a complete SSE event with an ``id:`` field: the SDK resumes from its id.
 
         The SDK takes an event's id only when the event is dispatched, at the blank line that
-        ends it. An event that breaks off before it leaves nothing to resume from.
+        ends it. An event that breaks off before it leaves nothing to resume from. The data of
+        each complete ``message`` event of a request's reply is checked as the SDK reads it.
         """
-        if self._resumable:
+        if self._reply == "json":
+            self._body += chunk
+            return
+        if self._resumable and self._reply is None:
             return
         *lines, self._line = (self._line + chunk).split(b"\n")
         for raw in lines:
@@ -80,9 +108,17 @@ class _WatchedBody(httpx.AsyncByteStream):
             if not line:
                 if self._pending_id:
                     self._resumable = True
-                    return
+                data = b"\n".join(self._data)
+                if self._reply == "sse" and self._event == b"message" and data:
+                    self._malformed(data)  # an event without data primes resumption
+                self._event, self._data = b"message", []
             elif line.startswith(b"id:") and line[3:].strip():
                 self._pending_id = True
+            elif line.startswith(b"data:"):
+                value = line[5:]
+                self._data.append(value[1:] if value.startswith(b" ") else value)
+            elif line.startswith(b"event:"):
+                self._event = line[6:].strip()
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         try:
@@ -95,6 +131,8 @@ class _WatchedBody(httpx.AsyncByteStream):
             if not self._resumable:
                 self._on_failure(exc)
             raise
+        if self._reply == "json":
+            self._malformed(bytes(self._body))
 
     async def aclose(self) -> None:
         await self._inner.aclose()
@@ -198,7 +236,14 @@ class SessionWatch:
                 )
             return
         if response.is_success:
-            response.stream = _WatchedBody(response.stream, self.fail)
+            reply: Literal["json", "sse"] | None = None
+            if _json_rpc_request(request):
+                content_type = response.headers.get("content-type", "").lower()
+                if content_type.startswith("application/json"):
+                    reply = "json"
+                elif content_type.startswith("text/event-stream"):
+                    reply = "sse"
+            response.stream = _WatchedBody(response.stream, self.fail, reply)
 
 
 class MCPBaseClient(ABC):

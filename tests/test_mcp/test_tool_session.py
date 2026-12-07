@@ -95,6 +95,7 @@ class _Client:
         self.watched = False
         self.transports: list[asyncio.Future] = []
         self.tasks: list[tuple[asyncio.Task, asyncio.Task]] = []
+        self.session_class = _Session
 
     @asynccontextmanager
     async def connect_to_server(self):
@@ -108,7 +109,7 @@ class _Client:
             self.open_breaks -= 1
             self.opened += 1
             raise SessionOpenFailed("the MCP session failed while it opened: the reply broke off")
-        session = _Session(self)
+        session = self.session_class(self)
         if self.watched:
             session.nooa_failed = asyncio.get_running_loop().create_future()
         failure: asyncio.Future = asyncio.get_running_loop().create_future()
@@ -408,6 +409,126 @@ async def test_a_write_that_broke_is_sent_again_like_one_to_a_closed_stream():
     assert await tool._call_tool("bump") == "bump:1"
     assert client.opened == 2
     await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_breaks_after_the_call_was_sent_is_not_sent_again():
+    # The SDK's call_tool lists the tools after the reply when it has not cached them: a write
+    # that finds the stream closed there comes after the call ran, not before it was sent.
+    class _ListingSession(_Session):
+        async def send_request(self, method):
+            if self.closed or method in self.client.closed_at:
+                raise anyio.ClosedResourceError
+            if method == "tools/call":
+                self.client.runs += 1
+
+        async def call_tool(self, name, args):
+            await self.send_request("tools/call")
+            await self.send_request("tools/list")  # _validate_tool_result
+
+            class _Result:
+                content = [type("Text", (), {"text": f"{name}:ok"})()]
+
+            return _Result()
+
+    client = _Client()
+    client.session_class = _ListingSession
+    client.runs, client.closed_at = 0, {"tools/list"}
+    tool = _tool(client)
+    with pytest.raises(RuntimeError, match="may have run"):
+        await tool._call_tool("bump")
+    assert (client.runs, client.opened) == (1, 1)  # it ran once and was not sent again
+    # A write of the call's own request that finds the stream closed proves it unsent.
+    client.closed_at = {"tools/call"}
+    with pytest.raises(RuntimeError, match="may have run"):
+        await tool._call_tool("bump")  # sent again once, to a new session, which refuses too
+    assert (client.runs, client.opened) == (1, 3)
+    client.closed_at = set()
+    assert await tool._call_tool("bump") == "bump:ok"
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_callers_waiting_on_one_opening_refused_with_401_share_one_refresh():
+    # Each refresh built a new client, and the next caller's session replaced the session an
+    # earlier caller had just sent its call on: healthy calls failed "may have run".
+    class _Refused(_Client):
+        @asynccontextmanager
+        async def connect_to_server(self):
+            await self.gate.wait()
+            raise _http_401()
+            yield
+
+    refused = _Refused()
+    refused.gate = asyncio.Event()
+    rebuilt: list[_Client] = []
+    release = asyncio.Event()
+    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+
+    async def refresh():
+        await asyncio.sleep(0.01 * (len(rebuilt) + 1))  # network round trips
+        client = _Client()
+        client.script = [release, release, release]  # the calls stay in flight a while
+        rebuilt.append(client)
+        tool._client = client
+        return True
+
+    tool._refresh_access_token = refresh
+    calls = [asyncio.create_task(tool._call_tool("bump")) for _ in range(3)]
+    await asyncio.sleep(0.01)
+    refused.gate.set()
+    await _until(lambda: rebuilt and rebuilt[0].sessions and rebuilt[0].sessions[0].calls == 3)
+    release.set()
+    assert sorted(await asyncio.gather(*calls)) == ["bump:1", "bump:2", "bump:3"]
+    assert len(rebuilt) == 1 and rebuilt[0].opened == 1
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_replaced_client_leaves_the_calls_in_flight_on_the_old_session_to_finish():
+    old, new = _Client(), _Client()
+    gate = asyncio.Event()
+    old.script = [gate]
+    tool = _tool(old)
+    in_flight = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: old.sessions and old.sessions[0].calls == 1)
+    tool._client = new  # what a token refresh does
+    assert await tool._call_tool("bump") == "bump:1"
+    assert not in_flight.done() and old.open_now == 1
+    gate.set()
+    assert await in_flight == "bump:1"
+    await _until(lambda: old.open_now == 0)  # closed after its last call
+    assert new.open_now == 1
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_the_only_caller_cancelled_while_the_session_opens_returns_before_the_teardown():
+    # A stdio teardown waits for the process; the cancelled caller does not wait for it.
+    class _SlowTeardown(_Client):
+        torn_down = False
+
+        @asynccontextmanager
+        async def connect_to_server(self):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.5)
+                self.torn_down = True
+                raise
+            yield
+
+    client = _SlowTeardown()
+    tool = _tool(client)
+    only = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.01)
+    only.cancel()
+    started = time.monotonic()
+    with pytest.raises(asyncio.CancelledError):
+        await only
+    assert time.monotonic() - started < 0.25
+    assert not tool._session_slot().by_loop and not client.torn_down
+    await _until(lambda: client.torn_down)  # the opening still stops, in the background
 
 
 @pytest.mark.asyncio
@@ -1394,6 +1515,34 @@ async def test_the_watch_gives_the_close_a_short_timeout():
 
 
 _CALL = b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bump"}}'
+
+
+@pytest.mark.asyncio
+async def test_the_watch_reports_a_complete_reply_that_is_not_json_rpc():
+    # The SDK sends its parse error to the session, which ignores it: the call would wait for
+    # its read timeout.
+    good = b'{"jsonrpc":"2.0","id":7,"result":{"content":[]}}'
+    notice = b'{"jsonrpc":"2.0","method":"notifications/x"}'
+    sse = "text/event-stream"
+    for content_type, body, sent, ends in [
+        ("application/json", b"{not json", _CALL, True),
+        ("application/json", b'{"no": "rpc"}', _CALL, True),
+        ("application/json", good, _CALL, False),
+        (sse, b"event: message\ndata: {not json\n\n", _CALL, True),
+        (sse, b"id: 1\ndata: \n\nevent: message\ndata: " + good + b"\n\n", _CALL, False),
+        (sse, b"event: ping\ndata: whatever\n\n", _CALL, False),  # not a message event
+        ("application/json", b"{not json", notice, False),  # not a request's reply
+    ]:
+        request = httpx.Request("POST", "https://example/mcp", content=sent)
+        response = httpx.Response(
+            200, request=request, headers={"content-type": content_type}, stream=_Body(body)
+        )
+        watch = SessionWatch()
+        await watch._response(response)
+        await response.aread()
+        assert watch.failed.done() is ends, (content_type, body, sent)
+        if ends:
+            assert "not a JSON-RPC message" in str(watch.failed.result())
 
 
 @pytest.mark.asyncio

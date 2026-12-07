@@ -26,15 +26,20 @@ to follow semantic versioning.
     have run. That session takes no new call and closes after the calls in
     flight on it; the next call opens a new session. Only a call that
     provably was not sent goes to a new session, once: when the write of its
-    request found the stream closed, or when its session failed while it
+    own request found the stream closed (not a later write, such as the
+    SDK's `tools/list` after the reply), or when its session failed while it
     opened (`nooa.mcp.SessionOpenFailed`, or a 401 at the opening after the
-    token was refreshed).
+    token was refreshed). The callers waiting on one opening refused with
+    401 share one refresh and one new session; a session whose client was
+    replaced closes after the calls in flight on it.
   - An error the server answers one request with, and a client-side error
     such as an argument that cannot be serialised, keep the session.
   - Over streamable HTTP, `nooa.mcp.SessionWatch` reports failures the MCP
     SDK drops, so a call fails at once instead of at its read timeout: a
-    reply body that breaks off, and an HTTP 404 to a message that is not a
-    request (the client's reply to a server's `roots/list`). A request's POST
+    reply body that breaks off, a complete reply to a request that is not a
+    JSON-RPC message (a JSON body, or an SSE `message` event's data), and an
+    HTTP 404 to a message that is not a request (the client's reply to a
+    server's `roots/list`). A request's POST
     waits for its reply twice the tool-call timeout plus 5 s, so that one
     call's timeout does not end the transport under the other calls.
   - Cancelling a call no longer ends the server's work on it: the session
@@ -49,7 +54,9 @@ to follow semantic versioning.
     cancellation of its task) and the next call raises "MCP authentication
     was forgotten" without reaching the server. A caller that is cancelled
     while it alone waits for a session to open (perhaps for a person to sign
-    in) stops the opening; with other callers waiting, it goes on.
+    in) stops the opening and returns at once; the teardown (a stdio process
+    has up to 2 s to exit) finishes in the background. With other callers
+    waiting, the opening goes on.
   - A server tool named like a member of `MCPTool` is refused when the
     server connects; before, it replaced the member and broke every call.
   - Known limits: an SSE reply that ends cleanly without an answer, or a
