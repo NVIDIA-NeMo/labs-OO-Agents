@@ -317,7 +317,9 @@ class MCPStreamableHTTPClient(MCPBaseClient):
         refused: list[int] = []
 
         async def note_refusal(response: httpx.Response) -> None:
-            if response.status_code == httpx.codes.NOT_FOUND:
+            # Only a POST carries a request to the server. The listening GET and the closing
+            # DELETE may be answered 404 by a server that still serves the session.
+            if response.status_code == httpx.codes.NOT_FOUND and response.request.method == "POST":
                 refused.append(response.status_code)
 
         http_client = httpx.AsyncClient(
@@ -344,8 +346,8 @@ class MCPStreamableHTTPClient(MCPBaseClient):
                     read_timeout_seconds=_session_read_timeout(self._tool_call_timeout),
                 ) as session:
                     await session.initialize()
-                    # Read by MCPTool: whether the server refused this session with HTTP 404.
-                    session.nooa_session_refused = lambda: bool(refused)  # type: ignore[attr-defined]
+                    # Read by MCPTool: how many requests of this session were refused with 404.
+                    session.nooa_requests_refused = lambda: len(refused)  # type: ignore[attr-defined]
                     yield session
         finally:
             # Clear the session ID callback when disconnected

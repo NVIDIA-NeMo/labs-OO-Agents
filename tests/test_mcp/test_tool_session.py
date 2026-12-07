@@ -284,10 +284,45 @@ async def test_a_session_the_client_saw_refused_with_404_is_replaced_within_the_
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    client.sessions[0].nooa_session_refused = lambda: True
-    client.script.append(_answer(32600, "Session terminated"))
+    seen = {"count": 0}
+    session = client.sessions[0]
+    session.nooa_requests_refused = lambda: seen["count"]
+
+    async def refused(name, args):
+        seen["count"] += 1  # the client saw the 404 while this call was in flight
+        raise McpError(ErrorData(code=32600, message="Session terminated"))
+
+    session.call_tool = refused
     assert await tool._call_tool("bump") == "bump:1"
     assert (client.opened, client.open_now) == (2, 1)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_404_seen_before_the_call_is_no_proof_that_this_call_was_refused():
+    # A server may answer 404 to something else and go on serving the session. If a tool then
+    # runs and the server sends the SDK's error itself, the call must not be sent again.
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.sessions[0].nooa_requests_refused = lambda: 1  # seen earlier, not during this call
+    client.script.append(_answer(32600, "Session terminated"))
+    with pytest.raises(RuntimeError, match="Session terminated"):
+        await tool._call_tool("bump")
+    assert client.sessions[0].calls == 2 and client.opened == 1
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_calls_sent_together_to_a_session_that_died_while_idle_all_reach_a_new_one():
+    # A write to a closed stream is never sent, however many calls are in flight.
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.sessions[0].closed = True
+    results = await asyncio.gather(tool._call_tool("bump"), tool._call_tool("bump"))
+    assert sorted(results) == ["bump:1", "bump:2"]
+    assert client.opened == 2
     await close_tool(tool)
 
 

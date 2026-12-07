@@ -717,9 +717,8 @@ class _HeldSession:
                 # The SDK lists a server's tools after the first reply it has to validate. A 401
                 # on that second request would look like a failed call and send it again, though
                 # the tool ran. Listing here means a tool call is always a single request.
-                list_tools = getattr(session, "list_tools", None)
-                if callable(list_tools):
-                    await list_tools()
+                if callable(getattr(session, "list_tools", None)):
+                    await _list_all_tools(session)  # every page: the SDK caches what it lists
                 self.ready.set_result(session)
                 await self._stop.wait()
         except asyncio.CancelledError:
@@ -882,21 +881,18 @@ def _session_failed(exc: BaseException) -> bool:
     return False
 
 
-def _never_sent(exc: BaseException, session: Any = None) -> bool:
-    """Whether the request provably was not run by the server, so trying again is safe.
-
-    A write to a closed stream fails before anything is sent. A session the server refused with
-    HTTP 404 did not run the request either; the SDK reports that as an error a server could
-    also send itself, so it counts only when the client saw the 404. A connection that closes
-    while the reply is awaited is not in this list: the tool may have run.
-    """
-    if any(
+def _write_failed(exc: BaseException) -> bool:
+    """Whether the request was not sent at all: a write to a closed stream fails before it."""
+    return any(
         isinstance(leaf, anyio.ClosedResourceError | anyio.BrokenResourceError)
         for leaf in _flatten_exceptions(exc)
-    ):
-        return True
-    refused = getattr(session, "nooa_session_refused", None)
-    return _session_unknown(exc) and callable(refused) and refused() is True
+    )
+
+
+def _requests_refused(session: Any) -> int:
+    """How many requests of this session the server refused with HTTP 404, as far as the client saw."""
+    count = getattr(session, "nooa_requests_refused", None)
+    return count() if callable(count) else 0
 
 
 def tool_retired(tool: Any) -> bool:
@@ -1125,6 +1121,7 @@ class MCPTool:
                 self._drop_session(held)
                 await held.wait_closed(_OWNER_REPORT_SECONDS)
                 continue
+            refused_before = _requests_refused(session)
             call = asyncio.ensure_future(session.call_tool(tool_name, clean_args))
             held.calls.add(call)
             held.overlap = max(held.overlap, len(held.calls))
@@ -1162,8 +1159,18 @@ class MCPTool:
                 if not _timed_out(exc):
                     # The owner may be about to report why the transport ended.
                     await held.wait_closed(_OWNER_REPORT_SECONDS)
-                if attempt == 1 and held.error is None and not overlapped:
-                    if _never_sent(exc, session):
+                if attempt == 1 and held.error is None:
+                    # Trying again is safe only when the server provably did not run the request.
+                    if _write_failed(exc):
+                        continue  # nothing was sent, whatever else was in flight
+                    if (
+                        _session_unknown(exc)
+                        and not overlapped
+                        and _requests_refused(session) > refused_before
+                    ):
+                        # The client saw the server refuse a request with HTTP 404 during this
+                        # call, and this was the only call: it is this one that was refused. The
+                        # SDK's error alone is no proof, because a server can send it too.
                         continue
                 if held.error is not None:
                     raise self._ended_under_a_call(held, overlapped=overlapped) from exc
