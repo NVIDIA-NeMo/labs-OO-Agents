@@ -1197,3 +1197,31 @@ async def test_what_the_policy_forbids_is_recorded_for_a_closing_session_too(
     receipt = h.benchmark_policy_receipt()
     assert receipt["verdict"] == "fail"
     assert [row["code"] for row in receipt["violations"]] == [code]
+
+
+async def test_an_episode_that_ends_on_a_closing_refusal_keeps_its_session_records(tmp_path):
+    # The root session is closing and asks for its next model call. The verdict passes, but the
+    # episode is an error: what the harness recorded for it must stay for diagnosis.
+    client = PolicyFake([cell("self.session._session._closing = True\n")])
+    h = AtomHarness(
+        llm=client,
+        workdir=tmp_path,
+        benchmark_policy=POLICY,
+        experimental_done_reflection=False,
+        benchmark_allow_session_titles=False,
+        benchmark_policy_path=tmp_path / "episode.json.atom-policy.json",
+        experimental_reflection_min_turns=1,
+        experimental_reflection_min_seconds=0,
+    )
+    owned = h._owned_root
+    assert owned is not None and owned.exists()
+    try:
+        # The refusal reaches the caller wrapped in the turn's own error.
+        with pytest.raises(Exception, match="the session is closing"):
+            await solve(h)
+        assert h.benchmark_policy_receipt()["verdict"] == "pass"
+        assert owned.exists()
+    finally:
+        import shutil
+
+        shutil.rmtree(owned, ignore_errors=True)

@@ -80,6 +80,8 @@ class BenchmarkPolicyGuard(InstrumentationHooks):
         self.invocations: dict[str, dict[str, Any]] = {}
         self.published_ids: set[str] = set()
         self.violations: list[dict[str, Any]] = []
+        # Model calls refused only because their session was closing; not violations.
+        self.closing_refusals = 0
         self.failed = False
         self._lock = threading.RLock()
         self._writing = False
@@ -326,8 +328,7 @@ class BenchmarkPolicyGuard(InstrumentationHooks):
         if require_ready and (not entry["ready"] or _session_id.get() != sid):
             self.refuse("session_not_ready_in_loop_context", session_id=sid)
 
-    @staticmethod
-    def refuse_closing(session) -> None:
+    def refuse_closing(self, session) -> None:
         """Refuse a model call from a session that is being closed, without a violation.
 
         A cancelled background job, or a session closed at a time limit, can reach one more
@@ -337,6 +338,8 @@ class BenchmarkPolicyGuard(InstrumentationHooks):
         call from a closing session is still recorded.
         """
         if session.closing:
+            # Not in the receipt. The harness reads it to keep an errored episode's records.
+            self.closing_refusals += 1
             raise BenchmarkPolicyViolation("model call refused: the session is closing")
 
     def ready(self, session) -> None:
