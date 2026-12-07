@@ -654,6 +654,11 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
         if payload["method"] == "tools/call":
             calls += 1
             return httpx.Response(status, json={"error": "synthetic"})
+        if payload["method"] == "tools/list":
+            # A tool's session lists the server's tools when it opens.
+            return httpx.Response(
+                200, json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": []}}
+            )
         return httpx.Response(202)
 
     def mock_client(*args, **kwargs):

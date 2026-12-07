@@ -714,6 +714,12 @@ class _HeldSession:
     async def _own(self) -> None:
         try:
             async with self.client.connect_to_server() as session:
+                # The SDK lists a server's tools after the first reply it has to validate. A 401
+                # on that second request would look like a failed call and send it again, though
+                # the tool ran. Listing here means a tool call is always a single request.
+                list_tools = getattr(session, "list_tools", None)
+                if callable(list_tools):
+                    await list_tools()
                 self.ready.set_result(session)
                 await self._stop.wait()
         except asyncio.CancelledError:
@@ -724,6 +730,14 @@ class _HeldSession:
                 )
             raise
         except Exception as exc:
+            if self._stop.is_set():
+                # We closed the session; what the transport raises while it is torn down is not
+                # the reason it ended.
+                if not self.ready.done():
+                    self.ready.set_exception(
+                        ConnectionError("the MCP session was closed while it opened")
+                    )
+                return
             if not self.ready.done():
                 self.ready.set_exception(exc)
                 return
@@ -794,7 +808,9 @@ class _SessionSlot:
 # the code and the SDK's own message must match.
 _SDK_CONNECTION_CLOSED = (CONNECTION_CLOSED, "Connection closed")
 _SDK_SESSION_UNKNOWN = (32600, "Session terminated")
-_SDK_TIMEOUT_MESSAGE = "Timed out while waiting for response"
+# The SDK says "Timed out while waiting for response"; nooa-atom's sign-in client, which enforces
+# the limit itself, says "Timed out waiting for an MCP response".
+_TIMEOUT_MESSAGE = "Timed out "
 
 
 def _sdk_error(exc: BaseException) -> tuple[int | None, str] | None:
@@ -813,11 +829,11 @@ def _sdk_error(exc: BaseException) -> tuple[int | None, str] | None:
 
 
 def _timed_out(exc: BaseException) -> bool:
-    """Whether the SDK gave up waiting for the reply (code 408 with the SDK's own message)."""
+    """Whether the client gave up waiting for the reply (code 408 with a client's own message)."""
     return any(
         (found := _sdk_error(leaf)) is not None
         and found[0] == httpx.codes.REQUEST_TIMEOUT
-        and found[1].startswith(_SDK_TIMEOUT_MESSAGE)
+        and found[1].startswith(_TIMEOUT_MESSAGE)
         for leaf in _flatten_exceptions(exc)
     )
 
@@ -858,17 +874,27 @@ def _session_failed(exc: BaseException) -> bool:
     return False
 
 
-def _never_sent(exc: BaseException) -> bool:
-    """Whether the request provably did not leave this process, so trying again is safe.
+def _never_sent(exc: BaseException, session: Any = None) -> bool:
+    """Whether the request provably was not run by the server, so trying again is safe.
 
-    A write to a closed stream fails before anything is sent. Nothing else is in this list: a
-    connection that closes while the reply is awaited, and an answer that the session is
-    unknown, can both follow a tool that ran.
+    A write to a closed stream fails before anything is sent. A session the server refused with
+    HTTP 404 did not run the request either; the SDK reports that as an error a server could
+    also send itself, so it counts only when the client saw the 404. A connection that closes
+    while the reply is awaited is not in this list: the tool may have run.
     """
-    return any(
+    if any(
         isinstance(leaf, anyio.ClosedResourceError | anyio.BrokenResourceError)
         for leaf in _flatten_exceptions(exc)
-    )
+    ):
+        return True
+    refused = getattr(session, "nooa_session_refused", None)
+    return _session_unknown(exc) and callable(refused) and refused() is True
+
+
+def tool_retired(tool: Any) -> bool:
+    """Whether the owner of an ``MCPTool``'s server disconnected it (``release_tool(retire=True)``)."""
+    slot = getattr(tool, "_sessions", None)
+    return isinstance(slot, _SessionSlot) and slot.retired
 
 
 async def close_tool(tool: Any) -> None:
@@ -989,7 +1015,16 @@ class MCPTool:
             if is_401 and self._refresh_ctx:
                 refreshed = await self._refresh_access_token()
                 if refreshed:
-                    return await self._invoke(tool_name, clean_args)
+                    try:
+                        return await self._invoke(tool_name, clean_args)
+                    except MCPToolError:
+                        raise
+                    except Exception as again:
+                        details = _describe_exceptions(_flatten_exceptions(again))
+                        raise RuntimeError(
+                            f"MCP tool {tool_name!r} on {self._server_name!r} failed after a "
+                            "token refresh" + (f": {details}" if details else "")
+                        ) from again
             details = _describe_exceptions(leaves)
             if is_401:
                 raise RuntimeError(
@@ -1091,6 +1126,8 @@ class MCPTool:
                 await asyncio.wait({call, held.task}, return_when=asyncio.FIRST_COMPLETED)
             except asyncio.CancelledError:
                 call.cancel()
+                held.calls.discard(call)
+                self._call_left_a_live_session(held)
                 raise
             finally:
                 held.calls.discard(call)
@@ -1101,25 +1138,36 @@ class MCPTool:
                 raise self._ended_under_a_call(held)
             try:
                 result = call.result()
-                if not held.calls:
-                    held.overlap = 0  # idle after a success: the next failure starts a new count
+                self._call_left_a_live_session(held)
                 return result
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
                 ended = held.task.done() or getattr(session, "closing", False) is True
                 if not (_session_failed(exc) or ended):
+                    self._call_left_a_live_session(held)
                     raise  # an error around a healthy session, which keeps its state
                 self._drop_session(held)
                 if not _timed_out(exc):
                     # The owner may be about to report why the transport ended.
                     await held.wait_closed(_OWNER_REPORT_SECONDS)
-                if attempt == 1 and held.error is None and _never_sent(exc):
-                    continue
+                if attempt == 1 and held.error is None and held.overlap <= 1:
+                    if _never_sent(exc, session):
+                        continue
                 if held.error is not None:
                     raise self._ended_under_a_call(held) from exc
                 raise
         raise AssertionError("unreachable")  # pragma: no cover
+
+    @staticmethod
+    def _call_left_a_live_session(held: _HeldSession) -> None:
+        """A call ended while its session lives on: once none is waiting, overlap starts anew.
+
+        A call that leaves because the session failed does not come here, so it still counts
+        for the calls that are waiting when the cause is reported.
+        """
+        if not held.calls and held.usable:
+            held.overlap = 0
 
     def _ended_under_a_call(self, held: _HeldSession) -> BaseException:
         """What a call reports when its session ended while it waited for the reply."""
@@ -1151,12 +1199,18 @@ class MCPTool:
         for key, other in list(slot.by_loop.items()):
             if other.loop.is_closed() or other.task.done():
                 del slot.by_loop[key]
+                # A loop that was closed without cancelling its tasks can run nothing any more.
+                _SESSION_OWNERS.discard(other.task)
         held = slot.by_loop.get(id(loop))
         if held is not None and held.client is self._client and held.usable:
             return held
         if held is not None:
             held.stop()  # a replaced client, such as after a token refresh
         held = slot.by_loop[id(loop)] = _HeldSession(self._client)
+        if slot.retired:
+            # Retired from another thread between the check above and the insert.
+            self._drop_session(held)
+            raise ConnectionError(f"MCP server {self._server_name!r} was disconnected")
         return held
 
     def _drop_session(self, held: _HeldSession) -> None:
@@ -1169,6 +1223,7 @@ class MCPTool:
         # A copy shares the client but not the open sessions: those belong to one tool.
         clone = object.__new__(type(self))
         clone.__dict__.update({k: v for k, v in self.__dict__.items() if k != "_sessions"})
+        clone._session_slot().retired = tool_retired(self)
         return clone
 
     def __deepcopy__(self, memo: dict[int, Any]) -> MCPTool:
@@ -1177,6 +1232,7 @@ class MCPTool:
         for key, value in self.__dict__.items():
             if key != "_sessions":
                 setattr(clone, key, copy.deepcopy(value, memo))
+        clone._session_slot().retired = tool_retired(self)
         return clone
 
     def _session_slot(self) -> _SessionSlot:

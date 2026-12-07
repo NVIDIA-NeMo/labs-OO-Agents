@@ -306,6 +306,29 @@ def test_disconnect_closes_the_session_of_a_server_this_view_opened_not_a_shared
     assert released == [tool._sessions]
 
 
+def test_a_child_view_drops_a_shared_server_once_its_parent_disconnected_it(tmp_path, monkeypatch):
+    from nooa.mcp import tool as mcp_tool
+
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+
+    class _Tool:
+        def __init__(self):
+            self._sessions = mcp_tool._SessionSlot()
+
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    tool = _Tool()
+    parent._attach("probe", tool)
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    assert child.share_from(parent) == []
+    child._activated.add("probe")
+    assert child.state("probe") == "active" and child.connected() == ["probe"]
+    parent._detach("probe")  # retires the tool both views hold
+    # The child must not go on listing a server whose tool refuses every call.
+    assert child.state("probe") == "available"
+    assert child.connected() == [] and child.activated() == [] and child.tool("probe") is None
+    assert not hasattr(child.agent, "probe")
+
+
 def test_share_from_skips_a_server_this_view_defines_invalidly(tmp_path, monkeypatch):
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
     parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})

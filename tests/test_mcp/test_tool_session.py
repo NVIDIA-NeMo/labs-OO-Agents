@@ -240,9 +240,10 @@ async def test_a_client_side_error_keeps_the_session():
     "failure",
     [
         _answer(httpx.codes.REQUEST_TIMEOUT, "Timed out while waiting for response"),
+        _answer(httpx.codes.REQUEST_TIMEOUT, "Timed out waiting for an MCP response after 60 s"),
         _answer(CONNECTION_CLOSED, "Connection closed"),
     ],
-    ids=["timeout", "connection-closed"],
+    ids=["timeout", "timeout-as-nooa-atom-words-it", "connection-closed"],
 )
 async def test_a_session_that_stopped_answering_is_replaced_and_the_call_is_not_repeated(failure):
     # The SDK reports both as McpError, like a server's own answer. The tool may have run, so the
@@ -271,6 +272,20 @@ async def test_a_session_the_server_no_longer_knows_is_replaced_and_the_call_is_
     with pytest.raises(RuntimeError, match="Session terminated"):
         await tool._call_tool("bump")
     assert client.sessions[0].calls == 2 and client.opened == 1  # not sent a second time
+    assert await tool._call_tool("bump") == "bump:1"
+    assert (client.opened, client.open_now) == (2, 1)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_session_the_client_saw_refused_with_404_is_replaced_within_the_call():
+    # When the client itself saw the HTTP 404, the answer is the SDK's and not the server's own:
+    # the request was refused, not run, and is sent again on a new session.
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.sessions[0].nooa_session_refused = lambda: True
+    client.script.append(_answer(32600, "Session terminated"))
     assert await tool._call_tool("bump") == "bump:1"
     assert (client.opened, client.open_now) == (2, 1)
     await close_tool(tool)
@@ -479,6 +494,46 @@ def test_a_server_tool_named_like_a_member_of_the_tool_class_is_refused():
     )
     with pytest.raises(ValueError, match="reserved method name"):
         _create_tool_instance("server", _Client(), listed)
+
+
+@pytest.mark.asyncio
+async def test_calls_that_were_cancelled_do_not_count_against_a_later_lone_call():
+    client = _Client()
+    tool = _tool(client, refresh_ctx={"server_url": "https://example/mcp"})
+    refreshed = []
+
+    async def refresh() -> bool:
+        refreshed.append(True)
+        return True
+
+    tool._refresh_access_token = refresh
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script.extend(["hang", "hang"])
+    pair = [asyncio.create_task(tool._call_tool("bump")) for _ in range(2)]
+    await asyncio.sleep(0.01)
+    for call in pair:
+        call.cancel()
+    await asyncio.gather(*pair, return_exceptions=True)
+    assert tool._hold_session().overlap == 0  # the session is idle again and unharmed
+    # A lone call that now meets a 401 is the request the transport failed on: it is retried.
+    client.script.append("hang")
+    lone = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.01)
+    client.break_transport(_http_401())
+    assert await asyncio.wait_for(lone, 5) == "bump:1"
+    assert refreshed == [True]
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_copy_of_a_retired_tool_is_retired_too():
+    client = _Client()
+    tool = _tool(client)
+    release_tool(tool, retire=True)
+    retired = copy.copy(tool)
+    with pytest.raises(RuntimeError, match="was disconnected"):
+        await retired._call_tool("bump")
+    assert client.opened == 0
 
 
 @pytest.mark.asyncio
@@ -748,6 +803,18 @@ async def test_a_stdio_server_keeps_its_state_and_its_process_between_calls(stdi
 
 
 @pytest.mark.asyncio
+async def test_a_tool_call_is_one_request_so_a_late_401_cannot_repeat_it(stdio_tool):
+    # The SDK lists a server's tools after the first reply it validates. The session's owner
+    # lists them when it opens, so the SDK already knows them at the first call.
+    try:
+        held = stdio_tool._hold_session()
+        session = await held.ready
+        assert "bump" in session._tool_output_schemas  # known before any tool call
+    finally:
+        await close_tool(stdio_tool)
+
+
+@pytest.mark.asyncio
 async def test_a_stdio_server_that_was_killed_is_replaced_on_the_next_call(stdio_tool):
     try:
         assert _number(await stdio_tool._call_tool("bump")) == 1
@@ -811,7 +878,7 @@ async def test_an_http_server_keeps_state_for_the_session(http_server):
 
 
 @pytest.mark.asyncio
-async def test_an_http_server_that_restarted_is_reached_again_on_the_next_call(http_server):
+async def test_an_http_server_that_restarted_is_reached_again_within_the_call(http_server):
     tool = _http_tool(http_server["url"])
     try:
         assert _number(await tool._call_tool("bump")) == 1
@@ -820,13 +887,11 @@ async def test_an_http_server_that_restarted_is_reached_again_on_the_next_call(h
         http_server["process"] = _start_http(
             http_server["script"], http_server["port"], http_server["flag"]
         )
-        # The new server does not know the old session. That call fails at once and is not
-        # repeated; the next one uses a new session.
+        # The new server does not know the old session and answers 404. The client saw that
+        # refusal, so the request did not run and the call succeeds on a new session.
         started = time.monotonic()
-        with pytest.raises(RuntimeError, match="Session terminated"):
-            await tool._call_tool("bump")
-        assert time.monotonic() - started < 15
         assert _number(await tool._call_tool("bump")) == 1
+        assert time.monotonic() - started < 15
         assert _number(await tool._call_tool("bump")) == 2
     finally:
         await close_tool(tool)

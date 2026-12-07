@@ -42,7 +42,7 @@ from typing import Any, Literal
 import httpx
 
 from nooa.agentdoc import spec
-from nooa.mcp import MCPManager, release_tool
+from nooa.mcp import MCPManager, release_tool, tool_retired
 from nooa_atom.skills.mcp_auth import (
     DEFAULT_REDIRECT_URI,
     AuthorizedHTTPClient,
@@ -437,16 +437,29 @@ class MCPServers:
     # State
     # ------------------------------------------------------------------
 
+    def _forget_retired(self) -> None:
+        """Detach servers that the view which opened them has disconnected.
+
+        A shared server is one tool object in the parent and in this view. Once the parent
+        disconnects it the tool refuses every call, so it must not be listed as connected
+        here, and ``connect`` must be able to open it again.
+        """
+        for name in [n for n in self._borrowed if tool_retired(self._connected.get(n))]:
+            self._detach(name)
+
     def connected(self) -> list[str]:
         """Connected server names (active or not). Takes no arguments: connected()."""
+        self._forget_retired()
         return sorted(self._connected)
 
     def activated(self) -> list[str]:
         """Active server names."""
+        self._forget_retired()
         return sorted(self._activated)
 
     def state(self, name: str) -> State:
         """State of the server ``name``, e.g. state("github") -> "active"."""
+        self._forget_retired()
         if name in self._activated:
             return "active"
         if name in self._connected:
@@ -472,6 +485,7 @@ class MCPServers:
         The same object is ``self.<server>`` on the agent; call its tools with
         ``await self.<server>.<tool>(...)``.
         """
+        self._forget_retired()
         return self._connected.get(name)
 
     def tool_names(self, name: str) -> list[str]:
@@ -509,6 +523,7 @@ class MCPServers:
         and ``MCPSignInRequired`` when the person must sign in; that
         connection then waits for ``complete_sign_in``.
         """
+        self._forget_retired()
         unexpected = sorted(set(kwargs) - _ALLOWED_CONNECT_KWARGS)
         if unexpected:
             raise TypeError(

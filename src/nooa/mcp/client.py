@@ -312,12 +312,21 @@ class MCPStreamableHTTPClient(MCPBaseClient):
         # arguments of its own to fall back on. Reading the response has to be allowed
         # to take as long as a tool call may take, or a slow tool's reply arrives on a
         # stream httpx already abandoned and the caller waits forever.
+        # A server that no longer knows the session answers 404, which the SDK turns into an
+        # error that a server could also send itself. Seeing the 404 here tells the two apart.
+        refused: list[int] = []
+
+        async def note_refusal(response: httpx.Response) -> None:
+            if response.status_code == httpx.codes.NOT_FOUND:
+                refused.append(response.status_code)
+
         http_client = httpx.AsyncClient(
             headers=self._headers if self._headers else None,
             timeout=httpx.Timeout(
                 self._tool_call_timeout.total_seconds(),
                 connect=CONNECT_TIMEOUT_SECONDS,
             ),
+            event_hooks={"response": [note_refusal]},
         )
 
         try:
@@ -335,6 +344,8 @@ class MCPStreamableHTTPClient(MCPBaseClient):
                     read_timeout_seconds=_session_read_timeout(self._tool_call_timeout),
                 ) as session:
                     await session.initialize()
+                    # Read by MCPTool: whether the server refused this session with HTTP 404.
+                    session.nooa_session_refused = lambda: bool(refused)  # type: ignore[attr-defined]
                     yield session
         finally:
             # Clear the session ID callback when disconnected
