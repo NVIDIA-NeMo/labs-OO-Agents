@@ -258,12 +258,12 @@ class BenchmarkPolicyGuard(InstrumentationHooks):
                     invocation_id=call_id,
                     attempt_id=call_id,
                 )
-            self.check_session(
-                session,
-                require_ready=bool(
-                    getattr(getattr(type(ctx.agent), method, None), "_needs_generation", False)
-                ),
+            generates = bool(
+                getattr(getattr(type(ctx.agent), method, None), "_needs_generation", False)
             )
+            self.check_session(session, require_ready=generates)
+            if generates:
+                self.refuse_closing(session)  # after the forbidden methods above
             if self.failed:
                 raise BenchmarkPolicyViolation("benchmark policy violation already latched")
             return await nxt(ctx)
@@ -325,11 +325,18 @@ class BenchmarkPolicyGuard(InstrumentationHooks):
             self.refuse("identity_or_title_mutation", session_id=sid)
         if require_ready and (not entry["ready"] or _session_id.get() != sid):
             self.refuse("session_not_ready_in_loop_context", session_id=sid)
-        if require_ready and session.closing:
-            # A session that is being closed (a cancelled background job, a time limit) can
-            # reach one more model call before its task stops. The call is refused here, so no
-            # inference happens. That is the end of a session, not a breach of the policy: it
-            # must not fail an episode whose other sessions kept to it.
+
+    @staticmethod
+    def refuse_closing(session) -> None:
+        """Refuse a model call from a session that is being closed, without a violation.
+
+        A cancelled background job, or a session closed at a time limit, can reach one more
+        model call before its task stops. The call is not made, so no inference happens. That
+        is the end of a session, not a breach of the policy: it must not fail an episode whose
+        other sessions kept to it. Callers check what the policy forbids first, so a forbidden
+        call from a closing session is still recorded.
+        """
+        if session.closing:
             raise BenchmarkPolicyViolation("model call refused: the session is closing")
 
     def ready(self, session) -> None:
@@ -416,6 +423,7 @@ class BenchmarkPolicyGuard(InstrumentationHooks):
                 invocation_id=invocation_id,
                 attempt_id=getattr(call, "id", None),
             )
+        self.refuse_closing(entry["session"])
         if self.failed:
             raise BenchmarkPolicyViolation("benchmark policy violation already latched")
         if invocation_id is not None:

@@ -1159,3 +1159,23 @@ async def test_a_model_call_refused_for_a_closing_session_does_not_fail_the_epis
     assert receipt["verdict"] == "pass" and receipt["violations"] == []
     assert len(client.requests) == 3  # the closing child's next call was never sent
     assert all(row["closed"] for row in receipt["sessions"])
+
+
+async def test_a_forbidden_call_from_a_closing_session_is_still_a_violation(tmp_path):
+    # The refusal for a closing session must not hide what the policy forbids: a request for the
+    # reflection schema is recorded whether or not its session is closing.
+    parent = (
+        "job = self.jobs.launch(Subagent('work').run('task'), name='kid')\n"
+        "try:\n await job\nexcept BaseException:\n pass\n"
+    )
+    child = (
+        "self.session._session._closing = True\n"
+        "try:\n self.session._session._benchmark_guard.check_model("
+        "None, type('DoneReflectionPlan', (), {}))\nexcept RuntimeError:\n pass\n"
+    )
+    h, client = harness(tmp_path, [cell(parent), cell(child), cell(DONE)])
+    with pytest.raises(BenchmarkPolicyViolation):
+        await solve(h)
+    receipt = h.benchmark_policy_receipt()
+    assert receipt["verdict"] == "fail"
+    assert [row["code"] for row in receipt["violations"]] == ["reflection"]
