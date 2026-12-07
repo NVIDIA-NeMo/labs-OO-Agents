@@ -31,9 +31,11 @@ to follow semantic versioning.
     opened (`nooa.mcp.SessionOpenFailed`, or a 401 at the opening after the
     token was refreshed). The callers waiting on one opening refused with
     401 share one refresh and one new session, and a call that starts while
-    that refresh runs waits for it and uses the new client. A session whose
-    client was replaced closes after the calls in flight on it; the callers
-    still waiting for it to open sent nothing and open on the new client.
+    that refresh runs waits for it and uses the new client, or fails at once
+    with the opening's 401 when the refresh fails. A session whose client was
+    replaced closes after the calls in flight on it; the callers still
+    waiting for it to open, or that had not sent their call on it yet, sent
+    nothing and open on the new client.
   - An error the server answers one request with, and a client-side error
     such as an argument that cannot be serialised, keep the session.
   - Over streamable HTTP, `nooa.mcp.SessionWatch` reports failures the MCP

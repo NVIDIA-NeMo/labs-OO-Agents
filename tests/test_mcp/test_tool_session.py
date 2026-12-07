@@ -566,6 +566,95 @@ async def test_callers_waiting_on_an_opening_whose_client_was_replaced_open_on_t
     await close_tool(tool)
 
 
+def _on_each_opening(monkeypatch, hook, times: int | None = None) -> None:
+    """Run ``hook(held)`` when an opening succeeds, before its waiters resume (``times`` at most)."""
+    from nooa.mcp import tool as tool_module
+
+    original = tool_module._HeldSession.__init__
+    seen = 0
+
+    def init(held, client):
+        nonlocal seen
+        original(held, client)
+        seen += 1
+        if times is None or seen <= times:
+            held.ready.add_done_callback(
+                lambda done: done.cancelled() or done.exception() or hook(held)
+            )
+
+    monkeypatch.setattr(tool_module._HeldSession, "__init__", init)
+
+
+@pytest.mark.asyncio
+async def test_a_caller_whose_just_opened_session_was_retired_before_it_resumed_opens_again(
+    monkeypatch,
+):
+    # Another loop's refresh replaced the client, and a new caller retired the session that had
+    # just opened (no call in flight: it stopped). The waiter then called on the stopping
+    # session and failed "may have run", though nothing was sent.
+    old, new = _Client(), _Client()
+    tool = _tool(old)
+
+    def replaced(held):
+        tool._client = new  # what a token refresh on another event loop does
+        tool._hold_session()  # what a caller that starts now does
+
+    _on_each_opening(monkeypatch, replaced, times=1)
+    assert await asyncio.wait_for(tool._call_tool("bump"), 2) == "bump:1"
+    assert old.sessions[0].calls == 0 and new.opened == 1 and new.sessions[0].calls == 1
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_call_whose_session_is_replaced_each_time_says_it_was_not_sent(monkeypatch):
+    clients: list[_Client] = []
+    tool = _tool(_Client())
+
+    def replaced(held):
+        client = _Client()
+        client.gate = asyncio.Event()  # opens after this caller has resumed and waits for it
+        asyncio.get_running_loop().call_later(0.01, client.gate.set)
+        clients.append(client)
+        tool._client = client
+        tool._hold_session()
+
+    _on_each_opening(monkeypatch, replaced)
+    with pytest.raises(RuntimeError, match="replaced 4 times.*the call was not sent"):
+        await asyncio.wait_for(tool._call_tool("bump"), 2)
+    assert not any(session.calls for client in clients for session in client.sessions)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_waited_for_a_refresh_that_failed_fails_at_once_as_the_opening_did():
+    # It opened on the old client, was refused again and refreshed once more: twice the wait.
+    refused = _RefusedAfterGate()
+    refused.gate = asyncio.Event()
+    refused.gate.set()
+    refreshes = 0
+    refreshing, finish = asyncio.Event(), asyncio.Event()
+    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+
+    async def refresh():
+        nonlocal refreshes
+        refreshes += 1
+        refreshing.set()
+        await finish.wait()
+        return False
+
+    tool._refresh_access_token = refresh
+    first = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.wait_for(refreshing.wait(), 2)
+    late = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.05)
+    finish.set()
+    for call in (first, late):
+        with pytest.raises(RuntimeError, match="401 Unauthorized"):
+            await asyncio.wait_for(call, 2)
+    assert refreshes == 1 and refused.opened == 1
+    await close_tool(tool)
+
+
 @pytest.mark.asyncio
 async def test_a_replaced_client_leaves_the_calls_in_flight_on_the_old_session_to_finish():
     old, new = _Client(), _Client()
