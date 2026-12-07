@@ -97,6 +97,10 @@ class EventsApi(Skill):
 
     def __init__(self, agent: "_EventOwner"):
         self._manager = agent.event_manager
+        # The manager can also emit collapse observations outside agent methods.
+        from weakref import ref
+
+        self._manager._diagnostic_owner = ref(agent)
 
     def query(
         self,
@@ -179,7 +183,7 @@ class EventsApi(Skill):
                 event = self._manager.get(k)
                 if event is not None:
                     result.append(event)
-            observe_context(self._manager, "get", events=result, requested_count=len(key))
+            observe_context(self._manager, "get", events=result, requested_count=list.__len__(key))
             return result
         event = self._manager.get(key)
         observe_context(
@@ -211,11 +215,13 @@ class EventsApi(Skill):
                 event = self._manager.get(k)
                 if event is None:
                     observe_context(
-                        self._manager, "getitem", status="error", requested_count=len(key)
+                        self._manager, "getitem", status="error", requested_count=list.__len__(key)
                     )
                     raise KeyError(f"No event with tag or uuid '{k}'")
                 result.append(event)
-            observe_context(self._manager, "getitem", events=result, requested_count=len(key))
+            observe_context(
+                self._manager, "getitem", events=result, requested_count=list.__len__(key)
+            )
             return result
         event = self._manager.get(key)
         if event is None:

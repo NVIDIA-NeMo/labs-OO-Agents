@@ -60,11 +60,13 @@ class _Capture:
                 return
             self.total += 1
             try:
-                config = effective(TruncationConfig)
+                manager = operation["manager"]
+                owner_ref = getattr(manager, "_diagnostic_owner", None)
+                owner = owner_ref() if owner_ref is not None else None
+                config = effective(TruncationConfig, owner)
                 if self.total > config.trace_context_max_operations:
                     return
                 sequence = self.total
-                manager = operation["manager"]
                 manager_id = self.managers.get(manager)
                 if manager_id is None:
                     manager_id = self.managers[manager] = uuid4().hex
@@ -233,7 +235,7 @@ def context_diagnostics() -> Iterator[None]:
     span = None
     recording = False
     capture = None
-    token = None
+    token = _observer.set(None)
     release_scope = None
     try:
         try:
@@ -251,10 +253,7 @@ def context_diagnostics() -> Iterator[None]:
                 recording = span.is_recording()
                 if recording:
                     capture = _Capture(tracer, span)
-                    token = _observer.set(capture)
-            else:
-                # Preserve independent-scope semantics, not spill into a parent.
-                token = _observer.set(None)
+                    _observer.set(capture)
         except (Exception, asyncio.CancelledError):
             pass  # A broken tracing provider must not prevent the work from running.
         yield

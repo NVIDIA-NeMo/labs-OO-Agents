@@ -251,10 +251,30 @@ def test_failed_file_write_releases_target_for_retry(file_tracing, monkeypatch):
             pass
 
     monkeypatch.setattr(f.module, "open", open_file, raising=False)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pool.submit(write, "failed-write").result(timeout=5)
-        pool.submit(write, "successful-retry").result(timeout=5)
     path = f.directory / ("retry" + f.suffix)
+    from nooa.tracing._file_locks import file_locks
+
+    held = file_locks.for_path(path)
+    finished, release = threading.Event(), threading.Event()
+
+    def failed_write():
+        write("failed-write")
+        finished.set()
+        assert release.wait(timeout=5)
+
+    def retry():
+        assert finished.wait(timeout=5)
+        assert held.acquire(timeout=2)
+        held.release()
+        write("successful-retry")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(failed_write)
+        try:
+            pool.submit(retry).result(timeout=5)
+        finally:
+            release.set()
+        first.result(timeout=5)
     assert failed
     assert [s["name"] for s in read_otlp_jsonl_spans(path)] == ["successful-retry"]
 
@@ -341,4 +361,101 @@ def test_exporter_replacement_preserves_an_inflight_append(file_tracing, monkeyp
         spans = read_otlp_jsonl_spans(f.directory / ("handoff" + f.suffix))
         assert [span["name"] for span in spans] == ["retiring", "replacement"]
     finally:
+        provider.shutdown()
+
+
+def test_reconfiguration_reuses_exporter_and_publishes_before_drain(tmp_path, monkeypatch):
+    """A reused exporter stays live, and unrelated spans survive a slow handoff."""
+    import nooa.tracing as tracing
+    from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter
+
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SessionSpanProcessor())
+    old = OtlpJsonFileExporter(tmp_path / "old")
+    new = OtlpJsonFileExporter(tmp_path / "new")
+    monkeypatch.setattr(tracing, "_provider", provider)
+    monkeypatch.setattr(tracing, "_enabled", True)
+    tracing.enable_tracing(exporters=[old])
+    tracer = provider.get_tracer("handoff")
+    tracing.enable_tracing(exporters=[old])
+    with tracer.start_as_current_span("reused"):
+        pass
+    assert not old._shutdown
+    blocked, release = threading.Event(), threading.Event()
+    original = old._ensure_file
+
+    def slow(path):
+        if path.name == "slow.jsonl":
+            blocked.set()
+            assert release.wait(timeout=10)
+        original(path)
+
+    monkeypatch.setattr(old, "_ensure_file", slow)
+
+    def write_slow():
+        set_session("slow")
+        with tracer.start_as_current_span("slow"):
+            pass
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        inflight = pool.submit(write_slow)
+        assert blocked.wait(timeout=5)
+        replacing = pool.submit(tracing.enable_tracing, exporters=[new])
+        try:
+            for _ in range(500):
+                if old._shutdown:
+                    break
+                time.sleep(0.01)
+            assert old._shutdown
+            set_session("other")
+            with tracer.start_as_current_span("during-handoff"):
+                pass
+            assert [s["name"] for s in read_otlp_jsonl_spans(tmp_path / "new" / "other.jsonl")] == [
+                "during-handoff"
+            ]
+        finally:
+            release.set()
+        inflight.result(timeout=5)
+        replacing.result(timeout=5)
+    provider.shutdown()
+
+
+def test_failed_export_can_reconfigure_in_logging_handler(tmp_path, monkeypatch):
+    """Failure logging may synchronously retire the exporter without deadlock."""
+    import logging
+
+    import nooa.tracing as tracing
+    from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter
+
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SessionSpanProcessor())
+    old = OtlpJsonFileExporter(tmp_path / "old")
+    new = OtlpJsonFileExporter(tmp_path / "new")
+    monkeypatch.setattr(tracing, "_provider", provider)
+    monkeypatch.setattr(tracing, "_enabled", True)
+    tracing.enable_tracing(exporters=[old])
+    module = importlib.import_module("nooa.tracing._otlp_file_exporter")
+    monkeypatch.setattr(
+        module, "open", lambda *a, **kw: (_ for _ in ()).throw(OSError("fail")), raising=False
+    )
+    changed = threading.Event()
+
+    class Reconfigure(logging.Handler):
+        def emit(self, record):
+            tracing.enable_tracing(exporters=[new])
+            changed.set()
+
+    handler = Reconfigure()
+    module.log.addHandler(handler)
+    try:
+
+        def write():
+            with provider.get_tracer("failure").start_as_current_span("failure"):
+                pass
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(write).result(timeout=5)
+        assert changed.is_set()
+    finally:
+        module.log.removeHandler(handler)
         provider.shutdown()

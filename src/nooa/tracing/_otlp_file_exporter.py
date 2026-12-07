@@ -70,6 +70,7 @@ class OtlpJsonFileExporter(SpanExporter):
             if self._shutdown:
                 return SpanExportResult.FAILURE
             self._active_exports += 1
+        error = None
         try:
             by_file: dict[Path, list[ReadableSpan]] = {}
             for span in spans:
@@ -85,12 +86,14 @@ class OtlpJsonFileExporter(SpanExporter):
                     with open(target_file, "a", encoding="utf-8") as fh:
                         fh.write(line)
         except Exception as e:
-            log.warning("Error exporting spans: %s", e, exc_info=True)
-            return SpanExportResult.FAILURE
+            error = e
         finally:
             with self._idle:
                 self._active_exports -= 1
                 self._idle.notify_all()
+        if error is not None:
+            log.warning("Error exporting spans: %s", error, exc_info=error)
+            return SpanExportResult.FAILURE
         return SpanExportResult.SUCCESS
 
     def _target_file(self, span: ReadableSpan) -> Path:

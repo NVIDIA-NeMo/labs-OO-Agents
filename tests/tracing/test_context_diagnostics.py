@@ -312,7 +312,7 @@ def test_collection_limits_and_reporting_limits_are_explicit(traced, monkeypatch
     reporter = importlib.import_module("nooa.trace_explorer.context_diagnostics")
     exporter = traced()
     config = TruncationConfig(trace_context_max_operations=2, trace_context_max_refs=1)
-    monkeypatch.setattr(collector, "effective", lambda _: config)
+    monkeypatch.setattr(collector, "effective", lambda *_: config)
     agent = _seed()
     with context_diagnostics():
         agent.events.collapse("1", "3", SECRET)
@@ -482,7 +482,7 @@ def test_summary_observation_does_not_recursively_load_the_archive(traced, monke
 
     collector = importlib.import_module("nooa.tracing.context_diagnostics")
     monkeypatch.setattr(
-        collector, "effective", lambda _: TruncationConfig(trace_context_max_refs=2)
+        collector, "effective", lambda *_: TruncationConfig(trace_context_max_refs=2)
     )
     traced()
     agent = _seed(100)
@@ -506,12 +506,14 @@ def test_collector_handles_invalid_identities_with_explicit_omissions(traced):
 
     exporter = traced()
     agent = _seed()
-    bad = Task(id="x" * 129, prompt=SECRET)
+    bad = Task(id="x" * 129, tag="1", prompt=SECRET)
+    good = Task(id="x" * 128, tag="1", prompt=SECRET)
     with context_diagnostics():
-        observe_context(agent.event_manager, "get", events=(bad,))
+        observe_context(agent.event_manager, "get", events=(bad, good))
     capture = _capture(exporter)
     assert not capture["references_complete"]
     assert capture["operations"][0]["omitted_refs"] == 1
+    assert [ref["id"] for ref in capture["operations"][0]["refs"]] == [good.id]
 
 
 def test_dropped_call_records_stay_unknown_without_borrowing_usage(traced):
@@ -1567,7 +1569,7 @@ def test_notification_operation_budget_bounds_pending_exports(traced, monkeypatc
 
     collector = importlib.import_module("nooa.tracing.context_diagnostics")
     monkeypatch.setattr(
-        collector, "effective", lambda _: TruncationConfig(trace_context_max_operations=2)
+        collector, "effective", lambda *_: TruncationConfig(trace_context_max_operations=2)
     )
     exporter = traced()
     agent = _seed()
@@ -1873,3 +1875,51 @@ def test_handler_scope_admission_bounds_empty_and_nonempty_scopes(
     assert all(result is not None and result.prompt == SECRET for result in results)
     assert at_export and all(row == ["scopes", "later", "wildcard"] for row in at_export)
     assert _observer.get() is None
+
+
+def test_batch_reads_do_not_call_list_subclass_len(traced):
+    """Diagnostic metadata must not change batch returns or missing-key errors."""
+
+    class BadLen(list):
+        def __len__(self):
+            raise RuntimeError("length unavailable")
+
+    agent = _seed()
+    for active in (False, True):
+        from contextlib import nullcontext
+
+        with context_diagnostics() if active else nullcontext():
+            assert [event.tag for event in agent.events.get(BadLen(["1", "2"]))] == ["1", "2"]
+            assert [event.tag for event in agent.events[BadLen(["1", "2"])]] == ["1", "2"]
+            with pytest.raises(KeyError):
+                agent.events[BadLen(["1", "missing"])]
+
+
+def test_agent_limits_apply_to_reads_outside_agent_methods(traced):
+    """An archive read resolves the observed owner's config, not ambient defaults."""
+    exporter = traced()
+    agent = Agent(llm=FakeLLMClient([]), truncation=TruncationConfig(trace_context_max_refs=1))
+    for _ in range(2):
+        agent.event_manager.add(Task(prompt=SECRET))
+    with context_diagnostics():
+        agent.events.get(["1", "2"])
+    [operation] = _capture(exporter)["operations"]
+    assert operation["omitted_refs"] == 1
+
+
+def test_nonrecording_nested_scope_does_not_capture_in_parent(traced, monkeypatch):
+    """A dropped nested span still isolates its body from the outer capture."""
+    from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
+
+    exporter = traced()
+    agent = _seed()
+    with context_diagnostics():
+        original = trace.get_tracer
+        dropped = TracerProvider(sampler=ALWAYS_OFF, shutdown_on_exit=False)
+        monkeypatch.setattr(trace, "get_tracer", lambda *a, **kw: dropped.get_tracer("dropped"))
+        with context_diagnostics():
+            agent.events.get("1")
+        monkeypatch.setattr(trace, "get_tracer", original)
+        agent.events.get("2")
+    assert _capture(exporter)["expected_operations"] == 1
+    dropped.shutdown()

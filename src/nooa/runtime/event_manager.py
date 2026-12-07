@@ -18,6 +18,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
+from weakref import ReferenceType
 
 from nooa.agentdoc import pformat
 from nooa.context_blocks import EventStatus
@@ -131,6 +132,7 @@ class EventManager:
             backend: Storage backend. Defaults to InMemoryBackend.
         """
         self._backend: EventBackend = backend if backend is not None else InMemoryBackend()
+        self._diagnostic_owner: ReferenceType[Any] | None = None
         self._handlers: dict[str, list[EventHandler]] = defaultdict(list)
         self._close_callbacks: list[Callable[[], Awaitable[None]]] = []
         self._close_task: asyncio.Task[None] | None = None
