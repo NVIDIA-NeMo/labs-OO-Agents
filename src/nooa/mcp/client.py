@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -32,6 +34,39 @@ def _session_read_timeout(timeout: timedelta) -> Any:
     if _MCP_READ_TIMEOUT_USES_FLOAT:
         return timeout.total_seconds()
     return timeout
+
+
+class RefusedToolCalls:
+    """The ``tools/call`` requests a streamable-HTTP server refused with HTTP 404, by tool name.
+
+    A server that no longer knows a session answers its requests with 404, and the MCP SDK
+    reports that as an error a server could also send itself after running the tool. Installed
+    as an ``httpx`` response hook, this records the refusals the client saw itself, so that a
+    caller can tell a request that was provably not run. Each refusal vouches for one call.
+    """
+
+    def __init__(self) -> None:
+        self._by_tool: Counter[str] = Counter()
+
+    async def note(self, response: httpx.Response) -> None:
+        """The ``httpx`` response hook. Only a POST carries a request to the server."""
+        request = response.request
+        if response.status_code != httpx.codes.NOT_FOUND or request.method != "POST":
+            return
+        try:
+            message = json.loads(request.content)
+            name = message["params"]["name"] if message.get("method") == "tools/call" else None
+        except Exception:  # a streamed or unexpected body: no proof, so no record
+            return
+        if isinstance(name, str):
+            self._by_tool[name] += 1
+
+    def take(self, tool_name: str) -> bool:
+        """Use up one recorded refusal of ``tool_name``; False when there is none."""
+        if self._by_tool[tool_name] <= 0:
+            return False
+        self._by_tool[tool_name] -= 1
+        return True
 
 
 class MCPBaseClient(ABC):
@@ -314,13 +349,7 @@ class MCPStreamableHTTPClient(MCPBaseClient):
         # stream httpx already abandoned and the caller waits forever.
         # A server that no longer knows the session answers 404, which the SDK turns into an
         # error that a server could also send itself. Seeing the 404 here tells the two apart.
-        refused: list[int] = []
-
-        async def note_refusal(response: httpx.Response) -> None:
-            # Only a POST carries a request to the server. The listening GET and the closing
-            # DELETE may be answered 404 by a server that still serves the session.
-            if response.status_code == httpx.codes.NOT_FOUND and response.request.method == "POST":
-                refused.append(response.status_code)
+        refused = RefusedToolCalls()
 
         http_client = httpx.AsyncClient(
             headers=self._headers if self._headers else None,
@@ -328,7 +357,7 @@ class MCPStreamableHTTPClient(MCPBaseClient):
                 self._tool_call_timeout.total_seconds(),
                 connect=CONNECT_TIMEOUT_SECONDS,
             ),
-            event_hooks={"response": [note_refusal]},
+            event_hooks={"response": [refused.note]},
         )
 
         try:
@@ -346,8 +375,8 @@ class MCPStreamableHTTPClient(MCPBaseClient):
                     read_timeout_seconds=_session_read_timeout(self._tool_call_timeout),
                 ) as session:
                     await session.initialize()
-                    # Read by MCPTool: how many requests of this session were refused with 404.
-                    session.nooa_requests_refused = lambda: len(refused)  # type: ignore[attr-defined]
+                    # Read by MCPTool: whether a call of this tool was refused with 404.
+                    session.nooa_take_refused_call = refused.take  # type: ignore[attr-defined]
                     yield session
         finally:
             # Clear the session ID callback when disconnected

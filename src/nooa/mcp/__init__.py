@@ -11,6 +11,7 @@ from .client import (
     MCPSSEClient,
     MCPStdioClient,
     MCPStreamableHTTPClient,
+    RefusedToolCalls,
     create_mcp_client,
 )
 from .oauth import OAuthConfig, OAuthHandler, OAuthToken, handle_mcp_oauth
@@ -30,6 +31,7 @@ __all__ = [
     "MCPSSEClient",
     "MCPStdioClient",
     "MCPStreamableHTTPClient",
+    "RefusedToolCalls",
     "create_mcp_client",
     # OAuth
     "OAuthConfig",
