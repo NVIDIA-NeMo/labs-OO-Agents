@@ -77,11 +77,12 @@ from nooa_atom.session.items import (
     question_id,
 )
 from nooa_atom.session.media_items import (
+    MEDIA_MESSAGE_TYPE,
+    copy_parts,
     has_media_parts,
     media_from_record,
     media_marker,
     media_to_record,
-    parts_from_record,
     parts_to_record,
 )
 from nooa_atom.session.options import SessionOptions
@@ -129,7 +130,13 @@ class SessionClosedError(RuntimeError):
 
 
 def type_name(value: Any) -> str:
-    """``module:qualname`` of a value's class, as recorded for typed re-loading."""
+    """``module:qualname`` of a value's class, as recorded for typed re-loading.
+
+    A message with media (a tuple that holds a ``nooa.media`` object) has a type name of its
+    own, so its record is never confused with an ordinary tuple of JSON data.
+    """
+    if has_media_parts(value):
+        return MEDIA_MESSAGE_TYPE
     cls = type(value)
     return f"{cls.__module__}:{cls.__qualname__}"
 
@@ -169,7 +176,7 @@ def as_data(item: Any) -> Any:
         # The same class, rebuilt from its record: the receiver gets a picture, not a dict of its data.
         return media_from_record(type(item), json.loads(item_to_json(item)))
     if has_media_parts(item):
-        return parts_from_record(json.loads(item_to_json(item)))
+        return copy_parts(item)
     return json.loads(item_to_json(item))
 
 

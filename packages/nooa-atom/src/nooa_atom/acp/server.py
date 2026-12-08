@@ -308,8 +308,9 @@ class AtomACPAgent:
         # Receipts of prompts still waiting for their turn, by session: Stop
         # answers them "cancelled" and withdraws the ones not yet consumed.
         self._prompts: dict[str, list[Receipt]] = {}
-        # Receipts of prompts a Stop could not withdraw (the record was not written). They
-        # outlive their prompt request, so a later Stop can still take the message back.
+        # Receipts of prompts, and of messages Pool handed over, that a Stop could not withdraw
+        # (the record was not written). They outlive their prompt request, so a later Stop can
+        # still take the message back.
         self._unwithdrawn: dict[str, list[Receipt]] = {}
         # How many session/prompt requests of each session are waiting in
         # ``_finish``, and the messages Pool handed over with
@@ -1206,11 +1207,18 @@ class AtomACPAgent:
         # Messages Pool handed over during the prompt go with it: the ones
         # no turn took are withdrawn, so they do not run with no prompt
         # open, and listed, so none is lost silently.
-        stopped = [
-            text
-            for receipt, text in self._followers.pop(session_id, [])
-            if session.withdraw(receipt)
-        ]
+        # A follower whose withdrawal could not be recorded stays queued. Its receipt joins the
+        # ones another Stop tries again, and this Stop still cancels the running turn.
+        stopped: list[str] = []
+        for receipt, text in self._followers.pop(session_id, []):
+            try:
+                if session.withdraw(receipt):
+                    stopped.append(text)
+            except Exception:
+                logger.warning(
+                    "Stop could not withdraw a queued message; it stays queued", exc_info=True
+                )
+                self._unwithdrawn.setdefault(session_id, []).append(receipt)
         if stopped:
             listed = "\n".join(f"- {text}" for text in stopped)
             self._bridges[session_id].publish(

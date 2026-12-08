@@ -894,6 +894,36 @@ async def test_cancel_withdraws_pool_steers_no_turn_took_and_says_so(
     assert session.info.status == "idle"
 
 
+async def test_cancel_keeps_a_pool_steer_whose_withdrawal_could_not_be_recorded(
+    make_adapter, workspace, monkeypatch
+):
+    started, _block = fresh_events()
+    models = ScriptedModels({None: [cell(BLOCKING_CELL), reply("Should not run.")]})
+    adapter = await make_adapter(models, client_info=POOL)
+    session_id = await _new(adapter, workspace)
+    session = adapter.session(session_id)
+    prompt = asyncio.create_task(adapter.prompt(session_id, [text_block("first")]))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    await _pool_steer(adapter, session_id, "message a", "steer-a")
+    session.pause_dispatch()  # the message stays queued while the write is failing
+    original = session.handle.events.add
+
+    def failing(event, *args, **kwargs):
+        if type(event).__name__ == "ItemWithdrawn":
+            raise OSError("disk full")
+        return original(event, *args, **kwargs)
+
+    monkeypatch.setattr(session.handle.events, "add", failing)
+    await adapter.cancel(session_id)  # does not raise, and still stops the running turn
+    response = await asyncio.wait_for(prompt, TIMEOUT)
+    assert response.stop_reason == "cancelled"
+    queue = session._agent.queue_manager.get_channel("user_messages")
+    assert queue.qsize() == 1 and len(adapter._unwithdrawn[session_id]) == 1
+    monkeypatch.setattr(session.handle.events, "add", original)
+    await adapter.cancel(session_id)  # the second Stop takes the message back
+    assert queue.qsize() == 0 and not adapter._unwithdrawn.get(session_id)
+
+
 async def test_cancel_during_a_pool_steers_turn_ends_the_prompt_cancelled(
     make_adapter, workspace, client
 ):

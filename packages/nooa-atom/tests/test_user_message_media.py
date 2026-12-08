@@ -9,7 +9,7 @@ import pytest
 from atom_test_agents import reply
 from nooa_atom.session.items import ItemAdmittedUpdate
 from nooa_atom.session.loader import load_typed
-from nooa_atom.session.media_items import MAX_MEDIA_BYTES, media_marker
+from nooa_atom.session.media_items import MAX_MEDIA_BYTES, MEDIA_MESSAGE_TYPE, media_marker
 from nooa_atom.session.session import _preview, item_to_json, type_name
 from nooa_atom.session.store import SessionStore, _item_text
 
@@ -75,7 +75,7 @@ async def test_a_message_with_a_picture_is_one_item_and_one_turn_takes_it(make_s
     rows = SessionStore._read_rows(session.handle.path, event_types=frozenset({"ItemAdmitted"}))
     # One item on user_messages: the tuple of the text and the picture.
     assert [(row["channel"], row["item_type"]) for _, row in rows] == [
-        ("user_messages", "builtins:tuple")
+        ("user_messages", MEDIA_MESSAGE_TYPE)
     ]
     queue = session._agent.queue_manager.get_channel("user_messages")
     assert queue.qsize() == 1 and session.info.turn_count == 1
@@ -131,6 +131,7 @@ async def test_a_message_with_pictures_is_there_after_a_reload(make_session):
         session.handle.path, event_types=frozenset({"ItemAdmitted"})
     )
     restored = load_typed(str(row["item_type"]), str(row["item_json"]))
+    assert row["item_type"] == MEDIA_MESSAGE_TYPE
     assert isinstance(restored, tuple) and restored[0] == "What is this?"
     assert isinstance(restored[1], Image) and restored[1].data_url == _image().data_url
 
@@ -147,8 +148,35 @@ def test_a_tuple_with_media_takes_only_text_and_media():
 
 def test_a_recorded_part_of_an_unknown_class_is_kept_as_data():
     record = json.loads(item_to_json(("look", _image())))
-    record[1]["nooa_media"] = "Path"
-    assert load_typed("builtins:tuple", json.dumps(record)) == record
+    record[1]["nooa_media"] = "pathlib:Path"
+    assert load_typed(MEDIA_MESSAGE_TYPE, json.dumps(record)) == record
+
+
+def test_an_ordinary_tuple_that_looks_like_a_recorded_picture_stays_data():
+    lookalike = json.loads(item_to_json(("look", _image())))
+    lookalike[1]["answer"] = 42
+    item = tuple(lookalike)  # plain JSON data: no nooa.media object in it
+    assert type_name(item) == "builtins:tuple"
+    recorded = item_to_json(item)
+    assert load_typed(type_name(item), recorded) == lookalike  # every field is still there
+    assert _item_text(recorded, type_name(item)) == recorded  # and the transcript hides nothing
+
+
+class Screenshot(Image):
+    """A host's own picture class."""
+
+
+async def test_a_picture_of_a_host_class_is_sent_and_reloaded_as_that_class(make_session):
+    session, _ = make_session(start=False)
+    picture = Screenshot.from_bytes(_PNG, media_type="image/png")
+    session.send_message("look", media=[picture])
+    [(item, _)] = session._ids["user_messages"]
+    assert item[0] == "look" and type(item[1]) is Screenshot
+    [(_, row)] = SessionStore._read_rows(
+        session.handle.path, event_types=frozenset({"ItemAdmitted"})
+    )
+    restored = load_typed(str(row["item_type"]), str(row["item_json"]))
+    assert type(restored[1]) is Screenshot and restored[1].data_url == picture.data_url
 
 
 async def test_taking_back_a_message_takes_back_its_pictures(make_session):
