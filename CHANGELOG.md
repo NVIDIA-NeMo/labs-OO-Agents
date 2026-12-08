@@ -21,8 +21,9 @@ to follow semantic versioning.
   its status. In nooa-atom, forgetting a sign-in disconnects that URL in every
   view of the agent tree. Known limits: one call's timeout ends its session, and
   the server's state with it (a stdio process); the OAuth provider's lock
-  serializes JSON replies (and can stall two event loops); a mid-session
-  sign-in waits silently; some unsent calls say "may have run".
+  serializes JSON replies (and can stall two event loops); an HTTP error to the
+  event stream's GET is logged and the server's own messages are lost; some
+  unsent calls say "may have run".
 - A provider refusal (`content_filter`, a raw `refusal` finish reason, an
   OpenAI chat `message.refusal`, or a Responses `refusal` content block) now
   raises `nooa.errors.ProviderRefusalError`, a `GenerationError` subclass,
