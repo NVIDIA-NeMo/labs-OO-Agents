@@ -1209,8 +1209,10 @@ class MCPTool:
     a tool that is dropped closes it too. A call whose session fails under it fails with
     ``ConnectionError`` as its cause, saying that it may have run; it is not sent again, and
     the next call opens a new session. Only a call that provably was not sent (its session
-    failed while it opened, or the write of its request found the stream closed) goes to a
-    new session once (a later write, such as the SDK's listing after the reply, does not count).
+    failed while it opened, or its own request never left: ``_patch_send``) goes to a new
+    session (a later request, such as the SDK's listing after the reply, does not count).
+    One call's timeout ends its session too, once the other calls in flight on it are done:
+    the server's state for the session (a stdio server's process) goes with it.
     A client sets ``reuse_session = False`` to get a session per call.
 
     Example Usage:

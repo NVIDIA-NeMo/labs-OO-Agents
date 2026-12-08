@@ -15,11 +15,12 @@ to follow semantic versioning.
   `nooa.mcp.release_tool(tool)` closes it; `reuse_session = False` on a client
   (the SSE clients) keeps a session per call. A call is never sent twice: one
   whose session fails under it fails with a `ConnectionError` cause saying it
-  may have run, and only a call that provably was not sent (its session failed
-  while it opened, `nooa.mcp.SessionOpenFailed`, or its write found the stream
-  closed) goes to a new session, once. An HTTP error to one request fails that
-  call alone with its status. In nooa-atom, forgetting a shared server's sign-in
-  disconnects it in every view. Known limits: the OAuth provider's lock
+  may have run; only a call that provably was not sent (its session failed
+  while it opened, `nooa.mcp.SessionOpenFailed`, or its own request never left)
+  goes to a new session. An HTTP error to one request fails that call alone with
+  its status. In nooa-atom, forgetting a sign-in disconnects that URL in every
+  view of the agent tree. Known limits: one call's timeout ends its session, and
+  the server's state with it (a stdio process); the OAuth provider's lock
   serializes JSON replies (and can stall two event loops); a mid-session
   sign-in waits silently; some unsent calls say "may have run".
 - Breaking: context views decide what the model sees. A `ContextView` yields
