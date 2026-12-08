@@ -59,8 +59,9 @@ from nooa.tracing._hooks_impl import (
     set_agent_trace_name,
 )
 from nooa.tracing._journal_api import journal_llm_call
+from nooa.tracing._journal_file_exporter import JournalFileExporter
 from nooa.tracing._metadata import get_all_metadata
-from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter
+from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter, RetiredFileExports
 from nooa.tracing._otlp_http_exporter import OtlpJsonHttpExporter
 from nooa.tracing._session import (
     get_session,
@@ -529,6 +530,15 @@ def _exporter_processor(exp: SpanExporter) -> SpanProcessor:
 
 def _add_exporters(provider: TracerProvider, exporters: list[SpanExporter]) -> None:
     """Attach scrubbed processors for each exporter."""
+    multi = provider._active_span_processor
+    with multi._lock:
+        retirements = next(
+            (proc for proc in multi._span_processors if isinstance(proc, RetiredFileExports)), None
+        )
+        if retirements is None:
+            multi._span_processors += (RetiredFileExports(multi._lock),)
+        else:
+            retirements.reopen()
     for exp in exporters:
         provider.add_span_processor(_exporter_processor(exp))
 
@@ -541,8 +551,15 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
     drains: list[tuple[OtlpJsonFileExporter, int]] = []
     with getattr(multi, "_lock", contextlib.nullcontext()):
         old = list(getattr(multi, "_span_processors", []))
-        keep: list[SpanProcessor] = [proc for proc in old if isinstance(proc, SessionSpanProcessor)]
-        retired = [proc for proc in old if not isinstance(proc, SessionSpanProcessor)]
+        retirements = next((proc for proc in old if isinstance(proc, RetiredFileExports)), None)
+        if retirements is None:
+            retirements = RetiredFileExports(multi._lock)
+        retirements.ensure_open()
+        keep: list[SpanProcessor] = [retirements]
+        keep.extend(proc for proc in old if isinstance(proc, SessionSpanProcessor))
+        retired = [
+            proc for proc in old if not isinstance(proc, (SessionSpanProcessor, RetiredFileExports))
+        ]
         selected: set[int] = set()
         for exp in exporters:
             if id(exp) in selected:
@@ -561,7 +578,7 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
                 retired.remove(existing)
                 keep.append(existing)
             else:
-                if isinstance(exp, OtlpJsonFileExporter):
+                if isinstance(exp, (OtlpJsonFileExporter, JournalFileExporter)):
                     exp._activate()
                 keep.append(_exporter_processor(exp))
         # Stop admission to old JSONL processors before publishing. Their
@@ -577,9 +594,18 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
                 if id(exp) not in selected:
                     drains.append((exp, exp._begin_shutdown()))
                 retired.remove(proc)
+            elif isinstance(inner, SimpleSpanProcessor) and isinstance(exp, JournalFileExporter):
+                inner._shutdown = True
+                if id(exp) not in selected:
+                    exp._deactivate()
+                # File-journal shutdown only unregisters this callback writer.
+                # Do it once at cutover, never later after re-selection.
+                retired.remove(proc)
+        token = retirements.register(drains)
         multi._span_processors = tuple(keep)
     for exp, generation in drains:
         exp._finish_shutdown(generation)
+    retirements.complete(token)
     for proc in retired:
         with contextlib.suppress(Exception):
             proc.shutdown()
@@ -700,6 +726,11 @@ def flush_traces(timeout_millis: int = 30000) -> None:
 def shutdown_traces() -> None:
     """Graceful shutdown: flush pending spans + release resources."""
     if _provider:
+        multi = _provider._active_span_processor
+        with multi._lock:
+            for proc in multi._span_processors:
+                if isinstance(proc, RetiredFileExports):
+                    proc.close()
         _provider.force_flush()
         _provider.shutdown()
 

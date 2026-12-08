@@ -257,6 +257,9 @@ The JSONL and portable-journal file exporters in one process share locks per
 stable target file, including relative, symbolic and configured hard-link
 aliases. JSONL exporter shutdown stops accepting new exports and waits for
 active appends before returning, preserving live-reconfiguration handoff.
+Replacement span routing is published before retired JSONL appends drain.
+Provider flush/shutdown still accounts for those detached appends, and removed
+portable-journal writers stop admitting new call records at the routing cutover.
 A stalled file does not hold a cross-session I/O
 lock against concurrent exports to other files. This is not general resource
 isolation: same-file writes remain serialized, a single multi-session export

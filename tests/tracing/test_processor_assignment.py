@@ -17,7 +17,7 @@ from opentelemetry.sdk.trace.export import (
 )
 
 from nooa.tracing import _add_exporters
-from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter
+from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter, RetiredFileExports
 from nooa.tracing._otlp_http_exporter import OtlpJsonHttpExporter
 from nooa.tracing._secret_scrubber import SecretScrubSpanProcessor
 
@@ -32,6 +32,8 @@ def _processors(provider: TracerProvider):
     attached = list(provider._active_span_processor._span_processors)
     inner = []
     for p in attached:
+        if isinstance(p, RetiredFileExports):
+            continue  # Lifecycle bookkeeping never receives or exports span content.
         assert isinstance(p, SecretScrubSpanProcessor), (
             f"every processor must be wrapped in SecretScrubSpanProcessor, got {type(p).__name__}"
         )

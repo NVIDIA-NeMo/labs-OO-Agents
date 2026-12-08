@@ -121,23 +121,39 @@ class JournalFileExporter(SpanExporter):
         self.trace_dir = Path(trace_dir)
         self._writer = JournalFileWriter(trace_dir)
         self._callback = self._install_callback()
+        self._callback_registered = True
 
     def _install_callback(self) -> FileMessageJournalCallback:
-        import litellm
-
-        from nooa.tracing._litellm_journal import _INSTALL_LOCK, FileMessageJournalCallback
+        """Install the callback under the shared registration lock."""
+        from nooa.tracing._litellm_journal import _INSTALL_LOCK
 
         with _INSTALL_LOCK:
-            for callback in litellm.callbacks:
-                if (
-                    isinstance(callback, FileMessageJournalCallback)
-                    and type(callback) is FileMessageJournalCallback
-                ):
-                    callback.add_writer(self._writer)
-                    return callback
-            callback = FileMessageJournalCallback(self._writer)
-            litellm.callbacks.append(callback)
-            return callback
+            return self._register_callback()
+
+    def _register_callback(self) -> FileMessageJournalCallback:
+        """Register under the shared callback installation lock."""
+        import litellm
+
+        from nooa.tracing._litellm_journal import FileMessageJournalCallback
+
+        for callback in litellm.callbacks:
+            if (
+                isinstance(callback, FileMessageJournalCallback)
+                and type(callback) is FileMessageJournalCallback
+            ):
+                callback.add_writer(self._writer)
+                return callback
+        callback = FileMessageJournalCallback(self._writer)
+        litellm.callbacks.append(callback)
+        return callback
+
+    def _activate(self) -> None:
+        from nooa.tracing._litellm_journal import _INSTALL_LOCK
+
+        with _INSTALL_LOCK:
+            if not self._callback_registered:
+                self._callback = self._register_callback()
+                self._callback_registered = True
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         try:
@@ -161,15 +177,22 @@ class JournalFileExporter(SpanExporter):
             return SpanExportResult.FAILURE
         return SpanExportResult.SUCCESS
 
-    def shutdown(self) -> None:
+    def _deactivate(self) -> None:
+        """Revoke new journal records at cutover, before unrelated I/O drains."""
         import litellm
 
         from nooa.tracing._litellm_journal import _INSTALL_LOCK
 
         with _INSTALL_LOCK:
+            if not self._callback_registered:
+                return
+            self._callback_registered = False
             self._callback.remove_writer(self._writer)
             if not self._callback.has_writers():
                 litellm.callbacks = [c for c in litellm.callbacks if c is not self._callback]
+
+    def shutdown(self) -> None:
+        self._deactivate()
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
         return True

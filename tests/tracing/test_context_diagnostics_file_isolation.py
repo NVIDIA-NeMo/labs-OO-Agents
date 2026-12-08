@@ -461,15 +461,19 @@ def test_failed_export_can_reconfigure_in_logging_handler(tmp_path, monkeypatch)
         provider.shutdown()
 
 
-def test_reselect_and_duplicate_file_exporter(tmp_path, monkeypatch):
-    """Retired JSONL exporters can be selected again, including duplicate inputs."""
-    import nooa.tracing as tracing
-    from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter
+@pytest.mark.parametrize("journal", [False, True])
+def test_reselect_and_duplicate_file_exporter(tmp_path, monkeypatch, journal):
+    """Retired file exporters can be selected again, including duplicate inputs."""
+    import litellm
 
+    import nooa.tracing as tracing
+
+    monkeypatch.setattr(litellm, "callbacks", [])
     provider = TracerProvider(shutdown_on_exit=False)
     provider.add_span_processor(SessionSpanProcessor())
-    first = OtlpJsonFileExporter(tmp_path / "first")
-    second = OtlpJsonFileExporter(tmp_path / "second")
+    create = exporters.journal_file if journal else exporters.jsonl
+    first = create(tmp_path / "first")
+    second = create(tmp_path / "second")
     monkeypatch.setattr(tracing, "_provider", provider)
     monkeypatch.setattr(tracing, "_enabled", True)
     tracer = provider.get_tracer("reselect")
@@ -482,10 +486,17 @@ def test_reselect_and_duplicate_file_exporter(tmp_path, monkeypatch):
     tracing.enable_tracing(exporters=[first])
     with tracer.start_as_current_span("after-reselect"):
         pass
-    assert [s["name"] for s in read_otlp_jsonl_spans(tmp_path / "first" / "reselect.jsonl")] == [
+    suffix = ".nooa.jsonl" if journal else ".jsonl"
+    assert [
+        s["name"] for s in read_otlp_jsonl_spans(tmp_path / "first" / ("reselect" + suffix))
+    ] == [
         "after-duplicate",
         "after-reselect",
     ]
+    if journal:
+        first._callback._send_call("restored", {"call_id": "restored"})
+        assert (tmp_path / "first" / "restored.nooa.jsonl").exists()
+        assert not (tmp_path / "second" / "restored.nooa.jsonl").exists()
     provider.shutdown()
 
 
@@ -503,12 +514,16 @@ def test_reselect_while_retired_export_is_draining(tmp_path, monkeypatch):
     tracing.enable_tracing(exporters=[first])
     tracer = provider.get_tracer("concurrent-reselect")
     blocked, release = threading.Event(), threading.Event()
+    new_blocked, new_release = threading.Event(), threading.Event()
     original = first._ensure_file
 
     def slow(path):
         if path.name == "slow.jsonl":
             blocked.set()
             assert release.wait(timeout=10)
+        if path.name == "new.jsonl":
+            new_blocked.set()
+            assert new_release.wait(timeout=10)
         original(path)
 
     monkeypatch.setattr(first, "_ensure_file", slow)
@@ -518,7 +533,7 @@ def test_reselect_while_retired_export_is_draining(tmp_path, monkeypatch):
         with tracer.start_as_current_span("old"):
             pass
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         inflight = pool.submit(write_slow)
         assert blocked.wait(timeout=5)
         retired = pool.submit(tracing.enable_tracing, exporters=[second])
@@ -529,17 +544,167 @@ def test_reselect_while_retired_export_is_draining(tmp_path, monkeypatch):
                 time.sleep(0.01)
             assert first._shutdown
             tracing.enable_tracing(exporters=[first])
-            set_session("new")
-            with tracer.start_as_current_span("new"):
-                pass
+
+            def write_new():
+                set_session("new")
+                with tracer.start_as_current_span("new"):
+                    pass
+
+            fresh = pool.submit(write_new)
+            assert new_blocked.wait(timeout=5)
+            release.set()
+            inflight.result(timeout=5)
+            retired.result(timeout=5)
+            assert not fresh.done(), "An old drain must not wait for the new generation"
         finally:
             release.set()
-        inflight.result(timeout=5)
-        retired.result(timeout=5)
+            new_release.set()
+        fresh.result(timeout=5)
+    set_session("new")
     with tracer.start_as_current_span("after-drain"):
         pass
     assert [s["name"] for s in read_otlp_jsonl_spans(tmp_path / "first" / "new.jsonl")] == [
         "new",
         "after-drain",
     ]
+    provider.shutdown()
+
+
+@pytest.mark.parametrize("shutdown_api", ["helper", "provider"])
+def test_shutdown_joins_retired_file_export(tmp_path, monkeypatch, shutdown_api):
+    """Shutdown must account for accepted writes removed from the active tuple."""
+    import nooa.tracing as tracing
+
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SessionSpanProcessor())
+    old = exporters.jsonl(tmp_path / "old")
+    new = exporters.jsonl(tmp_path / "new")
+    monkeypatch.setattr(tracing, "_provider", provider)
+    monkeypatch.setattr(tracing, "_enabled", True)
+    tracing.enable_tracing(exporters=[old])
+    tracer = provider.get_tracer("shutdown-retired")
+    blocked, release, draining, shutting_down = (threading.Event() for _ in range(4))
+    ensure_file = old._ensure_file
+    finish_shutdown = old._finish_shutdown
+    force_flush = provider.force_flush
+    stop_provider = provider.shutdown
+
+    def slow(path):
+        blocked.set()
+        assert release.wait(timeout=10)
+        ensure_file(path)
+
+    def finish(*args, **kwargs):
+        draining.set()
+        return finish_shutdown(*args, **kwargs)
+
+    def flushing(*args, **kwargs):
+        shutting_down.set()
+        return force_flush(*args, **kwargs)
+
+    def stopping(*args, **kwargs):
+        shutting_down.set()
+        return stop_provider(*args, **kwargs)
+
+    monkeypatch.setattr(old, "_ensure_file", slow)
+    monkeypatch.setattr(old, "_finish_shutdown", finish)
+    monkeypatch.setattr(provider, "force_flush", flushing)
+    monkeypatch.setattr(provider, "shutdown", stopping)
+
+    def write():
+        set_session("accepted")
+        with tracer.start_as_current_span("accepted-before-cutover"):
+            pass
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        inflight = pool.submit(write)
+        assert blocked.wait(timeout=5)
+        replacing = pool.submit(tracing.enable_tracing, exporters=[new])
+        assert draining.wait(timeout=5)
+        assert provider.force_flush(timeout_millis=10) is False
+        shutting_down.clear()
+        stop = pool.submit(
+            tracing.shutdown_traces if shutdown_api == "helper" else provider.shutdown
+        )
+        try:
+            assert shutting_down.wait(timeout=5)
+            with pytest.raises(TimeoutError):
+                stop.result(timeout=0.1)
+        finally:
+            release.set()
+        inflight.result(timeout=5)
+        replacing.result(timeout=5)
+        stop.result(timeout=5)
+    assert provider.force_flush(timeout_millis=10) is True
+    assert [s["name"] for s in read_otlp_jsonl_spans(tmp_path / "old" / "accepted.jsonl")] == [
+        "accepted-before-cutover"
+    ]
+
+
+@pytest.mark.parametrize("order", ["jsonl-first", "journal-first"])
+def test_mixed_cutover_revokes_removed_journal_before_jsonl_drain(tmp_path, monkeypatch, order):
+    """A retired journal must not accept new call records during an unrelated drain."""
+    import litellm
+
+    import nooa.tracing as tracing
+    from nooa.tracing._journal_file_exporter import JOURNAL_ENVELOPE_KEY
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SessionSpanProcessor())
+    old = exporters.jsonl(tmp_path / "jsonl")
+    journal = exporters.journal_file(tmp_path / "retired")
+    replacement = exporters.journal_file(tmp_path / "current")
+    monkeypatch.setattr(tracing, "_provider", provider)
+    monkeypatch.setattr(tracing, "_enabled", True)
+    tracing.enable_tracing(exporters=[old, journal] if order == "jsonl-first" else [journal, old])
+    callback = journal._callback
+    callback._send_call("before", {"call_id": "before"})
+    tracer = provider.get_tracer("mixed-cutover")
+    blocked, release, draining = (threading.Event() for _ in range(3))
+    ensure_file, finish_shutdown = old._ensure_file, old._finish_shutdown
+
+    def slow(path):
+        blocked.set()
+        assert release.wait(timeout=10)
+        ensure_file(path)
+
+    def finish(*args, **kwargs):
+        draining.set()
+        return finish_shutdown(*args, **kwargs)
+
+    monkeypatch.setattr(old, "_ensure_file", slow)
+    monkeypatch.setattr(old, "_finish_shutdown", finish)
+
+    def write():
+        set_session("old-span")
+        with tracer.start_as_current_span("old-span"):
+            pass
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        inflight = pool.submit(write)
+        assert blocked.wait(timeout=5)
+        replacing = pool.submit(tracing.enable_tracing, exporters=[replacement])
+        try:
+            assert draining.wait(timeout=5)
+            assert not replacing.done()
+            # Exercise the retained callback directly, as LiteLLM may already
+            # have taken its callback snapshot before the routing cutover.
+            callback._send_new_blocks("after", {"hash": "after-cutover"})
+            callback._send_call("after", {"call_id": "after"})
+            assert not (tmp_path / "retired" / "after.nooa.jsonl").exists()
+            import json
+
+            records = [
+                json.loads(line)
+                for line in (tmp_path / "current" / "after.nooa.jsonl").read_text().splitlines()
+            ]
+            assert any(
+                r.get(JOURNAL_ENVELOPE_KEY, {}).get("call", {}).get("call_id") == "after"
+                for r in records
+            )
+        finally:
+            release.set()
+        inflight.result(timeout=5)
+        replacing.result(timeout=5)
     provider.shutdown()
