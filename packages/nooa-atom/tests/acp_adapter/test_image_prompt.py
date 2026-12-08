@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""An editor's image block becomes a picture sent on user_messages, next to the prompt's text."""
+"""An editor's image block reaches the session as part of the prompt's one user_messages item."""
 
 import asyncio
 import base64
@@ -28,7 +28,7 @@ def test_the_agent_tells_the_editor_that_it_takes_image_prompts():
     assert initialize_response(1).agent_capabilities.prompt_capabilities.image is True
 
 
-async def test_an_image_block_is_sent_as_its_own_message_before_the_text(make_adapter, workspace):
+async def test_a_prompt_with_an_image_block_is_sent_as_one_message(make_adapter, workspace):
     models = ScriptedModels({None: [reply("A white pixel.")]})
     adapter = await make_adapter(models)
     session_id = (await adapter.new_session(str(workspace))).session_id
@@ -36,10 +36,9 @@ async def test_an_image_block_is_sent_as_its_own_message_before_the_text(make_ad
         adapter.prompt(session_id, [text_block("What is this?"), _image_block()]), TIMEOUT
     )
     assert response.stop_reason == "end_turn"
-    assert len(models.llms[None].calls) == 1  # one turn took the picture and the text
+    assert len(models.llms[None].calls) == 1  # one turn took the message
     assert [e.content for e in adapter.session(session_id).transcript() if e.role == "user"] == [
-        "[image image/png]",
-        "What is this?",
+        "What is this? [image image/png]"
     ]
     # What arrived is printed for the model: the picture's line and the text, in one message.
     arrival = str(models.llms[None].calls[0].messages)
@@ -91,7 +90,7 @@ async def test_stop_takes_back_a_queued_prompt_with_its_picture(make_adapter, wo
         adapter.prompt(session_id, [text_block("What is this?"), _image_block()])
     )
     for _ in range(200):
-        if session._agent.queue_manager.get_channel("user_messages").qsize() == 2:
+        if session._agent.queue_manager.get_channel("user_messages").qsize() == 1:
             break
         await asyncio.sleep(0.01)
     await adapter.cancel(session_id)
@@ -112,18 +111,20 @@ async def test_stop_can_be_repeated_after_a_withdrawal_that_could_not_be_recorde
     )
     queue = session._agent.queue_manager.get_channel("user_messages")
     for _ in range(200):
-        if queue.qsize() == 2:
+        if queue.qsize() == 1:
             break
         await asyncio.sleep(0.01)
-    original = session.handle.events.record_batch
+    original = session.handle.events.add
 
-    def failing(events):
-        raise OSError("disk full")
+    def failing(event, *args, **kwargs):
+        if type(event).__name__ == "ItemWithdrawn":
+            raise OSError("disk full")
+        return original(event, *args, **kwargs)
 
-    monkeypatch.setattr(session.handle.events, "record_batch", failing)
+    monkeypatch.setattr(session.handle.events, "add", failing)
     await adapter.cancel(session_id)  # does not raise; the prompt stays queued and tracked
-    assert queue.qsize() == 2 and not pending.done()
-    monkeypatch.setattr(session.handle.events, "record_batch", original)
+    assert queue.qsize() == 1 and not pending.done()
+    monkeypatch.setattr(session.handle.events, "add", original)
     await adapter.cancel(session_id)  # the second Stop takes the whole prompt back
     response = await asyncio.wait_for(pending, TIMEOUT)
     assert response.stop_reason == "cancelled" and queue.qsize() == 0
@@ -141,21 +142,23 @@ async def test_stop_takes_back_a_prompt_whose_request_ended_after_a_failed_withd
     )
     queue = session._agent.queue_manager.get_channel("user_messages")
     for _ in range(200):
-        if queue.qsize() == 2:
+        if queue.qsize() == 1:
             break
         await asyncio.sleep(0.01)
-    original = session.handle.events.record_batch
+    original = session.handle.events.add
 
-    def failing(events):
-        raise OSError("disk full")
+    def failing(event, *args, **kwargs):
+        if type(event).__name__ == "ItemWithdrawn":
+            raise OSError("disk full")
+        return original(event, *args, **kwargs)
 
-    monkeypatch.setattr(session.handle.events, "record_batch", failing)
+    monkeypatch.setattr(session.handle.events, "add", failing)
     await adapter.cancel(session_id)
     # The prompt request ends while its message is still queued; it no longer tracks the receipt.
     pending.cancel()
     with pytest.raises(asyncio.CancelledError):
         await pending
-    assert queue.qsize() == 2 and not adapter._prompts.get(session_id)
-    monkeypatch.setattr(session.handle.events, "record_batch", original)
-    await adapter.cancel(session_id)  # a later Stop still takes the picture and the text back
+    assert queue.qsize() == 1 and not adapter._prompts.get(session_id)
+    monkeypatch.setattr(session.handle.events, "add", original)
+    await adapter.cancel(session_id)  # a later Stop still takes the prompt back
     assert queue.qsize() == 0 and not adapter._unwithdrawn.get(session_id)

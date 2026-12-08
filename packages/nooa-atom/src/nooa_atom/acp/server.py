@@ -762,7 +762,7 @@ class AtomACPAgent:
                 raise RequestError.invalid_params({"reason": str(exc)}) from None
             if text.strip():
                 await self._request_title(session, text)
-            # The pictures and the text go on user_messages as separate items, admitted together.
+            # A prompt with pictures is one user_messages item: the tuple (text, *pictures).
             receipt = session.send_message(text, media=media, source=SOURCE)
             if self._pool_client:
                 bridge.publish(pool_input_event(receipt.item_id, dialects=self._pool_dialects))

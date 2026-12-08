@@ -76,7 +76,14 @@ from nooa_atom.session.items import (
     UsageChangedUpdate,
     question_id,
 )
-from nooa_atom.session.media_items import media_from_record, media_marker, media_to_record
+from nooa_atom.session.media_items import (
+    has_media_parts,
+    media_from_record,
+    media_marker,
+    media_to_record,
+    parts_from_record,
+    parts_to_record,
+)
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.store import SessionHandle
 from nooa_atom.skills.reflection import Reflection
@@ -128,15 +135,18 @@ def type_name(value: Any) -> str:
 
 
 def item_to_json(item: Any) -> str:
-    """Serialise an item for the durable record: JSON data, a pydantic model, or a medium.
+    """Serialise an item for the durable record: JSON data, a pydantic model, or media.
 
-    A ``nooa.media`` object (a picture sent with a message) is recorded as its media type and
-    data, and comes back as the same class when the record is loaded.
+    A ``nooa.media`` object (a picture) is recorded as its media type and data. A message with
+    media, a tuple of text and ``nooa.media`` objects, is recorded as the list of its parts.
+    Both come back as they were sent when the record is loaded.
     """
     if isinstance(item, BaseModel):
         return item.model_dump_json()
     if isinstance(item, Media):
         return json.dumps(media_to_record(item))
+    if has_media_parts(item):
+        return json.dumps(parts_to_record(item))
     try:
         return json.dumps(item)
     except (TypeError, ValueError) as exc:
@@ -150,14 +160,16 @@ def as_data(item: Any) -> Any:
     """A copy of ``item`` that shares nothing with the sender: data only crosses sessions.
 
     A pydantic model is rebuilt as the same class from its JSON dump, and a
-    ``nooa.media`` object as the same class from its record; anything else must
-    be JSON data and is copied through JSON.
+    ``nooa.media`` object or a message with media from its record; anything else
+    must be JSON data and is copied through JSON.
     """
     if isinstance(item, BaseModel):
         return type(item).model_validate(item.model_dump(mode="json"))
     if isinstance(item, Media):
         # The same class, rebuilt from its record: the receiver gets a picture, not a dict of its data.
         return media_from_record(type(item), json.loads(item_to_json(item)))
+    if has_media_parts(item):
+        return parts_from_record(json.loads(item_to_json(item)))
     return json.loads(item_to_json(item))
 
 
@@ -349,10 +361,6 @@ class Session:
         self._before_close = before_close
         self._loop_context_hooks: list[Callable[[], object]] = []
         self._pending_steers: list[tuple[str, str, str]] = []  # (item_id, text, source)
-        # A message sent with pictures: its last item's id -> the ids of the pictures before it.
-        self._message_parts: dict[str, tuple[str, ...]] = {}
-        # Updates kept back while the parts of one message are admitted; None when not sending.
-        self._held_updates: list[Any] | None = None
         self._snapshot_digest: str | None = None
         self._checkpoint_task: asyncio.Task[None] | None = None
         self._unsubscribe_agent = agent.event_manager.on("*", self._on_agent_event)
@@ -689,29 +697,27 @@ class Session:
         if self._closed:
             return False
         item_id = receipt.item_id
-        queued = {known for _, known in self._ids.get("user_messages", ())}
-        parts = [part for part in self._message_parts.get(item_id, ()) if part in queued]
-        if parts and item_id in queued:
-            # A message sent with pictures goes as a whole: no later turn may get a picture
-            # whose text was taken back. The withdrawals are recorded together and first, so
-            # a failed write leaves the queue and the tie as they were and can be retried.
-            taken = (item_id, *parts)
-            self.handle.events.record_batch([ItemWithdrawn(item_id=part) for part in taken])
-            self._message_parts.pop(item_id, None)
-            for part in taken:
-                self._remove_queued("user_messages", part)
-                self._resolve(part, ItemWithdrawnError(f"Item {part!r} was withdrawn"))
-            return True
         steer = next((s for s in self._pending_steers if s[0] == item_id), None)
         # A steer no model call saw was admitted again on user_messages
         # with the same id: look for it there too.
         channels = [receipt.channel] + (["user_messages"] if receipt.channel == "steer" else [])
+        held = next(
+            (
+                name
+                for name in channels
+                if any(known == item_id for _, known in self._ids.get(name, ()))
+            ),
+            None,
+        )
+        if steer is None and held is None:
+            return False
+        # Recorded before the item is taken out, so a failed write leaves it where it was and
+        # the same receipt can be used again.
+        self.handle.events.add(ItemWithdrawn(item_id=item_id))
         if steer is not None:
             self._pending_steers.remove(steer)
-        elif not any(self._remove_queued(name, item_id) for name in channels):
-            return False
-        self._message_parts.pop(item_id, None)
-        self.handle.events.add(ItemWithdrawn(item_id=item_id))
+        elif held is not None:
+            self._remove_queued(held, item_id)
         self._resolve(item_id, ItemWithdrawnError(f"Item {item_id!r} was withdrawn"))
         return True
 
@@ -735,10 +741,9 @@ class Session:
     ) -> Outcome:
         """Submit ``text`` and wait for the outcome of the turn that consumes it.
 
-        ``media`` are ``nooa.media`` objects (pictures) that belong to the text. Each is
-        admitted as an item of its own on ``user_messages``, just before the text. Admission
-        is synchronous, so no turn can start in between: the turn that takes the text takes
-        the pictures too, and its first cell shows them with the text.
+        ``media`` are ``nooa.media`` objects (pictures) that belong to the text. The message
+        is admitted on ``user_messages`` as one item, the tuple ``(text, *media)``, and the
+        first cell of the turn that takes it shows the pictures with the text.
 
         A ``Waiting`` outcome keeps the wait open; the next turn's outcome
         resolves it. A cancelled turn resolves it with
@@ -750,60 +755,22 @@ class Session:
     def send_message(
         self, text: str, *, media: Sequence[Media] | None = None, source: str = "user"
     ) -> Receipt:
-        """Admit a user's message on ``user_messages``: its pictures, then its text.
+        """Admit a user's message on ``user_messages`` as one item and return its receipt.
 
-        Synchronous, so nothing can run between the admissions. Returns the receipt of the
-        last item admitted: the text, or the last picture when the message has no text. The
-        outcome of that item is the outcome of the turn that takes the whole message.
+        Text alone is admitted as the string. Text with media is the tuple ``(text, *media)``.
+        Media without text is the medium itself, or the tuple of them when there are several.
+        One item means one record, one receipt and one withdrawal for the whole message.
         """
         self._ensure_external_admission()
         if not media and not text:
             raise ValueError("a message needs text or media")
-        # Checked before anything is admitted, so a refused medium leaves no half-sent message.
-        for medium in media or ():
-            item_to_json(medium)
-        # Each picture is admitted as a copy. Queued items are told apart by identity, so one
-        # object sent with two messages would be taken back with the wrong one.
-        parts: list[Any] = [as_data(medium) for medium in media or ()]
-        if text or not parts:
-            parts.append(text)
-        if len(parts) == 1:
-            return self.admit(parts[0], channel="user_messages", source=source)
-        # The parts are recorded together, before any is queued: a write that fails leaves
-        # nothing queued, so no later turn can take a picture whose text was never admitted.
-        events = [
-            ItemAdmitted(
-                channel="user_messages",
-                item_json=item_to_json(part),
-                item_type=type_name(part),
-                source=source,
-            )
-            for part in parts
-        ]
-        for event in events:
-            event.item_id = str(event.id)
-        self.handle.events.record_batch(events)
-        self.info.turn_count += len(events)  # as the store counts it
-        ids = [event.item_id for event in events]
-        # The message is taken back as a whole: withdrawing the returned receipt also withdraws
-        # the pictures that came with it. Set before any listener hears of the parts, so a
-        # listener that takes the text back takes the pictures too.
-        self._message_parts[ids[-1]] = tuple(ids[:-1])
-        # Listeners hear of the parts only once all are queued. A listener runs inline and may
-        # admit a message of its own; it must not land between a picture and its text.
-        self._held_updates = held = []
-        try:
-            receipts = [
-                self._admit(
-                    part, channel="user_messages", source=source, item_id=item_id, record=False
-                )
-                for part, item_id in zip(parts, ids, strict=True)
-            ]
-        finally:
-            self._held_updates = None
-            for update in held:
-                self._emit(update)
-        return receipts[-1]
+        if not media:
+            return self.admit(text, channel="user_messages", source=source)
+        parts: tuple[Any, ...] = (*((text,) if text else ()), *media)
+        # Admitted as a copy: the session keeps nothing that the sender can still change. A
+        # medium over the size bound is refused here, before anything is recorded or queued.
+        item = as_data(parts[0] if len(parts) == 1 else parts)
+        return self.admit(item, channel="user_messages", source=source)
 
     def outcome(self, item_id: str) -> Awaitable[Outcome]:
         """Wait for the outcome of the turn that consumes an admitted item.
@@ -1230,11 +1197,6 @@ class Session:
             self._finished.popitem(last=False)
 
     def _resolve(self, item_id: str, outcome: Any) -> None:
-        # A message's pictures stay tied to it for as long as it is queued. An outcome can arrive
-        # for an item no turn took (a failed turn start resolves everything waiting), and such a
-        # message must still be taken back as a whole.
-        if not any(known == item_id for _, known in self._ids.get("user_messages", ())):
-            self._message_parts.pop(item_id, None)
         self._record_finished(item_id, outcome)
         future = self._futures.pop(item_id, None)
         if future is None or future.done():
@@ -1548,9 +1510,6 @@ class Session:
         return unsubscribe
 
     def _emit(self, update: SessionEvent) -> None:
-        if self._held_updates is not None:
-            self._held_updates.append(update)
-            return
         for listener in list(self._listeners):
             try:
                 listener(update)

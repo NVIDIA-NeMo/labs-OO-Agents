@@ -73,13 +73,15 @@ A person or a host sends a picture to an Atom session together with a message:
 outcome = await session.prompt("Fix what the screenshot shows.", media=[Image.from_file("bug.png")])
 ```
 
-Each picture is admitted as its own item on `user_messages`, just before the text, and no turn can start in
-between. The turn's input is `{"user_messages": [Image(...), "Fix what the screenshot shows."]}`; its first cell
-prints that and shows the picture, so the model reads the text with the picture. An editor that speaks ACP
-sends an image block of a prompt the same way.
+The message is admitted on `user_messages` as one item: the tuple of its text and its pictures. The turn's
+input is `{"user_messages": [("Fix what the screenshot shows.", Image(...))]}`; its first cell prints that and
+shows the picture, so the model reads the text with the picture. A picture sent without text is the `Image`
+itself. An editor that speaks ACP sends a prompt's text and image blocks the same way. Any code that can admit
+an item may send such a tuple itself: `await session.submit((text, image))`.
 
-A medium is recorded in the session with its type and data and is loaded back as the same class, so one that
-was admitted but not yet handled survives a restart. Transcripts and previews show it as `[image image/png]`.
+The message is recorded in the session with each picture's type and data and is loaded back as the same
+tuple, so one that was admitted but not yet handled survives a restart. Transcripts and previews show it as
+`Fix what the screenshot shows. [image image/png]`.
 
 ## Create media values
 

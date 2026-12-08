@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from nooa.interactive import InteractiveAgent
 from nooa.media import Media
 from nooa.storage.manager import StorageManager
-from nooa_atom.session.media_items import media_from_record
+from nooa_atom.session.media_items import media_from_record, parts_from_record
 from nooa_atom.session.options import SessionOptions
 
 logger = logging.getLogger(__name__)
@@ -196,6 +196,11 @@ def load_typed(type_name: str | None, data: Any) -> Any:
         return value
     module_name, _, qualname = type_name.partition(":")
     if module_name == "builtins" or not qualname:
+        if qualname == "tuple":
+            # A message with media: a tuple of its text and its pictures.
+            parts = parts_from_record(value)
+            if parts is not None:
+                return parts
         return value
     module_name = canonical_module(module_name)
     try:

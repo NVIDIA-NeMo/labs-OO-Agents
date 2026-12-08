@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""A picture is sent to a session as an item of its own, next to the text it belongs to."""
+"""A message with pictures is sent to a session as one item: a tuple of its text and pictures."""
 
 import asyncio
 import json
 
 import pytest
 from atom_test_agents import reply
+from nooa_atom.session.items import ItemAdmittedUpdate
 from nooa_atom.session.loader import load_typed
 from nooa_atom.session.media_items import MAX_MEDIA_BYTES, media_marker
 from nooa_atom.session.session import _preview, item_to_json, type_name
@@ -47,6 +48,12 @@ def test_previews_and_transcripts_name_a_medium_and_never_print_its_data():
         _item_text(item_to_json(image), type_name(image)),
     ]
     assert shown == ["[image image/png]"] * 3
+    message = ("What is this?", image)
+    assert [
+        _preview(message),
+        _item_text(item_to_json(message), type_name(message)),
+    ] == ["What is this? [image image/png]"] * 2
+    assert image.data_url not in _preview({"user_messages": [message]})
     assert _item_text(json.dumps("plain text")) == "plain text"  # a plain message reads as before
     # Another item that happens to have a data_url is not taken for a medium.
     other = json.dumps({"data_url": "x"})
@@ -61,28 +68,50 @@ def test_a_medium_over_the_size_bound_is_refused():
         item_to_json(big)
 
 
-async def test_pictures_and_text_are_admitted_together_and_one_turn_takes_both(make_session):
+async def test_a_message_with_a_picture_is_one_item_and_one_turn_takes_it(make_session):
     session, llm = make_session(reply("A white pixel."), start=False)
     pending = asyncio.ensure_future(session.prompt("What is in this picture?", media=[_image()]))
     await asyncio.sleep(0)
     rows = SessionStore._read_rows(session.handle.path, event_types=frozenset({"ItemAdmitted"}))
-    # Two items on user_messages, the picture first; nothing ran between their admissions.
+    # One item on user_messages: the tuple of the text and the picture.
     assert [(row["channel"], row["item_type"]) for _, row in rows] == [
-        ("user_messages", "nooa.media:Image"),
-        ("user_messages", "builtins:str"),
+        ("user_messages", "builtins:tuple")
     ]
-    assert session._agent.queue_manager.get_channel("user_messages").qsize() == 2
+    queue = session._agent.queue_manager.get_channel("user_messages")
+    assert queue.qsize() == 1 and session.info.turn_count == 1
     session.start()
     outcome = await asyncio.wait_for(pending, TIMEOUT)
     assert type(outcome).__name__ == "Done"
-    assert len(llm.calls) == 1  # one turn, one model call, for both items
-    assert [(entry.role, entry.content) for entry in session.transcript()][:2] == [
-        ("user", "[image image/png]"),
-        ("user", "What is in this picture?"),
+    assert len(llm.calls) == 1
+    assert [(entry.role, entry.content) for entry in session.transcript()][:1] == [
+        ("user", "What is in this picture? [image image/png]"),
     ]
 
 
-async def test_a_refused_medium_leaves_no_half_sent_message(make_session):
+async def test_the_shape_of_a_message_follows_what_was_sent(make_session):
+    session, _ = make_session(start=False)
+    session.send_message("only text")
+    session.send_message("", media=[_image()])
+    session.send_message("", media=[_image(), _image()])
+    session.send_message("two", media=[_image(), _image()])
+    items = [item for item, _ in session._ids["user_messages"]]
+    assert items[0] == "only text"
+    assert isinstance(items[1], Image)
+    assert [type(part) for part in items[2]] == [Image, Image]
+    assert [type(part) for part in items[3]] == [str, Image, Image] and items[3][0] == "two"
+    with pytest.raises(ValueError, match="text or media"):
+        session.send_message("")
+
+
+async def test_the_session_keeps_a_copy_of_the_picture_it_was_sent(make_session):
+    session, _ = make_session(start=False)
+    picture = _image()
+    session.send_message("look", media=[picture])
+    [(item, _)] = session._ids["user_messages"]
+    assert item[1] is not picture and item[1].data_url == picture.data_url
+
+
+async def test_a_refused_medium_leaves_nothing_recorded_or_queued(make_session):
     session, _ = make_session(start=False)
     big = Image.from_bytes(
         b"\x89PNG\r\n\x1a\n" + b"0" * (MAX_MEDIA_BYTES + 1), media_type="image/png"
@@ -92,6 +121,53 @@ async def test_a_refused_medium_leaves_no_half_sent_message(make_session):
     assert (
         SessionStore._read_rows(session.handle.path, event_types=frozenset({"ItemAdmitted"})) == []
     )
+    assert session._agent.queue_manager.get_channel("user_messages").qsize() == 0
+
+
+async def test_a_message_with_pictures_is_there_after_a_reload(make_session):
+    session, _ = make_session(start=False)
+    session.send_message("What is this?", media=[_image()])
+    [(_, row)] = SessionStore._read_rows(
+        session.handle.path, event_types=frozenset({"ItemAdmitted"})
+    )
+    restored = load_typed(str(row["item_type"]), str(row["item_json"]))
+    assert isinstance(restored, tuple) and restored[0] == "What is this?"
+    assert isinstance(restored[1], Image) and restored[1].data_url == _image().data_url
+
+
+def test_a_tuple_without_media_is_recorded_and_loaded_as_before():
+    assert item_to_json(("a", 1)) == '["a", 1]'
+    assert load_typed("builtins:tuple", '["a", 1]') == ["a", 1]
+
+
+def test_a_tuple_with_media_takes_only_text_and_media():
+    with pytest.raises(TypeError, match="text and nooa.media"):
+        item_to_json(("a", 1, _image()))
+
+
+def test_a_recorded_part_of_an_unknown_class_is_kept_as_data():
+    record = json.loads(item_to_json(("look", _image())))
+    record[1]["nooa_media"] = "Path"
+    assert load_typed("builtins:tuple", json.dumps(record)) == record
+
+
+async def test_taking_back_a_message_takes_back_its_pictures(make_session):
+    session, _ = make_session(start=False)
+    receipt = session.send_message("look at these", media=[_image(), _image()])
+    queue = session._agent.queue_manager.get_channel("user_messages")
+    assert queue.qsize() == 1
+    assert session.withdraw(receipt) is True
+    assert queue.qsize() == 0
+
+
+async def test_a_message_with_pictures_reaches_a_listener_as_one_update(make_session):
+    session, _ = make_session(start=False)
+    seen: list[str] = []
+    session.subscribe(
+        lambda update: seen.append(update.text) if isinstance(update, ItemAdmittedUpdate) else None
+    )
+    session.send_message("look", media=[_image()])
+    assert seen == ["look [image image/png]"]
 
 
 @pytest.mark.parametrize("media_inputs", [("image",), ()], ids=["model-takes-images", "text-only"])
@@ -129,19 +205,6 @@ async def test_a_picture_that_was_admitted_but_not_handled_is_there_after_a_relo
     assert isinstance(restored, Image) and restored.data_url == _image().data_url
 
 
-async def test_taking_back_a_message_takes_back_its_pictures_too(make_session):
-    session, _ = make_session(start=False)
-    receipt = session.send_message("look at these", media=[_image(), _image()])
-    assert session._agent.queue_manager.get_channel("user_messages").qsize() == 3
-    assert session.withdraw(receipt) is True
-    # No later turn can get a picture whose text was taken back.
-    assert session._agent.queue_manager.get_channel("user_messages").qsize() == 0
-    withdrawn = SessionStore._read_rows(
-        session.handle.path, event_types=frozenset({"ItemWithdrawn"})
-    )
-    assert len(withdrawn) == 3
-
-
 def test_a_picture_copied_for_another_session_is_still_a_picture():
     from nooa_atom.session.session import as_data
 
@@ -150,123 +213,20 @@ def test_a_picture_copied_for_another_session_is_still_a_picture():
     assert type(copy) is Image and copy is not image and copy.data_url == image.data_url
 
 
-async def test_a_message_keeps_its_pictures_after_an_outcome_that_took_nothing(make_session):
-    # A failed turn start resolves everything that waits, without consuming it. The message is
-    # still queued, so taking it back afterwards must take its picture too.
-    session, _ = make_session(start=False)
-    receipt = session.send_message("look", media=[_image()])
-    session._resolve(receipt.item_id, RuntimeError("the turn could not start"))
-    assert session.withdraw(receipt) is True
-    assert session._agent.queue_manager.get_channel("user_messages").qsize() == 0
-
-
-async def test_one_picture_object_sent_with_two_messages_is_taken_back_with_the_right_one(
-    make_session,
-):
-    session, _ = make_session(start=False)
-    image = _image()
-    first = session.send_message("first", media=[image])
-    second = session.send_message("second", media=[image])
-    assert session.withdraw(second) is True
-    queue = session._agent.queue_manager.get_channel("user_messages")
-    assert queue.qsize() == 2
-    # What is left is the first message, whole and in order: its picture, then its text.
-    rows = SessionStore._read_rows(
-        session.handle.path, event_types=frozenset({"ItemAdmitted", "ItemWithdrawn"})
-    )
-    admitted = [row["item_id"] for kind, row in rows if kind == "ItemAdmitted"]
-    withdrawn = {row["item_id"] for kind, row in rows if kind == "ItemWithdrawn"}
-    assert [item for item in admitted if item not in withdrawn] == admitted[:2]
-    assert first.item_id == admitted[1]
-
-
-async def test_a_failed_record_of_a_withdrawal_leaves_the_message_whole_and_retryable(
+async def test_a_failed_record_of_a_withdrawal_leaves_a_lone_picture_queued(
     make_session, monkeypatch
 ):
     session, _ = make_session(start=False)
-    receipt = session.send_message("look", media=[_image(), _image()])
+    receipt = session.send_message("", media=[_image()])
     queue = session._agent.queue_manager.get_channel("user_messages")
-    original = session.handle.events.record_batch
+    original = session.handle.events.add
 
-    def failing(events):
+    def failing(event):
         raise OSError("disk full")
 
-    monkeypatch.setattr(session.handle.events, "record_batch", failing)
+    monkeypatch.setattr(session.handle.events, "add", failing)
     with pytest.raises(OSError):
         session.withdraw(receipt)
-    assert queue.qsize() == 3  # nothing was taken out: the message is still whole
-    monkeypatch.setattr(session.handle.events, "record_batch", original)
-    assert session.withdraw(receipt) is True  # and the same receipt can be used again
-    assert queue.qsize() == 0
-
-
-async def test_a_listener_cannot_put_its_own_message_between_a_picture_and_its_text(make_session):
-    session, _ = make_session(start=False)
-    sent = []
-
-    def listener(update):
-        if type(update).__name__ == "ItemAdmittedUpdate" and not sent:
-            sent.append(True)
-            session.admit("from the listener", channel="user_messages", source="host")
-
-    session.subscribe(listener)
-    session.send_message("the text", media=[_image()])
-    rows = SessionStore._read_rows(session.handle.path, event_types=frozenset({"ItemAdmitted"}))
-    assert [row["item_type"] for _, row in rows] == [
-        "nooa.media:Image",
-        "builtins:str",
-        "builtins:str",
-    ]
-    assert [row["item_json"] for _, row in rows][1:] == ['"the text"', '"from the listener"']
-
-
-async def test_a_listener_that_takes_the_text_back_takes_the_picture_with_it(make_session):
-    from nooa_atom.session.items import Receipt
-
-    session, _ = make_session(start=False)
-    taken = []
-
-    def listener(update):
-        if type(update).__name__ == "ItemAdmittedUpdate" and update.text == "the text":
-            receipt = Receipt(
-                session_id=session.id,
-                channel="user_messages",
-                item_id=update.item_id,
-                delivered="queued",
-            )
-            taken.append(session.withdraw(receipt))
-
-    session.subscribe(listener)
-    session.send_message("the text", media=[_image()])
-    assert taken == [True]
-    assert session._agent.queue_manager.get_channel("user_messages").qsize() == 0
-
-
-async def test_a_message_whose_record_fails_leaves_no_picture_queued(make_session, monkeypatch):
-    session, _ = make_session(start=False)
-    queue = session._agent.queue_manager.get_channel("user_messages")
-    turns = session.info.turn_count
-
-    def failing(events):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(session.handle.events, "record_batch", failing)
-    with pytest.raises(OSError):
-        session.send_message("look", media=[_image()])
-    # Nothing was queued: no later turn can take the picture without its text.
-    assert queue.qsize() == 0 and session.info.turn_count == turns
-    assert not session._message_parts
-
-
-async def test_the_parts_of_a_message_are_recorded_in_one_write(make_session, monkeypatch):
-    session, _ = make_session(start=False)
-    writes: list[list[str]] = []
-    original = session.handle.events.record_batch
-
-    def recording(events):
-        writes.append([event.item_type for event in events])
-        return original(events)
-
-    monkeypatch.setattr(session.handle.events, "record_batch", recording)
-    session.send_message("look", media=[_image()])
-    assert len(writes) == 1 and len(writes[0]) == 2 and writes[0][-1].endswith("str")
+    assert queue.qsize() == 1  # still queued: the write came first and failed
+    monkeypatch.setattr(session.handle.events, "add", original)
+    assert session.withdraw(receipt) is True and queue.qsize() == 0
