@@ -6,110 +6,22 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
-- Dependencies: `nooa[mcp]` needs `mcp>=2.3,<2.4` (was `mcp>=1.30,<2`) and
-  `httpx2>=2.10`, the HTTP client mcp 2.x talks through; mcp 1.x is no longer
-  supported. `nooa.mcp` and nooa-atom's MCP sign-in use `httpx2` (its errors,
-  such as `httpx2.HTTPStatusError`, are not `httpx` errors) and the SDK's
-  `MCPError` (was `McpError`). The 2.x SDK fails a call whose SSE reply ends
-  without its answer, or whose reply it cannot parse, at once; NOOA reports
-  those, a closed connection and an HTTP error status as "the call may have
-  run" and opens a new session for the next call, as before. A transport
-  that mcp 2.x ends with an error outside its own catches (a JSON reply that
-  breaks off, a server that went away before answering) no longer reaches
-  the caller as a cancellation of its task.
-
-- Behaviour change: MCP tools keep one session open. An `MCPTool` used to open
-  a new session for every tool call, so a server that keeps state per session
-  (a browser's page, a stdio process, which was started again for each call)
-  lost it between two calls. A tool now keeps one session per event loop from
-  its first call.
-  - Close it with `await nooa.mcp.close_tool(tool)`, or without waiting with
-    `nooa.mcp.release_tool(tool)`. A call in flight then fails at once with
-    `ConnectionError`, also when the server hangs, and the close returns
-    within a few seconds (the closing DELETE gets 2 s, the teardown 5 s). A
-    tool that is dropped closes its session when it is collected. nooa-atom
-    closes a server's session when the view that opened it disconnects it; a
-    reference to the tool that somebody kept then fails and does not reopen
-    the server.
-  - A call is never sent twice. A call whose session fails under it (a
-    timeout, a reply that breaks off, an HTTP session the server no longer
-    knows, a 401, a closed connection, a transport error) fails at once with
-    a `ConnectionError` cause that says the session ended and the call may
-    have run. That session takes no new call and closes after the calls in
-    flight on it; the next call opens a new session. Only a call that
-    provably was not sent goes to a new session, once: when the write of its
-    own request found the stream closed (not a later write, such as the
-    SDK's `tools/list` after the reply), or when its session failed while it
-    opened (`nooa.mcp.SessionOpenFailed`, or a 401 at the opening after the
-    token was refreshed). The callers waiting on one opening refused with
-    401 share one refresh and one new session, and a call that starts while
-    that refresh runs waits for it and uses the new client, or fails at once
-    with the opening's 401 when the refresh fails. A session whose client was
-    replaced closes after the calls in flight on it; the callers still
-    waiting for it to open, or that had not sent their call on it yet, sent
-    nothing and open on the new client.
-  - An error the server answers one request with, and a client-side error
-    such as an argument that cannot be serialised, keep the session.
-  - Over streamable HTTP, `nooa.mcp.SessionWatch` reports what the MCP SDK
-    drops or hides, so a call fails at once instead of at its read timeout:
-    an HTTP 404 to any message of an open session (the SDK drops a 404 to
-    the client's reply to a server's `roots/list`, and passes on a 404 to a
-    request as the server's own words; only a 404 whose body is a JSON-RPC
-    METHOD_NOT_FOUND error answers that request alone), and an HTTP 401,
-    whatever its body, to any message, which it reports as the
-    `httpx2.HTTPStatusError` it is. Any other HTTP error to the client's reply
-    to a server's request (its answer to a ping or a sampling request during a
-    call) ends the session too: the SDK drops it and the reply is lost. Any
-    other HTTP error to a notification (`notifications/cancelled` after a call
-    timed out or was cancelled, `notifications/initialized`) is logged and
-    ignored: nothing waits on a notification, and the session and the calls in
-    flight on it go on. An opening lasts until the answer to
-    `notifications/initialized` (at most 5 s more), and a session whose client
-    reported it ended takes no call: the call opens a new session (not a
-    resend; at most 3 times, then `SessionOpenFailed` says it was not sent).
-    An HTTP error other than a 401 to `initialize` fails the call with "the
-    MCP session could not open (HTTP N ...); the call was not sent". Any other
-    HTTP error to a request without a JSON-RPC error in its body that the SDK
-    accepts (checked with the SDK's own `JSONRPCError` model) fails that call
-    alone, with an error that says the status and the server's message if the
-    body has one: "the MCP server refused the request with HTTP 429 ..." for a
-    status that means it was not processed (400, 403, 405, 406, 408, 413, 414,
-    415, 429, 431), "the MCP server answered the request with HTTP 503 ...; the
-    call may have run" for any other (a 500, a gateway's 502, 503 or 504: a
-    proxy sends a 503 also after the server ran the call); the session and the
-    calls in flight on it go on. `mcp` is pinned to 2.3.x, and a test checks
-    each SDK message the tool recognizes against the installed SDK's source.
-    The tool tells the SDK's own errors from a server's answer by their whole
-    fixed message, so a server error that only starts like one ("Request
-    timed out waiting for ...") keeps the session. A reply that breaks off or
-    is not a JSON-RPC message, and an SSE
-    reply that ends without its answer or whose resumption fails, fail the
-    call at once in mcp 2.x itself. A request's POST waits for its reply twice
-    the tool-call timeout plus 5 s, so that one call's timeout does not end
-    the transport under the other calls.
-    `MCPStreamableHTTPClient.mcp_session_id` is read from the server's
-    `mcp-session-id` header.
-  - Cancelling a call no longer ends the server's work on it: the session
-    stays open for the next call.
-  - A client sets `reuse_session = False` to get a session per call. The SSE
-    clients do, because the SDK's SSE transport does not report a refused
-    request.
-  - nooa-atom's sign-in client (`AuthorizedHTTPClient`) no longer owns
-    sessions of its own: `connect_to_server` opens the transport in the
-    calling task. Forgetting a sign-in stops every session opened through
-    the client; a call in flight fails with a connection error (not a
-    cancellation of its task) and the next call raises "MCP authentication
-    was forgotten" without reaching the server. A caller that is cancelled
-    while it alone waits for a session to open (perhaps for a person to sign
-    in) stops the opening and returns at once; the teardown (a stdio process
-    has up to 2 s to exit) finishes in the background. With other callers
-    waiting, the opening goes on.
-  - A server tool named like a member of `MCPTool` is refused when the
-    server connects; before, it replaced the member and broke every call.
-  - Known limits: in nooa-atom, the SDK's OAuth provider holds its lock until
-    a reply's headers arrive, so with JSON replies a second call is not sent
-    before the first one's reply; and with two event loops, calls in flight on
-    both can stall on that lock.
+- Dependencies (#740): `nooa[mcp]` needs `mcp>=2.3,<2.4` and `httpx2>=2.10`
+  (mcp 1.x is no longer supported); `nooa.mcp` and nooa-atom's sign-in raise
+  `httpx2` errors and the SDK's `MCPError` (was `McpError`).
+- Behaviour change (#740): an `MCPTool` keeps one session per event loop
+  instead of one per call, so per-session server state (a browser page, a stdio
+  process) survives between calls. `await nooa.mcp.close_tool(tool)` or
+  `nooa.mcp.release_tool(tool)` closes it; `reuse_session = False` on a client
+  (the SSE clients) keeps a session per call. A call is never sent twice: one
+  whose session fails under it fails with a `ConnectionError` cause saying it
+  may have run, and only a call that provably was not sent (its session failed
+  while it opened, `nooa.mcp.SessionOpenFailed`, or its write found the stream
+  closed) goes to a new session, once. An HTTP error to one request fails that
+  call alone with its status. In nooa-atom, forgetting a shared server's sign-in
+  disconnects it in every view. Known limits: the OAuth provider's lock
+  serializes JSON replies (and can stall two event loops); a mid-session
+  sign-in waits silently; some unsent calls say "may have run".
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default
