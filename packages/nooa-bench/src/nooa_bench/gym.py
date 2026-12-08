@@ -481,8 +481,6 @@ def gym_tools_skill(
     """
     methods = {tool.name: _skill_method(tool) for tool in tools}
     skill_cls = type(name, (Skill,), {"__doc__": _task_tools_doc(list(methods), attr), **methods})
-    skill_cls._task_tools_attr = attr
-    skill_cls._task_tool_names = list(methods)
     return skill_cls()
 
 
@@ -490,22 +488,6 @@ def _task_tools_doc(names: list[str], attr: str) -> str:
     # The first line is what a skill search matches and shows. It gives the call path first: an agent
     # that read only "call them from your code" wrote `task_tools.<name>(...)` half the time.
     return f"Tools provided for this task, called as `await self.{attr}.<name>(...)`: {', '.join(names)}."
-
-
-def remove_task_tool(skill: Skill, name: str) -> Callable[..., Awaitable[Any]]:
-    """Take the tool ``name`` off ``skill`` and return it, still callable.
-
-    For a tool the harness calls itself: the agent no longer sees it in the skill's
-    methods or in its description.
-    """
-    cls = type(skill)
-    call = getattr(skill, name, None)
-    if name not in getattr(cls, "_task_tool_names", ()) or not callable(call):
-        raise ValueError(f"{name!r} is not a tool the environment offers")
-    delattr(cls, name)
-    cls._task_tool_names = [other for other in cls._task_tool_names if other != name]
-    cls.__doc__ = _task_tools_doc(cls._task_tool_names, cls._task_tools_attr)
-    return call
 
 
 def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -> None:
@@ -987,16 +969,13 @@ def _classify(exc: BaseException) -> tuple[str, str]:
 
 
 def _terminal(
-    records: list[ModelCallRecord], *, since: float | None = None
+    records: list[ModelCallRecord],
 ) -> tuple[list[dict], list[dict], str | None]:
     """The root agent's last completed call: its conversation, the output items, and its response id.
 
     The root agent is the one that made the first model call. A sub-agent spawned later
     runs under its own invocation id and may finish after the root; its calls are
     captured like any other but never define the rollout's terminal response.
-
-    A harness that runs several agents one after another (``AtomPhases``) says when the last
-    one started (``since``); the root is then the agent that made the first call from there on.
     """
     # A summarizer's helper call is never the rollout's answer.
     done = [
@@ -1006,8 +985,7 @@ def _terminal(
     ]
     if not done:
         return [], [], None
-    current = [r for r in records if since is not None and r.started_at >= since] or records
-    root = current[0].invocation_id
+    root = records[0].invocation_id
     last = next((r for r in reversed(done) if r.invocation_id == root), done[-1])
     history = last.request.get("input") or []
     if isinstance(history, str):
@@ -1189,9 +1167,7 @@ async def run_gym_episode(
     gap_receipt: dict[str, Any] | None = None
 
     def render(stop: str, *, error: str | None = None, return_value: Any = None) -> GymEpisode:
-        output_items, conversation, terminal_response_id = _terminal(
-            model_calls, since=getattr(agent, "root_since", None)
-        )
+        output_items, conversation, terminal_response_id = _terminal(model_calls)
         # A finished run's last tool calls ran, but no later request carried their outputs.
         answered = {
             item.get("call_id")
@@ -1226,10 +1202,6 @@ async def run_gym_episode(
             terminal_response_id=terminal_response_id,
             compactions=compactions,
         )
-        # A harness may report what it did outside the model's view (``gym_runtime``).
-        notes = getattr(agent, "gym_runtime", None)
-        if isinstance(notes, dict):
-            episode.runtime.update({str(key): str(value) for key, value in notes.items()})
         nonlocal gap_receipt
         if required or client._required_episode_policy is not None:
             guard = client._required_episode_policy

@@ -745,132 +745,11 @@ async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path,
     assert "message_user" in json.dumps(receipt)
 
 
-async def test_atom_phases_runs_one_fresh_session_per_phase_on_one_workspace(
-    tmp_path, wire, monkeypatch
-):
-    from nooa_atom.gym import AtomPhases
-    from nooa_bench.gym import run_gym_episode
-
-    # The worker runs with its working directory in the task workspace; cells resolve paths there.
-    monkeypatch.chdir(tmp_path)
-    scripts, calls, _ = wire
-    scripts.extend(
-        [
-            "from pathlib import Path\nPath('note.txt').write_text('the code is 4217')\n" + DONE,
-            "from pathlib import Path\nprint(Path('note.txt').read_text())",
-            DONE,
-        ]
-    )
-    episode = await run_gym_episode(
-        lambda llm: AtomPhases(llm, workdir=str(tmp_path), sessions_dir=str(tmp_path / "sessions")),
-        lambda agent: agent.solve(
-            "remember the code SECRET_PHASE_ONE\n---PHASE---\nwhat was the code?"
-        ),
-        model_url="http://policy.invalid/v1",
-    )
-    assert episode.stop_reason == "completed", episode.error
-    assert len(calls) == 3
-    first, second, third = (json.dumps(body) for body, _ in calls)
-    # The second session starts with an empty conversation: nothing of the first one's task or cells.
-    assert "SECRET_PHASE_ONE" in first and "SECRET_PHASE_ONE" not in second
-    assert "note.txt').write_text" not in second
-    # What carries over is the workspace: the file the first session wrote.
-    assert "the code is 4217" in third
-    assert episode.return_value.report == "accepted"
-    # Gym gets the last session as the rollout's answer: its response id and its conversation.
-    assert episode.terminal_response_id == "resp_3"
-    conversation = json.dumps(episode.conversation)
-    assert "what was the code?" in conversation and "SECRET_PHASE_ONE" not in conversation
-
-
-def test_atom_phases_refuses_a_benchmark_policy():
-    from nooa_atom.gym import AtomPhases
-
-    with pytest.raises(ValueError, match="without a benchmark policy"):
-        AtomPhases(object(), benchmark_policy=POLICY)
-
-
-async def test_atom_phases_calls_the_environment_between_phases(tmp_path, wire, monkeypatch):
-    from nooa_atom.gym import AtomPhases
-    from nooa_bench.gym import run_gym_episode
-    from pydantic import BaseModel, Field
-
-    from nooa.unifiedllm import Tool
-
-    class BoundaryArgs(BaseModel):
-        completed_phase: int = Field(description="Index of the phase that just ended")
-
-    monkeypatch.chdir(tmp_path)
-    scripts, calls, _ = wire
-    order: list[str] = []
-
-    async def session_boundary(**arguments):
-        order.append(
-            f"boundary after phase {arguments['completed_phase']}; model calls so far: {len(calls)}"
-        )
-        (tmp_path / "AGENTS.md").write_text("Remembered from last week: the user prefers tea.")
-        return {"ok": True}
-
-    async def message_user(**arguments):
-        return "hello"
-
-    scripts.extend([DONE, DONE])
-    episode = await run_gym_episode(
-        lambda llm: AtomPhases(
-            llm,
-            workdir=str(tmp_path),
-            sessions_dir=str(tmp_path / "sessions"),
-            between_phases_tool="session_boundary",
-        ),
-        lambda agent: agent.solve("first session\n---PHASE---\nsecond session"),
-        model_url="http://policy.invalid/v1",
-        tools=[
-            Tool(
-                name="session_boundary",
-                description="Internal.",
-                callable=session_boundary,
-                parameters_model=BoundaryArgs,
-            ),
-            Tool(
-                name="message_user",
-                description="Send a message to the user.",
-                callable=message_user,
-            ),
-        ],
-    )
-    assert episode.stop_reason == "completed", episode.error
-    # Called once, after the first session's only model call and before the second session's.
-    assert order == ["boundary after phase 0; model calls so far: 1"]
-    # The result says so too, for a reader who has only Gym's records.
-    assert episode.runtime["phases_run"] == "2" and episode.runtime["between_phases_calls"] == "1"
-    first, second = (json.dumps(body) for body, _ in calls)
-    # The model never sees the harness's own tool, in either session; it sees the other one.
-    assert "session_boundary" not in first and "session_boundary" not in second
-    assert "message_user" in first and "message_user" in second
-    # What the environment wrote at the boundary is what the second session starts with.
-    assert "the user prefers tea" in second and "the user prefers tea" not in first
-
-
-async def test_atom_phases_refuses_a_between_phases_tool_the_environment_does_not_offer(
-    tmp_path, wire
-):
-    from nooa_atom.gym import AtomPhases
-    from nooa_bench.gym import run_gym_episode
-
-    episode = await run_gym_episode(
-        lambda llm: AtomPhases(llm, workdir=str(tmp_path), between_phases_tool="session_boundary"),
-        lambda agent: agent.solve("one\n---PHASE---\ntwo"),
-        model_url="http://policy.invalid/v1",
-    )
-    assert episode.stop_reason == "error" and "offered no tools" in (episode.error or "")
-    assert not wire[1]  # refused before any model call
-
-
 @pytest.mark.parametrize("presentation", ["prefix", "index", "skill", "deferred"])
 async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_the_prompt(
     tmp_path, wire, monkeypatch, presentation
 ):
-    from nooa_atom.gym import AtomPhases
+    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
 
     from nooa.unifiedllm import Tool
@@ -889,10 +768,14 @@ async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_th
         ]
     )
     episode = await run_gym_episode(
-        lambda llm: AtomPhases(
+        lambda llm: AtomHarness(
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(tmp_path / "output.json.atom-policy.json"),
             task_tools_presentation=presentation,
         ),
         lambda agent: agent.solve("ask the user which day it is"),
@@ -904,6 +787,8 @@ async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_th
                 callable=message_user,
             )
         ],
+        policy_required=True,
+        policy_path=tmp_path / "output.json.atom-policy.json",
     )
     assert episode.stop_reason == "completed", episode.error
     first, second = (json.dumps(body) for body, _ in calls)
@@ -931,7 +816,7 @@ async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_th
 async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
     tmp_path, wire, monkeypatch
 ):
-    from nooa_atom.gym import AtomPhases
+    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
 
     from nooa.unifiedllm import Tool
@@ -947,10 +832,14 @@ async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
         [f"for q in {queries!r}:\n    print('Q:' + q + '=' + self.skills.search(q) + ':END')", DONE]
     )
     episode = await run_gym_episode(
-        lambda llm: AtomPhases(
+        lambda llm: AtomHarness(
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(tmp_path / "output.json.atom-policy.json"),
             task_tools_presentation="skill",
         ),
         lambda agent: agent.solve("find the tools"),
@@ -963,6 +852,8 @@ async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
             ),
             Tool(name="bash", description="Run a shell command in the workspace.", callable=tool),
         ],
+        policy_required=True,
+        policy_path=tmp_path / "output.json.atom-policy.json",
     )
     assert episode.stop_reason == "completed", episode.error
     output = json.dumps(calls[1][0]).split("stdout=", 1)[1]
@@ -1001,7 +892,7 @@ _PNG = bytes.fromhex(
 async def test_atom_is_shown_the_tasks_images_before_it_reads_the_task(
     tmp_path, wire, monkeypatch, media_inputs
 ):
-    from nooa_atom.gym import AtomPhases
+    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import load_task_media, run_gym_episode
 
     monkeypatch.chdir(tmp_path)
@@ -1011,10 +902,20 @@ async def test_atom_is_shown_the_tasks_images_before_it_reads_the_task(
     scripts, calls, _ = wire
     scripts.append(DONE)
     episode = await run_gym_episode(
-        lambda llm: AtomPhases(llm, workdir=str(tmp_path), sessions_dir=str(tmp_path / "sessions")),
+        lambda llm: AtomHarness(
+            llm,
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(tmp_path / "output.json.atom-policy.json"),
+        ),
         lambda agent: agent.solve("Describe the attached screenshot.", attachments=images),
         model_url="http://policy.invalid/v1",
         media_inputs=media_inputs,
+        policy_required=True,
+        policy_path=tmp_path / "output.json.atom-policy.json",
     )
     assert episode.stop_reason == "completed", episode.error
     first = calls[0][0]

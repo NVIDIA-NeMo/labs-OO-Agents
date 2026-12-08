@@ -1588,23 +1588,6 @@ def test_a_result_without_requests_keeps_everything_else():
     }  # the episode in memory is untouched
 
 
-def test_the_terminal_response_belongs_to_the_agent_that_started_last():
-    final = [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}]
-    first = _record(
-        [{"role": "user", "content": "phase one"}], final, invocation="a", response_id="r1"
-    )
-    second = _record(
-        [{"role": "user", "content": "phase two"}], final, invocation="b", response_id="r2"
-    )
-    first.started_at, second.started_at = 10.0, 20.0
-    # Without a boundary the first agent is the root, as for a parent and its children.
-    assert _terminal([first, second])[2] == "r1"
-    _, conversation, terminal = _terminal([first, second], since=15.0)
-    assert terminal == "r2" and conversation[0]["content"] == "phase two"
-    # A boundary after every call changes nothing.
-    assert _terminal([first, second], since=99.0)[2] == "r1"
-
-
 # --- MCP servers granted to a rollout -----------------------------------------------------------
 
 _NAMED_MCP_SERVER = """
