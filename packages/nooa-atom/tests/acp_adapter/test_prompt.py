@@ -9,6 +9,7 @@ import pytest
 from acp import RequestError, resource_link_block, text_block
 from acp.schema import (
     AgentMessageChunk,
+    AudioContentBlock,
     ImageContentBlock,
     Implementation,
     ToolCallProgress,
@@ -72,7 +73,9 @@ async def test_prompt_rejects_empty_text_and_unsupported_blocks(make_adapter, wo
     session_id = await _new(adapter, workspace)
     for blocks in (
         [text_block("   ")],
-        [ImageContentBlock(type="image", data="AAAA", mime_type="image/png")],
+        [AudioContentBlock(type="audio", data="AAAA", mime_type="audio/wav")],
+        # An image block is taken (test_image_prompt.py), but not one without data.
+        [ImageContentBlock(type="image", data="", mime_type="image/png")],
     ):
         with pytest.raises(RequestError) as caught:
             await adapter.prompt(session_id, blocks)

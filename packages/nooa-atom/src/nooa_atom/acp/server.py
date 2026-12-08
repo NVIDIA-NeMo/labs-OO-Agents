@@ -62,6 +62,7 @@ from acp.schema import (
 
 from nooa.errors import GenerationError
 from nooa.mcp import MCPManager, MCPTool
+from nooa.media import Image
 from nooa.slash_dispatch import CoercionError
 from nooa.storage.sqlite import SessionAlreadyActiveError
 from nooa.strategies.codeact import MAX_ITERATIONS_MESSAGE, OUTPUT_TOKENS_EXHAUSTED_MESSAGE
@@ -739,7 +740,7 @@ class AtomACPAgent:
         """
         del kwargs
         session, bridge = self._followed(session_id)
-        text = self._prompt_text(prompt)
+        text, media = self._prompt_parts(prompt)
         try:
             slash = _slash_invocation(text)
             if slash is not None:
@@ -749,8 +750,10 @@ class AtomACPAgent:
             if not await self._ask_trust(session, bridge):
                 await bridge.flush()
                 return PromptResponse(stop_reason="cancelled")
-            await self._request_title(session, text)
-            receipt = await session.submit(text, source=SOURCE)
+            if text.strip():
+                await self._request_title(session, text)
+            # The pictures and the text go on user_messages as separate items, admitted together.
+            receipt = session.send_message(text, media=media, source=SOURCE)
             if self._pool_client:
                 bridge.publish(pool_input_event(receipt.item_id, dialects=self._pool_dialects))
             self._prompts.setdefault(session_id, []).append(receipt)
@@ -1532,22 +1535,39 @@ class AtomACPAgent:
                 bridge.publish(pool_input_event(entry.item_id, dialects=bridge.pool_dialects))
 
     @staticmethod
-    def _prompt_text(prompt: list[Any]) -> str:
+    def _prompt_parts(prompt: list[Any], *, images: bool = True) -> tuple[str, list[Image]]:
+        """A prompt's text and its pictures, in order. A prompt needs at least one of the two."""
         parts: list[str] = []
+        media: list[Image] = []
         for block in prompt:
             block_type = getattr(block, "type", None)
             if block_type == "text":
                 parts.append(block.text)
             elif block_type == "resource_link":
                 parts.append(f"Resource {block.name}: {block.uri}")
+            elif block_type == "image" and images:
+                data = getattr(block, "data", None)
+                media_type = getattr(block, "mime_type", None) or getattr(block, "mimeType", None)
+                if not isinstance(data, str) or not data or not isinstance(media_type, str):
+                    raise RequestError.invalid_params(
+                        {"reason": "An image block needs base64 data and a mimeType"}
+                    )
+                media.append(
+                    Image(data_url=f"data:{media_type};base64,{data}", media_type=media_type)
+                )
             else:
                 raise RequestError.invalid_params(
                     {"reason": f"Unsupported prompt content type: {block_type!r}"}
                 )
         text = "\n\n".join(parts)
-        if not text.strip():
+        if not text.strip() and not media:
             raise RequestError.invalid_params({"reason": "Prompt text must not be empty"})
-        return text
+        return text, media
+
+    @classmethod
+    def _prompt_text(cls, prompt: list[Any]) -> str:
+        """The text of a prompt that may not carry pictures (a steer or an injected message)."""
+        return cls._prompt_parts(prompt, images=False)[0]
 
 
 def _trace_as(session: Session) -> None:

@@ -16,7 +16,9 @@ from typing import Any
 from pydantic import BaseModel
 
 from nooa.interactive import InteractiveAgent
+from nooa.media import Media
 from nooa.storage.manager import StorageManager
+from nooa_atom.session.media_items import media_from_record
 from nooa_atom.session.options import SessionOptions
 
 logger = logging.getLogger(__name__)
@@ -203,6 +205,13 @@ def load_typed(type_name: str | None, data: Any) -> Any:
     except (ImportError, AttributeError):
         logger.warning("Cannot import %s; keeping the value as JSON data", type_name)
         return value
+    if isinstance(target, type) and issubclass(target, Media):
+        # A picture (or other medium) that was sent to the session as an item.
+        try:
+            return media_from_record(target, value)
+        except ValueError:
+            logger.warning("Recorded data is not a %s; keeping JSON data", type_name)
+            return value
     if not (isinstance(target, type) and issubclass(target, BaseModel)):
         return value
     try:

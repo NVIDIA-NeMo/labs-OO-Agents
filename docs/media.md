@@ -65,6 +65,22 @@ Generated code can call `show()` without an import. Hand-written helpers use
 Outside execution, `show()` prints a not-captured notice. If you replace or
 disable CodeAct's input inspection, show the media arguments yourself.
 
+## Media sent to a nooa-atom session
+
+A person or a host sends a picture to an Atom session together with a message:
+
+```python
+outcome = await session.prompt("Fix what the screenshot shows.", media=[Image.from_file("bug.png")])
+```
+
+Each picture is admitted as its own item on `user_messages`, just before the text, and no turn can start in
+between. The turn's input is `{"user_messages": [Image(...), "Fix what the screenshot shows."]}`; its first cell
+prints that and shows the picture, so the model reads the text with the picture. An editor that speaks ACP
+sends an image block of a prompt the same way.
+
+A medium is recorded in the session with its type and data and is loaded back as the same class, so one that
+was admitted but not yet handled survives a restart. Transcripts and previews show it as `[image image/png]`.
+
 ## Create media values
 
 All four types support `from_file(path)`, `from_bytes(data, *, media_type)`,

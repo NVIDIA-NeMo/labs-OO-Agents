@@ -1,0 +1,65 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The first cell shows media that sit inside an argument, next to the text they belong to."""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict
+
+from nooa.media import Image
+from nooa.strategies.current_call import CurrentCall
+from nooa.strategies.prefill import InspectInputsPrefill, _nested_media_paths
+
+_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d49444154789c6360f8cfc0f01f00050001ff8d4d9d0000000049454e44ae426082"
+)
+
+
+class _Message(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    text: str
+    media: tuple[Image, ...] = ()
+
+
+class _Demo:
+    async def handle(self, notification: dict) -> None: ...
+
+
+def _image() -> Image:
+    return Image.from_bytes(_PNG, media_type="image/png")
+
+
+def _code(notification: dict) -> str:
+    call = CurrentCall.from_method(_Demo.handle, args=(), kwargs={"notification": notification})
+    return InspectInputsPrefill().get_code(call) or ""
+
+
+def test_media_inside_a_message_are_shown_by_the_expression_that_reaches_them():
+    notification = {
+        "user_messages": ["plain text", _Message(text="see these", media=(_image(), _image()))]
+    }
+    code = _code(notification)
+    assert "show(notification['user_messages'][1].media[0])" in code
+    assert "show(notification['user_messages'][1].media[1])" in code
+    # The message is printed first, then its media: the model reads the text with the picture.
+    assert code.index("pprint(notification") < code.index("show(notification")
+    # The expressions are real: they reach the media in the argument.
+    for line in code.splitlines():
+        if line.startswith("show("):
+            assert isinstance(eval(line[5:-1], {"notification": notification}), Image)
+
+
+def test_an_argument_without_media_gets_the_same_first_cell_as_before():
+    code = _code({"user_messages": ["plain text"], "context": [{"a": [1, 2]}]})
+    assert "show(" not in code
+
+
+def test_the_search_for_media_is_bounded():
+    many = {"items": [_image() for _ in range(50)]}
+    assert len(_nested_media_paths(many, "p")) == 20
+    deep: dict = {"k": _image()}
+    for _ in range(10):
+        deep = {"k": deep}
+    assert _nested_media_paths(deep, "p") == []
+    assert _nested_media_paths({("a", "b"): _image(), 1: _image()}, "p") == ["p[1]"]

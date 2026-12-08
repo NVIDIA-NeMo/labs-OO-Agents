@@ -1,0 +1,66 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""An editor's image block becomes a picture sent on user_messages, next to the prompt's text."""
+
+import asyncio
+import base64
+
+import pytest
+from acp import RequestError, text_block
+from acp.schema import ImageContentBlock
+from atom_test_agents import ScriptedModels, reply
+from nooa_atom.acp.protocol import initialize_response
+
+TIMEOUT = 30
+_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d49444154789c6360f8cfc0f01f00050001ff8d4d9d0000000049454e44ae426082"
+)
+
+
+def _image_block() -> ImageContentBlock:
+    return ImageContentBlock(
+        type="image", data=base64.b64encode(_PNG).decode(), mimeType="image/png"
+    )
+
+
+def test_the_agent_tells_the_editor_that_it_takes_image_prompts():
+    assert initialize_response(1).agent_capabilities.prompt_capabilities.image is True
+
+
+async def test_an_image_block_is_sent_as_its_own_message_before_the_text(make_adapter, workspace):
+    models = ScriptedModels({None: [reply("A white pixel.")]})
+    adapter = await make_adapter(models)
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    response = await asyncio.wait_for(
+        adapter.prompt(session_id, [text_block("What is this?"), _image_block()]), TIMEOUT
+    )
+    assert response.stop_reason == "end_turn"
+    assert len(models.llms[None].calls) == 1  # one turn took the picture and the text
+    assert [e.content for e in adapter.session(session_id).transcript() if e.role == "user"] == [
+        "[image image/png]",
+        "What is this?",
+    ]
+    # What arrived is printed for the model: the picture's line and the text, in one message.
+    arrival = str(models.llms[None].calls[0].messages)
+    assert "Image(image/png" in arrival and "What is this?" in arrival
+
+
+async def test_a_prompt_that_is_only_a_picture_is_taken(make_adapter, workspace):
+    models = ScriptedModels({None: [reply("A white pixel.")]})
+    adapter = await make_adapter(models)
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    response = await asyncio.wait_for(adapter.prompt(session_id, [_image_block()]), TIMEOUT)
+    assert response.stop_reason == "end_turn"
+    assert [e.content for e in adapter.session(session_id).transcript() if e.role == "user"] == [
+        "[image image/png]"
+    ]
+
+
+async def test_an_image_block_without_data_is_refused(make_adapter, workspace):
+    adapter = await make_adapter(ScriptedModels({None: []}))
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    broken = ImageContentBlock(type="image", data="", mimeType="image/png")
+    with pytest.raises(RequestError):
+        await adapter.prompt(session_id, [text_block("look"), broken])
+    assert adapter.session(session_id).transcript() == []

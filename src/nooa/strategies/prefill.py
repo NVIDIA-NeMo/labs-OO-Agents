@@ -77,6 +77,45 @@ def _is_media(value: Any) -> bool:
         return False
 
 
+# Internal work caps for the search below, not limits on what a model reads.
+_NESTED_MEDIA_DEPTH = 6
+_NESTED_MEDIA_COUNT = 20
+
+
+def _nested_media_paths(value: Any, name: str) -> list[str]:
+    """Python expressions that reach the media inside ``value``, a parameter called ``name``.
+
+    Looks into dicts with string or integer keys, lists, tuples and pydantic models, in order,
+    and stops at a fixed depth and count. A message that carries its attachments in a field
+    (``notification["user_messages"][0].media[0]``) is found this way.
+    """
+    from pydantic import BaseModel
+
+    found: list[str] = []
+
+    def walk(item: Any, path: str, depth: int) -> None:
+        if len(found) >= _NESTED_MEDIA_COUNT:
+            return
+        if _is_media(item):
+            found.append(path)
+            return
+        if depth >= _NESTED_MEDIA_DEPTH:
+            return
+        if isinstance(item, dict):
+            for key, child in item.items():
+                if isinstance(key, (str, int)) and not isinstance(key, bool):
+                    walk(child, f"{path}[{key!r}]", depth + 1)
+        elif isinstance(item, (list, tuple)):
+            for index, child in enumerate(item):
+                walk(child, f"{path}[{index}]", depth + 1)
+        elif isinstance(item, BaseModel):
+            for field in type(item).model_fields:
+                walk(getattr(item, field, None), f"{path}.{field}", depth + 1)
+
+    walk(value, name, 0)
+    return found
+
+
 def _get_complex_type(annotation: Any) -> type | None:
     """Extract a complex type from an annotation that should be documented.
 
@@ -216,6 +255,11 @@ class InspectInputsPrefill:
                 p_md = p_spec.get("max_depth", max_depth)
                 code_lines.append(
                     f"pprint({param}, max_length={p_ml}, max_string={p_ms}, max_depth={p_md})"
+                )
+                # Media inside the parameter (a message's attachments) are shown here too, each by
+                # the expression that reaches it, so the model sees them with the text they belong to.
+                code_lines.extend(
+                    f"show({path})" for path in _nested_media_paths(call.kwargs.get(param), param)
                 )
 
         # Always show return type for complex types (show_return_type hardcoded to True)

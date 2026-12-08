@@ -16,7 +16,7 @@ import json
 import logging
 import time
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
@@ -34,6 +34,7 @@ from nooa.interactive import (
     apply_model_limits,
 )
 from nooa.llm_types import LLMResponse
+from nooa.media import Media
 from nooa.runtime.turn_loop import TurnLoopEnded, TurnSettled
 from nooa.storage.json_snapshot import snapshot_to_json
 from nooa_atom.agent.reflection_gate import _ReflectionGate
@@ -75,6 +76,7 @@ from nooa_atom.session.items import (
     UsageChangedUpdate,
     question_id,
 )
+from nooa_atom.session.media_items import media_marker, media_to_record
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.store import SessionHandle
 from nooa_atom.skills.reflection import Reflection
@@ -126,14 +128,21 @@ def type_name(value: Any) -> str:
 
 
 def item_to_json(item: Any) -> str:
-    """Serialise an item for the durable record; items must be JSON data or pydantic."""
+    """Serialise an item for the durable record: JSON data, a pydantic model, or a medium.
+
+    A ``nooa.media`` object (a picture sent with a message) is recorded as its media type and
+    data, and comes back as the same class when the record is loaded.
+    """
     if isinstance(item, BaseModel):
         return item.model_dump_json()
+    if isinstance(item, Media):
+        return json.dumps(media_to_record(item))
     try:
         return json.dumps(item)
     except (TypeError, ValueError) as exc:
         raise TypeError(
-            f"Session items must be JSON data or pydantic models, got {type(item).__name__}"
+            f"Session items must be JSON data, pydantic models or nooa.media objects, "
+            f"got {type(item).__name__}"
         ) from exc
 
 
@@ -156,7 +165,8 @@ async def _aclose(client: Any) -> None:
 
 
 def _preview(value: Any, limit: int = 120) -> str:
-    text = value if isinstance(value, str) else repr(value)
+    # A medium is previewed by its kind and type, never by its data.
+    text = value if isinstance(value, str) else (media_marker(value) or repr(value))
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
@@ -698,15 +708,44 @@ class Session:
         del entries[index]
         return True
 
-    async def prompt(self, text: str, *, source: str = "user") -> Outcome:
+    async def prompt(
+        self, text: str, *, media: Sequence[Media] | None = None, source: str = "user"
+    ) -> Outcome:
         """Submit ``text`` and wait for the outcome of the turn that consumes it.
+
+        ``media`` are ``nooa.media`` objects (pictures) that belong to the text. Each is
+        admitted as an item of its own on ``user_messages``, just before the text. Admission
+        is synchronous, so no turn can start in between: the turn that takes the text takes
+        the pictures too, and its first cell shows them with the text.
 
         A ``Waiting`` outcome keeps the wait open; the next turn's outcome
         resolves it. A cancelled turn resolves it with
         ``TurnCancelledOutcome``; a failed turn raises ``TurnFailedError``.
         """
-        receipt = await self.submit(text, channel="user_messages", source=source)
+        receipt = self.send_message(text, media=media, source=source)
         return await self.outcome(receipt.item_id)
+
+    def send_message(
+        self, text: str, *, media: Sequence[Media] | None = None, source: str = "user"
+    ) -> Receipt:
+        """Admit a user's message on ``user_messages``: its pictures, then its text.
+
+        Synchronous, so nothing can run between the admissions. Returns the receipt of the
+        last item admitted: the text, or the last picture when the message has no text. The
+        outcome of that item is the outcome of the turn that takes the whole message.
+        """
+        self._ensure_external_admission()
+        if not media and not text:
+            raise ValueError("a message needs text or media")
+        # Checked before anything is admitted, so a refused medium leaves no half-sent message.
+        for medium in media or ():
+            item_to_json(medium)
+        receipt: Receipt | None = None
+        for medium in media or ():
+            receipt = self.admit(medium, channel="user_messages", source=source)
+        if text or receipt is None:
+            receipt = self.admit(text, channel="user_messages", source=source)
+        return receipt
 
     def outcome(self, item_id: str) -> Awaitable[Outcome]:
         """Wait for the outcome of the turn that consumes an admitted item.
@@ -784,7 +823,7 @@ class Session:
                 item_id=event.item_id,
                 source=source,
                 preview=_preview(item),
-                text=item if isinstance(item, str) else event.item_json,
+                text=item if isinstance(item, str) else (media_marker(item) or event.item_json),
             )
         )
         return Receipt(
