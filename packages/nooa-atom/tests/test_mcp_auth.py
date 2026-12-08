@@ -563,8 +563,7 @@ async def test_native_sdk_issuer_binding_blocks_cross_issuer_refresh(tmp_path, e
             token_endpoint_auth_method="client_secret_post",
         )
     )
-    # Write a native SDK 1.30 cache verbatim, including when testing SDK 1.28's
-    # older client-info model (which would otherwise silently drop this field).
+    # Write the issuer into the cached client info verbatim, as the SDK's own cache holds it.
     saved_client = storage._entry()["client_info"]
     storage._update(client_info={**saved_client, "issuer": "https://old-issuer.example/tenant"})
     await storage.set_tokens(
@@ -723,8 +722,6 @@ async def test_replacing_client_registration_preserves_native_refresh_issuer(tmp
 
 
 async def test_cancelled_native_sdk_step_up_preserves_refresh_binding_on_restart(tmp_path):
-    if "issuer" not in OAuthClientInformationFull.model_fields:
-        pytest.skip("SDK 1.30 supports metadata-discovering scope step-up")
     url = "https://resource.example/mcp"
     issuer = "https://new-issuer.example/tenant"
     storage = FileTokenStorage(url, tmp_path / "tokens.json")

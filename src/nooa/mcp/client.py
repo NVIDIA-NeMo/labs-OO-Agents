@@ -251,8 +251,9 @@ class SessionWatch:
     """Watches the HTTP traffic of one streamable-HTTP session for what the SDK drops or hides.
 
     ``watch(client)`` makes the session's ``httpx2.AsyncClient`` show the watch each final
-    answer (after any ``httpx2.Auth`` flow), and sets the timeouts of each request. ``attach`` puts on the SDK session what ``MCPTool`` reads: ``nooa_failed``, a future
-    whose result is the error that ended the session. It is set when the server answers a POST
+    answer (after any ``httpx2.Auth`` flow), and sets the timeouts of each request. ``attach``
+    puts on the SDK session what ``MCPTool`` reads: ``nooa_failed``, a future whose result is
+    the error that ended the session. It is set when the server answers a POST
     of an open session with:
 
     - HTTP 404: it no longer knows the session. The SDK drops a 404 to a message that is not a
@@ -308,8 +309,9 @@ class SessionWatch:
         self._post_read = (
             None if tool_call_seconds is None else post_read_timeout(tool_call_seconds)
         )
-        # How long the opening waits for the answer to a ``notifications/initialized`` it sent:
-        # the SDK's writer sends a call only after that answer, so the call would wait anyway.
+        # How long the opening waits for the answer to ``notifications/initialized`` after
+        # ``initialize`` returned: the SDK's writer sends a call only after that answer, so the
+        # call would wait anyway.
         self._initialized_seconds = max(CONNECT_TIMEOUT_SECONDS, tool_call_seconds or 0.0)
 
     def fail(self, exc: BaseException) -> None:
@@ -323,10 +325,10 @@ class SessionWatch:
         Raises ``SessionOpenFailed`` then, instead of waiting for the read timeout. An opening
         the server refused with an HTTP error raises that ``httpx2.HTTPStatusError``. The opening
         lasts until the answer to ``notifications/initialized``, which the SDK sends after
-        ``initialize`` returned (at most ``CONNECT_TIMEOUT_SECONDS`` for it to leave). Once it
-        left, the opening fails (``SessionOpenFailed``) if it is not answered within the call
-        timeout: the SDK's writer sends a call only after that answer, so the call would wait
-        behind it and could land on a session that answer ended.
+        ``initialize`` returned. Once it left (within ``CONNECT_TIMEOUT_SECONDS``), the opening
+        fails (``SessionOpenFailed``) if it is not answered ``max(CONNECT_TIMEOUT_SECONDS, call
+        timeout)`` after ``initialize`` returned: the SDK's writer sends a call only after that
+        answer, so the call would wait behind it and could land on a session that answer ended.
         """
         task = asyncio.ensure_future(operation)
         try:
@@ -360,8 +362,8 @@ class SessionWatch:
                 if unanswered and not self.failed.done():
                     raise SessionOpenFailed(
                         "the MCP session failed while it opened: the server did not answer "
-                        f"notifications/initialized within {self._initialized_seconds:g} seconds; "
-                        "the call was not sent"
+                        f"notifications/initialized within {self._initialized_seconds:g} seconds "
+                        "of initialize; the call was not sent"
                     )
             if not self.failed.done():
                 return result

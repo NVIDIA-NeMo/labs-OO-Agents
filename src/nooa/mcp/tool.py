@@ -718,8 +718,11 @@ def _close_seconds() -> float:
     return max(_CLOSE_SECONDS, worst + 1.0)
 
 
-# How often one call opens again because its tool's client was replaced while its session opened.
-# Each replacement is a token refresh; this only bounds a loop that should not happen.
+# How often one call opens a new session because nothing of it left on the last one: its client
+# was replaced while the session opened (a token refresh), the session ended or was retired
+# before the call took it, or the call's own request provably did not leave (``_NotSent``). A
+# failed opening has its own budget of one resend (``_open_again_once``); this only bounds a
+# loop that should not happen.
 _MAX_OPENINGS_REPLACED = 3
 
 
@@ -1397,8 +1400,13 @@ class MCPTool:
     async def _call_on_held_session(self, tool_name: str, clean_args: dict[str, Any]) -> Any:
         """Call the tool on the session this instance keeps open; replace a session that failed.
 
-        A call is sent again, once, only when it provably was not sent: its session failed while
-        it opened, or the write of its request found the stream closed.
+        A call goes to a new session only when it provably was not sent. Once when its session
+        failed while it opened (``SessionOpenFailed``, or a 401 whose token refresh worked), and
+        up to ``_MAX_OPENINGS_REPLACED`` openings when nothing of it left on the session: the
+        client was replaced while it opened, the session ended or was retired before the call
+        took it, or its own request did not leave (``_patch_send``: the client reported the
+        session ended, the SDK's dispatcher is closed, the write found the stream closed, or the
+        request could not connect). Any other failure says the call may have run.
         """
         # Whether the call already went to a new session once because it provably was not sent.
         resent = False
