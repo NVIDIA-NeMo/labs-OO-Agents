@@ -5,7 +5,7 @@
 import asyncio
 import json
 
-import httpx
+import httpx2
 import pytest
 
 pytest.importorskip("mcp")
@@ -322,24 +322,6 @@ def test_tool_call_timeout_default(client_class: type[MCPBaseClient], client_kwa
     assert client.tool_call_timeout == timedelta(seconds=60)
 
 
-@pytest.mark.parametrize(
-    ("uses_float_seconds", "expected"),
-    [
-        (False, timedelta(seconds=7.5)),
-        (True, 7.5),
-    ],
-)
-def test_session_timeout_matches_mcp_sdk_contract(
-    monkeypatch: pytest.MonkeyPatch,
-    uses_float_seconds: bool,
-    expected: timedelta | float,
-):
-    """MCP 1.x expects timedelta while MCP 2.x expects float seconds."""
-    monkeypatch.setattr(client_module, "_MCP_READ_TIMEOUT_USES_FLOAT", uses_float_seconds)
-
-    assert client_module._session_read_timeout(timedelta(seconds=7.5)) == expected
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "client_fixture, transport_patch",
@@ -407,18 +389,18 @@ async def test_streamable_http_applies_tool_call_timeout(
     streamable_http_client: MCPStreamableHTTPClient,
     mock_client_session: AsyncMock,
 ):
-    """streamable-http gives httpx and the session the caller's tool_call_timeout.
+    """streamable-http gives httpx2 and the session the caller's tool_call_timeout.
 
     The transport has no timeout arguments of its own and uses whatever client it is
-    handed, so an httpx client built without one caps every tool call at httpx's 5s
+    handed, so an httpx2 client built without one caps every tool call at httpx2's 5s
     default no matter what tool_call_timeout says.
     """
     with (
-        patch("nooa.mcp.client.httpx.AsyncClient") as mock_async_client,
+        patch("nooa.mcp.client.httpx2.AsyncClient") as mock_async_client,
         patch("nooa.mcp.client.streamable_http_client") as mock_http,
         patch("nooa.mcp.client.ClientSession") as mock_session_class,
     ):
-        mock_http.return_value.__aenter__.return_value = (MagicMock(), MagicMock(), MagicMock())
+        mock_http.return_value.__aenter__.return_value = (MagicMock(), MagicMock())
         mock_session_class.return_value.__aenter__.return_value = mock_client_session
 
         async with streamable_http_client.connect_to_server():
@@ -429,9 +411,7 @@ async def test_streamable_http_applies_tool_call_timeout(
     assert timeout.write == 90
     # Opening the connection is not a tool call and keeps its own short budget.
     assert timeout.connect == 5.0
-    assert mock_session_class.call_args.kwargs[
-        "read_timeout_seconds"
-    ] == client_module._session_read_timeout(timedelta(seconds=90))
+    assert mock_session_class.call_args.kwargs["read_timeout_seconds"] == 90
 
 
 @pytest.mark.asyncio
@@ -463,9 +443,10 @@ async def test_session_enforces_tool_call_timeout(
         async with client.connect_to_server():
             pass
 
-    assert mock_session_class.call_args.kwargs[
-        "read_timeout_seconds"
-    ] == client_module._session_read_timeout(expected_timeout)
+    assert (
+        mock_session_class.call_args.kwargs["read_timeout_seconds"]
+        == expected_timeout.total_seconds()
+    )
 
 
 @pytest.mark.parametrize(
@@ -484,22 +465,20 @@ def test_create_mcp_client_forwards_tool_call_timeout(kwargs: dict[str, str]):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provides_session_id", [False, True])
 async def test_streamable_http_connect_context_manager(
     streamable_http_client: MCPStreamableHTTPClient,
     mock_client_session: AsyncMock,
-    provides_session_id: bool,
 ):
-    """MCP 1.x and 2.x stream tuples both establish a usable session."""
-    mock_read = MagicMock()
-    mock_write = MagicMock()
-    mock_get_session_id = MagicMock(return_value="session-123")
-    transport_streams = (mock_read, mock_write, mock_get_session_id)
-    if not provides_session_id:
-        transport_streams = transport_streams[:2]
-
-    with patch("nooa.mcp.client.streamable_http_client") as mock_http:
-        mock_http.return_value.__aenter__.return_value = transport_streams
+    """The transport's two streams establish a usable session; the session ID comes from its header."""
+    with (
+        patch("nooa.mcp.client.streamable_http_client") as mock_http,
+        patch("nooa.mcp.client.SessionWatch") as mock_watch_class,
+    ):
+        mock_http.return_value.__aenter__.return_value = (MagicMock(), MagicMock())
+        watch = mock_watch_class.return_value
+        watch.event_hooks = {}
+        watch.guard = AsyncMock()
+        watch.session_id = None
 
         with patch("nooa.mcp.client.ClientSession") as mock_session_class:
             mock_session_class.return_value.__aenter__.return_value = mock_client_session
@@ -509,13 +488,26 @@ async def test_streamable_http_connect_context_manager(
 
             async with streamable_http_client.connect_to_server() as session:
                 assert session is not None
-                mock_client_session.initialize.assert_awaited_once()
-                # During connection, mcp_session_id should be available
-                expected_session_id = "session-123" if provides_session_id else None
-                assert streamable_http_client.mcp_session_id == expected_session_id
+                watch.guard.assert_awaited_once()
+                assert streamable_http_client.mcp_session_id is None  # no reply with one yet
+                watch.session_id = "session-123"  # the watch read the server's header
+                assert streamable_http_client.mcp_session_id == "session-123"
 
             # After connection, mcp_session_id should be cleared
             assert streamable_http_client.mcp_session_id is None
+
+
+@pytest.mark.asyncio
+async def test_the_watch_reads_the_session_id_the_server_assigns():
+    """mcp 2.x keeps the session ID inside its transport; the watch reads the reply's header."""
+    watch = client_module.SessionWatch()
+    request = httpx2.Request("POST", "https://example.test/mcp", json={"jsonrpc": "2.0"})
+    await watch._response(httpx2.Response(200, request=request))
+    assert watch.session_id is None
+    await watch._response(
+        httpx2.Response(200, request=request, headers={"mcp-session-id": "session-123"})
+    )
+    assert watch.session_id == "session-123"
 
 
 @pytest.mark.asyncio
@@ -531,28 +523,23 @@ async def test_streamable_http_headers_passed_to_httpx_client(
     expected_headers: dict[str, str] | None,
     request: pytest.FixtureRequest,
 ):
-    """StreamableHTTPClient passes headers correctly to httpx.AsyncClient."""
+    """StreamableHTTPClient passes headers correctly to httpx2.AsyncClient."""
     client: MCPStreamableHTTPClient = request.getfixturevalue(client_fixture)
 
-    with patch("nooa.mcp.client.httpx.AsyncClient") as mock_httpx_client:
+    with patch("nooa.mcp.client.httpx2.AsyncClient") as mock_httpx_client:
         mock_client_instance = AsyncMock()
         mock_httpx_client.return_value.__aenter__.return_value = mock_client_instance
 
         with patch("nooa.mcp.client.streamable_http_client") as mock_http:
             mock_read = MagicMock()
             mock_write = MagicMock()
-            mock_get_session_id = MagicMock(return_value=None)
-            mock_http.return_value.__aenter__.return_value = (
-                mock_read,
-                mock_write,
-                mock_get_session_id,
-            )
+            mock_http.return_value.__aenter__.return_value = (mock_read, mock_write)
 
             with patch("nooa.mcp.client.ClientSession"):
                 async with client.connect_to_server():
                     pass
 
-                # Verify httpx.AsyncClient was created with expected headers
+                # Verify httpx2.AsyncClient was created with expected headers
                 mock_httpx_client.assert_called_once()
                 assert mock_httpx_client.call_args.kwargs["headers"] == expected_headers
 
@@ -591,7 +578,7 @@ def test_create_from_server_honors_configured_oauth_mode():
                 async def __aenter__(self):
                     if "Authorization" not in client.headers:
                         response = MagicMock(status_code=401)
-                        raise httpx.HTTPStatusError(
+                        raise httpx2.HTTPStatusError(
                             "unauthorized", request=MagicMock(), response=response
                         )
                     session = AsyncMock()
@@ -826,11 +813,10 @@ def test_create_from_server_keeps_and_copies_nested_inline_config(monkeypatch):
     assert canary not in repr(transport_args)
 
 
-@pytest.mark.parametrize("attribute", ["inputSchema", "input_schema"])
-def test_tool_input_schema_supports_mcp_sdk_field_names(attribute: str):
-    """MCP 1.x and 2.x expose the input schema under different field names."""
+def test_tool_input_schema_reads_the_sdk_field():
+    """mcp 2.x exposes the input schema as ``input_schema``."""
     schema = {"type": "object", "properties": {}}
-    remote_tool = SimpleNamespace(**{attribute: schema})
+    remote_tool = SimpleNamespace(input_schema=schema)
 
     assert _tool_input_schema(remote_tool) is schema
 
@@ -899,7 +885,7 @@ async def test_create_url_server_builds_tool_from_explicit_client_config(transpo
     remote_tool = MagicMock()
     remote_tool.name = "echo"
     remote_tool.description = "Echo a value"
-    remote_tool.inputSchema = {
+    remote_tool.input_schema = {
         "type": "object",
         "properties": {"message": {"type": "string"}},
         "required": ["message"],
@@ -1009,7 +995,7 @@ async def test_a_refreshed_client_keeps_the_configured_tool_call_timeout():
     remote_tool = MagicMock()
     remote_tool.name = "echo"
     remote_tool.description = "Echo a value"
-    remote_tool.inputSchema = {"type": "object", "properties": {}}
+    remote_tool.input_schema = {"type": "object", "properties": {}}
     session.list_tools.return_value.tools = [remote_tool]
 
     class Context:
@@ -1053,7 +1039,7 @@ async def test_create_url_server_copies_the_caller_headers():
     remote_tool = MagicMock()
     remote_tool.name = "echo"
     remote_tool.description = "Echo"
-    remote_tool.inputSchema = {"type": "object", "properties": {}}
+    remote_tool.input_schema = {"type": "object", "properties": {}}
     session.list_tools.return_value.tools = [remote_tool]
 
     class Context:
@@ -1088,7 +1074,7 @@ async def test_create_from_server_also_keeps_the_configured_timeout():
     remote_tool = MagicMock()
     remote_tool.name = "echo"
     remote_tool.description = "Echo"
-    remote_tool.inputSchema = {"type": "object", "properties": {}}
+    remote_tool.input_schema = {"type": "object", "properties": {}}
     session.list_tools.return_value.tools = [remote_tool]
 
     class Context:

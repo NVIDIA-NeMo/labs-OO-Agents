@@ -426,14 +426,14 @@ async def test_a_grant_named_like_an_agent_attribute_says_why(tmp_path, granted)
 
 
 async def test_a_failed_grant_never_quotes_its_credentials(tmp_path, granted, monkeypatch):
-    import httpx
+    import httpx2
 
     from nooa.mcp import MCPManager
 
     async def leaky(name, url, *, headers, **kwargs):
-        request = httpx.Request("POST", url, headers=headers)
-        response = httpx.Response(403, request=request, text=f"rejected key {headers['X-Api-Key']}")
-        raise RuntimeError(f"discovery failed: {response.text}") from httpx.HTTPStatusError(
+        request = httpx2.Request("POST", url, headers=headers)
+        response = httpx2.Response(403, request=request, text=f"rejected key {headers['X-Api-Key']}")
+        raise RuntimeError(f"discovery failed: {response.text}") from httpx2.HTTPStatusError(
             f"403 for key {headers['X-Api-Key']}", request=request, response=response
         )
 

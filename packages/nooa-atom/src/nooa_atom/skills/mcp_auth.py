@@ -35,7 +35,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
 
 import anyio
-import httpx
+import httpx2
 from mcp import ClientSession
 from mcp.client.auth import OAuthClientProvider
 from mcp.client.auth import utils as oauth_utils
@@ -50,33 +50,18 @@ from mcp.client.auth.utils import (
 )
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
-from mcp.types import ErrorData
-from pydantic import AnyHttpUrl
+from mcp.shared.auth import (
+    AuthorizationCodeResult,
+    OAuthClientInformationFull,
+    OAuthClientMetadata,
+    OAuthToken,
+)
+from mcp.shared.exceptions import MCPError
+from mcp.types import REQUEST_TIMEOUT
 
 from nooa._platform import require_posix
 from nooa.mcp import MCPBaseClient, SessionWatch
 from nooa.paths import get_user_dir
-
-try:  # mcp < 2 spells it McpError and constructs it from ErrorData
-    from mcp.shared.exceptions import McpError
-
-    MCP_TIMEOUT_CODE = 408  # what the 1.x SDK's own response timeout reports
-
-    def mcp_error(error: ErrorData) -> McpError:
-        """The installed SDK's exception for ``error``."""
-        return McpError(error)
-
-except ImportError:  # pragma: no cover - depends on the installed mcp
-    # mcp >= 2 renamed it and takes (code, message, data); from_error_data keeps the ErrorData shape.
-    from mcp.shared.exceptions import MCPError as McpError
-
-    MCP_TIMEOUT_CODE = -32001  # the 2.x SDK's request-timeout code
-
-    def mcp_error(error: ErrorData) -> McpError:
-        """The installed SDK's exception for ``error``."""
-        return McpError.from_error_data(error)
-
 
 # Where the browser is sent after sign-in. Nothing listens there: the person
 # copies the address from the browser. Some gateways reject 127.0.0.1.
@@ -85,18 +70,6 @@ DEFAULT_REDIRECT_URI = "http://localhost/callback"
 SIGN_IN_TIMEOUT_SECONDS = 600.0
 # Establishing the connection keeps the short budget core's clients use.
 _CONNECT_TIMEOUT_SECONDS = 5.0
-
-
-def _issuers_match(left: str, right: str) -> bool:
-    """Use SDK 1.30 issuer matching, with the same root-slash rule on 1.28."""
-    match = getattr(oauth_utils, "issuers_match", None)
-    if match is not None:
-        return match(left, right)
-    if left == right:
-        return True
-    shorter, longer = sorted((left, right), key=len)
-    parsed = urlsplit(shorter)
-    return longer == f"{shorter}/" and shorter == f"{parsed.scheme}://{parsed.netloc}"
 
 
 def token_file() -> Path:
@@ -376,7 +349,7 @@ class PastedSignIn:
         self._timeout = timeout
         self._waiting = False
         self._budgets: dict[asyncio.Timeout, float] = {}
-        self._pasted: asyncio.Future[tuple[str, str | None]] = (
+        self._pasted: asyncio.Future[tuple[str, str | None, str | None]] = (
             asyncio.get_running_loop().create_future()
         )
 
@@ -389,7 +362,7 @@ class PastedSignIn:
         self.url = url
         self.url_ready.set()
 
-    async def callback(self) -> tuple[str, str | None]:
+    async def callback(self) -> AuthorizationCodeResult:
         self._waiting = True
         loop = asyncio.get_running_loop()
         for budget in self._budgets:
@@ -400,7 +373,10 @@ class PastedSignIn:
                 self._budgets[budget] = max(0.0, deadline - loop.time())
                 budget.reschedule(None)
         try:
-            return await asyncio.wait_for(asyncio.shield(self._pasted), self._timeout)
+            code, state, issuer = await asyncio.wait_for(
+                asyncio.shield(self._pasted), self._timeout
+            )
+            return AuthorizationCodeResult(code=code, state=state, iss=issuer)
         except TimeoutError:
             self.cancel()
             raise SignInTimeoutError(
@@ -457,7 +433,11 @@ class PastedSignIn:
                 "the browser was sent to after signing in."
             )
         if not self._pasted.done():
-            self._pasted.set_result((code, query.get("state", [None])[0]))
+            # RFC 9207: the issuer the authorisation server names in its redirect, if any; the
+            # SDK checks it against the issuer it expects.
+            self._pasted.set_result(
+                (code, query.get("state", [None])[0], query.get("iss", [None])[0])
+            )
 
 
 class RefreshMetadataAbsent(OAuthFlowError):
@@ -469,7 +449,7 @@ class RefreshMetadataAbsent(OAuthFlowError):
 
 
 class DiscoveringOAuthClientProvider(OAuthClientProvider):
-    """SDK OAuth with discovery before refresh (SDK 1.28-1.30).
+    """SDK OAuth with discovery before refresh.
 
     Drive the SDK generator rather than copying its OAuth flow: its lock,
     PKCE, scope handling, client authentication and token parsing stay intact.
@@ -520,31 +500,28 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
     def _validate_cached_issuer(self, expected: str, *, refresh: bool) -> None:
         token_issuer, cached_native_issuer = self._cached_issuer_bindings()
         native_issuer = getattr(self.context.client_info, "issuer", None)
-        match = getattr(oauth_utils, "credentials_match_issuer", None)
-        if (
-            self.context.client_info is not None
-            and match is not None
-            and not match(self.context.client_info, expected, self.context.client_metadata_url)
+        if self.context.client_info is not None and not oauth_utils.credentials_match_issuer(
+            self.context.client_info, expected, self.context.client_metadata_url
         ):
             raise OAuthFlowError("Cached client credentials belong to another issuer")
         # CIMD client identity is portable, but a known refresh-token issuer is not.
         for binding in (native_issuer, cached_native_issuer):
             if binding and (refresh or not self._is_cimd_client()):
-                if not _issuers_match(binding, expected):
+                if not oauth_utils.issuers_match(binding, expected):
                     raise OAuthFlowError("Cached credentials belong to another issuer")
         if token_issuer and (refresh or not self._is_cimd_client()):
-            if not _issuers_match(token_issuer, expected):
+            if not oauth_utils.issuers_match(token_issuer, expected):
                 raise OAuthFlowError(
                     "Authorization server changed; cached credentials cannot be reused"
                 )
 
     async def _validate_resource_match(self, metadata: Any) -> None:
-        """Guard full SDK rediscovery before 1.30 can drop a bound registration."""
+        """Guard full SDK rediscovery before the SDK can drop a bound registration."""
         await super()._validate_resource_match(metadata)
         self._validate_cached_issuer(str(metadata.authorization_servers[0]), refresh=False)
 
     def _expected_issuer(self) -> str:
-        """Validate before SDK 1.30's automatic issuer-clearing/registration step."""
+        """Validate before the SDK's automatic issuer-clearing/registration step."""
         expected = super()._expected_issuer()
         self._validate_cached_issuer(expected, refresh=False)
         return expected
@@ -589,7 +566,8 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         native = client.get("issuer") if isinstance(client, dict) else None
         bindings = [value for value in (entry.get("issuer"), native) if value is not None]
         if not bindings or any(
-            not isinstance(value, str) or not _issuers_match(value, expected) for value in bindings
+            not isinstance(value, str) or not oauth_utils.issuers_match(value, expected)
+            for value in bindings
         ):
             return False
         tokens = storage._tokens_from_entry(entry)
@@ -614,7 +592,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         return True
 
     @staticmethod
-    async def _parse_prm(response: httpx.Response) -> Any:
+    async def _parse_prm(response: httpx2.Response) -> Any:
         """SDK-parse PRM, distinguishing genuine 404/410 absence from all failures."""
         if response.status_code in (404, 410):
             return None
@@ -628,7 +606,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         return metadata
 
     @staticmethod
-    async def _parse_asm(response: httpx.Response) -> Any:
+    async def _parse_asm(response: httpx2.Response) -> Any:
         """SDK-parse AS metadata without treating malformed JSON or outages as absence."""
         if response.status_code in (404, 410):
             return None
@@ -646,23 +624,23 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         expected = self.context.auth_server_url or self.context.get_authorization_base_url(
             self.context.server_url
         )
-        if metadata is None or metadata.issuer != AnyHttpUrl(expected):
+        if metadata is None or not oauth_utils.issuers_match(str(metadata.issuer), expected):
             raise OAuthFlowError("Authorization metadata issuer does not match discovery")
         self._validate_cached_issuer(expected, refresh=False)
 
-    async def _perform_authorization(self) -> httpx.Request:
-        # The SDK 1.28 resource check is retained; also bind AS metadata to PRM.
+    async def _perform_authorization(self) -> httpx2.Request:
+        # The SDK's resource check is retained; also bind AS metadata to PRM.
         if self.context.oauth_metadata is not None or any(self._cached_issuer_bindings()):
             self._validate_issuer()
         return await super()._perform_authorization()
 
-    async def _refresh_token(self) -> httpx.Request:
+    async def _refresh_token(self) -> httpx2.Request:
         request = await super()._refresh_token()
         self._refresh_pending = True
         return request
 
     @staticmethod
-    async def _refresh_rejects_credentials(response: httpx.Response) -> bool:
+    async def _refresh_rejects_credentials(response: httpx2.Response) -> bool:
         """Recognize an auth rejection, not an outage or a broken token response.
 
         Retain HTTPX's buffered response for the SDK driver to read again.
@@ -681,7 +659,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         error = payload.get("error") if isinstance(payload, dict) else None
         return error in ("invalid_grant", "invalid_client", "unauthorized_client", "access_denied")
 
-    async def _handle_refresh_response(self, response: httpx.Response) -> bool:
+    async def _handle_refresh_response(self, response: httpx2.Response) -> bool:
         storage = self.context.storage
         if isinstance(storage, FileTokenStorage):
             issuer = (
@@ -705,7 +683,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         self._refresh_pending = False
         return refreshed
 
-    async def _handle_token_response(self, response: httpx.Response) -> None:
+    async def _handle_token_response(self, response: httpx2.Response) -> None:
         storage = self.context.storage
         if isinstance(storage, FileTokenStorage):
             issuer = (
@@ -718,8 +696,8 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
             await super()._handle_token_response(response)
 
     async def _discover_for_refresh(
-        self, challenge: httpx.Response | None
-    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        self, challenge: httpx2.Response | None
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         hint = extract_resource_metadata_from_www_auth(challenge) if challenge else None
         # Rediscover rather than trusting an endpoint from a previous 401.
         self.context.protected_resource_metadata = None
@@ -741,7 +719,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
             if attempt == 0 and challenge is None:
                 # Some servers publish PRM only at the challenge's custom URL.
                 # Probe without bearer tokens, client secrets or request payload.
-                challenge = yield httpx.Request("GET", self.context.server_url)
+                challenge = yield httpx2.Request("GET", self.context.server_url)
                 hint = extract_resource_metadata_from_www_auth(challenge)
         absent_prm = self.context.protected_resource_metadata is None
         expected = self.context.auth_server_url or self.context.get_authorization_base_url(
@@ -767,28 +745,23 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
             # SDK will rediscover it during its normal PKCE/state/manual flow.
             raise RefreshMetadataAbsent("Protected-resource metadata is absent")
 
-    def async_auth_flow(
-        self, request: httpx.Request
-    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
-        if hasattr(OAuthClientProvider, "_auth_flow"):
-            # SDK 1.30 wraps _auth_flow with its redirect-origin guard. Keep it.
-            return super().async_auth_flow(request)
-        return self._drive_sdk_flow(request, super().async_auth_flow(request))
-
-    def _auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
+    # The SDK's ``async_auth_flow`` wraps ``_auth_flow`` with its redirect-origin guard: keep it.
+    def _auth_flow(
+        self, request: httpx2.Request
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         return self._drive_sdk_flow(request, super()._auth_flow(request))
 
     async def _guard_full_discovery(
         self,
-        pending: httpx.Request,
-        response: httpx.Response,
+        pending: httpx2.Request,
+        response: httpx2.Response,
         prm_urls: list[str],
         asm_urls: list[str],
     ) -> None:
         """Validate SDK rediscovery responses before resuming its generator.
 
         In particular the final absent PRM response must be guarded *before*
-        SDK 1.30 clears an issuer-mismatched client in its origin fallback.
+        the SDK clears an issuer-mismatched client in its origin fallback.
         SDK parsers and resource validation remain authoritative.
         """
         if prm_urls and str(pending.url) == prm_urls[0]:
@@ -805,7 +778,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                 origin = self.context.get_authorization_base_url(self.context.server_url)
                 self._validate_cached_issuer(origin, refresh=True)
             asm_urls[:] = [
-                str(httpx.URL(url))
+                str(httpx2.URL(url))
                 for url in build_oauth_authorization_server_metadata_discovery_urls(
                     issuer, self.context.server_url
                 )
@@ -817,7 +790,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                 expected = self.context.auth_server_url or self.context.get_authorization_base_url(
                     self.context.server_url
                 )
-                if metadata.issuer != AnyHttpUrl(expected):
+                if not oauth_utils.issuers_match(str(metadata.issuer), expected):
                     raise OAuthFlowError("Authorization metadata issuer does not match discovery")
                 self._validate_cached_issuer(expected, refresh=False)
                 asm_urls.clear()
@@ -826,8 +799,8 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                     raise OAuthFlowError("Cannot authorize bound credentials without AS metadata")
 
     async def _drive_sdk_flow(
-        self, request: httpx.Request, flow: AsyncGenerator[httpx.Request, httpx.Response]
-    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        self, request: httpx2.Request, flow: AsyncGenerator[httpx2.Request, httpx2.Response]
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         """Drive each SDK yield in its original slot; never transport guessed refreshes."""
         refresh_attempted = False
         started = False
@@ -859,7 +832,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                     # This refresh request was NEVER sent. Resume the SDK with
                     # a failed refresh, then send its actual unauthenticated
                     # resource yield and feed back that resource's real response.
-                    pending = await flow.asend(httpx.Response(400, request=pending))
+                    pending = await flow.asend(httpx2.Response(400, request=pending))
                 else:
                     pending = await self._refresh_token()
 
@@ -898,8 +871,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                     # Here the SDK is still suspended at its RESOURCE yield:
                     # pass the original (or retried) 401, not a refresh response.
                 step_up_discovery = (
-                    hasattr(OAuthClientProvider, "_auth_flow")
-                    and response.status_code == 403
+                    response.status_code == 403
                     and oauth_utils.extract_field_from_www_auth(response, "error")
                     == "insufficient_scope"
                     and self.context.oauth_metadata is None
@@ -910,7 +882,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                     self.context.oauth_metadata = None
                     self.context.auth_server_url = None
                     prm_urls[:] = [
-                        str(httpx.URL(url))
+                        str(httpx2.URL(url))
                         for url in build_protected_resource_metadata_discovery_urls(
                             extract_resource_metadata_from_www_auth(response),
                             self.context.server_url,
@@ -970,16 +942,12 @@ class _AuthorizedSession(ClientSession):
         self,
         request: Any,
         result_type: Any,
-        request_read_timeout_seconds: Any = None,
+        request_read_timeout_seconds: float | None = None,
         metadata: Any = None,
         progress_callback: Any = None,
     ) -> Any:
         timeout = request_read_timeout_seconds
-        seconds = (
-            self._response_seconds
-            if timeout is None
-            else (timeout.total_seconds() if isinstance(timeout, timedelta) else float(timeout))
-        )
+        seconds = self._response_seconds if timeout is None else float(timeout)
         try:
             async with self._signin.response_budget(seconds) as budget:
                 return await super().send_request(
@@ -989,12 +957,10 @@ class _AuthorizedSession(ClientSession):
             if not budget.expired():
                 raise
             # Preserve the SDK's response-timeout error contract.
-            raise mcp_error(
-                ErrorData(
-                    code=MCP_TIMEOUT_CODE,
-                    message=f"Timed out waiting for an MCP response after {seconds:g} seconds "
-                    "(excluding the human sign-in wait).",
-                )
+            raise MCPError(
+                code=REQUEST_TIMEOUT,
+                message=f"Timed out waiting for an MCP response after {seconds:g} seconds "
+                "(excluding the human sign-in wait).",
             ) from None
 
 
@@ -1132,13 +1098,15 @@ class AuthorizedHTTPClient(MCPBaseClient):
                 await session.initialize()
                 yield session
             return
-        # Reports the failures the SDK drops (a reply that breaks off, a 404 to a reply).
+        # Reports what the SDK drops or hides (a 404 to a reply, the status of an HTTP error).
         watch = SessionWatch(seconds)
-        http_client = httpx.AsyncClient(
-            headers=self._headers or None,
-            timeout=httpx.Timeout(seconds, connect=_CONNECT_TIMEOUT_SECONDS),
-            auth=self._provider,
-            event_hooks=watch.event_hooks,
+        http_client = watch.watch(
+            httpx2.AsyncClient(
+                headers=self._headers or None,
+                timeout=httpx2.Timeout(seconds, connect=_CONNECT_TIMEOUT_SECONDS),
+                auth=self._provider,
+                event_hooks=watch.event_hooks,
+            )
         )
         async with (
             http_client,

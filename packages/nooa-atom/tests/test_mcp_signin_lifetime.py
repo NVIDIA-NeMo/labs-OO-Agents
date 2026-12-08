@@ -5,10 +5,10 @@
 import asyncio
 from datetime import timedelta
 
-import httpx
+import httpx2
 import pytest
 import test_mcp_servers as fixtures
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 from mcp.types import ErrorData
 from nooa_atom.skills import mcp_servers
 from nooa_atom.skills.mcp_auth import PastedSignIn, SignInTimeoutError, _AuthorizedSession
@@ -116,7 +116,8 @@ async def test_the_response_budget_resumes_after_the_pasted_callback():
             await asyncio.sleep(0.2)  # does not consume the response budget
             assert budget.when() is None
             signin.complete("http://localhost/callback?code=fake&state=fake")
-            assert await callback == ("fake", "fake")
+            result = await callback
+            assert (result.code, result.state) == ("fake", "fake")
             remaining = budget.when() - asyncio.get_running_loop().time()
             assert 0 < remaining < 0.09  # retains the remainder, not a fresh budget
             await asyncio.sleep(1)
@@ -131,7 +132,8 @@ async def test_each_sign_in_flow_waits_for_its_own_pasted_address():
     first = asyncio.create_task(signin.callback())
     await asyncio.sleep(0)
     signin.complete("http://localhost/callback?code=c1&state=one")
-    assert await first == ("c1", "one")
+    result = await first
+    assert (result.code, result.state) == ("c1", "one")
     assert not signin.url_ready.is_set()
     with pytest.raises(ValueError, match="no longer waiting"):
         signin.complete("http://localhost/callback?code=between&state=x")
@@ -143,7 +145,8 @@ async def test_each_sign_in_flow_waits_for_its_own_pasted_address():
     await asyncio.sleep(0.02)
     assert not second.done()  # waits for the new paste, not the old result
     signin.complete("http://localhost/callback?code=c2&state=two")
-    assert await second == ("c2", "two")
+    result = await second
+    assert (result.code, result.state) == ("c2", "two")
 
 
 async def test_an_expired_callback_is_invalidated():
@@ -157,20 +160,20 @@ async def test_an_expired_callback_is_invalidated():
 def test_grouped_diagnostics_show_only_safe_leaf_metadata(servers):
     servers.register("remote", url="http://localhost/mcp")
     secret = "https://auth.example/authorize?code=secret&state=secret"
-    request = httpx.Request("GET", secret)
+    request = httpx2.Request("GET", secret)
     error = ExceptionGroup(
         secret,
         [
-            ExceptionGroup(secret, [McpError(ErrorData(code=408, message=secret))]),
-            httpx.HTTPStatusError(
-                secret, request=request, response=httpx.Response(401, request=request)
+            ExceptionGroup(secret, [MCPError.from_error_data(ErrorData(code=408, message=secret))]),
+            httpx2.HTTPStatusError(
+                secret, request=request, response=httpx2.Response(401, request=request)
             ),
-            httpx.ReadTimeout(secret, request=request),
+            httpx2.ReadTimeout(secret, request=request),
             SignInTimeoutError(secret),
         ],
     )
     message = mcp_servers._connection_error(servers.approval_request("remote"), error, {})
-    assert "McpError (MCP code 408)" in message
+    assert "MCPError (MCP code 408)" in message
     assert "HTTPStatusError (HTTP status 401)" in message
     assert "ReadTimeout" in message
     assert "SignInTimeoutError" in message
@@ -178,20 +181,21 @@ def test_grouped_diagnostics_show_only_safe_leaf_metadata(servers):
     assert "https://" not in message
 
 
-@pytest.mark.parametrize("override", [None, timedelta(seconds=0.02), 0.02])
+@pytest.mark.parametrize("override", [None, 0.02])
 async def test_sdk_session_response_timeout_and_explicit_override(override):
     import anyio
     from mcp import types
 
-    outgoing, reader = anyio.create_memory_object_stream(1)
-    incoming, writer = anyio.create_memory_object_stream(1)
+    # Room for the request and the SDK's courtesy cancel after the timeout; nothing reads them.
+    outgoing, reader = anyio.create_memory_object_stream(10)
+    incoming, writer = anyio.create_memory_object_stream(10)
     signin = PastedSignIn()
     session = _AuthorizedSession(reader, incoming, signin, 0.05)
-    async with outgoing, reader, incoming, writer:
-        with pytest.raises(McpError) as raised:
+    async with outgoing, reader, incoming, writer, session:
+        with pytest.raises(MCPError) as raised:
             await asyncio.wait_for(
                 session.send_request(
-                    types.ClientRequest(types.PingRequest(method="ping")),
+                    types.PingRequest(method="ping"),
                     types.EmptyResult,
                     override,
                     None,  # preserve positional SDK metadata/progress API
@@ -199,9 +203,8 @@ async def test_sdk_session_response_timeout_and_explicit_override(override):
                 ),
                 1,
             )
-        assert raised.value.error.code == 408
+        assert raised.value.error.code == types.REQUEST_TIMEOUT
         assert signin._budgets == {}
-        assert session._response_streams == {}
 
 
 async def test_cancelling_connect_before_url_registration_drains_discovery(servers, monkeypatch):
@@ -267,12 +270,12 @@ async def test_httpx_network_timeout_is_not_paused_with_human_wait(monkeypatch):
     await asyncio.sleep(0)
     client = AuthorizedHTTPClient(
         url,
-        provider=httpx.Auth(),
+        provider=httpx2.Auth(),
         signin=signin,
         tool_call_timeout=timedelta(seconds=0.05),
     )
     try:
-        with pytest.raises(httpx.ReadTimeout):
+        with pytest.raises(httpx2.ReadTimeout):
             async with client.connect_to_server():
                 pass
         assert started.is_set()
@@ -303,8 +306,10 @@ async def test_external_pending_task_cancellation_is_reported(servers, oauth_ser
 @pytest.mark.parametrize(
     "error",
     [
-        httpx.ReadTimeout("https://auth.example/authorize?state=secret"),
-        McpError(ErrorData(code=408, message="https://auth.example/authorize?state=secret")),
+        httpx2.ReadTimeout("https://auth.example/authorize?state=secret"),
+        MCPError.from_error_data(
+            ErrorData(code=408, message="https://auth.example/authorize?state=secret")
+        ),
         SignInTimeoutError("https://auth.example/authorize?state=secret"),
     ],
 )

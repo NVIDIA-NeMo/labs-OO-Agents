@@ -11,12 +11,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import anyio
-import httpx
+import httpx2
 import pytest
 import test_mcp_auth as auth_fixtures
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from mcp.shared.auth import OAuthClientInformationFull, OAuthMetadata, OAuthToken
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 from nooa_atom.skills import mcp_auth
 from nooa_atom.skills.mcp_auth import (
     AuthorizedHTTPClient,
@@ -79,9 +79,9 @@ async def test_transient_refresh_preserves_exact_cache_and_clears_memory(tmp_pat
     storage, provider = await seeded_provider(tmp_path)
     before = storage.path.read_bytes()
     response = (
-        httpx.Response(status, json=payload)
+        httpx2.Response(status, json=payload)
         if isinstance(payload, dict)
-        else httpx.Response(status, text=payload)
+        else httpx2.Response(status, text=payload)
     )
     assert not await provider._handle_refresh_response(response)
     assert storage.path.read_bytes() == before
@@ -179,7 +179,7 @@ async def test_genuine_refresh_rejection_invalidates_only_snapshot(tmp_path, sta
                 )
             )
         saved = storage._entry()
-    result = await provider._handle_refresh_response(httpx.Response(status, json={"error": error}))
+    result = await provider._handle_refresh_response(httpx2.Response(status, json={"error": error}))
     assert result is winner
     if winner:
         assert storage._entry() == saved
@@ -200,7 +200,7 @@ async def test_transient_refresh_never_rewrites_concurrent_winner(tmp_path, stat
         expires_at=12345,
     )
     saved = storage.path.read_bytes()
-    assert not await provider._handle_refresh_response(httpx.Response(status, json={}))
+    assert not await provider._handle_refresh_response(httpx2.Response(status, json={}))
     assert storage.path.read_bytes() == saved
     assert provider.context.current_tokens is None
 
@@ -216,9 +216,9 @@ async def test_network_refresh_failure_preserves_disk_and_does_not_retry(tmp_pat
     def respond(request):
         nonlocal posts
         if str(request.url) == storage.server_url:
-            return httpx.Response(401)
+            return httpx2.Response(401)
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "resource": storage.server_url,
@@ -227,8 +227,8 @@ async def test_network_refresh_failure_preserves_disk_and_does_not_retry(tmp_pat
             )
         if request.method == "POST":
             posts += 1
-            raise httpx.ConnectError("synthetic network failure", request=request)
-        return httpx.Response(
+            raise httpx2.ConnectError("synthetic network failure", request=request)
+        return httpx2.Response(
             200,
             json={
                 "issuer": "https://issuer.example/",
@@ -237,8 +237,8 @@ async def test_network_refresh_failure_preserves_disk_and_does_not_retry(tmp_pat
             },
         )
 
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as client:
-        with pytest.raises(httpx.ConnectError):
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as client:
+        with pytest.raises(httpx2.ConnectError):
             await client.get(storage.server_url)
     assert posts == 1
     assert storage.path.read_bytes() == before
@@ -404,7 +404,7 @@ async def test_real_sdk_transport_tool_close_keeps_host_turn_running(tmp_path, m
     entered = asyncio.Event()
     release = threading.Event()
     owners = []
-    original_call = FastMCP.call_tool
+    original_call = MCPServer.call_tool
     original_transport = mcp_auth.streamable_http_client
 
     async def slow_call(self, *args, **kwargs):
@@ -423,8 +423,8 @@ async def test_real_sdk_transport_tool_close_keeps_host_turn_running(tmp_path, m
         finally:
             assert asyncio.current_task() is owner
 
-    # FastMCP binds its handler during construction, before the fake starts.
-    monkeypatch.setattr(FastMCP, "call_tool", slow_call)
+    # MCPServer binds its handler during construction, before the fake starts.
+    monkeypatch.setattr(MCPServer, "call_tool", slow_call)
     monkeypatch.setattr(mcp_auth, "streamable_http_client", transport)
     for name in auth_fixtures._PROXY_VARIABLES:
         monkeypatch.delenv(name, raising=False)
@@ -438,7 +438,7 @@ async def test_real_sdk_transport_tool_close_keeps_host_turn_running(tmp_path, m
         tool = MCPTool(client, "synthetic")
 
         async def turn():
-            with pytest.raises((RuntimeError, McpError, ConnectionError), match="may have run"):
+            with pytest.raises((RuntimeError, MCPError, ConnectionError), match="may have run"):
                 await tool._invoke("echo", {"text": "synthetic"})
             assert asyncio.current_task().cancelling() == 0
             return "host continued"
@@ -524,8 +524,8 @@ async def test_owner_close_during_sdk_discovery_preserves_cache_and_host(tmp_pat
     @asynccontextmanager
     async def transport():
         async with anyio.create_task_group():
-            async with httpx.AsyncClient(
-                auth=provider, transport=httpx.MockTransport(respond)
+            async with httpx2.AsyncClient(
+                auth=provider, transport=httpx2.MockTransport(respond)
             ) as http:
                 await http.get(storage.server_url)
                 yield None
@@ -636,18 +636,18 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
     # a deterministic HTTP failure only after initialize has yielded a session.
     secret = "synthetic-query-must-not-appear"
     url = f"https://resource.example/mcp?state={secret}"
-    client = AuthorizedHTTPClient(url, provider=httpx.Auth(), signin=PastedSignIn())
-    original_client = httpx.AsyncClient
+    client = AuthorizedHTTPClient(url, provider=httpx2.Auth(), signin=PastedSignIn())
+    original_client = httpx2.AsyncClient
     calls = 0
     refreshes = 0
 
     def respond(request):
         nonlocal calls
         if request.method == "GET":
-            return httpx.Response(405)
+            return httpx2.Response(405)
         payload = json.loads(request.content)
         if payload["method"] == "initialize":
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "jsonrpc": "2.0",
@@ -661,21 +661,21 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
             )
         if payload["method"] == "tools/call":
             calls += 1
-            return httpx.Response(status, json={"error": "synthetic"})
+            return httpx2.Response(status, json={"error": "synthetic"})
         if payload["method"] == "tools/list":
             # The SDK may list the tools after a call's reply; ``echo`` is listed.
             tool = {"name": "echo", "inputSchema": {"type": "object"}}
-            return httpx.Response(
+            return httpx2.Response(
                 200, json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": [tool]}}
             )
-        return httpx.Response(202)
+        return httpx2.Response(202)
 
     def mock_client(*args, **kwargs):
         return original_client(
-            *args, **kwargs, transport=httpx.MockTransport(respond), trust_env=False
+            *args, **kwargs, transport=httpx2.MockTransport(respond), trust_env=False
         )
 
-    monkeypatch.setattr(mcp_auth.httpx, "AsyncClient", mock_client)
+    monkeypatch.setattr(mcp_auth.httpx2, "AsyncClient", mock_client)
     tool = MCPTool(client, "synthetic", refresh_ctx={"synthetic": True})
 
     async def refresh():
@@ -690,7 +690,7 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
                 await asyncio.wait_for(tool._invoke("echo", {}), 2)
             leaves = _flatten_exceptions(caught.value.__cause__)
             assert any(
-                isinstance(leaf, httpx.HTTPStatusError) and leaf.response.status_code == status
+                isinstance(leaf, httpx2.HTTPStatusError) and leaf.response.status_code == status
                 for leaf in leaves
             )
         else:
@@ -724,10 +724,10 @@ async def test_cancelled_refresh_lock_waiter_cannot_mutate_holder(tmp_path, expi
         if str(request.url) == storage.server_url:
             if request.headers.get("authorization") == "Bearer synthetic-new":
                 fresh_requests += 1
-                return httpx.Response(200)
-            return httpx.Response(401)
+                return httpx2.Response(200)
+            return httpx2.Response(401)
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "resource": storage.server_url,
@@ -738,7 +738,7 @@ async def test_cancelled_refresh_lock_waiter_cannot_mutate_holder(tmp_path, expi
             posts += 1
             entered.set()
             await release.wait()
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "access_token": "synthetic-new",
@@ -748,7 +748,7 @@ async def test_cancelled_refresh_lock_waiter_cannot_mutate_holder(tmp_path, expi
                     "expires_in": 900,
                 },
             )
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={
                 "issuer": "https://issuer.example/",
@@ -757,7 +757,7 @@ async def test_cancelled_refresh_lock_waiter_cannot_mutate_holder(tmp_path, expi
             },
         )
 
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as http:
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as http:
         holder = asyncio.create_task(http.get(storage.server_url))
         waiter = None
         try:
@@ -809,7 +809,7 @@ async def test_refresh_owner_cancel_during_response_body_clears_memory_only(tmp_
     before = storage.path.read_bytes()
     entered = asyncio.Event()
 
-    class PendingBody(httpx.AsyncByteStream):
+    class PendingBody(httpx2.AsyncByteStream):
         async def __aiter__(self):
             entered.set()
             await asyncio.Event().wait()
@@ -817,7 +817,7 @@ async def test_refresh_owner_cancel_during_response_body_clears_memory_only(tmp_
 
     def respond(request):
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "resource": storage.server_url,
@@ -825,8 +825,8 @@ async def test_refresh_owner_cancel_during_response_body_clears_memory_only(tmp_
                 },
             )
         if request.method == "POST":
-            return httpx.Response(200, stream=PendingBody())
-        return httpx.Response(
+            return httpx2.Response(200, stream=PendingBody())
+        return httpx2.Response(
             200,
             json={
                 "issuer": "https://issuer.example/",
@@ -835,7 +835,7 @@ async def test_refresh_owner_cancel_during_response_body_clears_memory_only(tmp_
             },
         )
 
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as http:
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as http:
         holder = asyncio.create_task(http.get(storage.server_url))
         try:
             await asyncio.wait_for(entered.wait(), 2)
@@ -866,11 +866,11 @@ async def test_the_sign_in_client_keeps_a_session_over_streamable_http_only(tmp_
 
 def _synthetic_server(monkeypatch, tools, on_call):
     """Answer the sign-in client's streamable-HTTP requests; ``on_call`` answers tools/call."""
-    original_client = httpx.AsyncClient
+    original_client = httpx2.AsyncClient
 
     async def respond(request):
         if request.method != "POST":
-            return httpx.Response(405)
+            return httpx2.Response(405)
         payload = json.loads(request.content)
         method = payload.get("method")
         if method == "initialize":
@@ -886,20 +886,20 @@ def _synthetic_server(monkeypatch, tools, on_call):
         elif method == "tools/call":
             return await on_call(payload)
         else:
-            return httpx.Response(202)
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+            return httpx2.Response(202)
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
 
     def mock_client(*args, **kwargs):
         return original_client(
-            *args, **kwargs, transport=httpx.MockTransport(respond), trust_env=False
+            *args, **kwargs, transport=httpx2.MockTransport(respond), trust_env=False
         )
 
-    monkeypatch.setattr(mcp_auth.httpx, "AsyncClient", mock_client)
+    monkeypatch.setattr(mcp_auth.httpx2, "AsyncClient", mock_client)
 
 
 def _text_reply(payload, text):
     result = {"content": [{"type": "text", "text": text}]}
-    return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+    return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
 
 
 async def test_calls_on_a_signed_in_session_that_failed_may_have_run(monkeypatch):
@@ -913,11 +913,11 @@ async def test_calls_on_a_signed_in_session_that_failed_may_have_run(monkeypatch
         if name == "slow":
             await release.wait()
             return _text_reply(payload, "done")
-        return httpx.Response(500, json={"error": "synthetic"})
+        return httpx2.Response(500, json={"error": "synthetic"})
 
     _synthetic_server(monkeypatch, ["slow", "boom"], on_call)
     client = AuthorizedHTTPClient(
-        "https://resource.example/mcp", provider=httpx.Auth(), signin=PastedSignIn()
+        "https://resource.example/mcp", provider=httpx2.Auth(), signin=PastedSignIn()
     )
     tool = MCPTool(client, "synthetic")
     try:
@@ -937,28 +937,32 @@ async def test_calls_on_a_signed_in_session_that_failed_may_have_run(monkeypatch
         await asyncio.wait_for(client.aclose(), 5)
 
 
-class _BrokenBody(httpx.AsyncByteStream):
+class _BrokenBody(httpx2.AsyncByteStream):
     async def __aiter__(self):
         yield b": "
-        raise httpx.RemoteProtocolError("peer closed connection without sending complete body")
+        raise httpx2.RemoteProtocolError("peer closed connection without sending complete body")
 
 
 @pytest.mark.parametrize("content_type", ["text/event-stream", "application/json"])
 async def test_a_signed_in_call_whose_reply_breaks_off_fails_at_once(monkeypatch, content_type):
-    # The SDK drops a failure after the reply's headers; the call waited for its read timeout.
+    # mcp 1.x dropped a failure after the reply's headers; the call waited for its read timeout.
     ran: list[str] = []
 
     async def on_call(payload):
         ran.append(payload["params"]["name"])
-        return httpx.Response(200, headers={"content-type": content_type}, stream=_BrokenBody())
+        return httpx2.Response(200, headers={"content-type": content_type}, stream=_BrokenBody())
 
     _synthetic_server(monkeypatch, ["echo"], on_call)
     client = AuthorizedHTTPClient(
-        "https://resource.example/mcp", provider=httpx.Auth(), signin=PastedSignIn()
+        "https://resource.example/mcp", provider=httpx2.Auth(), signin=PastedSignIn()
     )
     tool = MCPTool(client, "synthetic")
     try:
-        with pytest.raises(RuntimeError, match="RemoteProtocolError"):
+        reply_lost = (
+            "(SSE stream ended without a response|Connection closed|RemoteProtocolError)"
+            ".*may have run"
+        )
+        with pytest.raises(RuntimeError, match=reply_lost):
             await asyncio.wait_for(tool._call_tool("echo", {}), 5)  # the read timeout is 60 s
         assert ran == ["echo"]  # not sent again
     finally:

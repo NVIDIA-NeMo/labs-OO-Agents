@@ -5,21 +5,19 @@ from __future__ import annotations
 import asyncio
 import json
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from importlib.metadata import version as distribution_version
 from typing import Any, Literal, override
 
-import httpx
+import httpx2
 from mcp import (
     ClientSession,
     StdioServerParameters,
     stdio_client,
 )
 from mcp.client.sse import sse_client
-from mcp.client.streamable_http import streamable_http_client
-from mcp.types import JSONRPCMessage
+from mcp.client.streamable_http import MCP_SESSION_ID, streamable_http_client
 
 # Establishing the connection is not a tool call, so it keeps its own short budget.
 # Matches the connect timeout the MCP SDK's own SSE transport defaults to.
@@ -29,19 +27,8 @@ CONNECT_TIMEOUT_SECONDS = 5.0
 # and with it the caller of ``close_tool``, for a whole tool-call timeout.
 TERMINATE_TIMEOUT_SECONDS = 2.0
 
-# MCP 1.x accepts ``timedelta`` while MCP 2.x accepts numeric seconds. Keep
-# NOOA's public timeout API stable and adapt only at the SDK boundary.
-_MCP_READ_TIMEOUT_USES_FLOAT = int(distribution_version("mcp").split(".", 1)[0]) >= 2
 
-
-def _session_read_timeout(timeout: timedelta) -> Any:
-    """Return the timeout representation expected by the installed MCP SDK."""
-    if _MCP_READ_TIMEOUT_USES_FLOAT:
-        return timeout.total_seconds()
-    return timeout
-
-
-def _json_rpc_request(request: httpx.Request) -> bool:
+def _json_rpc_request(request: httpx2.Request) -> bool:
     """Whether ``request`` carries a JSON-RPC request (it has a method and an id)."""
     try:
         message = json.loads(request.content)
@@ -50,128 +37,61 @@ def _json_rpc_request(request: httpx.Request) -> bool:
     return isinstance(message, dict) and "method" in message and "id" in message
 
 
-class _WatchedBody(httpx.AsyncByteStream):
-    """A POST's response body that reports a failure while it is read, and when it ends.
+async def _json_rpc_error(response: httpx2.Response) -> bool:
+    """Whether an HTTP error's body is a JSON-RPC error, which the SDK passes on to the caller.
 
-    The MCP SDK drops such a failure: an SSE reply that breaks off without an event id is not
-    resumed and reported to nobody, and a JSON reply's error goes to the session, which ignores
-    it. A call would wait for its read timeout. A body that sent a complete event with an id is
-    left alone: the SDK resumes that stream with the id.
+    The body is read here; httpx2 keeps it for the SDK to read again.
     """
-
-    def __init__(
-        self,
-        inner: Any,
-        on_failure: Callable[[BaseException], None],
-        reply: Literal["json", "sse"] | None = None,
-        encoding: str = "utf-8",
-    ) -> None:
-        self._inner = inner
-        # The SDK reads an SSE reply as text (``httpx_sse`` over ``Response.aiter_text``), which
-        # decodes with this encoding and replaces bytes it cannot decode: data is checked the same.
-        self._encoding = encoding
-        self._on_failure = on_failure
-        self._resumable = False
-        self._line = b""
-        # An ``id:`` field of the event being read; it counts once the event is complete.
-        self._pending_id = False
-        # The reply to a JSON-RPC request, checked as the SDK parses it: a reply it cannot parse
-        # goes to the session, which ignores it, and the call would wait for its read timeout.
-        self._reply = reply
-        self._body = bytearray()
-        self._event = b"message"
-        self._data: list[bytes] = []
-
-    def _malformed(self, data: bytes | str) -> None:
-        """Fail the session if ``data`` is not a JSON-RPC message, as the SDK would parse it."""
-        try:
-            JSONRPCMessage.model_validate_json(data)
-        except Exception as exc:
-            self._on_failure(
-                ConnectionError(
-                    "the MCP server sent a reply that is not a JSON-RPC message "
-                    f"({type(exc).__name__}); a call in flight may have run"
-                )
-            )
-
-    def _scan(self, chunk: bytes) -> None:
-        """Look for a complete SSE event with an ``id:`` field: the SDK resumes from its id.
-
-        The SDK takes an event's id only when the event is dispatched, at the blank line that
-        ends it. An event that breaks off before it leaves nothing to resume from. The data of
-        each complete ``message`` event of a request's reply is checked as the SDK reads it.
-        """
-        if self._reply == "json":
-            self._body += chunk
-            return
-        if self._resumable and self._reply is None:
-            return
-        *lines, self._line = (self._line + chunk).split(b"\n")
-        for raw in lines:
-            line = raw.rstrip(b"\r")
-            if not line:
-                if self._pending_id:
-                    self._resumable = True
-                data = b"\n".join(self._data)
-                if self._reply == "sse" and self._event == b"message" and data:
-                    # An event without data primes resumption.
-                    self._malformed(data.decode(self._encoding, errors="replace"))
-                self._event, self._data = b"message", []
-            elif line.startswith(b"id:") and line[3:].strip():
-                self._pending_id = True
-            elif line.startswith(b"data:"):
-                value = line[5:]
-                self._data.append(value[1:] if value.startswith(b" ") else value)
-            elif line.startswith(b"event:"):
-                self._event = line[6:].strip()
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        try:
-            async for chunk in self._inner:
-                self._scan(chunk)
-                yield chunk
-        except httpx.TimeoutException:
-            raise  # the session's own read timeout reports a reply that is late
-        except Exception as exc:
-            if not self._resumable:
-                self._on_failure(exc)
-            raise
-        if self._reply == "json":
-            self._malformed(bytes(self._body))
-
-    async def aclose(self) -> None:
-        await self._inner.aclose()
+    if not response.headers.get("content-type", "").lower().startswith("application/json"):
+        return False
+    try:
+        message = json.loads(await response.aread())
+    except Exception:  # not JSON, or the body broke off
+        return False
+    return isinstance(message, dict) and "error" in message and "jsonrpc" in message
 
 
 class SessionOpenFailed(ConnectionError):
     """The session failed while it opened, before any tool call was sent on it.
 
-    Raised when the client saw a reply break off (see ``SessionWatch``) during ``initialize``.
+    Raised when the client saw the session end (see ``SessionWatch``) during ``initialize``.
     No call was sent, so one may be sent on a new session.
     """
 
 
 # A JSON-RPC request's POST may wait for its reply this much longer than the call itself. A
 # call that timed out leaves its POST waiting; a sibling that was already in flight then may
-# still take a whole timeout of its own. httpx giving up on that POST would end the transport,
-# and every sibling with it, so httpx waits more than two timeouts: the SDK's fires first.
+# still take a whole timeout of its own. httpx2 giving up on that POST raises outside the SDK's
+# catch and ends the transport, and every sibling with it, so httpx2 waits more than two
+# timeouts: the SDK's per-request clock fires first.
 _POST_READ_MARGIN_SECONDS = 5.0
 
 
 def post_read_timeout(tool_call_seconds: float) -> float:
-    """The httpx read timeout of a JSON-RPC request's POST, for a call timeout of this many seconds."""
+    """The httpx2 read timeout of a JSON-RPC request's POST, for a call timeout of this many seconds."""
     return 2 * tool_call_seconds + _POST_READ_MARGIN_SECONDS
 
 
 class SessionWatch:
-    """Watches the HTTP traffic of one streamable-HTTP session for failures the SDK drops.
+    """Watches the HTTP traffic of one streamable-HTTP session for what the SDK drops or hides.
 
-    Its ``event_hooks`` go on the session's ``httpx.AsyncClient``; ``attach`` puts on the SDK
-    session what ``MCPTool`` reads: ``nooa_failed``, a future whose result is the error that
-    ended the session. It is set when a reply body breaks off (the server went away mid reply),
-    or when the server answers a message that is not a request (the client's reply to a
-    server's request, or a notification) with HTTP 404: it no longer knows the session, and
-    the SDK only drops such a message. The session's DELETE at close gets a short timeout.
+    ``watch(client)`` makes the session's ``httpx2.AsyncClient`` show the watch each final
+    answer (after any ``httpx2.Auth`` flow), and its ``event_hooks`` set the timeouts of each
+    request. ``attach`` puts on the SDK session what ``MCPTool`` reads: ``nooa_failed``, a future
+    whose result is the error that ended the session. It is set when the server answers a POST
+    of an open session with:
+
+    - HTTP 404: it no longer knows the session. The SDK drops a 404 to a message that is not a
+      request (the client's reply to a server's request, or a notification), so a call in flight
+      would wait for its timeout, and passes on a 404 to a request as whatever error the body
+      holds ("Session not found"), which does not say that the session is gone.
+    - another HTTP error without a JSON-RPC error in its body, such as a 401 or a 503: the SDK
+      reports it as "Server returned an error response", without the status. It is reported as
+      the ``httpx2.HTTPStatusError`` it is; a caller needs a 401 to refresh its token. While the
+      session opens, ``guard`` raises it in place of the SDK's error.
+
+    The session's DELETE at close gets a short timeout. ``session_id`` is the server's
+    ``mcp-session-id``, which the SDK's transport no longer hands out.
 
     With ``tool_call_seconds``, a request's POST waits for its reply longer than the call does
     (``post_read_timeout``), so that the SDK's timeout of one call fires first and leaves the
@@ -180,6 +100,10 @@ class SessionWatch:
 
     def __init__(self, tool_call_seconds: float | None = None) -> None:
         self.failed: asyncio.Future[BaseException] = asyncio.get_running_loop().create_future()
+        self.session_id: str | None = None
+        # The HTTP error a request was refused with while the session opened.
+        self._refused: httpx2.HTTPStatusError | None = None
+        self._open = False
         self._post_read = (
             None if tool_call_seconds is None else post_read_timeout(tool_call_seconds)
         )
@@ -192,7 +116,8 @@ class SessionWatch:
     async def guard(self, operation: Awaitable[Any]) -> Any:
         """Await ``operation`` of a session that opens; a failure the watch sees ends it at once.
 
-        Raises ``SessionOpenFailed`` then, instead of waiting for the read timeout.
+        Raises ``SessionOpenFailed`` then, instead of waiting for the read timeout. An opening
+        the server refused with an HTTP error raises that ``httpx2.HTTPStatusError``.
         """
         task = asyncio.ensure_future(operation)
         try:
@@ -201,6 +126,8 @@ class SessionWatch:
             task.cancel()
             raise
         if task.done():
+            if self._refused is not None and not task.cancelled() and task.exception():
+                raise self._refused from task.exception()
             return task.result()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -211,14 +138,27 @@ class SessionWatch:
 
     @property
     def event_hooks(self) -> dict[str, list[Callable[..., Any]]]:
-        return {"request": [self._request], "response": [self._response]}
+        return {"request": [self._request]}
+
+    def watch(self, client: httpx2.AsyncClient) -> httpx2.AsyncClient:
+        """Show the watch each final answer ``client`` gets (the SDK sends through ``send``)."""
+        send = client.send
+
+        async def watched(request: httpx2.Request, **kwargs: Any) -> httpx2.Response:
+            response = await send(request, **kwargs)
+            await self._response(response)
+            return response
+
+        client.send = watched  # type: ignore[method-assign]
+        return client
 
     def attach(self, session: Any) -> None:
         session.nooa_failed = self.failed
+        self._open = True
 
-    async def _request(self, request: httpx.Request) -> None:
+    async def _request(self, request: httpx2.Request) -> None:
         if request.method == "DELETE":
-            request.extensions["timeout"] = httpx.Timeout(TERMINATE_TIMEOUT_SECONDS).as_dict()
+            request.extensions["timeout"] = httpx2.Timeout(TERMINATE_TIMEOUT_SECONDS).as_dict()
         elif (
             request.method == "POST" and self._post_read is not None and _json_rpc_request(request)
         ):
@@ -226,31 +166,37 @@ class SessionWatch:
             timeout["read"] = self._post_read
             request.extensions["timeout"] = timeout
 
-    async def _response(self, response: httpx.Response) -> None:
+    async def _response(self, response: httpx2.Response) -> None:
         request = response.request
         if request.method != "POST":
             return
-        if response.status_code == httpx.codes.NOT_FOUND:
-            if not _json_rpc_request(request):
-                # A request refused with 404 gets the SDK's "Session terminated" error itself.
-                self.fail(
-                    ConnectionError(
-                        "the MCP server no longer knows the session: it answered a message "
-                        "the client sent with HTTP 404; a call in flight may have run"
-                    )
-                )
-            return
         if response.is_success:
-            reply: Literal["json", "sse"] | None = None
-            if _json_rpc_request(request):
-                content_type = response.headers.get("content-type", "").lower()
-                if content_type.startswith("application/json"):
-                    reply = "json"
-                elif content_type.startswith("text/event-stream"):
-                    reply = "sse"
-            response.stream = _WatchedBody(
-                response.stream, self.fail, reply, response.encoding or "utf-8"
+            session_id = response.headers.get(MCP_SESSION_ID)
+            if session_id:
+                self.session_id = session_id
+            return
+        if response.is_redirect:
+            return  # the SDK follows it, or reports one it does not follow
+        is_request = _json_rpc_request(request)
+        if response.status_code == httpx2.codes.NOT_FOUND and (self._open or not is_request):
+            self.fail(
+                ConnectionError(
+                    "the MCP server no longer knows the session: it answered a message "
+                    "the client sent with HTTP 404; a call in flight may have run"
+                )
             )
+            return
+        if not is_request or await _json_rpc_error(response):
+            return  # the server's JSON-RPC error, which the SDK passes on
+        refused = httpx2.HTTPStatusError(
+            f"HTTP {response.status_code} {response.reason_phrase} from {request.url}",
+            request=request,
+            response=response,
+        )
+        if self._open:
+            self.fail(refused)
+        else:
+            self._refused = refused
 
 
 class MCPBaseClient(ABC):
@@ -354,9 +300,9 @@ class MCPSSEClient(MCPBaseClient):
         """Establish a session with an MCP SSE server within an async context.
 
         Raises:
-            httpx.ConnectError: If connection to server fails (network error, DNS failure)
-            httpx.TimeoutException: If connection times out
-            httpx.HTTPStatusError: If server returns HTTP error (e.g., 401, 500)
+            httpx2.ConnectError: If connection to server fails (network error, DNS failure)
+            httpx2.TimeoutException: If connection times out
+            httpx2.HTTPStatusError: If server returns HTTP error (e.g., 401, 500)
             RuntimeError: If session initialization fails (MCP protocol error)
         """
         async with (
@@ -367,7 +313,7 @@ class MCPSSEClient(MCPBaseClient):
             ClientSession(
                 read,
                 write,
-                read_timeout_seconds=_session_read_timeout(self._tool_call_timeout),
+                read_timeout_seconds=self._tool_call_timeout.total_seconds(),
             ) as session,
         ):
             await session.initialize()
@@ -448,7 +394,7 @@ class MCPStdioClient(MCPBaseClient):
             ClientSession(
                 read,
                 write,
-                read_timeout_seconds=_session_read_timeout(self._tool_call_timeout),
+                read_timeout_seconds=self._tool_call_timeout.total_seconds(),
             ) as session,
         ):
             await session.initialize()
@@ -520,45 +466,44 @@ class MCPStreamableHTTPClient(MCPBaseClient):
         """Establish a session with an MCP server via streamable-http within an async context.
 
         Raises:
-            httpx.ConnectError: If connection to server fails (network error, DNS failure)
-            httpx.TimeoutException: If connection times out
-            httpx.HTTPStatusError: If server returns HTTP error (e.g., 401 Unauthorized, 500)
+            httpx2.ConnectError: If connection to server fails (network error, DNS failure)
+            httpx2.TimeoutException: If connection times out
+            httpx2.HTTPStatusError: If server returns HTTP error (e.g., 401 Unauthorized, 500)
             RuntimeError: If session initialization fails (MCP protocol error)
         """
-        # Create httpx client with custom headers.
-        # streamable_http_client expects a pre-configured httpx.AsyncClient, so this
+        # streamable_http_client expects a pre-configured httpx2.AsyncClient, so this
         # client's timeouts are the only ones that apply: the transport has no timeout
         # arguments of its own to fall back on. Reading the response has to be allowed
-        # to take as long as a tool call may take, or a slow tool's reply arrives on a
-        # stream httpx already abandoned and the caller waits forever.
-        # The SDK drops a reply that breaks off and a 404 to the client's own reply: the watch
-        # reports both, so that a call does not wait for its read timeout.
+        # to take as long as a tool call may take (``SessionWatch`` gives a request's POST
+        # more), or a slow tool's reply arrives on a stream httpx2 already abandoned.
+        # The SDK drops a 404 to the client's own reply and hides the status of an HTTP error:
+        # the watch reports both, so that a call does not wait for its read timeout.
         watch = SessionWatch(self._tool_call_timeout.total_seconds())
 
-        http_client = httpx.AsyncClient(
-            headers=self._headers if self._headers else None,
-            timeout=httpx.Timeout(
-                self._tool_call_timeout.total_seconds(),
-                connect=CONNECT_TIMEOUT_SECONDS,
-            ),
-            event_hooks=watch.event_hooks,
+        http_client = watch.watch(
+            httpx2.AsyncClient(
+                headers=self._headers if self._headers else None,
+                timeout=httpx2.Timeout(
+                    self._tool_call_timeout.total_seconds(),
+                    connect=CONNECT_TIMEOUT_SECONDS,
+                ),
+                event_hooks=watch.event_hooks,
+            )
         )
 
         try:
             async with (
                 http_client,
-                streamable_http_client(url=self._url, http_client=http_client) as transport_streams,
+                streamable_http_client(url=self._url, http_client=http_client) as (read, write),
             ):
-                read, write = transport_streams[:2]
-                get_session_id = transport_streams[2] if len(transport_streams) > 2 else None
-                # Store the session ID callback for later retrieval
-                self._get_mcp_session_id = get_session_id
+                # The SDK's transport keeps the session ID to itself; the watch reads its header.
+                self._get_mcp_session_id = lambda: watch.session_id
                 async with ClientSession(
                     read,
                     write,
-                    read_timeout_seconds=_session_read_timeout(self._tool_call_timeout),
+                    read_timeout_seconds=self._tool_call_timeout.total_seconds(),
                 ) as session:
-                    # A reply that breaks off fails the opening at once, not after the timeout.
+                    # A failure the watch sees fails the opening at once, not after the timeout.
                     await watch.guard(session.initialize())
                     # Read by MCPTool: the failures the SDK drops.
                     watch.attach(session)

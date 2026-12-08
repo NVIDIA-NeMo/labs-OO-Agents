@@ -6,6 +6,18 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Dependencies: `nooa[mcp]` needs `mcp>=2.3,<3` (was `mcp>=1.30,<2`) and
+  `httpx2>=2.10`, the HTTP client mcp 2.x talks through; mcp 1.x is no longer
+  supported. `nooa.mcp` and nooa-atom's MCP sign-in use `httpx2` (its errors,
+  such as `httpx2.HTTPStatusError`, are not `httpx` errors) and the SDK's
+  `MCPError` (was `McpError`). The 2.x SDK fails a call whose SSE reply ends
+  without its answer, or whose reply it cannot parse, at once; NOOA reports
+  those, a closed connection and an HTTP error status as "the call may have
+  run" and opens a new session for the next call, as before. A transport
+  that mcp 2.x ends with an error outside its own catches (a JSON reply that
+  breaks off, a server that went away before answering) no longer reaches
+  the caller as a cancellation of its task.
+
 - Behaviour change: MCP tools keep one session open. An `MCPTool` used to open
   a new session for every tool call, so a server that keeps state per session
   (a browser's page, a stdio process, which was started again for each call)
@@ -38,15 +50,18 @@ to follow semantic versioning.
     nothing and open on the new client.
   - An error the server answers one request with, and a client-side error
     such as an argument that cannot be serialised, keep the session.
-  - Over streamable HTTP, `nooa.mcp.SessionWatch` reports failures the MCP
-    SDK drops, so a call fails at once instead of at its read timeout: a
-    reply body that breaks off, a complete reply to a request that is not a
-    JSON-RPC message (a JSON body, or an SSE `message` event's data, read as
-    text the way the SDK decodes it), and an
-    HTTP 404 to a message that is not a request (the client's reply to a
-    server's `roots/list`). A request's POST
-    waits for its reply twice the tool-call timeout plus 5 s, so that one
-    call's timeout does not end the transport under the other calls.
+  - Over streamable HTTP, `nooa.mcp.SessionWatch` reports what the MCP SDK
+    drops or hides, so a call fails at once instead of at its read timeout:
+    an HTTP 404 to any message of an open session (the SDK drops a 404 to
+    the client's reply to a server's `roots/list`, and passes on a 404 to a
+    request as the server's own words), and an HTTP error without a JSON-RPC
+    error in its body (a 401, a 503), which it reports as the
+    `httpx2.HTTPStatusError` it is. A reply that breaks off or is not a
+    JSON-RPC message fails the call at once in mcp 2.x itself. A request's
+    POST waits for its reply twice the tool-call timeout plus 5 s, so that
+    one call's timeout does not end the transport under the other calls.
+    `MCPStreamableHTTPClient.mcp_session_id` is read from the server's
+    `mcp-session-id` header.
   - Cancelling a call no longer ends the server's work on it: the session
     stays open for the next call.
   - A client sets `reuse_session = False` to get a session per call. The SSE

@@ -39,7 +39,8 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-import httpx
+import httpx2
+from mcp.shared.exceptions import MCPError
 
 from nooa.agentdoc import spec
 from nooa.mcp import MCPManager, release_tool, tool_retired
@@ -60,11 +61,6 @@ from nooa_atom.workspace.mcp_approval import (
     redact_approved_environment,
     resolve_approved_environment,
 )
-
-try:  # mcp < 2 spells it McpError; mcp >= 2 renamed it
-    from mcp.shared.exceptions import McpError
-except ImportError:  # pragma: no cover - depends on the installed mcp
-    from mcp.shared.exceptions import MCPError as McpError
 
 logger = logging.getLogger(__name__)
 
@@ -109,8 +105,6 @@ class MCPSignInRequired(RuntimeError):
 
 def _redacted_failure(exc: BaseException) -> str:
     """``exc`` as exception types and HTTP status codes only, never its text."""
-    import httpx
-
     parts: list[str] = []
     pending: list[BaseException] = [exc]
     seen: set[int] = set()
@@ -122,7 +116,7 @@ def _redacted_failure(exc: BaseException) -> str:
         if isinstance(current, BaseExceptionGroup):
             pending.extend(current.exceptions)
             continue
-        if isinstance(current, httpx.HTTPStatusError):
+        if isinstance(current, httpx2.HTTPStatusError):
             parts.append(f"HTTP {current.response.status_code}")
         else:
             parts.append(type(current).__name__)
@@ -136,7 +130,7 @@ def _connection_error(
     request: MCPApprovalRequest, error: BaseException, environment: dict[str, str]
 ) -> str:
     """Show transport/auth leaf types/codes, never their potentially secret messages."""
-    if not isinstance(error, BaseExceptionGroup | httpx.HTTPError | McpError | SignInTimeoutError):
+    if not isinstance(error, BaseExceptionGroup | httpx2.HTTPError | MCPError | SignInTimeoutError):
         return redact_approved_environment(request, error, environment)
     leaves: list[str] = []
 

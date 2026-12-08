@@ -25,8 +25,16 @@ from pathlib import Path
 from typing import Any, Literal
 
 import anyio
-import httpx
-from mcp.types import CONNECTION_CLOSED, PaginatedRequestParams
+import httpx2
+from mcp.shared.exceptions import MCPError
+from mcp.types import (
+    CONNECTION_CLOSED,
+    INTERNAL_ERROR,
+    INVALID_REQUEST,
+    PARSE_ERROR,
+    REQUEST_TIMEOUT,
+    PaginatedRequestParams,
+)
 
 from .client import SessionOpenFailed, create_mcp_client
 from .oauth import handle_mcp_oauth
@@ -46,7 +54,7 @@ def _flatten_exceptions(exc: BaseException) -> list[BaseException]:
 
 
 def _describe_exception(exc: BaseException) -> str:
-    if isinstance(exc, httpx.HTTPStatusError):
+    if isinstance(exc, httpx2.HTTPStatusError):
         response = exc.response
         body = ""
         try:
@@ -78,7 +86,7 @@ def _describe_exceptions(exceptions: Sequence[BaseException]) -> str:
 
 
 class MCPToolError(RuntimeError):
-    """An MCP tool reported an error (``isError``); ``message`` is the server's text."""
+    """An MCP tool reported an error (``is_error``); ``message`` is the server's text."""
 
     def __init__(self, server: str, tool: str, message: str | None = None) -> None:
         super().__init__(
@@ -715,7 +723,22 @@ def _count_requests(session: Any) -> None:
         count = _CALL_REQUESTS.get()
         if count is not None:
             count.requests += 1
-        return await send(*args, **kwargs)
+        # The SDK reports a request it did not send as "Connection closed", the same error as a
+        # connection that closed while the reply was awaited. Tell them apart here: a request the
+        # session refuses because its connection is gone (the dispatcher closed, for example a
+        # stdio server that died while idle) or whose write found the stream closed was not sent.
+        dispatcher = getattr(session, "_dispatcher", None)
+        if getattr(dispatcher, "_closed", False) is True:
+            raise anyio.ClosedResourceError("the MCP session's connection is closed: not sent")
+        try:
+            return await send(*args, **kwargs)
+        except MCPError as exc:
+            unsent = exc.__context__
+            if _connection_closed(exc) and isinstance(
+                unsent, anyio.ClosedResourceError | anyio.BrokenResourceError
+            ):
+                raise unsent from exc
+            raise
 
     try:
         session.send_request = counted
@@ -961,37 +984,63 @@ class _SessionSlot:
 
 # The exact errors the MCP SDK raises itself, as opposed to a server's JSON-RPC answer. A server
 # may use the same generic code (-32000 is JSON-RPC's "server error") or similar words, so both
-# the code and the SDK's own message must match.
-_SDK_CONNECTION_CLOSED = (CONNECTION_CLOSED, "Connection closed")
-_SDK_SESSION_UNKNOWN = (32600, "Session terminated")
-# The SDK says "Timed out while waiting for response"; nooa-atom's sign-in client, which enforces
+# the code and the start of the SDK's own message must match.
+# The reply to a request was lost: the connection closed, an SSE reply ended without it (and was
+# not resumable, or resuming it failed), the reply could not be parsed, or the HTTP answer was not
+# a reply. The server may have run the request; the SDK fails the waiting call at once.
+_SDK_REPLY_LOST = (
+    (CONNECTION_CLOSED, "Connection closed"),
+    (CONNECTION_CLOSED, "SSE stream "),
+    (PARSE_ERROR, "Failed to parse JSON response"),
+    (PARSE_ERROR, "Failed to parse SSE message"),
+    # A non-2xx answer without a JSON-RPC error in its body (an HTTP 500, a 401), a 202 to a
+    # request, a reply of another content type, a redirect the SDK does not follow.
+    (INTERNAL_ERROR, "Server returned an error response"),
+    (INVALID_REQUEST, "server answered a request with 202"),
+    (INVALID_REQUEST, "Unexpected content type"),
+    (INVALID_REQUEST, "Redirect to "),
+)
+_SDK_SESSION_UNKNOWN = (INVALID_REQUEST, "Session terminated")
+# The SDK says "Request 'tools/call' timed out"; nooa-atom's sign-in client, which enforces
 # the limit itself, says "Timed out waiting for an MCP response".
-_TIMEOUT_MESSAGE = "Timed out "
+_TIMEOUT_MESSAGES = ("Request ", "Timed out ")
 
 
 def _sdk_error(exc: BaseException) -> tuple[int | None, str] | None:
-    """The code and message of an ``McpError``, or None for any other exception."""
-    from mcp.shared import exceptions
-
-    kinds = tuple(
-        kind
-        for kind in (getattr(exceptions, "McpError", None), getattr(exceptions, "MCPError", None))
-        if kind is not None
-    )
-    if not isinstance(exc, kinds):
+    """The code and message of an ``MCPError``, or None for any other exception."""
+    if not isinstance(exc, MCPError):
         return None
-    error = getattr(exc, "error", None)
-    return getattr(error, "code", None), str(getattr(error, "message", ""))
+    return exc.error.code, str(exc.error.message)
 
 
 def _timed_out(exc: BaseException) -> bool:
-    """Whether the client gave up waiting for the reply (code 408 with a client's own message)."""
+    """Whether the client gave up waiting for the reply (REQUEST_TIMEOUT with a client's message)."""
     return any(
         (found := _sdk_error(leaf)) is not None
-        and found[0] == httpx.codes.REQUEST_TIMEOUT
-        and found[1].startswith(_TIMEOUT_MESSAGE)
+        and found[0] == REQUEST_TIMEOUT
+        and found[1].startswith(_TIMEOUT_MESSAGES)
+        and "imed out" in found[1]
         for leaf in _flatten_exceptions(exc)
     )
+
+
+def _connection_closed(exc: BaseException) -> bool:
+    """Whether the SDK failed the call because the session's connection closed under it."""
+    return any(
+        _sdk_error(leaf) == (CONNECTION_CLOSED, "Connection closed")
+        for leaf in _flatten_exceptions(exc)
+    )
+
+
+def _reply_lost(exc: BaseException) -> bool:
+    """Whether the SDK failed the call because its reply was lost (``_SDK_REPLY_LOST``)."""
+    for leaf in _flatten_exceptions(exc):
+        found = _sdk_error(leaf)
+        if found is not None and any(
+            found[0] == code and found[1].startswith(prefix) for code, prefix in _SDK_REPLY_LOST
+        ):
+            return True
+    return False
 
 
 def _session_unknown(exc: BaseException) -> bool:
@@ -1005,25 +1054,23 @@ def _session_unknown(exc: BaseException) -> bool:
 def _session_failed(exc: BaseException) -> bool:
     """Whether ``exc`` means the session cannot serve another call.
 
-    The MCP SDK raises ``McpError`` both for the server's answer to one request, which leaves
+    The MCP SDK raises ``MCPError`` both for the server's answer to one request, which leaves
     the session usable, and for a read timeout, a closed connection and an HTTP session the
     server no longer knows, which do not. Transport errors never leave it usable. Everything
     else, such as an argument the client could not serialize or a result that failed
     validation, happened around a healthy session.
     """
-    if _timed_out(exc) or _session_unknown(exc):
+    if _timed_out(exc) or _session_unknown(exc) or _reply_lost(exc):
         return True
     for leaf in _flatten_exceptions(exc):
-        if _sdk_error(leaf) == _SDK_CONNECTION_CLOSED:
-            return True
         if isinstance(
             leaf,
             anyio.ClosedResourceError
             | anyio.BrokenResourceError
             | anyio.EndOfStream
             | ConnectionError
-            | httpx.TransportError
-            | httpx.HTTPStatusError,
+            | httpx2.TransportError
+            | httpx2.HTTPStatusError,
         ):
             return True
     return False
@@ -1045,7 +1092,7 @@ def _write_failed(exc: BaseException) -> bool:
 def _unauthorized(exc: BaseException) -> bool:
     """Whether the server refused a request with HTTP 401."""
     return any(
-        isinstance(leaf, httpx.HTTPStatusError) and leaf.response.status_code == 401
+        isinstance(leaf, httpx2.HTTPStatusError) and leaf.response.status_code == 401
         for leaf in _flatten_exceptions(exc)
     )
 
@@ -1216,8 +1263,8 @@ class MCPTool:
         else:
             result = await self._call_on_held_session(tool_name, clean_args)
 
-        structured = getattr(result, "structuredContent", None)
-        if getattr(result, "isError", None) is True:
+        structured = getattr(result, "structured_content", None)
+        if getattr(result, "is_error", None) is True:
             details = None
             if hasattr(result, "content") and result.content:
                 for content in result.content:
@@ -1232,7 +1279,7 @@ class MCPTool:
             self._may_wrap_text(tool_name) and _wraps_text(structured, result)
         ):
             # The tool's typed result; its text content is a serialized copy.
-            if structured.get("error"):  # failure in the result, not isError
+            if structured.get("error"):  # failure in the result, not is_error
                 from nooa.mcp.metrics import McpHarnessMetrics
                 from nooa.runtime.harness_metrics import get_harness_metrics
 
@@ -1337,10 +1384,19 @@ class MCPTool:
                 await asyncio.gather(call, return_exceptions=True)
                 self._drop_session(held)
                 raise self._ended_under_a_call(held) from held.error
+            if call.cancelled():
+                # Nobody cancelled this caller: the SDK cancelled the call because its transport
+                # died (mcp 2.x does so for a transport error outside its own catches, such as a
+                # JSON reply that breaks off). That is not the caller's cancellation.
+                self._drop_session(held)
+                await held.wait_closed(_OWNER_REPORT_SECONDS)
+                raise self._ended_under_a_call(held) from held.error
             try:
                 return call.result()
             except Exception as exc:
-                if not (_session_failed(exc) or held.task.done()):
+                failed = _session_failure(session)
+                reported = failed is not None and failed.done()
+                if not (_session_failed(exc) or held.task.done() or reported):
                     raise  # an error around a healthy session, which keeps its state
                 # The SDK's call_tool may list the tools after the reply (to validate the result):
                 # a broken write there comes after the call was sent.
@@ -1353,6 +1409,10 @@ class MCPTool:
                 else:
                     # No new call on this session; the calls in flight on it get their answers.
                     self._retire_session(held)
+                    if (reported or _connection_closed(exc)) and not held.calls:
+                        # The session ended under the call: its owner reports why (an error of
+                        # the transport or of the HTTP client's auth) once it has left it.
+                        await held.wait_closed(_OWNER_REPORT_SECONDS)
                 raise self._ended_under_a_call(held, exc) from (held.error or exc)
 
     async def _open_again_once(self, held: _HeldSession, exc: BaseException) -> bool:
@@ -1558,12 +1618,9 @@ def _create_tool_instance(
 
 
 def _tool_input_schema(tool: Any) -> dict[str, Any]:
-    """Return a tool schema across MCP SDK field naming conventions."""
-    for attribute in ("input_schema", "inputSchema"):
-        schema = getattr(tool, attribute, None)
-        if isinstance(schema, dict):
-            return schema
-    return {}
+    """The tool's input schema (``Tool.input_schema``), or ``{}``."""
+    schema = getattr(tool, "input_schema", None)
+    return schema if isinstance(schema, dict) else {}
 
 
 def _wrapper_schema(schema: dict[str, Any]) -> bool:
@@ -1595,8 +1652,8 @@ def _wraps_text(structured: dict[str, Any], result: Any) -> bool:
 
 
 def _tool_output_schema(tool: Any) -> dict[str, Any] | None:
-    """The tool's declared output schema (``Tool.outputSchema``), if any."""
-    schema = getattr(tool, "outputSchema", None)
+    """The tool's declared output schema (``Tool.output_schema``), if any."""
+    schema = getattr(tool, "output_schema", None)
     return schema if isinstance(schema, dict) else None
 
 
@@ -1608,12 +1665,9 @@ class _DiscoveredTools:
 
 
 def _next_tools_cursor(result: Any) -> str | None:
-    """Return the next-page cursor across MCP SDK field naming conventions."""
-    for attribute in ("next_cursor", "nextCursor"):
-        cursor = getattr(result, attribute, None)
-        if isinstance(cursor, str):
-            return cursor
-    return None
+    """The next-page cursor of a ``list_tools`` result, if any."""
+    cursor = getattr(result, "next_cursor", None)
+    return cursor if isinstance(cursor, str) else None
 
 
 async def _list_all_tools(session: Any) -> _DiscoveredTools:
@@ -1965,7 +2019,7 @@ class MCPManager:
             auth_exceptions = [
                 ex
                 for ex in exceptions
-                if isinstance(ex, httpx.HTTPStatusError) and ex.response.status_code == 401
+                if isinstance(ex, httpx2.HTTPStatusError) and ex.response.status_code == 401
             ]
             non_auth_exceptions = [ex for ex in exceptions if ex not in auth_exceptions]
 

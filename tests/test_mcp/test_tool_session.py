@@ -25,10 +25,17 @@ from datetime import timedelta
 from pathlib import Path
 
 import anyio
-import httpx
+import httpx2
 import pytest
-from mcp.shared.exceptions import McpError
-from mcp.types import CONNECTION_CLOSED, ErrorData
+from mcp.shared.exceptions import MCPError
+from mcp.types import (
+    CONNECTION_CLOSED,
+    INTERNAL_ERROR,
+    INVALID_REQUEST,
+    PARSE_ERROR,
+    REQUEST_TIMEOUT,
+    ErrorData,
+)
 
 from nooa.mcp import close_tool, release_tool
 from nooa.mcp.client import (
@@ -151,14 +158,14 @@ def _tool(client, **kwargs) -> MCPTool:
     return MCPTool(client, "server", **kwargs)
 
 
-def _answer(code: int, message: str) -> McpError:
-    return McpError(ErrorData(code=code, message=message))
+def _answer(code: int, message: str) -> MCPError:
+    return MCPError.from_error_data(ErrorData(code=code, message=message))
 
 
-def _http_401() -> httpx.HTTPStatusError:
-    request = httpx.Request("POST", "https://example/mcp")
-    return httpx.HTTPStatusError(
-        "401", request=request, response=httpx.Response(401, request=request)
+def _http_401() -> httpx2.HTTPStatusError:
+    request = httpx2.Request("POST", "https://example/mcp")
+    return httpx2.HTTPStatusError(
+        "401", request=request, response=httpx2.Response(401, request=request)
     )
 
 
@@ -277,28 +284,34 @@ async def test_a_client_side_error_keeps_the_session():
 @pytest.mark.parametrize(
     "failure",
     [
-        _answer(httpx.codes.REQUEST_TIMEOUT, "Timed out while waiting for response"),
-        _answer(httpx.codes.REQUEST_TIMEOUT, "Timed out waiting for an MCP response after 60 s"),
+        _answer(REQUEST_TIMEOUT, "Request 'tools/call' timed out"),
+        _answer(REQUEST_TIMEOUT, "Timed out waiting for an MCP response after 60 s"),
         _answer(CONNECTION_CLOSED, "Connection closed"),
+        _answer(CONNECTION_CLOSED, "SSE stream ended without a response"),
+        _answer(PARSE_ERROR, "Failed to parse JSON response: 1 validation error"),
+        _answer(INTERNAL_ERROR, "Server returned an error response"),
         ConnectionResetError("peer reset the connection"),
-        httpx.HTTPStatusError(
+        httpx2.HTTPStatusError(
             "500",
-            request=httpx.Request("POST", "https://example/mcp"),
-            response=httpx.Response(500, request=httpx.Request("POST", "https://example/mcp")),
+            request=httpx2.Request("POST", "https://example/mcp"),
+            response=httpx2.Response(500, request=httpx2.Request("POST", "https://example/mcp")),
         ),
-        httpx.ReadError("the connection broke"),
+        httpx2.ReadError("the connection broke"),
     ],
     ids=[
         "timeout",
         "timeout-as-nooa-atom-words-it",
         "connection-closed",
+        "sse-reply-ended",
+        "reply-not-parsed",
+        "http-error-status",
         "connection-error",
         "http-500",
         "transport-error",
     ],
 )
 async def test_a_session_that_stopped_answering_is_replaced_and_the_call_is_not_repeated(failure):
-    # The SDK reports some as McpError, like a server's own answer. The tool may have run, so the
+    # The SDK reports some as MCPError, like a server's own answer. The tool may have run, so the
     # call fails once, saying so; the next call must not go to the same stuck or dead session.
     client = _Client()
     tool = _tool(client)
@@ -321,7 +334,7 @@ async def test_a_session_the_server_no_longer_knows_is_replaced_and_the_call_is_
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    client.script.append(_answer(32600, "Session terminated"))
+    client.script.append(_answer(INVALID_REQUEST, "Session terminated"))
     with pytest.raises(RuntimeError, match="Session terminated"):
         await tool._call_tool("bump")
     assert client.sessions[0].calls == 2 and client.opened == 1  # not sent a second time
@@ -331,13 +344,13 @@ async def test_a_session_the_server_no_longer_knows_is_replaced_and_the_call_is_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", [32600, -32600, CONNECTION_CLOSED])
+@pytest.mark.parametrize("code", [INVALID_REQUEST, 32600, CONNECTION_CLOSED])
 async def test_the_words_session_terminated_under_another_code_are_a_server_answer(code):
     # Only the SDK's own code together with its own words mean an HTTP 404.
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    if code == 32600:
+    if code == INVALID_REQUEST:
         client.script.append(_answer(code, "Session terminated by the tool"))
     else:
         client.script.append(_answer(code, "Session terminated"))
@@ -357,10 +370,10 @@ async def test_a_call_that_timed_out_leaves_the_other_calls_in_flight_to_finish(
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
     release = asyncio.Event()
-    client.script += [release, _answer(408, "Timed out while waiting for response to x")]
+    client.script += [release, _answer(REQUEST_TIMEOUT, "Request 'tools/call' timed out")]
     sibling = asyncio.ensure_future(tool._call_tool("bump"))
     await asyncio.sleep(0.01)
-    with pytest.raises(RuntimeError, match="Timed out"):
+    with pytest.raises(RuntimeError, match="timed out"):
         await tool._call_tool("bump")
     assert client.open_now == 1 and not sibling.done()  # still open for the sibling
     assert await tool._call_tool("bump") == "bump:1"  # a new call uses a new session
@@ -376,10 +389,10 @@ async def test_closing_the_tool_reaches_a_session_that_only_waits_for_its_last_c
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    client.script += ["hang", _answer(408, "Timed out while waiting for response to x")]
+    client.script += ["hang", _answer(REQUEST_TIMEOUT, "Request 'tools/call' timed out")]
     sibling = asyncio.ensure_future(tool._call_tool("bump"))
     await asyncio.sleep(0.01)
-    with pytest.raises(RuntimeError, match="Timed out"):
+    with pytest.raises(RuntimeError, match="timed out"):
         await tool._call_tool("bump")
     await close_tool(tool)
     assert client.open_now == 0
@@ -816,14 +829,18 @@ async def test_a_dropped_session_is_unusable_at_once_for_other_calls_on_the_same
         _answer(-32000, "upstream gateway: Session terminated by peer"),
         _answer(-32603, "Connection closed"),
         _answer(-32000, "internal server error"),
-        _answer(httpx.codes.REQUEST_TIMEOUT, "the upstream service did not answer"),
+        _answer(REQUEST_TIMEOUT, "the upstream service did not answer"),
+        _answer(PARSE_ERROR, "Parse error"),
+        _answer(INTERNAL_ERROR, "Server returned an error: quota"),
     ],
     ids=[
         "timed-out-text",
         "session-terminated-text",
         "connection-closed-text",
         "generic-code",
-        "code-408-from-the-server",
+        "timeout-code-from-the-server",
+        "parse-error-from-the-server",
+        "internal-error-from-the-server",
     ],
 )
 async def test_a_server_answer_that_only_resembles_a_dead_session_keeps_the_session(answer):
@@ -1088,9 +1105,9 @@ def test_two_live_event_loops_each_keep_their_own_session():
 _COUNTER_STDIO = """
 import os
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-app = FastMCP("counter")
+app = MCPServer("counter")
 count = 0
 
 
@@ -1116,18 +1133,24 @@ import json
 import os
 import sys
 
-import mcp.types as types
 import uvicorn
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context, MCPServer
 
-app = FastMCP("counter")
+
+class _Counter(MCPServer):
+    async def list_tools(self):
+        # "hidden" runs but is not listed.
+        return [tool for tool in await super().list_tools() if tool.name != "hidden"]
+
+
+app = _Counter("counter")
 counts = {}
 
 
 @app.tool()
 def bump(ctx: Context) -> int:
     '''Add one to a counter kept for the caller's session.'''
-    key = id(ctx.session)
+    key = (ctx.headers or {}).get("mcp-session-id")
     counts[key] = counts.get(key, 0) + 1
     return counts[key]
 
@@ -1140,16 +1163,6 @@ def hidden() -> str:
     return "ok"
 
 
-listing = app._mcp_server.request_handlers[types.ListToolsRequest]
-
-
-async def without_hidden(request):
-    result = await listing(request)
-    result.root.tools = [tool for tool in result.root.tools if tool.name != "hidden"]
-    return result
-
-
-app._mcp_server.request_handlers[types.ListToolsRequest] = without_hidden
 inner = app.streamable_http_app()
 unauthorized = sys.argv[2]
 
@@ -1312,7 +1325,9 @@ async def test_a_call_to_an_http_server_that_restarted_fails_and_the_next_reconn
         # The new server does not know the old session and answers 404. The call fails at once
         # and is not sent again; the next call opens a new session.
         started = time.monotonic()
-        with pytest.raises(RuntimeError, match="Session terminated.*may have run"):
+        with pytest.raises(
+            RuntimeError, match="(Session terminated|no longer knows the session).*may have run"
+        ):
             await tool._call_tool("bump")
         assert time.monotonic() - started < 15
         assert _number(await tool._call_tool("bump")) == 1
@@ -1381,16 +1396,16 @@ async def test_an_unlisted_tool_whose_second_request_is_refused_runs_once(http_s
     try:
         assert _number(await tool._call_tool("bump")) == 1
         Path(f"{http_server['flag']}.lost").write_text("", encoding="utf-8")
-        with pytest.raises(RuntimeError, match="Session terminated"):
+        with pytest.raises(RuntimeError, match="no longer knows the session"):
             await tool._call_tool("hidden")
         assert runs.read_text(encoding="utf-8").splitlines() == ["hidden"]
     finally:
         await close_tool(tool)
 
 
-def _response(method: str, status: int, body: bytes) -> httpx.Response:
-    request = httpx.Request(method, "https://example/mcp", content=body)
-    return httpx.Response(status, request=request)
+def _response(method: str, status: int, body: bytes) -> httpx2.Response:
+    request = httpx2.Request(method, "https://example/mcp", content=body)
+    return httpx2.Response(status, request=request)
 
 
 # --- failures the SDK drops: a reply that breaks off, a 404 to a reply, a hung server at close ----
@@ -1402,11 +1417,11 @@ import sys
 
 import anyio
 import uvicorn
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context, MCPServer
 
 port, journal = int(sys.argv[1]), sys.argv[2]
 mode, _, extra = sys.argv[3].partition("+")
-app = FastMCP("fragile", json_response=mode == "json")
+app = MCPServer("fragile")
 # With "+droplist", the reply to the first tools/list breaks off.
 lists_to_drop = 1 if extra == "droplist" else 0
 
@@ -1456,7 +1471,7 @@ async def ask_roots(ctx: Context) -> str:
     return "ok"
 
 
-inner = app.streamable_http_app()
+inner = app.streamable_http_app(json_response=mode == "json")
 forgotten = set()
 
 
@@ -1554,7 +1569,10 @@ async def test_a_reply_that_breaks_off_fails_the_call_at_once_and_it_is_not_sent
     try:
         assert await tool._call_tool("bump") == "ok"
         started = time.monotonic()
-        with pytest.raises(RuntimeError, match="RemoteProtocolError"):
+        with pytest.raises(
+            RuntimeError,
+            match="(SSE stream ended without a response|Connection closed|RemoteProtocolError).*may have run",
+        ):
             await tool._call_tool("broken_reply")
         assert time.monotonic() - started < 5
         assert _runs(fragile_server).count("broken_reply") == 1
@@ -1573,7 +1591,10 @@ async def test_a_server_that_dies_during_a_call_fails_it_at_once(fragile_server)
         await _until(lambda: "slow" in _runs(fragile_server), 10)
         fragile_server["process"].kill()
         started = time.monotonic()
-        with pytest.raises(RuntimeError, match="RemoteProtocolError"):
+        with pytest.raises(
+            RuntimeError,
+            match="(SSE stream ended without a response|Connection closed|RemoteProtocolError).*may have run",
+        ):
             await call
         assert time.monotonic() - started < 5
     finally:
@@ -1620,65 +1641,86 @@ async def test_closing_the_tool_under_a_hung_server_fails_the_call_and_returns_a
         await close_tool(tool)
 
 
-class _Body(httpx.AsyncByteStream):
-    def __init__(self, *chunks: bytes | BaseException) -> None:
-        self.chunks = chunks
-
-    async def __aiter__(self):
-        for chunk in self.chunks:
-            if isinstance(chunk, BaseException):
-                raise chunk
-            yield chunk
-
-
-async def _read_watched(watch: SessionWatch, response: httpx.Response) -> None:
-    await watch._response(response)
-    with pytest.raises(httpx.HTTPError):
-        await response.aread()
-
-
 @pytest.mark.asyncio
-async def test_the_watch_reports_a_reply_that_breaks_off_unless_the_sdk_resumes_it():
-    request = httpx.Request("POST", "https://example/mcp", content=b"{}")
-    broken = httpx.RemoteProtocolError("peer closed connection")
-    watch = SessionWatch()
-    await _read_watched(watch, httpx.Response(200, request=request, stream=_Body(b": ", broken)))
-    assert watch.failed.done() and watch.failed.result() is broken
-    # A stream that sent an event id is resumed by the SDK with that id: it did not end.
-    watch = SessionWatch()
-    resumable = _Body(b"event: message\nid: 7\n", b"data: \n\n", broken)
-    await _read_watched(watch, httpx.Response(200, request=request, stream=resumable))
-    assert not watch.failed.done()
-    # A late reply is the session's read timeout to report, as it always was.
-    watch = SessionWatch()
-    late = _Body(httpx.ReadTimeout("late"))
-    await _read_watched(watch, httpx.Response(200, request=request, stream=late))
-    assert not watch.failed.done()
-
-
-@pytest.mark.asyncio
-async def test_the_watch_reports_a_404_only_for_a_message_that_is_not_a_request():
+@pytest.mark.parametrize("opened", [False, True])
+async def test_the_watch_reports_a_404_to_a_post_of_an_open_session(opened):
+    # The SDK drops a 404 to a message that is not a request, and passes on a 404 to a request as
+    # the server's own words ("Session not found"), which do not say the session is gone.
     reply = b'{"jsonrpc":"2.0","id":0,"result":{"roots":[]}}'
     notice = b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}'
     for method, status, body, ends in [
-        ("POST", 404, _CALL, False),  # the SDK reports that request's 404 itself
+        ("POST", 404, _CALL, opened),  # while the session opens, the SDK reports it itself
         ("GET", 404, b"", False),  # the listening stream
         ("DELETE", 404, b"", False),  # the close
-        ("POST", 500, reply, False),  # the SDK raises a 500 itself
+        ("POST", 500, reply, False),  # the SDK fails the request it answers itself
         ("POST", 404, reply, True),  # the client's reply to the server's request
         ("POST", 404, notice, True),
     ]:
         watch = SessionWatch()
+        if opened:
+            watch.attach(type("Session", (), {})())
         await watch._response(_response(method, status, body))
         assert watch.failed.done() is ends, (method, status, body)
     assert "no longer knows the session" in str(watch.failed.result())
 
 
 @pytest.mark.asyncio
+async def test_the_watch_reports_an_http_error_as_the_http_error_it_is():
+    # The SDK turns a 401 or a 503 into "Server returned an error response"; the tool needs the
+    # 401 to refresh the token while the session opens, and the status to say what happened.
+    async def refused() -> None:
+        raise MCPError(INTERNAL_ERROR, "Server returned an error response")
+
+    watch = SessionWatch()
+    await watch._response(_response("POST", 401, _CALL))
+    assert not watch.failed.done()
+    with pytest.raises(httpx2.HTTPStatusError) as raised:
+        await watch.guard(refused())
+    assert raised.value.response.status_code == 401
+    watch.attach(type("Session", (), {})())
+    await watch._response(_response("POST", 503, _CALL))
+    assert watch.failed.result().response.status_code == 503
+    # A JSON body may be the server's JSON-RPC error, which the SDK passes on.
+    watch = SessionWatch()
+    watch.attach(type("Session", (), {})())
+    request = httpx2.Request("POST", "https://example/mcp", content=_CALL)
+    error = {"jsonrpc": "2.0", "id": 7, "error": {"code": -32602, "message": "bad argument"}}
+    await watch._response(httpx2.Response(400, request=request, json=error))
+    assert not watch.failed.done()
+    # Any other JSON body is not: the SDK hides its status.
+    await watch._response(httpx2.Response(503, request=request, json={"error": "synthetic"}))
+    assert watch.failed.result().response.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_the_watch_sees_only_the_answer_after_the_auth_flow():
+    # An httpx2.Auth that recovers from a 401 (a token refresh) must not end the session.
+    class Refreshing(httpx2.Auth):
+        async def async_auth_flow(self, request):
+            response = yield request
+            if response.status_code == 401:
+                request.headers["Authorization"] = "Bearer good"
+                yield request
+
+    def answer(request):
+        if request.headers.get("Authorization") != "Bearer good":
+            return httpx2.Response(401)
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": 7, "result": {}})
+
+    watch = SessionWatch()
+    watch.attach(type("Session", (), {})())
+    async with watch.watch(
+        httpx2.AsyncClient(auth=Refreshing(), transport=httpx2.MockTransport(answer))
+    ) as client:
+        response = await client.post("https://example/mcp", content=_CALL)
+    assert response.status_code == 200 and not watch.failed.done()
+
+
+@pytest.mark.asyncio
 async def test_the_watch_gives_the_close_a_short_timeout():
     watch = SessionWatch()
-    delete = httpx.Request("DELETE", "https://example/mcp")
-    post = httpx.Request("POST", "https://example/mcp", extensions={"timeout": {"read": 60}})
+    delete = httpx2.Request("DELETE", "https://example/mcp")
+    post = httpx2.Request("POST", "https://example/mcp", extensions={"timeout": {"read": 60}})
     for request in (delete, post):
         await watch._request(request)
     assert delete.extensions["timeout"]["read"] <= 5
@@ -1686,54 +1728,6 @@ async def test_the_watch_gives_the_close_a_short_timeout():
 
 
 _CALL = b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bump"}}'
-
-
-@pytest.mark.asyncio
-async def test_the_watch_reports_a_complete_reply_that_is_not_json_rpc():
-    # The SDK sends its parse error to the session, which ignores it: the call would wait for
-    # its read timeout.
-    good = b'{"jsonrpc":"2.0","id":7,"result":{"content":[]}}'
-    notice = b'{"jsonrpc":"2.0","method":"notifications/x"}'
-    sse = "text/event-stream"
-    for content_type, body, sent, ends in [
-        ("application/json", b"{not json", _CALL, True),
-        ("application/json", b'{"no": "rpc"}', _CALL, True),
-        ("application/json", good, _CALL, False),
-        (sse, b"event: message\ndata: {not json\n\n", _CALL, True),
-        (sse, b"id: 1\ndata: \n\nevent: message\ndata: " + good + b"\n\n", _CALL, False),
-        (sse, b"event: ping\ndata: whatever\n\n", _CALL, False),  # not a message event
-        ("application/json", b"{not json", notice, False),  # not a request's reply
-    ]:
-        request = httpx.Request("POST", "https://example/mcp", content=sent)
-        response = httpx.Response(
-            200, request=request, headers={"content-type": content_type}, stream=_Body(body)
-        )
-        watch = SessionWatch()
-        await watch._response(response)
-        await response.aread()
-        assert watch.failed.done() is ends, (content_type, body, sent)
-        if ends:
-            assert "not a JSON-RPC message" in str(watch.failed.result())
-
-
-@pytest.mark.asyncio
-async def test_the_watch_reads_sse_data_as_the_sdk_decodes_it():
-    # ``httpx_sse`` reads the reply as text and replaces bytes it cannot decode: the SDK takes a
-    # reply with a Latin-1 byte in a string, so the watch must not end the session over it.
-    reply = b'{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"caf\xe9"}]}}'
-    for content_type, ends in [
-        ("text/event-stream", False),
-        ("application/json", True),  # the SDK parses the bytes and fails, as the watch does
-    ]:
-        body = b"event: message\ndata: " + reply + b"\n\n" if "event" in content_type else reply
-        request = httpx.Request("POST", "https://example/mcp", content=_CALL)
-        response = httpx.Response(
-            200, request=request, headers={"content-type": content_type}, stream=_Body(body)
-        )
-        watch = SessionWatch()
-        await watch._response(response)
-        await response.aread()
-        assert watch.failed.done() is ends, content_type
 
 
 @pytest.mark.asyncio
@@ -1747,7 +1741,7 @@ async def test_a_failure_the_client_reports_fails_the_call_in_flight_at_once_and
     call = asyncio.create_task(tool._call_tool("bump"))
     await _until(lambda: session.calls == 2)
     started = time.monotonic()
-    session.nooa_failed.set_result(httpx.RemoteProtocolError("the reply broke off"))
+    session.nooa_failed.set_result(httpx2.RemoteProtocolError("the reply broke off"))
     with pytest.raises(RuntimeError, match="the reply broke off"):
         await call
     assert time.monotonic() - started < 1
@@ -1784,13 +1778,13 @@ async def test_an_opening_that_breaks_off_twice_fails_the_call_and_sends_nothing
 
 @pytest.mark.asyncio
 async def test_the_watch_waits_longer_for_a_requests_reply_than_the_call_does():
-    # httpx's read timeout on a JSON reply fired with the SDK's, on the POST of the call that
+    # httpx2's read timeout on a JSON reply fired with the SDK's, on the POST of the call that
     # timed out, and ended the transport with every sibling in flight on it.
     watch = SessionWatch(5.0)
-    post = httpx.Request(
+    post = httpx2.Request(
         "POST", "https://example/mcp", content=_CALL, extensions={"timeout": {"read": 5.0}}
     )
-    notice = httpx.Request(
+    notice = httpx2.Request(
         "POST", "https://example/mcp", content=b'{"jsonrpc":"2.0","method":"notifications/x"}'
     )
     notice.extensions["timeout"] = {"read": 5.0}
@@ -1798,21 +1792,6 @@ async def test_the_watch_waits_longer_for_a_requests_reply_than_the_call_does():
         await watch._request(request)
     assert post.extensions["timeout"]["read"] == post_read_timeout(5.0) > 2 * 5.0
     assert notice.extensions["timeout"] == {"read": 5.0}
-
-
-@pytest.mark.asyncio
-async def test_the_watch_reports_a_reply_that_breaks_off_inside_the_event_that_carries_an_id():
-    # The SDK takes an event's id only once the event is complete: nothing to resume from.
-    request = httpx.Request("POST", "https://example/mcp", content=b"{}")
-    broken = httpx.RemoteProtocolError("peer closed connection")
-    watch = SessionWatch()
-    partial = _Body(b"event: message\nid: 7\ndata: {", broken)
-    await _read_watched(watch, httpx.Response(200, request=request, stream=partial))
-    assert watch.failed.done() and watch.failed.result() is broken
-    watch = SessionWatch()
-    complete = _Body(b"event: message\r\nid: 7\r\ndata: {}\r\n\r\n", broken)
-    await _read_watched(watch, httpx.Response(200, request=request, stream=complete))
-    assert not watch.failed.done()
 
 
 @pytest.mark.asyncio
@@ -1844,7 +1823,7 @@ async def test_a_real_call_that_times_out_leaves_a_sibling_in_flight_to_finish(f
         late = asyncio.create_task(tool._call_tool("slow", {"seconds": 30}))
         await asyncio.sleep(1)
         sibling = asyncio.create_task(tool._call_tool("slow", {"seconds": 1.5}))
-        with pytest.raises(RuntimeError, match="Timed out"):
+        with pytest.raises(RuntimeError, match="timed out"):
             await late
         assert await sibling == "done"  # due 0.5 s after the other call timed out
     finally:
@@ -1865,6 +1844,8 @@ async def test_a_real_cancelled_call_that_later_fails_the_transport_makes_the_ne
         await asyncio.gather(cancelled, return_exceptions=True)
         with pytest.raises(RuntimeError, match="may have run"):
             await tool._call_tool("slow", {"seconds": 5})
-        assert _runs(fragile_server).count("slow") == 1  # and it was not sent again
+        # Not sent again. (mcp 2.x tells the server the first call was cancelled, so its broken
+        # reply may end the transport before "slow" reaches the server.)
+        assert _runs(fragile_server).count("slow") <= 1
     finally:
         await close_tool(tool)

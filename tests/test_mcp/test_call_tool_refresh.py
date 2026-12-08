@@ -2,17 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for MCPTool._call_tool 401 auto-refresh + flattened errors."""
 
-import httpx
+import httpx2
 import pytest
 from mcp.types import CallToolResult, TextContent
 
 from nooa.mcp.tool import MCPTool
 
 
-def _http_401() -> httpx.HTTPStatusError:
-    req = httpx.Request("POST", "https://example/mcp")
-    resp = httpx.Response(401, request=req)
-    return httpx.HTTPStatusError("401", request=req, response=resp)
+def _http_401() -> httpx2.HTTPStatusError:
+    req = httpx2.Request("POST", "https://example/mcp")
+    resp = httpx2.Response(401, request=req)
+    return httpx2.HTTPStatusError("401", request=req, response=resp)
 
 
 class _FakeSession:

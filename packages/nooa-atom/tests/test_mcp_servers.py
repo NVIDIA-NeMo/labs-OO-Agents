@@ -15,7 +15,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx
+import httpx2
 import pytest
 from fake_oauth_mcp import FakeOAuthServer
 from mcp.shared.auth import OAuthToken
@@ -259,21 +259,21 @@ async def test_a_child_view_that_gave_a_shared_server_back_owns_the_one_it_conne
 _COUNTER_HTTP = """
 import sys
 
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context, MCPServer
 
-app = FastMCP("counter", host="127.0.0.1", port=int(sys.argv[1]), log_level="WARNING")
+app = MCPServer("counter", log_level="WARNING")
 counts = {}
 
 
 @app.tool()
 def bump(ctx: Context) -> int:
     # One counter for each session, so a new session starts again at one.
-    key = id(ctx.session)
+    key = (ctx.headers or {}).get("mcp-session-id")
     counts[key] = counts.get(key, 0) + 1
     return counts[key]
 
 
-app.run(transport="streamable-http")
+app.run(transport="streamable-http", host="127.0.0.1", port=int(sys.argv[1]))
 """
 
 
@@ -824,10 +824,10 @@ import sys
 
 import anyio
 import uvicorn
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 port, journal, drop_list = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
-app = FastMCP("fragile", json_response=True)
+app = MCPServer("fragile")
 lists = 0
 
 
@@ -857,7 +857,7 @@ async def slow_broken(seconds: float) -> str:
     return "ok"
 
 
-inner = app.streamable_http_app()
+inner = app.streamable_http_app(json_response=True)
 
 
 async def guarded(scope, receive, send):
@@ -972,7 +972,7 @@ async def test_a_cancelled_call_that_later_fails_the_transport_makes_the_next_sa
 async def test_the_sign_in_client_waits_longer_for_a_requests_reply_than_the_call_does(
     monkeypatch,
 ):
-    # httpx's own read timeout must not fire first and end the transport under other calls.
+    # httpx2's own read timeout must not fire first and end the transport under other calls.
     from nooa_atom.skills import mcp_auth
 
     seen = []
@@ -985,7 +985,7 @@ async def test_the_sign_in_client_waits_longer_for_a_requests_reply_than_the_cal
     monkeypatch.setattr(mcp_auth, "SessionWatch", _Watch)
     client = mcp_auth.AuthorizedHTTPClient(
         "http://127.0.0.1:9/mcp",
-        provider=httpx.Auth(),
+        provider=httpx2.Auth(),
         signin=mcp_auth.PastedSignIn(),
         tool_call_timeout=timedelta(seconds=7),
     )
