@@ -306,3 +306,13 @@ def test_a_list_with_a_placeholder_keeps_its_other_members():
     assert "class Healthy" in out
     assert "Run it." in out
     assert "<unavailable: ImportError: No module named 'missing'>" in out
+
+
+def test_a_list_that_fails_to_iterate_becomes_one_marker():
+    class Broken(list):
+        def __iter__(self):
+            raise ImportError("No module named 'missing'")
+
+    out = doc(Broken([1]))
+
+    assert "<unavailable: ImportError: No module named 'missing'>" in out

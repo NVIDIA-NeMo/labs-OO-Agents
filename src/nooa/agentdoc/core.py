@@ -100,7 +100,12 @@ def doc(
         try:
             is_collection = isinstance(obj, (list, tuple)) and _is_documentable_collection(obj)
         except Exception as exc:  # noqa: BLE001 - a missing-dependency placeholder raises on any access
-            members = _documentable_members(obj) if issubclass(type(obj), (list, tuple)) else None
+            try:
+                members = (
+                    _documentable_members(obj) if issubclass(type(obj), (list, tuple)) else None
+                )
+            except Exception:  # noqa: BLE001 - the collection itself fails to iterate
+                members = None
             if members is None:
                 flat_objs.append(_UnavailableRef(_unavailable(exc)))
             else:
