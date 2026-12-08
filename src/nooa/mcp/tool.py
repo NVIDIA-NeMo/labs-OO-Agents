@@ -838,6 +838,8 @@ class _HeldSession:
         # Done when the tool's owner closes the session (``close_tool``): calls in flight fail at
         # once, without waiting for the transport's teardown, which a hung server can hold up.
         self.closed: asyncio.Future[None] = self.loop.create_future()
+        # Done when the owner has left the session's contexts: a close on another loop waits on it.
+        self.left: concurrent.futures.Future[None] = concurrent.futures.Future()
         self.task = self.loop.create_task(self._own())
         _SESSION_OWNERS.add(self.task)
         self.task.add_done_callback(_SESSION_OWNERS.discard)
@@ -847,6 +849,7 @@ class _HeldSession:
         # Nobody awaits the owner for its result; what it failed with is kept in ``error``.
         if not task.cancelled():
             task.exception()
+        self.left.set_result(None)
         if not self.ready.done():
             # Cancelled before it started (``close_tool`` or ``release_tool`` in the same loop
             # iteration as the first call), the owner ran none of ``_own``: its callers must not
@@ -995,18 +998,21 @@ class _HeldSession:
             # Still opening, perhaps waiting for a person to sign in: the event is not read yet.
             self.task.cancel()
 
-    async def wait_closed(self, timeout: float | None = None) -> None:
-        """Wait until the owner has left the session's contexts (on the owner's loop only)."""
-        if self.loop is not asyncio.get_running_loop() or asyncio.current_task() is self.task:
+    async def wait_closed(self, timeout: float) -> None:
+        """Wait until the owner has left the session's contexts, from any loop, at most ``timeout``.
+
+        Not at all once the owner's loop is closed: it runs the owner no more.
+        """
+        if asyncio.current_task() is self.task or self.loop.is_closed():
             return
-        await asyncio.wait({self.task}, timeout=timeout)
+        await asyncio.wait({asyncio.wrap_future(self.left)}, timeout=timeout)
 
     async def finish_closing(self) -> None:
         """Wait for the close, and cancel a teardown that takes longer than ``_close_seconds()``."""
         await self.wait_closed(_close_seconds())
-        if self.loop is asyncio.get_running_loop() and not self.task.done():
+        if not self.left.done() and not self.loop.is_closed():
             logger.debug("MCP session teardown took too long; cancelling it")
-            self.task.cancel()
+            self._on_loop(self.task.cancel)
             await self.wait_closed(_OWNER_REPORT_SECONDS)
 
 

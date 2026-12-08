@@ -34,6 +34,7 @@ import keyword
 import logging
 import os
 import textwrap
+import weakref
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -211,6 +212,8 @@ class MCPServers:
         # Ownership outlives attachment/settings changes: stale alias tools may
         # still have active requests and must be drained by actual cache URL.
         self._oauth_clients: dict[AuthorizedHTTPClient, tuple[str, str]] = {}
+        # The views of this one's tree (``share_from``), itself included, shared by all of them.
+        self._views: weakref.WeakSet[MCPServers] = weakref.WeakSet([self])
         self._errors: dict[str, str] = {}
         # Host trust for this object only: server name -> the fingerprint of the
         # one definition the host approved (``_trust``). Never saved anywhere.
@@ -799,10 +802,53 @@ class MCPServers:
         fresh manual sign-in (reconfigure the client ID intentionally if needed).
         Unknown names and stdio servers raise ``ValueError``; HTTP servers with
         no OAuth cache simply disconnect and retain their configured headers.
+
+        The tokens are the user's, not this view's: every view of the tree this one belongs to
+        (``share_from``: parent, children, grandchildren) that keeps the same token file stops
+        its sign-ins of the URL and closes its clients of it, before the cache is deleted, so
+        none of them uses or writes the forgotten tokens afterwards. Returns this view's aliases.
         """
         self.refresh_settings()
         url = self._auth_cache_url(name)
-        aliases = {name}
+        views = [self] + [
+            view
+            for view in list(self._views)
+            if view is not self and view._token_path == self._token_path
+        ]
+        if any(url in view._forgetting_urls for view in views):
+            raise RuntimeError("MCP authentication is already being forgotten")
+        stopping = [
+            (view, view._stop_url(url, {name} if view is self else set())) for view in views
+        ]
+        try:
+            tasks = [task for _, (_, view_tasks, _) in stopping for task in view_tasks]
+            # All potentially writing auth flows finish before cache deletion.
+            completed = await asyncio.gather(*tasks, return_exceptions=True)
+            clients = [client for _, (_, _, view_clients) in stopping for client in view_clients]
+            for tool in completed:
+                client = getattr(tool, "_client", None)
+                if client is not None and hasattr(client, "aclose") and client not in clients:
+                    clients.append(client)
+            for client in clients:
+                await client.aclose()
+                for view in views:
+                    view._oauth_clients.pop(client, None)
+            FileTokenStorage(url, self._token_path).forget_auth()
+        finally:
+            for view, (affected, _, _) in stopping:
+                view._forgetting.difference_update(affected)
+                view._forgetting_urls.discard(url)
+        return sorted(stopping[0][1][0])
+
+    def _stop_url(
+        self, url: str, aliases: set[str]
+    ) -> tuple[set[str], list[asyncio.Task[Any]], list[AuthorizedHTTPClient]]:
+        """For ``forget_auth``: stop this view's sign-ins of ``url`` and detach its servers.
+
+        Marks them being forgotten; returns the names it affected, the sign-in tasks to wait
+        for and the clients to close.
+        """
+        aliases = set(aliases)
         for alias in self.discovered():
             try:
                 if self._auth_cache_url(alias) == url:
@@ -816,51 +862,35 @@ class MCPServers:
         for alias, pending in {**self._opening, **self._signins}.items():
             if pending.url == url:
                 affected.add(alias)
-        if url in self._forgetting_urls:
-            raise RuntimeError("MCP authentication is already being forgotten")
         self._forgetting.update(affected)
         self._forgetting_urls.add(url)
-        try:
-            tasks = []
-            for alias in sorted(affected):
-                pending = self._signins.get(alias) or self._opening.get(alias)
-                if pending is not None and (
-                    pending.url == url or (pending.url is None and alias in aliases)
-                ):
-                    self._signins.pop(alias, None)
-                    pending.stopped = True
-                    pending.signin.cancel()
-                    pending.task.cancel()
-                    tasks.append(pending.task)
-                tool = self._connected.get(alias)
-                client = getattr(tool, "_client", None)
-                owned = self._oauth_clients.get(client)
-                # An old alias may now be attached to a different URL. Preserve
-                # that new connection while draining its historical provider.
-                if owned is None or owned[1] == url:
-                    closing = client is not None and hasattr(client, "aclose")
-                    if closing and client not in clients:
-                        clients.append(client)
-                    if closing and alias in self._borrowed:
-                        # The parent's sign-in is forgotten for every view: finish its tool, so
-                        # that the parent sees the server disconnected and can connect again.
-                        release_tool(tool, retire=True)
-                    self._detach(alias)
-                    self._errors.pop(alias, None)
-            # All potentially writing auth flows finish before cache deletion.
-            completed = await asyncio.gather(*tasks, return_exceptions=True)
-            for tool in completed:
-                client = getattr(tool, "_client", None)
-                if client is not None and hasattr(client, "aclose") and client not in clients:
+        tasks = []
+        for alias in sorted(affected):
+            pending = self._signins.get(alias) or self._opening.get(alias)
+            if pending is not None and (
+                pending.url == url or (pending.url is None and alias in aliases)
+            ):
+                self._signins.pop(alias, None)
+                pending.stopped = True
+                pending.signin.cancel()
+                pending.task.cancel()
+                tasks.append(pending.task)
+            tool = self._connected.get(alias)
+            client = getattr(tool, "_client", None)
+            owned = self._oauth_clients.get(client)
+            # An old alias may now be attached to a different URL. Preserve
+            # that new connection while draining its historical provider.
+            if owned is None or owned[1] == url:
+                closing = client is not None and hasattr(client, "aclose")
+                if closing and client not in clients:
                     clients.append(client)
-            for client in clients:
-                await client.aclose()
-                self._oauth_clients.pop(client, None)
-            FileTokenStorage(url, self._token_path).forget_auth()
-        finally:
-            self._forgetting.difference_update(affected)
-            self._forgetting_urls.discard(url)
-        return sorted(affected)
+                if closing and alias in self._borrowed:
+                    # The parent's sign-in is forgotten for every view: finish its tool, so
+                    # that the parent sees the server disconnected and can connect again.
+                    release_tool(tool, retire=True)
+                self._detach(alias)
+                self._errors.pop(alias, None)
+        return affected, tasks, clients
 
     def share_from(self, parent: MCPServers) -> list[str]:
         """Attach the servers ``parent`` connected (a parent session's); return warnings.
@@ -873,6 +903,11 @@ class MCPServers:
         server is not shared when this view defines it differently.
         """
         warnings = []
+        # One tree of views: a forget in any of them reaches them all (``forget_auth``).
+        if self._views is not parent._views:
+            parent._views.update(self._views)
+            for view in list(self._views):
+                view._views = parent._views
         if parent._connected and self._approval_scope() != parent._approval_scope():
             return [
                 f"MCP servers {', '.join(sorted(parent._connected))} were not shared: "

@@ -25,7 +25,7 @@ from nooa_atom.skills.mcp_auth import (
     PastedSignIn,
     oauth_provider,
 )
-from nooa_atom.skills.mcp_servers import MCPServers, MCPSignInRequired
+from nooa_atom.skills.mcp_servers import MCPServers, MCPSignInRequired, _PendingSignIn
 from nooa_atom.workspace.controls import MCPControl
 from nooa_atom.workspace.mcp_approval import MCPApprovalRequired
 from nooa_atom.workspace.options import AtomOptions
@@ -1032,3 +1032,61 @@ async def test_a_child_forgetting_a_shared_sign_in_disconnects_the_parents_serve
         await tool._call_tool("echo")  # a kept reference does not reach the forgotten client
     await child.aclose()
     await servers.aclose()
+
+
+def _signed_in_view(view, name, url):
+    """Attach a tool on its own sign-in client for ``url`` to ``view``, as a connect does."""
+    from nooa.mcp import MCPTool
+
+    signin = PastedSignIn()
+    storage = FileTokenStorage(url, view._token_path)
+    client = AuthorizedHTTPClient(url, provider=oauth_provider(signin, storage), signin=signin)
+    view._oauth_clients[client] = (name, url)
+    view._attach(name, MCPTool(client, name))
+    view.activate([name])
+    return client
+
+
+async def test_a_forget_reaches_the_own_connections_and_sign_ins_of_every_view_of_the_tree(
+    servers, tmp_path
+):
+    # A forget reached only its own view and the tool it shared: a child's own connection to
+    # the same URL went on with the forgotten tokens (and its refresh could write them back),
+    # and a child's forget left the parent's sign-in for another alias of the URL waiting.
+    url = "https://resource.example/mcp"
+    servers.register("remote", url=url)
+    approve(servers, "remote")
+    parents = _signed_in_view(servers, "remote", url)
+
+    def view():
+        return MCPServers(
+            mcp_file=tmp_path / ".mcp.json",
+            approval_path=tmp_path / "approvals.json",
+            project_dir=tmp_path / ".nooa",
+            token_path=tmp_path / "tokens.json",
+        )
+
+    child, grandchild = view(), view()
+    assert child.share_from(servers) == [] and grandchild.share_from(child) == []
+    grandchild.register("mine", url=url)
+    approve(grandchild, "mine")
+    grandchilds = _signed_in_view(grandchild, "mine", url)
+
+    assert await servers.forget_auth("remote") == ["remote"]
+    assert parents._closed and grandchilds._closed
+    assert grandchild.state("mine") == "available" and grandchild.connected() == []
+
+    # A child's forget stops the parent's sign-in waiting for another alias of the URL.
+    servers.register("remote2", url=url)
+    approve(servers, "remote2")
+    waiting = asyncio.create_task(asyncio.sleep(30))
+    pending = _PendingSignIn(PastedSignIn(), waiting, activate=True)
+    pending.url = url
+    servers._signins["remote2"] = pending
+    child.register("remote", url=url)
+    approve(child, "remote")
+    assert await child.forget_auth("remote") == ["remote"]
+    assert pending.stopped and waiting.cancelled()
+    assert servers.state("remote2") == "available"
+    for each in (grandchild, child, servers):
+        await each.aclose()

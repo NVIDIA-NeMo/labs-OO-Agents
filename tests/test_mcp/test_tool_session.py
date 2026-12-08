@@ -37,6 +37,8 @@ from mcp.types import (
     INVALID_REQUEST,
     PARSE_ERROR,
     REQUEST_TIMEOUT,
+    CancelledNotification,
+    CancelledNotificationParams,
     ErrorData,
     JSONRPCError,
     jsonrpc_message_adapter,
@@ -45,6 +47,7 @@ from pydantic import ValidationError
 
 from nooa.mcp import close_tool, release_tool
 from nooa.mcp.client import (
+    NOTIFICATION_TIMEOUT_SECONDS,
     MCPStdioClient,
     MCPStreamableHTTPClient,
     SessionOpenFailed,
@@ -1670,7 +1673,7 @@ async def test_the_watch_reports_a_404_to_a_post_of_an_open_session(opened):
     notice = b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}'
     for method, status, body, ends in [
         ("POST", 404, _CALL, opened),  # while the session opens, the SDK reports it itself
-        ("GET", 404, b"", False),  # the listening stream
+        ("GET", 404, b"", True),  # the event stream: the server's messages would be lost
         ("DELETE", 404, b"", False),  # the close
         ("POST", 500, _CALL, False),  # a request's own answer (see the refusal tests)
         ("POST", 404, reply, True),  # the client's reply to the server's request
@@ -2280,7 +2283,7 @@ async def test_the_watch_waits_longer_for_a_requests_reply_than_the_call_does():
     for request in (post, notice):
         await watch._request(request)
     assert post.extensions["timeout"]["read"] == post_read_timeout(5.0) > 2 * 5.0
-    assert notice.extensions["timeout"] == {"read": 5.0}
+    assert notice.extensions["timeout"] == {"read": NOTIFICATION_TIMEOUT_SECONDS}
 
 
 @pytest.mark.asyncio
@@ -2456,3 +2459,207 @@ def test_event_loops_refused_together_share_one_token_refresh():
     assert len(results) == 4 and all(str(result).startswith("bump:") for result in results)
     assert _Tool.refreshes == 1  # not one per loop: a rotated refresh token is good only once
     assert tool._session_slot().refreshing is None
+
+
+# --- full review 2 (round 15) regressions ----------------------------------------------------
+
+
+def _mock_mcp_server(posted: list[str], *, initialized=None, notification=None, get=None):
+    """A streamable-HTTP server for the SDK's transport; each hook answers (or raises) instead.
+
+    ``posted`` records each POST's method and its read timeout: ``(method, read)``.
+    """
+
+    async def server(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "GET":
+            return await get(request) if get is not None else httpx2.Response(405)
+        if request.method != "POST":
+            return httpx2.Response(405)
+        message = json.loads(request.content)
+        method = message.get("method", "reply")
+        posted.append((method, (request.extensions.get("timeout") or {}).get("read")))
+        if method == "notifications/initialized" and initialized is not None:
+            return await initialized(request)
+        if "id" not in message:
+            if notification is not None and method != "notifications/initialized":
+                return await notification(request)
+            return httpx2.Response(202)
+        headers = {"mcp-session-id": "s1"}
+        if method == "initialize":
+            result = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "t", "version": "1"},
+            }
+        elif method == "tools/call":
+            result = {"content": [{"type": "text", "text": "ran"}], "isError": False}
+        else:
+            result = {"tools": []}
+        reply = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+        return httpx2.Response(200, json=reply, headers=headers)
+
+    return server
+
+
+@asynccontextmanager
+async def _watched_sdk_session(watch: SessionWatch, server):
+    http = watch.watch(
+        httpx2.AsyncClient(transport=httpx2.MockTransport(server), event_hooks=watch.event_hooks)
+    )
+    async with (
+        http,
+        streamable_http_client(url="https://example/mcp", http_client=http) as (read, write),
+        ClientSession(read, write, read_timeout_seconds=2.0) as session,
+    ):
+        yield session
+
+
+@pytest.mark.asyncio
+async def test_a_post_of_notifications_initialized_that_raised_fails_the_opening():
+    # The POST raised (a read timeout: the call timeout was shorter than the server took). It
+    # counted as answered: the session was handed out with the SDK's writer dead, and the call
+    # failed "ClosedResourceError: ... not sent; the call may have run".
+    async def times_out(request):
+        raise httpx2.ReadTimeout("timed out", request=request)
+
+    posted: list = []
+    watch = SessionWatch(2.0)
+    async with _watched_sdk_session(watch, _mock_mcp_server(posted, initialized=times_out)) as s:
+        with pytest.raises(
+            SessionOpenFailed, match="notifications/initialized failed: ReadTimeout"
+        ):
+            await watch.guard(s.initialize())
+    assert "tools/call" not in [method for method, _ in posted]
+    # Its read timeout outlasts the opening's wait for it (max(5 s, the call's 2 s)).
+    assert dict(posted)["notifications/initialized"] > 5.0
+
+
+@pytest.mark.asyncio
+async def test_a_notification_without_an_answer_is_ignored_and_the_session_goes_on():
+    # The SDK sends a notification inline: its POST's read timeout (the call's) held up a sibling
+    # call's cancel, and the ReadTimeout ended the SDK's writer for every call on the session.
+    async def times_out(request):
+        raise httpx2.ReadTimeout("timed out", request=request)
+
+    posted: list = []
+    watch = SessionWatch(2.0)
+    server = _mock_mcp_server(posted, notification=times_out)
+    async with _watched_sdk_session(watch, server) as session:
+        await watch.guard(session.initialize())
+        watch.attach(session)
+        await session.send_notification(
+            CancelledNotification(params=CancelledNotificationParams(requestId=99))
+        )
+        assert (await session.call_tool("bump", {})).content[0].text == "ran"
+    assert not watch.failed.done()
+    assert dict(posted)["notifications/cancelled"] == NOTIFICATION_TIMEOUT_SECONDS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 404])
+async def test_a_401_or_404_to_the_event_streams_get_ends_the_session(status):
+    # The SDK gave the stream up quietly, and the server's messages with it, for the rest of the
+    # session. Now the session ends as for a POST: the next call opens a new one.
+    opened = asyncio.Event()
+
+    async def refuse(request):
+        await opened.wait()  # answered once the session is open
+        return httpx2.Response(status)
+
+    watch = SessionWatch(2.0)
+    async with _watched_sdk_session(watch, _mock_mcp_server([], get=refuse)) as session:
+        await watch.guard(session.initialize())
+        watch.attach(session)
+        opened.set()
+        failure = await asyncio.wait_for(asyncio.shield(watch.failed), 5)
+    if status == 401:
+        assert failure.response.status_code == 401
+    else:
+        assert "no longer knows the session" in str(failure)
+
+
+_DIES_WHILE_OPENING_STDIO = """
+import os
+import sys
+
+if not os.path.exists(sys.argv[1]):
+    open(sys.argv[1], "w").close()
+    sys.stdin.readline()  # initialize, then the server dies before it answers
+    sys.exit(0)
+
+from mcp.server.mcpserver import MCPServer
+
+app = MCPServer("counter")
+
+
+@app.tool()
+def bump() -> int:
+    with open(sys.argv[1], "a") as runs:
+        print("bump", file=runs)
+    return 1
+
+
+app.run()
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deaths", [1, 2])
+async def test_a_stdio_server_that_dies_while_the_session_opens_fails_the_opening(tmp_path, deaths):
+    # The callers got the SDK's "Connection closed", the words of a reply lost during a call,
+    # and no new session: as over HTTP, it is a failed opening, sent once to a new session.
+    server = tmp_path / "dies.py"
+    server.write_text(textwrap.dedent(_DIES_WHILE_OPENING_STDIO))
+    flag = tmp_path / "flag"
+    if deaths == 2:  # every server dies while it opens
+        server.write_text("import sys\nsys.stdin.readline()\n")
+    client = MCPStdioClient(
+        command=sys.executable,
+        args=[str(server), str(flag)],
+        tool_call_timeout=timedelta(seconds=20),
+    )
+    tool = MCPTool(client, "counter")
+    try:
+        calls = [tool._call_tool("bump") for _ in range(3)]
+        if deaths == 1:
+            assert [_number(result) for result in await asyncio.gather(*calls)] == [1, 1, 1]
+            assert flag.read_text().split() == ["bump"] * 3
+        else:
+            for result in await asyncio.gather(*calls, return_exceptions=True):
+                assert isinstance(result, RuntimeError), result
+                assert "SessionOpenFailed" in str(result) and "not sent" in str(result)
+    finally:
+        await close_tool(tool)
+
+
+def test_close_tool_from_another_event_loop_waits_for_the_session_to_close():
+    # Its wait returned at once off the owner's loop, while the session still tore down.
+    import threading
+
+    client = _SlowTeardown()
+    tool = _tool(client)
+    owner_loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=owner_loop.run_forever)
+    thread.start()
+    try:
+        call = asyncio.run_coroutine_threadsafe(tool._call_tool("bump"), owner_loop)
+        assert call.result(5) == "bump:1"
+        started = time.monotonic()
+        asyncio.run(close_tool(tool))
+        assert time.monotonic() - started >= 0.4  # the teardown takes 0.5 s
+        assert client.open_now == 0
+    finally:
+        owner_loop.call_soon_threadsafe(owner_loop.stop)
+        thread.join(5)
+        owner_loop.close()
+
+
+def test_close_tool_does_not_wait_for_a_session_whose_loop_is_closed():
+    client = _SlowTeardown()
+    tool = _tool(client)
+    loop = asyncio.new_event_loop()
+    assert loop.run_until_complete(tool._call_tool("bump")) == "bump:1"
+    loop.close()  # without closing the session: its owner runs no more
+    started = time.monotonic()
+    asyncio.run(close_tool(tool))
+    assert time.monotonic() - started < 0.4
