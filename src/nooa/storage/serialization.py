@@ -719,7 +719,10 @@ def _deserialize_envelope(blob: dict[str, Any], allowlist: set[str], depth: int)
 
 
 def _is_class(obj: Any) -> bool:
-    return isinstance(obj, type)
+    # ``type(obj)``, not ``isinstance``: isinstance falls back to reading
+    # ``obj.__class__``, and an object hook there could run code (e.g. an import)
+    # before the kind check rejects the binding.
+    return issubclass(type(obj), type)
 
 
 # What each envelope kind may build. ``_deserialize`` only routes the kinds in
@@ -828,7 +831,11 @@ def _import_class(fqn: str) -> type:
             # module-level ``__getattr__``, a custom ``__getattribute__`` or a
             # descriptor could run code, e.g. import a submodule the snapshot named.
             for index, attr in enumerate(parts[i:]):
-                found = inspect.getattr_static(obj, attr, _MISSING)
+                found = (
+                    _class_attr_static(obj, attr)
+                    if index > 0 and issubclass(type(obj), type)
+                    else inspect.getattr_static(obj, attr, _MISSING)
+                )
                 if found is _MISSING and index == 0 and module_name == _CELLS_MODULE:
                     found = _cell_class(obj, attr)
                 obj = found
@@ -845,6 +852,23 @@ def _import_class(fqn: str) -> type:
 
 
 _CELLS_MODULE = "nooa.runtime.cells"
+
+_TYPE_DICT = type.__dict__["__dict__"]
+_TYPE_MRO = type.__dict__["__mro__"]
+
+
+def _class_attr_static(klass: type, name: str) -> Any:
+    """``name`` from ``klass``'s namespaces along its MRO, else ``_MISSING``.
+
+    Reads each class namespace through ``type``'s own descriptors, so a
+    metaclass ``__getattribute__`` (which ``inspect.getattr_static`` still
+    triggers when it reads ``__dict__``) never runs.
+    """
+    for base in _TYPE_MRO.__get__(klass):
+        namespace = _TYPE_DICT.__get__(base)
+        if name in namespace:
+            return namespace[name]
+    return _MISSING
 
 
 def _cell_class(cells_module: Any, name: str) -> Any:

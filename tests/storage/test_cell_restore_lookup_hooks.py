@@ -46,3 +46,51 @@ def test_cell_lookup_does_not_run_value_hooks(monkeypatch, kind):
         with pytest.raises(DeserializationError):
             _import_class("nooa.runtime.cells.Probe")
     assert calls == []
+
+
+def test_nested_class_lookup_does_not_run_metaclass_hooks(monkeypatch):
+    import sys
+    import types
+
+    calls = []
+
+    class Meta(type):
+        def __getattribute__(cls, name):
+            calls.append(name)
+            return type.__getattribute__(cls, name)
+
+    class Outer(metaclass=Meta):
+        class Inner:
+            pass
+
+    module = types.ModuleType("fake_nested_hooks")
+    module.Outer = Outer
+    monkeypatch.setitem(sys.modules, "fake_nested_hooks", module)
+    calls.clear()
+
+    assert _import_class("fake_nested_hooks.Outer.Inner") is type.__getattribute__(Outer, "Inner")
+    assert calls == []
+
+
+def test_kind_check_does_not_read_a_bindings_class_hook(monkeypatch):
+    import sys
+    import types
+
+    from nooa.storage.serialization import deserialize
+
+    calls = []
+
+    class Proxy:
+        @property
+        def __class__(self):
+            calls.append("__class__")
+            return type
+
+    module = types.ModuleType("fake_proxy_binding")
+    module.Model = Proxy()
+    monkeypatch.setitem(sys.modules, "fake_proxy_binding", module)
+    blob = {"__type__": "pydantic", "__class__": "fake_proxy_binding.Model", "data": {}}
+
+    with pytest.raises(DeserializationError, match="is not a Pydantic model"):
+        deserialize(blob, {"fake_proxy_binding.Model"})
+    assert calls == []

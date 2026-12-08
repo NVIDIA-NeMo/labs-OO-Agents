@@ -316,16 +316,16 @@ async def test_skills_are_configured_before_and_stale_context_dropped_after_a_re
 
     order: list[str] = []
     configure = factory.configure_session_skills
-    restore = SQLiteStorageManager.restore_latest_snapshot
+    restore = SQLiteStorageManager.restore_snapshot
     cleanup = atom_options.drop_stale_memory_context
 
     def spy_configure(agent, options):
         order.append("configure")
         return configure(agent, options)
 
-    def spy_restore(self, agent):
+    def spy_restore(self, snapshot_id, agent):
         order.append("restore")
-        return restore(self, agent)
+        return restore(self, snapshot_id, agent)
 
     def spy_cleanup(agent):
         order.append("cleanup")
@@ -339,10 +339,40 @@ async def test_skills_are_configured_before_and_stale_context_dropped_after_a_re
         await root.wait_for_checkpoint()
         await registry.close(session_id)
         monkeypatch.setattr(factory, "configure_session_skills", spy_configure)
-        monkeypatch.setattr(SQLiteStorageManager, "restore_latest_snapshot", spy_restore)
+        monkeypatch.setattr(SQLiteStorageManager, "restore_snapshot", spy_restore)
         monkeypatch.setattr(atom_options, "drop_stale_memory_context", spy_cleanup)
         await registry.load(session_id, llm=FakeLLMClient())
         assert order == ["configure", "restore", "cleanup"]
+    finally:
+        await registry.close_all()
+
+
+async def test_a_restore_that_skips_a_context_block_leaves_a_note(
+    workspace, sessions_dir, monkeypatch
+):
+    """A partial restore is reported: the skipped context block is named in the transcript."""
+    from nooa.storage.sqlite import SQLiteStorageManager
+
+    restore = SQLiteStorageManager.restore_snapshot
+
+    def partial_restore(self, snapshot_id, agent):
+        skipped = restore(self, snapshot_id, agent)
+        return {**skipped, "context:note": "DeserializationError: not restorable"}
+
+    registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
+    try:
+        root = await registry.create(_options(workspace, sessions_dir, llm=FakeLLMClient()))
+        session_id = root.id
+        root._checkpoint()
+        await root.wait_for_checkpoint()
+        await registry.close(session_id)
+        monkeypatch.setattr(SQLiteStorageManager, "restore_snapshot", partial_restore)
+        loaded = await registry.load(session_id, llm=FakeLLMClient())
+        expected = "context:note (DeserializationError: not restorable)"
+        notes = [e.error for e in loaded._agent.event_manager.filter(type="SnapshotRestoreFailed")]
+        assert any(expected in n for n in notes) or any(
+            expected in str(getattr(e, "content", "")) for e in loaded.transcript()
+        )
     finally:
         await registry.close_all()
 
