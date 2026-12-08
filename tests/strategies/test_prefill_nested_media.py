@@ -90,3 +90,32 @@ class _Record(BaseModel):
 def test_media_in_a_field_the_model_is_not_shown_are_not_shown_either():
     record = _Record(public=_image(), unprinted=_image(), excluded=_image(), private=_image())
     assert _nested_media_paths({"record": record}, "p") == ["p['record'].public"]
+
+
+def test_a_wide_container_is_not_walked_to_its_end():
+    class Counted(list):
+        """A list that counts how many of its items were handed out."""
+
+        taken = 0
+
+        def __iter__(self):
+            for item in super().__iter__():
+                type(self).taken += 1
+                yield item
+
+    wide = Counted([0] * 1_000_000)
+    assert _nested_media_paths({"items": wide}, "p") == []
+    assert Counted.taken <= 2001
+    # Keys the search does not follow count too.
+    skipped = {(index, index): 0 for index in range(1_000_000)}
+    seen = 0
+
+    class CountedDict(dict):
+        def items(self):
+            nonlocal seen
+            for pair in super().items():
+                seen += 1
+                yield pair
+
+    assert _nested_media_paths(CountedDict(skipped), "p") == []
+    assert seen <= 2001

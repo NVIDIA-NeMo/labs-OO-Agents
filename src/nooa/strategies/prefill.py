@@ -101,24 +101,34 @@ def _nested_media_paths(value: Any, name: str) -> list[str]:
     found: list[str] = []
     budget = [_NESTED_MEDIA_NODES]
 
-    def walk(item: Any, path: str, depth: int) -> None:
-        if len(found) >= _NESTED_MEDIA_COUNT or budget[0] <= 0:
-            return
+    def spent() -> bool:
+        """Count one entry looked at; say whether the search must stop."""
         budget[0] -= 1
+        return budget[0] < 0 or len(found) >= _NESTED_MEDIA_COUNT
+
+    def walk(item: Any, path: str, depth: int) -> None:
         if _is_media(item):
             found.append(path)
             return
         if depth >= _NESTED_MEDIA_DEPTH:
             return
+        # Every entry counts, also one that is skipped, and a loop ends when the budget does:
+        # a very wide container must not be walked to its end.
         if isinstance(item, dict):
             for key, child in item.items():
+                if spent():
+                    return
                 if isinstance(key, (str, int)) and not isinstance(key, bool):
                     walk(child, f"{path}[{key!r}]", depth + 1)
         elif isinstance(item, (list, tuple)):
             for index, child in enumerate(item):
+                if spent():
+                    return
                 walk(child, f"{path}[{index}]", depth + 1)
         elif isinstance(item, BaseModel):
             for name, field in type(item).model_fields.items():
+                if spent():
+                    return
                 if not field.repr or field.exclude or is_hidden_field(item, name):
                     continue
                 walk(getattr(item, name, None), f"{path}.{name}", depth + 1)
