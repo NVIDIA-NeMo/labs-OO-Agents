@@ -76,7 +76,7 @@ from nooa_atom.session.items import (
     UsageChangedUpdate,
     question_id,
 )
-from nooa_atom.session.media_items import media_marker, media_to_record
+from nooa_atom.session.media_items import media_from_record, media_marker, media_to_record
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.store import SessionHandle
 from nooa_atom.skills.reflection import Reflection
@@ -149,11 +149,15 @@ def item_to_json(item: Any) -> str:
 def as_data(item: Any) -> Any:
     """A copy of ``item`` that shares nothing with the sender: data only crosses sessions.
 
-    A pydantic model is rebuilt as the same class from its JSON dump;
-    anything else must be JSON data and is copied through JSON.
+    A pydantic model is rebuilt as the same class from its JSON dump, and a
+    ``nooa.media`` object as the same class from its record; anything else must
+    be JSON data and is copied through JSON.
     """
     if isinstance(item, BaseModel):
         return type(item).model_validate(item.model_dump(mode="json"))
+    if isinstance(item, Media):
+        # The same class, rebuilt from its record: the receiver gets a picture, not a dict of its data.
+        return media_from_record(type(item), json.loads(item_to_json(item)))
     return json.loads(item_to_json(item))
 
 
@@ -345,6 +349,8 @@ class Session:
         self._before_close = before_close
         self._loop_context_hooks: list[Callable[[], object]] = []
         self._pending_steers: list[tuple[str, str, str]] = []  # (item_id, text, source)
+        # A message sent with pictures: its last item's id -> the ids of the pictures before it.
+        self._message_parts: dict[str, tuple[str, ...]] = {}
         self._snapshot_digest: str | None = None
         self._checkpoint_task: asyncio.Task[None] | None = None
         self._unsubscribe_agent = agent.event_manager.on("*", self._on_agent_event)
@@ -691,6 +697,12 @@ class Session:
             return False
         self.handle.events.add(ItemWithdrawn(item_id=item_id))
         self._resolve(item_id, ItemWithdrawnError(f"Item {item_id!r} was withdrawn"))
+        # A message sent with pictures goes as a whole: no later turn may get a picture
+        # whose text was taken back.
+        for part in self._message_parts.pop(item_id, ()):
+            if self._remove_queued("user_messages", part):
+                self.handle.events.add(ItemWithdrawn(item_id=part))
+                self._resolve(part, ItemWithdrawnError(f"Item {part!r} was withdrawn"))
         return True
 
     def _remove_queued(self, channel_name: str, item_id: str) -> bool:
@@ -740,11 +752,16 @@ class Session:
         # Checked before anything is admitted, so a refused medium leaves no half-sent message.
         for medium in media or ():
             item_to_json(medium)
-        receipt: Receipt | None = None
-        for medium in media or ():
-            receipt = self.admit(medium, channel="user_messages", source=source)
-        if text or receipt is None:
-            receipt = self.admit(text, channel="user_messages", source=source)
+        receipts = [
+            self.admit(medium, channel="user_messages", source=source) for medium in media or ()
+        ]
+        if text or not receipts:
+            receipts.append(self.admit(text, channel="user_messages", source=source))
+        receipt = receipts[-1]
+        if len(receipts) > 1:
+            # The message is taken back as a whole: withdrawing the returned receipt also
+            # withdraws the pictures that came with it.
+            self._message_parts[receipt.item_id] = tuple(r.item_id for r in receipts[:-1])
         return receipt
 
     def outcome(self, item_id: str) -> Awaitable[Outcome]:
@@ -1172,6 +1189,8 @@ class Session:
             self._finished.popitem(last=False)
 
     def _resolve(self, item_id: str, outcome: Any) -> None:
+        if not isinstance(outcome, ItemWithdrawnError):
+            self._message_parts.pop(item_id, None)  # consumed: nothing left to take back with it
         self._record_finished(item_id, outcome)
         future = self._futures.pop(item_id, None)
         if future is None or future.done():

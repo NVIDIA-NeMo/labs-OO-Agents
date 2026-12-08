@@ -99,6 +99,7 @@ from nooa_atom.session.session import (
     Session,
     SessionClosedError,
     TurnFailedError,
+    item_to_json,
 )
 from nooa_atom.session.store import (
     InvalidSessionIdError,
@@ -750,6 +751,12 @@ class AtomACPAgent:
             if not await self._ask_trust(session, bridge):
                 await bridge.flush()
                 return PromptResponse(stop_reason="cancelled")
+            # Refused before anything is admitted, the title request included.
+            try:
+                for medium in media:
+                    item_to_json(medium)
+            except ValueError as exc:
+                raise RequestError.invalid_params({"reason": str(exc)}) from None
             if text.strip():
                 await self._request_title(session, text)
             # The pictures and the text go on user_messages as separate items, admitted together.

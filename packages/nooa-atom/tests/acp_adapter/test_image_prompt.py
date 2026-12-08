@@ -64,3 +64,37 @@ async def test_an_image_block_without_data_is_refused(make_adapter, workspace):
     with pytest.raises(RequestError):
         await adapter.prompt(session_id, [text_block("look"), broken])
     assert adapter.session(session_id).transcript() == []
+
+
+async def test_an_oversized_image_is_refused_before_the_title_request_is_admitted(
+    make_adapter, workspace
+):
+    from nooa_atom.session.media_items import MAX_MEDIA_BYTES
+
+    adapter = await make_adapter(ScriptedModels({None: []}))
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    payload = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"0" * (MAX_MEDIA_BYTES + 1)).decode()
+    big = ImageContentBlock(type="image", data=payload, mimeType="image/png")
+    with pytest.raises(RequestError):
+        await adapter.prompt(session_id, [text_block("look"), big])
+    session = adapter.session(session_id)
+    # Nothing was admitted on any channel: no title request, no picture, no text.
+    assert all(channel.qsize() == 0 for channel in session._agent.queue_manager.channels().values())
+
+
+async def test_stop_takes_back_a_queued_prompt_with_its_picture(make_adapter, workspace):
+    adapter = await make_adapter(ScriptedModels({None: []}))
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    session = adapter.session(session_id)
+    session.pause_dispatch()  # the prompt stays queued, as behind a running turn
+    pending = asyncio.ensure_future(
+        adapter.prompt(session_id, [text_block("What is this?"), _image_block()])
+    )
+    for _ in range(200):
+        if session._agent.queue_manager.get_channel("user_messages").qsize() == 2:
+            break
+        await asyncio.sleep(0.01)
+    await adapter.cancel(session_id)
+    response = await asyncio.wait_for(pending, TIMEOUT)
+    assert response.stop_reason == "cancelled"
+    assert session._agent.queue_manager.get_channel("user_messages").qsize() == 0

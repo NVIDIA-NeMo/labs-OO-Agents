@@ -127,3 +127,24 @@ async def test_a_picture_that_was_admitted_but_not_handled_is_there_after_a_relo
     )
     restored = load_typed(str(row["item_type"]), str(row["item_json"]))
     assert isinstance(restored, Image) and restored.data_url == _image().data_url
+
+
+async def test_taking_back_a_message_takes_back_its_pictures_too(make_session):
+    session, _ = make_session(start=False)
+    receipt = session.send_message("look at these", media=[_image(), _image()])
+    assert session._agent.queue_manager.get_channel("user_messages").qsize() == 3
+    assert session.withdraw(receipt) is True
+    # No later turn can get a picture whose text was taken back.
+    assert session._agent.queue_manager.get_channel("user_messages").qsize() == 0
+    withdrawn = SessionStore._read_rows(
+        session.handle.path, event_types=frozenset({"ItemWithdrawn"})
+    )
+    assert len(withdrawn) == 3
+
+
+def test_a_picture_copied_for_another_session_is_still_a_picture():
+    from nooa_atom.session.session import as_data
+
+    image = _image()
+    copy = as_data(image)
+    assert type(copy) is Image and copy is not image and copy.data_url == image.data_url

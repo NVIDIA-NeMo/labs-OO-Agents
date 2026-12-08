@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict
+from typing import Annotated
 
+from pydantic import BaseModel, ConfigDict, Field
+
+from nooa import hidden
 from nooa.media import Image
 from nooa.strategies.current_call import CurrentCall
 from nooa.strategies.prefill import InspectInputsPrefill, _nested_media_paths
@@ -63,3 +66,27 @@ def test_the_search_for_media_is_bounded():
         deep = {"k": deep}
     assert _nested_media_paths(deep, "p") == []
     assert _nested_media_paths({("a", "b"): _image(), 1: _image()}, "p") == ["p[1]"]
+
+
+def test_the_search_stops_after_a_fixed_number_of_values_when_there_is_no_medium():
+    import time
+
+    value = None
+    for _ in range(6):
+        value = {str(index): value for index in range(20)}  # 20**6 paths through shared dicts
+    started = time.monotonic()
+    assert _nested_media_paths(value, "p") == []
+    assert time.monotonic() - started < 1.0
+
+
+class _Record(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    public: Image
+    unprinted: Image = Field(repr=False)
+    excluded: Image = Field(exclude=True)
+    private: Annotated[Image, hidden]
+
+
+def test_media_in_a_field_the_model_is_not_shown_are_not_shown_either():
+    record = _Record(public=_image(), unprinted=_image(), excluded=_image(), private=_image())
+    assert _nested_media_paths({"record": record}, "p") == ["p['record'].public"]

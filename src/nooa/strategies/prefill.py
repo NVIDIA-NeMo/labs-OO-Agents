@@ -80,22 +80,31 @@ def _is_media(value: Any) -> bool:
 # Internal work caps for the search below, not limits on what a model reads.
 _NESTED_MEDIA_DEPTH = 6
 _NESTED_MEDIA_COUNT = 20
+_NESTED_MEDIA_NODES = 2000
 
 
 def _nested_media_paths(value: Any, name: str) -> list[str]:
     """Python expressions that reach the media inside ``value``, a parameter called ``name``.
 
     Looks into dicts with string or integer keys, lists, tuples and pydantic models, in order,
-    and stops at a fixed depth and count. A message that carries its attachments in a field
-    (``notification["user_messages"][0].media[0]``) is found this way.
+    and stops at a fixed depth, a fixed number of media and a fixed number of values looked at.
+    A picture sent with a message (``notification["user_messages"][0]``) is found this way.
+
+    A field that the model is not shown is not searched: one declared with ``repr=False`` or
+    ``exclude=True``, or hidden with ``nooa.hidden``. Printing the argument leaves such a
+    field out, and showing its media would give the model what the caller kept from it.
     """
     from pydantic import BaseModel
 
+    from nooa.agentdoc._visibility import is_hidden_field
+
     found: list[str] = []
+    budget = [_NESTED_MEDIA_NODES]
 
     def walk(item: Any, path: str, depth: int) -> None:
-        if len(found) >= _NESTED_MEDIA_COUNT:
+        if len(found) >= _NESTED_MEDIA_COUNT or budget[0] <= 0:
             return
+        budget[0] -= 1
         if _is_media(item):
             found.append(path)
             return
@@ -109,8 +118,10 @@ def _nested_media_paths(value: Any, name: str) -> list[str]:
             for index, child in enumerate(item):
                 walk(child, f"{path}[{index}]", depth + 1)
         elif isinstance(item, BaseModel):
-            for field in type(item).model_fields:
-                walk(getattr(item, field, None), f"{path}.{field}", depth + 1)
+            for name, field in type(item).model_fields.items():
+                if not field.repr or field.exclude or is_hidden_field(item, name):
+                    continue
+                walk(getattr(item, name, None), f"{path}.{name}", depth + 1)
 
     walk(value, name, 0)
     return found
