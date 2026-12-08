@@ -182,6 +182,9 @@ async def _initialize_or_open_failed(session: ClientSession) -> None:
 class SessionOpenRefused(httpx2.HTTPStatusError):
     """The server refused the opening of a session (not with a 401): no call was sent on it.
 
+    A failed call reports it as "the MCP session could not open (HTTP <status>: <body>); the
+    call was not sent" (``nooa.mcp.tool``).
+
     Not resent: the server answered, and would most likely refuse a new opening the same way.
     """
 
@@ -203,8 +206,7 @@ class SessionWatch:
     """Watches the HTTP traffic of one streamable-HTTP session for what the SDK drops or hides.
 
     ``watch(client)`` makes the session's ``httpx2.AsyncClient`` show the watch each final
-    answer (after any ``httpx2.Auth`` flow), and its ``event_hooks`` set the timeouts of each
-    request. ``attach`` puts on the SDK session what ``MCPTool`` reads: ``nooa_failed``, a future
+    answer (after any ``httpx2.Auth`` flow), and sets the timeouts of each request. ``attach`` puts on the SDK session what ``MCPTool`` reads: ``nooa_failed``, a future
     whose result is the error that ended the session. It is set when the server answers a POST
     of an open session with:
 
@@ -328,16 +330,12 @@ class SessionWatch:
             "the call was not sent"
         ) from failure
 
-    @property
-    def event_hooks(self) -> dict[str, list[Callable[..., Any]]]:
-        return {"request": [self._request]}
-
     def watch(self, client: httpx2.AsyncClient) -> httpx2.AsyncClient:
         """Show the watch each final answer ``client`` gets (the SDK sends through ``send``)."""
         send = client.send
 
         async def watched(request: httpx2.Request, **kwargs: Any) -> httpx2.Response:
-            sent = _sent(request) if request.method == "POST" else _Sent()
+            sent = self._set_timeouts(request)
             initialized = sent.method == "notifications/initialized"
             self._initialized_sent = self._initialized_sent or initialized
             try:
@@ -372,39 +370,36 @@ class SessionWatch:
         session.nooa_failed = self.failed
         self._open = True
 
-    async def _request(self, request: httpx2.Request) -> None:
+    def _set_timeouts(self, request: httpx2.Request) -> _Sent:
+        """Set the timeouts of ``request`` before it is sent; return what a POST carries."""
+        sent = _sent(request) if request.method == "POST" else _Sent()
+        read: float | None
         if request.method == "DELETE":
             request.extensions["timeout"] = httpx2.Timeout(TERMINATE_TIMEOUT_SECONDS).as_dict()
-        elif request.method == "GET" and "text/event-stream" in request.headers.get("accept", ""):
+            return sent
+        if request.method == "GET" and "text/event-stream" in request.headers.get("accept", ""):
             # The server-to-client stream may stay silent for as long as the session is idle;
             # the SDK gives it up after two read timeouts, and with it the server's messages.
-            timeout = dict(request.extensions.get("timeout") or {})
-            timeout["read"] = None
-            request.extensions["timeout"] = timeout
-        elif request.method == "POST":
-            sent = _sent(request)
-            if sent.method == "notifications/initialized":
-                # Longer than ``guard`` waits for it, so that the guard decides.
-                read: float | None = self._initialized_seconds + 1.0
-            elif sent.is_notification:
-                read = NOTIFICATION_TIMEOUT_SECONDS
-            elif sent.is_request and self._post_read is not None:
-                read = self._post_read
-            else:
-                return
-            timeout = dict(request.extensions.get("timeout") or {})
-            timeout["read"] = read
-            request.extensions["timeout"] = timeout
+            read = None
+        elif sent.method == "notifications/initialized":
+            # Longer than ``guard`` waits for it, so that the guard decides.
+            read = self._initialized_seconds + 1.0
+        elif sent.is_notification:
+            read = NOTIFICATION_TIMEOUT_SECONDS
+        elif sent.is_request and self._post_read is not None:
+            read = self._post_read
+        else:
+            return sent
+        request.extensions["timeout"] = {**(request.extensions.get("timeout") or {}), "read": read}
+        return sent
 
-    async def _response(
-        self, response: httpx2.Response, sent: _Sent | None = None
-    ) -> httpx2.Response:
-        """See the answer to a POST (carrying ``sent``); returns the response the SDK gets."""
+    async def _response(self, response: httpx2.Response, sent: _Sent) -> httpx2.Response:
+        """See the answer to a POST (carrying ``sent``) or to the event stream's GET; returns the
+        response the SDK gets."""
         request = response.request
         stream = request.method == "GET"  # the event stream: server-to-client messages
         if request.method != "POST" and not stream:
             return response
-        sent = sent or _sent(request)
         if response.is_success:
             session_id = response.headers.get(MCP_SESSION_ID)
             if session_id:
@@ -469,13 +464,7 @@ class SessionWatch:
             return response  # the server's JSON-RPC error, which the SDK passes on
         if not self._open:
             # The opening was refused: no call was sent on this session.
-            self._refused = SessionOpenRefused(
-                f"the MCP session could not open: the server answered with HTTP "
-                f"{response.status_code} {response.reason_phrase} from {request.url}; "
-                "the call was not sent",
-                request=request,
-                response=response,
-            )
+            self._refused = SessionOpenRefused(str(refused), request=request, response=response)
             return response
         # This request's answer alone; the session and the calls in flight on it go on.
         await response.aclose()
@@ -505,7 +494,6 @@ async def open_watched_session(
             headers=headers or None,
             timeout=httpx2.Timeout(seconds, connect=CONNECT_TIMEOUT_SECONDS),
             auth=auth,
-            event_hooks=watch.event_hooks,
         )
     )
     async with (

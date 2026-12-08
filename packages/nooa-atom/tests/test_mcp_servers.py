@@ -952,7 +952,7 @@ async def test_a_listing_that_breaks_off_after_a_call_fails_it_at_once_and_is_no
         await servers.aclose()
 
 
-async def test_a_cancelled_call_that_later_fails_the_transport_makes_the_next_say_may_have_run(
+async def test_a_cancelled_call_that_later_fails_the_transport_does_not_run_the_next_twice(
     servers, fragile_server
 ):
     servers.register("remote", url=fragile_server["url"])
@@ -968,8 +968,13 @@ async def test_a_cancelled_call_that_later_fails_the_transport_makes_the_next_sa
             await asyncio.sleep(0.05)
         cancelled.cancel()
         await asyncio.gather(cancelled, return_exceptions=True)
-        with pytest.raises(RuntimeError, match="may have run"):
-            await remote.slow(seconds=5)
+        # The next call either went out before the transport failed (it may have run), or its
+        # write found the stream closed and it went, once, to a new session.
+        try:
+            assert await remote.slow(seconds=5) == "done"
+        except RuntimeError as exc:
+            assert "may have run" in str(exc)
+        assert fragile_server["runs"]().count("slow") == 1
     finally:
         await servers.aclose()
 

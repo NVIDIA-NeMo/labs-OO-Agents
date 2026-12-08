@@ -53,9 +53,10 @@ from nooa.mcp.client import (
     SessionOpenFailed,
     SessionOpenRefused,
     SessionWatch,
+    _sent,
     post_read_timeout,
 )
-from nooa.mcp.tool import MCPTool, _describe_exception, _session_failed
+from nooa.mcp.tool import MCPTool, _classify, _describe_exception, _Failure
 
 # --- a fake client with the SDK's failure behaviour ---------------------------------------------
 
@@ -66,12 +67,23 @@ class _Session:
         self.closed = False
         self.calls = 0
 
+    async def send_request(self, write_failure=None):
+        # What the SDK's send_request raises when the write of the request fails: "Connection
+        # closed", with the stream's error as its context.
+        if write_failure is not None:
+            try:
+                raise write_failure
+            except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                raise MCPError(CONNECTION_CLOSED, "Connection closed")  # noqa: B904
+
     async def call_tool(self, name, args):
         if self.closed:
-            raise anyio.ClosedResourceError  # what the SDK's write stream does once closed
+            await self.send_request(anyio.ClosedResourceError())  # a closed stream: not written
         self.calls += 1
         number = self.calls
         step = self.client.script.pop(0) if self.client.script else None
+        if isinstance(step, anyio.BrokenResourceError):
+            await self.send_request(step)  # the stream's other end is gone
         if isinstance(step, BaseException):
             raise step
         if isinstance(step, tuple):  # (gate, error): fail once the gate opens
@@ -177,6 +189,11 @@ def _http_401() -> httpx2.HTTPStatusError:
     return httpx2.HTTPStatusError(
         "401", request=request, response=httpx2.Response(401, request=request)
     )
+
+
+async def _seen(watch: SessionWatch, response: httpx2.Response) -> httpx2.Response:
+    """What ``watch`` makes of ``response``, as its client's ``send`` shows it the answer."""
+    return await watch._response(response, _sent(response.request))
 
 
 @pytest.mark.asyncio
@@ -463,9 +480,9 @@ async def test_a_write_that_breaks_after_the_call_was_sent_is_not_sent_again():
     assert (client.runs, client.opened) == (1, 1)  # it ran once and was not sent again
     # A write of the call's own request that finds the stream closed proves it unsent.
     client.closed_at = {"tools/call"}
-    with pytest.raises(RuntimeError, match="may have run"):
-        await tool._call_tool("bump")  # sent again once, to a new session, which refuses too
-    assert (client.runs, client.opened) == (1, 3)
+    with pytest.raises(RuntimeError, match="failed 4 times before .*; the call was not sent"):
+        await tool._call_tool("bump")  # each new session refuses it too, up to the opening cap
+    assert (client.runs, client.opened) == (1, 5)
     client.closed_at = set()
     assert await tool._call_tool("bump") == "bump:ok"
     await close_tool(tool)
@@ -1682,7 +1699,7 @@ async def test_the_watch_reports_a_404_to_a_post_of_an_open_session(opened):
         watch = SessionWatch()
         if opened:
             watch.attach(type("Session", (), {})())
-        await watch._response(_response(method, status, body))
+        await _seen(watch, _response(method, status, body))
         assert watch.failed.done() is ends, (method, status, body)
     assert "no longer knows the session" in str(watch.failed.result())
 
@@ -1702,7 +1719,7 @@ async def test_any_http_error_to_a_reply_ends_the_session(opened, status, kind):
     watch = SessionWatch()
     if opened:
         watch.attach(type("Session", (), {})())
-    await watch._response(_response("POST", status, body))
+    await _seen(watch, _response("POST", status, body))
     failure = watch.failed.result()
     if status == 401:
         assert isinstance(failure, httpx2.HTTPStatusError)
@@ -1735,7 +1752,7 @@ async def test_another_http_error_to_a_notification_keeps_the_session(opened, st
     if opened:
         watch.attach(type("Session", (), {})())
     answer = _response("POST", status, body)
-    assert await watch._response(answer) is answer
+    assert await _seen(watch, answer) is answer
     assert not watch.failed.done()
 
 
@@ -1747,7 +1764,7 @@ async def test_a_401_or_404_to_a_notification_still_ends_the_session(opened, sta
     watch = SessionWatch()
     if opened:
         watch.attach(type("Session", (), {})())
-    await watch._response(_response("POST", status, body))
+    await _seen(watch, _response("POST", status, body))
     failure = watch.failed.result()
     if status == 401:
         assert failure.response.status_code == 401
@@ -1797,7 +1814,6 @@ async def test_the_opening_lasts_until_the_answer_to_notifications_initialized(s
     http = watch.watch(
         httpx2.AsyncClient(
             transport=httpx2.MockTransport(_server_answering_initialized_with(status, posted)),
-            event_hooks=watch.event_hooks,
         )
     )
     async with (
@@ -1825,7 +1841,7 @@ async def test_an_opening_refused_with_an_http_error_says_the_call_was_not_sent(
     watch = SessionWatch()
     initialize = b'{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}'
     request = httpx2.Request("POST", "https://example/mcp", content=initialize)
-    await watch._response(httpx2.Response(503, request=request, text="upstream down"))
+    await _seen(watch, httpx2.Response(503, request=request, text="upstream down"))
     with pytest.raises(SessionOpenRefused) as raised:
         await watch.guard(refused())
     assert raised.value.response.status_code == 503
@@ -1833,7 +1849,6 @@ async def test_an_opening_refused_with_an_http_error_says_the_call_was_not_sent(
         "the MCP session could not open (HTTP 503 Service Unavailable: upstream down); "
         "the call was not sent"
     )
-    assert "could not open" in str(raised.value) and "not sent" in str(raised.value)
 
 
 @pytest.mark.asyncio
@@ -1873,9 +1888,7 @@ async def test_a_lost_reply_to_the_servers_ping_fails_the_call_at_once_through_t
         return httpx2.Response(200, json=reply, headers=headers)
 
     watch = SessionWatch(20.0)
-    http = watch.watch(
-        httpx2.AsyncClient(transport=httpx2.MockTransport(server), event_hooks=watch.event_hooks)
-    )
+    http = watch.watch(httpx2.AsyncClient(transport=httpx2.MockTransport(server)))
     try:
         async with (
             http,
@@ -1904,13 +1917,13 @@ async def test_the_watch_reports_an_http_error_as_the_http_error_it_is():
         raise MCPError(INTERNAL_ERROR, "Server returned an error response")
 
     watch = SessionWatch()
-    await watch._response(_response("POST", 401, _CALL))
+    await _seen(watch, _response("POST", 401, _CALL))
     assert not watch.failed.done()
     with pytest.raises(httpx2.HTTPStatusError) as raised:
         await watch.guard(refused())
     assert raised.value.response.status_code == 401
     watch.attach(type("Session", (), {})())
-    await watch._response(_response("POST", 401, _CALL))
+    await _seen(watch, _response("POST", 401, _CALL))
     assert watch.failed.result().response.status_code == 401
     # A JSON body may be the server's JSON-RPC error, which the SDK passes on.
     watch = SessionWatch()
@@ -1918,7 +1931,7 @@ async def test_the_watch_reports_an_http_error_as_the_http_error_it_is():
     request = httpx2.Request("POST", "https://example/mcp", content=_CALL)
     error = {"jsonrpc": "2.0", "id": 7, "error": {"code": -32602, "message": "bad argument"}}
     answer = httpx2.Response(400, request=request, json=error)
-    assert await watch._response(answer) is answer
+    assert await _seen(watch, answer) is answer
     assert not watch.failed.done()
 
 
@@ -1935,7 +1948,7 @@ async def test_a_401_is_a_401_whatever_its_body(opened):
     watch = SessionWatch()
     if opened:
         watch.attach(type("Session", (), {})())
-    await watch._response(httpx2.Response(401, request=request, json=error))
+    await _seen(watch, httpx2.Response(401, request=request, json=error))
     if opened:
         assert watch.failed.result().response.status_code == 401
     else:
@@ -1965,7 +1978,7 @@ async def test_a_404_with_a_method_not_found_answer_is_that_requests_answer_alon
         watch = SessionWatch()
         watch.attach(type("Session", (), {})())
         answer = httpx2.Response(404, request=request, json=body)
-        assert await watch._response(answer) is answer
+        assert await _seen(watch, answer) is answer
         assert watch.failed.done() is ends, body
 
 
@@ -1979,7 +1992,7 @@ async def test_another_http_error_answers_that_request_alone(status):
     watch = SessionWatch()
     watch.attach(type("Session", (), {})())
     request = httpx2.Request("POST", "https://example/mcp", content=_CALL)
-    answer = await watch._response(httpx2.Response(status, request=request, text="slow down"))
+    answer = await _seen(watch, httpx2.Response(status, request=request, text="slow down"))
     assert not watch.failed.done()
     error = (await answer.aread()) and answer.json()["error"]
     assert answer.json()["id"] == 7 and answer.headers["content-type"] == "application/json"
@@ -2019,7 +2032,7 @@ async def test_an_error_body_the_sdk_rejects_gets_the_substitute_answer(body):
     watch.attach(type("Session", (), {})())
     request = httpx2.Request("POST", "https://example/mcp", content=_CALL)
     answer = httpx2.Response(503, request=request, json=body)
-    given = await watch._response(answer)
+    given = await _seen(watch, answer)
     sdk_accepts = isinstance(_sdk_parse(json.dumps(body).encode()), JSONRPCError)
     assert not watch.failed.done()
     if sdk_accepts:
@@ -2053,7 +2066,7 @@ async def test_a_404_method_not_found_body_the_sdk_rejects_ends_the_session():
     ]:
         watch = SessionWatch()
         watch.attach(type("Session", (), {})())
-        await watch._response(httpx2.Response(404, request=request, json=body))
+        await _seen(watch, httpx2.Response(404, request=request, json=body))
         assert watch.failed.done() is ends, body
 
 
@@ -2087,9 +2100,7 @@ async def test_a_refused_request_fails_its_call_alone_through_the_sdk():
         return httpx2.Response(200, json=reply, headers=headers)
 
     watch = SessionWatch(5.0)
-    http = watch.watch(
-        httpx2.AsyncClient(transport=httpx2.MockTransport(server), event_hooks=watch.event_hooks)
-    )
+    http = watch.watch(httpx2.AsyncClient(transport=httpx2.MockTransport(server)))
     async with (
         http,
         streamable_http_client(url="https://example/mcp", http_client=http) as (read, write),
@@ -2101,7 +2112,7 @@ async def test_a_refused_request_fails_its_call_alone_through_the_sdk():
         await asyncio.sleep(0.1)
         with pytest.raises(MCPError, match="refused the request with HTTP 429") as raised:
             await session.call_tool("busy", {})
-        assert not _session_failed(raised.value)
+        assert _classify(raised.value) is _Failure.HEALTHY
         release.set()
         assert (await asyncio.wait_for(slow, 5)).content[0].text == "slow"
         assert not watch.failed.done()
@@ -2137,7 +2148,7 @@ async def test_the_watch_gives_the_close_a_short_timeout():
     delete = httpx2.Request("DELETE", "https://example/mcp")
     post = httpx2.Request("POST", "https://example/mcp", extensions={"timeout": {"read": 60}})
     for request in (delete, post):
-        await watch._request(request)
+        watch._set_timeouts(request)
     assert delete.extensions["timeout"]["read"] <= 5
     assert post.extensions["timeout"] == {"read": 60}
 
@@ -2209,7 +2220,7 @@ async def test_a_call_whose_every_session_failed_before_it_was_sent_says_it_was_
 @pytest.mark.asyncio
 async def test_a_session_that_fails_before_the_calls_request_leaves_does_not_send_it():
     # The failure arrives after the call took the session, before its request was sent.
-    from nooa.mcp.tool import _count_requests
+    from nooa.mcp.tool import _patch_send
 
     class _Sending(_Session):
         async def send_request(self, *args, **kwargs):
@@ -2230,7 +2241,7 @@ async def test_a_session_that_fails_before_the_calls_request_leaves_does_not_sen
         @asynccontextmanager
         async def connect_to_server(self):
             async with super().connect_to_server() as session:
-                _count_requests(session)  # as _HeldSession does
+                _patch_send(session)  # as _HeldSession does
                 yield session
 
     client = _Counted()
@@ -2281,7 +2292,7 @@ async def test_the_watch_waits_longer_for_a_requests_reply_than_the_call_does():
     )
     notice.extensions["timeout"] = {"read": 5.0}
     for request in (post, notice):
-        await watch._request(request)
+        watch._set_timeouts(request)
     assert post.extensions["timeout"]["read"] == post_read_timeout(5.0) > 2 * 5.0
     assert notice.extensions["timeout"] == {"read": NOTIFICATION_TIMEOUT_SECONDS}
 
@@ -2503,9 +2514,7 @@ def _mock_mcp_server(posted: list[str], *, initialized=None, notification=None, 
 
 @asynccontextmanager
 async def _watched_sdk_session(watch: SessionWatch, server):
-    http = watch.watch(
-        httpx2.AsyncClient(transport=httpx2.MockTransport(server), event_hooks=watch.event_hooks)
-    )
+    http = watch.watch(httpx2.AsyncClient(transport=httpx2.MockTransport(server)))
     async with (
         http,
         streamable_http_client(url="https://example/mcp", http_client=http) as (read, write),

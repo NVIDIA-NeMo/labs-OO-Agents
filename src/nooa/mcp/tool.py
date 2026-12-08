@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Agent-facing MCP per-server tool base and factory.
 
-Dynamic per-server tool classes inherit from MCPTool. Each instance manages
-its own MCP connection (1-1 mapping between tool and client).
+Dynamic per-server tool classes inherit from MCPTool. Each instance keeps its own sessions with
+its server, opened through its client (a token refresh replaces the client; copies share it).
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import copy
+import enum
 import json
 import logging
 import re
@@ -708,13 +709,12 @@ def _close_seconds() -> float:
     waits, sends SIGKILL and reaps it, each step bounded by a constant of ``mcp.client.stdio``.
     A cancel before the end would stop that escalation and leave the server running.
     """
-    steps = {
-        "_WRITER_FLUSH_TIMEOUT": 0.5,
-        "PROCESS_TERMINATION_TIMEOUT": 2.0,
-        "FORCE_KILL_TIMEOUT": 2.0,
-        "_KILL_REAP_TIMEOUT": 2.0,
-    }
-    worst = sum(float(getattr(sdk_stdio, name, default)) for name, default in steps.items())
+    worst = (
+        sdk_stdio._WRITER_FLUSH_TIMEOUT
+        + sdk_stdio.PROCESS_TERMINATION_TIMEOUT
+        + sdk_stdio.FORCE_KILL_TIMEOUT
+        + sdk_stdio._KILL_REAP_TIMEOUT
+    )
     return max(_CLOSE_SECONDS, worst + 1.0)
 
 
@@ -724,56 +724,63 @@ _MAX_OPENINGS_REPLACED = 3
 
 
 @dataclass
-class _RequestCount:
-    """The requests one tool call sent on its session (see ``_count_requests``)."""
+class _Call:
+    """One tool call on a kept session: whether its own request has gone to the session yet."""
 
-    requests: int = 0
-
-
-# The count of the tool call whose task is running, if any.
-_CALL_REQUESTS: contextvars.ContextVar[_RequestCount | None] = contextvars.ContextVar(
-    "nooa_mcp_call_requests", default=None
-)
+    sent: bool = False
 
 
-def _count_requests(session: Any) -> None:
-    """Count each request a tool call starts on ``session`` (``_CALL_REQUESTS``).
+# The tool call whose task is running, if any (``_patch_send``).
+_CALL: contextvars.ContextVar[_Call | None] = contextvars.ContextVar("nooa_mcp_call", default=None)
 
-    The SDK's ``call_tool`` sends the call, then may send ``tools/list`` to validate the result.
-    A write that finds the stream closed proves the call unsent only if it was the call's own.
+
+class _NotSent(ConnectionError):
+    """A call's own request did not leave: the call was not sent (``_patch_send``)."""
+
+    def __init__(self, failure: BaseException) -> None:
+        super().__init__(
+            f"the MCP session ended before the call was sent: {type(failure).__name__}: {failure}"
+        )
+        self.failure = failure
+
+
+def _patch_send(session: Any) -> None:
+    """Make ``session`` raise ``_NotSent`` when a call's own request provably did not leave.
+
+    That is so when the session's client reported it ended (``SessionWatch``), when the SDK's
+    session refuses requests because its connection is gone (its dispatcher closed, for example a
+    stdio server that died while idle), and when the write of the request found the stream closed
+    (the SDK says "Connection closed" then, the words of a reply lost later: only the stream's
+    error tells them apart). Only the call's first request counts: the SDK's ``call_tool`` may
+    list the tools after the reply (to validate the result), and that comes after the call ran.
     """
     send = getattr(session, "send_request", None)
     if not callable(send):
         return
 
-    async def counted(*args: Any, **kwargs: Any) -> Any:
-        count = _CALL_REQUESTS.get()
-        if count is not None:
-            count.requests += 1
-            failure = _failed_with(session)
-            if count.requests == 1 and failure is not None:
-                # The client saw the session end before the call's own request left: not sent.
-                raise _FailedBeforeSend(failure)
-        # The SDK reports a request it did not send as "Connection closed", the same error as a
-        # connection that closed while the reply was awaited. Tell them apart here: a request the
-        # session refuses because its connection is gone (the dispatcher closed, for example a
-        # stdio server that died while idle) or whose write found the stream closed was not sent.
-        dispatcher = getattr(session, "_dispatcher", None)
-        if getattr(dispatcher, "_closed", False) is True:
-            raise anyio.ClosedResourceError("the MCP session's connection is closed: not sent")
+    async def first_request_or_not_sent(*args: Any, **kwargs: Any) -> Any:
+        call = _CALL.get()
+        if call is None or call.sent:
+            return await send(*args, **kwargs)
+        call.sent = True
+        failure = _failed_with(session)
+        if failure is not None:
+            raise _NotSent(failure)
+        if getattr(getattr(session, "_dispatcher", None), "_closed", False) is True:
+            raise _NotSent(anyio.ClosedResourceError("the MCP session's connection is closed"))
         try:
             return await send(*args, **kwargs)
-        except MCPError as exc:
-            unsent = exc.__context__
-            if _connection_closed(exc) and isinstance(
-                unsent, anyio.ClosedResourceError | anyio.BrokenResourceError
+        except (MCPError, anyio.ClosedResourceError, anyio.BrokenResourceError) as exc:
+            write = exc.__context__ if isinstance(exc, MCPError) else exc
+            if isinstance(write, anyio.ClosedResourceError | anyio.BrokenResourceError) and (
+                write is exc or _sdk_error(exc) == (CONNECTION_CLOSED, "Connection closed")
             ):
-                raise unsent from exc
+                raise _NotSent(write) from exc
             raise
 
     try:
-        session.send_request = counted
-    except (AttributeError, TypeError):  # a session that takes no attributes: counts stay 0
+        session.send_request = first_request_or_not_sent
+    except (AttributeError, TypeError):  # a session that takes no attributes: nothing is told
         pass
 
 
@@ -790,16 +797,6 @@ def _failed_with(session: Any) -> BaseException | None:
         return None
     result = failed.result()
     return result if isinstance(result, BaseException) else None
-
-
-class _FailedBeforeSend(ConnectionError):
-    """The session's client saw it end before a call's request was sent: the call was not sent."""
-
-    def __init__(self, failure: BaseException) -> None:
-        super().__init__(
-            f"the MCP session ended before the call was sent: {type(failure).__name__}: {failure}"
-        )
-        self.failure = failure
 
 
 class _OpeningReplaced(SessionOpenFailed):
@@ -863,7 +860,7 @@ class _HeldSession:
         asked = False
         try:
             async with self.client.connect_to_server() as session:
-                _count_requests(session)
+                _patch_send(session)
                 self.ready.set_result(session)
                 failure = await self._stopped_or_failed(session)
                 if failure is not None:
@@ -923,7 +920,9 @@ class _HeldSession:
         reopen, error = self.reopen, self.open_error
         if reopen is None or error is None or not reopen.done() or reopen.cancelled():
             return None
-        if reopen.exception() is not None or reopen.result() or not _unauthorized(error):
+        if reopen.exception() is not None or reopen.result():
+            return None
+        if _classify(error) is not _Failure.UNAUTHORIZED:
             return None
         return error
 
@@ -1101,95 +1100,64 @@ def _sdk_error(exc: BaseException) -> tuple[int | None, str] | None:
     return exc.error.code, str(exc.error.message)
 
 
-def _timed_out(exc: BaseException) -> bool:
-    """Whether the client gave up waiting for the reply (REQUEST_TIMEOUT with a client's message)."""
-    return any(
-        (found := _sdk_error(leaf)) is not None
-        and found[0] == REQUEST_TIMEOUT
-        and _TIMEOUT_MESSAGES.fullmatch(found[1]) is not None
-        for leaf in _flatten_exceptions(exc)
-    )
+class _Failure(enum.Enum):
+    """What a failed opening or call says about its session and the call (``_classify``)."""
+
+    HEALTHY = "an error around a healthy session, such as the server's answer to the request"
+    NOT_SENT = "the call's own request did not leave (``_NotSent``)"
+    OPEN_FAILED = "the session failed while it opened (``SessionOpenFailed``): nothing was sent"
+    UNAUTHORIZED = "the server refused a request with HTTP 401"
+    # The session ended under the call: its owner reports why once it has left it.
+    ENDED = "the session's connection closed under the call; the call may have run"
+    MAY_HAVE_RUN = "the session cannot serve another call, and the call may have run"
 
 
-def _connection_closed(exc: BaseException) -> bool:
-    """Whether the SDK failed the call because the session's connection closed under it."""
-    return any(
-        _sdk_error(leaf) == (CONNECTION_CLOSED, "Connection closed")
-        for leaf in _flatten_exceptions(exc)
-    )
-
-
-def _reply_lost(exc: BaseException) -> bool:
-    """Whether the SDK failed the call because its reply was lost (``_SDK_REPLY_LOST``)."""
-    for leaf in _flatten_exceptions(exc):
-        found = _sdk_error(leaf)
-        if found is not None and any(
-            found[0] == code and pattern.fullmatch(found[1]) is not None
-            for code, pattern in _SDK_REPLY_LOST
-        ):
-            return True
-    return False
-
-
-def _session_unknown(exc: BaseException) -> bool:
-    """Whether the session is unknown to a streamable-HTTP server (the SDK's report of an HTTP 404).
-
-    A server could send the same code and words as its own answer; the session is gone either way.
-    """
-    return any(_sdk_error(leaf) == _SDK_SESSION_UNKNOWN for leaf in _flatten_exceptions(exc))
-
-
-def _session_failed(exc: BaseException) -> bool:
-    """Whether ``exc`` means the session cannot serve another call.
+def _classify(exc: BaseException) -> _Failure:
+    """What ``exc`` (from opening a session or from a call on it) says; the first that holds.
 
     The MCP SDK raises ``MCPError`` both for the server's answer to one request, which leaves
     the session usable, and for a read timeout, a closed connection and an HTTP session the
-    server no longer knows, which do not. Transport errors never leave it usable. Everything
-    else, such as an argument the client could not serialize or a result that failed
-    validation, happened around a healthy session.
+    server no longer knows, which do not: only its code and its whole fixed message tell them
+    apart. Transport errors never leave a session usable. Anything else, such as an argument the
+    client could not serialize or a result that failed validation, happened around a healthy
+    session.
     """
-    if _timed_out(exc) or _session_unknown(exc) or _reply_lost(exc):
-        return True
-    for leaf in _flatten_exceptions(exc):
-        if isinstance(
-            leaf,
-            anyio.ClosedResourceError
-            | anyio.BrokenResourceError
-            | anyio.EndOfStream
-            | ConnectionError
-            | httpx2.TransportError
-            | httpx2.HTTPStatusError,
-        ):
-            return True
-    return False
+    leaves = _flatten_exceptions(exc)
+    for kind, holds in (
+        (_Failure.NOT_SENT, lambda leaf: isinstance(leaf, _NotSent)),
+        (_Failure.OPEN_FAILED, lambda leaf: isinstance(leaf, SessionOpenFailed)),
+        (
+            _Failure.UNAUTHORIZED,
+            lambda leaf: (
+                isinstance(leaf, httpx2.HTTPStatusError) and leaf.response.status_code == 401
+            ),
+        ),
+        (_Failure.ENDED, lambda leaf: _sdk_error(leaf) == (CONNECTION_CLOSED, "Connection closed")),
+        (_Failure.MAY_HAVE_RUN, _session_ended),
+    ):
+        if any(holds(leaf) for leaf in leaves):
+            return kind
+    return _Failure.HEALTHY
 
 
-def _open_failed(exc: BaseException) -> bool:
-    """Whether the session failed while it opened (``SessionOpenFailed``), before any call was sent."""
-    return any(isinstance(leaf, SessionOpenFailed) for leaf in _flatten_exceptions(exc))
-
-
-def _failed_before_send(exc: BaseException) -> _FailedBeforeSend | None:
-    """The ``_FailedBeforeSend`` in ``exc``: the session ended before the call's request left."""
-    for leaf in _flatten_exceptions(exc):
-        if isinstance(leaf, _FailedBeforeSend):
-            return leaf
-    return None
-
-
-def _write_failed(exc: BaseException) -> bool:
-    """Whether the request was not sent at all: a write to a closed stream fails before it."""
-    return any(
-        isinstance(leaf, anyio.ClosedResourceError | anyio.BrokenResourceError)
-        for leaf in _flatten_exceptions(exc)
-    )
-
-
-def _unauthorized(exc: BaseException) -> bool:
-    """Whether the server refused a request with HTTP 401."""
-    return any(
-        isinstance(leaf, httpx2.HTTPStatusError) and leaf.response.status_code == 401
-        for leaf in _flatten_exceptions(exc)
+def _session_ended(leaf: BaseException) -> bool:
+    """Whether one error means the session cannot serve another call (see ``_classify``)."""
+    found = _sdk_error(leaf)
+    if found is not None:
+        code, message = found
+        return (
+            (code == REQUEST_TIMEOUT and _TIMEOUT_MESSAGES.fullmatch(message) is not None)
+            or found == _SDK_SESSION_UNKNOWN
+            or any(code == c and p.fullmatch(message) is not None for c, p in _SDK_REPLY_LOST)
+        )
+    return isinstance(
+        leaf,
+        anyio.ClosedResourceError
+        | anyio.BrokenResourceError
+        | anyio.EndOfStream
+        | ConnectionError
+        | httpx2.TransportError
+        | httpx2.HTTPStatusError,
     )
 
 
@@ -1233,7 +1201,6 @@ def release_tool(tool: Any, *, retire: bool = False) -> None:
 class MCPTool:
     """Base class of the per-server MCP tool instances.
 
-    Each instance manages its own MCP connection (1-1 mapping between tool and client).
     Subclasses or dynamically generated classes add one method per MCP tool.
 
     The instance keeps one session open from its first tool call, so a server that keeps
@@ -1310,8 +1277,8 @@ class MCPTool:
             # Surface the *real* cause: a streaming MCP transport otherwise masks a 401 behind
             # ResponseNotRead / an opaque TaskGroup ExceptionGroup.
             leaves = _flatten_exceptions(exc)
-            is_401 = _unauthorized(exc)
-            if is_401 and self._refresh_ctx and not getattr(self._client, "reuse_session", True):
+            is_401 = _classify(exc) is _Failure.UNAUTHORIZED
+            if is_401 and self._refresh_ctx and not self._reuses_session():
                 # A session per call: a cached access token can expire between connect and call.
                 # Refresh it and try once more. A kept session refreshes when it opens instead.
                 refreshed = await self._refresh_access_token()
@@ -1354,7 +1321,7 @@ class MCPTool:
 
     async def _invoke(self, tool_name: str, clean_args: dict[str, Any]) -> Any:
         """Single tool-call attempt against the current client/session."""
-        if not getattr(self._client, "reuse_session", True):
+        if not self._reuses_session():
             async with self._client.connect_to_server() as session:
                 result = await session.call_tool(tool_name, clean_args)
         else:
@@ -1478,10 +1445,9 @@ class MCPTool:
                     )
                 await reopen_not_sent(held, wait=False)  # on the current client
                 continue
-            # How many requests the call sent: past its own, a broken write is not "not sent".
-            started = _RequestCount()
+            # Whether the call's own request has gone to the session (``_patch_send``).
             context = contextvars.copy_context()
-            context.run(_CALL_REQUESTS.set, started)
+            context.run(_CALL.set, _Call())
             call = held.loop.create_task(session.call_tool(tool_name, clean_args), context=context)
             held.calls.add(call)
             try:
@@ -1512,31 +1478,22 @@ class MCPTool:
             try:
                 return call.result()
             except Exception as exc:
-                unsent = _failed_before_send(exc)
-                if unsent is not None:
-                    # The session's client saw it end before the call's request left: not sent.
+                failure = _classify(exc)
+                if failure is _Failure.NOT_SENT:
+                    # The call's own request did not leave: open a new session for it.
                     self._drop_session(held)
+                    unsent = next(e for e in _flatten_exceptions(exc) if isinstance(e, _NotSent))
                     await reopen_not_sent(held, unsent.failure, cause=exc)
                     continue
                 reported = _failed_with(session) is not None
-                if not (_session_failed(exc) or held.task.done() or reported):
+                if failure is _Failure.HEALTHY and not (held.task.done() or reported):
                     raise  # an error around a healthy session, which keeps its state
-                # The SDK's call_tool may list the tools after the reply (to validate the result):
-                # a broken write there comes after the call was sent.
-                if not resent and _write_failed(exc) and started.requests <= 1:
-                    self._drop_session(held)
-                    # The owner may be about to report that the transport failed first.
+                # No new call on this session; the calls in flight on it get their answers.
+                self._retire_session(held)
+                if (reported or failure is _Failure.ENDED) and not held.calls:
+                    # The session ended under the call: its owner reports why (an error of the
+                    # transport or of the HTTP client's auth) once it has left it.
                     await held.wait_closed(_OWNER_REPORT_SECONDS)
-                    if held.error is None:
-                        resent = True  # the request never left
-                        continue
-                else:
-                    # No new call on this session; the calls in flight on it get their answers.
-                    self._retire_session(held)
-                    if (reported or _connection_closed(exc)) and not held.calls:
-                        # The session ended under the call: its owner reports why (an error of
-                        # the transport or of the HTTP client's auth) once it has left it.
-                        await held.wait_closed(_OWNER_REPORT_SECONDS)
                 raise self._ended_under_a_call(held, exc) from (held.error or exc)
 
     async def _open_again_once(self, held: _HeldSession, exc: BaseException) -> bool:
@@ -1562,10 +1519,13 @@ class MCPTool:
         Yes when the client saw the opening fail (``SessionOpenFailed``), and when the server
         refused the opening with HTTP 401 and the access token could be refreshed.
         """
-        if _open_failed(exc):
+        failure = _classify(exc)
+        if failure is _Failure.OPEN_FAILED:
             return True
         return (
-            bool(self._refresh_ctx) and _unauthorized(exc) and await self._refresh_once(held.client)
+            bool(self._refresh_ctx)
+            and failure is _Failure.UNAUTHORIZED
+            and await self._refresh_once(held.client)
         )
 
     async def _refresh_once(self, refused: Any) -> bool:
@@ -1677,19 +1637,25 @@ class MCPTool:
         if not held.calls:  # else the last call stops it; closing the tool reaches it (``alive``)
             held.stop()
 
+    def _reuses_session(self) -> bool:
+        """Whether calls go to one kept session (``MCPBaseClient.reuse_session``)."""
+        return getattr(self._client, "reuse_session", True)
+
     def __copy__(self) -> MCPTool:
-        # A copy shares the client but not the open sessions: those belong to one tool.
-        clone = object.__new__(type(self))
-        clone.__dict__.update({k: v for k, v in self.__dict__.items() if k != "_sessions"})
-        clone._session_slot().retired = tool_retired(self)
-        return clone
+        return self._clone(lambda value: value)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> MCPTool:
+        return self._clone(lambda value: copy.deepcopy(value, memo), memo)
+
+    def _clone(self, copied: Callable[[Any], Any], memo: dict[int, Any] | None = None) -> MCPTool:
+        # A copy has the same client (or a copy) but not the open sessions: those belong to one
+        # tool. A copy of a retired tool is retired too.
         clone = object.__new__(type(self))
-        memo[id(self)] = clone
+        if memo is not None:
+            memo[id(self)] = clone
         for key, value in self.__dict__.items():
             if key != "_sessions":
-                setattr(clone, key, copy.deepcopy(value, memo))
+                setattr(clone, key, copied(value))
         clone._session_slot().retired = tool_retired(self)
         return clone
 

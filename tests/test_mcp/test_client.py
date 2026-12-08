@@ -24,6 +24,7 @@ from nooa.mcp.client import (  # noqa: E402
     MCPSSEClient,
     MCPStdioClient,
     MCPStreamableHTTPClient,
+    _sent,
     create_mcp_client,
 )
 from nooa.mcp.tool import (  # noqa: E402
@@ -476,7 +477,6 @@ async def test_streamable_http_connect_context_manager(
     ):
         mock_http.return_value.__aenter__.return_value = (MagicMock(), MagicMock())
         watch = mock_watch_class.return_value
-        watch.event_hooks = {}
         watch.guard = AsyncMock()
         watch.session_id = None
 
@@ -502,10 +502,10 @@ async def test_the_watch_reads_the_session_id_the_server_assigns():
     """mcp 2.x keeps the session ID inside its transport; the watch reads the reply's header."""
     watch = client_module.SessionWatch()
     request = httpx2.Request("POST", "https://example.test/mcp", json={"jsonrpc": "2.0"})
-    await watch._response(httpx2.Response(200, request=request))
+    await _seen(watch, httpx2.Response(200, request=request))
     assert watch.session_id is None
-    await watch._response(
-        httpx2.Response(200, request=request, headers={"mcp-session-id": "session-123"})
+    await _seen(
+        watch, httpx2.Response(200, request=request, headers={"mcp-session-id": "session-123"})
     )
     assert watch.session_id == "session-123"
 
@@ -1112,7 +1112,6 @@ async def test_a_closing_session_leaves_the_session_id_of_a_newer_open_one(
 
     def make_watch(*args, **kwargs):
         watch = MagicMock()
-        watch.event_hooks = {}
         watch.guard = AsyncMock()
         watch.session_id = f"id-{len(watches)}"
         watches.append(watch)
@@ -1191,7 +1190,7 @@ async def test_the_server_to_client_stream_has_no_read_timeout():
         headers={"accept": "text/event-stream"},
         extensions={"timeout": httpx2.Timeout(2.0, connect=5.0).as_dict()},
     )
-    await watch._request(stream)
+    watch._set_timeouts(stream)
     assert stream.extensions["timeout"]["read"] is None
     assert stream.extensions["timeout"]["connect"] == 5.0
     # Any other GET, such as OAuth metadata, keeps its timeouts.
@@ -1200,5 +1199,10 @@ async def test_the_server_to_client_stream_has_no_read_timeout():
         "https://example.test/.well-known/oauth-protected-resource",
         extensions={"timeout": httpx2.Timeout(2.0).as_dict()},
     )
-    await watch._request(metadata)
+    watch._set_timeouts(metadata)
     assert metadata.extensions["timeout"]["read"] == 2.0
+
+
+async def _seen(watch: client_module.SessionWatch, response: httpx2.Response) -> httpx2.Response:
+    """What ``watch`` makes of ``response``, as its client's ``send`` shows it the answer."""
+    return await watch._response(response, _sent(response.request))

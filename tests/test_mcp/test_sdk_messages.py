@@ -68,3 +68,29 @@ def test_the_session_unknown_message_is_the_sdks():
 def test_the_timeout_pattern_matches_the_sdks_timeout_message():
     found = [text for text in _MESSAGES if _TIMEOUT_MESSAGES.fullmatch(text)]
     assert "Request 'x' timed out" in found, found
+
+
+async def test_the_sdks_session_still_has_the_private_state_the_unsent_check_reads():
+    # ``_patch_send`` reads ``session._dispatcher._closed``: renamed, the check would turn off
+    # silently, and calls to a session whose connection is gone would say "may have run".
+    import anyio
+    from mcp import ClientSession
+
+    write, read = anyio.create_memory_object_stream(1)
+    other_write, other_read = anyio.create_memory_object_stream(1)
+    async with read, write, other_read, other_write:
+        session = ClientSession(read, other_write)
+        assert session._dispatcher._closed is False
+
+
+def test_the_sdk_says_connection_closed_with_the_write_error_as_its_context():
+    # ``_patch_send`` takes "Connection closed" for an unsent request only with a closed or
+    # broken stream as its context, which the SDK sets only where the request's write fails.
+    import inspect
+
+    from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
+
+    source = inspect.getsource(JSONRPCDispatcher.send_raw_request)
+    write = source.index("await self._write(msg")
+    handler = source.index("except (anyio.BrokenResourceError, anyio.ClosedResourceError):", write)
+    assert 'raise MCPError(code=CONNECTION_CLOSED, message="Connection closed")' in source[handler:]
