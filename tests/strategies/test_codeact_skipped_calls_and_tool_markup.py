@@ -240,7 +240,7 @@ async def test_failure_after_history_reset_leaves_replacement_call_untouched():
         raise TypeError("broken postcondition")
 
     agent, _ = _agent(
-        [_cells("execute_python", "return_result('done')")],
+        [_cells("execute_python", "return_result('done')", "self.bump()")],
         CodeActStrategy,
         postconditions=[reset_then_fail],
     )
@@ -248,6 +248,7 @@ async def test_failure_after_history_reset_leaves_replacement_call_untouched():
         with pytest.raises(RuntimeError, match="postcondition") as raised:
             await agent.answer()
         assert isinstance(raised.value.__cause__, TypeError)
+        assert set(_results(agent)) == {"c0"}
         assert _results(agent)["c0"].result is None
     finally:
         await agent.aclose()

@@ -1722,8 +1722,8 @@ Standard Python builtins and agent instance (`self`) are available."""
         if num_tool_calls > 1:
             logger.debug(f"[CODEACT] Processing {num_tool_calls} tool calls sequentially")
 
-        llm_response = runtime.event_manager.get(event_id) if not preserve_llm_response else None
-        llm_response_id = getattr(llm_response, "id", None)
+        llm_response = runtime.event_manager.get(event_id)
+        llm_response_id = llm_response.id if llm_response and not preserve_llm_response else None
 
         # Process each tool call in order, stopping at the first error.
         # If one cell fails, subsequent cells likely depend on its output
@@ -1734,6 +1734,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                 result = await self._process_guarded_tool_call(
                     tool_call, runtime, builtins, session, call, return_type, llm_response_id
                 )
+            except TERMINAL_LLM_ERRORS:
+                raise
             except GenerationError:
                 # An exhausted return_result ends the generation from inside
                 # this call (which records its own error result); the calls
@@ -1746,9 +1748,11 @@ Standard Python builtins and agent instance (`self`) are available."""
                 # Infrastructure errors must still propagate, but leave a
                 # complete account of this response before doing so.
                 try:
-                    self._skip_remaining_tool_calls(
-                        _ToolCallsResult(), tool_calls, index, runtime, llm_response_id
-                    )
+                    # A reset discards the response and its pending calls together.
+                    if llm_response is not None and runtime.event_manager.get(llm_response.id):
+                        self._skip_remaining_tool_calls(
+                            _ToolCallsResult(), tool_calls, index, runtime, llm_response_id
+                        )
                 except Exception:
                     logger.exception("Failed to record tool-call failure")
                 raise
@@ -2068,6 +2072,8 @@ Standard Python builtins and agent instance (`self`) are available."""
             return await self._execute_recorded_tool_call(
                 tool_call, args, runtime, builtins, session, call, return_type, tool_call_event_id
             )
+        except TERMINAL_LLM_ERRORS:
+            raise
         except GenerationError:
             raise  # The exhausted call already recorded its result.
         except Exception as exc:
