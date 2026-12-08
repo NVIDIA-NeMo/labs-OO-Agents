@@ -11,7 +11,6 @@ from nooa_atom.workspace.options import AtomOptions
 from nooa_atom.workspace.settings import resolve_behavior_settings
 
 from nooa.context_blocks import AppendedLiveContext, DynamicLiveContext, NoLiveContext, RenderConfig
-from nooa.context_blocks.renderers.cached import CachedBlockFormatter
 from nooa.storage import InMemoryStorageManager
 from nooa.unifiedllm import FakeLLMClient
 
@@ -39,9 +38,7 @@ async def _close(agent):
 
 
 def _policy_of(agent):
-    formatter = agent.render_config.block_formatter
-    assert isinstance(formatter, CachedBlockFormatter)
-    return formatter.live_context
+    return agent.render_config.live_context
 
 
 def test_workspace_settings_carry_a_render_config():
@@ -138,19 +135,12 @@ def test_a_non_mapping_render_config_is_an_invalid_setting_that_falls_back(works
     assert "Invalid Atom render_config" in caplog.text  # only that key is dropped
 
 
-def test_a_nested_override_replaces_a_null_legacy_layer():
+def test_a_nested_render_config_override_resolves():
+    # Legacy ``tui`` sections are no longer read (#604); only ``atom`` counts.
     values = resolve_behavior_settings(
         {"tui": {"render_config": None}, "atom": {"render_config": {"live_context": "off"}}}
     )
     assert AtomOptions(**values).render_config.live_context == NoLiveContext()
-    # Two dict layers still merge key by key.
-    values = resolve_behavior_settings(
-        {
-            "tui": {"render_config": {"live_context": {"kind": "append", "every_n_turns": 2}}},
-            "atom": {"render_config": {}},
-        }
-    )
-    assert AtomOptions(**values).render_config.live_context == AppendedLiveContext(every_n_turns=2)
 
 
 def test_a_higher_layer_replaces_the_live_context_policy_as_a_whole(tmp_path, monkeypatch):

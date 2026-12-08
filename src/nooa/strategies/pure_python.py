@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, get_type_hints
 
 from pydantic import ValidationError as PydanticValidationError
 
-from nooa.context_blocks import DynamicContext, ResultStatus
+from nooa.context_blocks import ContextAssemblyError, ResultStatus
 from nooa.decorators import strategy
 from nooa.errors import GenerationError, XMLFormatError
 from nooa.events import (
@@ -52,7 +52,7 @@ from nooa.strategies.generated_code import (
     ReturnValueValidator,
 )
 from nooa.strategies.template import TemplateStrategy
-from nooa.unifiedllm import ReasoningReplayError
+from nooa.unifiedllm import TERMINAL_LLM_ERRORS
 
 # Import httpx timeout exceptions if available (used by litellm)
 try:
@@ -190,10 +190,11 @@ class PurePythonStrategy(CompositeStrategy):
         """Get the active runtime config, including method-level overrides."""
         return runtime.truncation_config
 
-    def get_block_overrides(self) -> dict[str, str | DynamicContext | None]:
-        return {
-            "strategy_prompt": DynamicContext("strategy.strategy_instructions(runtime)"),
-        }
+    @property
+    def default_context_view(self):
+        from nooa.default_context_view import PurePythonView
+
+        return PurePythonView()
 
     @strategy(TemplateStrategy())
     async def strategy_instructions(self, runtime: RuntimeServices) -> str:
@@ -284,7 +285,9 @@ class PurePythonStrategy(CompositeStrategy):
         if self.prefill:
             try:
                 await self._run_prefill(runtime, call, builtins, session)
-            except ReasoningReplayError:
+            except TERMINAL_LLM_ERRORS:
+                # The call ends here; keep what its cells changed for the caller.
+                write_back_session_locals(call)
                 raise
             except Exception as e:
                 logger.warning(f"[PURE_PYTHON] Prefill error (continuing): {e}")
@@ -323,9 +326,11 @@ class PurePythonStrategy(CompositeStrategy):
                 generate_event_id: str | None = None
                 try:
                     code, generate_event_id = await self._generate_code(runtime, session)
-                except ReasoningReplayError as e:
+                except (ContextAssemblyError, *TERMINAL_LLM_ERRORS) as e:
                     turn_final = True
                     turn_exception = type(e).__name__
+                    # The call ends here, so keep what its cells changed.
+                    write_back_session_locals(call)
                     raise
                 except _HTTPX_TIMEOUT_EXCEPTIONS as e:
                     # Catch httpx timeout exceptions and preserve them. Like other
@@ -582,6 +587,8 @@ class PurePythonStrategy(CompositeStrategy):
                 line_offset=getattr(result, "wrapper_line_offset", 0),
                 metadata={"prefill": True, "prefill_type": "inspect_inputs"},
             )
+            if isinstance(result.error, TERMINAL_LLM_ERRORS):
+                raise result.error
             # Prefill errors are visible to the LLM but remain non-fatal.
             logger.warning(f"[PURE_PYTHON] Prefill execution error: {result.error}")
         else:
@@ -755,7 +762,7 @@ class PurePythonStrategy(CompositeStrategy):
             logger.warning(f"[PURE_PYTHON] Validation errors: {validation_errors}")
             return ExecutionResult(stdout="", error=None, defined_methods={})
 
-        # Track this execution so the /activity slash command can report that
+        # Track this execution so debug tooling can report that
         # the agent is currently running a code cell (vs blocked on an LLM call).
         from nooa.runtime.debug_handler import code_exec_context
 

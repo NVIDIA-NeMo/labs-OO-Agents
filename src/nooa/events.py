@@ -375,7 +375,6 @@ class BeforeAgentCall(EventBase):  # type: ignore[misc]
     _role: ClassVar[Role] = Role.RUNTIME_EVENT
 
     method_name: Annotated[str, Field(description="Name of the agent method being invoked")]
-    call_id: Annotated[str, Field(description="Unique ID for this agent-method call")]
     parent_call_id: str | None = Field(
         default=None, description="Nearest traced ancestor call ID, or None at the top level"
     )
@@ -395,7 +394,6 @@ class AfterAgentCall(EventBase):  # type: ignore[misc]
     _role: ClassVar[Role] = Role.RUNTIME_EVENT
 
     method_name: Annotated[str, Field(description="Name of the agent method that was invoked")]
-    call_id: Annotated[str, Field(description="Unique ID for this agent-method call")]
     parent_call_id: str | None = Field(
         default=None, description="Nearest traced ancestor call ID, or None at the top level"
     )
@@ -464,7 +462,7 @@ class LLMCallStart(EventBase):  # type: ignore[misc]
     ``runtime.generate()``.
 
     Observable via ``event_manager.on("LLMCallStart", fn)`` — fire-and-forget,
-    for telemetry / activity surfacing (e.g. the TUI status line showing
+    for telemetry / activity surfacing (e.g. a host's status line showing
     "waiting on model"). Pairs 1:1 with a later ``LLMCallEnd`` carrying the
     same ``generation_id`` + ``turn_number``.
 
@@ -635,6 +633,15 @@ class Summary(EventBase):  # type: ignore[misc]
 
     _role: ClassVar[Role] = Role.ASSISTANT  # LLM's own recap of past actions
 
+    source_call_ids: list[str] = Field(
+        repr=False, description="Sorted call IDs covered by this summary"
+    )
+
+    @property
+    def related_call_ids(self) -> frozenset[str]:
+        """Union of calls represented by the collapsed source events."""
+        return frozenset(self.source_call_ids)
+
     # The tag for this summary event (e.g., "2..40") - REQUIRED
     summary_tag: Annotated[
         str,
@@ -660,7 +667,7 @@ class SystemPrompt(EventBase):  # type: ignore[misc]
     Fired by ``runtime.generate()`` right after the messages list is
     built. Carries the rendered ``messages[0].content`` (the static
     system prompt: strategy prompt + ``doc(self)`` + static context
-    blocks). The trailing dynamic-context envelope is captured
+    blocks). The rendered trailing dynamic-context blocks are captured
     separately on :class:`LLMResponse.dynamic_context`.
 
     Uses ``Role.RUNTIME_EVENT`` to keep it out of LLM context — this is
@@ -783,6 +790,23 @@ class ExecutionResult(BaseModel):
     def has_return(self) -> bool:
         """True if code produced a return value (explicit or implicit)."""
         return self.returned_value is not _NO_RETURN
+
+    @field_serializer("returned_value", when_used="json")
+    def _serialize_returned_value(self, value: Any) -> Any:
+        # The no-return sentinel is a bare object(): dump it as None so a
+        # result without a return value serializes (a job's JobEvent.output).
+        # Any other value goes through _json_safe, so an object JSON cannot
+        # encode (a user class instance) dumps as a bounded pformat string.
+        return None if value is _NO_RETURN else _json_safe(value)
+
+    @field_serializer("error", when_used="json")
+    def _serialize_error(self, value: Exception | None) -> str | None:
+        if value is None:
+            return None
+        # An exception message can hold a lone surrogate (a surrogateescape
+        # filename); escape it as ``\udcff`` so the dump stays valid UTF-8.
+        text = f"{type(value).__name__}: {value}"
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
     def has_method(self, name: str) -> bool:
         """Check if a specific method was defined."""

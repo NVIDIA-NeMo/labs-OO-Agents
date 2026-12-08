@@ -111,6 +111,11 @@ from nooa_atom.workspace.settings import load_acp_verbosity, write_settings_upda
 _VERBOSITY_HELP = (
     "silent: no activity; concise: one-line notices; verbose: full activity (default)."
 )
+_TRUST_QUESTION = (
+    "Do you trust this folder? Trusting it turns on its skills (.nooa/skills, "
+    ".claude/skills ...) and its model settings."
+)
+_TRUST_HELP = "Yes: trust it now and remember it (like /trust). No: ask again next session."
 
 
 logger = logging.getLogger(__name__)
@@ -261,7 +266,9 @@ class AtomACPAgent:
     ``agent_spec`` names the agent class for new sessions (``None``: the
     workspace's ``atom.agent_spec`` setting, else the Atom agent).
     ``model`` is the model alias new sessions start with; the registry's
-    ``llm_factory`` builds the client.
+    ``llm_factory`` builds the client. ``end_turn_on_waiting`` (default ``True``)
+    answers a prompt whose turn ends ``Waiting`` with ``end_turn``; ``False``
+    keeps it open until a later turn ends (``--keep-prompt-open-on-waiting``).
     """
 
     def __init__(
@@ -271,8 +278,12 @@ class AtomACPAgent:
         sessions_dir: Path | None = None,
         agent_spec: str | None = None,
         model: str | None = None,
+        end_turn_on_waiting: bool = True,
     ) -> None:
         self._new_registry = new_registry
+        # Default: a Waiting turn answers its prompt
+        # end_turn. False (``--keep-prompt-open-on-waiting``) keeps it open.
+        self._end_turn_on_waiting = end_turn_on_waiting
         self._sessions_dir = sessions_dir
         # By store directory: two workspaces sharing one directory share a registry.
         self._registries: dict[Path, SessionRegistry] = {}
@@ -290,6 +301,8 @@ class AtomACPAgent:
         self._bridges: dict[str, ACPEventBridge] = {}
         self._background: set[asyncio.Task[None]] = set()
         self._title_checked: set[str] = set()
+        # Sessions already asked whether to trust their workspace (_ask_trust).
+        self._trust_asked: set[str] = set()
         # Receipts of prompts still waiting for their turn, by session: Stop
         # answers them "cancelled" and withdraws the ones not yet consumed.
         self._prompts: dict[str, list[Receipt]] = {}
@@ -713,9 +726,12 @@ class AtomACPAgent:
         The text is submitted on ``user_messages`` and the request waits for
         the outcome of the turn that consumes it: the next turn, or the
         running one if the model takes the pending message from its queue
-        (the queues context block lists it). A ``Waiting`` outcome keeps the
-        request open, and so do messages Pool hands over during the prompt
-        (``_pool_steer``) until they are handled. Stop answers a waiting
+        (the queues context block lists it). A ``Waiting`` outcome answers
+        ``end_turn`` by default (the turns the awaited work starts stream as
+        plain updates); with ``end_turn_on_waiting=False`` it keeps the
+        request open, and
+        so do messages Pool hands over during the prompt (``_pool_steer``)
+        until they are handled. Stop answers a waiting
         prompt ``cancelled`` and withdraws its message if no turn took it.
         ``/name`` prompts naming a
         session command run the command. To steer a running turn, clients
@@ -730,6 +746,9 @@ class AtomACPAgent:
                 handled = await self._run_command(session, bridge, *slash)
                 if handled is not None:
                     return handled
+            if not await self._ask_trust(session, bridge):
+                await bridge.flush()
+                return PromptResponse(stop_reason="cancelled")
             await self._request_title(session, text)
             receipt = await session.submit(text, source=SOURCE)
             if self._pool_client:
@@ -820,12 +839,30 @@ class AtomACPAgent:
     async def _ask_verbosity(self, session: Session, question: str) -> Any:
         """Ask the client to pick a verbosity level in a form of its own.
 
+        Returns the chosen level, ``_DISMISSED``, ``_CANCELLED`` or ``None``
+        (see ``_ask_choice``).
+        """
+        return await self._ask_choice(
+            session, question, "verbosity", "Verbosity", _VERBOSITY_HELP, VERBOSITY_LEVELS
+        )
+
+    async def _ask_choice(
+        self,
+        session: Session,
+        question: str,
+        key: str,
+        title: str,
+        help_text: str,
+        choices: tuple[str, ...],
+    ) -> Any:
+        """Ask the client to pick one of ``choices`` in a form of its own.
+
         Pool's ``_poolside/elicitation`` (Pool 2: ``_pool/elicitation``) when
         the client is Pool, else a standard ``elicitation/create`` form when
-        the client advertised ``elicitation.form``. Returns the chosen level,
+        the client advertised ``elicitation.form``. Returns the chosen value,
         ``_DISMISSED`` when the person declined or dismissed it, ``_CANCELLED``
         when Stop ended it, or ``None`` when no form could be shown or the
-        answer is not a level. A failed Pool request turns Pool forms off for this connection.
+        answer is not one of ``choices``. A failed Pool request turns Pool forms off for this connection.
         """
         conn = self._require_conn()
         via_pool = self._pool_forms
@@ -833,9 +870,9 @@ class AtomACPAgent:
             # Pool declines non-string inputs: one required string picker.
             picker = {
                 "type": "string",
-                "title": "Verbosity",
-                "description": _VERBOSITY_HELP,
-                "oneOf": [{"const": level, "title": level} for level in VERBOSITY_LEVELS],
+                "title": title,
+                "description": help_text,
+                "oneOf": [{"const": choice, "title": choice} for choice in choices],
             }
             params = {
                 "sessionId": session.id,
@@ -843,8 +880,8 @@ class AtomACPAgent:
                 "message": question,
                 "requestedSchema": {
                     "type": "object",
-                    "properties": {"verbosity": picker},
-                    "required": ["verbosity"],
+                    "properties": {key: picker},
+                    "required": [key],
                 },
             }
             # A Pool whose version did not say gets Pool 1's request.
@@ -856,11 +893,11 @@ class AtomACPAgent:
         elif self._client_shows_forms():
             field = ElicitationStringPropertySchema(
                 type="string",
-                title="Verbosity",
-                description=_VERBOSITY_HELP,
-                enum=list(VERBOSITY_LEVELS),
+                title=title,
+                description=help_text,
+                enum=list(choices),
             )
-            schema = ElicitationSchema(properties={"verbosity": field}, required=["verbosity"])
+            schema = ElicitationSchema(properties={key: field}, required=[key])
             request = conn.create_elicitation(
                 message=question,
                 mode=ElicitationFormSessionMode(session_id=session.id, requested_schema=schema),
@@ -880,8 +917,52 @@ class AtomACPAgent:
             action, content = getattr(response, "action", None), getattr(response, "content", None)
         if action != "accept":
             return _DISMISSED
-        level = content.get("verbosity") if isinstance(content, dict) else None
-        return level if level in VERBOSITY_LEVELS else None
+        value = content.get(key) if isinstance(content, dict) else None
+        return value if value in choices else None
+
+    async def _ask_trust(self, session: Session, bridge: ACPEventBridge) -> bool:
+        """At a session's first prompt in an untrusted workspace, ask whether to trust it.
+
+        Asked once per root session, only when the workspace's skills or
+        model settings are off, the folder can be trusted (not the home
+        folder or a filesystem root) and the client can show a form. Yes runs
+        ``/trust``; No (or dismissing the form) keeps the session untrusted.
+        Returns False when Stop ended the form: the prompt is then cancelled.
+        """
+        from nooa.workspace_trust import can_trust
+
+        if session.id in self._trust_asked or session.parent_id is not None:
+            return True
+        self._trust_asked.add(session.id)
+        if (
+            session.workspace_untrusted_notice() is None
+            or not can_trust(session.options.workspace)
+            or not (self._pool_forms or self._client_shows_forms())
+        ):
+            return True
+        epoch = self._ask_epochs.get(session.id, 0)
+        answer = await self._ask_choice(
+            session,
+            _TRUST_QUESTION,
+            "trust",
+            "Trust this folder",
+            _TRUST_HELP,
+            ("Yes", "No"),
+        )
+        if answer is _CANCELLED or not self._client_answer_is_current(session, bridge, epoch):
+            return False
+        if answer != "Yes":
+            return True
+        try:
+            result = await session.invoke_command("trust", "")
+        except Exception as exc:
+            logger.warning("/trust failed in session %s", session.id, exc_info=True)
+            bridge.publish(update_agent_message(text_block(f"/trust failed: {exc}")))
+            return True
+        bridge.publish(update_agent_message(text_block(result.text)))
+        await bridge.flush()
+        # Stop during /trust or the flush still cancels the prompt; the trust stays.
+        return self._client_answer_is_current(session, bridge, epoch)
 
     def _client_shows_forms(self) -> bool:
         """Whether the client advertised standard ACP form elicitation."""
@@ -1288,6 +1369,7 @@ class AtomACPAgent:
             bridge.pool_dialects = self._pool_dialects
         bridge.set_verbosity(load_acp_verbosity(session.options.workspace))
         self._bridges[session.id] = bridge
+        session.waiting_ends_outcome = self._end_turn_on_waiting
 
         def on_update(update: Any) -> None:
             if isinstance(update, CommandsChangedUpdate):
@@ -1396,6 +1478,9 @@ class AtomACPAgent:
         async def publish() -> None:
             await asyncio.sleep(0)
             bridge.publish_best_effort(_available_commands_update(session.commands()))
+            notice = session.workspace_untrusted_notice()
+            if notice:
+                bridge.publish_best_effort(update_agent_message(text_block(notice)))
             if warnings:
                 details = "\n".join(f"- {warning}" for warning in warnings)
                 bridge.publish_best_effort(
@@ -1652,6 +1737,7 @@ async def serve(
     sessions_dir: Path | None = None,
     agent_spec: str | None = None,
     model: str | None = None,
+    end_turn_on_waiting: bool = True,
     observers: list[Callable[[Any], None]] | None = None,
     input_fd: int | None = None,
     output_fd: int | None = None,
@@ -1661,10 +1747,14 @@ async def serve(
     ``input_fd`` and ``output_fd`` are the descriptors frames are read from
     and written to when stdio was reserved for ACP
     (``cli.reserve_stdio_for_acp``); ``None`` uses the process's stdio.
-    ``new_registry`` and ``sessions_dir`` are as for ``AtomACPAgent``.
+    The other options are as for ``AtomACPAgent``.
     """
     adapter = AtomACPAgent(
-        new_registry, sessions_dir=sessions_dir, agent_spec=agent_spec, model=model
+        new_registry,
+        sessions_dir=sessions_dir,
+        agent_spec=agent_spec,
+        model=model,
+        end_turn_on_waiting=end_turn_on_waiting,
     )
     # ACP clients may terminate their subprocess instead of closing stdin.
     # Let normal teardown checkpoint sessions and release their file claims.
