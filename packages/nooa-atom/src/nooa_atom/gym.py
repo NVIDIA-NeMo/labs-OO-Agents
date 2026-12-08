@@ -320,6 +320,8 @@ class AtomHarness(Agent):
         self.trust_workspace = True if trust_workspace is None else trust_workspace
         # MCP servers Gym grants this rollout: name -> (definition, required).
         self._mcp_grants = mcp_grants
+        # The media the task carries, set by solve().
+        self._attachments: list[Any] = []
         self.turn_method = turn_method
         self.workspace = Path(workdir or Path.cwd()).resolve()
         # Session records (<id>.db) live under sessions_dir. A directory the harness created for
@@ -392,6 +394,19 @@ class AtomHarness(Agent):
             if note is not None:
                 agent.context["task_tools"] = Context(note, prefix=True)
         await _connect_mcp_grants(session, self._mcp_grants)
+        if self._attachments:
+            from nooa.events import Task
+            from nooa.runtime.media_capture import media_to_content_block
+
+            # In the history before the task arrives, so the first request carries them.
+            count = len(self._attachments)
+            session._agent.event_manager.add(
+                Task(
+                    prompt=f"The task you are about to receive comes with {count} attached "
+                    f"{'image' if count == 1 else 'images'}, shown here in the order the task refers to them.",
+                    images=[media_to_content_block(item) for item in self._attachments],
+                )
+            )
 
     @hidden
     def benchmark_policy_receipt(self) -> dict[str, Any] | None:
@@ -401,8 +416,11 @@ class AtomHarness(Agent):
         return self.benchmark_guard.final_receipt()
 
     @hidden
-    async def solve(self, task: str) -> TaskResult:
+    async def solve(self, task: str, attachments: list[Any] | None = None) -> TaskResult:
         """Run the task in one Atom session and return its ``TaskResult``.
+
+        ``attachments`` are the media the task itself carries (``nooa.media`` objects, such as
+        the images of an issue). The model is shown them before it reads the task.
 
         With ``trust_workspace`` (the default, with or without a benchmark policy;
         the policy receipt records it) the workspace is trusted while the session runs
@@ -420,6 +438,10 @@ class AtomHarness(Agent):
                     "Not trusting the workspace %s: it is the home folder or a filesystem root",
                     self.workspace,
                 )
+        self._attachments = list(attachments or ())
+        if self._attachments and self.benchmark_guard is not None:
+            # They change what the rollout is given, so the receipt names how many.
+            self.benchmark_guard.record_inputs(task_attachments=len(self._attachments))
         with trusted:
             return await self._solve(task)
 
@@ -698,7 +720,8 @@ class AtomPhases:
                 raise ValueError(f"between_phases_tool {exc}") from None
         self._gym_skill = (skill, attr)
 
-    async def solve(self, task: str) -> TaskResult:
+    async def solve(self, task: str, attachments: list[Any] | None = None) -> TaskResult:
+        """Run each phase in a fresh session; the task's ``attachments`` go to the first one."""
         phases = [part for part in task.split(self.separator) if part.strip()]
         if not phases:
             raise ValueError("the task has no phase to run")
@@ -727,7 +750,7 @@ class AtomPhases:
                         raise RuntimeError(f"{self.between_phases_tool} failed: {reply['error']}")
                     self.gym_runtime["between_phases_calls"] = str(index)
                 self.root_since = time.time()
-                result = await harness.solve(phase)
+                result = await harness.solve(phase, attachments=attachments if index == 0 else None)
                 self.gym_runtime["phases_run"] = str(index + 1)
         finally:
             if self._owned_root is not None:

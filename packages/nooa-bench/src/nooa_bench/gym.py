@@ -29,7 +29,7 @@ import keyword
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -64,8 +64,10 @@ __all__ = [
     "ToolBinder",
     "ToolLoopStrategy",
     "bind_gym_tools",
+    "accepts_attachments",
     "bind_mcp_servers",
     "connect_mcp_servers",
+    "load_task_media",
     "gym_tools_skill",
     "resource_tools",
     "run_gym_episode",
@@ -535,6 +537,35 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -
 
 logger = logging.getLogger(__name__)
 
+
+def load_task_media(entries: Iterable[Mapping[str, Any]] | None) -> list[Any]:
+    """The media a task brings with it, as NOOA media objects, in order.
+
+    ``entries`` are the payload's ``task_media``: ``{"path": ..., "media_type": ...}`` for each
+    file the harness placed where this process can read it. Only images are taken; any other
+    kind is refused, never dropped, because a task without one of its inputs is a different task.
+    """
+    from nooa.media import Image
+
+    media: list[Any] = []
+    for index, entry in enumerate(entries or (), start=1):
+        kind = str(entry.get("media_type") or "")
+        if not kind.startswith("image/"):
+            raise ValueError(
+                f"task media {index} is {kind or 'of unknown type'}; only images are supported"
+            )
+        media.append(Image.from_file(entry["path"]))
+    return media
+
+
+def accepts_attachments(method: Callable[..., Any]) -> bool:
+    """Whether an agent's entry point takes the task's media (an ``attachments`` parameter)."""
+    try:
+        return "attachments" in inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 _SAMPLING_FIELDS = frozenset({"temperature", "top_p", "max_output_tokens", "reasoning"})
 
 
@@ -669,13 +700,29 @@ class ToolLoopStrategy(GenerationStrategy):
         generation_id = runtime.get_generation_id() or ""
         parent_generation_id = runtime.get_parent_generation_id()
         # The model has to be told what to do: the method's instructions and its arguments, whole.
-        # A task text cut short would be a different task.
-        arguments = "\n\n".join(
-            f"{name}:\n{value if isinstance(value, str) else repr(value)}"
-            for name, value in call.bound_parameters().items()
-        )
+        # A task text cut short would be a different task. Media arguments (the task's images) are
+        # attached to this first message, where the model sees them at once.
+        from nooa.media import Media
+        from nooa.runtime.media_capture import media_to_content_block
+
+        lines: list[str] = []
+        blocks: list[dict[str, Any]] = []
+        for name, value in call.bound_parameters().items():
+            items = value if isinstance(value, (list, tuple)) else [value]
+            media = [item for item in items if isinstance(item, Media)]
+            if media:
+                blocks.extend(media_to_content_block(item) for item in media)
+                lines.append(f"{name}:\n{len(media)} attached to this message")
+            elif name == "attachments" and not value:
+                continue  # nothing attached: say nothing, as before there was such a parameter
+            else:
+                lines.append(f"{name}:\n{value if isinstance(value, str) else repr(value)}")
+        arguments = "\n\n".join(lines)
         runtime.event_manager.add(
-            Task(prompt=f"# Your task\n{call.docstring}\n\n## Input parameters\n{arguments}")
+            Task(
+                prompt=f"# Your task\n{call.docstring}\n\n## Input parameters\n{arguments}",
+                images=blocks,
+            )
         )
         for turn_number in range(1, self.max_iterations + 1):
             # Every turn announces itself, as CodeAct and Predict do: summarizers and other
@@ -911,7 +958,7 @@ class ShellAgent(Agent):
         return await self._run_command(command)
 
     @strategy(ToolLoopStrategy(("shell",)))
-    async def solve(self, task: str) -> str:
+    async def solve(self, task: str, attachments: list[Any] | None = None) -> str:
         """Complete the task with the shell tool, then reply with the final answer as plain text."""
         ...
 

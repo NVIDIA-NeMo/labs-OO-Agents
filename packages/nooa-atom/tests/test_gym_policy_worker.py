@@ -989,3 +989,49 @@ def test_an_unknown_presentation_is_refused():
 
     with pytest.raises(ValueError, match="one of: prefix, index, skill, deferred"):
         AtomHarness(object(), task_tools_presentation="banner")
+
+
+_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d49444154789c6360f8cfc0f01f00050001ff8d4d9d0000000049454e44ae426082"
+)
+
+
+@pytest.mark.parametrize("media_inputs", [("image",), ()], ids=["model-takes-images", "text-only"])
+async def test_atom_is_shown_the_tasks_images_before_it_reads_the_task(
+    tmp_path, wire, monkeypatch, media_inputs
+):
+    from nooa_atom.gym import AtomPhases
+    from nooa_bench.gym import load_task_media, run_gym_episode
+
+    monkeypatch.chdir(tmp_path)
+    picture = tmp_path / "issue.png"
+    picture.write_bytes(_PNG)
+    images = load_task_media([{"path": str(picture), "media_type": "image/png"}])
+    scripts, calls, _ = wire
+    scripts.append(DONE)
+    episode = await run_gym_episode(
+        lambda llm: AtomPhases(llm, workdir=str(tmp_path), sessions_dir=str(tmp_path / "sessions")),
+        lambda agent: agent.solve("Describe the attached screenshot.", attachments=images),
+        model_url="http://policy.invalid/v1",
+        media_inputs=media_inputs,
+    )
+    assert episode.stop_reason == "completed", episode.error
+    first = calls[0][0]
+    text = json.dumps(first["input"])
+    parts = [
+        part
+        for item in first["input"]
+        if isinstance(item.get("content"), list)
+        for part in item["content"]
+        if part.get("type") == "input_image"
+    ]
+    assert "comes with 1 attached image" in text and "Describe the attached screenshot." in text
+    # The note about the image comes before the task itself.
+    assert text.index("comes with 1 attached image") < text.index(
+        "Describe the attached screenshot."
+    )
+    if media_inputs:
+        assert len(parts) == 1 and parts[0]["image_url"].startswith("data:image/png;base64,")
+    else:
+        assert parts == []  # a text-only model is told an image was left out, never sent it

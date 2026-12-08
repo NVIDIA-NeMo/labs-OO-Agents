@@ -21,6 +21,9 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   required}``. An agent whose constructor names ``mcp_servers`` receives them and connects them
   its own way (Atom: ``self.<server>``). Any other agent gets each connected server as
   ``agent.<server>`` and, for a tool-calling loop, its tools as ``mcp__<server>__<tool>``.
+* ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
+  files this process can read. They are passed to the turn method as ``attachments`` and shown
+  to the model with the task; an agent whose turn method has no such parameter is refused.
 * ``artifacts_dir`` with ``atif`` / ``trace_jsonl`` flags: NOOA's own trajectory export and
   OTLP span files are written there for Gym to collect after the episode. ``otlp_endpoint``
   additionally ships the same spans live to a collector (NOOA's native OTLP tracing).
@@ -57,9 +60,11 @@ from typing import Any
 
 from nooa_bench.gym import (
     GymEpisode,
+    accepts_attachments,
     bind_gym_tools,
     bind_mcp_servers,
     connect_mcp_servers,
+    load_task_media,
     resource_tools,
     run_gym_episode,
 )
@@ -387,6 +392,20 @@ async def run_payload(
             lambda: write(render[0]("timeout_exceeded")) if render else None, run.cancel
         )
 
+    # The task's own media (images), placed by Gym where this process can read them.
+    attachments = load_task_media(payload.get("task_media"))
+
+    def invoke(agent: Any) -> Any:
+        method = getattr(agent, turn_method)
+        if not attachments:
+            return method(payload["task"])
+        if not accepts_attachments(method):
+            raise ValueError(
+                f"the task carries {len(attachments)} image(s), but {payload['agent']}.{turn_method} "
+                "takes no `attachments`; running it without them would be a different task"
+            )
+        return method(payload["task"], attachments=attachments)
+
     def build(llm: Any) -> Any:
         agent = agent_cls(llm=llm, **kwargs)
         bind_mcp_servers(agent, mcp_servers)
@@ -398,7 +417,7 @@ async def run_payload(
     try:
         episode = await run_gym_episode(
             build,
-            lambda agent: getattr(agent, turn_method)(payload["task"]),
+            invoke,
             model_url=payload["model_url"],
             model_name=payload.get("model_name", "gym-policy"),
             max_policy_calls=payload.get("max_policy_calls"),

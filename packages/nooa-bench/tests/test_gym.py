@@ -1764,3 +1764,120 @@ async def test_worker_connects_mcp_grants_for_an_agent_that_does_not(tmp_path, m
     )
     assert episode.return_value == "docs has worker"
     assert {t["name"] for t in log[0]["body"]["tools"]} == {"shell", "mcp__docs__lookup"}
+
+
+# --- media the task itself carries ---------------------------------------------------------------
+
+_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d49444154789c6360f8cfc0f01f00050001ff8d4d9d0000000049454e44ae426082"
+)
+
+
+def _task_image(tmp_path, name="issue.png"):
+    path = tmp_path / name
+    path.write_bytes(_PNG)
+    return {"path": str(path), "media_type": "image/png"}
+
+
+def _image_parts(body: dict) -> list[dict]:
+    return [
+        part
+        for item in body["input"]
+        if isinstance(item.get("content"), list)
+        for part in item["content"]
+        if part.get("type") == "input_image"
+    ]
+
+
+@pytest.mark.parametrize("media_inputs", [("image",), ()], ids=["model-takes-images", "text-only"])
+async def test_a_tasks_images_are_in_the_first_request_with_the_task(tmp_path, media_inputs):
+    from nooa_bench.gym import load_task_media
+
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    images = load_task_media([_task_image(tmp_path), _task_image(tmp_path, "second.png")])
+    try:
+        episode = await run_gym_episode(
+            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda agent: agent.solve("What does the screenshot show?", attachments=images),
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            media_inputs=media_inputs,
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "completed", episode.error
+    first = log[0]["body"]
+    text = json.dumps(first["input"])
+    assert "What does the screenshot show?" in text and "2 attached to this message" in text
+    if media_inputs:
+        assert len(_image_parts(first)) == 2
+        assert all(
+            part["image_url"].startswith("data:image/png;base64,") for part in _image_parts(first)
+        )
+    else:
+        # A model that takes no images is told that two were left out; it is never sent them.
+        assert _image_parts(first) == [] and text.lower().count("image") >= 2
+
+
+async def test_a_task_without_images_reads_as_it_did_before(tmp_path):
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    try:
+        await run_gym_episode(
+            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda agent: agent.solve("say hi"),
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert "attachments" not in json.dumps(log[0]["body"]["input"])
+
+
+def test_task_media_that_is_not_an_image_is_refused(tmp_path):
+    from nooa_bench.gym import load_task_media
+
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\\x00")
+    with pytest.raises(ValueError, match="only images are supported"):
+        load_task_media([{"path": str(clip), "media_type": "video/mp4"}])
+
+
+class NoAttachmentsAgent(ShellAgent):
+    """Probe: an entry point from before tasks could carry media."""
+
+    async def old(self, task: str) -> str:
+        return await self.solve(task)
+
+
+async def test_worker_gives_the_tasks_images_to_the_agent(tmp_path):
+    episode, log = await _completed_worker(
+        tmp_path,
+        "nooa_bench.gym:ShellAgent",
+        media_inputs=["image"],
+        task_media=[_task_image(tmp_path)],
+    )
+    assert episode.stop_reason == "completed", episode.error
+    assert len(_image_parts(log[0]["body"])) == 1
+
+
+async def test_worker_refuses_a_task_with_images_for_an_agent_that_cannot_take_them(tmp_path):
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    process, result = await _worker(
+        tmp_path,
+        port,
+        "test_gym:NoAttachmentsAgent",
+        payload_extra={"turn_method": "old", "task_media": [_task_image(tmp_path)]},
+    )
+    try:
+        async with asyncio.timeout(60):
+            await process.wait()
+    finally:
+        server.should_exit = True
+        await task
+    episode = GymEpisode.from_json(result.read_text())
+    assert episode.stop_reason != "completed" and "takes no `attachments`" in (episode.error or "")
+    assert log == []  # refused before any model call
