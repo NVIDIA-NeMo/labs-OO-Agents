@@ -119,3 +119,19 @@ def test_a_wide_container_is_not_walked_to_its_end():
 
     assert _nested_media_paths(CountedDict(skipped), "p") == []
     assert seen <= 2001
+
+
+def test_a_key_that_is_an_enum_gives_an_expression_that_runs():
+    import enum
+
+    class Channel(str, enum.Enum):  # noqa: UP042 the mixed-in form is the case under test
+        USER = "user_messages"
+
+    class Slot(enum.IntEnum):
+        FIRST = 1
+
+    value = {Channel.USER: [_image()], Slot.FIRST: _image()}
+    paths = _nested_media_paths(value, "p")
+    assert paths == ["p['user_messages'][0]", "p[1]"]
+    for path in paths:
+        assert isinstance(eval(path, {"p": value}), Image)

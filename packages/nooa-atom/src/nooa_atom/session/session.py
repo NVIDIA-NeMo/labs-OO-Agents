@@ -351,6 +351,8 @@ class Session:
         self._pending_steers: list[tuple[str, str, str]] = []  # (item_id, text, source)
         # A message sent with pictures: its last item's id -> the ids of the pictures before it.
         self._message_parts: dict[str, tuple[str, ...]] = {}
+        # Updates kept back while the parts of one message are admitted; None when not sending.
+        self._held_updates: list[Any] | None = None
         self._snapshot_digest: str | None = None
         self._checkpoint_task: asyncio.Task[None] | None = None
         self._unsubscribe_agent = agent.event_manager.on("*", self._on_agent_event)
@@ -687,6 +689,19 @@ class Session:
         if self._closed:
             return False
         item_id = receipt.item_id
+        queued = {known for _, known in self._ids.get("user_messages", ())}
+        parts = [part for part in self._message_parts.get(item_id, ()) if part in queued]
+        if parts and item_id in queued:
+            # A message sent with pictures goes as a whole: no later turn may get a picture
+            # whose text was taken back. The withdrawals are recorded together and first, so
+            # a failed write leaves the queue and the tie as they were and can be retried.
+            taken = (item_id, *parts)
+            self.handle.events.record_batch([ItemWithdrawn(item_id=part) for part in taken])
+            self._message_parts.pop(item_id, None)
+            for part in taken:
+                self._remove_queued("user_messages", part)
+                self._resolve(part, ItemWithdrawnError(f"Item {part!r} was withdrawn"))
+            return True
         steer = next((s for s in self._pending_steers if s[0] == item_id), None)
         # A steer no model call saw was admitted again on user_messages
         # with the same id: look for it there too.
@@ -695,15 +710,9 @@ class Session:
             self._pending_steers.remove(steer)
         elif not any(self._remove_queued(name, item_id) for name in channels):
             return False
-        # A message sent with pictures goes as a whole: no later turn may get a picture
-        # whose text was taken back.
-        parts = self._message_parts.pop(item_id, ())
+        self._message_parts.pop(item_id, None)
         self.handle.events.add(ItemWithdrawn(item_id=item_id))
         self._resolve(item_id, ItemWithdrawnError(f"Item {item_id!r} was withdrawn"))
-        for part in parts:
-            if self._remove_queued("user_messages", part):
-                self.handle.events.add(ItemWithdrawn(item_id=part))
-                self._resolve(part, ItemWithdrawnError(f"Item {part!r} was withdrawn"))
         return True
 
     def _remove_queued(self, channel_name: str, item_id: str) -> bool:
@@ -755,12 +764,20 @@ class Session:
             item_to_json(medium)
         # Each picture is admitted as a copy. Queued items are told apart by identity, so one
         # object sent with two messages would be taken back with the wrong one.
-        receipts = [
-            self.admit(as_data(medium), channel="user_messages", source=source)
-            for medium in media or ()
-        ]
-        if text or not receipts:
-            receipts.append(self.admit(text, channel="user_messages", source=source))
+        # Listeners hear of the parts only once all are queued. A listener runs inline and may
+        # admit a message of its own; it must not land between a picture and its text.
+        self._held_updates = held = []
+        try:
+            receipts = [
+                self.admit(as_data(medium), channel="user_messages", source=source)
+                for medium in media or ()
+            ]
+            if text or not receipts:
+                receipts.append(self.admit(text, channel="user_messages", source=source))
+        finally:
+            self._held_updates = None
+            for update in held:
+                self._emit(update)
         receipt = receipts[-1]
         if len(receipts) > 1:
             # The message is taken back as a whole: withdrawing the returned receipt also
@@ -1511,6 +1528,9 @@ class Session:
         return unsubscribe
 
     def _emit(self, update: SessionEvent) -> None:
+        if self._held_updates is not None:
+            self._held_updates.append(update)
+            return
         for listener in list(self._listeners):
             try:
                 listener(update)

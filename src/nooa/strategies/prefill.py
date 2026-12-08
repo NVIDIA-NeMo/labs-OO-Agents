@@ -118,8 +118,14 @@ def _nested_media_paths(value: Any, name: str) -> list[str]:
             for key, child in item.items():
                 if spent():
                     return
-                if isinstance(key, (str, int)) and not isinstance(key, bool):
-                    walk(child, f"{path}[{key!r}]", depth + 1)
+                if isinstance(key, bool):
+                    continue
+                # The plain value of the key: a str or int subclass (an Enum mixed with str)
+                # prints as something that is not Python, and looks up the same entry.
+                if isinstance(key, str):
+                    walk(child, f"{path}[{str.__repr__(key)}]", depth + 1)
+                elif isinstance(key, int):
+                    walk(child, f"{path}[{int.__repr__(key)}]", depth + 1)
         elif isinstance(item, (list, tuple)):
             for index, child in enumerate(item):
                 if spent():

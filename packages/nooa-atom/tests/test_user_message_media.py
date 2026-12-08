@@ -178,3 +178,43 @@ async def test_one_picture_object_sent_with_two_messages_is_taken_back_with_the_
     withdrawn = {row["item_id"] for kind, row in rows if kind == "ItemWithdrawn"}
     assert [item for item in admitted if item not in withdrawn] == admitted[:2]
     assert first.item_id == admitted[1]
+
+
+async def test_a_failed_record_of_a_withdrawal_leaves_the_message_whole_and_retryable(
+    make_session, monkeypatch
+):
+    session, _ = make_session(start=False)
+    receipt = session.send_message("look", media=[_image(), _image()])
+    queue = session._agent.queue_manager.get_channel("user_messages")
+    original = session.handle.events.record_batch
+
+    def failing(events):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(session.handle.events, "record_batch", failing)
+    with pytest.raises(OSError):
+        session.withdraw(receipt)
+    assert queue.qsize() == 3  # nothing was taken out: the message is still whole
+    monkeypatch.setattr(session.handle.events, "record_batch", original)
+    assert session.withdraw(receipt) is True  # and the same receipt can be used again
+    assert queue.qsize() == 0
+
+
+async def test_a_listener_cannot_put_its_own_message_between_a_picture_and_its_text(make_session):
+    session, _ = make_session(start=False)
+    sent = []
+
+    def listener(update):
+        if type(update).__name__ == "ItemAdmittedUpdate" and not sent:
+            sent.append(True)
+            session.admit("from the listener", channel="user_messages", source="host")
+
+    session.subscribe(listener)
+    session.send_message("the text", media=[_image()])
+    rows = SessionStore._read_rows(session.handle.path, event_types=frozenset({"ItemAdmitted"}))
+    assert [row["item_type"] for _, row in rows] == [
+        "nooa.media:Image",
+        "builtins:str",
+        "builtins:str",
+    ]
+    assert [row["item_json"] for _, row in rows][1:] == ['"the text"', '"from the listener"']
