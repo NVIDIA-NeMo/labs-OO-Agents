@@ -49,7 +49,6 @@ from mcp.client.auth.utils import (
     handle_protected_resource_response,
 )
 from mcp.client.sse import sse_client
-from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.auth import (
     AuthorizationCodeResult,
     OAuthClientInformationFull,
@@ -60,7 +59,8 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import REQUEST_TIMEOUT
 
 from nooa._platform import require_posix
-from nooa.mcp import MCPBaseClient, SessionWatch
+from nooa.mcp import MCPBaseClient
+from nooa.mcp.client import SessionWatch, open_watched_session
 from nooa.paths import get_user_dir
 
 # Where the browser is sent after sign-in. Nothing listens there: the person
@@ -68,8 +68,6 @@ from nooa.paths import get_user_dir
 DEFAULT_REDIRECT_URI = "http://localhost/callback"
 # How long a sign-in waits for the pasted redirect address.
 SIGN_IN_TIMEOUT_SECONDS = 600.0
-# Establishing the connection keeps the short budget core's clients use.
-_CONNECT_TIMEOUT_SECONDS = 5.0
 
 
 def token_file() -> Path:
@@ -1099,20 +1097,12 @@ class AuthorizedHTTPClient(MCPBaseClient):
                 yield session
             return
         # Reports what the SDK drops or hides (a 404 to a reply, the status of an HTTP error).
-        watch = SessionWatch(seconds)
-        http_client = watch.watch(
-            httpx2.AsyncClient(
-                headers=self._headers or None,
-                timeout=httpx2.Timeout(seconds, connect=_CONNECT_TIMEOUT_SECONDS),
-                auth=self._provider,
-                event_hooks=watch.event_hooks,
-            )
-        )
-        async with (
-            http_client,
-            streamable_http_client(self._url, http_client=http_client) as streams,
-            _AuthorizedSession(streams[0], streams[1], self._signin, seconds) as session,
-        ):
-            await watch.guard(session.initialize())
-            watch.attach(session)
+        async with open_watched_session(
+            self._url,
+            SessionWatch(seconds),
+            lambda read, write: _AuthorizedSession(read, write, self._signin, seconds),
+            headers=self._headers,
+            seconds=seconds,
+            auth=self._provider,
+        ) as session:
             yield session

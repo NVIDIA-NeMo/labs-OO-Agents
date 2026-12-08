@@ -26,6 +26,7 @@ from nooa_atom.skills.mcp_auth import (
     oauth_provider,
 )
 
+from nooa.mcp import client as mcp_client
 from nooa.mcp.tool import MCPTool, _flatten_exceptions
 
 
@@ -405,7 +406,7 @@ async def test_real_sdk_transport_tool_close_keeps_host_turn_running(tmp_path, m
     release = threading.Event()
     owners = []
     original_call = MCPServer.call_tool
-    original_transport = mcp_auth.streamable_http_client
+    original_transport = mcp_client.streamable_http_client
 
     async def slow_call(self, *args, **kwargs):
         loop.call_soon_threadsafe(entered.set)
@@ -425,7 +426,7 @@ async def test_real_sdk_transport_tool_close_keeps_host_turn_running(tmp_path, m
 
     # MCPServer binds its handler during construction, before the fake starts.
     monkeypatch.setattr(MCPServer, "call_tool", slow_call)
-    monkeypatch.setattr(mcp_auth, "streamable_http_client", transport)
+    monkeypatch.setattr(mcp_client, "streamable_http_client", transport)
     for name in auth_fixtures._PROXY_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     server = auth_fixtures.FakeOAuthServer().start()

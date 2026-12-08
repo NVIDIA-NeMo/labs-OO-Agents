@@ -12,7 +12,6 @@ from .client import (
     MCPStdioClient,
     MCPStreamableHTTPClient,
     SessionOpenFailed,
-    SessionWatch,
     create_mcp_client,
 )
 from .oauth import OAuthConfig, OAuthHandler, OAuthToken, handle_mcp_oauth
@@ -23,7 +22,6 @@ from .tool import (
     MCPToolSpec,
     close_tool,
     release_tool,
-    tool_retired,
 )
 
 __all__ = [
@@ -33,7 +31,6 @@ __all__ = [
     "MCPStdioClient",
     "MCPStreamableHTTPClient",
     "SessionOpenFailed",
-    "SessionWatch",
     "create_mcp_client",
     # OAuth
     "OAuthConfig",
@@ -47,5 +44,4 @@ __all__ = [
     "MCPToolSpec",
     "close_tool",
     "release_tool",
-    "tool_retired",
 ]

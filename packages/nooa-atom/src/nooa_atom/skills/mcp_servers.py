@@ -43,7 +43,8 @@ import httpx2
 from mcp.shared.exceptions import MCPError
 
 from nooa.agentdoc import spec
-from nooa.mcp import MCPManager, release_tool, tool_retired
+from nooa.mcp import MCPManager, release_tool
+from nooa.mcp.tool import tool_retired
 from nooa_atom.skills.mcp_auth import (
     DEFAULT_REDIRECT_URI,
     AuthorizedHTTPClient,

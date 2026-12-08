@@ -1019,7 +1019,7 @@ async def test_a_refreshed_client_keeps_the_configured_tool_call_timeout():
 
     token = MagicMock(token_type="Bearer", access_token="refreshed")
     with (
-        patch("nooa.mcp.oauth.handle_mcp_oauth", new=AsyncMock(return_value=token)),
+        patch("nooa.mcp.tool.handle_mcp_oauth", new=AsyncMock(return_value=token)),
         patch("nooa.mcp.tool.create_mcp_client", return_value=client) as rebuild,
     ):
         assert await tool._refresh_access_token() is True

@@ -15,6 +15,8 @@ from nooa_atom.skills.mcp_auth import PastedSignIn, SignInTimeoutError, _Authori
 from nooa_atom.skills.mcp_servers import MCPSignInRequired, _PendingSignIn
 from test_mcp_servers import approve
 
+from nooa.mcp import client as mcp_client
+
 servers = fixtures.servers
 oauth_server = fixtures.oauth_server
 
@@ -237,7 +239,6 @@ async def test_cancelling_connect_before_url_registration_drains_discovery(serve
 async def test_httpx_network_timeout_is_not_paused_with_human_wait(monkeypatch):
     from contextlib import asynccontextmanager
 
-    from nooa_atom.skills import mcp_auth
     from nooa_atom.skills.mcp_auth import AuthorizedHTTPClient
 
     started = asyncio.Event()
@@ -265,7 +266,7 @@ async def test_httpx_network_timeout_is_not_paused_with_human_wait(monkeypatch):
             await http_client.get(url)
         yield  # unreachable: the stalled socket must hit HTTPX read timeout
 
-    monkeypatch.setattr(mcp_auth, "streamable_http_client", transport)
+    monkeypatch.setattr(mcp_client, "streamable_http_client", transport)
     callback = asyncio.create_task(signin.callback())
     await asyncio.sleep(0)
     client = AuthorizedHTTPClient(

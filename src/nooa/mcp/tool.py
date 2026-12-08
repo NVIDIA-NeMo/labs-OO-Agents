@@ -913,11 +913,7 @@ class _HeldSession:
             await asyncio.wait({stop, failed}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             stop.cancel()
-        if failed.done() and not failed.cancelled():
-            result = failed.result()
-            if isinstance(result, BaseException):
-                return result
-        return None
+        return _failed_with(session)
 
     def refused_by_sign_in(self) -> BaseException | None:
         """The HTTP 401 this session failed to open with, if the refresh that followed failed."""
@@ -946,29 +942,20 @@ class _HeldSession:
     def failed_with(self) -> BaseException | None:
         """The error the client reported this open session ended with (``SessionWatch``), if any."""
         ready = self.ready
-        if not ready.done() or ready.cancelled() or ready.exception() is not None:
-            return None
-        return _failed_with(ready.result())
+        opened = ready.done() and not ready.cancelled() and ready.exception() is None
+        return _failed_with(ready.result()) if opened else None
 
     def stop(self) -> None:
         """Ask the owner to close the session; safe from any thread, and after the loop closed."""
-        if self.loop.is_closed():
-            return
-        try:
-            running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-        if running is self.loop:
-            # At once, so that no other call on this loop takes the session for usable meanwhile.
-            self._stop_on_loop()
-            return
-        try:
-            self.loop.call_soon_threadsafe(self._stop_on_loop)
-        except RuntimeError:  # the loop closed in between
-            pass
+        self._on_loop(self._stop_on_loop)
 
     def close(self) -> None:
         """Close the session for its tool's owner: calls in flight fail at once. Any thread."""
+        self._on_loop(self._close_on_loop)
+
+    def _on_loop(self, step: Callable[[], None]) -> None:
+        """Run ``step`` on the session's loop: at once on it, so that no other call on the loop
+        takes the session for usable meanwhile; soon from another thread; never once it closed."""
         if self.loop.is_closed():
             return
         try:
@@ -976,10 +963,10 @@ class _HeldSession:
         except RuntimeError:
             running = None
         if running is self.loop:
-            self._close_on_loop()
+            step()
             return
         try:
-            self.loop.call_soon_threadsafe(self._close_on_loop)
+            self.loop.call_soon_threadsafe(step)
         except RuntimeError:  # the loop closed in between
             pass
 
@@ -1238,7 +1225,7 @@ def release_tool(tool: Any, *, retire: bool = False) -> None:
 
 
 class MCPTool:
-    """Abstract base class for per-server MCP tool instances.
+    """Base class of the per-server MCP tool instances.
 
     Each instance manages its own MCP connection (1-1 mapping between tool and client).
     Subclasses or dynamically generated classes add one method per MCP tool.
@@ -1406,10 +1393,32 @@ class MCPTool:
         A call is sent again, once, only when it provably was not sent: its session failed while
         it opened, or the write of its request found the stream closed.
         """
-        attempt = 0
+        # Whether the call already went to a new session once because it provably was not sent.
+        resent = False
+        # How often the call opened again on a session that took nothing of it (not a resend).
         replaced = 0
+
+        async def reopen_not_sent(
+            held: _HeldSession,
+            failure: BaseException | None = None,
+            cause: BaseException | None = None,
+            wait: bool = True,
+        ) -> None:
+            """Nothing of the call left on ``held``: open another session, a bounded number of times.
+
+            Only a refresh replaces a client, and a failure the client reports ends one session:
+            past ``_MAX_OPENINGS_REPLACED`` the call fails, saying it was not sent.
+            """
+            nonlocal replaced
+            replaced += 1
+            if replaced > _MAX_OPENINGS_REPLACED:
+                if failure is None:
+                    raise self._replaced_too_often(replaced) from cause
+                raise self._failed_too_often(replaced, failure) from cause
+            if wait:
+                await held.wait_closed(_OWNER_REPORT_SECONDS)
+
         while True:
-            attempt += 1
             # A failed opening's refresh in progress: wait for it and take the new client, instead
             # of opening on the old one and refreshing again.
             pending = self._session_slot().reopening.get(id(asyncio.get_running_loop()))
@@ -1432,19 +1441,15 @@ class MCPTool:
                     self._drop_session(held)
                 raise  # Otherwise the opening goes on for the other callers.
             except _OpeningReplaced as exc:
-                # Not sent: the client changed while the session opened. Open on the new client;
-                # only another refresh replaces it again, so this repeats a bounded number of times.
-                replaced += 1
-                if replaced > _MAX_OPENINGS_REPLACED:
-                    raise self._replaced_too_often(replaced) from exc
-                attempt -= 1
-                await held.wait_closed(_OWNER_REPORT_SECONDS)
+                # Not sent: the client changed while the session opened. Open on the new client.
+                await reopen_not_sent(held, cause=exc)
                 continue
             except Exception as exc:
                 self._drop_session(held)
-                if attempt == 1 and await self._open_again_once(held, exc):
+                if not resent and await self._open_again_once(held, exc):
+                    resent = True  # the call was not sent
                     await held.wait_closed(_OWNER_REPORT_SECONDS)
-                    continue  # the call was not sent
+                    continue
                 raise
             except BaseException:
                 self._drop_session(held)
@@ -1454,26 +1459,19 @@ class MCPTool:
             if not held.usable:
                 # The session opened, but before this caller resumed it was retired (another
                 # caller saw a replaced client) or it ended, perhaps as its client reported
-                # (``failed_with``). Nothing was sent on it.
+                # (``failed_with``). Nothing was sent on it: open on a new session.
                 failure = held.failed_with()
                 if failure is not None:
                     self._drop_session(held)
-                    replaced += 1
-                    if replaced > _MAX_OPENINGS_REPLACED:
-                        raise self._failed_too_often(replaced, failure) from failure
-                    attempt -= 1
-                    await held.wait_closed(_OWNER_REPORT_SECONDS)
-                    continue  # open on a new session: not a resend
+                    await reopen_not_sent(held, failure, cause=failure)
+                    continue
                 if held.closed.done():
                     raise ConnectionError(
                         f"the session with MCP server {self._server_name!r} was closed before "
                         "the call was sent; the call was not sent"
                     )
-                replaced += 1
-                if replaced > _MAX_OPENINGS_REPLACED:
-                    raise self._replaced_too_often(replaced)
-                attempt -= 1
-                continue  # open on the current client: not a resend
+                await reopen_not_sent(held, wait=False)  # on the current client
+                continue
             # How many requests the call sent: past its own, a broken write is not "not sent".
             started = _RequestCount()
             context = contextvars.copy_context()
@@ -1512,24 +1510,20 @@ class MCPTool:
                 if unsent is not None:
                     # The session's client saw it end before the call's request left: not sent.
                     self._drop_session(held)
-                    replaced += 1
-                    if replaced > _MAX_OPENINGS_REPLACED:
-                        raise self._failed_too_often(replaced, unsent.failure) from exc
-                    attempt -= 1
-                    await held.wait_closed(_OWNER_REPORT_SECONDS)
-                    continue  # open on a new session: not a resend
-                failed = _session_failure(session)
-                reported = failed is not None and failed.done()
+                    await reopen_not_sent(held, unsent.failure, cause=exc)
+                    continue
+                reported = _failed_with(session) is not None
                 if not (_session_failed(exc) or held.task.done() or reported):
                     raise  # an error around a healthy session, which keeps its state
                 # The SDK's call_tool may list the tools after the reply (to validate the result):
                 # a broken write there comes after the call was sent.
-                if attempt == 1 and _write_failed(exc) and started.requests <= 1:
+                if not resent and _write_failed(exc) and started.requests <= 1:
                     self._drop_session(held)
                     # The owner may be about to report that the transport failed first.
                     await held.wait_closed(_OWNER_REPORT_SECONDS)
                     if held.error is None:
-                        continue  # the request never left
+                        resent = True  # the request never left
+                        continue
                 else:
                     # No new call on this session; the calls in flight on it get their answers.
                     self._retire_session(held)
@@ -1712,8 +1706,6 @@ class MCPTool:
         if not server_url:
             return False
         try:
-            from .oauth import handle_mcp_oauth
-
             token = await handle_mcp_oauth(
                 server_url=server_url,
                 redirect_uri=ctx.get("redirect_uri", "http://localhost:0/callback"),
