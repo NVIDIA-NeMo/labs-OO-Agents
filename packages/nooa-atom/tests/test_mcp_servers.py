@@ -390,10 +390,11 @@ def test_closing_from_one_event_loop_does_not_fail_on_a_session_another_loop_hol
         # Before, this raised "attached to a different loop" and left the sign-in client behind.
         first.run(servers.aclose())
         assert mine[0].task.done() and servers._oauth_clients == {}
-        # The other loop's session is asked to stop on its own loop, and ends there. With calls
-        # in flight on both loops it may stall instead: the sign-in provider's lock is shared
-        # by both loops, which the client was not built for (a known limit).
-        second.run(asyncio.wait_for(theirs[0].drain(), 10))
+        # The other loop's session is asked to stop on its own loop, ends there, and the close
+        # waits for it (bounded). With calls in flight on both loops it may stall instead: the
+        # sign-in provider's lock is shared by both loops, which the client was not built for
+        # (a known limit).
+        assert theirs[0].left.done()
         assert theirs[0].task.done() and client._sessions == set()
     finally:
         first.close()
@@ -703,7 +704,7 @@ async def test_forget_auth_stops_a_trusted_opening_before_it_attaches(servers, m
     await started.wait()
     assert await servers.forget_auth("granted") == ["granted"]
     release.set()
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(RuntimeError, match="sign-in was forgotten"):
         await connecting
     assert "granted" not in servers.connected()
 

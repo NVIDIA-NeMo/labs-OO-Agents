@@ -154,6 +154,14 @@ def _connection_error(
     return "Connection failed: " + ", ".join(dict.fromkeys(leaves))
 
 
+def _forgotten_while_connecting(name: str) -> RuntimeError:
+    """What ``connect`` raises when ``forget_auth`` stopped its connection meanwhile."""
+    return RuntimeError(
+        f"MCP server {name!r} did not connect: its sign-in was forgotten (forget_auth) while it "
+        "connected; connect again for a fresh sign-in"
+    )
+
+
 class _PendingSignIn:
     def __init__(self, signin: PastedSignIn, task: asyncio.Task[Any], activate: bool) -> None:
         self.signin = signin
@@ -587,7 +595,7 @@ class MCPServers:
         if pending.stopped:
             # A completed discovery may still be waiting for _open to resume.
             # Forgetting must prevent that already-finished tool from attaching.
-            raise asyncio.CancelledError
+            raise _forgotten_while_connecting(name)
         if not opening.done():
             self._signins[name] = pending
             opening.add_done_callback(
@@ -631,10 +639,14 @@ class MCPServers:
         except asyncio.CancelledError:
             opening.cancel()
             await asyncio.gather(opening, return_exceptions=True)
+            current = asyncio.current_task()
+            if pending.stopped and current is not None and not current.cancelling():
+                # forget_auth stopped the opening, not a cancellation of this task.
+                raise _forgotten_while_connecting(name) from None
             raise
         except Exception as exc:
             if pending.stopped:
-                raise asyncio.CancelledError from None
+                raise _forgotten_while_connecting(name) from None
             # A granted server's headers are literal credentials, and a failure's text
             # can quote them (an HTTP error body): keep only types and status codes.
             message = _redacted_failure(exc)
@@ -644,7 +656,7 @@ class MCPServers:
             self._opening.pop(name, None)
         if pending.stopped:
             # forget_auth ran while it opened: the server stays disconnected.
-            raise asyncio.CancelledError
+            raise _forgotten_while_connecting(name)
         # Headers only: a 401 on a tool call must not fall back to an OAuth token
         # cached for the same URL, nor refresh and write one.
         if hasattr(tool, "_refresh_ctx"):
@@ -817,6 +829,15 @@ class MCPServers:
         ]
         if any(url in view._forgetting_urls for view in views):
             raise RuntimeError("MCP authentication is already being forgotten")
+        here = asyncio.get_running_loop()
+        for view in views:
+            for alias, pending in {**view._opening, **view._signins}.items():
+                if pending.url == url and pending.task.get_loop() is not here:
+                    # Its task cannot be stopped from this loop: refuse before stopping anything.
+                    raise RuntimeError(
+                        f"MCP authentication cannot be forgotten from here: server {alias!r} "
+                        "signs in or connects on another event loop; disconnect it there first"
+                    )
         stopping = [
             (view, view._stop_url(url, {name} if view is self else set())) for view in views
         ]

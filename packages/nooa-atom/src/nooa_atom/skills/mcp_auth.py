@@ -21,6 +21,7 @@ answers 401. This module supplies the three pieces it asks for:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import os
 import re
@@ -966,22 +967,20 @@ class _OpenSession:
     """A session opened through ``AuthorizedHTTPClient.connect_to_server``, for ``aclose``.
 
     The task that opened it holds it: ``MCPTool``'s owner of a kept session, or a direct caller
-    such as discovery. ``aclose`` cancels ``scope``, on the session's own loop.
+    such as discovery. ``aclose`` cancels ``scope``, on the session's own loop, and waits for
+    ``left``: done once the session has left its contexts (any loop can wait for it).
     """
 
     def __init__(self) -> None:
         self.task = asyncio.current_task()
         self.loop = asyncio.get_running_loop()
         self.scope = anyio.CancelScope()
-        self.closed = asyncio.Event()
+        self.left: concurrent.futures.Future[None] = concurrent.futures.Future()
 
-    def stop(self) -> None:
-        """Close the session under its holder (on the session's loop)."""
-        self.scope.cancel()
 
-    async def drain(self) -> None:
-        """Wait until the session has left its contexts (on the session's loop)."""
-        await self.closed.wait()
+# How long ``AuthorizedHTTPClient.aclose`` waits for a session another event loop holds to close
+# (its DELETE has a bound of its own); a loop that does not run its tasks must not hold it.
+_OTHER_LOOP_CLOSE_SECONDS = 5.0
 
 
 class AuthorizedHTTPClient(MCPBaseClient):
@@ -1017,22 +1016,27 @@ class AuthorizedHTTPClient(MCPBaseClient):
         self._signin.cancel()
         here = asyncio.get_running_loop()
         current = asyncio.current_task()
-        waiting = []
+        waiting, elsewhere = [], []
         for opened in list(self._sessions):
             if opened.task is current:
                 continue
             if opened.loop is here:
-                opened.stop()
-                waiting.append(opened)
+                opened.scope.cancel()
+                waiting.append(asyncio.wrap_future(opened.left))
             elif not opened.loop.is_closed():
-                # A session another event loop holds: ask that loop to stop it. It cannot be
-                # awaited from here. Known limit: with two loops, calls on the other loop can
+                # A session another event loop holds: ask that loop to stop it, and wait a
+                # bounded time for it. Known limit: with two loops, calls on the other loop can
                 # still stall, because the OAuth provider's anyio lock is shared across loops.
                 try:
-                    opened.loop.call_soon_threadsafe(opened.stop)
+                    opened.loop.call_soon_threadsafe(opened.scope.cancel)
                 except RuntimeError:  # the loop closed in between
-                    pass
-        await asyncio.gather(*(opened.drain() for opened in waiting))
+                    continue
+                elsewhere.append(asyncio.wrap_future(opened.left))
+        # ``asyncio.wait``, not ``gather``: a cancelled ``aclose`` must not cancel ``left``.
+        if waiting:
+            await asyncio.wait(waiting)
+        if elsewhere:
+            await asyncio.wait(elsewhere, timeout=_OTHER_LOOP_CLOSE_SECONDS)
 
     @property
     def transport(self) -> Literal["sse", "stdio", "streamable-http"]:
@@ -1072,7 +1076,7 @@ class AuthorizedHTTPClient(MCPBaseClient):
                     yield session
         finally:
             self._sessions.discard(opened)
-            opened.closed.set()
+            opened.left.set_result(None)
         if opened.scope.cancelled_caught:
             raise ConnectionError(
                 "MCP session was closed: MCP authentication was forgotten"

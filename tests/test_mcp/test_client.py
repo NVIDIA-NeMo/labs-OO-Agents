@@ -1206,3 +1206,78 @@ async def test_the_server_to_client_stream_has_no_read_timeout():
 async def _seen(watch: client_module.SessionWatch, response: httpx2.Response) -> httpx2.Response:
     """What ``watch`` makes of ``response``, as its client's ``send`` shows it the answer."""
     return await watch._response(response, _sent(response.request))
+
+
+@pytest.mark.asyncio
+async def test_a_server_error_to_a_stdio_initialize_is_passed_on_not_a_failed_opening():
+    # -32000 is also JSON-RPC's generic "server error": only the SDK's whole "Connection closed"
+    # means the connection ended while the session opened (resent); the server's own answer is
+    # passed on as it is, not resent.
+    from mcp.shared.exceptions import MCPError
+    from mcp.types import CONNECTION_CLOSED
+
+    async def opening(message: str) -> None:
+        session = SimpleNamespace(
+            initialize=AsyncMock(side_effect=MCPError(CONNECTION_CLOSED, message))
+        )
+        await client_module._initialize_or_open_failed(session)
+
+    with pytest.raises(MCPError, match="server busy"):
+        await opening("server busy, try later")
+    with pytest.raises(client_module.SessionOpenFailed, match="not sent"):
+        await opening("Connection closed")
+
+
+@pytest.mark.asyncio
+async def test_the_clients_reply_to_a_server_request_waits_briefly_and_a_slow_answer_is_ignored():
+    # The SDK's writer sends the reply inline: a server that held its POST held every other
+    # message of the session for a whole call timeout, then the SDK logged a traceback and the
+    # writer ended. Like a notification, it waits ``NOTIFICATION_TIMEOUT_SECONDS``, and the
+    # session goes on (a call that waits on the server has its own timeout).
+    reply = {"jsonrpc": "2.0", "id": "s1", "result": {}}
+
+    async def respond(request):
+        raise httpx2.ReadTimeout("held", request=request)
+
+    watch = client_module.SessionWatch(tool_call_seconds=30.0)
+    watch.attach(SimpleNamespace())
+    post = httpx2.Request("POST", "https://example.test/mcp", json=reply)
+    watch._set_timeouts(post)
+    assert post.extensions["timeout"]["read"] == client_module.NOTIFICATION_TIMEOUT_SECONDS
+    async with watch.watch(httpx2.AsyncClient(transport=httpx2.MockTransport(respond))) as http:
+        answer = await http.post("https://example.test/mcp", json=reply)
+    assert answer.status_code == 202 and not watch.failed.done()
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_could_not_connect_is_answered_as_not_sent():
+    # httpx2 raises ConnectError before a byte of the request left: the SDK reported it as the
+    # transport's end, and a call as "may have run". Once open, the watch answers the request
+    # with an error that says it was not sent (``not_sent_by_watch``); while the session opens,
+    # the ConnectError is raised as before.
+    from mcp.shared.exceptions import MCPError
+    from mcp.types import ErrorData
+
+    call = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "t"}}
+
+    async def respond(request):
+        raise httpx2.ConnectError("All connection attempts failed", request=request)
+
+    for opened in (False, True):
+        watch = client_module.SessionWatch(tool_call_seconds=2.0)
+        if opened:
+            watch.attach(SimpleNamespace())
+        transport = httpx2.MockTransport(respond)
+        async with watch.watch(httpx2.AsyncClient(transport=transport)) as http:
+            if not opened:
+                with pytest.raises(httpx2.ConnectError):
+                    await http.post("https://example.test/mcp", json=call)
+                continue
+            answer = await http.post("https://example.test/mcp", json=call)
+        error = ErrorData.model_validate(answer.json()["error"])
+        assert answer.json()["id"] == 7 and "not sent" in error.message
+        assert client_module.not_sent_by_watch(MCPError.from_error_data(error))
+        assert not watch.failed.done()
+    # A server cannot send the mark: it is random per process.
+    forged = ErrorData(code=-32603, message="x", data={"nooa_not_sent": "guess"})
+    assert not client_module.not_sent_by_watch(MCPError.from_error_data(forged))

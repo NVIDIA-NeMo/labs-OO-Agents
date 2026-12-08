@@ -7,6 +7,7 @@ import json
 import stat
 from types import SimpleNamespace
 
+import anyio
 import httpx2
 import pytest
 import test_mcp_auth as auth_fixtures
@@ -476,8 +477,10 @@ async def test_forget_auth_does_not_attach_already_completed_opening(servers, mo
     await asyncio.wait_for(entered.wait(), 2)
     assert servers._opening["remote"].task.done()
     await servers.forget_auth("remote")
-    await asyncio.gather(connecting, return_exceptions=True)
-    assert connecting.cancelled() and servers.connected() == []
+    # Not a bare CancelledError: the connecting task itself was not cancelled.
+    with pytest.raises(RuntimeError, match="sign-in was forgotten"):
+        await connecting
+    assert servers.connected() == []
     assert closed == [True] and servers._opening == {} and servers._connecting == set()
 
 
@@ -577,3 +580,76 @@ async def test_absent_prm_resumes_correct_sdk_yield_and_never_sends_guessed_refr
     assert requests[-2].method == "POST" and requests[-1] is resource_requests[-1]
     assert len([r for r in requests if r.method == "POST"]) == 1
     assert not provider.context.lock.locked()
+
+
+async def test_forget_auth_refuses_a_sign_in_waiting_on_another_event_loop_before_stopping(
+    servers,
+):
+    # Its task cannot be cancelled from this loop: the forget stopped it half-way (from the
+    # wrong thread), raised "attached to a different loop" and left the cache. It refuses first.
+    from nooa_atom.skills.mcp_servers import _PendingSignIn
+
+    url = "https://resource.example/mcp"
+    servers.register("remote", url=url)
+    approve(servers, "remote")
+    storage = FileTokenStorage(url, servers._token_path)
+    await seed(storage)
+    other = asyncio.new_event_loop()
+    waiting = other.create_task(asyncio.sleep(10))
+    pending = _PendingSignIn(PastedSignIn(), waiting, activate=True)
+    pending.url = url
+    servers._signins["remote"] = pending
+    try:
+        with pytest.raises(RuntimeError, match="another event loop"):
+            await servers.forget_auth("remote")
+        assert servers._signins["remote"] is pending and not pending.stopped
+        assert not waiting.cancelled() and storage._entry() != {}
+        assert url not in servers._forgetting_urls and not servers._forgetting
+    finally:
+        servers._signins.pop("remote", None)
+        waiting.cancel()
+
+        def finish() -> None:
+            other.run_until_complete(asyncio.gather(waiting, return_exceptions=True))
+            other.close()
+
+        await asyncio.to_thread(finish)
+
+
+async def test_forgetting_waits_for_a_session_another_event_loop_holds():
+    # ``aclose`` only asked the other loop to stop it: the cache could be deleted while that
+    # session still tore down. It waits for it now (bounded).
+    import contextlib
+    import threading
+
+    client = AuthorizedHTTPClient(
+        "https://resource.example/mcp", provider=SimpleNamespace(), signin=PastedSignIn()
+    )
+    torn_down = threading.Event()
+
+    @contextlib.asynccontextmanager
+    async def transport():
+        try:
+            yield SimpleNamespace()
+        finally:
+            with anyio.CancelScope(shield=True):  # as the SDK's teardown (its DELETE) is
+                await anyio.sleep(0.3)
+            torn_down.set()
+
+    client._connect_transport = transport
+    opened = threading.Event()
+
+    def other_loop() -> None:
+        async def hold() -> None:
+            with contextlib.suppress(ConnectionError):
+                async with client.connect_to_server():
+                    opened.set()
+                    await asyncio.sleep(10)
+
+        asyncio.run(hold())
+
+    holder = asyncio.get_running_loop().run_in_executor(None, other_loop)
+    await asyncio.to_thread(opened.wait, 5)
+    await asyncio.wait_for(client.aclose(), 5)
+    assert torn_down.is_set() and not client._sessions
+    await holder

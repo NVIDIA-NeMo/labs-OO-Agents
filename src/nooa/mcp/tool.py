@@ -40,7 +40,7 @@ from mcp.types import (
     PaginatedRequestParams,
 )
 
-from .client import SessionOpenFailed, SessionOpenRefused, create_mcp_client
+from .client import SessionOpenFailed, SessionOpenRefused, create_mcp_client, not_sent_by_watch
 from .oauth import handle_mcp_oauth
 
 _MAX_MCP_TOOL_DISCOVERY_PAGES = 10_000
@@ -771,6 +771,8 @@ def _patch_send(session: Any) -> None:
         try:
             return await send(*args, **kwargs)
         except (MCPError, anyio.ClosedResourceError, anyio.BrokenResourceError) as exc:
+            if not_sent_by_watch(exc):
+                raise _NotSent(exc) from exc  # no connection to the server: nothing left
             write = exc.__context__ if isinstance(exc, MCPError) else exc
             if isinstance(write, anyio.ClosedResourceError | anyio.BrokenResourceError) and (
                 write is exc or _sdk_error(exc) == (CONNECTION_CLOSED, "Connection closed")
@@ -1015,6 +1017,32 @@ class _HeldSession:
             await self.wait_closed(_OWNER_REPORT_SECONDS)
 
 
+# How often a refresh's waiter on another loop checks that the refresh's loop still runs.
+_REFRESH_POLL_SECONDS = 0.5
+
+
+@dataclass
+class _Refresh:
+    """A token refresh in progress on ``loop`` (``MCPTool._refresh_once``), for every loop."""
+
+    loop: asyncio.AbstractEventLoop
+    # Whether it succeeded; None when it was abandoned (cancelled).
+    done: concurrent.futures.Future[bool | None] = field(default_factory=concurrent.futures.Future)
+
+    async def answer(self) -> bool | None:
+        """Wait for the refresh; None when it was abandoned, or its loop closed under it.
+
+        A loop closed without cancelling its tasks never finishes the refresh. A cancelled
+        waiter does not cancel the refresh for the others.
+        """
+        waiting = asyncio.wrap_future(self.done)
+        while not self.done.done():
+            if self.loop.is_closed():
+                return None
+            await asyncio.wait({waiting}, timeout=_REFRESH_POLL_SECONDS)
+        return self.done.result()
+
+
 class _SessionSlot:
     """The sessions one tool keeps open, at most one per event loop."""
 
@@ -1033,7 +1061,7 @@ class _SessionSlot:
         # fails as the opening did when the refresh fails.
         self.reopening: dict[int, _HeldSession] = {}
         # The token refresh in progress on any loop (``MCPTool._refresh_once``), under ``lock``.
-        self.refreshing: concurrent.futures.Future[bool] | None = None
+        self.refreshing: _Refresh | None = None
 
     def keep(self, held: _HeldSession) -> None:
         """Count ``held`` alive until its owner has left it."""
@@ -1042,8 +1070,11 @@ class _SessionSlot:
         held.task.add_done_callback(lambda _: self.forget(held))
 
     def forget(self, held: _HeldSession) -> None:
+        """``held``'s owner has left it: a loop that ends (``asyncio.run``) keeps nothing here."""
         with self.lock:
             self.alive.discard(held)
+            if self.by_loop.get(id(held.loop)) is held:
+                del self.by_loop[id(held.loop)]
 
     def take_all(self) -> list[_HeldSession]:
         with self.lock:
@@ -1146,7 +1177,8 @@ def _session_ended(leaf: BaseException) -> bool:
     if found is not None:
         code, message = found
         return (
-            (code == REQUEST_TIMEOUT and _TIMEOUT_MESSAGES.fullmatch(message) is not None)
+            not_sent_by_watch(leaf)  # a later request of the call, after the call ran
+            or (code == REQUEST_TIMEOUT and _TIMEOUT_MESSAGES.fullmatch(message) is not None)
             or found == _SDK_SESSION_UNKNOWN
             or any(code == c and p.fullmatch(message) is not None for c, p in _SDK_REPLY_LOST)
         )
@@ -1535,29 +1567,31 @@ class MCPTool:
 
         A loop that finds the client replaced since its opening began uses the new one; one that
         finds a refresh in progress, on any loop, waits for its answer. One refresh, not one per
-        loop: a server that rotates refresh tokens would refuse the second.
+        loop: a server that rotates refresh tokens would refuse the second. A refresh that was
+        abandoned (its task cancelled, or its loop closed) is not a failed one: a waiter
+        refreshes itself.
         """
         slot = self._session_slot()
-        with slot.lock:
-            if self._client is not refused:
-                return True  # refreshed since this opening began: use the new client
-            running = slot.refreshing
-            if running is None:
-                running = slot.refreshing = concurrent.futures.Future()
-                mine = True
-            else:
-                mine = False
-        if not mine:
-            # A cancelled waiter must not cancel the refresh for the others.
-            return await asyncio.shield(asyncio.wrap_future(running))
-        refreshed = False
+        while True:
+            with slot.lock:
+                if self._client is not refused:
+                    return True  # refreshed since this opening began: use the new client
+                running = slot.refreshing
+                if running is None or running.loop.is_closed():
+                    running = slot.refreshing = _Refresh(asyncio.get_running_loop())
+                    break
+            answer = await running.answer()
+            if answer is not None:
+                return answer
+        refreshed: bool | None = None  # None: abandoned (cancelled), not failed
         try:
             refreshed = await self._refresh_access_token()
             return refreshed
         finally:
             with slot.lock:
-                slot.refreshing = None
-            running.set_result(refreshed)
+                if slot.refreshing is running:
+                    slot.refreshing = None
+            running.done.set_result(refreshed)
 
     def _replaced_too_often(self, times: int) -> _OpeningReplaced:
         """What a call reports when its session was replaced each time before it was sent."""

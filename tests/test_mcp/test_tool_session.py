@@ -1688,7 +1688,11 @@ async def test_the_watch_reports_a_404_to_a_post_of_an_open_session(opened):
     notice = b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}'
     for method, status, body, ends in [
         ("POST", 404, _CALL, opened),  # while the session opens, the SDK reports it itself
-        ("GET", 404, b"", True),  # the event stream: the server's messages would be lost
+        # The event stream alone: a server without a GET route answers 404 or 405, and the
+        # calls on its session ran (only the server's messages are lost).
+        ("GET", 404, b"", False),
+        ("GET", 405, b"", False),
+        ("GET", 401, b"", False),  # the next POST's 401 says whether the token is gone
         ("DELETE", 404, b"", False),  # the close
         ("POST", 500, _CALL, False),  # a request's own answer (see the refusal tests)
         ("POST", 404, reply, True),  # the client's reply to the server's request
@@ -2251,6 +2255,122 @@ async def test_a_session_that_fails_before_the_calls_request_leaves_does_not_sen
     await close_tool(tool)
 
 
+@pytest.mark.asyncio
+async def test_a_call_whose_request_could_not_connect_goes_to_a_new_session():
+    # The watch answers a request that could not connect (server down, ``ConnectError``) as not
+    # sent: the call opens again (within the cap), not "may have run". A later request of the
+    # call (the SDK's listing after the reply) with the same answer ends the session instead.
+    from mcp.types import ErrorData
+
+    from nooa.mcp import client as client_module
+    from nooa.mcp.tool import _patch_send
+
+    def unreachable() -> MCPError:
+        answer = client_module._not_sent_answer(
+            httpx2.Request("POST", "https://example/mcp"),
+            1,
+            httpx2.ConnectError("All connection attempts failed"),
+        )
+        return MCPError.from_error_data(ErrorData.model_validate(answer.json()["error"]))
+
+    class _Sending(_Session):
+        async def send_request(self, *args, **kwargs):
+            if self.client.sessions.index(self) == 0:
+                raise unreachable()
+            self.calls += 1
+            return "sent"
+
+        async def call_tool(self, name, args):
+            await self.send_request()
+
+            class _Result:
+                content = [type("Text", (), {"text": f"{name}:{self.calls}"})()]
+
+            return _Result()
+
+    class _Counted(_Client):
+        @asynccontextmanager
+        async def connect_to_server(self):
+            async with super().connect_to_server() as session:
+                _patch_send(session)  # as _HeldSession does
+                yield session
+
+    client = _Counted()
+    client.watched = True
+    client.session_class = _Sending
+    tool = _tool(client)
+    assert await asyncio.wait_for(tool._call_tool("bump"), 5) == "bump:1"
+    assert client.sessions[0].calls == 0 and client.sessions[1].calls == 1
+    await close_tool(tool)
+    assert _classify(unreachable()) is _Failure.MAY_HAVE_RUN  # not the call's own request
+
+
+class _Refused401:
+    """A client whose every opening the server refuses with HTTP 401."""
+
+    reuse_session = True
+
+    @asynccontextmanager
+    async def connect_to_server(self):
+        raise _http_401()
+        yield
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["closed", "shut-down"])
+async def test_a_refresh_its_loop_abandoned_is_taken_over_not_reported_as_failed(ends):
+    # The loop that owns the cross-loop refresh closed without cancelling it (``closed``): its
+    # waiters waited forever. Or it shut down as ``asyncio.run`` does, cancelling the refresh
+    # (``shut-down``): its waiters failed with "auto-refresh did not succeed". Either way the
+    # waiter refreshes itself.
+    import threading
+
+    good = _Client()
+    tool = _tool(_Refused401(), refresh_ctx={"server_url": "https://example/mcp"})
+    started = threading.Event()
+    refreshed_on = []
+
+    async def refresh():
+        refreshed_on.append(threading.current_thread().name)
+        if threading.current_thread() is not threading.main_thread():
+            started.set()
+            await asyncio.sleep(3600)  # until its loop ends
+        tool._client = good
+        return True
+
+    tool._refresh_access_token = refresh
+
+    def other_loop() -> None:
+        async def call() -> None:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(tool._call_tool("bump"), 0.5)
+
+        if ends == "shut-down":
+            asyncio.run(call())
+            return
+        loop = asyncio.new_event_loop()
+        loop.run_until_complete(call())
+        loop.close()  # without cancelling the refresh
+
+    other = asyncio.get_running_loop().run_in_executor(None, other_loop)
+    await asyncio.to_thread(started.wait, 5)
+    assert await asyncio.wait_for(tool._call_tool("bump"), 5) == "bump:1"
+    await other
+    assert refreshed_on[-1] == threading.main_thread().name and len(refreshed_on) == 2
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_loop_that_ends_leaves_no_session_in_the_tools_slot():
+    # Each thread's ``asyncio.run`` ended its session, but the slot kept it (and the closed loop)
+    # until the next call on any loop.
+    client = _Client()
+    tool = _tool(client)
+    await asyncio.to_thread(asyncio.run, tool._call_tool("bump"))
+    assert client.open_now == 0 and not tool._sessions.by_loop
+    await close_tool(tool)
+
+
 # --- an opening that breaks off, a timeout's POST, a cancelled call still in flight -----------
 
 
@@ -2561,26 +2681,24 @@ async def test_a_notification_without_an_answer_is_ignored_and_the_session_goes_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [401, 404])
-async def test_a_401_or_404_to_the_event_streams_get_ends_the_session(status):
-    # The SDK gave the stream up quietly, and the server's messages with it, for the rest of the
-    # session. Now the session ends as for a POST: the next call opens a new one.
-    opened = asyncio.Event()
+@pytest.mark.parametrize("status", [401, 404, 405])
+async def test_an_http_error_to_the_event_streams_get_alone_keeps_the_session(status):
+    # A server without a GET route answers it with 404 (Express: "Cannot GET") or 405; ending
+    # the session on it failed every call, though each ran. Only the server's messages are lost;
+    # a POST's 401 or 404 still ends the session.
+    refused = asyncio.Event()
 
     async def refuse(request):
-        await opened.wait()  # answered once the session is open
+        refused.set()
         return httpx2.Response(status)
 
     watch = SessionWatch(2.0)
     async with _watched_sdk_session(watch, _mock_mcp_server([], get=refuse)) as session:
         await watch.guard(session.initialize())
         watch.attach(session)
-        opened.set()
-        failure = await asyncio.wait_for(asyncio.shield(watch.failed), 5)
-    if status == 401:
-        assert failure.response.status_code == 401
-    else:
-        assert "no longer knows the session" in str(failure)
+        await asyncio.wait_for(refused.wait(), 5)
+        await asyncio.sleep(0.1)
+        assert not watch.failed.done()
 
 
 _DIES_WHILE_OPENING_STDIO = """

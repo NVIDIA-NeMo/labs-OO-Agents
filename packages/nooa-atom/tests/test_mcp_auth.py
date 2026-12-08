@@ -104,7 +104,7 @@ async def test_a_tool_keeps_one_session_on_the_sign_in_client_until_the_sign_in_
     assert server.grants == ["authorization_code", "refresh_token"]
     # Forgetting the sign-in ends the session under the tool, and the tool cannot reopen it.
     await client.aclose()
-    assert not client._sessions and session.closed.is_set() and session.task.done()
+    assert not client._sessions and session.left.done() and session.task.done()
     with pytest.raises(RuntimeError, match="forgotten"):
         await tool._call_tool("echo", {"text": "late"})
     assert not client._sessions

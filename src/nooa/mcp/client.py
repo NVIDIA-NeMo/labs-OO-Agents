@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -42,21 +43,28 @@ CONNECT_TIMEOUT_SECONDS = 5.0
 # and with it the caller of ``close_tool``, for a whole tool-call timeout.
 TERMINATE_TIMEOUT_SECONDS = 2.0
 
-# How long the POST of a notification (other than ``notifications/initialized``) waits for its
-# answer, at most. The SDK's writer sends a notification inline, so a slow answer holds up every
-# other message of the session, such as a sibling call's ``notifications/cancelled``.
+# How long the POST of a notification (other than ``notifications/initialized``), or of the
+# client's reply to a server's request, waits for its answer, at most. The SDK's writer sends
+# them inline, so a slow answer holds up every other message of the session, such as a sibling
+# call's ``notifications/cancelled``.
 NOTIFICATION_TIMEOUT_SECONDS = 1.0
+
+# Marks the error answer ``SessionWatch`` gives the SDK for a request that never left (no
+# connection to the server): random per process, so no server can send it.
+_NOT_SENT_MARK = secrets.token_hex(16)
 
 
 @dataclass(frozen=True)
 class _Sent:
     """What a POST carries, parsed once: a JSON-RPC request (a method and an id), a notification
-    (a method, no id), or anything else (a reply to a server's request, a streamed body)."""
+    (a method, no id), the client's reply to a server's request (an id and a result or an
+    error), or anything else (a streamed body)."""
 
     method: str | None = None
     id: Any = None
     is_request: bool = False
     is_notification: bool = False
+    is_reply: bool = False
 
 
 def _describe_failure(exc: BaseException) -> str:
@@ -68,8 +76,11 @@ def _sent(request: httpx2.Request) -> _Sent:
         message = json.loads(request.content)
     except Exception:  # a streamed or unexpected body
         return _Sent()
-    if not isinstance(message, dict) or "method" not in message:
+    if not isinstance(message, dict):
         return _Sent()
+    if "method" not in message:
+        is_reply = "id" in message and ("result" in message or "error" in message)
+        return _Sent(id=message.get("id"), is_reply=is_reply)
     method = message.get("method")
     if "id" in message:
         return _Sent(method, message["id"], is_request=True)
@@ -112,6 +123,35 @@ async def _error_body(response: httpx2.Response) -> tuple[ErrorData | None, str 
 # (Envoy, Istio: "upstream connect error or disconnect/reset before headers") sends it also after
 # the upstream server ran the request.
 _NOT_PROCESSED = frozenset({400, 403, 405, 406, 408, 413, 414, 415, 429, 431})
+
+
+def not_sent_by_watch(exc: BaseException) -> bool:
+    """Whether ``exc`` is the error ``SessionWatch`` answered a request with that never left."""
+    error = getattr(exc, "error", None)
+    data = getattr(error, "data", None)
+    return isinstance(data, dict) and data.get("nooa_not_sent") == _NOT_SENT_MARK
+
+
+def _not_sent_answer(
+    request: httpx2.Request, request_id: Any, exc: BaseException
+) -> httpx2.Response:
+    """The SDK's answer to a request that could not connect: not a byte of it left."""
+    answer = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {
+            "code": INTERNAL_ERROR,
+            "message": f"the MCP server could not be reached ({_describe_failure(exc)}); "
+            "the request was not sent",
+            "data": {"nooa_not_sent": _NOT_SENT_MARK},
+        },
+    }
+    return httpx2.Response(
+        httpx2.codes.OK,
+        headers={"content-type": "application/json"},
+        content=json.dumps(answer).encode(),
+        request=request,
+    )
 
 
 def _refusal_answer(
@@ -171,8 +211,13 @@ async def _initialize_or_open_failed(session: ClientSession) -> None:
         anyio.BrokenResourceError,
         anyio.EndOfStream,
     ) as exc:
-        if isinstance(exc, MCPError) and exc.error.code != CONNECTION_CLOSED:
-            raise  # the server's answer, or a timeout: not a connection that ended
+        if isinstance(exc, MCPError) and (exc.error.code, exc.error.message) != (
+            CONNECTION_CLOSED,
+            "Connection closed",
+        ):
+            # The server's answer (even with the code -32000 the SDK uses), or a timeout: not a
+            # connection that ended. Passed on as it is, not resent.
+            raise
         raise SessionOpenFailed(
             f"the MCP session failed while it opened: {_describe_failure(exc)}; "
             "the call was not sent"
@@ -228,8 +273,9 @@ class SessionWatch:
     or fails in transit, which would otherwise end the SDK's writer and the session with it;
     only ``notifications/initialized`` that fails so fails the opening (``guard``).
 
-    The event stream's GET answered with HTTP 401 or 404 ends the session as on a POST: the SDK
-    would give the stream up quietly, and the server's messages with it.
+    The event stream's GET answered with any HTTP error (a 404 or 405 from a server without a
+    GET route, or a 401) is logged and does not end the session: the calls go on, without the
+    server's messages. Only the answer to a POST proves the session or its token gone.
 
     Any other HTTP error to a request without a JSON-RPC error in its body that the SDK accepts
     (``_error_body``), such as a 429 or a 504, answers that request alone: the SDK would
@@ -351,13 +397,24 @@ class SessionWatch:
                             + _describe_failure(exc)
                         )
                     )
-                elif sent.is_notification and isinstance(exc, httpx2.TransportError):
+                elif (sent.is_notification or sent.is_reply) and isinstance(
+                    exc, httpx2.TransportError
+                ):
+                    # Not answered in time (or broke off): the SDK's writer goes on. A reply that
+                    # did not arrive leaves the call that waits on the server to its own timeout.
                     logger.warning(
-                        "MCP server did not answer the notification %r (%s); ignored",
-                        sent.method,
+                        "MCP server did not answer the %s (%s); ignored",
+                        f"notification {sent.method!r}"
+                        if sent.is_notification
+                        else "client's reply",
                         _describe_failure(exc),
                     )
                     return httpx2.Response(httpx2.codes.ACCEPTED, request=request)
+                elif self._open and sent.is_request and isinstance(exc, httpx2.ConnectError):
+                    # No connection to the server: not a byte of the request left. Its answer
+                    # says so (``not_sent_by_watch``); a call sent nothing, and goes to a new
+                    # session (``nooa.mcp.tool``).
+                    return _not_sent_answer(request, sent.id, exc)
                 raise
             finally:
                 if initialized:
@@ -384,7 +441,7 @@ class SessionWatch:
         elif sent.method == "notifications/initialized":
             # Longer than ``guard`` waits for it, so that the guard decides.
             read = self._initialized_seconds + 1.0
-        elif sent.is_notification:
+        elif sent.is_notification or sent.is_reply:
             read = NOTIFICATION_TIMEOUT_SECONDS
         elif sent.is_request and self._post_read is not None:
             read = self._post_read
@@ -407,6 +464,18 @@ class SessionWatch:
             return response
         if response.is_redirect:
             return response  # the SDK follows it, or reports one it does not follow
+        if stream:
+            # The event stream alone, whatever the status (a server without a GET route answers
+            # 404 or 405): the SDK tries it again a few times, then goes on without it, and the
+            # server's messages with it. A POST's 401 or 404 still proves the session gone.
+            logger.log(
+                logging.DEBUG if response.status_code == 405 else logging.WARNING,
+                "MCP server refused the event stream's GET with HTTP %s %s; the session goes on "
+                "without server-to-client messages",
+                response.status_code,
+                response.reason_phrase,
+            )
+            return response
         is_request = sent.is_request
         unauthorized = response.status_code == httpx2.codes.UNAUTHORIZED
         refused = httpx2.HTTPStatusError(
@@ -430,15 +499,12 @@ class SessionWatch:
                 )
             self.fail(
                 ConnectionError(
-                    "the MCP server no longer knows the session: it answered "
-                    + ("the event stream's GET" if stream else "a message the client sent")
-                    + " with HTTP 404"
+                    "the MCP server no longer knows the session: it answered a message the client "
+                    "sent with HTTP 404"
                     + ("; a call in flight may have run" if self._open else " while it opened")
                 )
             )
             return response
-        if stream:
-            return response  # any other refusal: the SDK tries the stream again, or goes without
         if sent.is_notification:
             # Nothing waits on a notification: the session and the calls in flight go on.
             logger.warning(
