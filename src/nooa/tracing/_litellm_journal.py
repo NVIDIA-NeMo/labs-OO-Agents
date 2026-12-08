@@ -35,6 +35,7 @@ from weakref import WeakValueDictionary
 from litellm.integrations.custom_logger import CustomLogger
 from opentelemetry import trace as otel_trace
 
+from nooa.tracing._exporter_context import exporter_callback
 from nooa.tracing._journal_builder import _encode_image
 from nooa.tracing._secret_scrubber import scrub_value
 from nooa.tracing._session import get_session
@@ -292,7 +293,9 @@ def _post_json(
 # no existing :class:`MessageJournalCallback`, and each append a fresh
 # one -- the per-Destination refcount only converges shared state when
 # both exporters land on the *same* callback object.
-_INSTALL_LOCK = threading.Lock()
+# Configuration commits and callback admission share this short lock. Never
+# hold it through file/HTTP I/O; a transaction may register more than one sink.
+_INSTALL_LOCK = threading.RLock()
 
 
 # In-flight journal POST threads.  ``flush_pending`` waits on them so
@@ -420,7 +423,7 @@ class MessageJournalCallback(CustomLogger):
         # litellm_call_id -> (input_skeleton, span_id | None). Entries
         # are removed in log_success_event / log_failure_event.
         self._call_inputs: dict[str, tuple[list[dict], str | None]] = {}
-        self._lock = threading.Lock()
+        self._lock = _INSTALL_LOCK
 
     # ------------------------------------------------------------------
     # Destination management
@@ -695,7 +698,7 @@ class FileMessageJournalCallback(MessageJournalCallback):
     def __init__(self, writer: Any) -> None:
         CustomLogger.__init__(self)
         self._call_inputs: dict[str, tuple[list[dict], str | None]] = {}
-        self._lock = threading.Lock()
+        self._lock = _INSTALL_LOCK
         self._writers: dict[Any, int] = {writer: 1}
         self._sent_hashes: dict[Any, dict[str, set[str]]] = {writer: {}}
         self._writer_locks: dict[Any, WeakValueDictionary[str, Any]] = {
@@ -747,16 +750,29 @@ class FileMessageJournalCallback(MessageJournalCallback):
                         for h, content in blocks.items()
                         if h not in sent
                     ]
+                    ticket = writer._begin_callback() if new_entries else None
                 if new_entries:
                     # Revocation may now proceed; this admitted append may finish.
                     # Failed appends leave hashes retryable on the next call.
-                    writer.append_blocks(session_id, new_entries)
-                    with self._lock:
-                        if self._sent_hashes.get(writer) is sessions:
-                            sent.update(entry["hash"] for entry in new_entries)
+                    try:
+                        with exporter_callback():
+                            writer.append_blocks(session_id, new_entries)
+                        with self._lock:
+                            if self._sent_hashes.get(writer) is sessions:
+                                sent.update(entry["hash"] for entry in new_entries)
+                    finally:
+                        writer._end_callback(ticket)
 
     def _send_call(self, session_id: str, record: dict) -> None:
         with self._lock:
-            writers = list(self._writers)
-        for writer in writers:
-            writer.append_call(session_id, record)
+            writers = [(writer, self._sent_hashes[writer]) for writer in self._writers]
+        for writer, sessions in writers:
+            with self._lock:
+                if self._sent_hashes.get(writer) is not sessions:
+                    continue
+                ticket = writer._begin_callback()
+            try:
+                with exporter_callback():
+                    writer.append_call(session_id, record)
+            finally:
+                writer._end_callback(ticket)

@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
+from nooa.tracing._exporter_context import leased_checkpoint, leased_generation
 from nooa.tracing._file_locks import file_locks
 from nooa.tracing._otlp_serialize import build_resource_spans
 
@@ -43,9 +44,44 @@ class JournalFileWriter:
         self.trace_dir = Path(trace_dir)
         self.trace_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._idle = threading.Condition(self._lock)
+        self._callback_sequence = 0
+        self._callback_active: dict[int, int] = {}
         self._file_locks = file_locks
         self._initialized_files: set[Path] = set()
         self._default_session: str | None = None
+
+    def _begin_callback(self) -> int:
+        """Admit while the callback still holds its short membership lock."""
+        with self._idle:
+            self._callback_sequence += 1
+            ticket = self._callback_sequence
+            self._callback_active[ticket] = threading.get_ident()
+            return ticket
+
+    def _end_callback(self, ticket: int) -> None:
+        """Release completion ownership even after a failed physical append."""
+        with self._idle:
+            del self._callback_active[ticket]
+            self._idle.notify_all()
+
+    def _callback_checkpoint(self) -> int:
+        """Capture admitted records without joining filesystem I/O."""
+        with self._idle:
+            return self._callback_sequence
+
+    def _flush_callbacks_until(self, checkpoint: int, timeout: float | None) -> bool:
+        """Wait only for covered records; a callback cannot join its own append."""
+        with self._idle:
+            if any(
+                ticket <= checkpoint and thread == threading.get_ident()
+                for ticket, thread in self._callback_active.items()
+            ):
+                return False
+            return self._idle.wait_for(
+                lambda: not any(ticket <= checkpoint for ticket in self._callback_active),
+                timeout=timeout,
+            )
 
     def path_for_session(self, session_id: str | None) -> Path:
         if not session_id:
@@ -179,7 +215,7 @@ class JournalFileExporter(SpanExporter):
             return SpanExportResult.FAILURE
         return SpanExportResult.SUCCESS
 
-    def _deactivate(self, generation: int | None = None) -> None:
+    def _deactivate(self, generation: int | None = None) -> int:
         """Revoke new journal records at cutover, before unrelated I/O drains."""
         import litellm
 
@@ -189,17 +225,26 @@ class JournalFileExporter(SpanExporter):
             if not self._callback_registered or (
                 generation is not None and generation != self._generation
             ):
-                return
+                return self._writer._callback_checkpoint()
             self._callback_registered = False
             self._callback.remove_writer(self._writer)
             if not self._callback.has_writers():
                 litellm.callbacks = [c for c in litellm.callbacks if c is not self._callback]
+            return self._writer._callback_checkpoint()
 
     def shutdown(self) -> None:
-        self._deactivate()
+        """Direct calls drain records; a selection's owner retains that obligation."""
+        generation = leased_generation(self)
+        checkpoint = self._deactivate(generation)
+        if generation is None:
+            self._writer._flush_callbacks_until(checkpoint, None)
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
-        return True
+        """Use a captured selection boundary when called through NOOA's processor."""
+        checkpoint = leased_checkpoint(self)
+        if checkpoint is None:
+            checkpoint = self._writer._callback_checkpoint()
+        return self._writer._flush_callbacks_until(checkpoint, timeout_millis / 1000)
 
     def describe(self, session_id: str | None = None) -> str:
         name = f"{session_id}.nooa.jsonl" if session_id else "*.nooa.jsonl"

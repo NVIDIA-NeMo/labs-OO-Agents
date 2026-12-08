@@ -277,6 +277,18 @@ failed teardown remains reachable by subsequent provider shutdown. Reentrant
 callbacks cannot join their own dispatch/export; that retirement remains owned
 for a subsequent control operation rather than blocking the callback.
 Explicit reinitialization transfers unfinished retirement to the new owner.
+Reentrancy is checked across exporter callbacks, not just within one selection,
+so two cleanup callbacks cannot join each other's retirement. Custom exporter
+instances (including subclasses with their own lifecycle) cannot be reselected
+while an earlier selection still owns their teardown; use a fresh instance or
+wait for retirement. Built-in generation-aware instances support re-selection.
+
+Journal registration activation and routing publication share a short admission
+transaction. Failed construction or activation cannot expose a temporarily
+reactivated destination. The admission lock never encloses file or HTTP I/O.
+Portable-journal callback appends have their own completion tickets: cutover
+does not wait for them, but final shutdown drains the records already admitted.
+It does not wait for unfinished model calls or promise an atomic call record.
 
 Flush captures the selected and retired processors and their admitted span work
 under one control boundary. A captured selection cannot disappear from that flush
@@ -285,6 +297,13 @@ are also included, without waiting for future writes. Remaining timeout is share
 across NOOA waits and passed to SDK/exporter flush calls. An SDK or custom exporter
 that ignores its timeout cannot be preempted; this is not a hard network-I/O
 deadline or a guarantee of remote delivery.
+Synchronous file flushes do not join retirement of later, uncovered writes.
+Public exporter overrides still run through the captured generation/checkpoint;
+an inherited SDK no-op flush is success, while an explicit `False` is preserved.
+If SDK batch shutdown returns with an export still running, the selection stays
+owned, further worker exports are rejected, and subsequent flushes account for
+that admitted export until it exits. SDK shutdown return alone is not evidence
+that the export completed.
 
 If shutdown rejects a proposed journal exporter, its constructor registration
 is undone without unregistering other exporters' shared destinations.

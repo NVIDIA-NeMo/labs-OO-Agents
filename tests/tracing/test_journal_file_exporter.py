@@ -310,14 +310,15 @@ def test_stalled_journal_blocks_do_not_lock_another_session(tmp_path, monkeypatc
         exporter.shutdown()
 
 
-def test_queued_block_send_cannot_revive_a_revoked_writer():
+def test_queued_block_send_cannot_revive_a_revoked_writer(tmp_path):
     """A stale dedup waiter cannot send or mutate a reselected writer's state."""
+    from nooa.tracing._journal_file_exporter import JournalFileWriter
     from nooa.tracing._litellm_journal import FileMessageJournalCallback
 
     blocked, release, queued = (threading.Event() for _ in range(3))
     written = []
 
-    class Writer:
+    class Writer(JournalFileWriter):
         def append_blocks(self, session, blocks):
             """Keep one old generation admitted while a fresh one can progress."""
             written.append([block["hash"] for block in blocks])
@@ -325,7 +326,7 @@ def test_queued_block_send_cannot_revive_a_revoked_writer():
                 blocked.set()
                 assert release.wait(timeout=10)
 
-    writer = Writer()
+    writer = Writer(tmp_path)
     callback = FileMessageJournalCallback(writer)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(callback._send_new_blocks, "session", {"old": "old content"})

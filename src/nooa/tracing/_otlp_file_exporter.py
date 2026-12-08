@@ -23,6 +23,7 @@ from pathlib import Path
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
+from nooa.tracing._exporter_context import leased_checkpoint, leased_generation
 from nooa.tracing._file_locks import file_locks
 from nooa.tracing._otlp_serialize import build_resource_spans
 
@@ -69,7 +70,7 @@ class OtlpJsonFileExporter(SpanExporter):
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         """Export spans, routing each to the file matching its ``session.id``."""
-        return self._export_admitted(spans, None)
+        return self._export_admitted(spans, leased_generation(self))
 
     def _export_admitted(
         self, spans: Sequence[ReadableSpan], generation: int | None
@@ -173,11 +174,14 @@ class OtlpJsonFileExporter(SpanExporter):
 
     def shutdown(self) -> None:
         """Stop accepting exports, then wait for admitted appends to finish."""
-        self._finish_shutdown(self._begin_shutdown())
+        self._finish_shutdown(self._begin_shutdown(leased_generation(self)))
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         """Wait for entered appends, not writes admitted after this boundary."""
-        return self._flush_until(self._flush_checkpoint(), timeout_millis / 1000)
+        checkpoint = leased_checkpoint(self)
+        if checkpoint is None:
+            checkpoint = self._flush_checkpoint()
+        return self._flush_until(checkpoint, timeout_millis / 1000)
 
     def _flush_checkpoint(self) -> int:
         """Capture a boundary without stopping admission or doing filesystem I/O."""

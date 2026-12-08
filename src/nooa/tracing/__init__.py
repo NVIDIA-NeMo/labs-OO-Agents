@@ -577,8 +577,23 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
 
 def _configure_exporters(multi: ExporterSpanProcessor, exporters: list[SpanExporter]) -> None:
     """Stage transactionally; close and register all retirements before publication."""
+    from nooa.tracing._litellm_journal import _INSTALL_LOCK
+
     created: list[ExporterSelection] = []
     retired: list[ExporterSelection] = []
+    retained_ids: set[int] = set()
+
+    def discard_staged() -> None:
+        """Revoke unpublished registrations while callback admission is locked."""
+        for processor in created:
+            processor.close()
+        multi.register(created)
+        for exp in exporters:
+            if id(exp) not in retained_ids and isinstance(
+                exp, (JournalFileExporter, JournalExporter)
+            ):
+                exp._deactivate()
+
     try:
         with multi._lock:
             multi._prune()
@@ -600,32 +615,38 @@ def _configure_exporters(multi: ExporterSpanProcessor, exporters: list[SpanExpor
                         old.remove(existing)
                         keep.append(existing)
                     else:
-                        if isinstance(
-                            exp, (OtlpJsonFileExporter, JournalFileExporter, JournalExporter)
-                        ):
-                            exp._activate()
+                        if type(exp) not in (
+                            OtlpJsonFileExporter,
+                            JournalFileExporter,
+                            JournalExporter,
+                        ) and any(proc.exporter.exporter is exp for proc in multi._pending):
+                            raise RuntimeError("Exporter is still retiring; use a new instance")
                         processor = _exporter_processor(exp, multi)
                         created.append(processor)
                         keep.append(processor)
+                # Readers take the same short journal admission lock. They
+                # cannot observe activation until the routing commit, nor a
+                # temporary registration rolled back after activation fails.
+                with _INSTALL_LOCK:
+                    try:
+                        for processor in created:
+                            processor.exporter.activate()
+                    except BaseException:
+                        discard_staged()
+                        raise
+                    for proc in old:
+                        assert isinstance(proc, ExporterSelection)
+                        proc.close()
+                        retired.append(proc)
+                    multi.register(retired)
+                    multi._span_processors = tuple(keep)
             except BaseException:
                 # Revoke staged leases before another transaction can adopt
                 # these instances. Only their potentially blocking cleanup is
                 # deferred until after the control lock has been released.
-                for processor in created:
-                    processor.close()
-                multi.register(created)
-                for exp in exporters:
-                    if id(exp) not in retained_ids and isinstance(
-                        exp, (JournalFileExporter, JournalExporter)
-                    ):
-                        exp._deactivate()
+                with _INSTALL_LOCK:
+                    discard_staged()
                 raise
-            for proc in old:
-                assert isinstance(proc, ExporterSelection)
-                proc.close()
-                retired.append(proc)
-            multi.register(retired)
-            multi._span_processors = tuple(keep)
     except BaseException:
         for processor in created:
             with contextlib.suppress(Exception):

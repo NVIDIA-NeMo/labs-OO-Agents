@@ -21,9 +21,22 @@ from nooa.viewer.otlp_store import _resolve_message
 
 class FakeWriter:
     def __init__(self) -> None:
+        """Keep synchronous records and the callback writer's admission protocol."""
         self.blocks: dict[str, str] = {}
         self.calls: list[tuple[str, dict]] = []
         self.block_sessions: list[str] = []
+        self._sequence = 0
+        self._active: set[int] = set()
+
+    def _begin_callback(self) -> int:
+        """Account for an in-memory append just as the real writer does."""
+        self._sequence += 1
+        self._active.add(self._sequence)
+        return self._sequence
+
+    def _end_callback(self, ticket: int) -> None:
+        """Failed appends must release completion ownership too."""
+        self._active.remove(ticket)
 
     def append_blocks(self, session_id: str, blocks: list[dict[str, str]]) -> None:
         if not blocks:  # JournalFileWriter.append_blocks writes nothing for []
@@ -42,10 +55,12 @@ class FailingWriter(FakeWriter):
 
 @pytest.fixture
 def writer(monkeypatch):
+    """Check call content and balanced completion ownership without filesystem I/O."""
     writer = FakeWriter()
     monkeypatch.setattr(litellm, "callbacks", [FileMessageJournalCallback(writer)])
     set_journal_payload(None)
     yield writer
+    assert not writer._active
     set_journal_payload(None)
 
 

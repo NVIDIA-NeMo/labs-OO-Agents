@@ -12,6 +12,11 @@ from typing import Any
 from opentelemetry.sdk.trace import ReadableSpan, SynchronousMultiSpanProcessor
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
+from nooa.tracing._exporter_context import (
+    exporter_callback,
+    exporter_lease,
+    in_exporter_callback,
+)
 from nooa.tracing._journal_exporter import JournalExporter
 from nooa.tracing._journal_file_exporter import JournalFileExporter
 from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter
@@ -31,58 +36,75 @@ class SelectedExporter(SpanExporter):
         )
         self.selection: ExporterSelection | None = None
         self._shutdown_done = False
+        self._callback_checkpoint: int | None = None
+
+    def activate(self) -> None:
+        """Activate built-in leases atomically with selection publication."""
+        if isinstance(self.exporter, (OtlpJsonFileExporter, JournalExporter, JournalFileExporter)):
+            self.exporter._activate()
+            self.generation = self.exporter._generation
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         """Complete admitted sends, even when delayed until after cutover."""
         selection = self.selection
         thread = threading.get_ident()
+        ticket = None
         if selection is not None:
             with selection._idle:
-                selection._exporting[thread] = selection._exporting.get(thread, 0) + 1
+                if selection._exports_closed:
+                    return SpanExportResult.FAILURE
+                selection._export_sequence += 1
+                ticket = selection._export_sequence
+                selection._exporting[ticket] = thread
         try:
-            if isinstance(self.exporter, OtlpJsonFileExporter):
-                return self.exporter._export_admitted(spans, self.generation)
-            return self.exporter.export(spans)
+            with exporter_callback(), exporter_lease(self.exporter, self.generation):
+                return self.exporter.export(spans)
         finally:
-            if selection is not None:
+            if selection is not None and ticket is not None:
                 with selection._idle:
-                    selection._exporting[thread] -= 1
-                    if not selection._exporting[thread]:
-                        del selection._exporting[thread]
+                    del selection._exporting[ticket]
+                    selection._refresh_done()
                     selection._idle.notify_all()
 
     def close(self) -> None:
         """Revoke new direct/callback admission without waiting for accepted I/O."""
         if isinstance(self.exporter, OtlpJsonFileExporter):
             self.exporter._begin_shutdown(self.generation)
-        elif isinstance(self.exporter, (JournalExporter, JournalFileExporter)):
+        elif isinstance(self.exporter, JournalFileExporter):
+            self._callback_checkpoint = self.exporter._deactivate(self.generation)
+        elif isinstance(self.exporter, JournalExporter):
             self.exporter._deactivate(self.generation)
 
     def shutdown(self) -> None:
         """Do not stop a newer activation while draining this selection."""
         if self._shutdown_done:
             return
-        if isinstance(self.exporter, OtlpJsonFileExporter):
-            self.exporter._finish_shutdown(self.generation)
-        elif isinstance(self.exporter, JournalFileExporter):
-            self.exporter._deactivate(self.generation)
-        elif isinstance(self.exporter, JournalExporter):
-            self.exporter._shutdown_generation(self.generation)
-        else:
+        with exporter_callback(), exporter_lease(self.exporter, self.generation):
             self.exporter.shutdown()
         self._shutdown_done = True
 
     def checkpoint(self) -> int | None:
-        """Include direct JSONL exports already entered at the flush boundary."""
+        """Include entered JSONL exports and admitted portable callback records."""
         if isinstance(self.exporter, OtlpJsonFileExporter):
             return self.exporter._flush_checkpoint()
+        if isinstance(self.exporter, JournalFileExporter):
+            if self._callback_checkpoint is not None:
+                return self._callback_checkpoint
+            return self.exporter._writer._callback_checkpoint()
         return None
+
+    def drain_callbacks(self, timeout: float | None = None) -> bool:
+        """Cutover does not wait for portable records; final shutdown must do so."""
+        if isinstance(self.exporter, JournalFileExporter) and self._callback_checkpoint is not None:
+            return self.exporter._writer._flush_callbacks_until(self._callback_checkpoint, timeout)
+        return True
 
     def flush_checkpoint(self, checkpoint: int | None, timeout_millis: int) -> bool:
         """Flush captured work without waiting for a newer file generation."""
-        if isinstance(self.exporter, OtlpJsonFileExporter) and checkpoint is not None:
-            return self.exporter._flush_until(checkpoint, timeout_millis / 1000)
-        return self.exporter.force_flush(timeout_millis)
+        with exporter_callback(), exporter_lease(self.exporter, self.generation, checkpoint):
+            # The SDK base implementation returns None for its inherited no-op.
+            # An exporter implementing flushing can still explicitly refuse it.
+            return self.exporter.force_flush(timeout_millis) is not False
 
 
 class ExporterSelection(SecretScrubSpanProcessor):
@@ -97,6 +119,9 @@ class ExporterSelection(SecretScrubSpanProcessor):
         self._sequence = 0
         self._active: dict[int, int] = {}
         self._exporting: dict[int, int] = {}
+        self._export_sequence = 0
+        self._exports_closed = False
+        self._sdk_stopped = False
         self._closed = False
         self._done = False
         self._finishing: int | None = None
@@ -112,7 +137,8 @@ class ExporterSelection(SecretScrubSpanProcessor):
             ticket = self._sequence
             self._active[ticket] = threading.get_ident()
         try:
-            super().on_end(span)
+            with exporter_callback():
+                super().on_end(span)
         finally:
             with self._idle:
                 del self._active[ticket]
@@ -124,56 +150,92 @@ class ExporterSelection(SecretScrubSpanProcessor):
             self._closed = True
             self.exporter.close()
 
-    def checkpoint(self) -> tuple[int, int | None]:
+    def checkpoint(self) -> tuple[int, int, int | None]:
         """Called at the same control boundary that captures processor selection."""
-        return self._sequence, self.exporter.checkpoint()
+        return self._sequence, self._export_sequence, self.exporter.checkpoint()
+
+    def _refresh_done(self) -> bool:
+        """Only sealed exports and completed callback I/O release ownership."""
+        if (
+            self._sdk_stopped
+            and self._exports_closed
+            and self.exporter._shutdown_done
+            and not self._active
+            and not self._exporting
+            and self.exporter.drain_callbacks(timeout=0)
+        ):
+            self._done = True
+        return self._done
 
     def _reentrant(self) -> bool:
         """A callback cannot synchronously join the work that invoked it."""
         thread = threading.get_ident()
         return (
-            thread in self._active.values()
-            or thread in self._exporting
+            in_exporter_callback()
+            or thread in self._active.values()
+            or thread in self._exporting.values()
             or thread in (self._finishing, self._flushing)
         )
 
-    def finish_retirement(self, *, wait: bool = True) -> bool:
+    def finish_retirement(self, *, drain_callbacks: bool = False) -> bool:
         """Claim cleanup or join its owner; interrupted attempts remain owned."""
         with self._idle:
             if self._done:
                 return True
-            if self._reentrant() or (not wait and self._active):
+            if self._reentrant():
                 return False
-        if not self._finish_lock.acquire(blocking=wait):
-            return False
+        self._finish_lock.acquire()
         try:
             with self._idle:
                 if self._done:
                     return True
                 self._finishing = threading.get_ident()
                 self._idle.wait_for(lambda: not self._active)
-            self.inner.shutdown()
+            if not self._sdk_stopped:
+                with exporter_callback():
+                    self.inner.shutdown()
+                with self._idle:
+                    # An SDK shutdown may time out while export is still in
+                    # progress. Seal future worker entries, but keep that
+                    # admitted export owned until its finally block exits.
+                    self._exports_closed = True
+                    self._sdk_stopped = True
             # Some SDK processors mark themselves stopped before exporter
             # shutdown. If that attempt failed, a retry must still reach it.
-            self.exporter.shutdown()
+            with exporter_callback():
+                self.exporter.shutdown()
+            if drain_callbacks:
+                self.exporter.drain_callbacks()
             with self._idle:
-                self._done = True
-            return True
+                return self._refresh_done()
         finally:
             with self._idle:
                 self._finishing = None
                 self._idle.notify_all()
             self._finish_lock.release()
 
-    def flush_checkpoint(self, checkpoint: tuple[int, int | None], timeout_millis: int) -> bool:
+    def flush_checkpoint(
+        self, checkpoint: tuple[int, int, int | None], timeout_millis: int
+    ) -> bool:
         """Wait for boundary work even if its selection retires during the wait."""
         deadline = monotonic() + timeout_millis / 1000
-        ticket, file_ticket = checkpoint
+        ticket, export_ticket, file_ticket = checkpoint
         with self._idle:
             if self._done:
                 return True
             if self._reentrant() or not self._idle.wait_for(
                 lambda: not any(item <= ticket for item in self._active),
+                timeout=max(0.0, deadline - monotonic()),
+            ):
+                return False
+        if isinstance(self.exporter.exporter, (OtlpJsonFileExporter, JournalFileExporter)):
+            # These synchronous processors have no SDK queue to flush. Joining
+            # retirement here could wait for unrelated post-checkpoint writes.
+            remaining = max(0, int((deadline - monotonic()) * 1000))
+            return self.exporter.flush_checkpoint(file_ticket, remaining)
+        with self._idle:
+            if not self._idle.wait_for(
+                lambda: not any(item <= export_ticket for item in self._exporting),
                 timeout=max(0.0, deadline - monotonic()),
             ):
                 return False
@@ -185,8 +247,10 @@ class ExporterSelection(SecretScrubSpanProcessor):
                     return True
                 self._flushing = threading.get_ident()
             remaining = max(0, int((deadline - monotonic()) * 1000))
-            if not self.inner.force_flush(remaining):
-                return False
+            if not self._sdk_stopped:
+                with exporter_callback():
+                    if not self.inner.force_flush(remaining):
+                        return False
             remaining = max(0, int((deadline - monotonic()) * 1000))
             return self.exporter.flush_checkpoint(file_ticket, remaining)
         finally:
@@ -217,7 +281,12 @@ class ExporterSpanProcessor(SynchronousMultiSpanProcessor):
 
     def _prune(self) -> None:
         """Only completed teardown releases provider ownership."""
-        self._pending = {selection: None for selection in self._pending if not selection._done}
+        remaining = {}
+        for selection in self._pending:
+            with selection._idle:
+                if not selection._refresh_done():
+                    remaining[selection] = None
+        self._pending = remaining
 
     def close(self) -> None:
         """Revoke final span and callback admission before waiting for old work."""
@@ -227,7 +296,7 @@ class ExporterSpanProcessor(SynchronousMultiSpanProcessor):
             selection.close()
             self._pending[selection] = None
 
-    def _flush_boundary(self) -> list[tuple[ExporterSelection, tuple[int, int | None]]]:
+    def _flush_boundary(self) -> list[tuple[ExporterSelection, tuple[int, int, int | None]]]:
         """Capture selection and admitted work atomically, then release control."""
         with self._lock:
             self._prune()
@@ -257,7 +326,7 @@ class ExporterSpanProcessor(SynchronousMultiSpanProcessor):
         error = None
         for selection in selections:
             try:
-                selection.finish_retirement()
+                selection.finish_retirement(drain_callbacks=True)
             except Exception as exc:
                 error = error or exc
         with self._lock:

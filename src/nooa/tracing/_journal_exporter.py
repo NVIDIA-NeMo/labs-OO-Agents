@@ -31,6 +31,8 @@ from typing import TYPE_CHECKING
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
+from nooa.tracing._exporter_context import leased_generation
+
 if TYPE_CHECKING:
     from nooa.tracing._litellm_journal import MessageJournalCallback
 
@@ -108,7 +110,8 @@ class JournalExporter(SpanExporter):
 
     def shutdown(self) -> None:
         """Revoke new journal sends, then join already dispatched HTTP work."""
-        self._shutdown_generation(self._generation)
+        generation = leased_generation(self)
+        self._shutdown_generation(self._generation if generation is None else generation)
 
     def _deactivate(self, generation: int | None = None) -> None:
         """Drop this exporter's base URL from the shared callback.
