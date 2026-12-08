@@ -308,6 +308,9 @@ class AtomACPAgent:
         # Receipts of prompts still waiting for their turn, by session: Stop
         # answers them "cancelled" and withdraws the ones not yet consumed.
         self._prompts: dict[str, list[Receipt]] = {}
+        # Receipts of prompts a Stop could not withdraw (the record was not written). They
+        # outlive their prompt request, so a later Stop can still take the message back.
+        self._unwithdrawn: dict[str, list[Receipt]] = {}
         # How many session/prompt requests of each session are waiting in
         # ``_finish``, and the messages Pool handed over with
         # ``_poolside/session_steer`` meanwhile (receipt, text), in order:
@@ -1179,18 +1182,25 @@ class AtomACPAgent:
         # took is withdrawn and returns "cancelled"; the one the running turn
         # took returns "cancelled" with it. Injected messages stay queued.
         # A withdrawal whose record could not be written leaves its prompt queued. Its receipt
-        # stays tracked, so another Stop can try again, and the rest of this Stop still runs.
+        # is kept apart from the open prompts, because the prompt request may end (the session
+        # cancels it) while its message is still queued. Another Stop tries again; the receipt
+        # goes once the message is withdrawn or a turn has taken it.
         tracked = self._prompts.get(session_id, [])
-        for receipt in list(tracked):
+        failed = self._unwithdrawn.pop(session_id, [])
+        still_failed: list[Receipt] = []
+        for receipt in [*failed, *(r for r in tracked if r not in failed)]:
             try:
                 session.withdraw(receipt)
             except Exception:
                 logger.warning(
                     "Stop could not withdraw a queued prompt; it stays queued", exc_info=True
                 )
+                still_failed.append(receipt)
                 continue
             with suppress(ValueError):
                 tracked.remove(receipt)
+        if still_failed:
+            self._unwithdrawn[session_id] = still_failed
         if not tracked:
             self._prompts.pop(session_id, None)
         # Messages Pool handed over during the prompt go with it: the ones

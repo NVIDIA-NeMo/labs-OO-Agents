@@ -764,20 +764,41 @@ class Session:
             item_to_json(medium)
         # Each picture is admitted as a copy. Queued items are told apart by identity, so one
         # object sent with two messages would be taken back with the wrong one.
+        parts: list[Any] = [as_data(medium) for medium in media or ()]
+        if text or not parts:
+            parts.append(text)
+        if len(parts) == 1:
+            return self.admit(parts[0], channel="user_messages", source=source)
+        # The parts are recorded together, before any is queued: a write that fails leaves
+        # nothing queued, so no later turn can take a picture whose text was never admitted.
+        events = [
+            ItemAdmitted(
+                channel="user_messages",
+                item_json=item_to_json(part),
+                item_type=type_name(part),
+                source=source,
+            )
+            for part in parts
+        ]
+        for event in events:
+            event.item_id = str(event.id)
+        self.handle.events.record_batch(events)
+        self.info.turn_count += len(events)  # as the store counts it
+        ids = [event.item_id for event in events]
+        # The message is taken back as a whole: withdrawing the returned receipt also withdraws
+        # the pictures that came with it. Set before any listener hears of the parts, so a
+        # listener that takes the text back takes the pictures too.
+        self._message_parts[ids[-1]] = tuple(ids[:-1])
         # Listeners hear of the parts only once all are queued. A listener runs inline and may
         # admit a message of its own; it must not land between a picture and its text.
         self._held_updates = held = []
-        receipts: list[Receipt] = []
         try:
-            for medium in media or ():
-                receipts.append(self.admit(as_data(medium), channel="user_messages", source=source))
-            if text or not receipts:
-                receipts.append(self.admit(text, channel="user_messages", source=source))
-            if len(receipts) > 1:
-                # The message is taken back as a whole: withdrawing the returned receipt also
-                # withdraws the pictures that came with it. Set before any listener hears of
-                # the parts, so a listener that takes the text back takes the pictures too.
-                self._message_parts[receipts[-1].item_id] = tuple(r.item_id for r in receipts[:-1])
+            receipts = [
+                self._admit(
+                    part, channel="user_messages", source=source, item_id=item_id, record=False
+                )
+                for part, item_id in zip(parts, ids, strict=True)
+            ]
         finally:
             self._held_updates = None
             for update in held:

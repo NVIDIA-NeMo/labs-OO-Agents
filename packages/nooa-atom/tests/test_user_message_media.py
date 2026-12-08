@@ -240,3 +240,33 @@ async def test_a_listener_that_takes_the_text_back_takes_the_picture_with_it(mak
     session.send_message("the text", media=[_image()])
     assert taken == [True]
     assert session._agent.queue_manager.get_channel("user_messages").qsize() == 0
+
+
+async def test_a_message_whose_record_fails_leaves_no_picture_queued(make_session, monkeypatch):
+    session, _ = make_session(start=False)
+    queue = session._agent.queue_manager.get_channel("user_messages")
+    turns = session.info.turn_count
+
+    def failing(events):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(session.handle.events, "record_batch", failing)
+    with pytest.raises(OSError):
+        session.send_message("look", media=[_image()])
+    # Nothing was queued: no later turn can take the picture without its text.
+    assert queue.qsize() == 0 and session.info.turn_count == turns
+    assert not session._message_parts
+
+
+async def test_the_parts_of_a_message_are_recorded_in_one_write(make_session, monkeypatch):
+    session, _ = make_session(start=False)
+    writes: list[list[str]] = []
+    original = session.handle.events.record_batch
+
+    def recording(events):
+        writes.append([event.item_type for event in events])
+        return original(events)
+
+    monkeypatch.setattr(session.handle.events, "record_batch", recording)
+    session.send_message("look", media=[_image()])
+    assert len(writes) == 1 and len(writes[0]) == 2 and writes[0][-1].endswith("str")
