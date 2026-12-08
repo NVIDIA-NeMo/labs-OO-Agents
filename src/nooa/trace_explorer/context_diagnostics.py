@@ -20,6 +20,7 @@ _OPERATIONS = frozenset({"get", "getitem", "query", "collapse", "request"})
 # TruncationConfig. Trace Explorer's file loader remains an in-memory reader.
 _MAX_INPUT_SPANS = 100_000
 _MAX_REFERENCE_ITEMS = _MAX_TRACE_CONTEXT_REFS
+_REFERENCE_KINDS = ("Task", "PythonOutput", "Other")
 
 
 def _identity(value: Any, *, hex_length: int | None = None) -> str:
@@ -87,19 +88,36 @@ def _operation(span: dict[str, Any], config: TruncationConfig) -> dict[str, Any]
         for values in (tags, archived, summaries)
     ):
         raise ValueError("Incomplete context diagnostic reference arrays")
+    kinds = attrs.get(_PREFIX + "ref_kinds")
+    if _PREFIX + "ref_kinds" not in attrs:
+        # Legacy v1 captures do not identify event types. Never infer a type
+        # from a tag, summary membership, or event content.
+        kinds = [None] * len(ids)
+    elif not isinstance(kinds, (list, tuple)) or len(kinds) != len(ids):
+        raise ValueError("Incomplete context diagnostic reference kinds")
+    elif any(type(kind) is not str or kind not in _REFERENCE_KINDS for kind in kinds):
+        raise ValueError("Invalid context diagnostic reference kind")
     count = _count(attrs.get(_PREFIX + "ref_count"))
     omitted = _count(attrs.get(_PREFIX + "omitted_refs"))
     if count != len(ids) + omitted:
         raise ValueError("Inconsistent context diagnostic reference counts")
     refs = []
-    for event_id, tag, is_archived, is_summary in zip(ids, tags, archived, summaries, strict=True):
+    for event_id, tag, is_archived, is_summary, event_kind in zip(
+        ids, tags, archived, summaries, kinds, strict=True
+    ):
         _identity(event_id)
         _identity(tag)
         if type(is_archived) is not bool or type(is_summary) is not bool:
             raise ValueError("Invalid context diagnostic reference status")
         if len(refs) < config.trace_context_max_refs:
             refs.append(
-                {"id": event_id, "tag": tag, "archived": is_archived, "summary": is_summary}
+                {
+                    "id": event_id,
+                    "tag": tag,
+                    "archived": is_archived,
+                    "summary": is_summary,
+                    "kind": event_kind,
+                }
             )
     row = {
         "sequence": _count(attrs.get(_PREFIX + "sequence")),
@@ -183,6 +201,16 @@ def _relate(capture: dict[str, Any]) -> None:
             if ref["archived"] and not ref["summary"]
         }
         row["observed_archived_originals"] = len(originals)
+        kinds_by_original: dict[tuple[str, str], set[str | None]] = defaultdict(set)
+        for ref in row["refs"]:
+            if ref["archived"] and not ref["summary"]:
+                kinds_by_original[(row["manager_id"], ref["id"])].add(ref["kind"])
+        counts = dict.fromkeys((*_REFERENCE_KINDS, "unknown"), 0)
+        for kinds in kinds_by_original.values():
+            # Conflicting duplicate identities cannot establish a known type.
+            kind = next(iter(kinds)) if len(kinds) == 1 else None
+            counts[kind or "unknown"] += 1
+        row["observed_archived_originals_by_kind"] = counts
         repeated.update(originals)
         pending, ancestors = list(originals), set()
         while pending:
@@ -406,6 +434,12 @@ def format_context_diagnostics(report: dict[str, Any]) -> str:
                 )
                 summaries = sum(ref["summary"] for ref in row["refs"])
                 detail = f"{row['observed_archived_originals']} archived originals [{', '.join(tags)}]; {summaries} summary markers; {row['status']}; {row['omitted_refs']} omitted refs"
+                kinds = ", ".join(
+                    f"{kind}={count}"
+                    for kind, count in row["observed_archived_originals_by_kind"].items()
+                    if count
+                )
+                detail += "; original kinds: " + (kinds or "none observed")
             operation = row["operation"] + (" " + row["action"] if "action" in row else "")
             after = (
                 f"step {row['next_request_sequence']}; turn {_display(row['next_logical_turn'])}; {row['next_call_span_id'] or 'call unknown'}"
@@ -428,6 +462,7 @@ def format_context_diagnostics(report: dict[str, Any]) -> str:
     lines += [
         "Call metrics are references to existing logical-call spans, not another token ledger.",
         "Missing usage stays unknown; normalized cache zeros need not mean an explicit provider-reported zero.",
+        "Original kinds identify event categories, not evidence quality or model use. Older captures report unknown kinds.",
         "The ordinary Explorer file reader is unchanged; capture coverage does not certify the whole file or uninstrumented work.",
     ]
     return "\n".join(lines)

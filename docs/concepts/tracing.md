@@ -171,6 +171,16 @@ recursively. Archive IDs are capture-local, so agents with overlapping tags
 remain separate. The report counts repeated archived-original returns across
 operations, not duplicate entries within one batch.
 
+Archived-original counts also distinguish `Task`, `PythonOutput`, `Other`,
+and unknown event kinds. Recovering a task prompt therefore appears separately
+from recovering a tool observation. These are fixed categories; custom event
+type names and event text are not exported. Older captures have unknown kinds.
+Summary markers and active events are excluded, duplicates within a read count
+once, and conflicting kinds for one returned identity count as unknown.
+The breakdown covers collected references only; omitted references stay
+explicit. A `PythonOutput` return does not establish that its contents are
+relevant, correct, delivered to a model, or used to answer the question.
+
 For each operation, the report identifies the next recorded request for that
 archive. Each request marks the start of a logical call, before middleware
 and any recovery retries; it is not a per-attempt or post-middleware payload

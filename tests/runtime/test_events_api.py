@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for EventsApi — Skill wrapper for event queries."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from nooa import Agent
 from nooa.context_blocks import ResultStatus
 from nooa.events import PythonOutput, Task
+from nooa.runtime import events as events_module
 from nooa.unifiedllm import FakeLLMClient
 
 _LLM = FakeLLMClient()
@@ -236,6 +239,101 @@ def test_query_filters_execution_status_and_limit():
 
     assert len(failures) == 1
     assert failures[0].execution_count == 3
+
+
+def test_python_output_excerpt_returns_labeled_stdout():
+    agent = _TestAgent()
+    tag = agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="cell-1",
+            execution_count=1,
+            execution_status=ResultStatus.COMPLETE,
+            stdout="Revenue: $42",
+        )
+    )
+
+    excerpt = agent.events.python_output_excerpt(tag)
+
+    assert excerpt.startswith(f'PythonOutput tag="{tag}" (execution_status=complete)')
+    assert "stdout (bounded excerpt):\nRevenue: $42" in excerpt
+
+
+def test_python_output_excerpt_uses_configured_event_string_limit(monkeypatch):
+    agent = _TestAgent()
+    tag = agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="cell-1",
+            execution_count=1,
+            execution_status=ResultStatus.COMPLETE,
+            stdout="0123456789abcdef",
+        )
+    )
+    monkeypatch.setattr(
+        events_module,
+        "effective",
+        lambda _config: SimpleNamespace(event_format=SimpleNamespace(max_string=8)),
+    )
+
+    excerpt = agent.events.python_output_excerpt(tag)
+
+    assert "stdout (bounded excerpt):\n" in excerpt
+    assert "0123\n[... 8 chars omitted; full output not kept]\ncdef" in excerpt
+    assert "456789ab" not in excerpt
+
+
+def test_python_output_excerpt_preserves_full_stdout_when_limit_is_unbounded(monkeypatch):
+    agent = _TestAgent()
+    stdout = "complete output at full configured length"
+    tag = agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="cell-1",
+            execution_count=1,
+            execution_status=ResultStatus.COMPLETE,
+            stdout=stdout,
+        )
+    )
+    monkeypatch.setattr(
+        events_module,
+        "effective",
+        lambda _config: SimpleNamespace(event_format=SimpleNamespace(max_string=None)),
+    )
+
+    excerpt = agent.events.python_output_excerpt(tag)
+
+    assert excerpt.endswith(f"stdout (bounded excerpt):\n{stdout}")
+
+
+def test_python_output_excerpt_can_read_archived_tag():
+    agent = _TestAgent()
+    output_tag = agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="cell-1",
+            execution_count=1,
+            execution_status=ResultStatus.COMPLETE,
+            stdout="archived evidence",
+        )
+    )
+    task_tag = agent.event_manager.add(Task(prompt="later work"))
+    agent.events.collapse(output_tag, task_tag, summary_text="short recap")
+
+    excerpt = agent.events.python_output_excerpt(output_tag)
+
+    assert f'tag="{output_tag}"' in excerpt
+    assert "archived evidence" in excerpt
+
+
+def test_python_output_excerpt_rejects_missing_wrong_type_and_non_tag():
+    agent = _TestAgent()
+    task_tag = agent.event_manager.add(Task(prompt="not output"))
+
+    with pytest.raises(KeyError, match="9999"):
+        agent.events.python_output_excerpt("9999")
+    with pytest.raises(TypeError, match="not PythonOutput"):
+        agent.events.python_output_excerpt(task_tag)
+    with pytest.raises(ValueError, match="Invalid tag"):
+        agent.events.python_output_excerpt("not-a-tag")
+    with pytest.raises(ValueError, match="one numeric event tag"):
+        agent.events.python_output_excerpt("1..3")
 
 
 def _agent_with_tasks(count: int = 4):

@@ -27,11 +27,7 @@ from nooa.events import (
     Summary,
 )
 from nooa.runtime._context_observation import defer_context_exports, observe_context
-from nooa.runtime.context_vars import (
-    _current_event_format_var,
-    _generation_call_var,
-    _get_agent_call_stack,
-)
+from nooa.runtime.context_vars import _current_event_format_var, _generation_call_var
 from nooa.runtime.event_backend import EventBackend, InMemoryBackend
 
 if TYPE_CHECKING:

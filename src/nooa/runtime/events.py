@@ -13,9 +13,11 @@ import re
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Protocol
 
-from nooa.events import EventBase
+from nooa.config import TruncationConfig, effective
+from nooa.events import EventBase, PythonOutput
 from nooa.runtime._context_observation import observe_context
 from nooa.skill import Skill
+from nooa.snapshot import cut, render_output
 
 if TYPE_CHECKING:
     from nooa.runtime.event_manager import EventManager
@@ -62,6 +64,9 @@ class EventsApi(Skill):
         events["5"]                                 # by tag, KeyError if missing
         events[["2", "3", "4"]]                     # multiple tags
         "5" in events                               # existence check
+
+    Retrieve bounded Python output:
+        events.python_output_excerpt("17")          # labeled stdout for PythonOutput tag 17
 
     Access summary children:
         summary = events["1..22"]
@@ -186,6 +191,57 @@ class EventsApi(Skill):
             self._manager, "get", events=() if event is None else (event,), requested_count=1
         )
         return event
+
+    def python_output_excerpt(self, tag: str) -> str:
+        """Retrieve one PythonOutput event by tag and return its labeled stdout excerpt.
+
+        The stdout excerpt is cut according to
+        ``effective(TruncationConfig).event_format.max_string`` and rendered
+        with an omission marker when it is longer than that configured limit.
+        A ``None`` limit returns the complete stdout. The event is retrieved
+        through the same archive-aware event manager used by ``get``.
+
+        Args:
+            tag: A single numeric event tag, such as ``"17"``. Summary ranges
+                and event UUIDs are not accepted.
+
+        Returns:
+            A labeled string containing the tag, execution status, and stdout.
+
+        Raises:
+            KeyError: If no event exists at ``tag``.
+            TypeError: If the event at ``tag`` is not a ``PythonOutput``.
+            ValueError: If ``tag`` is not a single numeric tag.
+
+        Example:
+            events.python_output_excerpt("17")
+            # PythonOutput tag="17" (execution_status=complete)
+            # stdout (bounded excerpt):\n...captured output...
+        """
+        normalized_tag = _normalize_tag("tag", tag)
+        if ".." in normalized_tag:
+            raise ValueError(f"Expected one numeric event tag, got {tag!r}.")
+
+        event = self.get(normalized_tag)
+        if event is None:
+            raise KeyError(f"No event with tag '{normalized_tag}'")
+        if not isinstance(event, PythonOutput):
+            raise TypeError(
+                f"Event at tag '{normalized_tag}' is {type(event).__name__}, not PythonOutput"
+            )
+
+        stdout = event.stdout
+        limit = effective(TruncationConfig).event_format.max_string
+        if limit is not None:
+            stdout = render_output(cut(stdout, head=limit - limit // 2, tail=limit // 2))
+        if not stdout:
+            stdout = "(empty)"
+
+        status = getattr(event.execution_status, "value", event.execution_status)
+        return (
+            f'PythonOutput tag="{normalized_tag}" (execution_status={status})\n'
+            f"stdout (bounded excerpt):\n{stdout}"
+        )
 
     def __getitem__(self, key: str | list[str]) -> EventBase | list[EventBase]:
         """Get event(s) by tag or uuid. Raises KeyError if not found.

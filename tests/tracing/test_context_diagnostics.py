@@ -22,7 +22,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 from nooa import Agent, strategy
 from nooa.agentdoc import doc
 from nooa.config import TruncationConfig
-from nooa.events import Task
+from nooa.events import Message, PythonOutput, ResultStatus, Task
 from nooa.runtime._context_observation import _observer, metadata_digest
 from nooa.runtime.hooks import set_hooks
 from nooa.trace_explorer.context_diagnostics import (
@@ -189,6 +189,127 @@ def test_nested_summary_graph_and_repeated_returns_are_archive_local(traced):
     assert rows[-1]["observed_archived_originals"] == 0
     assert capture["repeated_original_returns"] == 1
     assert capture["references_complete"]
+
+
+def _mixed_kind_capture(traced):
+    """Return real task/observation/message reads through the public Events API."""
+    exporter = traced()
+    agent = Agent(llm=FakeLLMClient([]))
+    agent.event_manager.add(Task(prompt=SECRET))
+    agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="execute_python_private",
+            execution_status=ResultStatus.COMPLETE,
+            execution_count=1,
+            stdout=SECRET,
+        )
+    )
+    agent.event_manager.add(Message(content=SECRET, event_type=SECRET))
+    agent.event_manager.add(Task(prompt=SECRET))
+    with context_diagnostics():
+        agent.events.collapse("1", "3", SECRET)
+        agent.events.get(["1", "1", "2", "3", "4", "1..3"])
+    return _normalized(exporter)
+
+
+def _redigest_operation(span):
+    """Bind a deliberately edited fixture to its complete metadata."""
+    attrs = span["attributes"]
+    attrs[P + "digest"] = metadata_digest(
+        {
+            key: value
+            for key, value in attrs.items()
+            if (key.startswith(P) and key != P + "digest")
+            or key in ("generation.id", "nooa.llm.turn_index")
+        }
+    )
+
+
+def test_original_kinds_distinguish_tasks_observations_and_other_returns(traced):
+    """Summary markers, active events and duplicates do not inflate original kinds."""
+    spans = _mixed_kind_capture(traced)
+    report = build_context_diagnostics(spans)
+    [_, row] = report["captures"][0]["operations"]
+    assert row["observed_archived_originals"] == 3
+    assert row["observed_archived_originals_by_kind"] == {
+        "Task": 1,
+        "PythonOutput": 1,
+        "Other": 1,
+        "unknown": 0,
+    }
+    assert SECRET not in json.dumps(spans)
+    assert SECRET not in json.dumps(report)
+    assert "Task=1, PythonOutput=1, Other=1" in format_context_diagnostics(report)
+
+
+def test_legacy_original_kinds_remain_unknown(traced):
+    """Old version-one captures retain their counts with explicit unknown kinds."""
+    spans = _mixed_kind_capture(traced)
+    for span in spans:
+        if span["name"] == "context_operation":
+            del span["attributes"][P + "ref_kinds"]
+            _redigest_operation(span)
+    report = build_context_diagnostics(spans)
+    row = report["captures"][0]["operations"][-1]
+    assert row["observed_archived_originals"] == 3
+    assert row["observed_archived_originals_by_kind"] == {
+        "Task": 0,
+        "PythonOutput": 0,
+        "Other": 0,
+        "unknown": 3,
+    }
+    assert "unknown=3" in format_context_diagnostics(report)
+
+
+@pytest.mark.parametrize("kinds", [None, "Task", [], ["Task"], [True] * 6, [SECRET] * 6])
+def test_malformed_original_kinds_fail_explicitly(traced, kinds):
+    """Signed but malformed extensions cannot produce a credible type breakdown."""
+    spans = _mixed_kind_capture(traced)
+    span = next(s for s in spans if s["attributes"].get(P + "operation") == "get")
+    span["attributes"][P + "ref_kinds"] = kinds
+    _redigest_operation(span)
+    with pytest.raises(ValueError, match="reference kind"):
+        build_context_diagnostics(spans)
+
+
+def test_kind_metadata_is_covered_by_the_integrity_digest(traced):
+    """Exporter truncation or an unbound edit is rejected rather than treated as legacy."""
+    spans = _mixed_kind_capture(traced)
+    span = next(s for s in spans if s["attributes"].get(P + "operation") == "get")
+    del span["attributes"][P + "ref_kinds"]
+    with pytest.raises(ValueError, match="Incomplete or modified"):
+        build_context_diagnostics(spans)
+
+
+def test_conflicting_duplicate_original_kinds_remain_unknown(traced):
+    """An ambiguous identity counts once and cannot support either known kind."""
+    spans = _mixed_kind_capture(traced)
+    span = next(s for s in spans if s["attributes"].get(P + "operation") == "get")
+    span["attributes"][P + "ref_kinds"][1] = "PythonOutput"
+    _redigest_operation(span)
+    row = build_context_diagnostics(spans)["captures"][0]["operations"][-1]
+    assert row["observed_archived_originals_by_kind"] == {
+        "Task": 0,
+        "PythonOutput": 1,
+        "Other": 1,
+        "unknown": 1,
+    }
+    assert row["observed_archived_originals"] == 3
+
+
+def test_kind_counts_respect_collection_omissions(traced, monkeypatch):
+    """A bounded reference view reports kinds only for the collected returns."""
+    import importlib
+
+    collector = importlib.import_module("nooa.tracing.context_diagnostics")
+    monkeypatch.setattr(
+        collector, "effective", lambda _: TruncationConfig(trace_context_max_refs=1)
+    )
+    spans = _mixed_kind_capture(traced)
+    row = build_context_diagnostics(spans)["captures"][0]["operations"][-1]
+    assert row["observed_archived_originals"] == 1
+    assert row["observed_archived_originals_by_kind"]["Task"] == 1
+    assert row["omitted_refs"] == 5
 
 
 async def test_scopes_are_task_local_nested_and_finite(traced):

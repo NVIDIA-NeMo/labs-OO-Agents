@@ -19,7 +19,7 @@ from opentelemetry import trace
 
 from nooa.config import TruncationConfig, effective
 from nooa.context_blocks import EventStatus
-from nooa.events import EventBase, Summary
+from nooa.events import EventBase, PythonOutput, Summary, Task
 from nooa.runtime._context_observation import (
     _observer,
     complete_context_export,
@@ -32,6 +32,15 @@ _PREFIX = "nooa.context."
 # Protocol work/identity bounds, not previews of user values. Oversize identities
 # are omitted and counted rather than cut into possibly ambiguous identifiers.
 _MAX_IDENTITY_CHARS = 128
+
+
+def _reference_kind(event: EventBase) -> str:
+    """Distinguish tasks from observations without exporting custom type names."""
+    if isinstance(event, Task):
+        return "Task"
+    if isinstance(event, PythonOutput):
+        return "PythonOutput"
+    return "Other"
 
 
 class _Capture:
@@ -153,6 +162,9 @@ class _Capture:
             summary is not None or event.status == EventStatus.ARCHIVED for event in refs
         ]
         attrs[_PREFIX + "ref_summaries"] = [isinstance(event, Summary) for event in refs]
+        # Fixed categories only: event_type and custom class names can contain
+        # application data. This optional v1 array is absent in older captures.
+        attrs[_PREFIX + "ref_kinds"] = [_reference_kind(event) for event in refs]
         attrs[_PREFIX + "ref_count"] = total
         attrs[_PREFIX + "omitted_refs"] = total - len(refs)
         attrs[_PREFIX + "digest"] = metadata_digest(attrs)
