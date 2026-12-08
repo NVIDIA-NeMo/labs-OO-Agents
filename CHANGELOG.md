@@ -57,22 +57,32 @@ to follow semantic versioning.
     request as the server's own words; only a 404 whose body is a JSON-RPC
     METHOD_NOT_FOUND error answers that request alone), and an HTTP 401,
     whatever its body, to any message, which it reports as the
-    `httpx2.HTTPStatusError` it is. Any other HTTP error to a message that is
-    not a request (the client's reply to a server's ping or sampling request
-    during a call, a notification) ends the session too: the SDK drops it and
-    the reply is lost. Any other HTTP error to a request without a JSON-RPC
-    error in its body that the SDK accepts (checked with the SDK's own
-    `JSONRPCError` model) fails that call alone, with an error that says the
-    status and the server's message if the body has one: "the MCP server
-    refused the request with HTTP 429 ..." for a status that means it was not
-    processed (400, 403, 405, 406, 408, 413, 414, 415, 429, 431, 503), "the MCP
-    server answered the request with HTTP 504 ...; the call may have run" for
-    any other (a 500, a gateway's 502 or 504); the session and the calls in
-    flight on it go on. `mcp` is pinned to 2.3.x, and a test checks each SDK
-    message the tool recognizes against the installed SDK's source. The tool tells the SDK's own errors from
-    a server's answer by their whole fixed message, so a server error that
-    only starts like one ("Request timed out waiting for ...") keeps the
-    session. A reply that breaks off or is not a JSON-RPC message, and an SSE
+    `httpx2.HTTPStatusError` it is. Any other HTTP error to the client's reply
+    to a server's request (its answer to a ping or a sampling request during a
+    call) ends the session too: the SDK drops it and the reply is lost. Any
+    other HTTP error to a notification (`notifications/cancelled` after a call
+    timed out or was cancelled, `notifications/initialized`) is logged and
+    ignored: nothing waits on a notification, and the session and the calls in
+    flight on it go on. An opening lasts until the answer to
+    `notifications/initialized` (at most 5 s more), and a session whose client
+    reported it ended takes no call: the call opens a new session (not a
+    resend; at most 3 times, then `SessionOpenFailed` says it was not sent).
+    An HTTP error other than a 401 to `initialize` fails the call with "the
+    MCP session could not open (HTTP N ...); the call was not sent". Any other
+    HTTP error to a request without a JSON-RPC error in its body that the SDK
+    accepts (checked with the SDK's own `JSONRPCError` model) fails that call
+    alone, with an error that says the status and the server's message if the
+    body has one: "the MCP server refused the request with HTTP 429 ..." for a
+    status that means it was not processed (400, 403, 405, 406, 408, 413, 414,
+    415, 429, 431), "the MCP server answered the request with HTTP 503 ...; the
+    call may have run" for any other (a 500, a gateway's 502, 503 or 504: a
+    proxy sends a 503 also after the server ran the call); the session and the
+    calls in flight on it go on. `mcp` is pinned to 2.3.x, and a test checks
+    each SDK message the tool recognizes against the installed SDK's source.
+    The tool tells the SDK's own errors from a server's answer by their whole
+    fixed message, so a server error that only starts like one ("Request
+    timed out waiting for ...") keeps the session. A reply that breaks off or
+    is not a JSON-RPC message, and an SSE
     reply that ends without its answer or whose resumption fails, fail the
     call at once in mcp 2.x itself. A request's POST waits for its reply twice
     the tool-call timeout plus 5 s, so that one call's timeout does not end

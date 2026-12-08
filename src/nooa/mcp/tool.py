@@ -37,7 +37,7 @@ from mcp.types import (
     PaginatedRequestParams,
 )
 
-from .client import SessionOpenFailed, create_mcp_client
+from .client import SessionOpenFailed, SessionOpenRefused, create_mcp_client
 from .oauth import handle_mcp_oauth
 
 _MAX_MCP_TOOL_DISCOVERY_PAGES = 10_000
@@ -72,7 +72,10 @@ def _describe_exception(exc: BaseException) -> str:
         if len(body) > 500:
             body = body[:500] + "..."
         suffix = f": {body}" if body else ""
-        return f"HTTP {response.status_code} {response.reason_phrase}{suffix}"
+        status = f"HTTP {response.status_code} {response.reason_phrase}{suffix}"
+        if isinstance(exc, SessionOpenRefused):
+            return f"the MCP session could not open ({status}); the call was not sent"
+        return status
     message = str(exc)
     return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
 
@@ -724,6 +727,10 @@ def _count_requests(session: Any) -> None:
         count = _CALL_REQUESTS.get()
         if count is not None:
             count.requests += 1
+            failure = _failed_with(session)
+            if count.requests == 1 and failure is not None:
+                # The client saw the session end before the call's own request left: not sent.
+                raise _FailedBeforeSend(failure)
         # The SDK reports a request it did not send as "Connection closed", the same error as a
         # connection that closed while the reply was awaited. Tell them apart here: a request the
         # session refuses because its connection is gone (the dispatcher closed, for example a
@@ -751,6 +758,25 @@ def _session_failure(session: Any) -> asyncio.Future[Any] | None:
     """The future a session's client sets to the error that ended it (``SessionWatch``), if any."""
     failed = getattr(session, "nooa_failed", None)
     return failed if isinstance(failed, asyncio.Future) else None
+
+
+def _failed_with(session: Any) -> BaseException | None:
+    """The error the session's client reported it ended with (``SessionWatch``), if it did yet."""
+    failed = _session_failure(session)
+    if failed is None or not failed.done() or failed.cancelled():
+        return None
+    result = failed.result()
+    return result if isinstance(result, BaseException) else None
+
+
+class _FailedBeforeSend(ConnectionError):
+    """The session's client saw it end before a call's request was sent: the call was not sent."""
+
+    def __init__(self, failure: BaseException) -> None:
+        super().__init__(
+            f"the MCP session ended before the call was sent: {type(failure).__name__}: {failure}"
+        )
+        self.failure = failure
 
 
 class _OpeningReplaced(SessionOpenFailed):
@@ -884,7 +910,15 @@ class _HeldSession:
             and not self.task.done()
             and not self._stop.is_set()
             and not self.draining
+            and self.failed_with() is None
         )
+
+    def failed_with(self) -> BaseException | None:
+        """The error the client reported this open session ended with (``SessionWatch``), if any."""
+        ready = self.ready
+        if not ready.done() or ready.cancelled() or ready.exception() is not None:
+            return None
+        return _failed_with(ready.result())
 
     def stop(self) -> None:
         """Ask the owner to close the session; safe from any thread, and after the loop closed."""
@@ -1091,6 +1125,14 @@ def _session_failed(exc: BaseException) -> bool:
 def _open_failed(exc: BaseException) -> bool:
     """Whether the session failed while it opened (``SessionOpenFailed``), before any call was sent."""
     return any(isinstance(leaf, SessionOpenFailed) for leaf in _flatten_exceptions(exc))
+
+
+def _failed_before_send(exc: BaseException) -> _FailedBeforeSend | None:
+    """The ``_FailedBeforeSend`` in ``exc``: the session ended before the call's request left."""
+    for leaf in _flatten_exceptions(exc):
+        if isinstance(leaf, _FailedBeforeSend):
+            return leaf
+    return None
 
 
 def _write_failed(exc: BaseException) -> bool:
@@ -1361,7 +1403,17 @@ class MCPTool:
                 held.waiters -= 1
             if not held.usable:
                 # The session opened, but before this caller resumed it was retired (another
-                # caller saw a replaced client) or it ended. Nothing was sent on it.
+                # caller saw a replaced client) or it ended, perhaps as its client reported
+                # (``failed_with``). Nothing was sent on it.
+                failure = held.failed_with()
+                if failure is not None:
+                    self._drop_session(held)
+                    replaced += 1
+                    if replaced > _MAX_OPENINGS_REPLACED:
+                        raise self._failed_too_often(replaced, failure) from failure
+                    attempt -= 1
+                    await held.wait_closed(_OWNER_REPORT_SECONDS)
+                    continue  # open on a new session: not a resend
                 if held.closed.done():
                     raise ConnectionError(
                         f"the session with MCP server {self._server_name!r} was closed before "
@@ -1406,6 +1458,16 @@ class MCPTool:
             try:
                 return call.result()
             except Exception as exc:
+                unsent = _failed_before_send(exc)
+                if unsent is not None:
+                    # The session's client saw it end before the call's request left: not sent.
+                    self._drop_session(held)
+                    replaced += 1
+                    if replaced > _MAX_OPENINGS_REPLACED:
+                        raise self._failed_too_often(replaced, unsent.failure) from exc
+                    attempt -= 1
+                    await held.wait_closed(_OWNER_REPORT_SECONDS)
+                    continue  # open on a new session: not a resend
                 failed = _session_failure(session)
                 reported = failed is not None and failed.done()
                 if not (_session_failed(exc) or held.task.done() or reported):
@@ -1461,6 +1523,16 @@ class MCPTool:
         return _OpeningReplaced(
             f"the session with MCP server {self._server_name!r} was replaced {times} times "
             "before the call could be sent (a new client each time); the call was not sent"
+        )
+
+    def _failed_too_often(self, times: int, failure: BaseException) -> SessionOpenFailed:
+        """What a call reports when each session it opened failed before the call was sent."""
+        details = _describe_exceptions(_flatten_exceptions(failure))
+        return SessionOpenFailed(
+            f"the session with MCP server {self._server_name!r} failed {times} times before "
+            "the call could be sent"
+            + (f" ({details})" if details else "")
+            + "; the call was not sent"
         )
 
     def _ended_under_a_call(

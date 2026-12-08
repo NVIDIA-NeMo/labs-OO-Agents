@@ -629,7 +629,7 @@ async def test_cancelling_close_waiter_does_not_recancel_owner_cleanup(tmp_path,
         await client.aclose()
 
 
-@pytest.mark.parametrize("status", [401, 503])
+@pytest.mark.parametrize("status", [401, 429, 503])
 @pytest.mark.parametrize("invoke", ["_invoke", "_call_tool"])
 async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, status, invoke):
     # Exercise the production SDK streamable transport and ClientSession, with
@@ -686,14 +686,18 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
     monkeypatch.setattr(tool, "_refresh_access_token", refresh)
     try:
         if status != 401:
-            # Another HTTP error refuses that request alone: the call fails with the status and
-            # the session goes on (it is not "may have run", and nothing is sent again).
+            # Another HTTP error answers that request alone: the call fails with the status and
+            # the session goes on (nothing is sent again). A 429 means it was not processed; a
+            # 503 may come from a proxy after the server ran the call.
             call = tool._invoke if invoke == "_invoke" else tool._call_tool
-            with pytest.raises(
-                Exception, match=f"refused the request with HTTP {status}"
-            ) as caught:
+            expected = (
+                f"refused the request with HTTP {status}"
+                if status == 429
+                else f"answered the request with HTTP {status}.*the call may have run"
+            )
+            with pytest.raises(Exception, match=expected) as caught:
                 await asyncio.wait_for(call("echo", {}), 2)
-            assert "may have run" not in str(caught.value)
+            assert ("may have run" in str(caught.value)) is (status == 503)
             assert secret not in str(caught.value)
             assert refreshes == 0 and calls == 1
             assert asyncio.current_task().cancelling() == 0
