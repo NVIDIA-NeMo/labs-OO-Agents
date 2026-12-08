@@ -60,6 +60,7 @@ __all__ = [
     "ModelCallRecord",
     "OutputTokenLimitExceeded",
     "PolicyCallBudgetExceeded",
+    "BenchAgentHarness",
     "ShellAgent",
     "ToolBinder",
     "ToolLoopStrategy",
@@ -518,6 +519,44 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -
 
 
 logger = logging.getLogger(__name__)
+
+
+class BenchAgentHarness:
+    """NOOA's ``BenchAgent`` for a Gym rollout: ``agent: nooa_bench.gym:BenchAgentHarness``.
+
+    ``BenchAgent``'s own entry point for a benchmark runner catches every error into a result
+    dictionary. This harness calls the same generation method directly, so Gym sees a model
+    failure, a spent budget or a cancellation as what it is, and the structured ``TaskResult``
+    comes back as the return value. Its ``value`` field, the exact output the task asked for,
+    is what a harness should hand to a verifier that grades the final text.
+
+    Shells the agent started are closed when the task ends, except for services it left
+    running on purpose, which stay up for the verifier.
+    """
+
+    def __init__(self, llm: Any, *, workdir: str | None = None, **bench_agent_kwargs: Any) -> None:
+        from nooa_bench.bench_agent import BenchAgent
+
+        self.agent = BenchAgent(llm=llm, working_dir=workdir, **bench_agent_kwargs)
+
+    def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
+        """Put the environment's tools on the BenchAgent, where its code can call them."""
+        if hasattr(self.agent, attr):
+            raise ValueError(
+                f"cannot bind the task's tools as self.{attr}: BenchAgent already defines it"
+            )
+        setattr(self.agent, attr, skill)
+        skill.attach(self.agent)
+
+    async def solve(self, task: str) -> Any:
+        from nooa.tools.shell_lifecycle import preserve_background_services
+
+        async with preserve_background_services() as shells:
+            shells.adopt(self.agent.shell.session)
+            try:
+                return await self.agent._solve_task(task)
+            finally:
+                await self.agent.aclose()
 
 
 def load_task_media(entries: Iterable[Mapping[str, Any]] | None) -> list[Any]:

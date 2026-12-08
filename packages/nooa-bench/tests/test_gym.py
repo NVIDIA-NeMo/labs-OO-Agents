@@ -1864,3 +1864,31 @@ async def test_worker_refuses_a_task_with_images_for_an_agent_that_cannot_take_t
     episode = GymEpisode.from_json(result.read_text())
     assert episode.stop_reason != "completed" and "takes no `attachments`" in (episode.error or "")
     assert log == []  # refused before any model call
+
+
+# --- BenchAgent through the worker ----------------------------------------------------------------
+
+
+async def test_bench_agent_harness_returns_the_structured_result_with_its_exact_output(tmp_path):
+    from nooa_bench.gym import BenchAgentHarness
+
+    code = (
+        "return_result(TaskResult(solution_description='added the two figures', "
+        "evidence='both tables agree', how_to_verify='recompute from table 3', "
+        "value='<FINAL_ANSWER>42</FINAL_ANSWER>'))"
+    )
+    llm = FakeLLMClient([_tool_turn("python_cell", code=code)])
+    harness = BenchAgentHarness(llm, workdir=str(tmp_path))
+    result = await harness.solve("What is 12 + 30? Finish with <FINAL_ANSWER>value</FINAL_ANSWER>.")
+    assert result.value == "<FINAL_ANSWER>42</FINAL_ANSWER>"
+    assert result.solution_description == "added the two figures"
+    # The task reached the model, whole.
+    assert "What is 12 + 30?" in str(llm.calls[0].messages)
+
+
+async def test_bench_agent_harness_lets_a_model_failure_through(tmp_path):
+    from nooa_bench.gym import BenchAgentHarness
+
+    harness = BenchAgentHarness(FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path))
+    with pytest.raises(Exception, match="no scripted response"):
+        await harness.solve("anything")
