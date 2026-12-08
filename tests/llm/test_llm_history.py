@@ -232,6 +232,38 @@ def test_reasoning_of_another_scope_is_left_out_and_other_parts_keep_their_conte
     )
 
 
+def test_foreign_parallel_tool_calls_keep_arguments_and_matching_results():
+    """A scope change preserves both calls and their evidence without changing history."""
+    calls = tuple(
+        ToolCall(
+            id=f"call_{suffix}",
+            name="lookup",
+            arguments=f'{{"query":"café 雪 {suffix}"}}',
+            native={"provider_call_id": f"native_{suffix}"},
+        )
+        for suffix in ("z", "a")
+    )
+    results = Input(
+        parts=[ToolResult(tool_call_id=call.id, content=f"evidence-{call.id}") for call in calls]
+    )
+    request = LLMRequest(
+        turns=[
+            Input(parts=["Look up both items."]),
+            Output(parts=calls, replay_scope="other"),
+            results,
+        ]
+    )
+    before = request.model_dump(mode="json")
+
+    projected = sent(VISION, request)
+
+    assert projected.turns[1].parts == tuple(
+        call.model_copy(update={"native": None}) for call in calls
+    )
+    assert projected.turns[2] == results
+    assert request.model_dump(mode="json") == before
+
+
 def test_an_output_without_a_replay_scope_counts_as_another_scope():
     turns = sent(VISION, reasoning_history(None)).turns
     assert turns[1].parts == (
