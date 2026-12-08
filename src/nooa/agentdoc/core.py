@@ -45,6 +45,26 @@ def _is_documentable_collection(obj: list | tuple) -> bool:
     return True
 
 
+def _documentable_members(items: list[Any] | tuple[Any, ...]) -> list[Any] | None:
+    """Check a collection member by member when checking it whole raised.
+
+    Members that raise (missing-dependency placeholders) become unavailable
+    markers; the others are kept. Returns None when a member is plain data, so
+    the caller keeps treating the collection as one value.
+    """
+    members: list[Any] = []
+    for item in items:
+        try:
+            documentable = _is_documentable_collection([item])
+        except Exception as exc:  # noqa: BLE001 - a missing-dependency placeholder raises on any access
+            members.append(_UnavailableRef(_unavailable(exc)))
+            continue
+        if not documentable:
+            return None
+        members.append(item)
+    return members
+
+
 def doc(
     *objs: Any,
     concise: Annotated[bool, "Show first-line docstrings only"] = False,
@@ -80,7 +100,11 @@ def doc(
         try:
             is_collection = isinstance(obj, (list, tuple)) and _is_documentable_collection(obj)
         except Exception as exc:  # noqa: BLE001 - a missing-dependency placeholder raises on any access
-            flat_objs.append(_UnavailableRef(_unavailable(exc)))
+            members = _documentable_members(obj) if issubclass(type(obj), (list, tuple)) else None
+            if members is None:
+                flat_objs.append(_UnavailableRef(_unavailable(exc)))
+            else:
+                flat_objs.extend(members)
             continue
         if is_collection:
             flat_objs.extend(obj)

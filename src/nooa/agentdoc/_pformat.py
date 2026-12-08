@@ -1030,6 +1030,11 @@ def _extract_instance_values(obj: Any, type_info: TypeInfo) -> dict[str, Any]:
             # This handles annotated class defaults like `x: int = 5`.
             # Descriptors (property, classmethod, etc.) are skipped — they
             # can trigger arbitrary I/O.
+            if isinstance(field.default, _UnavailableRef):
+                # The class walker already found a missing-dependency placeholder;
+                # keep its marker (and reason) instead of the raw placeholder.
+                values[field.name] = field.default
+                continue
             class_val = inspect.getattr_static(obj_type, field.name, _MISSING)
             if (
                 class_val is not _MISSING

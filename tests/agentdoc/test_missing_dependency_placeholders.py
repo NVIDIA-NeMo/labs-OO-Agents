@@ -280,3 +280,29 @@ def test_instance_page_keeps_the_unavailable_class_default():
 
     assert "area" in out
     assert "<unavailable: ImportError: No module named 'shapely'>" in out
+
+
+def test_instance_page_keeps_the_unavailable_default_of_a_class_field():
+    class Mesh:
+        """A mesh."""
+
+        backend: object = _MissingDependency(ImportError("No module named 'shapely'"))
+
+    out = doc(Mesh())
+
+    assert "backend" in out
+    assert "<unavailable: ImportError: No module named 'shapely'>" in out
+
+
+def test_a_list_with_a_placeholder_keeps_its_other_members():
+    class Healthy:
+        """A healthy class."""
+
+        def run(self) -> None:
+            """Run it."""
+
+    out = doc([Healthy, _MissingEverything(ImportError("No module named 'missing'"))])
+
+    assert "class Healthy" in out
+    assert "Run it." in out
+    assert "<unavailable: ImportError: No module named 'missing'>" in out
