@@ -19,7 +19,12 @@ import httpx2
 import pytest
 from fake_oauth_mcp import FakeOAuthServer
 from mcp.shared.auth import OAuthToken
-from nooa_atom.skills.mcp_auth import FileTokenStorage
+from nooa_atom.skills.mcp_auth import (
+    AuthorizedHTTPClient,
+    FileTokenStorage,
+    PastedSignIn,
+    oauth_provider,
+)
 from nooa_atom.skills.mcp_servers import MCPServers, MCPSignInRequired
 from nooa_atom.workspace.controls import MCPControl
 from nooa_atom.workspace.mcp_approval import MCPApprovalRequired
@@ -994,3 +999,36 @@ async def test_the_sign_in_client_waits_longer_for_a_requests_reply_than_the_cal
             pass
     assert failed.value is not None
     assert seen == [7.0]
+
+
+async def test_a_child_forgetting_a_shared_sign_in_disconnects_the_parents_server(
+    servers, tmp_path
+):
+    # The child closes the parent's client (the sign-in is forgotten for every view): the parent
+    # must then see the server disconnected, so that its connect opens it again for a sign-in.
+    from nooa.mcp import MCPTool
+
+    url = "https://resource.example/mcp"
+    servers.register("remote", url=url)
+    approve(servers, "remote")
+    signin = PastedSignIn()
+    storage = FileTokenStorage(url, servers._token_path)
+    client = AuthorizedHTTPClient(url, provider=oauth_provider(signin, storage), signin=signin)
+    servers._oauth_clients[client] = ("remote", url)
+    tool = MCPTool(client, "remote")
+    servers._attach("remote", tool)
+    servers.activate(["remote"])
+    child = MCPServers(
+        mcp_file=tmp_path / ".mcp.json",
+        approval_path=tmp_path / "approvals.json",
+        project_dir=tmp_path / ".nooa",
+        token_path=tmp_path / "tokens.json",
+    )
+    assert child.share_from(servers) == [] and child.state("remote") == "active"
+    assert await child.forget_auth("remote") == ["remote"]
+    assert client._closed
+    assert servers.state("remote") != "active" and servers.connected() == []
+    with pytest.raises(RuntimeError, match="was disconnected"):
+        await tool._call_tool("echo")  # a kept reference does not reach the forgotten client
+    await child.aclose()
+    await servers.aclose()

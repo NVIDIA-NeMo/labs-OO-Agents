@@ -1097,3 +1097,108 @@ async def test_create_from_server_also_keeps_the_configured_timeout():
         )
 
     assert tool._refresh_ctx["tool_call_timeout"] == configured
+
+
+# --- review round 14 (full review) regressions ------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_closing_session_leaves_the_session_id_of_a_newer_open_one(
+    streamable_http_client: MCPStreamableHTTPClient,
+    mock_client_session: AsyncMock,
+):
+    """A retired session that closes after the next one opened must not clear the new one's ID."""
+    watches = []
+
+    def make_watch(*args, **kwargs):
+        watch = MagicMock()
+        watch.event_hooks = {}
+        watch.guard = AsyncMock()
+        watch.session_id = f"id-{len(watches)}"
+        watches.append(watch)
+        return watch
+
+    with (
+        patch("nooa.mcp.client.streamable_http_client") as mock_http,
+        patch("nooa.mcp.client.SessionWatch", side_effect=make_watch),
+        patch("nooa.mcp.client.ClientSession") as mock_session_class,
+    ):
+        mock_http.return_value.__aenter__.return_value = (MagicMock(), MagicMock())
+        mock_session_class.return_value.__aenter__.return_value = mock_client_session
+        older = streamable_http_client.connect_to_server()
+        await older.__aenter__()
+        assert streamable_http_client.mcp_session_id == "id-0"
+        async with streamable_http_client.connect_to_server():
+            assert streamable_http_client.mcp_session_id == "id-1"
+            await older.__aexit__(None, None, None)
+            assert streamable_http_client.mcp_session_id == "id-1"
+        assert streamable_http_client.mcp_session_id is None
+
+
+async def _opening_with_slow_initialized(monkeypatch, delay: float, status: int):
+    """``guard`` over an opening whose ``notifications/initialized`` is answered after ``delay``."""
+    monkeypatch.setattr(client_module, "CONNECT_TIMEOUT_SECONDS", 0.1)
+
+    async def respond(request):
+        await asyncio.sleep(delay)
+        return httpx2.Response(status, request=request)
+
+    watch = client_module.SessionWatch(tool_call_seconds=0.5)
+    http = watch.watch(httpx2.AsyncClient(transport=httpx2.MockTransport(respond)))
+
+    posts = []
+
+    async def initialize():
+        # The SDK sends the notification in the background once ``initialize`` has returned.
+        notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        posts.append(
+            asyncio.ensure_future(http.post("https://example.test/mcp", json=notification))
+        )
+        return "initialized"
+
+    async with http:
+        try:
+            return await watch.guard(initialize())
+        finally:
+            for post in posts:
+                post.cancel()
+            await asyncio.gather(*posts, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_an_opening_waits_past_the_connect_bound_for_a_slow_initialized_answer(monkeypatch):
+    # A 404 that comes after the connect bound but within the call timeout fails the opening,
+    # so the call goes to a new session instead of after it, onto a session it ended.
+    with pytest.raises(client_module.SessionOpenFailed, match="HTTP 404.*not sent"):
+        await _opening_with_slow_initialized(monkeypatch, delay=0.3, status=404)
+    # A refusal to a notification keeps the session (logged and ignored).
+    assert await _opening_with_slow_initialized(monkeypatch, 0.3, 400) == "initialized"
+
+
+@pytest.mark.asyncio
+async def test_an_initialized_notification_never_answered_fails_the_opening_not_sent(monkeypatch):
+    with pytest.raises(client_module.SessionOpenFailed, match="did not answer.*not sent"):
+        await _opening_with_slow_initialized(monkeypatch, delay=5, status=202)
+
+
+@pytest.mark.asyncio
+async def test_the_server_to_client_stream_has_no_read_timeout():
+    # The SDK gives the GET stream up after two read timeouts: an idle session would lose it.
+    watch = client_module.SessionWatch(tool_call_seconds=2.0)
+    stream = httpx2.Request(
+        "GET",
+        "https://example.test/mcp",
+        headers={"accept": "text/event-stream"},
+        extensions={"timeout": httpx2.Timeout(2.0, connect=5.0).as_dict()},
+    )
+    await watch._request(stream)
+    assert stream.extensions["timeout"]["read"] is None
+    assert stream.extensions["timeout"]["connect"] == 5.0
+    # Any other GET, such as OAuth metadata, keeps its timeouts.
+    metadata = httpx2.Request(
+        "GET",
+        "https://example.test/.well-known/oauth-protected-resource",
+        extensions={"timeout": httpx2.Timeout(2.0).as_dict()},
+    )
+    await watch._request(metadata)
+    assert metadata.extensions["timeout"]["read"] == 2.0

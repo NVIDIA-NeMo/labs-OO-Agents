@@ -2338,3 +2338,121 @@ async def test_a_real_cancelled_call_that_later_fails_the_transport_makes_the_ne
         assert _runs(fragile_server).count("slow") <= 1
     finally:
         await close_tool(tool)
+
+
+# --- review round 14 (full review) regressions ------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["close_tool", "release_tool"])
+async def test_a_call_whose_session_is_closed_before_its_owner_ran_fails_not_sent(how):
+    # The owner task is cancelled before its first step: ``_own`` never runs, yet the call that
+    # waits for the opening must get an error, not wait forever.
+    client = _Client()
+    tool = _tool(client)
+    call = asyncio.create_task(tool._call_tool("bump"))
+    if how == "close_tool":
+        closing = asyncio.create_task(close_tool(tool))  # in the same loop iteration
+    else:
+        await asyncio.sleep(0)  # the call created the owner, which has not started
+        release_tool(tool)
+        closing = None
+    with pytest.raises(RuntimeError, match="closed while it opened; the call was not sent"):
+        await asyncio.wait_for(call, 2)
+    if closing is not None:
+        await closing
+    assert client.opened == 0
+    assert await tool._call_tool("bump") == "bump:1"  # the tool is not dead
+    await close_tool(tool)
+
+
+class _SlowTeardown(_Client):
+    """A client whose session takes a while to tear down, as a stdio server that must be killed."""
+
+    @asynccontextmanager
+    async def connect_to_server(self):
+        async with super().connect_to_server() as session:
+            try:
+                yield session
+            finally:
+                await asyncio.sleep(0.5)
+
+
+@pytest.mark.asyncio
+async def test_close_tool_waits_for_a_session_retired_with_no_call_in_flight():
+    client = _SlowTeardown()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script = [_answer(REQUEST_TIMEOUT, "Request 'tools/call' timed out")]
+    with pytest.raises(RuntimeError, match="may have run"):
+        await tool._call_tool("bump")
+    assert client.open_now == 1  # retired, still tearing down
+    await close_tool(tool)
+    assert client.open_now == 0  # close_tool waited for it, as it says it does
+    assert not tool._session_slot().alive
+
+
+def test_the_close_bound_outlasts_the_sdks_stdio_teardown(monkeypatch):
+    import mcp.client.stdio as sdk_stdio
+
+    from nooa.mcp import tool as tool_module
+
+    def worst() -> float:
+        return (
+            sdk_stdio._WRITER_FLUSH_TIMEOUT
+            + sdk_stdio.PROCESS_TERMINATION_TIMEOUT
+            + sdk_stdio.FORCE_KILL_TIMEOUT
+            + sdk_stdio._KILL_REAP_TIMEOUT
+        )
+
+    assert tool_module._close_seconds() > worst()
+    # Read when a close starts, so an SDK (or a test) that raises its timeouts is followed.
+    monkeypatch.setattr(sdk_stdio, "PROCESS_TERMINATION_TIMEOUT", 4.0)
+    assert tool_module._close_seconds() > worst() >= 8.5
+
+
+class _Refused(_Client):
+    """Refuses each opening with HTTP 401, as a server does for an expired token."""
+
+    @asynccontextmanager
+    async def connect_to_server(self):
+        await asyncio.sleep(0.05)
+        self.opened += 1
+        raise _http_401()
+        yield  # pragma: no cover
+
+
+def test_event_loops_refused_together_share_one_token_refresh():
+    import threading
+
+    good = _Client()
+
+    class _Tool(MCPTool):
+        refreshes = 0
+
+        async def _refresh_access_token(self):
+            type(self).refreshes += 1
+            await asyncio.sleep(0.5)
+            self._client = good
+            return True
+
+    tool = _Tool(_Refused(), "server", refresh_ctx={"server_url": "https://example/mcp"})
+    start = threading.Barrier(2)
+    results: list[object] = []
+
+    async def calls() -> None:
+        results.extend(await asyncio.gather(tool._call_tool("bump"), tool._call_tool("bump")))
+        await close_tool(tool)
+
+    def run() -> None:
+        start.wait()
+        asyncio.run(calls())
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert len(results) == 4 and all(str(result).startswith("bump:") for result in results)
+    assert _Tool.refreshes == 1  # not one per loop: a rotated refresh token is good only once
+    assert tool._session_slot().refreshing is None

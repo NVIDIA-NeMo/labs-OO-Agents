@@ -216,9 +216,14 @@ class SessionWatch:
         # sends it in the background after ``initialize`` returned, and its 404 or 401 ends the
         # session before any call may be sent on it.
         self._initialized = asyncio.Event()
+        # Set once that POST has started.
+        self._initialized_sent = False
         self._post_read = (
             None if tool_call_seconds is None else post_read_timeout(tool_call_seconds)
         )
+        # How long the opening waits for the answer to a ``notifications/initialized`` it sent:
+        # the SDK's writer sends a call only after that answer, so the call would wait anyway.
+        self._initialized_seconds = max(CONNECT_TIMEOUT_SECONDS, tool_call_seconds or 0.0)
 
     def fail(self, exc: BaseException) -> None:
         """Report that the session ended with ``exc``; the first report counts."""
@@ -230,8 +235,11 @@ class SessionWatch:
 
         Raises ``SessionOpenFailed`` then, instead of waiting for the read timeout. An opening
         the server refused with an HTTP error raises that ``httpx2.HTTPStatusError``. The opening
-        lasts until the answer to ``notifications/initialized`` (at most
-        ``CONNECT_TIMEOUT_SECONDS`` more), which the SDK sends after ``initialize`` returned.
+        lasts until the answer to ``notifications/initialized``, which the SDK sends after
+        ``initialize`` returned (at most ``CONNECT_TIMEOUT_SECONDS`` for it to leave). Once it
+        left, the opening fails (``SessionOpenFailed``) if it is not answered within the call
+        timeout: the SDK's writer sends a call only after that answer, so the call would wait
+        behind it and could land on a session that answer ended.
         """
         task = asyncio.ensure_future(operation)
         try:
@@ -253,8 +261,21 @@ class SessionWatch:
                         timeout=CONNECT_TIMEOUT_SECONDS,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
+                    if not answered.done() and self._initialized_sent:
+                        await asyncio.wait(
+                            {answered, self.failed},
+                            timeout=self._initialized_seconds - CONNECT_TIMEOUT_SECONDS,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
                 finally:
                     answered.cancel()
+                unanswered = self._initialized_sent and not self._initialized.is_set()
+                if unanswered and not self.failed.done():
+                    raise SessionOpenFailed(
+                        "the MCP session failed while it opened: the server did not answer "
+                        f"notifications/initialized within {self._initialized_seconds:g} seconds; "
+                        "the call was not sent"
+                    )
             if not self.failed.done():
                 return result
         else:
@@ -264,7 +285,8 @@ class SessionWatch:
         if failure is self._refused:
             raise failure  # an HTTP 401 while the session opened
         raise SessionOpenFailed(
-            f"the MCP session failed while it opened: {type(failure).__name__}: {failure}"
+            f"the MCP session failed while it opened: {type(failure).__name__}: {failure}; "
+            "the call was not sent"
         ) from failure
 
     @property
@@ -276,6 +298,8 @@ class SessionWatch:
         send = client.send
 
         async def watched(request: httpx2.Request, **kwargs: Any) -> httpx2.Response:
+            if request.method == "POST" and _initialized_notification(request):
+                self._initialized_sent = True
             try:
                 response = await send(request, **kwargs)
                 return await self._response(response)
@@ -293,6 +317,12 @@ class SessionWatch:
     async def _request(self, request: httpx2.Request) -> None:
         if request.method == "DELETE":
             request.extensions["timeout"] = httpx2.Timeout(TERMINATE_TIMEOUT_SECONDS).as_dict()
+        elif request.method == "GET" and "text/event-stream" in request.headers.get("accept", ""):
+            # The server-to-client stream may stay silent for as long as the session is idle;
+            # the SDK gives it up after two read timeouts, and with it the server's messages.
+            timeout = dict(request.extensions.get("timeout") or {})
+            timeout["read"] = None
+            request.extensions["timeout"] = timeout
         elif (
             request.method == "POST" and self._post_read is not None and _json_rpc_request(request)
         ):
@@ -600,8 +630,9 @@ class MCPStreamableHTTPClient(MCPBaseClient):
         super().__init__(tool_call_timeout=tool_call_timeout)
         self._url = url
         self._headers = headers or {}
-        # Callback to retrieve MCP session ID from the transport layer
-        self._get_mcp_session_id: Callable[[], str | None] | None = None
+        # The watches of the sessions open now, oldest first (a retired session may still drain
+        # its calls while the next one is open): ``mcp_session_id`` reads the newest.
+        self._watches: list[SessionWatch] = []
 
     @property
     def transport(self) -> Literal["sse", "stdio", "streamable-http"]:
@@ -635,11 +666,10 @@ class MCPStreamableHTTPClient(MCPBaseClient):
         which can be used for correlating backend sessions with MCP server sessions.
 
         Returns:
-            The MCP session ID string, or None if not connected or not available.
+            The MCP session ID string of the newest open session, or None if not connected or
+            not available.
         """
-        if self._get_mcp_session_id is not None:
-            return self._get_mcp_session_id()
-        return None
+        return self._watches[-1].session_id if self._watches else None
 
     @asynccontextmanager
     @override
@@ -678,7 +708,7 @@ class MCPStreamableHTTPClient(MCPBaseClient):
                 streamable_http_client(url=self._url, http_client=http_client) as (read, write),
             ):
                 # The SDK's transport keeps the session ID to itself; the watch reads its header.
-                self._get_mcp_session_id = lambda: watch.session_id
+                self._watches.append(watch)
                 async with ClientSession(
                     read,
                     write,
@@ -690,8 +720,9 @@ class MCPStreamableHTTPClient(MCPBaseClient):
                     watch.attach(session)
                     yield session
         finally:
-            # Clear the session ID callback when disconnected
-            self._get_mcp_session_id = None
+            # A session that closes takes only its own ID away, not a newer session's.
+            if watch in self._watches:
+                self._watches.remove(watch)
 
 
 def create_mcp_client(

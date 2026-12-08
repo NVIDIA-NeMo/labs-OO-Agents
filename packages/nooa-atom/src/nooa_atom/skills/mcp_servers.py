@@ -432,13 +432,14 @@ class MCPServers:
     # ------------------------------------------------------------------
 
     def _forget_retired(self) -> None:
-        """Detach servers that the view which opened them has disconnected.
+        """Detach servers whose tool another view sharing it has finished.
 
-        A shared server is one tool object in the parent and in this view. Once the parent
-        disconnects it the tool refuses every call, so it must not be listed as connected
-        here, and ``connect`` must be able to open it again.
+        A shared server is one tool object in the parent and in its child views. When the
+        parent disconnects it, or a child forgets its sign-in (``forget_auth``), the tool
+        refuses every call, so no view may list it as connected, and ``connect`` must be able
+        to open it again (with a fresh sign-in after a forget).
         """
-        for name in [n for n in self._borrowed if tool_retired(self._connected.get(n))]:
+        for name in [n for n, tool in self._connected.items() if tool_retired(tool)]:
             self._detach(name)
 
     def connected(self) -> list[str]:
@@ -836,8 +837,13 @@ class MCPServers:
                 # An old alias may now be attached to a different URL. Preserve
                 # that new connection while draining its historical provider.
                 if owned is None or owned[1] == url:
-                    if client is not None and hasattr(client, "aclose") and client not in clients:
+                    closing = client is not None and hasattr(client, "aclose")
+                    if closing and client not in clients:
                         clients.append(client)
+                    if closing and alias in self._borrowed:
+                        # The parent's sign-in is forgotten for every view: finish its tool, so
+                        # that the parent sees the server disconnected and can connect again.
+                        release_tool(tool, retire=True)
                     self._detach(alias)
                     self._errors.pop(alias, None)
             # All potentially writing auth flows finish before cache deletion.

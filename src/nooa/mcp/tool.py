@@ -16,6 +16,7 @@ import copy
 import json
 import logging
 import re
+import threading
 import time
 import types
 import weakref
@@ -27,6 +28,7 @@ from typing import Any, Literal
 
 import anyio
 import httpx2
+import mcp.client.stdio as sdk_stdio
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     CONNECTION_CLOSED,
@@ -692,8 +694,29 @@ logger = logging.getLogger(__name__)
 _SESSION_OWNERS: set[asyncio.Task[None]] = set()
 # How long a failed call waits for the owner of its session to report why the session ended.
 _OWNER_REPORT_SECONDS = 2.0
-# How long ``close_tool`` waits for a session to close before it cancels the owner's teardown.
+# How long ``close_tool`` waits at least for a session to close before it cancels the owner's
+# teardown (``_close_seconds``).
 _CLOSE_SECONDS = 5.0
+# What callers waiting for a session to open get when it is closed first.
+_CLOSED_WHILE_OPENING = "the MCP session was closed while it opened; the call was not sent"
+
+
+def _close_seconds() -> float:
+    """How long ``close_tool`` waits for a teardown: longer than the SDK's worst stdio teardown.
+
+    The SDK flushes the writer, waits for the server to exit, sends SIGTERM to its process group,
+    waits, sends SIGKILL and reaps it, each step bounded by a constant of ``mcp.client.stdio``.
+    A cancel before the end would stop that escalation and leave the server running.
+    """
+    steps = {
+        "_WRITER_FLUSH_TIMEOUT": 0.5,
+        "PROCESS_TERMINATION_TIMEOUT": 2.0,
+        "FORCE_KILL_TIMEOUT": 2.0,
+        "_KILL_REAP_TIMEOUT": 2.0,
+    }
+    worst = sum(float(getattr(sdk_stdio, name, default)) for name, default in steps.items())
+    return max(_CLOSE_SECONDS, worst + 1.0)
+
 
 # How often one call opens again because its tool's client was replaced while its session opened.
 # Each replacement is a token refresh; this only bounds a loop that should not happen.
@@ -818,8 +841,17 @@ class _HeldSession:
         self.task = self.loop.create_task(self._own())
         _SESSION_OWNERS.add(self.task)
         self.task.add_done_callback(_SESSION_OWNERS.discard)
+        self.task.add_done_callback(self._owner_done)
+
+    def _owner_done(self, task: asyncio.Task[None]) -> None:
         # Nobody awaits the owner for its result; what it failed with is kept in ``error``.
-        self.task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        if not task.cancelled():
+            task.exception()
+        if not self.ready.done():
+            # Cancelled before it started (``close_tool`` or ``release_tool`` in the same loop
+            # iteration as the first call), the owner ran none of ``_own``: its callers must not
+            # wait forever on a session that will never open.
+            self.ready.set_exception(ConnectionError(_CLOSED_WHILE_OPENING))
 
     async def _own(self) -> None:
         # Whether the owner left because it was asked to. Asking alone does not say so: a call
@@ -840,9 +872,7 @@ class _HeldSession:
         except asyncio.CancelledError:
             if not self.ready.done():
                 # Callers wait on ``ready`` behind a shield: give them an error, not a cancellation.
-                self.ready.set_exception(
-                    ConnectionError("the MCP session was closed while it opened")
-                )
+                self.ready.set_exception(ConnectionError(_CLOSED_WHILE_OPENING))
             raise
         except Exception as exc:
             if asked:
@@ -850,7 +880,7 @@ class _HeldSession:
                 # the reason it ended.
                 return
             if not self.ready.done():
-                closed = ConnectionError("the MCP session was closed while it opened")
+                closed = ConnectionError(_CLOSED_WHILE_OPENING)
                 self.ready.set_exception(closed if self._stop.is_set() else exc)
                 return
             # The transport failed under an open session, for example an HTTP 401 or a server that
@@ -985,8 +1015,8 @@ class _HeldSession:
         await asyncio.wait({self.task}, timeout=timeout)
 
     async def finish_closing(self) -> None:
-        """Wait for the close, and cancel a teardown that takes longer than ``_CLOSE_SECONDS``."""
-        await self.wait_closed(_CLOSE_SECONDS)
+        """Wait for the close, and cancel a teardown that takes longer than ``_close_seconds()``."""
+        await self.wait_closed(_close_seconds())
         if self.loop is asyncio.get_running_loop() and not self.task.done():
             logger.debug("MCP session teardown took too long; cancelling it")
             self.task.cancel()
@@ -1000,17 +1030,36 @@ class _SessionSlot:
         self.by_loop: dict[int, _HeldSession] = {}
         # Set when the tool's owner disconnected the server: a stale reference must not reopen it.
         self.retired = False
-        # Sessions that take no new call and close after the calls in flight on them.
-        self.draining: set[_HeldSession] = set()
+        # Every session whose owner has not left it yet, on any loop: the one a loop uses, one
+        # that drains its calls in flight, and one stopped and still tearing down. ``close_tool``
+        # closes and waits for them all. Owners on other threads change it: under ``lock``.
+        self.alive: set[_HeldSession] = set()
+        # Reentrant: the tool's finalizer (``stop_all``) may run in a GC inside a locked section.
+        self.lock = threading.RLock()
         # Per event loop, the failed opening whose answer is still pending (``_open_again``), such
         # as a token refresh: a call that starts meanwhile waits for it and its new client, or
         # fails as the opening did when the refresh fails.
         self.reopening: dict[int, _HeldSession] = {}
+        # The token refresh in progress on any loop (``MCPTool._refresh_once``), under ``lock``.
+        self.refreshing: concurrent.futures.Future[bool] | None = None
+
+    def keep(self, held: _HeldSession) -> None:
+        """Count ``held`` alive until its owner has left it."""
+        with self.lock:
+            self.alive.add(held)
+        held.task.add_done_callback(lambda _: self.forget(held))
+
+    def forget(self, held: _HeldSession) -> None:
+        with self.lock:
+            self.alive.discard(held)
 
     def take_all(self) -> list[_HeldSession]:
-        held = [*self.by_loop.values(), *self.draining]
-        self.by_loop, self.draining = {}, set()
-        return held
+        with self.lock:
+            held = {*self.by_loop.values(), *self.alive}
+            self.by_loop = {}
+            # A loop closed without cancelling its tasks runs no owner any more.
+            self.alive = {other for other in self.alive if not other.loop.is_closed()}
+        return list(held)
 
     def stop_all(self) -> None:
         for held in self.take_all():
@@ -1170,7 +1219,8 @@ async def close_tool(tool: Any) -> None:
     held = slot.take_all()
     for session in held:
         session.close()
-    # A server that hangs can hold the transport's teardown; the close does not wait for it.
+    # Each is waited for, also one stopped before (retired or failed) that still tears down. A
+    # server that hangs can hold the teardown: the close waits a bounded time (``finish_closing``).
     await asyncio.gather(*(session.finish_closing() for session in held))
 
 
@@ -1514,9 +1564,38 @@ class MCPTool:
         """
         if _open_failed(exc):
             return True
-        if self._refresh_ctx and _unauthorized(exc) and self._client is not held.client:
-            return True  # the token was refreshed since this opening began: use the new client
-        return bool(self._refresh_ctx) and _unauthorized(exc) and await self._refresh_access_token()
+        return (
+            bool(self._refresh_ctx) and _unauthorized(exc) and await self._refresh_once(held.client)
+        )
+
+    async def _refresh_once(self, refused: Any) -> bool:
+        """Refresh the access token once for every loop whose opening on ``refused`` got a 401.
+
+        A loop that finds the client replaced since its opening began uses the new one; one that
+        finds a refresh in progress, on any loop, waits for its answer. One refresh, not one per
+        loop: a server that rotates refresh tokens would refuse the second.
+        """
+        slot = self._session_slot()
+        with slot.lock:
+            if self._client is not refused:
+                return True  # refreshed since this opening began: use the new client
+            running = slot.refreshing
+            if running is None:
+                running = slot.refreshing = concurrent.futures.Future()
+                mine = True
+            else:
+                mine = False
+        if not mine:
+            # A cancelled waiter must not cancel the refresh for the others.
+            return await asyncio.shield(asyncio.wrap_future(running))
+        refreshed = False
+        try:
+            refreshed = await self._refresh_access_token()
+            return refreshed
+        finally:
+            with slot.lock:
+                slot.refreshing = None
+            running.set_result(refreshed)
 
     def _replaced_too_often(self, times: int) -> _OpeningReplaced:
         """What a call reports when its session was replaced each time before it was sent."""
@@ -1558,16 +1637,13 @@ class MCPTool:
         if slot.retired:
             raise ConnectionError(f"MCP server {self._server_name!r} was disconnected")
         loop = asyncio.get_running_loop()
-        slot.draining = {
-            other
-            for other in slot.draining
-            if not (other.loop.is_closed() or other.task.done() or not other.calls)
-        }
         for key, other in list(slot.by_loop.items()):
             if other.loop.is_closed() or other.task.done():
-                del slot.by_loop[key]
+                slot.by_loop.pop(key, None)
                 # A loop that was closed without cancelling its tasks can run nothing any more.
                 _SESSION_OWNERS.discard(other.task)
+                if other.loop.is_closed():
+                    slot.forget(other)
         held = slot.by_loop.get(id(loop))
         if held is not None and held.client is self._client and held.usable:
             return held
@@ -1579,6 +1655,7 @@ class MCPTool:
                 held.replace()
             self._retire_session(held)
         held = slot.by_loop[id(loop)] = _HeldSession(self._client)
+        slot.keep(held)
         if slot.retired:
             # Retired from another thread between the check above and the insert.
             self._drop_session(held)
@@ -1597,9 +1674,7 @@ class MCPTool:
         slot = self._session_slot()
         if slot.by_loop.get(id(held.loop)) is held:
             del slot.by_loop[id(held.loop)]
-        if held.calls:
-            slot.draining.add(held)  # closing the tool must still reach it
-        else:
+        if not held.calls:  # else the last call stops it; closing the tool reaches it (``alive``)
             held.stop()
 
     def __copy__(self) -> MCPTool:
