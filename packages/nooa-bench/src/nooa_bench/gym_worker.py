@@ -27,7 +27,9 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
 * ``omit_requests``: write the result without each model call's request body. Requests repeat
   the conversation, so a result that keeps them grows with the square of the rollout's length.
 * ``model_url``, ``model_name``, ``max_policy_calls``, ``headers``, ``cookies``,
-  ``context_window``, ``replay_reasoning``, ``media_inputs``: the model seam.
+  ``context_window``, ``replay_reasoning``, ``media_inputs``, ``sampling``: the model seam.
+  ``sampling`` holds the request fields sent on every policy call (``temperature``, ``top_p``,
+  ``max_output_tokens``, ``reasoning``).
 
 When the sandbox supervisor stops the worker at the agent's time budget it sends
 SIGTERM and waits a short grace period before SIGKILL. The worker uses that window
@@ -406,6 +408,7 @@ async def run_payload(
             context_window=payload.get("context_window"),
             replay_reasoning=bool(payload.get("replay_reasoning", False)),
             media_inputs=tuple(payload.get("media_inputs") or ()),
+            sampling=payload.get("sampling"),
             tools=tools,
             bind_tools=bind_tools,
             interrupt=lambda: "timeout_exceeded" if stop["signal"] else None,

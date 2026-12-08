@@ -489,6 +489,55 @@ async def test_run_gym_episode_records_wire_and_tools():
     assert all(entry["body"].get("truncation") is None for entry in log)
 
 
+async def test_declared_sampling_settings_are_sent_on_every_policy_call():
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    sampling = {
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_output_tokens": 2048,
+        "reasoning": {"effort": "high"},
+    }
+    try:
+        episode = await run_gym_episode(
+            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda agent: agent.solve("task"),
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            sampling=sampling,
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "completed", episode.error
+    assert len(log) >= 2
+    for request in log:
+        assert {key: request["body"].get(key) for key in sampling} == sampling
+
+
+async def test_no_sampling_field_is_sent_unless_declared_and_unknown_ones_are_refused():
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+
+    def run(sampling):
+        return run_gym_episode(
+            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda agent: agent.solve("task"),
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            sampling=sampling,
+        )
+
+    try:
+        await run(None)
+        with pytest.raises(ValueError, match="unknown sampling fields"):
+            await run({"temperature": 1.0, "seed": 7})
+    finally:
+        server.should_exit = True
+        await task
+    assert log and not {"temperature", "top_p", "max_output_tokens", "reasoning"} & set(
+        log[0]["body"]
+    )
+
+
 def test_recording_client_keeps_openai_explicit_cache_off():
     client = _RecordingClient(
         "gym-policy", max_policy_calls=None, records=[], api_base="http://127.0.0.1:1/v1"

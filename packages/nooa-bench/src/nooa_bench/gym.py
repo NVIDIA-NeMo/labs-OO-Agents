@@ -535,6 +535,18 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -
 
 logger = logging.getLogger(__name__)
 
+_SAMPLING_FIELDS = frozenset({"temperature", "top_p", "max_output_tokens", "reasoning"})
+
+
+def _sampling_fields(sampling: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The declared request fields for every policy call; an unknown field is refused, not sent."""
+    fields = dict(sampling or {})
+    unknown = sorted(set(fields) - _SAMPLING_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown sampling fields {unknown}; allowed: {sorted(_SAMPLING_FIELDS)}")
+    return {key: value for key, value in fields.items() if value is not None}
+
+
 _MCP_SERVER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 # What the OpenAI and Anthropic APIs accept for a function name.
 _FUNCTION_NAME_LIMIT = 64
@@ -1076,6 +1088,7 @@ async def run_gym_episode(
     context_window: int | None = None,
     replay_reasoning: bool = False,
     media_inputs: tuple[str, ...] = (),
+    sampling: Mapping[str, Any] | None = None,
     tools: list[Tool] | None = None,
     bind_tools: ToolBinder = bind_gym_tools,
     interrupt: Callable[[], str | None] | None = None,
@@ -1092,6 +1105,9 @@ async def run_gym_episode(
     :func:`resource_tools` update it in place and the episode reports it back.
     ``media_inputs`` lists what the policy accepts (``image``, ``audio``, ``video``, ``pdf``);
     empty is text-only.
+    ``sampling`` holds the request fields sent on every policy call: ``temperature``, ``top_p``,
+    ``max_output_tokens`` and ``reasoning`` (for example ``{"effort": "high"}``). A run that
+    declares them does not depend on what the endpoint does when a field is absent.
     ``interrupt`` is consulted when this coroutine is cancelled. It returns the stop reason
     the episode should finish with (the worker answers ``timeout_exceeded`` only after the
     sandbox supervisor's SIGTERM) or ``None`` to let the cancellation propagate, which is
@@ -1115,6 +1131,7 @@ async def run_gym_episode(
         context_window=context_window,
         replay_reasoning=replay_reasoning,
         media_inputs=media_inputs,
+        **_sampling_fields(sampling),
     )
     if cookies:
         client._http.httpx_async.cookies.update(cookies)
