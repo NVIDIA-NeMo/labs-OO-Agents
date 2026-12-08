@@ -6,7 +6,7 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
-- Dependencies: `nooa[mcp]` needs `mcp>=2.3,<3` (was `mcp>=1.30,<2`) and
+- Dependencies: `nooa[mcp]` needs `mcp>=2.3,<2.4` (was `mcp>=1.30,<2`) and
   `httpx2>=2.10`, the HTTP client mcp 2.x talks through; mcp 1.x is no longer
   supported. `nooa.mcp` and nooa-atom's MCP sign-in use `httpx2` (its errors,
   such as `httpx2.HTTPStatusError`, are not `httpx` errors) and the SDK's
@@ -56,11 +56,20 @@ to follow semantic versioning.
     the client's reply to a server's `roots/list`, and passes on a 404 to a
     request as the server's own words; only a 404 whose body is a JSON-RPC
     METHOD_NOT_FOUND error answers that request alone), and an HTTP 401,
-    whatever its body, which it reports as the `httpx2.HTTPStatusError` it is.
-    Any other HTTP error to a request without a JSON-RPC error in its body
-    (a 429, a 503) fails that call alone, with an error that says the status
-    ("the MCP server refused the request with HTTP 429 ..."); the session and
-    the calls in flight on it go on. The tool tells the SDK's own errors from
+    whatever its body, to any message, which it reports as the
+    `httpx2.HTTPStatusError` it is. Any other HTTP error to a message that is
+    not a request (the client's reply to a server's ping or sampling request
+    during a call, a notification) ends the session too: the SDK drops it and
+    the reply is lost. Any other HTTP error to a request without a JSON-RPC
+    error in its body that the SDK accepts (checked with the SDK's own
+    `JSONRPCError` model) fails that call alone, with an error that says the
+    status and the server's message if the body has one: "the MCP server
+    refused the request with HTTP 429 ..." for a status that means it was not
+    processed (400, 403, 405, 406, 408, 413, 414, 415, 429, 431, 503), "the MCP
+    server answered the request with HTTP 504 ...; the call may have run" for
+    any other (a 500, a gateway's 502 or 504); the session and the calls in
+    flight on it go on. `mcp` is pinned to 2.3.x, and a test checks each SDK
+    message the tool recognizes against the installed SDK's source. The tool tells the SDK's own errors from
     a server's answer by their whole fixed message, so a server error that
     only starts like one ("Request timed out waiting for ...") keeps the
     session. A reply that breaks off or is not a JSON-RPC message, and an SSE

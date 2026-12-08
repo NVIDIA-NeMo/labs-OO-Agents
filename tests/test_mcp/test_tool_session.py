@@ -38,7 +38,10 @@ from mcp.types import (
     PARSE_ERROR,
     REQUEST_TIMEOUT,
     ErrorData,
+    JSONRPCError,
+    jsonrpc_message_adapter,
 )
+from pydantic import ValidationError
 
 from nooa.mcp import close_tool, release_tool
 from nooa.mcp.client import (
@@ -1668,7 +1671,7 @@ async def test_the_watch_reports_a_404_to_a_post_of_an_open_session(opened):
         ("POST", 404, _CALL, opened),  # while the session opens, the SDK reports it itself
         ("GET", 404, b"", False),  # the listening stream
         ("DELETE", 404, b"", False),  # the close
-        ("POST", 500, reply, False),  # the SDK fails the request it answers itself
+        ("POST", 500, _CALL, False),  # a request's own answer (see the refusal tests)
         ("POST", 404, reply, True),  # the client's reply to the server's request
         ("POST", 404, notice, True),
     ]:
@@ -1678,6 +1681,101 @@ async def test_the_watch_reports_a_404_to_a_post_of_an_open_session(opened):
         await watch._response(_response(method, status, body))
         assert watch.failed.done() is ends, (method, status, body)
     assert "no longer knows the session" in str(watch.failed.result())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opened", [False, True])
+@pytest.mark.parametrize("status", [400, 401, 500, 502, 503])
+@pytest.mark.parametrize("kind", ["reply", "notice"])
+async def test_any_http_error_to_a_reply_or_a_notification_ends_the_session(opened, status, kind):
+    # The SDK drops an HTTP error to a message that is not a request: the client's reply to a
+    # ping or a sampling request the server sent during a call was lost, and the call waited its
+    # whole timeout. Like a 404, it ends the session at once; a 401 as the 401 it is.
+    body = {
+        "reply": b'{"jsonrpc":"2.0","id":"s1","result":{}}',
+        "notice": b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}',
+    }[kind]
+    watch = SessionWatch()
+    if opened:
+        watch.attach(type("Session", (), {})())
+    await watch._response(_response("POST", status, body))
+    failure = watch.failed.result()
+    if status == 401:
+        assert isinstance(failure, httpx2.HTTPStatusError)
+        assert failure.response.status_code == 401
+    else:
+        assert isinstance(failure, ConnectionError)
+        assert f"HTTP {status}" in str(failure) and "may have run" in str(failure)
+    if not opened:
+
+        async def hangs() -> None:
+            await asyncio.sleep(60)
+
+        # While the session opens: a 401 is raised as itself (a token refresh opens again),
+        # anything else as a failed opening.
+        expected = httpx2.HTTPStatusError if status == 401 else SessionOpenFailed
+        with pytest.raises(expected):
+            await asyncio.wait_for(watch.guard(hangs()), 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 503])
+async def test_a_lost_reply_to_the_servers_ping_fails_the_call_at_once_through_the_sdk(status):
+    # Through the SDK's streamable-HTTP transport: the server pings the client during a call and
+    # answers the client's reply with an HTTP error. The call waited its whole timeout.
+    hold = asyncio.Event()
+
+    class _PingThenHold(httpx2.AsyncByteStream):
+        async def __aiter__(self):
+            ping = {"jsonrpc": "2.0", "id": "s1", "method": "ping"}
+            yield f"event: message\r\ndata: {json.dumps(ping)}\r\n\r\n".encode()
+            await hold.wait()
+
+    async def server(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return httpx2.Response(405)
+        message = json.loads(request.content)
+        headers = {"mcp-session-id": "s1"}
+        if "method" not in message:  # the client's reply to the ping
+            return httpx2.Response(status, text="upstream unavailable")
+        if "id" not in message:
+            return httpx2.Response(202)
+        if message["method"] == "initialize":
+            result = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "t", "version": "1"},
+            }
+        elif message["method"] == "tools/call":
+            headers["content-type"] = "text/event-stream"
+            return httpx2.Response(200, headers=headers, stream=_PingThenHold())
+        else:
+            result = {"tools": []}
+        reply = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+        return httpx2.Response(200, json=reply, headers=headers)
+
+    watch = SessionWatch(20.0)
+    http = watch.watch(
+        httpx2.AsyncClient(transport=httpx2.MockTransport(server), event_hooks=watch.event_hooks)
+    )
+    try:
+        async with (
+            http,
+            streamable_http_client(url="https://example/mcp", http_client=http) as (read, write),
+            ClientSession(read, write, read_timeout_seconds=20.0) as session,
+        ):
+            await watch.guard(session.initialize())
+            watch.attach(session)
+            call = asyncio.create_task(session.call_tool("asks", {}))
+            failure = await asyncio.wait_for(asyncio.shield(watch.failed), 5)
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+    finally:
+        hold.set()
+    if status == 401:
+        assert failure.response.status_code == 401
+    else:
+        assert "HTTP 503" in str(failure) and "may have run" in str(failure)
 
 
 @pytest.mark.asyncio
@@ -1754,10 +1852,12 @@ async def test_a_404_with_a_method_not_found_answer_is_that_requests_answer_alon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [429, 500, 503])
-async def test_another_http_error_refuses_that_request_alone(status):
+@pytest.mark.parametrize("status", [400, 429, 500, 502, 503, 504])
+async def test_another_http_error_answers_that_request_alone(status):
     # A 429 to one request ended the session and failed the calls in flight on it. It is that
-    # request's answer now, an error that says the status; the session goes on.
+    # request's answer now, an error that says the status; the session goes on. Only a status
+    # that means the request was not processed says "refused": a gateway's 504 (or a 500, 502)
+    # may come after the call ran, and the caller must not be invited to send it again.
     watch = SessionWatch()
     watch.attach(type("Session", (), {})())
     request = httpx2.Request("POST", "https://example/mcp", content=_CALL)
@@ -1765,8 +1865,76 @@ async def test_another_http_error_refuses_that_request_alone(status):
     assert not watch.failed.done()
     error = (await answer.aread()) and answer.json()["error"]
     assert answer.json()["id"] == 7 and answer.headers["content-type"] == "application/json"
-    assert f"refused the request with HTTP {status}" in error["message"]
+    if status in (400, 429, 503):
+        assert f"refused the request with HTTP {status}" in error["message"]
+        assert "may have run" not in error["message"]
+    else:
+        assert error["message"].startswith(
+            f"the MCP server answered the request with HTTP {status}"
+        )
+        assert error["message"].endswith("; the call may have run")
+        assert "refused" not in error["message"]
     assert error["data"] == {"http_status": status}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"jsonrpc": "2.0", "error": {"code": -32000, "message": "Server busy, try later"}},  # no id
+        {"jsonrpc": "2.0", "id": 7, "error": {"code": "busy", "message": "Server busy, try later"}},
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "error": {"code": -32000, "message": "Server busy, try later", "extra": 1},
+            "x": 1,
+        },
+    ],
+)
+async def test_an_error_body_the_sdk_rejects_gets_the_substitute_answer(body):
+    # The watch took any dict with "jsonrpc" and an "error" dict for the server's JSON-RPC error
+    # and let it through; the SDK rejects one without an id (or with a code that is not an int),
+    # said "Server returned an error response", and the session ended "may have run".
+    watch = SessionWatch()
+    watch.attach(type("Session", (), {})())
+    request = httpx2.Request("POST", "https://example/mcp", content=_CALL)
+    answer = httpx2.Response(503, request=request, json=body)
+    given = await watch._response(answer)
+    sdk_accepts = isinstance(_sdk_parse(json.dumps(body).encode()), JSONRPCError)
+    assert not watch.failed.done()
+    if sdk_accepts:
+        assert given is answer
+    else:
+        error = (await given.aread()) and given.json()["error"]
+        assert given.json()["id"] == 7
+        assert error["message"] == (
+            "the MCP server refused the request with HTTP 503 Service Unavailable: "
+            "Server busy, try later"
+        )
+
+
+def _sdk_parse(body: bytes) -> object:
+    """What the SDK's streamable-HTTP transport makes of an HTTP error's JSON body."""
+    try:
+        return jsonrpc_message_adapter.validate_json(body, by_name=False)
+    except ValidationError:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_404_method_not_found_body_the_sdk_rejects_ends_the_session():
+    # The SDK reports a 404 whose body it rejects as "Session terminated": the session is gone.
+    request = httpx2.Request("POST", "https://example/mcp", content=_CALL)
+    for body, ends in [
+        ({"jsonrpc": "2.0", "error": {"code": -32601, "message": "no such tool"}}, True),  # no id
+        ({"jsonrpc": "2.0", "id": 7, "error": {"code": "none", "message": "no"}}, True),
+        ({"jsonrpc": "2.0", "id": 7, "error": {"code": -32601}}, True),  # no message
+        ({"jsonrpc": "2.0", "id": None, "error": {"code": -32601, "message": "no"}}, False),
+    ]:
+        watch = SessionWatch()
+        watch.attach(type("Session", (), {})())
+        await watch._response(httpx2.Response(404, request=request, json=body))
+        assert watch.failed.done() is ends, body
 
 
 @pytest.mark.asyncio

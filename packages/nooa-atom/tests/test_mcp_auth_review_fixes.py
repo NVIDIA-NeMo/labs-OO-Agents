@@ -975,9 +975,12 @@ async def test_a_signed_in_call_refused_with_an_http_error_fails_alone(monkeypat
             if ran:
                 break
             await asyncio.sleep(0.01)
-        with pytest.raises(RuntimeError, match="refused the request with HTTP 500") as caught:
+        # A 500 may come after the call ran: it says so, and the session goes on.
+        with pytest.raises(
+            RuntimeError, match="answered the request with HTTP 500.*; the call may have run"
+        ) as caught:
             await asyncio.wait_for(tool._call_tool("boom", {}), 5)
-        assert "may have run" not in str(caught.value)
+        assert "refused" not in str(caught.value)
         release.set()
         assert "done" in str(await asyncio.wait_for(slow, 5))
         assert ran == ["slow", "boom"]  # neither was sent again

@@ -18,7 +18,14 @@ from mcp import (
 )
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import MCP_SESSION_ID, streamable_http_client
-from mcp.types import INTERNAL_ERROR, METHOD_NOT_FOUND
+from mcp.types import (
+    INTERNAL_ERROR,
+    METHOD_NOT_FOUND,
+    ErrorData,
+    JSONRPCError,
+    jsonrpc_message_adapter,
+)
+from pydantic import ValidationError
 
 # Establishing the connection is not a tool call, so it keeps its own short budget.
 # Matches the connect timeout the MCP SDK's own SSE transport defaults to.
@@ -38,38 +45,65 @@ def _json_rpc_request(request: httpx2.Request) -> bool:
     return isinstance(message, dict) and "method" in message and "id" in message
 
 
-async def _json_rpc_error(response: httpx2.Response) -> dict[str, Any] | None:
+async def _json_rpc_error(response: httpx2.Response) -> ErrorData | None:
     """The JSON-RPC error an HTTP error's body holds (the SDK passes it on to the caller), or None.
 
-    The body is read here; httpx2 keeps it for the SDK to read again.
+    The body must pass the check the SDK's streamable-HTTP transport makes before it passes the
+    error on (a ``JSONRPCError`` of ``jsonrpc_message_adapter``); the SDK reports any other body
+    as "Server returned an error response". The body is read here; httpx2 keeps it for the SDK.
     """
+    if not response.headers.get("content-type", "").lower().startswith("application/json"):
+        return None
+    try:
+        message = jsonrpc_message_adapter.validate_json(await response.aread(), by_name=False)
+    except (httpx2.StreamError, ValidationError):  # the body broke off, or the SDK rejects it
+        return None
+    return message.error if isinstance(message, JSONRPCError) else None
+
+
+async def _server_words(response: httpx2.Response) -> str | None:
+    """The message of a JSON-RPC-like error in a body the SDK does not pass on, if it has one."""
     if not response.headers.get("content-type", "").lower().startswith("application/json"):
         return None
     try:
         message = json.loads(await response.aread())
     except Exception:  # not JSON, or the body broke off
         return None
-    if not isinstance(message, dict) or "jsonrpc" not in message:
+    error = message.get("error") if isinstance(message, dict) else None
+    words = error.get("message") if isinstance(error, dict) else None
+    if not isinstance(words, str) or not words.strip():
         return None
-    error = message.get("error")
-    return error if isinstance(error, dict) else None
+    return words.strip()[:500]
 
 
-def _refusal_answer(response: httpx2.Response) -> httpx2.Response:
-    """A JSON-RPC error answer to the request ``response`` refused with an HTTP error.
+# HTTP errors that say the server did not process the request: the call did not run. Any other
+# status (a 500, or a gateway's 502 or 504) may come after the call ran.
+_NOT_PROCESSED = frozenset({400, 403, 405, 406, 408, 413, 414, 415, 429, 431, 503})
 
-    Given to the SDK in place of the refusal, which it would report as "Server returned an error
-    response", without the status, and which ``MCPTool`` could not tell apart from a lost reply.
+
+def _refusal_answer(response: httpx2.Response, words: str | None = None) -> httpx2.Response:
+    """A JSON-RPC error answer to the request ``response`` answered with an HTTP error.
+
+    Given to the SDK in place of the HTTP error, which it would report as "Server returned an
+    error response", without the status, and which ``MCPTool`` could not tell apart from a lost
+    reply. It says "refused" only for a status that means the request was not processed
+    (``_NOT_PROCESSED``); after any other the call may have run. ``words``: the server's message.
     """
     request = response.request
     request_id = json.loads(request.content)["id"]
     status = f"HTTP {response.status_code} {response.reason_phrase}".rstrip()
+    if response.status_code in _NOT_PROCESSED:
+        message = f"the MCP server refused the request with {status}"
+    else:
+        message = f"the MCP server answered the request with {status}; the call may have run"
+    if words:
+        message += f": {words}"
     answer = {
         "jsonrpc": "2.0",
         "id": request_id,
         "error": {
             "code": INTERNAL_ERROR,
-            "message": f"the MCP server refused the request with {status}",
+            "message": message,
             "data": {"http_status": response.status_code},
         },
     }
@@ -116,15 +150,19 @@ class SessionWatch:
       would wait for its timeout, and passes on a 404 to a request as whatever error the body
       holds ("Session not found"), which does not say that the session is gone. Only a 404 whose
       body is a JSON-RPC METHOD_NOT_FOUND error answers that request alone.
-    - HTTP 401, whatever its body: the token is no longer good. It is reported as the
+    - HTTP 401 to any POST, whatever its body: the token is no longer good. It is reported as the
       ``httpx2.HTTPStatusError`` it is; a caller needs a 401 to refresh its token.
+    - Any other HTTP error to a message that is not a request (the client's reply to a server's
+      request, such as a ping or a sampling request during a call, or a notification): the SDK
+      drops it, so the reply is lost and the call that waits on the server would wait for its
+      timeout.
 
-    Any other HTTP error to a request without a JSON-RPC error in its body, such as a 429 or a
-    503, refuses that request alone: the SDK would report it as "Server returned an error
-    response", without the status, so the watch gives the SDK a JSON-RPC error answer in its
-    place that says the status (``_refusal_answer``), and the session goes on. While the session
-    opens, ``guard`` raises the ``httpx2.HTTPStatusError`` of any such refusal (and of a 401)
-    in place of the SDK's error.
+    Any other HTTP error to a request without a JSON-RPC error in its body that the SDK accepts
+    (``_json_rpc_error``), such as a 429 or a 504, answers that request alone: the SDK would
+    report it as "Server returned an error response", without the status, so the watch gives the
+    SDK a JSON-RPC error answer in its place that says the status, and whether the call may have
+    run (``_refusal_answer``), and the session goes on. While the session opens, ``guard`` raises
+    the ``httpx2.HTTPStatusError`` of any such refusal (and of a 401) in place of the SDK's error.
 
     The session's DELETE at close gets a short timeout. ``session_id`` is the server's
     ``mcp-session-id``, which the SDK's transport no longer hands out.
@@ -168,6 +206,8 @@ class SessionWatch:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         failure = self.failed.result()
+        if failure is self._refused:
+            raise failure  # an HTTP 401 while the session opened
         raise SessionOpenFailed(
             f"the MCP session failed while it opened: {type(failure).__name__}: {failure}"
         ) from failure
@@ -214,9 +254,23 @@ class SessionWatch:
         if response.is_redirect:
             return response  # the SDK follows it, or reports one it does not follow
         is_request = _json_rpc_request(request)
+        unauthorized = response.status_code == httpx2.codes.UNAUTHORIZED
+        refused = httpx2.HTTPStatusError(
+            f"HTTP {response.status_code} {response.reason_phrase} from {request.url}",
+            request=request,
+            response=response,
+        )
+        if unauthorized:
+            # Whatever the POST carried: the token is no longer good. While the session opens,
+            # ``guard`` raises the 401 in place of the SDK's error (or of the failure).
+            if not self._open:
+                self._refused = refused
+            if self._open or not is_request:
+                self.fail(refused)
+            return response
         if response.status_code == httpx2.codes.NOT_FOUND and (self._open or not is_request):
             error = await _json_rpc_error(response) if is_request else None
-            if error is not None and error.get("code") == METHOD_NOT_FOUND:
+            if error is not None and error.code == METHOD_NOT_FOUND:
                 return (
                     response  # the server's answer to this request alone, which the SDK passes on
                 )
@@ -228,24 +282,26 @@ class SessionWatch:
             )
             return response
         if not is_request:
+            # The client's reply to a server's request (or a notification) is lost: the SDK
+            # drops the error, and the call that waits on the server's answer would wait for its
+            # timeout.
+            self.fail(
+                ConnectionError(
+                    "the MCP server answered a message the client sent (a reply to the server's "
+                    f"request, or a notification) with HTTP {response.status_code} "
+                    f"{response.reason_phrase}, so it was lost; a call in flight may have run"
+                )
+            )
             return response
-        unauthorized = response.status_code == httpx2.codes.UNAUTHORIZED
-        if not unauthorized and await _json_rpc_error(response) is not None:
+        if await _json_rpc_error(response) is not None:
             return response  # the server's JSON-RPC error, which the SDK passes on
-        refused = httpx2.HTTPStatusError(
-            f"HTTP {response.status_code} {response.reason_phrase} from {request.url}",
-            request=request,
-            response=response,
-        )
         if not self._open:
             self._refused = refused
-        elif unauthorized:
-            self.fail(refused)
-        else:
-            # The server refused this request alone; the session and the calls in flight on it go on.
-            await response.aclose()
-            return _refusal_answer(response)
-        return response
+            return response
+        # This request's answer alone; the session and the calls in flight on it go on.
+        words = await _server_words(response)
+        await response.aclose()
+        return _refusal_answer(response, words)
 
 
 class MCPBaseClient(ABC):
