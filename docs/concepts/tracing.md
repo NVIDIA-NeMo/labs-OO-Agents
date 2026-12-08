@@ -276,6 +276,7 @@ outside the control lock, preserving the previous selection. Interrupted or
 failed teardown remains reachable by subsequent provider shutdown. Reentrant
 callbacks cannot join their own dispatch/export; that retirement remains owned
 for a subsequent control operation rather than blocking the callback.
+Explicit reinitialization transfers unfinished retirement to the new owner.
 
 Flush captures the selected and retired processors and their admitted span work
 under one control boundary. A captured selection cannot disappear from that flush

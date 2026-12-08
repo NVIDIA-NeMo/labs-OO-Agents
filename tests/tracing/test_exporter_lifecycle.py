@@ -584,3 +584,85 @@ def test_delayed_batch_worker_shutdown_cannot_revoke_reselected_http_journal(
         assert len(posted) == 1
     finally:
         release.set()
+
+
+def test_shutdown_attempts_other_selections_and_keeps_failed_cleanup(setup, monkeypatch):
+    """One shutdown failure must not skip other selections or prevent a retry."""
+    first, second = BatchExporter(), BatchExporter()
+    tracing.enable_tracing(exporters=[first, second])
+    attempts = []
+
+    def fail_once():
+        """Fail after SDK shutdown begins, then allow the explicit cleanup retry."""
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise OSError("synthetic provider cleanup failure")
+        first.stopped += 1
+
+    monkeypatch.setattr(first, "shutdown", fail_once)
+    with pytest.raises(OSError, match="synthetic provider cleanup failure"):
+        setup.provider.shutdown()
+    assert second.stopped == 1 and first.stopped == 0
+    assert len(setup.owner._pending) == 1
+    setup.provider.shutdown()
+    assert first.stopped == second.stopped == 1
+    assert not setup.owner._pending
+
+
+def test_flush_expires_while_another_thread_tears_down(setup, monkeypatch):
+    """Waiting for the cleanup owner is part of flush's remaining timeout."""
+    exporter = BatchExporter()
+    tracing.enable_tracing(exporters=[exporter])
+    selection = _selected(setup.owner, exporter)
+    entered, release = threading.Event(), threading.Event()
+    stop = selection.inner.shutdown
+
+    def delayed_shutdown():
+        """Hold actual SDK teardown after the cutover lock has been released."""
+        entered.set()
+        assert release.wait(timeout=10)
+        stop()
+
+    monkeypatch.setattr(selection.inner, "shutdown", delayed_shutdown)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            changing = pool.submit(tracing.enable_tracing, exporters=[])
+            try:
+                assert entered.wait(timeout=5)
+                assert setup.provider.force_flush(10) is False
+                stopping = pool.submit(setup.provider.shutdown)
+                with pytest.raises(TimeoutError):
+                    stopping.result(timeout=0.05)
+            finally:
+                release.set()
+            changing.result(timeout=5)
+            stopping.result(timeout=5)
+        assert setup.provider.force_flush(100)
+        assert exporter.stopped == 1
+    finally:
+        release.set()
+
+
+def test_explicit_reinitialization_preserves_failed_retirement(setup, monkeypatch):
+    """Replacing the stable SDK child must transfer any incomplete teardown."""
+    first, second = BatchExporter(), BatchExporter()
+    tracing.enable_tracing(exporters=[first])
+    attempts = []
+
+    def fail_once():
+        """Leave cleanup owned when shutdown exits with an exporter failure."""
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise OSError("synthetic cleanup failure before reinitialization")
+        first.stopped += 1
+
+    monkeypatch.setattr(first, "shutdown", fail_once)
+    with pytest.raises(OSError, match="synthetic cleanup failure before reinitialization"):
+        setup.provider.shutdown()
+    tracing._add_exporters(setup.provider, [second])
+    new_owner = tracing._exporter_owner(setup.provider)
+    assert new_owner is not setup.owner
+    assert len(new_owner._pending) == 1
+    setup.provider.shutdown()
+    assert first.stopped == second.stopped == 1
+    assert not new_owner._pending

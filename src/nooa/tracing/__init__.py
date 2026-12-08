@@ -560,6 +560,9 @@ def _exporter_owner(provider: TracerProvider, *, initialize: bool = False) -> Ex
                 # provider (the global SDK provider itself cannot be reset).
                 if owner._closed:
                     replacement = ExporterSpanProcessor()
+                    # A previous shutdown can fail or be interrupted. Moving
+                    # the dispatch owner must not drop still-owned cleanup.
+                    replacement.register(list(owner._pending))
                     multi._span_processors = tuple(
                         replacement if proc is owner else proc for proc in multi._span_processors
                     )
