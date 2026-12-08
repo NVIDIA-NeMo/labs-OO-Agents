@@ -695,11 +695,12 @@ class Session:
             self._pending_steers.remove(steer)
         elif not any(self._remove_queued(name, item_id) for name in channels):
             return False
-        self.handle.events.add(ItemWithdrawn(item_id=item_id))
-        self._resolve(item_id, ItemWithdrawnError(f"Item {item_id!r} was withdrawn"))
         # A message sent with pictures goes as a whole: no later turn may get a picture
         # whose text was taken back.
-        for part in self._message_parts.pop(item_id, ()):
+        parts = self._message_parts.pop(item_id, ())
+        self.handle.events.add(ItemWithdrawn(item_id=item_id))
+        self._resolve(item_id, ItemWithdrawnError(f"Item {item_id!r} was withdrawn"))
+        for part in parts:
             if self._remove_queued("user_messages", part):
                 self.handle.events.add(ItemWithdrawn(item_id=part))
                 self._resolve(part, ItemWithdrawnError(f"Item {part!r} was withdrawn"))
@@ -752,8 +753,11 @@ class Session:
         # Checked before anything is admitted, so a refused medium leaves no half-sent message.
         for medium in media or ():
             item_to_json(medium)
+        # Each picture is admitted as a copy. Queued items are told apart by identity, so one
+        # object sent with two messages would be taken back with the wrong one.
         receipts = [
-            self.admit(medium, channel="user_messages", source=source) for medium in media or ()
+            self.admit(as_data(medium), channel="user_messages", source=source)
+            for medium in media or ()
         ]
         if text or not receipts:
             receipts.append(self.admit(text, channel="user_messages", source=source))
@@ -1189,8 +1193,11 @@ class Session:
             self._finished.popitem(last=False)
 
     def _resolve(self, item_id: str, outcome: Any) -> None:
-        if not isinstance(outcome, ItemWithdrawnError):
-            self._message_parts.pop(item_id, None)  # consumed: nothing left to take back with it
+        # A message's pictures stay tied to it for as long as it is queued. An outcome can arrive
+        # for an item no turn took (a failed turn start resolves everything waiting), and such a
+        # message must still be taken back as a whole.
+        if not any(known == item_id for _, known in self._ids.get("user_messages", ())):
+            self._message_parts.pop(item_id, None)
         self._record_finished(item_id, outcome)
         future = self._futures.pop(item_id, None)
         if future is None or future.done():

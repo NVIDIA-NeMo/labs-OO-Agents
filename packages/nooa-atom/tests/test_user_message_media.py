@@ -148,3 +148,33 @@ def test_a_picture_copied_for_another_session_is_still_a_picture():
     image = _image()
     copy = as_data(image)
     assert type(copy) is Image and copy is not image and copy.data_url == image.data_url
+
+
+async def test_a_message_keeps_its_pictures_after_an_outcome_that_took_nothing(make_session):
+    # A failed turn start resolves everything that waits, without consuming it. The message is
+    # still queued, so taking it back afterwards must take its picture too.
+    session, _ = make_session(start=False)
+    receipt = session.send_message("look", media=[_image()])
+    session._resolve(receipt.item_id, RuntimeError("the turn could not start"))
+    assert session.withdraw(receipt) is True
+    assert session._agent.queue_manager.get_channel("user_messages").qsize() == 0
+
+
+async def test_one_picture_object_sent_with_two_messages_is_taken_back_with_the_right_one(
+    make_session,
+):
+    session, _ = make_session(start=False)
+    image = _image()
+    first = session.send_message("first", media=[image])
+    second = session.send_message("second", media=[image])
+    assert session.withdraw(second) is True
+    queue = session._agent.queue_manager.get_channel("user_messages")
+    assert queue.qsize() == 2
+    # What is left is the first message, whole and in order: its picture, then its text.
+    rows = SessionStore._read_rows(
+        session.handle.path, event_types=frozenset({"ItemAdmitted", "ItemWithdrawn"})
+    )
+    admitted = [row["item_id"] for kind, row in rows if kind == "ItemAdmitted"]
+    withdrawn = {row["item_id"] for kind, row in rows if kind == "ItemWithdrawn"}
+    assert [item for item in admitted if item not in withdrawn] == admitted[:2]
+    assert first.item_id == admitted[1]
