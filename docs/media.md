@@ -77,7 +77,8 @@ The message is admitted on `user_messages` as one item: the tuple of its text an
 input is `{"user_messages": [("Fix what the screenshot shows.", Image(...))]}`; its first cell prints that and
 shows the picture, so the model reads the text with the picture. A picture sent without text is the `Image`
 itself. An editor that speaks ACP sends a prompt's text and image blocks the same way. Any code that can admit
-an item may send such a tuple itself: `await session.submit((text, image))`.
+an item may send such a tuple itself: `await session.submit((text, image))`. `submit` queues the object it is given, as it does
+for every item; `prompt` and `send_message` queue a copy, so use those if the sender may still change the picture.
 
 The message is recorded in the session with each picture's type and data and is loaded back as the same
 tuple, so one that was admitted but not yet handled survives a restart. Transcripts and previews show it as
