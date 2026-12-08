@@ -897,7 +897,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 return request
 
             async def ask(request: Any) -> tuple[Any, bool]:
-                """Return the response and whether the dispatched request offered tools."""
+                """Return the response and whether the dispatched request let the model call tools."""
                 assert self.target_event_manager is not None
                 result = cast(
                     LLMCallContext,
@@ -906,7 +906,9 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 response = result.response
                 if response is None or response.finish_reason in {"length", "error"}:
                     raise ValueError("Summary response did not complete")
-                return response, bool((result.params or {}).get("tools"))
+                sent = result.params or {}
+                # A retry only helps if the model could still pick a tool.
+                return response, bool(sent.get("tools")) and sent.get("tool_choice") != "none"
 
             def answer(response: Any) -> Any:
                 if response.tool_calls:

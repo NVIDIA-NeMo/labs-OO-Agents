@@ -348,3 +348,15 @@ def test_final_answer_too_deep_to_parse_is_not_a_literal(code):
     from nooa.agents.summarization import _literal_final_text
 
     assert _literal_final_text(code) is None
+
+
+async def test_no_retry_when_the_first_request_already_disabled_tool_calls():
+    agent, summarizer, ctx = cached_setup([LLMResponse(content=" "), LLMResponse(content="unused")])
+    ctx.params = {"tools": TOOLS, "tool_choice": "none"}
+    try:
+        await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
+        agent.llm.acall.assert_awaited_once()
+        assert summarizer._pending_summary is None
+        assert summarizer._failed_summaries == 1
+    finally:
+        await agent.aclose()
