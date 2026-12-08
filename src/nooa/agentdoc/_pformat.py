@@ -27,6 +27,7 @@ from nooa.agentdoc._metadata import is_expand_false
 from nooa.agentdoc._structured import (
     _ClassRef,
     _InstanceRef,
+    _unavailable,
     _UnavailableRef,
     is_compiled_callable,
 )
@@ -1034,7 +1035,12 @@ def _extract_instance_values(obj: Any, type_info: TypeInfo) -> dict[str, Any]:
                 class_val is not _MISSING
                 and inspect.getattr_static(type(class_val), "__get__", None) is None
             ):
-                values[field.name] = class_val
+                try:
+                    _ = class_val.__class__
+                except Exception as exc:  # noqa: BLE001 - a missing-dependency placeholder
+                    values[field.name] = _UnavailableRef(_unavailable(exc))
+                else:
+                    values[field.name] = class_val
 
     # Also include runtime-only attributes that are not declared type fields.
     # Most objects store them in __dict__; Pydantic models with extra="allow"

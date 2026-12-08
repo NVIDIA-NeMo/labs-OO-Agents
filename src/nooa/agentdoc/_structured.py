@@ -95,7 +95,15 @@ def is_compiled_type(cls: type) -> bool:
     # A mutable heap type is a Python class unless its own attributes are compiled
     # callables only (C heap types created without the immutable flag), and at
     # least one of them is a descriptor of this class (not an alias of a base's).
-    return any(is_compiled_callable(v) and getattr(v, "__objclass__", None) is cls for v in own)
+    return any(_is_own_compiled_descriptor(v, cls) for v in own)
+
+
+def _is_own_compiled_descriptor(value: Any, cls: type) -> bool:
+    """True for a compiled callable defined on ``cls`` itself; False if probing raises."""
+    try:
+        return is_compiled_callable(value) and getattr(value, "__objclass__", None) is cls
+    except Exception:  # noqa: BLE001 - a missing-dependency placeholder raises on any access
+        return False
 
 
 def compiled_callable_owner(obj: Any) -> str | None:

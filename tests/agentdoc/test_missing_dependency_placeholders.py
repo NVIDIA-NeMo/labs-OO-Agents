@@ -245,3 +245,38 @@ async def test_error_preview_limits_come_from_the_config_in_force():
     assert "start-" in out
     assert "-the-end" in out
     assert "x" * 50 not in out
+
+
+def test_class_with_only_placeholder_members_renders():
+    """The compiled-type check must not probe a placeholder unguarded."""
+
+    class OnlyMissing:
+        """Nothing but a placeholder."""
+
+        plain = _MissingEverything(ImportError("No module named 'networkx'"))
+
+    out = doc(OnlyMissing)
+
+    assert "OnlyMissing" in out
+
+
+def test_placeholder_passed_directly_to_doc_is_reported():
+    out = doc(_MissingEverything(ImportError("No module named 'shapely'")))
+
+    assert "<unavailable: ImportError: No module named 'shapely'>" in out
+
+
+def test_instance_page_keeps_the_unavailable_class_default():
+    class Mesh:
+        """A mesh."""
+
+        annotated: object = _MissingEverything(ImportError("No module named 'shapely'"))
+
+        def area(self) -> float:
+            """Surface area."""
+            return 0.0
+
+    out = doc(Mesh())
+
+    assert "area" in out
+    assert "<unavailable: ImportError: No module named 'shapely'>" in out

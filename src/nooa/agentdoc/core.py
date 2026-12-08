@@ -6,8 +6,8 @@ import inspect
 from typing import Annotated, Any, Literal
 
 from nooa.agentdoc._pformat import _pformat_to_str as _pformat
+from nooa.agentdoc._structured import _unavailable, _UnavailableRef, is_compiled_callable
 from nooa.agentdoc._structured import format_type as _format_type_impl
-from nooa.agentdoc._structured import is_compiled_callable
 from nooa.agentdoc.doc_config import DocConfig
 from nooa.agentdoc.format import (
     format_value_summary,
@@ -77,7 +77,12 @@ def doc(
     # Only flatten if the list/tuple contains documentable objects (types, callables, modules)
     flat_objs: list[Any] = []
     for obj in objs:
-        if isinstance(obj, (list, tuple)) and _is_documentable_collection(obj):
+        try:
+            is_collection = isinstance(obj, (list, tuple)) and _is_documentable_collection(obj)
+        except Exception as exc:  # noqa: BLE001 - a missing-dependency placeholder raises on any access
+            flat_objs.append(_UnavailableRef(_unavailable(exc)))
+            continue
+        if is_collection:
             flat_objs.extend(obj)
         else:
             flat_objs.append(obj)
