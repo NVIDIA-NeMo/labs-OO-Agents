@@ -719,7 +719,10 @@ class EventManager:
                 and isinstance(existing, Summary)
                 and summary_text != existing.summary_text
             ):
-                self._backend.update(summary_tag, summary_text=summary_text)
+                if not self._backend.update(summary_tag, summary_text=summary_text):
+                    # Preserve collapse's return contract, but do not claim a
+                    # successful rewrite when storage refused the update.
+                    return summary_tag
                 changed = True
             observe_context(
                 self,

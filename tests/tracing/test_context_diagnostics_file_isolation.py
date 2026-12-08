@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import builtins
 import importlib
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
 from otlp_test_helpers import read_otlp_jsonl_spans
 
 from nooa import Agent
@@ -381,16 +383,24 @@ def test_reconfiguration_reuses_exporter_and_publishes_before_drain(tmp_path, mo
     with tracer.start_as_current_span("reused"):
         pass
     assert not old._shutdown
-    blocked, release = threading.Event(), threading.Event()
+    blocked, release, published = (threading.Event() for _ in range(3))
     original = old._ensure_file
+    finish_shutdown = old._finish_shutdown
 
     def slow(path):
+        """Hold an admitted append open through the processor publication."""
         if path.name == "slow.jsonl":
             blocked.set()
             assert release.wait(timeout=10)
         original(path)
 
+    def finish(*args, **kwargs):
+        """Retirement drains only after the replacement tuple is published."""
+        published.set()
+        return finish_shutdown(*args, **kwargs)
+
     monkeypatch.setattr(old, "_ensure_file", slow)
+    monkeypatch.setattr(old, "_finish_shutdown", finish)
 
     def write_slow():
         set_session("slow")
@@ -402,11 +412,7 @@ def test_reconfiguration_reuses_exporter_and_publishes_before_drain(tmp_path, mo
         assert blocked.wait(timeout=5)
         replacing = pool.submit(tracing.enable_tracing, exporters=[new])
         try:
-            for _ in range(500):
-                if old._shutdown:
-                    break
-                time.sleep(0.01)
-            assert old._shutdown
+            assert published.wait(timeout=5)
             set_session("other")
             with tracer.start_as_current_span("during-handoff"):
                 pass
@@ -420,45 +426,21 @@ def test_reconfiguration_reuses_exporter_and_publishes_before_drain(tmp_path, mo
     provider.shutdown()
 
 
-def test_failed_export_can_reconfigure_in_logging_handler(tmp_path, monkeypatch):
-    """Failure logging may synchronously retire the exporter without deadlock."""
-    import logging
-
-    import nooa.tracing as tracing
-    from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter
-
-    provider = TracerProvider(shutdown_on_exit=False)
-    provider.add_span_processor(SessionSpanProcessor())
-    old = OtlpJsonFileExporter(tmp_path / "old")
-    new = OtlpJsonFileExporter(tmp_path / "new")
-    monkeypatch.setattr(tracing, "_provider", provider)
-    monkeypatch.setattr(tracing, "_enabled", True)
-    tracing.enable_tracing(exporters=[old])
-    module = importlib.import_module("nooa.tracing._otlp_file_exporter")
-    monkeypatch.setattr(
-        module, "open", lambda *a, **kw: (_ for _ in ()).throw(OSError("fail")), raising=False
+def test_failed_export_can_reconfigure_in_logging_handler(tmp_path):
+    """A deadlocked handler fails within the timeout instead of hanging pytest."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).parent / "fixtures" / "tracing_reconfigure_failure.py"),
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
     )
-    changed = threading.Event()
-
-    class Reconfigure(logging.Handler):
-        def emit(self, record):
-            tracing.enable_tracing(exporters=[new])
-            changed.set()
-
-    handler = Reconfigure()
-    module.log.addHandler(handler)
-    try:
-
-        def write():
-            with provider.get_tracer("failure").start_as_current_span("failure"):
-                pass
-
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            pool.submit(write).result(timeout=5)
-        assert changed.is_set()
-    finally:
-        module.log.removeHandler(handler)
-        provider.shutdown()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "reconfigured" in result.stdout
 
 
 @pytest.mark.parametrize("journal", [False, True])
@@ -513,11 +495,13 @@ def test_reselect_while_retired_export_is_draining(tmp_path, monkeypatch):
     monkeypatch.setattr(tracing, "_enabled", True)
     tracing.enable_tracing(exporters=[first])
     tracer = provider.get_tracer("concurrent-reselect")
-    blocked, release = threading.Event(), threading.Event()
+    blocked, release, published = (threading.Event() for _ in range(3))
     new_blocked, new_release = threading.Event(), threading.Event()
     original = first._ensure_file
+    finish_shutdown = first._finish_shutdown
 
     def slow(path):
+        """Keep old and reselected generations independently in flight."""
         if path.name == "slow.jsonl":
             blocked.set()
             assert release.wait(timeout=10)
@@ -526,7 +510,13 @@ def test_reselect_while_retired_export_is_draining(tmp_path, monkeypatch):
             assert new_release.wait(timeout=10)
         original(path)
 
+    def finish(*args, **kwargs):
+        """A stopped exporter alone does not prove its old tuple was replaced."""
+        published.set()
+        return finish_shutdown(*args, **kwargs)
+
     monkeypatch.setattr(first, "_ensure_file", slow)
+    monkeypatch.setattr(first, "_finish_shutdown", finish)
 
     def write_slow():
         set_session("slow")
@@ -538,11 +528,7 @@ def test_reselect_while_retired_export_is_draining(tmp_path, monkeypatch):
         assert blocked.wait(timeout=5)
         retired = pool.submit(tracing.enable_tracing, exporters=[second])
         try:
-            for _ in range(500):
-                if first._shutdown:
-                    break
-                time.sleep(0.01)
-            assert first._shutdown
+            assert published.wait(timeout=5)
             tracing.enable_tracing(exporters=[first])
 
             def write_new():
@@ -641,6 +627,81 @@ def test_shutdown_joins_retired_file_export(tmp_path, monkeypatch, shutdown_api)
     ]
 
 
+@pytest.mark.parametrize("shutdown_api", ["helper", "provider"])
+@pytest.mark.parametrize("journal", [False, True])
+def test_shutdown_during_publication_stops_the_final_exporters(
+    tmp_path, monkeypatch, shutdown_api, journal
+):
+    """Shutdown racing a locked cutover must capture the *published* processor set."""
+    import litellm
+
+    import nooa.tracing as tracing
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    provider = TracerProvider(shutdown_on_exit=False)
+    old = exporters.jsonl(tmp_path / "old")
+    create = exporters.journal_file if journal else exporters.jsonl
+    new = create(tmp_path / "new")
+    monkeypatch.setattr(tracing, "_provider", provider)
+    monkeypatch.setattr(tracing, "_enabled", True)
+    tracing.enable_tracing(exporters=[old])
+    lifecycle = next(
+        proc
+        for proc in provider._active_span_processor._span_processors
+        if hasattr(proc, "_pending")
+    )
+    blocked, release, stopping = (threading.Event() for _ in range(3))
+    begin = old._begin_shutdown
+    stop = lifecycle.shutdown
+
+    def pause_publication():
+        """Pause after retirement begins, while the cutover lock is still held."""
+        generation = begin()
+        blocked.set()
+        assert release.wait(timeout=10)
+        return generation
+
+    def shutdown():
+        """The direct SDK path has taken its processor snapshot at this point."""
+        stopping.set()
+        return stop()
+
+    def shutdown_helper():
+        """The helper first acquires the same cutover lock."""
+        stopping.set()
+        tracing.shutdown_traces()
+
+    monkeypatch.setattr(old, "_begin_shutdown", pause_publication)
+    monkeypatch.setattr(lifecycle, "shutdown", shutdown)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replacing = pool.submit(tracing.enable_tracing, exporters=[new])
+            try:
+                assert blocked.wait(timeout=5)
+                stopped = pool.submit(
+                    shutdown_helper if shutdown_api == "helper" else provider.shutdown
+                )
+                assert stopping.wait(timeout=5)
+                with pytest.raises(TimeoutError):
+                    stopped.result(timeout=0.1)
+            finally:
+                release.set()
+            replacing.result(timeout=5)
+            stopped.result(timeout=5)
+        if journal:
+            assert not new._callback_registered
+            new._callback._send_call("after-shutdown", {"call_id": "after-shutdown"})
+            assert not (tmp_path / "new" / "after-shutdown.nooa.jsonl").exists()
+        else:
+            assert new._shutdown
+        with pytest.raises(RuntimeError, match="after shutdown"):
+            tracing.enable_tracing(exporters=[old])
+    finally:
+        release.set()
+        provider.shutdown()
+        new.shutdown()
+
+
 @pytest.mark.parametrize("order", ["jsonl-first", "journal-first"])
 def test_mixed_cutover_revokes_removed_journal_before_jsonl_drain(tmp_path, monkeypatch, order):
     """A retired journal must not accept new call records during an unrelated drain."""
@@ -708,3 +769,260 @@ def test_mixed_cutover_revokes_removed_journal_before_jsonl_drain(tmp_path, monk
         inflight.result(timeout=5)
         replacing.result(timeout=5)
     provider.shutdown()
+
+
+@pytest.mark.parametrize("shared_target", [False, True])
+def test_journal_revocation_does_not_wait_for_admitted_file_io(
+    tmp_path, monkeypatch, shared_target
+):
+    """Blocked journal I/O, including a JSONL alias, cannot block publication."""
+    import litellm
+
+    import nooa.tracing as tracing
+    import nooa.tracing._journal_file_exporter as journal_module
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SessionSpanProcessor())
+    old = exporters.jsonl(tmp_path / "old")
+    journal = exporters.journal_file(tmp_path / "old")
+    new = exporters.jsonl(tmp_path / "new")
+    monkeypatch.setattr(tracing, "_provider", provider)
+    monkeypatch.setattr(tracing, "_enabled", True)
+    tracing.enable_tracing(exporters=[old, journal] if shared_target else [journal])
+    callback = journal._callback
+    tracer = provider.get_tracer("journal-admission")
+    blocked, release, appending, published = (threading.Event() for _ in range(4))
+    append = journal._writer.append_blocks
+    finish_shutdown = old._finish_shutdown
+    real_open = builtins.open
+
+    class File:
+        def __init__(self, handle):
+            """Keep file creation and closing real, stalling only the append."""
+            self.handle = handle
+
+        def write(self, value):
+            """The alias case blocks JSONL; the other case blocks journal blocks."""
+            if '"name":"slow"' in value or (not shared_target and '"type":"blocks"' in value):
+                blocked.set()
+                assert release.wait(timeout=10)
+            return self.handle.write(value)
+
+    @contextmanager
+    def open_file(path, *args, **kwargs):
+        """Actual writes retain the production per-target locks."""
+        with real_open(path, *args, **kwargs) as handle:
+            yield File(handle)
+
+    def append_blocks(*args, **kwargs):
+        """Signal before the callback waits behind an aliased JSONL append."""
+        appending.set()
+        return append(*args, **kwargs)
+
+    def finish(*args, **kwargs):
+        """The old JSONL drain starts only after publication."""
+        published.set()
+        return finish_shutdown(*args, **kwargs)
+
+    def write_span():
+        """Route JSONL to the journal's exact physical target."""
+        set_session("shared.nooa")
+        with tracer.start_as_current_span("slow"):
+            pass
+
+    def replace():
+        """Without a JSONL drain, returning is also a publication barrier."""
+        tracing.enable_tracing(exporters=[new])
+        published.set()
+
+    monkeypatch.setattr(journal._writer, "append_blocks", append_blocks)
+    monkeypatch.setattr(journal_module, "open", open_file, raising=False)
+    monkeypatch.setattr(old, "_finish_shutdown", finish)
+    monkeypatch.setattr(
+        importlib.import_module("nooa.tracing._otlp_file_exporter"),
+        "open",
+        open_file,
+        raising=False,
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            slow = pool.submit(write_span) if shared_target else None
+            try:
+                if shared_target:
+                    assert blocked.wait(timeout=5)
+                record = pool.submit(callback._send_new_blocks, "shared", {"hash": "content"})
+                assert appending.wait(timeout=5)
+                assert blocked.wait(timeout=5)
+                replacing = pool.submit(replace)
+                assert published.wait(timeout=2), "Journal I/O blocked replacement publication"
+                assert not record.done()
+                callback._send_new_blocks("rejected", {"rejected-hash": "rejected-content"})
+                callback._send_call("rejected", {"call_id": "rejected"})
+                assert not (tmp_path / "old" / "rejected.nooa.jsonl").exists()
+                set_session("unrelated")
+                with tracer.start_as_current_span("after-publication"):
+                    pass
+                assert [
+                    s["name"] for s in read_otlp_jsonl_spans(tmp_path / "new" / "unrelated.jsonl")
+                ] == ["after-publication"]
+            finally:
+                release.set()
+            record.result(timeout=5)
+            replacing.result(timeout=5)
+            if slow is not None:
+                slow.result(timeout=5)
+    finally:
+        release.set()
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("journal", [False, True])
+def test_rejected_reconfiguration_unregisters_only_the_rejected_journal(
+    tmp_path, monkeypatch, journal
+):
+    """Factory registration cannot strand a rejected writer or remove its peer."""
+    import litellm
+
+    import nooa.tracing as tracing
+    import nooa.tracing._litellm_journal as journal_module
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    posted = []
+    monkeypatch.setattr(journal_module, "_post_json", lambda url, *a, **kw: posted.append(url))
+    provider = TracerProvider(shutdown_on_exit=False)
+    monkeypatch.setattr(tracing, "_provider", provider)
+    monkeypatch.setattr(tracing, "_enabled", True)
+    tracing.enable_tracing(exporters=[])
+    provider.shutdown()
+    create = (
+        (lambda: exporters.journal_file(tmp_path / "rejected"))
+        if journal
+        else (lambda: exporters.journal("http://viewer.invalid/v1/traces"))
+    )
+    peer = (
+        exporters.journal_file(tmp_path / "peer")
+        if journal
+        else exporters.journal("http://viewer.invalid/v1/traces")
+    )
+    rejected = create()
+    callback = rejected._callback
+    try:
+        with pytest.raises(RuntimeError, match="after shutdown"):
+            tracing.enable_tracing(exporters=[rejected, rejected])
+        assert not rejected._callback_registered
+        callback._send_call("record", {"call_id": "record"})
+        if journal:
+            assert (tmp_path / "peer" / "record.nooa.jsonl").exists()
+            assert not (tmp_path / "rejected" / "record.nooa.jsonl").exists()
+        else:
+            assert posted == ["http://viewer.invalid/v1/journal/calls"]
+        rejected.shutdown()
+        callback._send_call("again", {"call_id": "again"})
+        if not journal:
+            assert len(posted) == 2, "Repeated cleanup must not revoke the peer's destination"
+    finally:
+        peer.shutdown()
+        rejected.shutdown()
+
+
+def test_http_journal_is_revoked_before_retired_jsonl_drains(tmp_path, monkeypatch):
+    """A removed HTTP destination cannot keep receiving records after cutover."""
+    import litellm
+
+    import nooa.tracing as tracing
+    import nooa.tracing._litellm_journal as journal_module
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    posted = []
+    monkeypatch.setattr(journal_module, "_post_json", lambda url, *a, **kw: posted.append(url))
+    provider = TracerProvider(shutdown_on_exit=False)
+    old = exporters.jsonl(tmp_path / "old")
+    http = exporters.journal("http://viewer.invalid/v1/traces")
+    monkeypatch.setattr(http._span_exporter, "export", lambda spans: SpanExportResult.SUCCESS)
+    new = exporters.jsonl(tmp_path / "new")
+    monkeypatch.setattr(tracing, "_provider", provider)
+    monkeypatch.setattr(tracing, "_enabled", True)
+    tracing.enable_tracing(exporters=[old, http])
+    blocked, release, published = (threading.Event() for _ in range(3))
+    ensure_file, finish_shutdown = old._ensure_file, old._finish_shutdown
+
+    def slow(path):
+        """Hold an accepted JSONL write open across the routing cutover."""
+        blocked.set()
+        assert release.wait(timeout=10)
+        ensure_file(path)
+
+    def finish(*args, **kwargs):
+        """Signal publication without releasing the old write."""
+        published.set()
+        return finish_shutdown(*args, **kwargs)
+
+    def write():
+        """Exercise actual SDK routing and exporter retirement."""
+        with provider.get_tracer("http-cutover").start_as_current_span("slow"):
+            pass
+
+    monkeypatch.setattr(old, "_ensure_file", slow)
+    monkeypatch.setattr(old, "_finish_shutdown", finish)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            inflight = pool.submit(write)
+            try:
+                assert blocked.wait(timeout=5)
+                replacing = pool.submit(tracing.enable_tracing, exporters=[new])
+                assert published.wait(timeout=5)
+                assert not replacing.done()
+                http._callback._send_new_blocks("after", {"hash": "content"})
+                http._callback._send_call("after", {"call_id": "after"})
+                assert posted == []
+            finally:
+                release.set()
+            inflight.result(timeout=5)
+            replacing.result(timeout=5)
+    finally:
+        release.set()
+        provider.shutdown()
+        http.shutdown()
+
+
+def test_http_journal_reselection_survives_an_old_batch_shutdown(tmp_path, monkeypatch):
+    """Draining an old batch processor cannot unregister a newer journal lease."""
+    import litellm
+
+    import nooa.tracing as tracing
+    import nooa.tracing._litellm_journal as journal_module
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    provider = TracerProvider(shutdown_on_exit=False)
+    http = exporters.journal("http://viewer.invalid/v1/traces")
+    new = exporters.jsonl(tmp_path)
+    monkeypatch.setattr(tracing, "_provider", provider)
+    monkeypatch.setattr(tracing, "_enabled", True)
+    tracing.enable_tracing(exporters=[http])
+    draining, release = threading.Event(), threading.Event()
+    posted = []
+    monkeypatch.setattr(journal_module, "_post_json", lambda url, *a, **kw: posted.append(url))
+
+    def flush_pending(*args, **kwargs):
+        """Keep the old processor's HTTP shutdown in progress while reselecting."""
+        draining.set()
+        assert release.wait(timeout=10)
+
+    monkeypatch.setattr(journal_module, "flush_pending", flush_pending)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            replacing = pool.submit(tracing.enable_tracing, exporters=[new])
+            try:
+                assert draining.wait(timeout=5)
+                tracing.enable_tracing(exporters=[http])
+                assert http._callback_registered
+            finally:
+                release.set()
+            replacing.result(timeout=5)
+        assert http._callback_registered
+        http._callback._send_call("restored", {"call_id": "restored"})
+        assert posted == ["http://viewer.invalid/v1/journal/calls"]
+    finally:
+        release.set()
+        provider.shutdown()

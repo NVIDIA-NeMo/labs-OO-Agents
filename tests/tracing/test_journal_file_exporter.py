@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import json
+import threading
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -234,3 +236,123 @@ def test_http_and_file_journal_callbacks_coexist_in_either_order(tmp_path: Path,
     finally:
         for exporter in reversed(created):
             exporter.shutdown()
+
+
+def test_concurrent_file_blocks_deduplicate_and_retry_a_failed_append(tmp_path, monkeypatch):
+    """Moving I/O outside callback membership locking retains dedup and retries."""
+    from nooa.tracing._journal_file_exporter import JournalFileExporter
+
+    exporter = JournalFileExporter(tmp_path)
+    callback = exporter._callback
+    append = exporter._writer.append_blocks
+    attempts = []
+
+    def fail_once(*args, **kwargs):
+        """A failed append must not mark its content-addressed blocks as sent."""
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OSError("synthetic disk failure")
+        return append(*args, **kwargs)
+
+    monkeypatch.setattr(exporter._writer, "append_blocks", fail_once)
+    blocks = {f"hash-{i}": f"content-{i}" for i in range(8)}
+    try:
+        with pytest.raises(OSError, match="synthetic disk failure"):
+            callback._send_new_blocks("concurrent", blocks)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda _: callback._send_new_blocks("concurrent", blocks), range(64)))
+        records = [
+            json.loads(line)["nooaJournal"]
+            for line in (tmp_path / "concurrent.nooa.jsonl").read_text().splitlines()
+        ]
+        stored = [
+            block for record in records if record["type"] == "blocks" for block in record["blocks"]
+        ]
+        assert len(attempts) == 2
+        assert len(stored) == 8
+        assert {block["hash"] for block in stored} == set(blocks)
+        assert not callback._writer_locks[exporter._writer]
+    finally:
+        exporter.shutdown()
+
+
+def test_stalled_journal_blocks_do_not_lock_another_session(tmp_path, monkeypatch):
+    """Callback dedup serialization is per writer/session, not exporter-wide."""
+    from nooa.tracing._journal_file_exporter import JournalFileExporter
+
+    exporter = JournalFileExporter(tmp_path)
+    callback = exporter._callback
+    append = exporter._writer.append_blocks
+    blocked, release = threading.Event(), threading.Event()
+
+    def slow(session, blocks):
+        """Hold one admitted append without a test-owned shared writer lock."""
+        if session == "slow":
+            blocked.set()
+            assert release.wait(timeout=10)
+        return append(session, blocks)
+
+    monkeypatch.setattr(exporter._writer, "append_blocks", slow)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(callback._send_new_blocks, "slow", {"hash": "content"})
+            try:
+                assert blocked.wait(timeout=5)
+                other = pool.submit(callback._send_new_blocks, "ordinary", {"hash": "content"})
+                other.result(timeout=2)
+                assert not pending.done()
+                assert (tmp_path / "ordinary.nooa.jsonl").exists()
+            finally:
+                release.set()
+            pending.result(timeout=5)
+    finally:
+        release.set()
+        exporter.shutdown()
+
+
+def test_queued_block_send_cannot_revive_a_revoked_writer():
+    """A stale dedup waiter cannot send or mutate a reselected writer's state."""
+    from nooa.tracing._litellm_journal import FileMessageJournalCallback
+
+    blocked, release, queued = (threading.Event() for _ in range(3))
+    written = []
+
+    class Writer:
+        def append_blocks(self, session, blocks):
+            """Keep one old generation admitted while a fresh one can progress."""
+            written.append([block["hash"] for block in blocks])
+            if len(written) == 1:
+                blocked.set()
+                assert release.wait(timeout=10)
+
+    writer = Writer()
+    callback = FileMessageJournalCallback(writer)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(callback._send_new_blocks, "session", {"old": "old content"})
+        try:
+            assert blocked.wait(timeout=5)
+            lock = callback._writer_locks[writer]["session"]
+
+            class Waiting:
+                def __enter__(self):
+                    """Prove the waiter captured its old admission state."""
+                    queued.set()
+                    lock.acquire()
+
+                def __exit__(self, *args):
+                    """Release the same lock held by the admitted old append."""
+                    lock.release()
+
+            waiting = Waiting()
+            callback._writer_locks[writer]["session"] = waiting
+            stale = pool.submit(callback._send_new_blocks, "session", {"stale": "stale content"})
+            assert queued.wait(timeout=5)
+            callback.remove_writer(writer)
+            callback.add_writer(writer)
+            callback._send_new_blocks("session", {"new": "new content"})
+        finally:
+            release.set()
+        first.result(timeout=5)
+        stale.result(timeout=5)
+    callback._send_new_blocks("session", {"new": "new content"})
+    assert written == [["old"], ["new"]]

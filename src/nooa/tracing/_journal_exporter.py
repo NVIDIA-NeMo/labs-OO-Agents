@@ -53,7 +53,9 @@ class JournalExporter(SpanExporter):
             endpoint=f"{self._base_url}/v1/traces",
             strip_llm_messages=True,
         )
+        self._generation = 0
         self._callback = self._install()
+        self._callback_registered = True
 
     def _install(self) -> MessageJournalCallback:
         """Register this exporter's base URL on the shared journal callback.
@@ -70,31 +72,45 @@ class JournalExporter(SpanExporter):
         ``_Destination`` refcount only helps when the *same* callback
         is shared).
         """
-        import litellm
-
-        from nooa.tracing._litellm_journal import (
-            _INSTALL_LOCK,
-            MessageJournalCallback,
-        )
+        from nooa.tracing._litellm_journal import _INSTALL_LOCK
 
         with _INSTALL_LOCK:
-            for cb in litellm.callbacks:
-                # FileMessageJournalCallback subclasses MessageJournalCallback
-                # to reuse normalization, but is a different sink.  Match the
-                # exact class so exporter construction order cannot mix them.
-                if isinstance(cb, MessageJournalCallback) and type(cb) is MessageJournalCallback:
-                    cb.add_destination(self._base_url)
-                    return cb
+            return self._register_callback()
 
-            cb = MessageJournalCallback(self._base_url)
-            litellm.callbacks.append(cb)
-            return cb
+    def _register_callback(self) -> MessageJournalCallback:
+        """Register under the installation lock, without waiting for HTTP I/O."""
+        import litellm
+
+        from nooa.tracing._litellm_journal import MessageJournalCallback
+
+        for cb in litellm.callbacks:
+            # File callbacks reuse normalization but are a separate sink.
+            if isinstance(cb, MessageJournalCallback) and type(cb) is MessageJournalCallback:
+                cb.add_destination(self._base_url)
+                return cb
+        cb = MessageJournalCallback(self._base_url)
+        litellm.callbacks.append(cb)
+        return cb
+
+    def _activate(self) -> None:
+        """Give a reselected exporter a new callback-registration generation."""
+        from nooa.tracing._litellm_journal import _INSTALL_LOCK
+
+        with _INSTALL_LOCK:
+            if not self._callback_registered:
+                self._callback = self._register_callback()
+                self._callback_registered = True
+                self._generation += 1
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         """Export spans with LLM message attributes stripped."""
         return self._span_exporter.export(spans)
 
     def shutdown(self) -> None:
+        """Revoke new journal sends, then join already dispatched HTTP work."""
+        self._shutdown_generation(self._generation)
+
+    def _deactivate(self, generation: int | None = None) -> None:
         """Drop this exporter's base URL from the shared callback.
 
         If we held the last destination, also drop the callback from
@@ -109,7 +125,23 @@ class JournalExporter(SpanExporter):
         """
         import litellm
 
-        from nooa.tracing._litellm_journal import _INSTALL_LOCK, flush_pending
+        from nooa.tracing._litellm_journal import _INSTALL_LOCK
+
+        with _INSTALL_LOCK:
+            if not self._callback_registered or (
+                generation is not None and generation != self._generation
+            ):
+                return
+            self._callback_registered = False
+            self._callback.remove_destination(self._base_url)
+            if not self._callback.has_destinations():
+                litellm.callbacks = [c for c in litellm.callbacks if c is not self._callback]
+
+    def _shutdown_generation(self, generation: int) -> None:
+        """A retired batch processor must not revoke a newer re-selection."""
+        from nooa.tracing._litellm_journal import flush_pending
+
+        self._deactivate(generation)
 
         # Join the journal callback's daemon-thread POSTs before tearing
         # down. OTel's built-in atexit hook calls ``TracerProvider.shutdown``
@@ -119,12 +151,8 @@ class JournalExporter(SpanExporter):
         # content (issue #168).
         flush_pending(timeout=30.0)
 
-        with _INSTALL_LOCK:
-            self._callback.remove_destination(self._base_url)
-            if not self._callback.has_destinations():
-                litellm.callbacks = [c for c in litellm.callbacks if c is not self._callback]
-
-        self._span_exporter.shutdown()
+        if generation == self._generation:
+            self._span_exporter.shutdown()
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
         # Flush both halves of the wire:
@@ -140,3 +168,24 @@ class JournalExporter(SpanExporter):
 
     def describe(self) -> str:
         return f"journal:{self._base_url}"
+
+
+class _JournalProcessorExporter(SpanExporter):
+    """Bind one batch processor's shutdown to its journal registration generation."""
+
+    def __init__(self, owner: JournalExporter) -> None:
+        """Capture ownership when the processor is built, before publication."""
+        self.owner = owner
+        self._generation = owner._generation
+
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        """Keep accepted span batches on their original HTTP sink."""
+        return self.owner.export(spans)
+
+    def shutdown(self) -> None:
+        """Drain this processor without unregistering a newer selection."""
+        self.owner._shutdown_generation(self._generation)
+
+    def force_flush(self, timeout_millis: int = 30_000) -> bool:
+        """Preserve the combined span and journal flush behavior."""
+        return self.owner.force_flush(timeout_millis)

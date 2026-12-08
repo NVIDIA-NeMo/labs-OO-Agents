@@ -1194,15 +1194,15 @@ class ActorRuntime:
                 _notify_llm_call(exception_type=exception_type)
 
         has_mw = bool(em._middleware.get("llm_call"))
+        # One logical boundary, before middleware and recovery retries.
+        # Synchronous diagnostic export is not model-call time.
+        observe_context(
+            em,
+            "request",
+            generation_id=current_generation_id or "",
+            turn_number=_llm_event_meta["turn_number"],
+        )
         with _gen_hm.timer("time_llm_call"):
-            # One logical boundary, before middleware and recovery retries.
-            # This is not an observation of each dispatched provider attempt.
-            observe_context(
-                em,
-                "request",
-                generation_id=current_generation_id or "",
-                turn_number=_llm_event_meta["turn_number"],
-            )
             if has_mw:
                 from nooa.runtime.middleware import LLMCallContext
 

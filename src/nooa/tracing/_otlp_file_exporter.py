@@ -19,10 +19,8 @@ import threading
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
-from time import monotonic
-from typing import Any
 
-from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
 from nooa.tracing._file_locks import file_locks
@@ -168,58 +166,3 @@ class OtlpJsonFileExporter(SpanExporter):
         # No-op: export() opens files in append mode and closes them immediately,
         # so all data is flushed to disk on each export() call.
         return True
-
-
-class RetiredFileExports(SpanProcessor):
-    """Keep detached JSONL writes reachable by provider flush and shutdown."""
-
-    def __init__(self, cutover_lock: Any):
-        self._cutover_lock = cutover_lock
-        self._lock = threading.Lock()
-        self._closed = False
-        self._pending: dict[object, list[tuple[OtlpJsonFileExporter, int]]] = {}
-
-    def ensure_open(self) -> None:
-        """Called under the provider's cutover lock before reconfiguration."""
-        if self._closed:
-            raise RuntimeError("Cannot reconfigure a tracing provider after shutdown")
-
-    def reopen(self) -> None:
-        """Allow explicit initialization on a reused SDK provider; retain pending drains."""
-        self._closed = False
-
-    def register(self, drains: list[tuple[OtlpJsonFileExporter, int]]) -> object:
-        """Register before publication so shutdown can find every accepted write."""
-        token = object()
-        with self._lock:
-            if drains:
-                self._pending[token] = drains
-        return token
-
-    def complete(self, token: object) -> None:
-        with self._lock:
-            self._pending.pop(token, None)
-
-    def close(self) -> None:
-        """Stop new handoffs; the caller holds the provider's cutover lock."""
-        self._closed = True
-
-    def _drain(self, timeout: float | None) -> bool:
-        deadline = monotonic() + timeout if timeout is not None else None
-        with self._lock:
-            pending = list(self._pending.items())
-        for token, drains in pending:
-            for exporter, generation in drains:
-                remaining = max(0.0, deadline - monotonic()) if deadline is not None else None
-                if not exporter._finish_shutdown(generation, timeout=remaining):
-                    return False
-            self.complete(token)
-        return True
-
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        return self._drain(timeout_millis / 1000)
-
-    def shutdown(self) -> None:
-        with self._cutover_lock:
-            self.close()
-        self._drain(None)

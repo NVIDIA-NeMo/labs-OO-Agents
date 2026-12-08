@@ -30,6 +30,7 @@ import time
 import urllib.request
 from collections.abc import Callable
 from typing import Any
+from weakref import WeakValueDictionary
 
 from litellm.integrations.custom_logger import CustomLogger
 from opentelemetry import trace as otel_trace
@@ -697,11 +698,15 @@ class FileMessageJournalCallback(MessageJournalCallback):
         self._lock = threading.Lock()
         self._writers: dict[Any, int] = {writer: 1}
         self._sent_hashes: dict[Any, dict[str, set[str]]] = {writer: {}}
+        self._writer_locks: dict[Any, WeakValueDictionary[str, Any]] = {
+            writer: WeakValueDictionary()
+        }
 
     def add_writer(self, writer: Any) -> None:
         with self._lock:
             self._writers[writer] = self._writers.get(writer, 0) + 1
             self._sent_hashes.setdefault(writer, {})
+            self._writer_locks.setdefault(writer, WeakValueDictionary())
 
     def remove_writer(self, writer: Any) -> None:
         with self._lock:
@@ -709,6 +714,7 @@ class FileMessageJournalCallback(MessageJournalCallback):
             if refcount <= 0:
                 self._writers.pop(writer, None)
                 self._sent_hashes.pop(writer, None)
+                self._writer_locks.pop(writer, None)
             else:
                 self._writers[writer] = refcount
 
@@ -720,17 +726,34 @@ class FileMessageJournalCallback(MessageJournalCallback):
         if not blocks:
             return
         with self._lock:
-            for writer in self._writers:
-                sent = self._sent_hashes.setdefault(writer, {}).setdefault(session_id, set())
-                new_entries = [
-                    {"hash": h, "content": content}
-                    for h, content in blocks.items()
-                    if h not in sent
-                ]
-                # Mark hashes only after the append succeeds.  A disk-full or
-                # serialization failure must remain retryable on the next call.
-                writer.append_blocks(session_id, new_entries)
-                sent.update(entry["hash"] for entry in new_entries)
+            writers = [
+                (
+                    writer,
+                    self._sent_hashes[writer],
+                    self._writer_locks[writer].setdefault(session_id, threading.Lock()),
+                )
+                for writer in self._writers
+            ]
+        for writer, sessions, writer_lock in writers:
+            # Deduplicate one writer/session without locking other sessions or
+            # holding the membership lock during this target's filesystem I/O.
+            with writer_lock:
+                with self._lock:
+                    if self._sent_hashes.get(writer) is not sessions:
+                        continue  # Revoked before this send was admitted.
+                    sent = sessions.setdefault(session_id, set())
+                    new_entries = [
+                        {"hash": h, "content": content}
+                        for h, content in blocks.items()
+                        if h not in sent
+                    ]
+                if new_entries:
+                    # Revocation may now proceed; this admitted append may finish.
+                    # Failed appends leave hashes retryable on the next call.
+                    writer.append_blocks(session_id, new_entries)
+                    with self._lock:
+                        if self._sent_hashes.get(writer) is sessions:
+                            sent.update(entry["hash"] for entry in new_entries)
 
     def _send_call(self, session_id: str, record: dict) -> None:
         with self._lock:

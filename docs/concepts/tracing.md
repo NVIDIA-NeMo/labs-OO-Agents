@@ -259,7 +259,13 @@ aliases. JSONL exporter shutdown stops accepting new exports and waits for
 active appends before returning, preserving live-reconfiguration handoff.
 Replacement span routing is published before retired JSONL appends drain.
 Provider flush/shutdown still accounts for those detached appends, and removed
-portable-journal writers stop admitting new call records at the routing cutover.
+file and HTTP journal destinations stop admitting new records at the routing
+cutover. Journal admission locks are not held during file writes: already
+admitted records may finish, but cannot delay replacement publication. Direct
+SDK provider shutdown and `shutdown_traces()` close reconfiguration and capture
+the final exporter selection together, before draining outside that lock.
+If shutdown rejects a proposed journal exporter, its constructor registration
+is undone without unregistering other exporters' shared destinations.
 A stalled file does not hold a cross-session I/O
 lock against concurrent exports to other files. This is not general resource
 isolation: same-file writes remain serialized, a single multi-session export

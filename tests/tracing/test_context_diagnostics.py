@@ -1798,6 +1798,143 @@ def test_creation_rewrite_and_noop_have_distinct_storage_ordering(traced, monkey
     assert _capture(exporter)["metadata_complete"]
 
 
+@pytest.mark.parametrize("removed", [False, True])
+def test_unsuccessful_summary_update_does_not_report_a_rewrite(
+    traced, notification_seed, monkeypatch, removed
+):
+    """A backend refusing an update preserves the API result, not a false success."""
+    exporter = traced()
+    agent = notification_seed()
+    assert agent.events.collapse("1", "2", "original") == "1..2"
+    backend = agent.event_manager._backend
+    update, results = backend.update, []
+
+    def refuse(tag, **fields):
+        """Exercise a real disappearing row as well as a backend refusal."""
+        if removed:
+            assert backend.remove(tag)
+            results.append(update(tag, **fields))
+        else:
+            results.append(False)
+        return results[-1]
+
+    monkeypatch.setattr(backend, "update", refuse)
+    with context_diagnostics():
+        assert agent.events.collapse("1", "2", "not stored") == "1..2"
+    assert results == [False]
+    if removed:
+        assert agent.events.get("1..2") is None
+    else:
+        assert agent.events["1..2"].summary_text == "original"
+    assert not any(row["action"] == "rewrite" for row in _capture(exporter)["operations"])
+
+
+def test_events_owner_need_not_support_weak_references(traced):
+    """Slotted event adapters still work with diagnostics both off and on."""
+    from nooa.runtime.events import EventsApi
+
+    class Owner:
+        __slots__ = ("event_manager",)
+
+        def __init__(self, manager):
+            """Implement the event-owner protocol without a weakref slot."""
+            self.event_manager = manager
+
+    exporter = traced()
+    agent = _seed()
+    for enabled in (False, True):
+        events = EventsApi(Owner(agent.event_manager))
+        with context_diagnostics() if enabled else nullcontext():
+            assert events.get("1").tag == "1"
+    assert len(_capture(exporter)["operations"]) == 1
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_batch_iterator_not_backing_list_defines_lookup(traced, missing):
+    """One-shot custom iterators must not be re-read or assigned a false count."""
+
+    class Iterated(list):
+        def __init__(self):
+            """Keep no backing items, despite exposing two lookup keys."""
+            super().__init__()
+            self.iterations = 0
+
+        def __iter__(self):
+            """Fail if optional observation consumes the input a second time."""
+            self.iterations += 1
+            assert self.iterations == 1
+            return iter(["1", "missing" if missing else "2"])
+
+    exporter = traced()
+    agent = _seed()
+    with context_diagnostics():
+        assert len(agent.events.get(Iterated())) == (1 if missing else 2)
+        if missing:
+            with pytest.raises(KeyError):
+                agent.events[Iterated()]
+        else:
+            assert [event.tag for event in agent.events[Iterated()]] == ["1", "2"]
+    rows = _capture(exporter)["operations"]
+    assert len(rows) == 2
+    assert all("requested_count" not in row for row in rows)
+    assert rows[-1]["status"] == ("error" if missing else "ok")
+
+
+@pytest.mark.parametrize("middleware", [False, True])
+async def test_request_observation_is_outside_llm_call_timer(traced, monkeypatch, middleware):
+    """A stalled synchronous observer cannot inflate the model-call timer."""
+    import nooa.runtime.actor as actor
+    from nooa.llm_types import LLMResponse
+    from nooa.runtime.harness_metrics import HarnessMetrics
+    from nooa.strategies.predict import PredictStrategy
+
+    exporter = traced()
+    real_timer = HarnessMetrics.timer
+    real_observe = actor.observe_context
+    timing, observed = [], []
+
+    @contextmanager
+    def timer(metrics, name):
+        """Mark the actual timing interval without a wall-clock threshold."""
+        with real_timer(metrics, name):
+            if name == "time_llm_call":
+                timing.append(name)
+            try:
+                yield
+            finally:
+                if name == "time_llm_call":
+                    timing.remove(name)
+
+    def observe(*args, **kwargs):
+        """Synchronous export belongs before both possible dispatch paths."""
+        observed.append(list(timing))
+        return real_observe(*args, **kwargs)
+
+    class Prediction(Agent):
+        @strategy(PredictStrategy())
+        async def predict(self) -> int:
+            """Produce a deterministic result through the real runtime."""
+            ...
+
+    monkeypatch.setattr(HarnessMetrics, "timer", timer)
+    monkeypatch.setattr(actor, "observe_context", observe)
+    agent = Prediction(llm=FakeLLMClient([LLMResponse(content="7")], strict_exhaustion=True))
+    if middleware:
+
+        async def passthrough(ctx, nxt):
+            """Keep middleware active without changing the response."""
+            return await nxt(ctx)
+
+        agent.event_manager.intercept("llm_call", passthrough)
+    try:
+        with context_diagnostics():
+            assert await agent.predict() == 7
+        assert observed == [[]]
+        assert len(_capture(exporter)["operations"]) == 1
+    finally:
+        await agent.aclose()
+
+
 def test_unsampled_handler_scopes_do_not_accumulate_export_completions(traced, monkeypatch):
     """A nonrecording tracer stays a no-op even inside a notification window."""
     from nooa.runtime._context_observation import _deferred_exports
