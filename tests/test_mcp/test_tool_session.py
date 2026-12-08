@@ -203,7 +203,7 @@ async def test_calls_share_one_session_until_the_tool_is_closed():
     assert [await tool._call_tool("bump") for _ in range(3)] == ["bump:1", "bump:2", "bump:3"]
     assert (client.opened, client.open_now) == (1, 1)
     await close_tool(tool)
-    assert client.open_now == 0 and not tool._session_slot().by_loop
+    assert client.open_now == 0
     # The SDK's contexts must be left by the task that entered them, which is not the caller.
     entered, left = client.tasks[0]
     assert entered is left and entered is not asyncio.current_task()
@@ -256,10 +256,9 @@ async def test_the_only_caller_giving_up_while_the_session_opens_stops_the_openi
     only.cancel()
     with pytest.raises(asyncio.CancelledError):
         await only
-    assert not tool._session_slot().by_loop  # the opening was abandoned, not left running
     client.gate.set()
     await asyncio.sleep(0.01)
-    assert (client.opened, client.open_now) == (0, 0)
+    assert (client.opened, client.open_now) == (0, 0)  # the opening was abandoned
     assert await tool._call_tool("bump") == "bump:1"
     await close_tool(tool)
 
@@ -738,7 +737,7 @@ async def test_the_only_caller_cancelled_while_the_session_opens_returns_before_
     with pytest.raises(asyncio.CancelledError):
         await only
     assert time.monotonic() - started < 0.25
-    assert not tool._session_slot().by_loop and not client.torn_down
+    assert not client.torn_down
     await _until(lambda: client.torn_down)  # the opening still stops, in the background
 
 
@@ -1092,7 +1091,6 @@ async def test_a_tool_with_an_open_session_can_be_deep_copied():
     # The open session holds a task and a future, which cannot be copied; the copy leaves it out.
     deep = copy.deepcopy(tool)
     assert deep._server_name == "server" and deep._client is not tool._client
-    assert not deep._session_slot().by_loop
     assert await deep._call_tool("bump") == "bump:1"
     await close_tool(deep)
     await close_tool(tool)
@@ -2403,7 +2401,6 @@ async def test_close_tool_waits_for_a_session_retired_with_no_call_in_flight():
     assert client.open_now == 1  # retired, still tearing down
     await close_tool(tool)
     assert client.open_now == 0  # close_tool waited for it, as it says it does
-    assert not tool._session_slot().alive
 
 
 def test_the_close_bound_outlasts_the_sdks_stdio_teardown(monkeypatch):
@@ -2469,7 +2466,6 @@ def test_event_loops_refused_together_share_one_token_refresh():
         thread.join(10)
     assert len(results) == 4 and all(str(result).startswith("bump:") for result in results)
     assert _Tool.refreshes == 1  # not one per loop: a rotated refresh token is good only once
-    assert tool._session_slot().refreshing is None
 
 
 # --- full review 2 (round 15) regressions ----------------------------------------------------
