@@ -18,6 +18,7 @@ from mcp import (
 )
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import MCP_SESSION_ID, streamable_http_client
+from mcp.types import INTERNAL_ERROR, METHOD_NOT_FOUND
 
 # Establishing the connection is not a tool call, so it keeps its own short budget.
 # Matches the connect timeout the MCP SDK's own SSE transport defaults to.
@@ -37,18 +38,47 @@ def _json_rpc_request(request: httpx2.Request) -> bool:
     return isinstance(message, dict) and "method" in message and "id" in message
 
 
-async def _json_rpc_error(response: httpx2.Response) -> bool:
-    """Whether an HTTP error's body is a JSON-RPC error, which the SDK passes on to the caller.
+async def _json_rpc_error(response: httpx2.Response) -> dict[str, Any] | None:
+    """The JSON-RPC error an HTTP error's body holds (the SDK passes it on to the caller), or None.
 
     The body is read here; httpx2 keeps it for the SDK to read again.
     """
     if not response.headers.get("content-type", "").lower().startswith("application/json"):
-        return False
+        return None
     try:
         message = json.loads(await response.aread())
     except Exception:  # not JSON, or the body broke off
-        return False
-    return isinstance(message, dict) and "error" in message and "jsonrpc" in message
+        return None
+    if not isinstance(message, dict) or "jsonrpc" not in message:
+        return None
+    error = message.get("error")
+    return error if isinstance(error, dict) else None
+
+
+def _refusal_answer(response: httpx2.Response) -> httpx2.Response:
+    """A JSON-RPC error answer to the request ``response`` refused with an HTTP error.
+
+    Given to the SDK in place of the refusal, which it would report as "Server returned an error
+    response", without the status, and which ``MCPTool`` could not tell apart from a lost reply.
+    """
+    request = response.request
+    request_id = json.loads(request.content)["id"]
+    status = f"HTTP {response.status_code} {response.reason_phrase}".rstrip()
+    answer = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {
+            "code": INTERNAL_ERROR,
+            "message": f"the MCP server refused the request with {status}",
+            "data": {"http_status": response.status_code},
+        },
+    }
+    return httpx2.Response(
+        response.status_code,
+        headers={"content-type": "application/json"},
+        content=json.dumps(answer).encode(),
+        request=request,
+    )
 
 
 class SessionOpenFailed(ConnectionError):
@@ -84,11 +114,17 @@ class SessionWatch:
     - HTTP 404: it no longer knows the session. The SDK drops a 404 to a message that is not a
       request (the client's reply to a server's request, or a notification), so a call in flight
       would wait for its timeout, and passes on a 404 to a request as whatever error the body
-      holds ("Session not found"), which does not say that the session is gone.
-    - another HTTP error without a JSON-RPC error in its body, such as a 401 or a 503: the SDK
-      reports it as "Server returned an error response", without the status. It is reported as
-      the ``httpx2.HTTPStatusError`` it is; a caller needs a 401 to refresh its token. While the
-      session opens, ``guard`` raises it in place of the SDK's error.
+      holds ("Session not found"), which does not say that the session is gone. Only a 404 whose
+      body is a JSON-RPC METHOD_NOT_FOUND error answers that request alone.
+    - HTTP 401, whatever its body: the token is no longer good. It is reported as the
+      ``httpx2.HTTPStatusError`` it is; a caller needs a 401 to refresh its token.
+
+    Any other HTTP error to a request without a JSON-RPC error in its body, such as a 429 or a
+    503, refuses that request alone: the SDK would report it as "Server returned an error
+    response", without the status, so the watch gives the SDK a JSON-RPC error answer in its
+    place that says the status (``_refusal_answer``), and the session goes on. While the session
+    opens, ``guard`` raises the ``httpx2.HTTPStatusError`` of any such refusal (and of a 401)
+    in place of the SDK's error.
 
     The session's DELETE at close gets a short timeout. ``session_id`` is the server's
     ``mcp-session-id``, which the SDK's transport no longer hands out.
@@ -146,8 +182,7 @@ class SessionWatch:
 
         async def watched(request: httpx2.Request, **kwargs: Any) -> httpx2.Response:
             response = await send(request, **kwargs)
-            await self._response(response)
-            return response
+            return await self._response(response)
 
         client.send = watched  # type: ignore[method-assign]
         return client
@@ -166,37 +201,51 @@ class SessionWatch:
             timeout["read"] = self._post_read
             request.extensions["timeout"] = timeout
 
-    async def _response(self, response: httpx2.Response) -> None:
+    async def _response(self, response: httpx2.Response) -> httpx2.Response:
+        """See the answer to a POST; returns the response the SDK gets (``_refusal_answer``)."""
         request = response.request
         if request.method != "POST":
-            return
+            return response
         if response.is_success:
             session_id = response.headers.get(MCP_SESSION_ID)
             if session_id:
                 self.session_id = session_id
-            return
+            return response
         if response.is_redirect:
-            return  # the SDK follows it, or reports one it does not follow
+            return response  # the SDK follows it, or reports one it does not follow
         is_request = _json_rpc_request(request)
         if response.status_code == httpx2.codes.NOT_FOUND and (self._open or not is_request):
+            error = await _json_rpc_error(response) if is_request else None
+            if error is not None and error.get("code") == METHOD_NOT_FOUND:
+                return (
+                    response  # the server's answer to this request alone, which the SDK passes on
+                )
             self.fail(
                 ConnectionError(
                     "the MCP server no longer knows the session: it answered a message "
                     "the client sent with HTTP 404; a call in flight may have run"
                 )
             )
-            return
-        if not is_request or await _json_rpc_error(response):
-            return  # the server's JSON-RPC error, which the SDK passes on
+            return response
+        if not is_request:
+            return response
+        unauthorized = response.status_code == httpx2.codes.UNAUTHORIZED
+        if not unauthorized and await _json_rpc_error(response) is not None:
+            return response  # the server's JSON-RPC error, which the SDK passes on
         refused = httpx2.HTTPStatusError(
             f"HTTP {response.status_code} {response.reason_phrase} from {request.url}",
             request=request,
             response=response,
         )
-        if self._open:
+        if not self._open:
+            self._refused = refused
+        elif unauthorized:
             self.fail(refused)
         else:
-            self._refused = refused
+            # The server refused this request alone; the session and the calls in flight on it go on.
+            await response.aclose()
+            return _refusal_answer(response)
+        return response
 
 
 class MCPBaseClient(ABC):

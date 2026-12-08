@@ -685,6 +685,19 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
 
     monkeypatch.setattr(tool, "_refresh_access_token", refresh)
     try:
+        if status != 401:
+            # Another HTTP error refuses that request alone: the call fails with the status and
+            # the session goes on (it is not "may have run", and nothing is sent again).
+            call = tool._invoke if invoke == "_invoke" else tool._call_tool
+            with pytest.raises(
+                Exception, match=f"refused the request with HTTP {status}"
+            ) as caught:
+                await asyncio.wait_for(call("echo", {}), 2)
+            assert "may have run" not in str(caught.value)
+            assert secret not in str(caught.value)
+            assert refreshes == 0 and calls == 1
+            assert asyncio.current_task().cancelling() == 0
+            return
         if invoke == "_invoke":
             with pytest.raises(ConnectionError, match="may have run") as caught:
                 await asyncio.wait_for(tool._invoke("echo", {}), 2)
@@ -903,7 +916,43 @@ def _text_reply(payload, text):
 
 
 async def test_calls_on_a_signed_in_session_that_failed_may_have_run(monkeypatch):
-    # The transport fails under two calls: each says that it may have run, none is sent again.
+    # The session fails (a 401) under two calls: each says that it may have run, none is sent
+    # again.
+    release = asyncio.Event()
+    ran: list[str] = []
+
+    async def on_call(payload):
+        name = payload["params"]["name"]
+        ran.append(name)
+        if name == "slow":
+            await release.wait()
+            return _text_reply(payload, "done")
+        return httpx2.Response(401, json={"error": "synthetic"})
+
+    _synthetic_server(monkeypatch, ["slow", "boom"], on_call)
+    client = AuthorizedHTTPClient(
+        "https://resource.example/mcp", provider=httpx2.Auth(), signin=PastedSignIn()
+    )
+    tool = MCPTool(client, "synthetic")
+    try:
+        slow = asyncio.create_task(tool._call_tool("slow", {}))
+        for _ in range(200):
+            if ran:
+                break
+            await asyncio.sleep(0.01)
+        for call in (tool._call_tool("boom", {}), slow):
+            with pytest.raises(
+                RuntimeError, match="ended during the call .*HTTP 401.*may have run"
+            ):
+                await asyncio.wait_for(call, 5)
+        assert ran == ["slow", "boom"]  # neither was sent again
+    finally:
+        release.set()
+        await asyncio.wait_for(client.aclose(), 5)
+
+
+async def test_a_signed_in_call_refused_with_an_http_error_fails_alone(monkeypatch):
+    # A 500 to one call ended the session and failed the call in flight beside it.
     release = asyncio.Event()
     ran: list[str] = []
 
@@ -926,11 +975,11 @@ async def test_calls_on_a_signed_in_session_that_failed_may_have_run(monkeypatch
             if ran:
                 break
             await asyncio.sleep(0.01)
-        for call in (tool._call_tool("boom", {}), slow):
-            with pytest.raises(
-                RuntimeError, match="ended during the call .*HTTP 500.*may have run"
-            ):
-                await asyncio.wait_for(call, 5)
+        with pytest.raises(RuntimeError, match="refused the request with HTTP 500") as caught:
+            await asyncio.wait_for(tool._call_tool("boom", {}), 5)
+        assert "may have run" not in str(caught.value)
+        release.set()
+        assert "done" in str(await asyncio.wait_for(slow, 5))
         assert ran == ["slow", "boom"]  # neither was sent again
     finally:
         release.set()

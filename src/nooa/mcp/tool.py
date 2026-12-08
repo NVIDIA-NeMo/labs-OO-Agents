@@ -15,6 +15,7 @@ import contextvars
 import copy
 import json
 import logging
+import re
 import time
 import types
 import weakref
@@ -982,28 +983,39 @@ class _SessionSlot:
             held.close()
 
 
-# The exact errors the MCP SDK raises itself, as opposed to a server's JSON-RPC answer. A server
-# may use the same generic code (-32000 is JSON-RPC's "server error") or similar words, so both
-# the code and the start of the SDK's own message must match.
+# The errors the MCP SDK (2.x) makes itself, as opposed to a server's JSON-RPC answer, by code
+# and message. The SDK hands both to the caller the same way, so only the words tell them apart:
+# a server may use the same generic codes (-32000 is JSON-RPC's "server error", -32001 a common
+# timeout code) with words of its own, so each message must be the SDK's whole fixed message, or
+# its fixed start followed by the detail the SDK appends (an exception's text, a URL).
 # The reply to a request was lost: the connection closed, an SSE reply ended without it (and was
 # not resumable, or resuming it failed), the reply could not be parsed, or the HTTP answer was not
 # a reply. The server may have run the request; the SDK fails the waiting call at once.
-_SDK_REPLY_LOST = (
-    (CONNECTION_CLOSED, "Connection closed"),
-    (CONNECTION_CLOSED, "SSE stream "),
-    (PARSE_ERROR, "Failed to parse JSON response"),
-    (PARSE_ERROR, "Failed to parse SSE message"),
-    # A non-2xx answer without a JSON-RPC error in its body (an HTTP 500, a 401), a 202 to a
-    # request, a reply of another content type, a redirect the SDK does not follow.
-    (INTERNAL_ERROR, "Server returned an error response"),
-    (INVALID_REQUEST, "server answered a request with 202"),
-    (INVALID_REQUEST, "Unexpected content type"),
-    (INVALID_REQUEST, "Redirect to "),
+_SDK_REPLY_LOST: tuple[tuple[int, re.Pattern[str]], ...] = tuple(
+    (code, re.compile(pattern, re.DOTALL))
+    for code, pattern in (
+        (CONNECTION_CLOSED, r"Connection closed"),
+        (CONNECTION_CLOSED, r"SSE stream ended without a response"),
+        (CONNECTION_CLOSED, r"SSE stream ended and reconnection attempts were exhausted"),
+        (CONNECTION_CLOSED, r"SSE stream failed: .*"),
+        (PARSE_ERROR, r"Failed to parse JSON response: .*"),
+        (PARSE_ERROR, r"Failed to parse SSE message: .*"),
+        # A non-2xx answer to a request without a JSON-RPC error in its body (``SessionWatch``
+        # reports an HTTP 401 and a lost session itself, and turns any other refusal into an
+        # answer), a 202 to a request, a reply of another content type, an unfollowed redirect.
+        (INTERNAL_ERROR, r"Server returned an error response"),
+        (INVALID_REQUEST, r"server answered a request with 202 Accepted"),
+        (INVALID_REQUEST, r"Unexpected content type: .*"),
+        (INVALID_REQUEST, r"Redirect to \S+ not followed\b.*"),
+    )
 )
 _SDK_SESSION_UNKNOWN = (INVALID_REQUEST, "Session terminated")
 # The SDK says "Request 'tools/call' timed out"; nooa-atom's sign-in client, which enforces
-# the limit itself, says "Timed out waiting for an MCP response".
-_TIMEOUT_MESSAGES = ("Request ", "Timed out ")
+# the limit itself, says "Timed out waiting for an MCP response after N seconds ...".
+_TIMEOUT_MESSAGES = re.compile(
+    r"Request (?:'[^']*'|\"[^\"]*\") timed out|Timed out waiting for an MCP response after .*",
+    re.DOTALL,
+)
 
 
 def _sdk_error(exc: BaseException) -> tuple[int | None, str] | None:
@@ -1018,8 +1030,7 @@ def _timed_out(exc: BaseException) -> bool:
     return any(
         (found := _sdk_error(leaf)) is not None
         and found[0] == REQUEST_TIMEOUT
-        and found[1].startswith(_TIMEOUT_MESSAGES)
-        and "imed out" in found[1]
+        and _TIMEOUT_MESSAGES.fullmatch(found[1]) is not None
         for leaf in _flatten_exceptions(exc)
     )
 
@@ -1037,7 +1048,8 @@ def _reply_lost(exc: BaseException) -> bool:
     for leaf in _flatten_exceptions(exc):
         found = _sdk_error(leaf)
         if found is not None and any(
-            found[0] == code and found[1].startswith(prefix) for code, prefix in _SDK_REPLY_LOST
+            found[0] == code and pattern.fullmatch(found[1]) is not None
+            for code, pattern in _SDK_REPLY_LOST
         ):
             return True
     return False

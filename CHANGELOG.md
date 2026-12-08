@@ -54,12 +54,20 @@ to follow semantic versioning.
     drops or hides, so a call fails at once instead of at its read timeout:
     an HTTP 404 to any message of an open session (the SDK drops a 404 to
     the client's reply to a server's `roots/list`, and passes on a 404 to a
-    request as the server's own words), and an HTTP error without a JSON-RPC
-    error in its body (a 401, a 503), which it reports as the
-    `httpx2.HTTPStatusError` it is. A reply that breaks off or is not a
-    JSON-RPC message fails the call at once in mcp 2.x itself. A request's
-    POST waits for its reply twice the tool-call timeout plus 5 s, so that
-    one call's timeout does not end the transport under the other calls.
+    request as the server's own words; only a 404 whose body is a JSON-RPC
+    METHOD_NOT_FOUND error answers that request alone), and an HTTP 401,
+    whatever its body, which it reports as the `httpx2.HTTPStatusError` it is.
+    Any other HTTP error to a request without a JSON-RPC error in its body
+    (a 429, a 503) fails that call alone, with an error that says the status
+    ("the MCP server refused the request with HTTP 429 ..."); the session and
+    the calls in flight on it go on. The tool tells the SDK's own errors from
+    a server's answer by their whole fixed message, so a server error that
+    only starts like one ("Request timed out waiting for ...") keeps the
+    session. A reply that breaks off or is not a JSON-RPC message, and an SSE
+    reply that ends without its answer or whose resumption fails, fail the
+    call at once in mcp 2.x itself. A request's POST waits for its reply twice
+    the tool-call timeout plus 5 s, so that one call's timeout does not end
+    the transport under the other calls.
     `MCPStreamableHTTPClient.mcp_session_id` is read from the server's
     `mcp-session-id` header.
   - Cancelling a call no longer ends the server's work on it: the session
@@ -79,12 +87,10 @@ to follow semantic versioning.
     waiting, the opening goes on.
   - A server tool named like a member of `MCPTool` is refused when the
     server connects; before, it replaced the member and broke every call.
-  - Known limits: an SSE reply that ends cleanly without an answer, or a
-    resumable one whose resumption fails, still waits for the read timeout.
-    In nooa-atom, the SDK's OAuth provider holds its lock until a reply's
-    headers arrive, so with JSON replies a second call is not sent before the
-    first one's reply; and with two event loops, calls in flight on both can
-    stall on that lock.
+  - Known limits: in nooa-atom, the SDK's OAuth provider holds its lock until
+    a reply's headers arrive, so with JSON replies a second call is not sent
+    before the first one's reply; and with two event loops, calls in flight on
+    both can stall on that lock.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default
