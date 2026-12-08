@@ -218,3 +218,25 @@ async def test_a_listener_cannot_put_its_own_message_between_a_picture_and_its_t
         "builtins:str",
     ]
     assert [row["item_json"] for _, row in rows][1:] == ['"the text"', '"from the listener"']
+
+
+async def test_a_listener_that_takes_the_text_back_takes_the_picture_with_it(make_session):
+    from nooa_atom.session.items import Receipt
+
+    session, _ = make_session(start=False)
+    taken = []
+
+    def listener(update):
+        if type(update).__name__ == "ItemAdmittedUpdate" and update.text == "the text":
+            receipt = Receipt(
+                session_id=session.id,
+                channel="user_messages",
+                item_id=update.item_id,
+                delivered="queued",
+            )
+            taken.append(session.withdraw(receipt))
+
+    session.subscribe(listener)
+    session.send_message("the text", media=[_image()])
+    assert taken == [True]
+    assert session._agent.queue_manager.get_channel("user_messages").qsize() == 0

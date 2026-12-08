@@ -767,23 +767,22 @@ class Session:
         # Listeners hear of the parts only once all are queued. A listener runs inline and may
         # admit a message of its own; it must not land between a picture and its text.
         self._held_updates = held = []
+        receipts: list[Receipt] = []
         try:
-            receipts = [
-                self.admit(as_data(medium), channel="user_messages", source=source)
-                for medium in media or ()
-            ]
+            for medium in media or ():
+                receipts.append(self.admit(as_data(medium), channel="user_messages", source=source))
             if text or not receipts:
                 receipts.append(self.admit(text, channel="user_messages", source=source))
+            if len(receipts) > 1:
+                # The message is taken back as a whole: withdrawing the returned receipt also
+                # withdraws the pictures that came with it. Set before any listener hears of
+                # the parts, so a listener that takes the text back takes the pictures too.
+                self._message_parts[receipts[-1].item_id] = tuple(r.item_id for r in receipts[:-1])
         finally:
             self._held_updates = None
             for update in held:
                 self._emit(update)
-        receipt = receipts[-1]
-        if len(receipts) > 1:
-            # The message is taken back as a whole: withdrawing the returned receipt also
-            # withdraws the pictures that came with it.
-            self._message_parts[receipt.item_id] = tuple(r.item_id for r in receipts[:-1])
-        return receipt
+        return receipts[-1]
 
     def outcome(self, item_id: str) -> Awaitable[Outcome]:
         """Wait for the outcome of the turn that consumes an admitted item.

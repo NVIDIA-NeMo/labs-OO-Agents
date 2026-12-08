@@ -1178,8 +1178,21 @@ class AtomACPAgent:
         # A prompt request must be answered: a prompt whose message no turn
         # took is withdrawn and returns "cancelled"; the one the running turn
         # took returns "cancelled" with it. Injected messages stay queued.
-        for receipt in self._prompts.pop(session_id, []):
-            session.withdraw(receipt)
+        # A withdrawal whose record could not be written leaves its prompt queued. Its receipt
+        # stays tracked, so another Stop can try again, and the rest of this Stop still runs.
+        tracked = self._prompts.get(session_id, [])
+        for receipt in list(tracked):
+            try:
+                session.withdraw(receipt)
+            except Exception:
+                logger.warning(
+                    "Stop could not withdraw a queued prompt; it stays queued", exc_info=True
+                )
+                continue
+            with suppress(ValueError):
+                tracked.remove(receipt)
+        if not tracked:
+            self._prompts.pop(session_id, None)
         # Messages Pool handed over during the prompt go with it: the ones
         # no turn took are withdrawn, so they do not run with no prompt
         # open, and listed, so none is lost silently.

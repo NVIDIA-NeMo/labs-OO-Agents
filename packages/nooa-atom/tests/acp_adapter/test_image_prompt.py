@@ -98,3 +98,32 @@ async def test_stop_takes_back_a_queued_prompt_with_its_picture(make_adapter, wo
     response = await asyncio.wait_for(pending, TIMEOUT)
     assert response.stop_reason == "cancelled"
     assert session._agent.queue_manager.get_channel("user_messages").qsize() == 0
+
+
+async def test_stop_can_be_repeated_after_a_withdrawal_that_could_not_be_recorded(
+    make_adapter, workspace, monkeypatch
+):
+    adapter = await make_adapter(ScriptedModels({None: []}))
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    session = adapter.session(session_id)
+    session.pause_dispatch()
+    pending = asyncio.ensure_future(
+        adapter.prompt(session_id, [text_block("What is this?"), _image_block()])
+    )
+    queue = session._agent.queue_manager.get_channel("user_messages")
+    for _ in range(200):
+        if queue.qsize() == 2:
+            break
+        await asyncio.sleep(0.01)
+    original = session.handle.events.record_batch
+
+    def failing(events):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(session.handle.events, "record_batch", failing)
+    await adapter.cancel(session_id)  # does not raise; the prompt stays queued and tracked
+    assert queue.qsize() == 2 and not pending.done()
+    monkeypatch.setattr(session.handle.events, "record_batch", original)
+    await adapter.cancel(session_id)  # the second Stop takes the whole prompt back
+    response = await asyncio.wait_for(pending, TIMEOUT)
+    assert response.stop_reason == "cancelled" and queue.qsize() == 0
