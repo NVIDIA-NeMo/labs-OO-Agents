@@ -120,6 +120,7 @@ class JournalFileExporter(SpanExporter):
     def __init__(self, trace_dir: str | Path) -> None:
         self.trace_dir = Path(trace_dir)
         self._writer = JournalFileWriter(trace_dir)
+        self._generation = 0
         self._callback = self._install_callback()
         self._callback_registered = True
 
@@ -154,6 +155,7 @@ class JournalFileExporter(SpanExporter):
             if not self._callback_registered:
                 self._callback = self._register_callback()
                 self._callback_registered = True
+                self._generation += 1
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         try:
@@ -177,14 +179,16 @@ class JournalFileExporter(SpanExporter):
             return SpanExportResult.FAILURE
         return SpanExportResult.SUCCESS
 
-    def _deactivate(self) -> None:
+    def _deactivate(self, generation: int | None = None) -> None:
         """Revoke new journal records at cutover, before unrelated I/O drains."""
         import litellm
 
         from nooa.tracing._litellm_journal import _INSTALL_LOCK
 
         with _INSTALL_LOCK:
-            if not self._callback_registered:
+            if not self._callback_registered or (
+                generation is not None and generation != self._generation
+            ):
                 return
             self._callback_registered = False
             self._callback.remove_writer(self._writer)

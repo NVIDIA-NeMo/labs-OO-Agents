@@ -30,6 +30,20 @@ from nooa.tracing._session_processor import SessionSpanProcessor
 from nooa.unifiedllm import FakeLLMClient
 
 
+def _selection(provider, exporter):
+    """Locate lifecycle ownership without relying on SDK shutdown internals."""
+    import nooa.tracing as tracing
+
+    owner = next(
+        proc
+        for proc in provider._active_span_processor._span_processors
+        if hasattr(proc, "_pending")
+    )
+    return next(
+        proc for proc in owner._span_processors if tracing._processor_exporter(proc) is exporter
+    )
+
+
 @pytest.fixture(params=["jsonl", "journal"])
 def file_tracing(request, tmp_path, monkeypatch):
     """Install an isolated real provider/exporter, including session routing."""
@@ -385,7 +399,8 @@ def test_reconfiguration_reuses_exporter_and_publishes_before_drain(tmp_path, mo
     assert not old._shutdown
     blocked, release, published = (threading.Event() for _ in range(3))
     original = old._ensure_file
-    finish_shutdown = old._finish_shutdown
+    selection = _selection(provider, old)
+    finish_shutdown = selection.finish_retirement
 
     def slow(path):
         """Hold an admitted append open through the processor publication."""
@@ -400,7 +415,7 @@ def test_reconfiguration_reuses_exporter_and_publishes_before_drain(tmp_path, mo
         return finish_shutdown(*args, **kwargs)
 
     monkeypatch.setattr(old, "_ensure_file", slow)
-    monkeypatch.setattr(old, "_finish_shutdown", finish)
+    monkeypatch.setattr(selection, "finish_retirement", finish)
 
     def write_slow():
         set_session("slow")
@@ -498,7 +513,8 @@ def test_reselect_while_retired_export_is_draining(tmp_path, monkeypatch):
     blocked, release, published = (threading.Event() for _ in range(3))
     new_blocked, new_release = threading.Event(), threading.Event()
     original = first._ensure_file
-    finish_shutdown = first._finish_shutdown
+    selection = _selection(provider, first)
+    finish_shutdown = selection.finish_retirement
 
     def slow(path):
         """Keep old and reselected generations independently in flight."""
@@ -516,7 +532,7 @@ def test_reselect_while_retired_export_is_draining(tmp_path, monkeypatch):
         return finish_shutdown(*args, **kwargs)
 
     monkeypatch.setattr(first, "_ensure_file", slow)
-    monkeypatch.setattr(first, "_finish_shutdown", finish)
+    monkeypatch.setattr(selection, "finish_retirement", finish)
 
     def write_slow():
         set_session("slow")
@@ -571,7 +587,8 @@ def test_shutdown_joins_retired_file_export(tmp_path, monkeypatch, shutdown_api)
     tracer = provider.get_tracer("shutdown-retired")
     blocked, release, draining, shutting_down = (threading.Event() for _ in range(4))
     ensure_file = old._ensure_file
-    finish_shutdown = old._finish_shutdown
+    selection = _selection(provider, old)
+    finish_shutdown = selection.finish_retirement
     force_flush = provider.force_flush
     stop_provider = provider.shutdown
 
@@ -593,7 +610,7 @@ def test_shutdown_joins_retired_file_export(tmp_path, monkeypatch, shutdown_api)
         return stop_provider(*args, **kwargs)
 
     monkeypatch.setattr(old, "_ensure_file", slow)
-    monkeypatch.setattr(old, "_finish_shutdown", finish)
+    monkeypatch.setattr(selection, "finish_retirement", finish)
     monkeypatch.setattr(provider, "force_flush", flushing)
     monkeypatch.setattr(provider, "shutdown", stopping)
 
@@ -654,9 +671,9 @@ def test_shutdown_during_publication_stops_the_final_exporters(
     begin = old._begin_shutdown
     stop = lifecycle.shutdown
 
-    def pause_publication():
+    def pause_publication(*args, **kwargs):
         """Pause after retirement begins, while the cutover lock is still held."""
-        generation = begin()
+        generation = begin(*args, **kwargs)
         blocked.set()
         assert release.wait(timeout=10)
         return generation
@@ -723,7 +740,8 @@ def test_mixed_cutover_revokes_removed_journal_before_jsonl_drain(tmp_path, monk
     callback._send_call("before", {"call_id": "before"})
     tracer = provider.get_tracer("mixed-cutover")
     blocked, release, draining = (threading.Event() for _ in range(3))
-    ensure_file, finish_shutdown = old._ensure_file, old._finish_shutdown
+    selection = _selection(provider, old)
+    ensure_file, finish_shutdown = old._ensure_file, selection.finish_retirement
 
     def slow(path):
         blocked.set()
@@ -735,7 +753,7 @@ def test_mixed_cutover_revokes_removed_journal_before_jsonl_drain(tmp_path, monk
         return finish_shutdown(*args, **kwargs)
 
     monkeypatch.setattr(old, "_ensure_file", slow)
-    monkeypatch.setattr(old, "_finish_shutdown", finish)
+    monkeypatch.setattr(selection, "finish_retirement", finish)
 
     def write():
         set_session("old-span")
@@ -794,7 +812,8 @@ def test_journal_revocation_does_not_wait_for_admitted_file_io(
     tracer = provider.get_tracer("journal-admission")
     blocked, release, appending, published = (threading.Event() for _ in range(4))
     append = journal._writer.append_blocks
-    finish_shutdown = old._finish_shutdown
+    selection = _selection(provider, old) if shared_target else None
+    finish_shutdown = selection.finish_retirement if selection is not None else None
     real_open = builtins.open
 
     class File:
@@ -838,7 +857,8 @@ def test_journal_revocation_does_not_wait_for_admitted_file_io(
 
     monkeypatch.setattr(journal._writer, "append_blocks", append_blocks)
     monkeypatch.setattr(journal_module, "open", open_file, raising=False)
-    monkeypatch.setattr(old, "_finish_shutdown", finish)
+    if selection is not None:
+        monkeypatch.setattr(selection, "finish_retirement", finish)
     monkeypatch.setattr(
         importlib.import_module("nooa.tracing._otlp_file_exporter"),
         "open",
@@ -945,7 +965,8 @@ def test_http_journal_is_revoked_before_retired_jsonl_drains(tmp_path, monkeypat
     monkeypatch.setattr(tracing, "_enabled", True)
     tracing.enable_tracing(exporters=[old, http])
     blocked, release, published = (threading.Event() for _ in range(3))
-    ensure_file, finish_shutdown = old._ensure_file, old._finish_shutdown
+    selection = _selection(provider, old)
+    ensure_file, finish_shutdown = old._ensure_file, selection.finish_retirement
 
     def slow(path):
         """Hold an accepted JSONL write open across the routing cutover."""
@@ -964,7 +985,7 @@ def test_http_journal_is_revoked_before_retired_jsonl_drains(tmp_path, monkeypat
             pass
 
     monkeypatch.setattr(old, "_ensure_file", slow)
-    monkeypatch.setattr(old, "_finish_shutdown", finish)
+    monkeypatch.setattr(selection, "finish_retirement", finish)
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
             inflight = pool.submit(write)

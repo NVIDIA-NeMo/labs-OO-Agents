@@ -264,6 +264,27 @@ cutover. Journal admission locks are not held during file writes: already
 admitted records may finish, but cannot delay replacement publication. Direct
 SDK provider shutdown and `shutdown_traces()` close reconfiguration and capture
 the final exporter selection together, before draining outside that lock.
+Each selection has its own NOOA-owned span admission gate; this does not depend
+on an SDK processor's private shutdown flag. A dispatcher that reaches an old
+selection after cutover cannot submit new spans there, while sends admitted
+before cutover may complete. Cutover is not a lossless rerouting protocol for
+dispatch already in progress.
+
+All retired processors, including HTTP batches, stay provider-owned until
+teardown completes. Failed construction shuts down only newly staged processors,
+outside the control lock, preserving the previous selection. Interrupted or
+failed teardown remains reachable by subsequent provider shutdown. Reentrant
+callbacks cannot join their own dispatch/export; that retirement remains owned
+for a subsequent control operation rather than blocking the callback.
+
+Flush captures the selected and retired processors and their admitted span work
+under one control boundary. A captured selection cannot disappear from that flush
+by retiring while the flush waits. JSONL writes already entered at that boundary
+are also included, without waiting for future writes. Remaining timeout is shared
+across NOOA waits and passed to SDK/exporter flush calls. An SDK or custom exporter
+that ignores its timeout cannot be preempted; this is not a hard network-I/O
+deadline or a guarantee of remote delivery.
+
 If shutdown rejects a proposed journal exporter, its constructor registration
 is undone without unregistering other exporters' shared destinations.
 A stalled file does not hold a cross-session I/O

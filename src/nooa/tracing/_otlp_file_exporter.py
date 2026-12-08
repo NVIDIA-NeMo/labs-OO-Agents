@@ -50,6 +50,8 @@ class OtlpJsonFileExporter(SpanExporter):
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
         self._active_exports: dict[int, int] = {}
+        self._export_sequence = 0
+        self._inflight: set[int] = set()
         self._generation = 0
         self._shutdown = False
         self._file_locks = file_locks
@@ -67,10 +69,19 @@ class OtlpJsonFileExporter(SpanExporter):
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         """Export spans, routing each to the file matching its ``session.id``."""
+        return self._export_admitted(spans, None)
+
+    def _export_admitted(
+        self, spans: Sequence[ReadableSpan], generation: int | None
+    ) -> SpanExportResult:
+        """A selection lease may complete a send admitted before its retirement."""
         with self._idle:
-            if self._shutdown:
+            if generation is None and self._shutdown:
                 return SpanExportResult.FAILURE
-            generation = self._generation
+            generation = self._generation if generation is None else generation
+            self._export_sequence += 1
+            ticket = self._export_sequence
+            self._inflight.add(ticket)
             self._active_exports[generation] = self._active_exports.get(generation, 0) + 1
         error = None
         try:
@@ -91,6 +102,7 @@ class OtlpJsonFileExporter(SpanExporter):
             error = e
         finally:
             with self._idle:
+                self._inflight.remove(ticket)
                 self._active_exports[generation] -= 1
                 if not self._active_exports[generation]:
                     del self._active_exports[generation]
@@ -141,11 +153,12 @@ class OtlpJsonFileExporter(SpanExporter):
                 self._generation += 1
                 self._shutdown = False
 
-    def _begin_shutdown(self) -> int:
+    def _begin_shutdown(self, generation: int | None = None) -> int:
         """Stop admission and capture the generation that must drain."""
         with self._idle:
-            self._shutdown = True
-            return self._generation
+            if generation is None or generation == self._generation:
+                self._shutdown = True
+            return self._generation if generation is None else generation
 
     def _finish_shutdown(self, generation: int, timeout: float | None = None) -> bool:
         """Drain prior generations without stopping a newer activation."""
@@ -163,6 +176,17 @@ class OtlpJsonFileExporter(SpanExporter):
         self._finish_shutdown(self._begin_shutdown())
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
-        # No-op: export() opens files in append mode and closes them immediately,
-        # so all data is flushed to disk on each export() call.
-        return True
+        """Wait for entered appends, not writes admitted after this boundary."""
+        return self._flush_until(self._flush_checkpoint(), timeout_millis / 1000)
+
+    def _flush_checkpoint(self) -> int:
+        """Capture a boundary without stopping admission or doing filesystem I/O."""
+        with self._idle:
+            return self._export_sequence
+
+    def _flush_until(self, checkpoint: int, timeout: float) -> bool:
+        """Use ticket identity so later activations cannot extend an old flush."""
+        with self._idle:
+            return self._idle.wait_for(
+                lambda: not any(ticket <= checkpoint for ticket in self._inflight), timeout=timeout
+            )

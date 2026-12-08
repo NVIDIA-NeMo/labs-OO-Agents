@@ -64,7 +64,7 @@ class TestProcessorAssignment:
         procs = _processors(provider)
         assert len(procs) == 1
         assert isinstance(procs[0], SimpleSpanProcessor)
-        assert procs[0].span_exporter is exp
+        assert procs[0].span_exporter.exporter is exp
 
     def test_console_exporter_gets_simple_processor(self):
         """ConsoleSpanExporter must use SimpleSpanProcessor."""
@@ -75,7 +75,7 @@ class TestProcessorAssignment:
         procs = _processors(provider)
         assert len(procs) == 1
         assert isinstance(procs[0], SimpleSpanProcessor)
-        assert procs[0].span_exporter is exp
+        assert procs[0].span_exporter.exporter is exp
 
     def test_mixed_exporters_get_correct_processors(self, tmp_path):
         """A mix of exporter types each gets its appropriate processor."""
@@ -91,7 +91,7 @@ class TestProcessorAssignment:
         simple_procs = [p for p in procs if isinstance(p, SimpleSpanProcessor)]
         assert len(batch_procs) == 1
         assert len(simple_procs) == 1
-        assert simple_procs[0].span_exporter is file_exp
+        assert simple_procs[0].span_exporter.exporter is file_exp
 
 
 def test_reconfiguration_keeps_a_stable_owner_and_existing_sdk_processors(tmp_path):

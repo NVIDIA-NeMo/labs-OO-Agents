@@ -168,24 +168,3 @@ class JournalExporter(SpanExporter):
 
     def describe(self) -> str:
         return f"journal:{self._base_url}"
-
-
-class _JournalProcessorExporter(SpanExporter):
-    """Bind one batch processor's shutdown to its journal registration generation."""
-
-    def __init__(self, owner: JournalExporter) -> None:
-        """Capture ownership when the processor is built, before publication."""
-        self.owner = owner
-        self._generation = owner._generation
-
-    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        """Keep accepted span batches on their original HTTP sink."""
-        return self.owner.export(spans)
-
-    def shutdown(self) -> None:
-        """Drain this processor without unregistering a newer selection."""
-        self.owner._shutdown_generation(self._generation)
-
-    def force_flush(self, timeout_millis: int = 30_000) -> bool:
-        """Preserve the combined span and journal flush behavior."""
-        return self.owner.force_flush(timeout_millis)
