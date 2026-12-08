@@ -23,6 +23,17 @@ to follow semantic versioning.
   the server's state with it (a stdio process); the OAuth provider's lock
   serializes JSON replies (and can stall two event loops); a mid-session
   sign-in waits silently; some unsent calls say "may have run".
+- A provider refusal (`content_filter`, a raw `refusal` finish reason, an
+  OpenAI chat `message.refusal`, or a Responses `refusal` content block) now
+  raises `nooa.errors.ProviderRefusalError`, a `GenerationError` subclass,
+  saying the history has to change before the session can continue, instead
+  of the generic "The model returned an incomplete response." `LLMResponse`
+  keeps the provider's raw stop reason in `provider_finish_reason` and has a
+  `refused` property; `finish_reason` is still `"error"`. A raw `refusal`
+  finish reason used to be read as `"stop"`. A refused reply keeps the
+  refusal text as its content and is not parsed against `output_model`, so
+  `PredictStrategy` raises `ProviderRefusalError` at once instead of retrying
+  the refusal as a validation error.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default
@@ -369,6 +380,17 @@ to follow semantic versioning.
   contents. The viewer frontend uses React 19.3.1. The `exclude-newer` cutoff
   moves to 2026-11-11 for the root project and the cybergym example, which is
   also locked at LiteLLM 1.100.5.
+- `doc()` now documents compiled callables and classes (C extensions and
+  Boost.Python, for example OpenUSD's `pxr`). Before, `doc(UsdGeom.Subset.CreateGeomSubset)`
+  printed only `class function:` and `doc(UsdGeom.Subset)` showed no methods.
+  A builtin function, method descriptor or `Boost.Python.function` now renders
+  as `def name(signature):`, or `def name(...):` when `inspect.signature`
+  fails. If it has no docstring either, a two-line comment says so and points
+  to `doc()` of its class or module, `dir()`, and the signature a wrong-type
+  call reports. The function is never called. A class lists the compiled
+  methods it and its bases define, except bases from `builtins` (so a Python
+  subclass of `dict` still lists only its own methods). The usual visibility
+  rules (private names, `@hidden`) apply.
 - `SandboxConfig.env_allowlist` keeps only the listed environment variables in
   the sandbox worker. The worker is a fork, so it inherited every variable of the
   parent, model API keys included, and a cell could print them. Removing them
