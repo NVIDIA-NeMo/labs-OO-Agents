@@ -75,12 +75,16 @@ class TestCodeActStrategyProperties:
         strat = CodeActStrategy(config=CodeActConfig())
         assert strat.name == "CODEACT"
 
-    def test_block_overrides_provides_strategy_prompt(self):
-        """CodeActStrategy.get_block_overrides() should provide strategy_prompt block."""
+    async def test_default_view_provides_strategy_prompt(self):
+        """The CodeAct view owns the strategy instruction block."""
+        from nooa import Agent
+        from nooa.strategies.current_call import CurrentCall
+
         strat = CodeActStrategy(config=CodeActConfig())
-        blocks = strat.get_block_overrides()
-        assert "strategy_prompt" in blocks
-        assert blocks["strategy_prompt"] is not None
+        call = CurrentCall(id="test", method_name="run", decorator="strategy", strategy=strat)
+        blocks = await strat.default_context_view.instruction_blocks(Agent(llm=object()), call)
+        assert blocks["strategy_prompt"].value
+        assert blocks["strategy_prompt"].prefix is True
 
 
 class TestCodeActStrategyConfig:
@@ -2669,7 +2673,9 @@ def mock_runtime():
             """Execute nested strategy (for @strategy methods)."""
             return await strategy.execute(self, call)
 
-        async def expand_variables(self, template, extra_context=None, error_mode="raise"):
+        async def expand_variables(
+            self, template, extra_context=None, error_mode="raise", placeholder_chars="config"
+        ):
             """Simple variable expansion for templates."""
             context = extra_context or {}
             result = template

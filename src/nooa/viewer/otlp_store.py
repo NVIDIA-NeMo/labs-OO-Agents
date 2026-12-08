@@ -20,6 +20,7 @@ import os
 import sqlite3
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -56,6 +57,38 @@ _db: sqlite3.Connection | None = None  # used only by init_db() for schema setup
 _read_tls = threading.local()
 _write_tls = threading.local()
 
+# Every open read connection _get_db() has made, on any thread, so close_db()
+# can release them all. Route threads outlive lifespan shutdown, so their
+# thread-local connections (and file handles) would otherwise stay open.
+# A connection leaves this set when its thread exits (see _ReadOwner), so
+# anyio retiring idle workers does not pile up connections until shutdown.
+_read_conns: set[sqlite3.Connection] = set()
+# Reentrant: a _ReadOwner finalizer can run on a thread that holds the lock.
+_read_conns_lock = threading.RLock()
+# Bumped by close_db(). A thread whose connection is from an older generation
+# was closed underneath it and opens a fresh one on its next _get_db().
+_read_generation = 0
+
+
+class _ReadOwner:
+    """Held only by one thread's ``_read_tls``; freed when that thread exits.
+
+    A ``weakref.finalize`` on it closes the thread's read connection and drops
+    it from ``_read_conns``. A strong reference in the set alone would keep
+    the connection open after its worker thread is gone.
+    """
+
+    __slots__ = ("__weakref__",)
+
+
+def _release_read_conn(conn: sqlite3.Connection) -> None:
+    with _read_conns_lock:
+        _read_conns.discard(conn)
+    try:
+        conn.close()
+    except Exception:
+        log.debug("Failed to close read connection", exc_info=True)
+
 
 def _get_db() -> sqlite3.Connection:
     """Return (or lazily open) a per-thread connection for route handler threads.
@@ -66,13 +99,34 @@ def _get_db() -> sqlite3.Connection:
     """
     if _db is None:
         raise RuntimeError("Database not initialized. Call init_db() first.")
-    if not hasattr(_read_tls, "conn"):
-        _read_tls.conn = sqlite3.connect(str(DB_PATH), timeout=30)
-        _read_tls.conn.execute("PRAGMA journal_mode=WAL")
-        _read_tls.conn.execute("PRAGMA synchronous=NORMAL")
-        _read_tls.conn.execute("PRAGMA busy_timeout=30000")
-        _read_tls.conn.row_factory = sqlite3.Row
-    return _read_tls.conn
+    conn = getattr(_read_tls, "conn", None)
+    # (connection, generation) of the last connection this function opened
+    # here. Compared by identity so a connection set by hand (tests) is kept.
+    opened = getattr(_read_tls, "opened", None)
+    stale = opened is not None and opened[0] is conn and opened[1] != _read_generation
+    if conn is None or stale:
+        # Still used by this thread only. check_same_thread=False exists so
+        # close_db() can close it from the shutdown thread.
+        conn = sqlite3.connect(str(DB_PATH), timeout=30, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.row_factory = sqlite3.Row
+        owner = _ReadOwner()
+        weakref.finalize(owner, _release_read_conn, conn)
+        # Read the generation under the lock close_db() bumps it under: either
+        # close_db()'s snapshot includes this connection, or this connection
+        # belongs to the new generation. A connection opened as close_db()
+        # runs at shutdown is then released when its thread exits.
+        with _read_conns_lock:
+            _read_conns.add(conn)
+            generation = _read_generation
+        _read_tls.conn = conn
+        _read_tls.opened = (conn, generation)
+        # Replacing a stale owner fires its finalizer, which releases the
+        # old connection (already closed by close_db(); close() is idempotent).
+        _read_tls.owner = owner
+    return conn
 
 
 def _get_write_db() -> sqlite3.Connection:
@@ -241,6 +295,32 @@ def _check_writable(path: Path) -> None:
         probe.close()
 
 
+def close_db() -> None:
+    """Close the schema connection and every thread's read connection. Idempotent.
+
+    Call it only when no route handler is mid-query (lifespan shutdown, or
+    init_db() before re-pointing at a new file).
+    """
+    global _db, _read_generation
+    # Bump and snapshot together under the lock, so a thread that reads after
+    # this opens a new connection instead of reusing one closed below.
+    with _read_conns_lock:
+        _read_generation += 1
+        conns = list(_read_conns)
+        _read_conns.clear()
+    for conn in conns:
+        try:
+            conn.close()
+        except Exception:
+            log.debug("Failed to close read connection", exc_info=True)
+    if _db is not None:
+        try:
+            _db.close()
+        except Exception:
+            log.debug("Failed to close schema connection", exc_info=True)
+        _db = None
+
+
 def init_db() -> int:
     """Create tables and return the number of existing sessions.
 
@@ -252,6 +332,10 @@ def init_db() -> int:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     _check_writable(DB_PATH)
+
+    # Close the previous schema connection and every thread's read connection,
+    # so none keeps a handle on the old DB file or keeps reading from it.
+    close_db()
 
     # Reset any existing thread-local read connection so _get_db() opens a
     # fresh one pointing at the new DB_PATH (important in tests where each
@@ -1393,7 +1477,70 @@ def _augment_span_attrs(
     return kept + in_attrs + out_attrs
 
 
-def reconstruct_full_spans(session_id: str, *, inline_media: bool = True) -> list[dict[str, Any]]:
+NEW_INPUT_ATTR = "nooa.viewer.new"
+"""Per-input-message flag: the message was not in the previous call of its generation."""
+
+
+def _input_identities(skeleton: list[Any]) -> list[set[str]]:
+    """Identify each input message by its block keys, or by its content when unkeyed.
+
+    Context blocks keep their key on every request while each event gets a
+    fresh one, so a key unseen in the previous call is new input even when
+    the content of a repeated block changed.
+    """
+    identities: list[set[str]] = []
+    for msg in skeleton:
+        if not msg:
+            continue  # mirrors the dense re-indexing in _augment_span_attrs
+        keys = {
+            f"key:{part['key']}"
+            for part in msg.get("parts") or []
+            if isinstance(part, dict) and part.get("key")
+        }
+        identities.append(keys or {"msg:" + json.dumps(msg, sort_keys=True, default=str)})
+    return identities
+
+
+def _new_input_attrs(spans: list[dict[str, Any]], journal_by_span: dict[str, Any]) -> None:
+    """Flag input messages that first appear in each LLM call of a generation.
+
+    Calls are compared with the previous call under the same nearest
+    ``generation`` span. The first call of a generation has nothing to
+    compare against and gets no flags.
+    """
+    by_id = {span.get("spanId"): span for span in spans}
+
+    def group_of(span: dict[str, Any]) -> str | None:
+        parent_id = span.get("parentSpanId")
+        parent = by_id.get(parent_id)
+        while parent is not None:
+            if parent.get("name") == "generation":
+                return parent.get("spanId")
+            parent = by_id.get(parent.get("parentSpanId"))
+        return parent_id
+
+    previous: dict[str | None, set[str]] = {}
+    for span in spans:  # ordered by start time
+        call = journal_by_span.get(span.get("spanId") or "")
+        if call is None:
+            continue
+        group = group_of(span)
+        identities = _input_identities(list(call.get("input_skeleton") or []))
+        seen = previous.get(group)
+        if seen is not None:
+            span["attributes"] = span.get("attributes", []) + [
+                {
+                    "key": f"llm.input_messages.{i}.message.{NEW_INPUT_ATTR}",
+                    "value": {"boolValue": not identity <= seen},
+                }
+                for i, identity in enumerate(identities)
+            ]
+        previous[group] = set().union(*identities)
+
+
+def reconstruct_full_spans(
+    session_id: str, *, mark_new_inputs: bool = False, inline_media: bool = True
+) -> list[dict[str, Any]]:
     """Return OTLP spans for *session_id* with journal-reconstructed messages.
 
     The single read-side helper that resolves the journal sideband
@@ -1406,6 +1553,8 @@ def reconstruct_full_spans(session_id: str, *, inline_media: bool = True) -> lis
     a session "is" -- the on-the-wire compression of the journal protocol
     is a strictly internal concern.
 
+    ``mark_new_inputs`` adds the viewer-only :data:`NEW_INPUT_ATTR` flags.
+    Downloads leave it off so they match a JSONL export.
     ``inline_media=False`` (the UI path) replaces inline ``show()`` media
     payloads with :func:`media_ref_url` references; the default inlines the
     original data URLs (export).
@@ -1448,6 +1597,8 @@ def reconstruct_full_spans(session_id: str, *, inline_media: bool = True) -> lis
                 media_url=None if inline_media else partial(media_ref_url, session_id),
             )
 
+    if mark_new_inputs:
+        _new_input_attrs(spans, journal_by_span)
     return spans
 
 
@@ -1498,7 +1649,8 @@ def get_session_spans(session_id: str, augment: bool = True) -> list[dict[str, A
 
     With ``augment=True`` (default), LLM spans receive
     journal-reconstructed ``llm.input_messages.*`` /
-    ``llm.output_messages.*`` attributes via :func:`reconstruct_full_spans`.
+    ``llm.output_messages.*`` attributes via :func:`reconstruct_full_spans`,
+    plus the viewer's new-input flags.
     Pass ``augment=False`` to see the raw stored shape (debugging only;
     consumers should never rely on the stripped form leaking through).
     """
@@ -1519,7 +1671,7 @@ def get_session_spans(session_id: str, augment: bool = True) -> list[dict[str, A
             spans.append(span)
         return spans
 
-    return reconstruct_full_spans(session_id, inline_media=False)
+    return reconstruct_full_spans(session_id, mark_new_inputs=True, inline_media=False)
 
 
 def export_session_otlp(session_id: str) -> list[dict[str, Any]]:

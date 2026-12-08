@@ -129,6 +129,21 @@ def test_a_first_write_keeps_the_copied_coding_settings(workspace):
     assert data["coding"]["default_model"] == "ws-model"
 
 
+def test_a_first_write_copies_the_coding_settings_in_its_one_replace(workspace, monkeypatch):
+    from pathlib import Path
+
+    _settings(workspace).write_text(PROJECT_SETTINGS)
+
+    def no_in_place_write(self, *args, **kwargs):
+        raise AssertionError(f"in-place write of {self}")
+
+    monkeypatch.setattr(Path, "write_text", no_in_place_write)
+    write_settings_updates({("atom", "default_model"): "picked"}, workspace=workspace)
+
+    data = yaml.safe_load(_settings(workspace).read_text())
+    assert data["atom"] == {"default_model": "picked", "active_skills": ["review"]}
+
+
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permissions")
 def test_a_file_that_cannot_be_written_is_reported_and_left_alone(workspace, caplog):
     _settings(workspace).write_text(PROJECT_SETTINGS)
