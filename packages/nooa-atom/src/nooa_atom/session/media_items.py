@@ -11,6 +11,7 @@ text. A picture sent without text is the ``Image`` itself.
 from __future__ import annotations
 
 import importlib
+import json
 from typing import Any
 
 from nooa.media import Media
@@ -129,7 +130,10 @@ def copy_parts(item: tuple[Any, ...]) -> tuple[Any, ...]:
     """
     parts_to_record(item)  # the same checks as recording, before anything is copied
     return tuple(
-        part if isinstance(part, str) else media_from_record(type(part), media_to_record(part))
+        part
+        if isinstance(part, str)
+        # Through JSON, so nothing nested (the vendor metadata) is shared with the sender.
+        else media_from_record(type(part), json.loads(json.dumps(media_to_record(part))))
         for part in item
     )
 
@@ -148,8 +152,11 @@ def media_marker(item: Any, type_name: str = "") -> str | None:
         return " ".join(
             part if isinstance(part, str) else media_marker(part) or "" for part in item
         )
-    if type_name.startswith("nooa.media:") and isinstance(item, dict) and "data_url" in item:
-        return _recorded_marker(type_name.partition(":")[2], item)
+    if isinstance(item, dict) and "data_url" in item:
+        # A medium recorded on its own, of a ``nooa.media`` class or a host's subclass of one.
+        cls = _media_class(type_name) if type_name else None
+        if cls is not None:
+            return _recorded_marker(cls.__name__, item)
     if type_name == MEDIA_MESSAGE_TYPE and isinstance(item, list):
         return " ".join(
             part

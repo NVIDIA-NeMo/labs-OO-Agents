@@ -696,8 +696,13 @@ class AtomACPAgent:
         if not isinstance(session_id, str) or not isinstance(message_id, str):
             raise RequestError.invalid_params({"reason": "sessionId and messageId are strings"})
         session, _bridge = self._followed(session_id)
-        receipt = self._injects.get(session_id, {}).pop(message_id, None)
-        return {"revoked": receipt is not None and session.withdraw(receipt)}
+        # The receipt is dropped only once the withdrawal is done: if its record cannot be
+        # written the call fails, and the same message id can be revoked again.
+        injects = self._injects.get(session_id, {})
+        receipt = injects.get(message_id)
+        revoked = receipt is not None and session.withdraw(receipt)
+        injects.pop(message_id, None)
+        return {"revoked": revoked}
 
     async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
         del method, params

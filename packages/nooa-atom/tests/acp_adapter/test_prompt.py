@@ -567,6 +567,35 @@ async def test_inject_steer_reaches_the_running_turns_next_model_call(
     assert client.texts(UserMessageChunk, session_id) == ["use tabs"]
 
 
+async def test_a_revoke_that_could_not_be_recorded_can_be_repeated(
+    make_adapter, workspace, monkeypatch
+):
+    started, block = fresh_events()
+    models = ScriptedModels({None: [cell(BLOCKING_CELL), reply("Only the first.")]})
+    adapter = await make_adapter(models)
+    session_id = await _new(adapter, workspace)
+    session = adapter.session(session_id)
+    prompt = asyncio.create_task(adapter.prompt(session_id, [text_block("start")]))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    answer = await _inject(adapter, session_id, "queue", "never mind this")
+    revoke = {"sessionId": session_id, "messageId": answer["messageId"]}
+    original = session.handle.events.add
+
+    def failing(event, *args, **kwargs):
+        if type(event).__name__ == "ItemWithdrawn":
+            raise OSError("disk full")
+        return original(event, *args, **kwargs)
+
+    monkeypatch.setattr(session.handle.events, "add", failing)
+    with pytest.raises(OSError):
+        await adapter.ext_method("nooa/session/revoke_inject", revoke)
+    monkeypatch.setattr(session.handle.events, "add", original)
+    assert await adapter.ext_method("nooa/session/revoke_inject", revoke) == {"revoked": True}
+    block.set()
+    assert (await asyncio.wait_for(prompt, TIMEOUT)).stop_reason == "end_turn"
+    assert len(models.llms[None].calls) == 2  # the revoked message started no turn
+
+
 async def test_revoke_takes_back_a_queued_inject(make_adapter, workspace):
     started, block = fresh_events()
     models = ScriptedModels({None: [cell(BLOCKING_CELL), reply("Only the first.")]})

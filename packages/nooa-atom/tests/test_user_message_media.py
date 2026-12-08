@@ -258,3 +258,20 @@ async def test_a_failed_record_of_a_withdrawal_leaves_a_lone_picture_queued(
     assert queue.qsize() == 1  # still queued: the write came first and failed
     monkeypatch.setattr(session.handle.events, "add", original)
     assert session.withdraw(receipt) is True and queue.qsize() == 0
+
+
+async def test_a_change_to_the_senders_picture_does_not_reach_the_queued_message(make_session):
+    session, _ = make_session(start=False)
+    picture = Image(
+        data_url=_image().data_url, media_type="image/png", vendor_metadata={"detail": "low"}
+    )
+    session.send_message("look", media=[picture])
+    picture.vendor_metadata["detail"] = "high"
+    [(item, _)] = session._ids["user_messages"]
+    assert item[1].vendor_metadata == {"detail": "low"}
+
+
+def test_a_lone_picture_of_a_host_class_is_never_printed_as_its_data():
+    picture = Screenshot.from_bytes(_PNG, media_type="image/png")
+    assert _item_text(item_to_json(picture), type_name(picture)) == "[screenshot image/png]"
+    assert type(load_typed(type_name(picture), item_to_json(picture))) is Screenshot
