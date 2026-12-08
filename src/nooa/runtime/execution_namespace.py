@@ -293,7 +293,9 @@ class _SourceMetadata(ast.NodeTransformer):
     visit_AsyncFunctionDef = visit_FunctionDef
 
 
-def _check_reserved(table: symtable.SymbolTable, reserved: frozenset[str]) -> None:
+def _check_reserved(
+    table: symtable.SymbolTable, reserved: frozenset[str], parameter_names: frozenset[str]
+) -> None:
     for symbol in table.get_symbols():
         name = symbol.get_name()
         if name.startswith(_INTERNAL) or name == "__builtins__":
@@ -303,9 +305,14 @@ def _check_reserved(table: symtable.SymbolTable, reserved: frozenset[str]) -> No
             and symbol.is_global()
             and (symbol.is_assigned() or symbol.is_imported() or symbol.is_namespace())
         ):
+            if name in parameter_names:
+                raise SyntaxError(
+                    f"{name!r} is a task parameter and cannot be reassigned. "
+                    "It already holds its value: use it directly, or store the result under a new name."
+                )
             raise SyntaxError(f"Cannot write or delete reserved runtime global {name!r}")
     for child in table.get_children():
-        _check_reserved(child, reserved)
+        _check_reserved(child, reserved, parameter_names)
 
 
 @dataclass(frozen=True)
@@ -316,7 +323,13 @@ class CompiledCell:
     dependencies: frozenset[str]
 
 
-def compile_cell(source: str, filename: str, reserved: frozenset[str]) -> CompiledCell:
+def compile_cell(
+    source: str,
+    filename: str,
+    reserved: frozenset[str],
+    *,
+    parameter_names: frozenset[str] = frozenset(),
+) -> CompiledCell:
     """Compile once; definitions/defaults/decorators run only on cell execution."""
     name = _INTERNAL + "cell_" + uuid4().hex
     # Parse before wrapping: indenting source text changes multiline literals
@@ -345,7 +358,7 @@ def compile_cell(source: str, filename: str, reserved: frozenset[str]) -> Compil
     # writes in helpers, including explicit globals, without mistaking method
     # parameters/class attributes/comprehension targets for runtime globals.
     table = symtable.symtable(ast.unparse(tree), filename, "exec").get_children()[0]
-    _check_reserved(table, reserved)
+    _check_reserved(table, reserved, parameter_names)
     dependencies: set[str] = set()
     pending = list(table.get_children())
     while pending:
@@ -375,6 +388,8 @@ class CallBindings:
     # The running cell's context (output capture included), for threads that
     # do not inherit it (``run_in_executor``, ``threading.Thread``).
     cell_context: contextvars.Context | None = None
+    # Diagnostic provenance only: ``reserved`` still decides which writes fail.
+    parameter_names: frozenset[str] = frozenset()
 
 
 _calls: contextvars.ContextVar[tuple[CallBindings, ...]] = contextvars.ContextVar(
@@ -474,7 +489,9 @@ def enter_call_namespace(
             reserved=RUNTIME_NAMES - (frozenset(arguments) - ENGINE_NAMES)
         )
     # Entering first: a namespace another call occupies raises before it changes.
-    with namespace.enter({}):
+    with namespace.enter(
+        {}, parameter_names=frozenset(call.kwargs) if arguments is None else frozenset()
+    ):
         allowed = namespace.reserved
         seeds = {
             name: value
@@ -897,10 +914,12 @@ class ExecutionNamespace:
         return True
 
     @contextmanager
-    def enter(self, values: Mapping[str, Any]) -> Iterator[CallBindings]:
+    def enter(
+        self, values: Mapping[str, Any], *, parameter_names: frozenset[str] = frozenset()
+    ) -> Iterator[CallBindings]:
         if self._foreground is not None:
             raise RuntimeError("Concurrent/reentrant foreground entry into the same namespace")
-        call = CallBindings(self, dict(values))
+        call = CallBindings(self, dict(values), parameter_names=parameter_names)
         token = _calls.set((*_calls.get(), call))
         self._foreground = call
         try:
@@ -911,7 +930,11 @@ class ExecutionNamespace:
             _calls.reset(token)
 
     def cell(self, source: str, filename: str = "<experimental-cell>"):
-        compiled = compile_cell(source, filename, self.reserved)
+        parameter_names = next(
+            (call.parameter_names for call in reversed(_calls.get()) if call.owner is self),
+            frozenset(),
+        )
+        compiled = compile_cell(source, filename, self.reserved, parameter_names=parameter_names)
         # Publish only after successful compilation, but before execution so
         # runtime failures and retained tracebacks can still recover the source.
         entry = (len(source), None, source.splitlines(keepends=True), filename)

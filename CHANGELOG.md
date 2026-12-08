@@ -17,6 +17,14 @@ to follow semantic versioning.
   refusal text as its content and is not parsed against `output_model`, so
   `PredictStrategy` raises `ProviderRefusalError` at once instead of retrying
   the refusal as a validation error.
+- Behaviour change (v0.0.13, #558): CodeAct task parameter names cannot be
+  rebound or deleted in cells (including augmented assignments, loop/import
+  targets and explicit `global` writes in helpers). Use the pre-loaded value
+  directly or store results under a new name. In-place mutation of parameter
+  objects and helper-local shadowing are allowed; PurePython arguments remain
+  ordinary, reassignable Python names. The guard now reports an actionable
+  task-parameter error, and both CodeAct variants explain the rule up front
+  (#684).
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default
