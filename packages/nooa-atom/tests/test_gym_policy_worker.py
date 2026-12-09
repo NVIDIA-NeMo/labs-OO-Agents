@@ -852,6 +852,48 @@ async def test_an_orchestrating_root_is_told_that_the_tasks_tools_are_its_alone(
     assert "Only you have the task's tools (`self.task_tools`)" in first
 
 
+async def test_a_delegated_worker_is_told_that_it_does_not_have_the_tasks_tools(
+    tmp_path, wire, monkeypatch
+):
+    from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import run_gym_episode
+
+    from nooa.unifiedllm import Tool
+
+    monkeypatch.chdir(tmp_path)
+
+    async def message_user(**arguments):
+        return "ok"
+
+    scripts, calls, _ = wire
+    scripts.extend(
+        ["await self.jobs.launch(Subagent('child').run('work'), name='kid')\n" + DONE, DONE]
+    )
+    episode = await run_gym_episode(
+        lambda llm: AtomHarness(
+            llm,
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(tmp_path / "output.json.atom-policy.json"),
+        ),
+        lambda agent: agent.solve("delegate the work"),
+        model_url="http://policy.invalid/v1",
+        tools=[Tool(name="message_user", description="Ask the user.", callable=message_user)],
+        policy_required=True,
+        policy_path=tmp_path / "output.json.atom-policy.json",
+    )
+    assert episode.stop_reason == "completed", episode.error
+    notice = "You do not have the task's tools (`self.task_tools`)"
+    bodies = [json.dumps(body) for body, _ in calls]
+    assert len(bodies) == 2
+    # The root has the tools and no such notice; the worker it delegated to is told.
+    assert notice not in bodies[0] and "task_tools" in bodies[0]
+    assert notice in bodies[1]
+
+
 async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
     tmp_path, wire, monkeypatch
 ):

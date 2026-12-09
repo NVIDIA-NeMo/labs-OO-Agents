@@ -360,6 +360,23 @@ class AtomHarness(Agent):
             self.benchmark_guard.record_inputs(gym_tools=names)
 
     @hidden
+    def _note_task_tools_scope(self, session: Any) -> None:
+        """Tell a delegated worker that it does not have the task's tools.
+
+        They are bound on the root only: a child session shares MCP servers with its parent
+        and nothing else. Without this a worker that calls ``self.task_tools`` fails with an
+        attribute error and no word on why.
+        """
+        if self._gym_skill is None or not getattr(session, "parent_id", None):
+            return
+        _, attr = self._gym_skill
+        session._agent.context["task_tools_scope"] = Context(
+            f"You do not have the task's tools (`self.{attr}`): only the agent that gave you "
+            "this work has them. If the work needs one of them, say so in your result.",
+            prefix=True,
+        )
+
+    @hidden
     async def _prepare_root(self, session: Any) -> None:
         """The root's ``prepare`` step: trace under the harness, attach tools, connect MCP grants."""
         await _trace_root_under_harness(session)
@@ -452,6 +469,8 @@ class AtomHarness(Agent):
         # Each session loop starts in a fresh Context: carry the workspace trust into it.
         outer_trust = host_trusted_folders()
 
+        harness = self
+
         class HookedRegistry(SessionRegistry):
             def _publish(self, session, reservation):
                 # Closed sessions leave registry.sessions; preserve publication
@@ -464,6 +483,7 @@ class AtomHarness(Agent):
             async def _build(self, options, handle, *, restore=False):
                 guard.expect(handle, options)
                 session = await super()._build(options, handle, restore=restore)
+                harness._note_task_tools_scope(session)
                 try:
                     guard.install(session)
                     guard.check_session(session, require_ready=False)
@@ -568,9 +588,12 @@ class AtomHarness(Agent):
         # Each session loop starts in a fresh Context: carry the workspace trust into it.
         outer_trust = host_trusted_folders()
 
+        harness = self
+
         class HookedRegistry(SessionRegistry):
             async def _build(self, options, handle, *, restore=False):
                 session = await super()._build(options, handle, restore=restore)
+                harness._note_task_tools_scope(session)
 
                 # Atom starts each session loop in a fresh Context; carry the
                 # harness hooks (tool records, invocation ids) into it.
