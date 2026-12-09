@@ -43,14 +43,15 @@ from pydantic import BaseModel, create_model
 from pydantic import ValidationError as PydanticValidationError
 
 from nooa.agentdoc._structured import format_type as _format_type
-from nooa.context_blocks import DynamicContext, EventBase, ResultStatus, ToolCallEvent, ToolResult
+from nooa.context_blocks import EventBase, ResultStatus, ToolCallEvent, ToolResult
 from nooa.context_blocks.events import CODEACT_INLINE_RETURN
-from nooa.context_blocks.exceptions import BlockSyntaxError
+from nooa.context_blocks.exceptions import ContextAssemblyError
 from nooa.decorators import strategy
 from nooa.errors import (
     GenerationError,
     IterationLimitExceeded,
     LoopDetectedError,
+    ProviderRefusalError,
     RetryLimitExceeded,
 )
 from nooa.events import (
@@ -94,7 +95,13 @@ from nooa.strategy_validation import (
     run_postconditions,
     run_preconditions,
 )
-from nooa.unifiedllm import LLMResponse, ReasoningReplayError, Tool, ToolCall
+from nooa.unifiedllm import (
+    TERMINAL_LLM_ERRORS,
+    AdmissionQueueFullError,
+    LLMResponse,
+    Tool,
+    ToolCall,
+)
 
 if TYPE_CHECKING:
     from nooa.config.strategy_config import CodeActConfig
@@ -131,6 +138,13 @@ OUTPUT_TOKENS_EXHAUSTED_MESSAGE = (
 )
 """The ``GenerationError`` message when a response stops at its output-token limit."""
 
+PROVIDER_REFUSAL_MESSAGE = (
+    "The model provider refused this request (finish reason {reason!r}). "
+    "Sending the same conversation again will be refused again: change the history "
+    "(for example, undo the last collapse or remove the newest events) before continuing."
+)
+"""The ``ProviderRefusalError`` message when the provider refuses or filters the context."""
+
 MAX_LENGTH_RECOVERIES = 2
 """Cut-off replies per call that get a recovery nudge before the call fails."""
 
@@ -160,6 +174,14 @@ MAX_ITERATIONS_MESSAGE = (
 Hosts map these two to protocol stop reasons, so they are named here rather
 than repeated as literals.
 """
+
+
+def _raise_if_admission_queue_full(error: Exception | None) -> None:
+    """Propagate policy rejections, including authenticated sandbox originals."""
+    if isinstance(error, SandboxExecutionError):
+        error = error.original_error
+    if isinstance(error, AdmissionQueueFullError):
+        raise error
 
 
 @dataclass(frozen=True)
@@ -404,6 +426,7 @@ def _response_debug_details(response: LLMResponse) -> str:
     """Summarize an incomplete provider response for internal diagnostics."""
     parts = [
         f"finish_reason={response.finish_reason!r}",
+        f"provider_finish_reason={response.provider_finish_reason!r}",
         f"content={response.content!r}",
         f"tool_calls={response.tool_calls!r}",
     ]
@@ -589,6 +612,8 @@ class CodeActSession:
         except Exception as exc:
             if state.exception is None:  # Don't overwrite caller-set value
                 state.exception = type(exc).__name__
+            if isinstance(exc, AdmissionQueueFullError):
+                state.is_final = True
             raise
         finally:
             event_manager.add(
@@ -711,30 +736,11 @@ class CodeActStrategy(CompositeStrategy):
         """Get the active runtime config, including method-level overrides."""
         return runtime.truncation_config
 
-    def get_block_overrides(self) -> dict[str, "str | DynamicContext | None"]:
-        overrides: dict[str, str | DynamicContext | None] = {
-            "strategy_prompt": DynamicContext("strategy.strategy_instructions(runtime)"),
-            "execution_context": DynamicContext("strategy.execution_context(runtime)"),
-        }
-        # Tell the agent about the active sandbox guardrails (only when enabled).
-        if self.config.execution_backend == "sandbox" and self.config.sandbox.context_block:
-            overrides["sandbox"] = DynamicContext("strategy.sandbox_context(runtime)")
-        return overrides
+    @property
+    def default_context_view(self):
+        from nooa.default_context_view import CodeActView
 
-    def get_static_block_keys(self) -> set[str]:
-        """Block keys from get_block_overrides() that should be in the static partition."""
-        # The sandbox constraints are fixed for the session -> static (cacheable) prefix.
-        return {"execution_context", "strategy_prompt", "sandbox"}
-
-    def get_block_order(self) -> list[str] | None:
-        """Place doc(self) after execution_context so the LLM sees instructions first."""
-        return [
-            "system_prompt",
-            "strategy_prompt",
-            "sandbox",
-            "execution_context",
-            "self",
-        ]
+        return CodeActView()
 
     async def sandbox_context(self, runtime: RuntimeServices) -> str:
         """Render the active sandbox constraints as an agent-facing context block."""
@@ -1221,7 +1227,9 @@ Standard Python builtins and agent instance (`self`) are available."""
         try:
             with _init_hm.timer("time_prefill"):
                 await self._run_prefill(runtime, call, builtins, session)
-        except ReasoningReplayError:
+        except TERMINAL_LLM_ERRORS:
+            # The call ends here; keep what its cells changed for the caller.
+            write_back_session_locals(call)
             raise
         except Exception as e:
             logger.warning(f"[CODEACT] Prefill error (continuing): {e}")
@@ -1270,16 +1278,18 @@ Standard Python builtins and agent instance (`self`) are available."""
                         tool_choice=tool_choice,
                         **self._build_sampling_kwargs(),
                     )
-                except ReasoningReplayError:
+                except TERMINAL_LLM_ERRORS:
+                    # Admission rejections (including queue overflow) are
+                    # application policy decisions, not provider faults that
+                    # another strategy retry can repair.
+                    turn_state.is_final = True
+                    # The call ends here, so keep what its cells changed.
+                    write_back_session_locals(call)
+                    raise
+                except ContextAssemblyError:
+                    # Assembly is deterministic local code; retrying repeats the failure.
                     turn_state.is_final = True
                     raise
-                except BlockSyntaxError as e:
-                    # Raised while building the prompt, before any LLM request,
-                    # so it neither counts as nor clears an API error.
-                    self._handle_block_syntax_error(e, session, runtime)
-                    # The model answers the correction, not the cut-off text.
-                    session.length_text_continued = False
-                    continue
 
                 except Exception as e:
                     # LLM API errors (rate limits, connection errors, timeouts, etc.)
@@ -1370,6 +1380,11 @@ Standard Python builtins and agent instance (`self`) are available."""
                         DebugTrace(content=f"Failed response: {_response_debug_details(response)}")
                     )
                     turn_state.is_final = True
+                    if response.refused:
+                        raise ProviderRefusalError(
+                            PROVIDER_REFUSAL_MESSAGE.format(reason=response.provider_finish_reason),
+                            provider_finish_reason=response.provider_finish_reason,
+                        )
                     raise GenerationError("The model returned an incomplete response.")
 
                 # A plain-text reply that finishes cut-off text is marked, so the
@@ -2184,48 +2199,6 @@ Standard Python builtins and agent instance (`self`) are available."""
 
         return None
 
-    @staticmethod
-    def _handle_block_syntax_error(
-        e: BlockSyntaxError,
-        session: "CodeActSession",
-        runtime: RuntimeServices,
-    ) -> None:
-        """Handle a BlockSyntaxError raised during generate().
-
-        The LLM created a context block with invalid Python syntax.
-        This is recoverable — remove the bad block, add error feedback
-        so the LLM can fix it, and record an iteration (not an error
-        retry, since retrying with the bad block would just fail again).
-        """
-        get_harness_metrics().block_syntax_error(f"block '{e.key}': {e.original_error}")
-        logger.warning(f"[CODEACT] Block syntax error in block '{e.key}': {e.original_error}")
-
-        # Remove the bad block so subsequent attempts can proceed
-        try:
-            _ctx = getattr(runtime, "context", None)
-            if _ctx is not None:
-                _ctx.remove(e.key)
-                logger.debug(f"[CODEACT] Removed bad block '{e.key}' from context")
-        except Exception as remove_err:
-            logger.debug(f"[CODEACT] Could not remove block '{e.key}': {remove_err}")
-
-        # Add helpful error feedback for the LLM
-        _field = getattr(e, "field", "expr")
-        error_msg = (
-            f"Error: Block '{e.key}' has invalid Python syntax.\n"
-            f"The {_field} parameter must be a valid Python expression.\n"
-            f"  Invalid {_field}: {e.expr[:100]}{'...' if len(e.expr) > 100 else ''}\n"
-            f"  Error: {e.original_error}\n\n"
-            f"To fix this, use context.set() with value= for static content:\n"
-            f'  context.set("{e.key}", value="your content here")\n'
-            f"Or use a valid Python expression:\n"
-            f'  context.set("{e.key}", expr="self.my_variable")'
-        )
-        runtime.event_manager.add(Error(content=error_msg))
-
-        # Record as an iteration (not error) since this is fixable feedback
-        session.record_iteration()
-
     async def _handle_execute_python(
         self,
         runtime: RuntimeServices,
@@ -2489,6 +2462,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                 images=result.images,
             )
         )
+
+        # Nested generation can return a policy error inside ExecutionResult.
+        # Keep the cell trace, but do not ask the model to retry an overload.
+        _raise_if_admission_queue_full(result.error)
 
         logger.debug(
             f"[CODEACT] execute_python complete. "
@@ -3526,8 +3503,11 @@ Standard Python builtins and agent instance (`self`) are available."""
             )
         )
 
+        if isinstance(result.error, TERMINAL_LLM_ERRORS):
+            raise result.error
         if result.error:
             logger.warning(f"[CODEACT] Prefill ({prefill_type}) execution error: {result.error}")
+        _raise_if_admission_queue_full(result.error)
 
     async def _execute_code(
         self,
@@ -3596,7 +3576,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 "framework_bindings": self._framework_bindings(runtime),
             }
 
-        # Track this execution so the /activity slash command can report that
+        # Track this execution so debug tooling can report that
         # the agent is currently running a code cell (vs blocked on an LLM call).
         from nooa.runtime.debug_handler import code_exec_context
 
