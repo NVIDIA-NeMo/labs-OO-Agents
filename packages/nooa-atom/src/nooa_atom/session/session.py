@@ -16,7 +16,7 @@ import json
 import logging
 import time
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
@@ -34,6 +34,7 @@ from nooa.interactive import (
     apply_model_limits,
 )
 from nooa.llm_types import LLMResponse
+from nooa.media import Media
 from nooa.runtime.turn_loop import TurnLoopEnded, TurnSettled
 from nooa.storage.json_snapshot import snapshot_to_json
 from nooa_atom.agent.reflection_gate import _ReflectionGate
@@ -74,6 +75,15 @@ from nooa_atom.session.items import (
     Usage,
     UsageChangedUpdate,
     question_id,
+)
+from nooa_atom.session.media_items import (
+    MEDIA_MESSAGE_TYPE,
+    copy_parts,
+    has_media_parts,
+    media_from_record,
+    media_marker,
+    media_to_record,
+    parts_to_record,
 )
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.store import SessionHandle
@@ -120,31 +130,53 @@ class SessionClosedError(RuntimeError):
 
 
 def type_name(value: Any) -> str:
-    """``module:qualname`` of a value's class, as recorded for typed re-loading."""
+    """``module:qualname`` of a value's class, as recorded for typed re-loading.
+
+    A message with media (a tuple that holds a ``nooa.media`` object) has a type name of its
+    own, so its record is never confused with an ordinary tuple of JSON data.
+    """
+    if has_media_parts(value):
+        return MEDIA_MESSAGE_TYPE
     cls = type(value)
     return f"{cls.__module__}:{cls.__qualname__}"
 
 
 def item_to_json(item: Any) -> str:
-    """Serialise an item for the durable record; items must be JSON data or pydantic."""
+    """Serialise an item for the durable record: JSON data, a pydantic model, or media.
+
+    A ``nooa.media`` object (a picture) is recorded as its media type and data. A message with
+    media, a tuple of text and ``nooa.media`` objects, is recorded as the list of its parts.
+    Both come back as they were sent when the record is loaded.
+    """
     if isinstance(item, BaseModel):
         return item.model_dump_json()
+    if isinstance(item, Media):
+        return json.dumps(media_to_record(item))
+    if has_media_parts(item):
+        return json.dumps(parts_to_record(item))
     try:
         return json.dumps(item)
     except (TypeError, ValueError) as exc:
         raise TypeError(
-            f"Session items must be JSON data or pydantic models, got {type(item).__name__}"
+            f"Session items must be JSON data, pydantic models or nooa.media objects, "
+            f"got {type(item).__name__}"
         ) from exc
 
 
 def as_data(item: Any) -> Any:
     """A copy of ``item`` that shares nothing with the sender: data only crosses sessions.
 
-    A pydantic model is rebuilt as the same class from its JSON dump;
-    anything else must be JSON data and is copied through JSON.
+    A pydantic model is rebuilt as the same class from its JSON dump, and a
+    ``nooa.media`` object or a message with media from its record; anything else
+    must be JSON data and is copied through JSON.
     """
     if isinstance(item, BaseModel):
         return type(item).model_validate(item.model_dump(mode="json"))
+    if isinstance(item, Media):
+        # The same class, rebuilt from its record: the receiver gets a picture, not a dict of its data.
+        return media_from_record(type(item), json.loads(item_to_json(item)))
+    if has_media_parts(item):
+        return copy_parts(item)
     return json.loads(item_to_json(item))
 
 
@@ -156,7 +188,8 @@ async def _aclose(client: Any) -> None:
 
 
 def _preview(value: Any, limit: int = 120) -> str:
-    text = value if isinstance(value, str) else repr(value)
+    # A medium is previewed by its kind and type, never by its data.
+    text = value if isinstance(value, str) else (media_marker(value) or repr(value))
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
@@ -675,11 +708,23 @@ class Session:
         # A steer no model call saw was admitted again on user_messages
         # with the same id: look for it there too.
         channels = [receipt.channel] + (["user_messages"] if receipt.channel == "steer" else [])
+        held = next(
+            (
+                name
+                for name in channels
+                if any(known == item_id for _, known in self._ids.get(name, ()))
+            ),
+            None,
+        )
+        if steer is None and held is None:
+            return False
+        # Recorded before the item is taken out, so a failed write leaves it where it was and
+        # the same receipt can be used again.
+        self.handle.events.add(ItemWithdrawn(item_id=item_id))
         if steer is not None:
             self._pending_steers.remove(steer)
-        elif not any(self._remove_queued(name, item_id) for name in channels):
-            return False
-        self.handle.events.add(ItemWithdrawn(item_id=item_id))
+        elif held is not None:
+            self._remove_queued(held, item_id)
         self._resolve(item_id, ItemWithdrawnError(f"Item {item_id!r} was withdrawn"))
         return True
 
@@ -698,15 +743,41 @@ class Session:
         del entries[index]
         return True
 
-    async def prompt(self, text: str, *, source: str = "user") -> Outcome:
+    async def prompt(
+        self, text: str, *, media: Sequence[Media] | None = None, source: str = "user"
+    ) -> Outcome:
         """Submit ``text`` and wait for the outcome of the turn that consumes it.
+
+        ``media`` are ``nooa.media`` objects (pictures) that belong to the text. The message
+        is admitted on ``user_messages`` as one item, the tuple ``(text, *media)``, and the
+        first cell of the turn that takes it shows the pictures with the text.
 
         A ``Waiting`` outcome keeps the wait open; the next turn's outcome
         resolves it. A cancelled turn resolves it with
         ``TurnCancelledOutcome``; a failed turn raises ``TurnFailedError``.
         """
-        receipt = await self.submit(text, channel="user_messages", source=source)
+        receipt = self.send_message(text, media=media, source=source)
         return await self.outcome(receipt.item_id)
+
+    def send_message(
+        self, text: str, *, media: Sequence[Media] | None = None, source: str = "user"
+    ) -> Receipt:
+        """Admit a user's message on ``user_messages`` as one item and return its receipt.
+
+        Text alone is admitted as the string. Text with media is the tuple ``(text, *media)``.
+        Media without text is the medium itself, or the tuple of them when there are several.
+        One item means one record, one receipt and one withdrawal for the whole message.
+        """
+        self._ensure_external_admission()
+        if not media and not text:
+            raise ValueError("a message needs text or media")
+        if not media:
+            return self.admit(text, channel="user_messages", source=source)
+        parts: tuple[Any, ...] = (*((text,) if text else ()), *media)
+        # Admitted as a copy: the session keeps nothing that the sender can still change. A
+        # medium over the size bound is refused here, before anything is recorded or queued.
+        item = as_data(parts[0] if len(parts) == 1 else parts)
+        return self.admit(item, channel="user_messages", source=source)
 
     def outcome(self, item_id: str) -> Awaitable[Outcome]:
         """Wait for the outcome of the turn that consumes an admitted item.
@@ -784,7 +855,7 @@ class Session:
                 item_id=event.item_id,
                 source=source,
                 preview=_preview(item),
-                text=item if isinstance(item, str) else event.item_json,
+                text=item if isinstance(item, str) else (media_marker(item) or event.item_json),
             )
         )
         return Receipt(

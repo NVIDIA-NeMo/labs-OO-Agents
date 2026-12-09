@@ -337,10 +337,13 @@ class _AdmissionBrokerServer:
         *,
         state: _BrokerState,
         auth_token: str,
+        handshake_timeout: float | None = None,
     ):
+        """Serve one owner policy, with an optional pre-commit handshake deadline."""
         self.host, self.port = address
         self.state = state
         self.auth_token = auth_token
+        self._handshake_timeout = handshake_timeout
         self._loop: asyncio.AbstractEventLoop | None = None
         self._server: asyncio.Server | None = None
         self._thread: threading.Thread | None = None
@@ -394,6 +397,7 @@ class _AdmissionBrokerServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        """Serve reusable leases, bounding only the uncommitted handshake."""
         task = asyncio.current_task()
         assert task is not None
         self._handlers.add(task)
@@ -423,19 +427,32 @@ class _AdmissionBrokerServer:
                     await self._write(writer, outcome)
                     return
 
-                await self._write(writer, outcome)
-                acknowledgement = await reader.readline()
-                if not acknowledgement or len(acknowledgement) > _MAX_MESSAGE_BYTES:
-                    return
-                if json.loads(acknowledgement).get("status") != "accept":
-                    return
-                await self._write(writer, {"status": "ready"})
-                acquired = await reader.readline()
-                if not acquired or len(acquired) > _MAX_MESSAGE_BYTES:
-                    return
-                if json.loads(acquired).get("status") != "acquired":
-                    return
-                confirmation = self.state.confirm(waiter)
+                # One owner-side window covers the complete uncommitted exchange,
+                # not time spent queued. Client timeouts cannot run if a worker's
+                # event loop is paused while its socket remains connected.
+                async with asyncio.timeout(self._handshake_timeout) as handshake:
+                    await self._write(writer, outcome)
+                    acknowledgement = await reader.readline()
+                    if not acknowledgement or len(acknowledgement) > _MAX_MESSAGE_BYTES:
+                        return
+                    acceptance = json.loads(acknowledgement)
+                    if not isinstance(acceptance, dict) or acceptance.get("status") != "accept":
+                        return
+                    await self._write(writer, {"status": "ready"})
+                    acquired = await reader.readline()
+                    if not acquired or len(acquired) > _MAX_MESSAGE_BYTES:
+                        return
+                    acquisition = json.loads(acquired)
+                    if not isinstance(acquisition, dict) or acquisition.get("status") != "acquired":
+                        return
+                    deadline = handshake.when()
+                    if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                        # Buffered reads may complete without yielding to the
+                        # timeout callback. Check before committing call budget.
+                        raise TimeoutError("Admission broker handshake expired")
+                    confirmation = self.state.confirm(waiter)
+                # Once committed, do not expire the lease: a confirmed provider
+                # attempt may outlive its caller or take arbitrarily long.
                 await self._write(writer, confirmation)
                 # Explicit release and EOF are equivalent. EOF also covers an abrupt child-process
                 # exit and makes the grant a crash-safe lease. A well-formed release keeps the
@@ -969,6 +986,11 @@ class AdmissionBroker:
     default ``None`` leaves waiting unbounded; ``0`` disallows waiting. Broker
     offers already own active capacity and do not consume pending positions.
     This does not bound upstream task creation or open socket connections.
+
+    ``handshake_timeout`` optionally bounds the complete offer/acknowledgement
+    exchange before commitment. It excludes queue waits and confirmed leases;
+    ``None`` preserves unbounded handshakes. The application owns this setting,
+    independently of each controller's acquisition deadline.
     """
 
     def __init__(
@@ -982,6 +1004,7 @@ class AdmissionBroker:
         requests_per_second: float | None = None,
         max_cooldown: float | None = None,
         max_pending: int | None = None,
+        handshake_timeout: float | None = None,
     ):
         """Validate policy settings without opening sockets or starting threads."""
         limit = _validated_limit(max_in_flight)
@@ -1003,6 +1026,7 @@ class AdmissionBroker:
         if self.requests_per_second is not None and not math.isfinite(1 / self.requests_per_second):
             raise ValueError("requests_per_second must have a finite admission interval")
         self.max_cooldown = _validated_positive_option(max_cooldown, "max_cooldown")
+        self.handshake_timeout = _validated_positive_option(handshake_timeout, "handshake_timeout")
         self.group = validated_group
         self.host = _validated_loopback_host(host)
         self.port = port
@@ -1025,6 +1049,7 @@ class AdmissionBroker:
                 max_pending=self.max_pending,
             ),
             auth_token=auth_token,
+            handshake_timeout=self.handshake_timeout,
         )
         server.start()
         self._auth_token = auth_token

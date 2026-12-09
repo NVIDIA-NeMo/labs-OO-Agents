@@ -6,6 +6,41 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Snapshot restore's skipped-state report now includes non-restorable static
+  context blocks under `context:<key>`, alongside skipped attributes under their
+  names. Both still warn and allow the remaining state to restore.
+- A provider refusal (`content_filter`, a raw `refusal` finish reason, an
+  OpenAI chat `message.refusal`, or a Responses `refusal` content block) now
+  raises `nooa.errors.ProviderRefusalError`, a `GenerationError` subclass,
+  saying the history has to change before the session can continue, instead
+  of the generic "The model returned an incomplete response." `LLMResponse`
+  keeps the provider's raw stop reason in `provider_finish_reason` and has a
+  `refused` property; `finish_reason` is still `"error"`. A raw `refusal`
+  finish reason used to be read as `"stop"`. A refused reply keeps the
+  refusal text as its content and is not parsed against `output_model`, so
+  `PredictStrategy` raises `ProviderRefusalError` at once instead of retrying
+  the refusal as a validation error.
+- Atom: a picture can be sent to a session with a message. A `nooa.media`
+  object (`Image`, and the other media types) is now a session item: it can be
+  admitted on any channel, is recorded with its type and data, and is loaded
+  back as the same class.
+  - `await session.prompt(text, media=[image])` admits the message on
+    `user_messages` as one item, the tuple `(text, image)`: one record, one
+    receipt and one withdrawal for the whole message. A picture sent without
+    text is the `Image` itself. `session.send_message(...)` does the same and
+    returns the receipt.
+  - The first cell of an Atom agent's turn shows the pictures next to the
+    text. Atom's turn methods use their own input inspection
+    (`nooa_atom.agent.prefill.NotificationPrefill`), which looks only at
+    `notification["user_messages"]`. A turn without pictures gets the same
+    first cell as before, and core NOOA is not changed. A session that hosts
+    another agent class gets the tuple and shows its pictures itself.
+  - Over ACP, nooa-atom advertises `promptCapabilities.image` and sends a
+    prompt's text and image blocks as one such tuple. A prompt may be a
+    picture alone. A steer stays text only.
+  - Previews, transcripts and updates show a medium as `[image image/png]`
+    after the message's text, never its data. A medium over 20 MB is refused before anything is admitted.
+  - A model that takes no images gets NOOA's note in place of the picture.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default
@@ -112,6 +147,23 @@ to follow semantic versioning.
   `adopt_host_trust`; nothing is written to the user's settings. A grant whose
   name the workspace already configures is refused, and granted servers never
   fall back to a cached OAuth token on a 401.
+- A shell call (`ShellTools.run`, `BashSession.run`/`run_stream`) cancelled
+  while its command runs, for example by a cell timeout, no longer breaks the
+  shell. Before, every later command returned empty output, and the first one
+  waited behind the abandoned command until its own timeout. Now the next call
+  stops that command as a timeout does, unless it has finished, drops its
+  output, and runs in the same bash: the directory, variables, functions and
+  earlier background jobs are kept, also with `keep_background_on_close`.
+  While such a command is pending, `BashSession.snapshot_cwd_env()` returns
+  `None` at once.
+- A background job that writes output without pause no longer stalls every
+  later `BashSession` command: the read of a command's remaining output stops
+  after 0.5 s per stream.
+- A `BashSession` call cancelled while it reads a finished command's last
+  output still records the background jobs that command started, so a later
+  command's timeout no longer kills them.
+- `BashSession`'s `[BASH_DEATH]` log and its shell-death telemetry give the
+  last command's length instead of its text, which may carry credentials.
 - nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
   `render_output`'s line (`[... N bytes omitted; full output not kept] Read
   the file for the rest.`) instead of `[... truncated ...]`; the line is not
@@ -377,6 +429,24 @@ to follow semantic versioning.
   `filesystem=True` (the default) Landlock denies the worker that read, but with
   `filesystem=False` a cell can still read the parent's variables there.
   The default (`None`) keeps the current behaviour, inheriting everything.
+- Security: restoring a stored snapshot can no longer run arbitrary code.
+  Before, an envelope such as `{"__type__": "dataclass", "__class__":
+  "subprocess.Popen", ...}` called the named class (or function) if the
+  snapshot's own `type_allowlist` listed it, so a session store shipped in a
+  cloned repository (`<workspace>/.nooa/sessions`) ran a command when the
+  session was loaded. Now each envelope builds only its own kind (`pydantic`:
+  a `BaseModel` subclass, `dataclass`: a dataclass, `dict_class`: an
+  `@snapshotable` class), and an `@snapshotable` envelope cannot set dunder
+  attributes. Restoring never imports a module: a class is looked up only in
+  modules already in `sys.modules`, because any import (even a submodule of a
+  loaded package, through a namespace package such as `opentelemetry` or a
+  `pkgutil.extend_path` package) could run a file from the current directory.
+  The stored allowlist can only narrow this. A
+  refused attribute or static context block is skipped with a warning, as for
+  any attribute that fails to restore. Compatibility: an attribute or context
+  block whose class lives in a package the process has not imported at restore
+  time (for example a model from a library a cell imported in the earlier
+  process) is now dropped; import the package before restoring to keep it.
 - An inline image in a format models do not accept (anything but PNG, JPEG,
   GIF or WebP, for example SVG from `show(Image.from_file("chart.svg"))`) is now
   replaced by a note before each request, instead of being sent. Every MIME
