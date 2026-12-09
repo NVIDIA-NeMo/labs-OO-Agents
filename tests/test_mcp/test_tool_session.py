@@ -2365,6 +2365,10 @@ async def test_a_refresh_its_loop_abandoned_is_taken_over_not_reported_as_failed
             return
         loop = asyncio.new_event_loop()
         loop.run_until_complete(call())
+        for abandoned in asyncio.all_tasks(loop):
+            # The refresh this loop leaves pending on purpose: no "Task was destroyed but it is
+            # pending!" at the test's end (the review's shutdown warning).
+            abandoned._log_destroy_pending = False
         loop.close()  # without cancelling the refresh
 
     other = asyncio.get_running_loop().run_in_executor(None, other_loop)
