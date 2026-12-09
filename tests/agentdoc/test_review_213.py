@@ -98,3 +98,15 @@ def test_doc_runs_inside_type_hint_scope(monkeypatch):
     monkeypatch.setattr(pformat_module, "normalize_subjects", spy)
     doc(Public)
     assert seen == [True]
+
+
+def test_compiled_callable_renders_as_function_in_shared_pipeline():
+    """#621's compiled-callable entry survives the shared single/multi pipeline."""
+    import math
+
+    single = doc(math.hypot)
+    multi = doc(math.hypot, Public)
+    for result in (single, multi):
+        assert result.splitlines()[0] == "def hypot(...):"
+        assert "builtin_function_or_method" not in result
+    assert "class Public:" in multi

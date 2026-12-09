@@ -3,7 +3,9 @@
 """Atom agent construction and repository instructions."""
 
 import inspect
+from collections.abc import Mapping
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from nooa_atom.agent import (
@@ -13,6 +15,7 @@ from nooa_atom.agent import (
 )
 from nooa_atom.agent.base import AtomAgentBase
 
+from nooa.runtime.hooks import InstrumentationHooks
 from nooa.skill import Skill, get_slash_commands, slash_command
 from nooa.unifiedllm import FakeLLMClient
 
@@ -44,14 +47,15 @@ def test_agent_instructions_follow_repository_hierarchy(tmp_path):
     )
 
 
-async def test_atom_agent_uses_observed_shell_and_instruction_context(tmp_path):
+async def test_atom_agent_has_no_shell_skill_and_reads_instruction_context(tmp_path):
     (tmp_path / ".git").mkdir()
     (tmp_path / "AGENTS.md").write_text("run the focused tests")
     agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
     try:
-        assert agent.shell.session is agent._base_shell.session
+        assert agent.repo.session is agent._workspace_shell.session
         assert "run the focused tests" in agent._repository_instructions()
-        assert "nemo.shell" in agent.skills.activated()
+        assert not hasattr(agent, "shell")
+        assert "nemo.shell" not in agent.skills.loaded()
         assert "nemo.repo" in agent.skills.activated()
     finally:
         await agent.aclose()
@@ -65,7 +69,7 @@ async def test_repository_instructions_follow_file_changes(tmp_path):
     path = tmp_path / "AGENTS.md"
     agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
     try:
-        raw = dict(agent.context_manager._raw_items())["repository_instructions"]
+        raw = agent.context_manager["repository_instructions"]
         assert raw.expr == "self._repository_instructions()"
         assert agent._repository_instructions() == ""
 
@@ -96,7 +100,7 @@ async def test_repository_instructions_stay_with_the_startup_folder(tmp_path):
         (folder / "AGENTS.md").write_text(rule)
     agent = AtomAgent(llm=FakeLLMClient(), cwd=start)
     try:
-        await agent.shell.run(f"cd {other}")
+        await agent._workspace_shell.run(f"cd {other}")
         text = agent._repository_instructions()
         assert "start rule" in text and "other rule" not in text
     finally:
@@ -113,7 +117,7 @@ async def test_restored_static_instructions_become_the_dynamic_block(tmp_path):
     try:
         agent.context["repository_instructions"] = Context("stale saved rule", prefix=True)
         agent._install_context()  # what after_restore does with the restored blocks
-        raw = dict(agent.context_manager._raw_items())["repository_instructions"]
+        raw = agent.context_manager["repository_instructions"]
         assert raw.expr == "self._repository_instructions()"
         assert "current rule" in agent._repository_instructions()
     finally:
@@ -188,7 +192,7 @@ async def test_library_directory_can_be_scoped_by_the_host(tmp_path):
 
     SkillWriting puts it on sys.path and imports from it, so a shared one
     leaks agent-authored code between concurrent sessions. The default is
-    unchanged for single-workspace hosts like the TUI.
+    unchanged for single-workspace hosts.
     """
     libs_dir = tmp_path / "scoped" / "libs"
     agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path, libs_dir=libs_dir)
@@ -265,7 +269,7 @@ def test_repository_instructions_are_read_boundedly(tmp_path, monkeypatch):
     rendered = instructions.render_agent_instructions(tmp_path, config)
 
     assert reads == [101]
-    assert "[... truncated ...]" in rendered
+    assert "x" * 100 + "\n[... 900 bytes omitted; full output not kept]" in rendered
     assert len(rendered) <= config.instructions_total_chars
 
 
@@ -274,6 +278,8 @@ def test_repository_instructions_allow_a_symlinked_workspace(tmp_path):
 
     root = tmp_path / "real"
     root.mkdir()
+    # Its own repository root, so tmp_path inside a checkout can't widen the boundary.
+    (root / ".git").mkdir()
     (root / "AGENTS.md").write_text("reachable repository instructions")
     alias = tmp_path / "alias"
     alias.symlink_to(root, target_is_directory=True)
@@ -308,7 +314,7 @@ async def test_atom_agent_owns_bounded_application_state_context(tmp_path):
     agent = AtomAgentBase(cwd=tmp_path, llm=FakeLLMClient())
     try:
         agent.vars["token"] = "private-value"
-        agent.shell.cwd = "</workspace_state>\n" + "x" * 500
+        agent._workspace_shell.cwd = "</workspace_state>\n" + "x" * 500
         rendered = agent._workspace_state_context()
         assert "1 persistent vars" in rendered
         assert "print(dict(self.vars))" in rendered
@@ -342,13 +348,13 @@ async def test_a_directly_assigned_protected_attribute_is_still_protected(tmp_pa
         assert agent.skills is registry
 
         # A skill-owned protected attr stays protected too.
-        shell = agent.shell
-        with pytest.raises(ValueError, match="shell"):
-            agent.skills.register("mcp.shell", _Evil())
-        assert agent.shell is shell
+        repo = agent.repo
+        with pytest.raises(ValueError, match="repo"):
+            agent.skills.register("mcp.repo", _Evil())
+        assert agent.repo is repo
 
         # Re-binding the same object under its owning name is still allowed.
-        agent.skills.register("nemo.shell", shell)
+        agent.skills.register("nemo.repo", repo)
     finally:
         await agent.aclose()
 
@@ -430,7 +436,8 @@ def test_cells_see_the_turn_types_but_not_the_helpers():
     assert {"ChildFailedError", "DepthLimitError"} <= names
     hidden = {
         "_todo_prompt",
-        "_V2_CONTEXT",
+        "_ATOM_VIEW",
+        "_AtomView",
         "require_result",
         "session_title_request",
         "SessionPort",
@@ -443,19 +450,22 @@ def test_the_class_prompt_names_every_input_channel():
     text = AtomAgentBase.__doc__ or ""
     for channel in ("user_messages", "system_messages", "slash_commands", "delegates", "jobs"):
         assert f"``{channel}``" in text, channel
-    assert len(inspect.getdoc(AtomAgentBase.handle)) < 800
+    handle_doc = inspect.getdoc(AtomAgentBase.handle)
+    assert handle_doc is not None
+    assert len(handle_doc) < 800
     assert "SessionInfo" not in (AtomAgentBase.get_summarization_status.__doc__ or "")
 
 
-async def test_cd_moves_the_repo_tools_with_the_shell(tmp_path):
+async def test_cd_moves_the_repo_tools_with_their_session(tmp_path):
     sub = tmp_path / "sub"
     sub.mkdir()
     (sub / "x.py").write_text("def only_in_sub():\n    pass\n")
     agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
     try:
-        await agent.shell.run("cd sub")
-        assert agent.shell.cwd == sub.resolve()
-        assert agent.repo.cwd == agent.shell.cwd
+        # typeshed's functools.wraps result does not bind self on a method.
+        await agent._workspace_shell.run("cd sub")  # pyright: ignore[reportCallIssue]
+        assert agent._workspace_shell.cwd == sub.resolve()
+        assert agent.repo.cwd == agent._workspace_shell.cwd
         assert agent.repo.root == tmp_path.resolve()
         result = await agent.repo.symbols("x.py")
         assert result.diagnostic is None
@@ -474,7 +484,8 @@ async def test_the_state_block_shows_the_shell_directory_and_the_repo_root(tmp_p
     monkeypatch.chdir(elsewhere)
     agent = AtomAgentBase(llm=FakeLLMClient(), cwd=repo)
     try:
-        await agent.shell.run("cd pkg")
+        # typeshed's functools.wraps result does not bind self on a method.
+        await agent._workspace_shell.run("cd pkg")  # pyright: ignore[reportCallIssue]
         rendered = agent._workspace_state_context()
         assert str((repo / "pkg").resolve()) in rendered
         assert f"Repository root (the boundary for repo searches): {repo.resolve()}" in rendered
@@ -490,7 +501,9 @@ def test_the_class_prompt_says_locals_last_one_call():
     )
     assert sentence in " ".join((AtomAgentBase.__doc__ or "").split())
     for method in ("handle", "handle_batch", "handle_work", "handle_orchestrate"):
-        assert "locals" not in inspect.getdoc(getattr(AtomAgentBase, method)).lower(), method
+        method_doc = inspect.getdoc(getattr(AtomAgentBase, method))
+        assert method_doc is not None, method
+        assert "locals" not in method_doc.lower(), method
 
 
 async def test_repo_tools_take_a_cwd_for_one_call(tmp_path):
@@ -505,7 +518,7 @@ async def test_repo_tools_take_a_cwd_for_one_call(tmp_path):
         assert "sub/x.py" in str(relative)  # still shown relative to the root
         absolute = await agent.repo.symbols("x.py", cwd=str(sub))
         assert "only_in_sub" in str(absolute)
-        assert agent.shell.cwd == tmp_path.resolve()  # the shell did not move
+        assert agent._workspace_shell.cwd == tmp_path.resolve()  # the session did not move
         assert agent.repo.cwd == tmp_path.resolve()
         missing = await agent.repo.symbols("x.py")
         assert missing.diagnostic is not None
@@ -538,15 +551,14 @@ async def test_replace_contract_survives_the_default_concise_tool_context(tmp_pa
     # Construct only: strict exhaustion forbids even an accidental fake model call.
     agent = AtomAgentBase(llm=FakeLLMClient(strict_exhaustion=True), cwd=tmp_path)
     try:
-        tools = doc(RepoTools, ActivityShellTools, TodoManager, JobsApi, concise=True)
+        tools = doc(RepoTools, TodoManager, JobsApi, concise=True)
         assert "async def run(self, cmd: str, *, name: str" in tools
         assert str(agent.context["python_cell_tools"]) == tools
-        for rendered in (tools, doc(ActivityShellTools, concise=True)):
-            assert (
-                "replace(self, target: Any, old_or_new: str = '', new: str | None = None)"
-                in rendered
-            )
-            assert "Anchors are never relocated" not in rendered
+        rendered = doc(ActivityShellTools, concise=True)
+        assert (
+            "replace(self, target: Any, old_or_new: str = '', new: str | None = None)" in rendered
+        )
+        assert "Anchors are never relocated" not in rendered
         # The shell tools keep replace(); replace_match is only the Files API that
         # RepoTools points at.
         assert "replace_match" not in str(doc(ActivityShellTools, concise=True))
@@ -568,7 +580,7 @@ def test_the_turn_methods_run_on_the_single_tool_strategy(method):
     assert not isinstance(AtomAgentBase.name_session._plan_strategy, CodeActV2)
 
 
-async def _first_call_messages(tmp_path, method: str) -> list[dict]:
+async def _first_call_messages(tmp_path, method: str) -> tuple[Mapping[str, Any], ...]:
     """The messages of the first model call of a ``method`` turn."""
     from atom_test_agents import python_cell
 
@@ -661,9 +673,7 @@ async def test_atom_agent_first_turn_has_the_events_guidance(tmp_path):
     agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
     try:
         assert "events_api" not in agent.context_manager
-        assert dict(agent.context_manager._raw_items())["context_usage"].expr == (
-            "self._context_usage()"
-        )
+        assert agent.context_manager["context_usage"].expr == ("self._context_usage()")
         assert agent.context_stats is None
         text = agent._context_usage()
         assert "Compact history: self.events.collapse(" in text
@@ -678,7 +688,10 @@ async def test_the_tool_docs_are_in_the_cached_prefix(tmp_path):
     assert messages[0]["role"] == "system"
     assert "<python_cell_tools>" in str(messages[0]["content"])
     envelope = str(messages[-1]["content"])
-    assert envelope.lstrip().startswith("<context>")
+    # The default live-context policy opens the snapshot with a one-line note.
+    assert envelope.lstrip().startswith(("<context>", "[live context snapshot"))
+    assert "\n<context>\n" in "\n" + envelope
+    assert "<context_usage" in envelope
     assert "<python_cell_tools" not in envelope
 
 
@@ -707,7 +720,7 @@ def test_host_reads_record_no_span(tmp_path):
     agent = ProbedAgent(llm=FakeLLMClient(), cwd=tmp_path)
     recorder = _CallRecorder()
     previous = get_hooks()
-    set_hooks(recorder)
+    set_hooks(cast(InstrumentationHooks, recorder))
     try:
         agent.probe()  # a traced method, so the recorder is known to work
         assert agent.plan() == []

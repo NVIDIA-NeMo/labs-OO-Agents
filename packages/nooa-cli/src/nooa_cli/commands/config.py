@@ -46,7 +46,7 @@ def _count_aliases(path: Path) -> int | None:
     try:
         import yaml
 
-        data = yaml.safe_load(path.read_text())
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except Exception:
         return None
     if not isinstance(data, dict):
@@ -166,13 +166,13 @@ def _summarize_settings(path: Path) -> str:
     try:
         import yaml
 
-        data = yaml.safe_load(path.read_text())
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except Exception:
         return "(unreadable)"
     if not isinstance(data, dict) or not data:
         return "(empty)"
     parts = []
-    for section in ("tui", "agent"):
+    for section in ("atom", "coding", "agent"):
         sect = data.get(section)
         if isinstance(sect, dict):
             parts.append(f"{section}: {len(sect)} keys")
@@ -184,7 +184,7 @@ def _summarize_secrets(path: Path) -> str:
     try:
         import yaml
 
-        data = yaml.safe_load(path.read_text())
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except Exception:
         return "(unreadable)"
     if not isinstance(data, dict):

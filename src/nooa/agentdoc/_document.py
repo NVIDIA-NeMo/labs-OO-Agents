@@ -25,7 +25,12 @@ from nooa.agentdoc._introspection import (
     _is_structured_instance,
 )
 from nooa.agentdoc._metadata import is_expand_false
-from nooa.agentdoc._structured import extract_callable_info, extract_module_info, extract_type_info
+from nooa.agentdoc._structured import (
+    extract_callable_info,
+    extract_module_info,
+    extract_type_info,
+    is_compiled_callable,
+)
 from nooa.agentdoc._visibility import is_hidden_field
 from nooa.agentdoc.protocols import SupportsInstanceValues
 from nooa.agentdoc.registry import get_module_info_extractor, get_type_info_extractor
@@ -100,6 +105,10 @@ def normalize_subject(obj: Any) -> DocumentSubject:
         return DocumentSubject(obj, extract_type_info(obj), represented_type=obj)
     if inspect.isfunction(obj) or inspect.ismethod(obj):
         return DocumentSubject(obj, extract_callable_info(obj))
+    if is_compiled_callable(obj):
+        # C-extension / Boost.Python callable: no document info here, so the
+        # single-object formatter renders it as a function entry (with its note).
+        return DocumentSubject(obj)
     if inspect.ismodule(obj):
         extractor = get_module_info_extractor(obj)
         info = extractor(obj) if extractor else extract_module_info(obj)

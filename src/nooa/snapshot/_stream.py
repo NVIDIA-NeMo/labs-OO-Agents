@@ -14,12 +14,13 @@ overflow file only once its output is cut, and bounds it.
 from __future__ import annotations
 
 import collections
+import functools
 import logging
 import os
 import re
 import threading
 import weakref
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Literal
 
 from nooa.overflow import OverflowDir, OverflowWriter
@@ -126,6 +127,14 @@ class TextStream:
         self._file: OverflowWriter | None = None  # the open overflow file, if any
         self._path: str | None = None  # its path, for ``Text.full``
         self._file_failed = False
+        # Warnings wait in ``_deferred_warnings``, not logged, while this is
+        # set: SharedTextStream sets it and logs them after releasing its lock
+        # (a logging handler that writes back into the stream would deadlock on
+        # it). It covers every warning this stream's file can make while that
+        # lock is held: the write error (``_to_file``) and the ones the
+        # overflow folder makes itself, which gets ``_warn_later`` as ``warn``.
+        self._defer_warnings = False
+        self._deferred_warnings: list[Callable[[], None]] = []
         self._kept = 0  # bytes written to the file
         self._produced = 0  # bytes produced
         # A chars stream, until its file opens: the (start, end) of each write holding a
@@ -143,7 +152,11 @@ class TextStream:
         would have given.
         """
         folder, self._folder = self._folder, None
-        writer = folder.open(max_bytes=self._file_bytes) if folder is not None else None
+        writer = (
+            folder.open(max_bytes=self._file_bytes, warn=self._warn_later)
+            if folder is not None
+            else None
+        )
         if writer is None:
             self._file_failed = True
             return
@@ -167,14 +180,15 @@ class TextStream:
         self._file_failed = True
         file, self._file = self._file, None
         if file is not None:
-            file.finish(delete=True)
+            file.finish(delete=True, warn=self._warn_later)
 
     def _to_file(self, data: bytes) -> None:
         """Write what fits of ``data`` to the overflow file.
 
         The file keeps a prefix of the output, at most ``max_bytes``; a chars
-        stream's prefix ends on a code point boundary. A write error is
-        logged and ends the file (``_fail``); it never raises.
+        stream's prefix ends on a code point boundary. A write error is warned
+        (deferred to the caller under ``_defer_warnings``) and ends the file
+        (``_fail``); it never raises.
         """
         writer = self._file
         if writer is None:
@@ -191,9 +205,21 @@ class TextStream:
             self._file_max = self._kept + len(part)
         try:
             self._kept += writer.write(part)
-        except OSError:
-            _log.warning("could not write the overflow file; keeping memory only", exc_info=True)
+        except OSError as error:
             self._fail()
+            self._warn_later(functools.partial(_warn_file_error, error))
+
+    def _warn_later(self, log: Callable[[], None]) -> None:
+        """Log ``log()`` now, or hold it for the caller while ``_defer_warnings`` is set."""
+        if self._defer_warnings:
+            self._deferred_warnings.append(log)
+        else:
+            log()
+
+    def _take_warnings(self) -> list[Callable[[], None]]:
+        """The warnings held for the caller, and forget them (``SharedTextStream`` logs them unlocked)."""
+        held, self._deferred_warnings = self._deferred_warnings, []
+        return held
 
     # --- writing ----------------------------------------------------------
 
@@ -284,18 +310,29 @@ class TextStream:
             return self._closed
         return self._text()
 
-    def close(self) -> Text:
+    def close(self, *, delete: bool = False) -> Text:
         """Finish the stream and return the final ``Text``; later calls return the same one.
 
         Closes the overflow file and deletes it when the ``Text`` is complete.
-        After ``close()``, ``write`` raises ``ValueError``; ``snapshot()``
-        still works.
+        ``delete`` (keyword-only, default ``False``): delete the file even when
+        the ``Text`` is cut, for a stream whose path no reader will be given;
+        the ``Text`` then says the full output was not kept (``full`` is
+        ``None``). After ``close()``, ``write`` raises ``ValueError``;
+        ``snapshot()`` still works.
         """
         if self._closed is not None:
             return self._closed
         text = self._text()
         writer, self._file = self._file, None
-        if writer is not None and not writer.finish(delete=text.complete) and not text.complete:
+        closed = (
+            True
+            if writer is None
+            else writer.finish(delete=text.complete or delete, warn=self._warn_later)
+        )
+        if delete and writer is not None:
+            self._path = None  # deleted: the Text names no file
+            text = self._text()
+        elif not closed and not text.complete:
             self._file_failed = True  # the file did not close cleanly (logged, deleted)
             text = self._text()
         self._closed = text
@@ -424,6 +461,8 @@ class SharedTextStream:
         self._stream = TextStream(
             unit=unit, head=head, tail=tail, overflow=overflow, overflow_bytes=overflow_bytes
         )
+        # The file's warnings are logged by write()/close() after the lock is released.
+        self._stream._defer_warnings = True
         self._lock = threading.Lock()
         self._dropped = 0
         _shared_streams.add(self)
@@ -450,14 +489,26 @@ class SharedTextStream:
 
     def write(self, data: str | bytes | bytearray | memoryview) -> int:
         """Append ``data`` (as ``TextStream.write``) and return ``len(data)``; dropped after ``close()``, counted."""
+        deferred: list[Callable[[], None]] = []
         with self._lock:
             if self._stream._closed is None:
-                self._stream.write(data)
-                return len(data)
-            # Closed: the output is final, drop the write but count it.
-            size = _units(data, self._stream.unit)
-            first = self._dropped == 0 and size > 0
-            self._dropped += size
+                try:
+                    self._stream.write(data)
+                finally:
+                    deferred = self._stream._take_warnings()
+                written = True
+            else:
+                # Closed: the output is final, drop the write but count it.
+                written = False
+                size = _units(data, self._stream.unit)
+                first = self._dropped == 0 and size > 0
+                self._dropped += size
+        # Logged with the lock released: a logging handler that writes to this
+        # stream re-enters write(), which would wait on the lock forever.
+        for log in deferred:
+            log()
+        if written:
+            return len(data)
         if first:
             _log.warning(
                 "%d %s written after the stream closed were dropped "
@@ -492,10 +543,16 @@ class SharedTextStream:
         with self._lock:
             return self._stream.snapshot()
 
-    def close(self) -> Text:
-        """Finish the stream and return the final ``Text`` (``TextStream.close``); repeatable."""
+    def close(self, *, delete: bool = False) -> Text:
+        """Finish the stream and return the final ``Text`` (``TextStream.close``, ``delete`` too); repeatable."""
         with self._lock:
-            return self._stream.close()
+            text = self._stream.close(delete=delete)
+            deferred = self._stream._take_warnings()
+        # Logged with the lock released: a logging handler that writes to this
+        # stream re-enters write(), which would wait on the lock forever.
+        for log in deferred:
+            log()
+        return text
 
     def __enter__(self) -> SharedTextStream:
         """Return the stream itself, for ``with SharedTextStream(...) as stream:``."""
@@ -504,6 +561,11 @@ class SharedTextStream:
     def __exit__(self, *exc: object) -> None:
         """``close()`` the stream on leaving the ``with`` block."""
         self.close()
+
+
+def _warn_file_error(error: OSError) -> None:
+    """Log that the overflow file could not be written (``TextStream._to_file``)."""
+    _log.warning("could not write the overflow file; keeping memory only", exc_info=error)
 
 
 def _units(data: object, unit: Literal["chars", "bytes"]) -> int:

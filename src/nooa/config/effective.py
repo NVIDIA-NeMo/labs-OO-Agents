@@ -42,6 +42,13 @@ _current_configs_var: contextvars.ContextVar[Mapping[type[BaseModel], BaseModel]
     contextvars.ContextVar("current_configs", default=None)
 )
 
+# The agent whose generated-method call set the two variables above: their
+# values are that agent's, so another agent read inside the call (a child built
+# or used in a cell) skips them. None outside a call.
+_current_config_owner_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "current_config_owner", default=None
+)
+
 # One defaults instance per config model (built on first use).
 _defaults: dict[type[BaseModel], BaseModel] = {TruncationConfig: DEFAULT_TRUNCATION_CONFIG}
 
@@ -72,10 +79,104 @@ def _merge[ConfigT: BaseModel](base: ConfigT, override: ConfigT) -> ConfigT:
     for name in override.model_fields_set:
         value = getattr(override, name)
         base_value = getattr(base, name)
-        if isinstance(value, BaseModel) and isinstance(base_value, BaseModel):
+        # Merge field by field only when both hold the same model type: a
+        # union-typed field may hold another model, which then replaces the
+        # base's value whole (its fields need not exist on the base's model).
+        if isinstance(value, BaseModel) and type(value) is type(base_value):
             value = _merge(base_value, value)
         updates[name] = value
-    return base.model_copy(update=updates)
+    merged = base.model_copy(update=updates)
+    # model_copy() skips validation, so check the merged values against the
+    # model's own validators (cross-field rules included): an invalid merge
+    # raises here. The validated copy is only a check; the result stays the
+    # model_copy() one, which keeps the explicit-field metadata
+    # (model_fields_set) that merge_config() relies on.
+    # by_name=True: _validation_input() keys the values by field name, which
+    # this makes an accepted key whatever alias the field declares.
+    type(base).model_validate(_validation_input(merged), by_name=True)
+    return merged
+
+
+def _validation_input(model: BaseModel) -> dict[str, Any]:
+    """``model``'s values keyed by field name, to re-validate with ``by_name``.
+
+    ``model_dump()`` is not valid validation input: it keys every field by its
+    *name* (or its serialization alias) and writes computed fields, which are
+    output only, so a model that forbids extras rejects it -- and a field read
+    through an ``AliasPath`` has no flat key at all. Field names are used
+    instead, and the validating call passes ``by_name=True``, which makes the
+    name an accepted key whatever alias the field declares (a plain alias,
+    ``AliasChoices`` or an ``AliasPath``, whose value lives at a nested key).
+
+    Every value is isolated first (:func:`_isolated`), so re-validating runs
+    this model's own validators -- the cross-field rules -- and cannot write to
+    the config it reads. One memo covers every field, so a value two fields
+    share is copied once and stays one object in the input. A validator that
+    reads both fields sees the same object it would see in the merge.
+    """
+    memo: dict[int, Any] = {}
+    return {name: _isolated(getattr(model, name), memo) for name in type(model).model_fields}
+
+
+def _isolated(value: Any, memo: dict[int, Any] | None = None) -> Any:
+    """``value``, copied far enough that re-validating it cannot write back.
+
+    Pydantic re-runs a nested model's validators on the very instance it is
+    handed, not on a copy of it, and such a validator may write to what the
+    model holds (append to a list, say). That instance is shared with the base
+    config -- ``model_copy()`` copies the top level only -- so the check would
+    otherwise change a config it only meant to read.
+
+    A model is copied field by field with this same policy rather than deep
+    copied whole: a deep copy takes the callables the model holds with it, and
+    copying a bound callable copies the object it is bound to -- an agent
+    holding a lock, say -- which cannot be copied at all. The plain containers
+    that can hold a model are rebuilt, so the models inside them are reached;
+    anything else is passed through, and pydantic re-validates nothing outside
+    models.
+
+    ``memo`` maps the identity of every value already copied to its copy, so a
+    value reached twice is copied once and a container that holds itself (which
+    an ``Any`` field accepts) terminates. A tuple is memoized too, and only
+    after its items are copied: an immutable container cannot hold a
+    back-reference to itself, but one can reach it through a container this
+    walk fills in place (a list, say), and the copy that inner call memoized is
+    the one the back-reference names -- so that is the copy to return, and the
+    cycle closes on one object.
+    """
+    if callable(value) and not isinstance(value, BaseModel):
+        return value
+    if memo is None:
+        memo = {}
+    elif id(value) in memo:
+        return memo[id(value)]
+    if isinstance(value, BaseModel):
+        clone = value.model_copy(deep=False)
+        memo[id(value)] = clone
+        for name, field_value in value.__dict__.items():
+            clone.__dict__[name] = _isolated(field_value, memo)
+        extra = value.__pydantic_extra__
+        if extra:
+            clone.__pydantic_extra__ = {name: _isolated(item, memo) for name, item in extra.items()}
+        return clone
+    if type(value) is list:
+        items: list[Any] = []
+        memo[id(value)] = items
+        items.extend(_isolated(item, memo) for item in value)
+        return items
+    if type(value) is dict:
+        entries: dict[Any, Any] = {}
+        memo[id(value)] = entries
+        for key, item in value.items():
+            entries[key] = _isolated(item, memo)
+        return entries
+    if type(value) in (tuple, set, frozenset):
+        isolated = type(value)(_isolated(item, memo) for item in value)
+        # Copying the items above may have reached this value again, through a
+        # container that was filled in place: that call memoized its own copy of
+        # it, and the back-reference names that one. setdefault keeps it.
+        return memo.setdefault(id(value), isolated)
+    return value
 
 
 def default_config[ConfigT: BaseModel](config_type: type[ConfigT]) -> ConfigT:
@@ -128,6 +229,9 @@ def effective[ConfigT: BaseModel](config_type: type[ConfigT], agent: Any = None)
     1. The method level: inside a generated method's call (and the code,
        tools and nested calls it runs), the agent's config merged with that
        method's ``@strategy(truncation=...)`` / ``@strategy(configs=[...])``.
+       Only for that call's own agent: an ``agent`` passed here that is not
+       the one whose method is running (a child built in a cell) skips this
+       level and gets its own config.
     2. The agent level, of ``agent`` or, when ``agent`` is ``None``, of the
        agent whose method is running: ``MyAgent(...)`` merged over ``class
        MyAgent(Agent, ...)`` merged over the defaults (``truncation=`` for
@@ -143,23 +247,28 @@ def effective[ConfigT: BaseModel](config_type: type[ConfigT], agent: Any = None)
     ``asyncio.to_thread`` already does.
     """
     truncation = config_type is TruncationConfig
-    if truncation:
-        override = _current_truncation_config_var.get()
-        if override is not None:
-            return override  # type: ignore[return-value]
-    else:
-        overrides = _current_configs_var.get()
+    from nooa.runtime.context_vars import _parent_agent_var
+    from nooa.util._context import _current_agent_var
+
+    # The agent whose method is running: any agent method call sets
+    # _parent_agent_var (nooa.runtime.method_wrapper); the implemented-method
+    # path of the runtime also sets _current_agent_var.
+    owner = _current_config_owner_var.get()
+    running = _current_agent_var.get() or _parent_agent_var.get()
+    if agent is None:
+        agent = running if running is not None else owner
+    # The method level belongs to the agent whose call set it: another agent (a
+    # child built, read or running a method inside that call) gets its own
+    # config, not the caller's. A level set with no owner (not by the runtime)
+    # applies to every agent.
+    if owner is None or agent is owner:
+        truncation_override = _current_truncation_config_var.get() if truncation else None
+        if truncation_override is not None:
+            return truncation_override  # type: ignore[return-value]
+        overrides = None if truncation else _current_configs_var.get()
         if overrides is not None:
             found = overrides.get(config_type)
             return found if found is not None else default_config(config_type)  # type: ignore[return-value]
-    if agent is None:
-        from nooa.runtime.context_vars import _parent_agent_var
-        from nooa.util._context import _current_agent_var
-
-        # The agent whose method is running: any agent method call sets
-        # _parent_agent_var (nooa.runtime.method_wrapper); the implemented-method
-        # path of the runtime also sets _current_agent_var.
-        agent = _current_agent_var.get() or _parent_agent_var.get()
     if agent is not None:
         if truncation:
             config = getattr(agent, "_truncation", None)

@@ -9,7 +9,8 @@ import pytest
 from litellm.types.utils import Choices, Message, ModelResponse
 
 from nooa import Agent, Context
-from nooa.context_blocks.events import ToolCallEvent, ToolResult
+from nooa.context_blocks import DynamicLiveContext, RenderConfig
+from nooa.context_blocks.events import EventBase, ToolCallEvent, ToolResult
 from nooa.llm_types import LLMResponse
 from nooa.runtime.actor import _current_llm_var, _current_method_var
 from nooa.storage.sqlite import SQLiteStorageManager
@@ -75,7 +76,9 @@ async def test_collapse_keeps_only_complete_active_native_turns(
             """Continue after the earlier work."""
             ...
 
-    agent = TestAgent()
+    # These checks read the live context of every request: the ``dynamic`` policy
+    # (the default appends a snapshot every few turns).
+    agent = TestAgent(render_config=RenderConfig(live_context=DynamicLiveContext()))
     agent.context["live"] = Context(expr="'trailing live state'")
     storage = (
         SQLiteStorageManager(tmp_path / "collapsed.db") if backend == "sqlite_resume" else None
@@ -100,9 +103,9 @@ async def test_collapse_keeps_only_complete_active_native_turns(
     prepare = agent.runtime._prepare_context
 
     async def observe_context(*args, **kwargs):
-        blocks = await prepare(*args, **kwargs)
-        rendered_events.update((b.event.id, b.event) for b in blocks if b.event is not None)
-        return blocks
+        items = await prepare(*args, **kwargs)
+        rendered_events.update((item.id, item) for item in items if isinstance(item, EventBase))
+        return items
 
     monkeypatch.setattr(agent.runtime, "_prepare_context", observe_context)
     dispatch = client.acall
@@ -152,4 +155,4 @@ async def test_collapse_keeps_only_complete_active_native_turns(
     assert "trailing live state" in encoded
     assert "nooa_turn" not in encoded
     assert "nooa_cache_boundary" not in encoded
-    assert ("incomplete visible execution batch" in caplog.text) is (collapse == "result_only")
+    assert ("incomplete execution batch" in caplog.text) is (collapse == "result_only")

@@ -25,11 +25,13 @@ from pydantic import ValidationError as PydanticValidationError
 
 from nooa.agentdoc import pformat
 from nooa.agentdoc.visibility import is_hidden_field
-from nooa.context_blocks import DynamicContext, ResultStatus, ToolCallEvent, ToolResult
+from nooa.config import TruncationConfig, effective
+from nooa.context_blocks import ResultStatus, ToolCallEvent, ToolResult
 from nooa.decorators import strategy
-from nooa.errors import GenerationError
+from nooa.errors import GenerationError, ProviderRefusalError
 from nooa.events import AfterTurn, BeforeTurn, Error, Task
 from nooa.runtime.harness_metrics import get_harness_metrics
+from nooa.snapshot import cut, render_output
 from nooa.strategies.base import (
     GenerationStrategy,
     RuntimeServices,
@@ -86,13 +88,11 @@ class PredictStrategy(GenerationStrategy):
         """Strategy name."""
         return "PREDICT"
 
-    def get_block_overrides(self) -> dict[str, str | DynamicContext | None]:
-        return {
-            "strategy_prompt": DynamicContext("strategy.strategy_instructions(runtime)"),
-            # One structured response, no REPL: the events guidance tells the
-            # model to run print(doc(self.events)), which it cannot do here.
-            "events_api": None,
-        }
+    @property
+    def default_context_view(self):
+        from nooa.default_context_view import PredictView
+
+        return PredictView()
 
     @strategy(TemplateStrategy())
     async def strategy_instructions(self, runtime: RuntimeServices) -> str:
@@ -281,6 +281,14 @@ class PredictStrategy(GenerationStrategy):
             try:
                 # Step 1: Call LLM (this doesn't parse, so it won't throw parse errors)
                 llm_response, _event_id = await self._call_llm_raw(runtime, response_model)
+                if getattr(llm_response, "refused", False) is True:
+                    # Retrying the same prompt is refused again, so fail now
+                    # instead of feeding the refusal back as a parse error.
+                    reason = llm_response.provider_finish_reason
+                    raise ProviderRefusalError(
+                        f"The model provider refused this request (finish reason {reason!r}).",
+                        provider_finish_reason=reason,
+                    )
 
                 # Step 2: Extract raw content BEFORE any parsing (for error reporting)
                 raw_response_content = self._extract_raw_from_llm_response(llm_response)
@@ -384,9 +392,7 @@ class PredictStrategy(GenerationStrategy):
             f"Structured output generation failed after {self.config.max_retries} attempts"
         )
 
-    # placeholder_chars=None: the parameters reach the prompt whole;
-    # max_param_chars (_assert_param_sizes) is the one limit, and it fails loudly.
-    @strategy(TemplateStrategy(placeholder_chars=None))
+    @strategy(TemplateStrategy())
     async def _build_task_message(
         self, runtime: RuntimeServices, original_call: "CurrentCall"
     ) -> str:
@@ -918,7 +924,7 @@ class PredictStrategy(GenerationStrategy):
         """
         if isinstance(error, json.JSONDecodeError):
             # JSON parsing errors - provide clear feedback about JSON format
-            return await self.error_json_parsing(runtime, error=str(error))
+            return await self.error_json_parsing(runtime, error=_bounded_error_text(str(error)))
 
         if isinstance(error, PydanticValidationError):
             # Pydantic validation errors
@@ -929,7 +935,8 @@ class PredictStrategy(GenerationStrategy):
                 error_type = err["type"]
                 error_details.append(f"  - Field `{location}`: {msg} (type: {error_type})")
 
-            error_list = "\n".join(error_details)
+            # One line per error; a large output can fail on many items.
+            error_list = _bounded_error_text("\n".join(error_details))
 
             # Use @strategy method for Pydantic error message
             return await self.error_pydantic_validation(runtime, error_list=error_list)
@@ -938,5 +945,18 @@ class PredictStrategy(GenerationStrategy):
             # Basic type validation errors (dict, list, etc.)
             # Use @strategy method for type error message
             return await self.error_type_validation(
-                runtime, return_type=str(return_type), error=str(error)
+                runtime, return_type=str(return_type), error=_bounded_error_text(str(error))
             )
+
+
+def _bounded_error_text(text: str) -> str:
+    """``text`` cut to ``effective(TruncationConfig).event_format.max_string`` (head and tail).
+
+    The error templates insert their values whole (``TemplateStrategy`` cuts
+    nothing), and the text goes into an ``Error`` event, so it takes the event
+    field limit.
+    """
+    limit = effective(TruncationConfig).event_format.max_string
+    if limit is None:
+        return text
+    return render_output(cut(text, head=limit - limit // 2, tail=limit // 2))

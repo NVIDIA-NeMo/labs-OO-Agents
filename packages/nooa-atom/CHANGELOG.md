@@ -7,6 +7,63 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `nooa-atom`: `run_task` keeps its result when a job's outcome is delivered
+  after the root returned `Done`. The queued `JobEvent` used to start a late
+  turn, and `TaskRun.events` then held the turn loop's live-payload events
+  (`TurnBegan`, `TurnSettled`, `ChannelItemConsumed`,
+  `ChannelItemsDiscarded`), which do not serialize, so a host dumping the
+  events with `model_dump(mode="json")` failed and lost the `Done`. `run_task`
+  now starts no turn once the root is done and leaves those events out of
+  `TaskRun.events`.
+- `nooa-atom`: with `NEMO_RELAY_PLUGIN_CONFIG_PATH` naming a NeMo Relay
+  `plugins.toml`, each turn of an ACP session is one Relay trace
+  (`invoke_agent atom` over `chat` and `execute_tool` spans, a delegated
+  child's turns inside the caller's) with `session_id`, `agent_kind` and
+  `NEMO_RELAY_SESSION_METADATA` on every event (and a delegated child's own id
+  as `subagent_session_id`); see the README.
+  Unset, nothing changes.
+- `nooa-atom`: text files are now read and written as UTF-8 regardless of the
+  locale: the workspace settings file, `self.repo` search and file reads, and
+  the Shell's state files. Before, they used the locale default encoding.
+- Workspace trust (#231). In a folder you have not trusted, Atom loads no
+  skills from it (nothing from `.nooa/skills`, the workspace's
+  `.agents`/`.cursor`/`.claude` skill directories or the skill directories of
+  its own settings: no code skills, text skills or Markdown slash commands),
+  ignores the `active_skills` of its own settings and its
+  `.nooa/llm_config.yaml`, and does not load a stored session whose agent is
+  a `file.py:Class` in the folder (also through a symlink). The agent sees
+  nothing about it. The user gets one ACP message at session start (headless:
+  a logging warning); ACP clients that show forms are asked at the first
+  prompt of a root session (not in the home folder); `/trust` trusts the
+  folder and loads its skills without a restart. `write_settings_updates` now
+  locks and replaces the file atomically. **Existing users must trust their
+  folders once.**
+- `nooa-atom`: `nooa atom` now ends a `session/prompt` with `end_turn` by
+  default when its turn ends `Waiting`, instead of keeping it open until a
+  later turn ends. The turns the awaited work starts stream as ordinary
+  `session/update` notifications. This suits ACP clients such as T3 Code
+  that show an open prompt as running and send the next message as a steer.
+  Opt out with `--keep-prompt-open-on-waiting` (or
+  `NOOA_ATOM_KEEP_PROMPT_OPEN_ON_WAITING=1`).
+  `AtomACPAgent(end_turn_on_waiting=True)` is the server default;
+  `Session.waiting_ends_outcome` (still `False` on a bare Session) is the
+  Session side.
+
+- `nooa-atom`: compatibility with the removed native TUI is deleted. Atom no
+  longer reads the `tui:` settings section (`tui.additional_skills_dirs`,
+  `tui.mcp_servers`, the behaviour settings; move them to `atom:`), the
+  `.nooa/config.toml` `[tui].libs_dirs` key, or the old TUI's session
+  claims (`<id>.active/owner-*.json`). `canonical_setting_path` no longer
+  maps `tui.*` to `atom.*`. Sessions the old TUI wrote are no longer listed
+  or resumable (`TUISessionStart`/`TUISessionRename` events and the
+  `TUIAgent`/`ExperimentalTUIAgent` agent specs). The `coding` → `atom`
+  copy (`copy_coding_settings`) stays for nooa-acp settings.
+- `nooa-atom`: reflection. The `nemo.reflection` skill posts a housekeeping
+  message on a root session's `system_messages` queue when one is due (20
+  turns or 60 minutes since the last, or the context half full; at least 5
+  turns apart), reporting the context fill, Python variables, open todos and
+  `self.v`. `/reflection [on|off|config [BLOCK on|off]]`; settings in
+  `atom.reflection`. On for ACP hosts, off elsewhere.
 - `nooa-atom`: AtomAgent drops the core `<events_api>` guidance block (added on
   main for agents that expose `self.events`). `self.events` stays exposed, and
   Atom's `context_usage` block already names `self.events.collapse(...)` and

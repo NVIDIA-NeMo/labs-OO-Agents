@@ -28,9 +28,10 @@ stay in memory, and the whole stream also goes to an overflow file
 (whole up to 1 MiB, else ``HEAD``, one ``[... N bytes omitted; ...]`` line
 that names the file, ``TAIL``) and the file path when the text was cut (short
 output keeps no file). With the agent's ``TruncationConfig.overflow_files``
-off (``ShellOwner(overflow_files=False)``) no file is written: a cut stream
-keeps its head and tail, its line says ``full output not kept``, and the
-path is None.
+off (``effective(TruncationConfig, agent)`` at the capture, so a method-level
+``@strategy(truncation=...)`` counts; ``ShellOwner(overflow_files=False)``
+without an agent) no file is written: a cut stream keeps its head and tail,
+its line says ``full output not kept``, and the path is None.
 
 Retention of those files: an ``OverflowDir`` keeps at most 20 files (the
 newest) and deletes the oldest closed files when it needs room, so a path in
@@ -59,6 +60,7 @@ import asyncio
 import contextlib
 import contextvars
 import itertools
+import logging
 import math
 import os
 import shlex
@@ -72,6 +74,7 @@ from typing import Annotated, Any, Literal
 
 from nooa import hidden
 from nooa.agentdoc import spec
+from nooa.config import TruncationConfig, effective
 from nooa.overflow import OverflowDir
 from nooa.runtime.cell_deadline import deadline_cancel
 from nooa.snapshot import Text, TextStream, cut, render_output, render_python
@@ -84,6 +87,8 @@ from nooa_atom.agent.work_manager import (
     job_dir,
 )
 from nooa_atom.agent.work_progress import _ShellProgress
+from nooa_atom.agent.work_subagent import hand_over, still_running_note
+from nooa_atom.limits import AtomLimits
 
 __all__ = ["CommandResult", "Shell", "ShellOwner", "default_cwd", "shell_owner"]
 
@@ -127,6 +132,8 @@ case "$(trap -p USR1)" in *__nooa_stop=1*) trap - USR1; __nooa_t=0 ;; '') __nooa
 printf '%s %s %s\\n' "$__nooa_rc" "-$__nooa_f$__nooa_p" "$__nooa_t" >STATUSFILE
 eval "unset __nooa_rc __nooa_f __nooa_was __nooa_stop __nooa_p __nooa_t __nooa_e __nooa_ud __nooa_xd; (exit $__nooa_rc)"
 """
+# An awaited command that took longer counts as a long await (harness metrics).
+_LONG_AWAIT_SECONDS = 60.0
 # Seconds to wait for output still in the pipes.
 _DRAIN_SECONDS = 0.5
 # How a command ends when its Shell is closed (``aclose``) before or while it runs.
@@ -135,7 +142,8 @@ _CLOSED_BEFORE = "the shell was closed before this command started; it did not r
 
 def _deadline_note(command: str) -> str:
     """The cell deadline's note for the Shell command the cell was awaiting."""
-    shown = render_python(cut(command, head=80, tail=0))  # whole: its repr
+    head = effective(AtomLimits).deadline_command_chars
+    shown = render_python(cut(command, head=head, tail=0))  # whole: its repr
     return (
         f"It stopped the Shell command {shown}; the Shell is still usable. A command's own "
         "timeout= returns exit 124 instead. For long commands, use "
@@ -185,6 +193,10 @@ class _Capture:
             overflow_bytes=max(limit, 0),
         )
         self.progress: Any = None  # a managed job's preview stream (work_progress)
+        # A result was built from a complete snapshot of a stream still being
+        # written: it names no file, so a file the stream opens later is
+        # deleted on close (else it would hold a slot in the shared folder).
+        self.unnamed = False
 
     def feed(self, chunk: bytes) -> None:
         with contextlib.suppress(ValueError):  # closed: late output has no reader
@@ -200,12 +212,20 @@ class _Capture:
                 self.progress.feed(b"", final=True)
 
     def text(self, *, final: bool) -> Text:
-        """The stream so far (``final``: closed, its file kept only if cut)."""
-        return self.stream.close() if final else self.stream.snapshot()
+        """The stream so far (``final``: closed, its file kept only if cut).
+
+        A complete non-final snapshot marks the capture ``unnamed``: its
+        eventual ``close()`` deletes any file, since no result names it.
+        """
+        if final:
+            return self.stream.close()
+        text = self.stream.snapshot()
+        self.unnamed = text.complete
+        return text
 
     def close(self) -> None:
         with contextlib.suppress(Exception):
-            self.stream.close()
+            self.stream.close(delete=self.unnamed)
 
 
 def _summary(text: Text) -> tuple[str, str | None]:
@@ -217,9 +237,27 @@ _OVERFLOW_FILES = 20
 """How many overflow files one folder keeps (the newest)."""
 
 
-def _new_overflow_dir(per_file: int) -> OverflowDir:
-    """A private ``OverflowDir`` of ``_OVERFLOW_FILES`` files, each up to ``per_file`` bytes (the per-capture cap)."""
-    return OverflowDir(max_files=_OVERFLOW_FILES, file_bytes=max(per_file, 0))
+logger = logging.getLogger(__name__)
+_overflow_dir_failed = False  # whether a folder could not be made yet (logged once)
+
+
+def _new_overflow_dir(per_file: int) -> OverflowDir | None:
+    """A private ``OverflowDir`` of ``_OVERFLOW_FILES`` files, each up to ``per_file`` bytes (the per-capture cap).
+
+    ``None`` when the folder cannot be made (temp directory missing, read-only
+    or full): the captures then keep memory only, as with ``overflow_files``
+    off, and their cut lines say the full output was not kept. Logged once.
+    """
+    global _overflow_dir_failed
+    try:
+        return OverflowDir(max_files=_OVERFLOW_FILES, file_bytes=max(per_file, 0))
+    except OSError as error:
+        if not _overflow_dir_failed:
+            _overflow_dir_failed = True
+            logger.warning(
+                "cannot create an overflow folder, keeping output in memory only: %s", error
+            )
+        return None
 
 
 def _captures(folder: OverflowDir | None, limit: int) -> tuple[_Capture, _Capture]:
@@ -238,7 +276,7 @@ def _result(
 def _start_time(pid: int) -> str | None:
     """A process's start time (Linux), so a reused pid is never mistaken for it."""
     try:
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19].decode("ascii")
     except (OSError, IndexError):
         return None
 
@@ -252,8 +290,11 @@ def _descendants(pid: int) -> dict[int, str]:
         if not entry.name.isdecimal():
             continue
         try:
-            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-            children.setdefault(int(fields[1]), []).append((int(entry.name), fields[19]))
+            # Bytes: a process name (comm) may hold bytes that are not UTF-8.
+            fields = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
+            children.setdefault(int(fields[1]), []).append(
+                (int(entry.name), fields[19].decode("ascii"))
+            )
         except (OSError, IndexError, ValueError):
             continue
     found: dict[int, str] = {}
@@ -340,6 +381,18 @@ def _busy_message(blocker: str) -> str:
     )
 
 
+async def _handed(body: asyncio.Future[CommandResult]) -> CommandResult:
+    """A command handed over at the cell deadline, as a job: its result, or stopped when cancelled."""
+    describe("$ shell command: handed over at the cell deadline")
+    try:
+        return await asyncio.shield(body)
+    except asyncio.CancelledError:
+        body.cancel()
+        with contextlib.suppress(BaseException):
+            await body
+        raise
+
+
 def _check_timeout(value: Any) -> float:
     """``value`` as a command deadline: a non-bool int or float, finite and positive."""
     if isinstance(value, bool) or not isinstance(value, int | float):
@@ -359,12 +412,29 @@ class ShellOwner:
 
     __nosnapshot__ = True
 
-    def __init__(self, *, overflow_files: bool = True) -> None:
+    def __init__(self, *, overflow_files: bool = True, agent: Any = None) -> None:
         self._shells: weakref.WeakSet[Shell] = weakref.WeakSet()
         self._closed = False
-        # The agent's ``TruncationConfig.overflow_files``: False writes no file at all.
-        self.overflow_files = overflow_files
+        # Whether files are written at all (False: none). With ``agent`` it is
+        # decided at each capture from ``effective(TruncationConfig, agent)``,
+        # so a method-level ``@strategy(truncation=...)`` applies; held weakly
+        # (the agent owns this owner). Without one, ``overflow_files`` as given.
+        self._overflow_files = overflow_files
+        self._agent = weakref.ref(agent) if agent is not None else None
         self._overflow: OverflowDir | None = None  # the agent's output files (``overflow_dir``)
+
+    @property
+    def overflow_files(self) -> bool:
+        """Whether output may go to files now: the ``TruncationConfig.overflow_files`` in force.
+
+        For an owner of an agent, ``nooa.config.effective(TruncationConfig,
+        agent)`` read at the call (a running method's override first, then
+        the agent's own); else the ``overflow_files`` it was made with.
+        """
+        agent = self._agent() if self._agent is not None else None
+        if agent is None:
+            return self._overflow_files
+        return effective(TruncationConfig, agent).overflow_files
 
     def overflow_dir(self) -> OverflowDir | None:
         """The agent's one ``OverflowDir`` (20 files, up to 64 MiB each); None once closed.
@@ -473,6 +543,9 @@ class Shell:
         self._confirmed_cwd: str | None = None
         self._busy: str | None = None  # the command running now
         self._busy_job: str | None = None  # the job it runs in (None: a direct run)
+        self._busy_task: asyncio.Task | None = None  # the task running it
+        # Runs handed over at the cell deadline while still queued: their job names.
+        self._handed_jobs: dict[asyncio.Future, str] = {}
         self._queued = 0  # commands waiting for their turn behind it
         self._lost = False  # restarted since the last command: state was lost
         # The user's shell options (of "euxvp", p: pipefail) and whether a user
@@ -516,6 +589,44 @@ class Shell:
         """
         timeout = _check_timeout(timeout)
         describe(f"$ {command}")
+        if current_name() is not None:  # in a job: no cell deadline to outlive
+            return await self._run(command, stdin, timeout)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        body = asyncio.ensure_future(self._run(command, stdin, timeout))
+        try:
+            await asyncio.wait({body})  # a cancel leaves it running: the deadline may hand it over
+        except asyncio.CancelledError:
+            if body.done() or deadline_cancel() is None or not self._hand_over(body, command):
+                body.cancel()  # it stops the command; its CancelledError ends this await
+                with contextlib.suppress(Exception):
+                    await body
+            raise
+        result = body.result()
+        if loop.time() - started > _LONG_AWAIT_SECONDS:
+            atom_metrics().shell_long_await()
+        return result
+
+    def _hand_over(self, body: asyncio.Future[CommandResult], command: str) -> bool:
+        """At the cell deadline: ``body`` runs on as a job (the Shell stays busy); False if not."""
+        job = hand_over("sh", lambda: _handed(body))
+        if job is None:
+            return False
+        if job._task is not None:  # cancelled before it ran: stop the command all the same
+            job._task.add_done_callback(lambda _: body.cancel())
+        if self._busy_task is body:
+            self._busy_job = job.name  # a later inline run is refused, naming the job
+        else:  # still queued: it takes the name when it gets the lock
+            self._handed_jobs[body] = job.name
+            body.add_done_callback(lambda done: self._handed_jobs.pop(done, None))
+        atom_metrics().shell_detached()
+        deadline = deadline_cancel()
+        if deadline is not None:
+            deadline.note(still_running_note(job.name, _blocker(command, None)))
+        return True
+
+    async def _run(self, command: str, stdin: str | None, timeout: float) -> CommandResult:
+        """Run ``command`` under the Shell's lock (queued FIFO behind a running one)."""
         await self._closed()
         generation = self._generation
         note = ""
@@ -544,13 +655,15 @@ class Shell:
             if self._generation != generation:
                 raise RuntimeError(_CLOSED_BEFORE)
             # Busy from first use on: a cell's run behind a job starting bash fails too.
-            self._busy, self._busy_job = command, current_name()
+            task = asyncio.current_task()
+            self._busy, self._busy_task = command, task
+            self._busy_job = current_name() or self._handed_jobs.pop(task, None)
             try:
                 if self._session is None:
                     await self._start(generation)
                 result = await self._send_locked(command, stdin, timeout, generation)
             finally:
-                self._busy = self._busy_job = None
+                self._busy = self._busy_job = self._busy_task = None
                 session = self._session
                 if session is not None:
                     self._confirmed_cwd = str(session.cwd)  # bash reports it after each command
@@ -712,6 +825,8 @@ class Shell:
             return None
         if owner is not None and (shared := owner.overflow_dir()) is not None:
             return shared
+        if owner is None and not effective(TruncationConfig).overflow_files:
+            return None  # no owner: the TruncationConfig in force decides
         if self._overflow is None:
             self._overflow = _new_overflow_dir(self._max_output)
         return self._overflow
@@ -900,7 +1015,7 @@ class Shell:
     def _read_status(self, statusfile: Path) -> None:
         """Take the options and USR1-trap state the epilogue reported (none: bash ended first)."""
         try:
-            _rc, flags, usr1 = statusfile.read_text().split()
+            _rc, flags, usr1 = statusfile.read_text(encoding="utf-8").split()
         except (OSError, ValueError):
             return
         self._options = "".join(f for f in "euxvp" if f in flags)
@@ -942,7 +1057,7 @@ class Shell:
             self._note = ""
         self._lost = False
         try:
-            ran_in = int(pidfile.read_text().strip())
+            ran_in = int(pidfile.read_text(encoding="utf-8").strip())
         except (OSError, ValueError):
             ran_in = None
         if ran_in is not None and self._bash is None:
@@ -1047,7 +1162,7 @@ class Shell:
         """The pid of the bash running the current command, checked against pid reuse."""
         pidfile = self._pidfile
         try:
-            pid = int(pidfile.read_text().strip()) if pidfile is not None else None
+            pid = int(pidfile.read_text(encoding="utf-8").strip()) if pidfile is not None else None
         except (OSError, ValueError):
             pid = None
         if pid is not None and self._bash is not None and pid == self._bash[0]:

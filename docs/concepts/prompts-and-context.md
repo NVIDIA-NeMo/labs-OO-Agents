@@ -108,12 +108,12 @@ method's `@strategy(...)`.
 `nooa.config.merge_config(base, override)` is the field merge all levels use.
 
 | Field | Default | Bounds |
-| Field | Default | Bounds |
 |---|---|---|
 | `max_context_tokens` | `None` | whole-context token budget |
 | `response_reserve_tokens` | 4,096 | planning reserve when no reply cap is known |
 | `overflow_files` | `True` | whether cut output may go to a file |
 | `placeholder_chars` | 50,000 | one docstring `{expr}` placeholder (method docstrings, Task prompts, the system prompt) |
+| `trace_code_preview_chars` | 10,000 | each string of a `code_execution` trace span's input preview (the executed code) |
 | `capture.max_stdout` / `max_stderr` / `max_error` | 50,000 / 2,000 / 10,000 | one `execute_python` cell's streams and error |
 | `capture.tail` | `None` (half) | tail share of the three cell streams above |
 | `capture.max_shell_output` | 30,000 | each stream of a shell command result (`ShellTools`, `BashSession`; the nooa-atom terminal card shows the same, the nooa-cli card half) |
@@ -123,14 +123,7 @@ method's `@strategy(...)`.
 | `context_block_format` | unlimited | non-string `self.context[...]` values |
 | `state_format` | 500 / 50 / 4 | the agent's `state` block. The prompt shows its expression, so it is fixed when the agent is built: the class and instance levels apply, a method level does not |
 
-Package limits:
-
-| Model | Field | Default | Bounds |
-|---|---|---|---|
-| `nooa_atom.limits.AtomLimits` | `max_job_tail` | 20,000 | the end of each stream on a background job's done update |
-| `nooa_atom.limits.AtomLimits` | `instructions_file_chars` | 100,000 | one repository instruction file (`AGENTS.md`) |
-| `nooa_atom.limits.AtomLimits` | `instructions_total_chars` | 200,000 | the whole `repository_instructions` block |
-| `nooa_cli.coding.limits.CodingLimits` | `instructions_file_chars` / `instructions_total_chars` | 100,000 / 200,000 | the same for the nooa-cli coding agent |
+Package limits are documented in each package's README: [nooa-atom](../../packages/nooa-atom/README.md#configurable-limits-atomlimits) (`AtomLimits`) and [nooa-cli](../../packages/nooa-cli/README.md#configurable-limits-codinglimits) (`CodingLimits`).
 
 `max_event_tokens` and `min_preserved_events` are accepted but not enforced.
 Per-field `Annotated[T, spec(...)]` limits on an event or parameter type
@@ -157,6 +150,72 @@ block consumes prompt space on every turn. It is not a general object store.
 Fixed versus expression-backed content and prefix versus suffix placement are
 independent choices. A bare `agent.context["key"] = value` is fixed content in
 the volatile suffix.
+
+### How the live context reaches the model
+
+The volatile suffix is the *live context*. By default it is **recorded into
+the history at least every 5 turns**: when it builds a request that is due, the
+default context view records a `LiveContextSnapshot` event (a one-line note saying it is
+periodic and may be stale, then the `<context>` envelope) and the request
+carries it like any other event. Being history, it stays in every later request
+unchanged, so requests are append-only, provider prompt caching covers the whole
+history, and training can consume the transcript as is. Before this default the
+live context was regenerated as a trailing `<context>` message on every
+request; that behaviour is still available.
+
+The default context views (`CodeActView`, `PredictView`, ...) apply one of three
+policy classes, each carrying only the parameters it reads (`kind` tells them
+apart in settings files and JSON). A view's own option,
+`CodeActView(live_context=...)`, wins; otherwise the agent's
+`RenderConfig(live_context=...)` applies:
+
+| policy | what the model sees | when to use it |
+|---|---|---|
+| `AppendedLiveContext(every_n_turns=5)` — `kind: append` (default) | static prefix · history, in which a `LiveContextSnapshot` event is recorded before a due request · boundary | normal operation; append-only transcripts |
+| `DynamicLiveContext()` — `kind: dynamic` | static prefix · history · boundary · fresh `<context>` on every request | the previous behaviour |
+| `NoLiveContext()` — `kind: off` | static prefix · history · boundary | measuring what the live blocks contribute |
+
+A snapshot is due when the visible history holds no snapshot event (the first
+request, or after every earlier one was archived) or when `every_n_turns` or
+more responses follow the last one; a due snapshot is skipped only when no live
+block changed since the last one, so blocks that change every turn (a context
+usage counter, say) make most due snapshots record. Events recorded while a
+call is pending land after the snapshot, as the model saw them; a retry after a
+context-window error reuses the snapshot already recorded; archiving the oldest
+events can only delay the next snapshot, and archiving the latest snapshot
+brings it forward. A session recorded under `dynamic`, or switched to `append`
+mid-session, simply gets a fresh snapshot on its next request. Smaller
+`every_n_turns` values trade prompt size for freshness (`1` snapshots before
+every call). Agents without a static block keep their fixed text in the system
+message; expression-backed blocks still follow the policy.
+
+```python
+from nooa.context_blocks import DynamicLiveContext, RenderConfig
+
+# Restore the previous behaviour: regenerate the live context on every request.
+agent = MyAgent(render_config=RenderConfig(live_context=DynamicLiveContext()))
+```
+
+A policy is written as an object, its dict form (`{"kind": "append", "every_n_turns": 3}`) or a bare kind
+name (`"dynamic"`, `"off"`; YAML's bare `off` too), and a `RenderConfig` itself
+may be given as a mapping wherever an agent takes one:
+
+- any agent: `MyAgent(render_config={"live_context": "off"})`;
+- Atom, in `settings.yaml` (a session's `SessionOptions.render_config`
+  overrides it; `AtomHarness` forwards its `render_config` keyword):
+
+  ```yaml
+  atom:
+    render_config:
+      live_context:
+        kind: "off"
+  ```
+
+- NeMo Gym: `init_kwargs.render_config.live_context.kind=off`, or a dict for
+  `append`.
+- Atom can change it from a session, for the running agent and future ones:
+  `self.workspace_settings.set_live_context("append", every_n_turns=3)`, or
+  `/live-context append 3` in the TUI/ACP (`/live-context` alone shows it).
 
 ## Events are history, not configuration
 

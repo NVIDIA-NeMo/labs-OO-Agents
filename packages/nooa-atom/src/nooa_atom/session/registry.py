@@ -58,7 +58,7 @@ from nooa_atom.session.store import (
     SessionNotFoundError,
     SessionStore,
 )
-from nooa_atom.session.tracing import trace_in_tree, trace_under_caller
+from nooa_atom.session.tracing import trace_in_relay, trace_in_tree, trace_under_caller
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +95,7 @@ LLMFactory = Callable[[str | None, Path], Any]
 
 _REQUEUED_CHANNELS = ("user_messages", "delegates")
 # Rows the store counts, with TurnEnded, as a session's replies (``info.reply_count``).
-_REPLY_EVENT_TYPES = frozenset(("AgentMessage", "TUIAgentMessage"))
+_REPLY_EVENT_TYPES = frozenset(("AgentMessage",))
 
 
 class ChildActiveElsewhereError(SessionAlreadyActiveError):
@@ -229,6 +229,7 @@ class SessionRegistry:
             session = await self._build(options, handle)
             if parent is not None:
                 trace_under_caller(session)
+                trace_in_relay(session)
                 await self._inherit_tools(session, parent)
             if prepare is not None:
                 await prepare(session)
@@ -336,12 +337,32 @@ class SessionRegistry:
         damaged) does not stop the load: a warning is logged, a
         ``SnapshotRestoreFailed`` note goes in the transcript, and the
         session goes on with a newly built agent, since the failed restore
-        may have changed part of the first one.
+        may have changed part of the first one. A restore that skipped a
+        static context block also gets a ``SnapshotRestoreFailed`` note that
+        names the skipped blocks, so a partial resume is never silent.
         """
         try:
             # A restore runs the agent's after_restore() (AgentSnapshot.restore),
             # before the session is wired below.
-            restored = handle.storage.restore_latest_snapshot(agent)
+            snapshot_id = handle.storage.get_latest_snapshot_id()
+            restored = snapshot_id is not None
+            if restored:
+                skipped = handle.storage.restore_snapshot(snapshot_id, agent) or {}
+                lost = {k: v for k, v in skipped.items() if k.startswith("context:")}
+                if lost:
+                    logger.warning(
+                        "Session %s: restored snapshot %s without %s",
+                        handle.id,
+                        snapshot_id,
+                        ", ".join(lost),
+                    )
+                    handle.events.add(
+                        SnapshotRestoreFailed(
+                            error=f"restored snapshot {snapshot_id}, but skipped "
+                            + "; ".join(f"{k} ({v})" for k, v in lost.items()),
+                            partial=True,
+                        )
+                    )
         except Exception as exc:
             logger.warning(
                 "Session %s: could not restore its latest saved state", handle.id, exc_info=True
@@ -953,6 +974,7 @@ class SessionRegistry:
 
         async def trace(child: Session) -> None:
             trace_under_caller(child)
+            trace_in_relay(child)
 
         return await self.load(
             child_id,
@@ -1071,6 +1093,12 @@ class SessionRegistry:
         return root_id
 
     def _stored_options(self, info: SessionInfo, overrides: dict[str, Any]) -> SessionOptions:
+        if "agent_spec" not in overrides:
+            _refuse_untrusted_agent_file(info.agent, info.workspace or ".")
+            # The record lives in the store's folder, which could name another
+            # workspace: check the agent file against that folder too.
+            if self.store.workspace is not None:
+                _refuse_untrusted_agent_file(info.agent, self.store.workspace)
         values: dict[str, Any] = {
             "workspace": info.workspace or ".",
             "agent_spec": info.agent,
@@ -1262,6 +1290,34 @@ class SessionRegistry:
                 await session.close()
             except Exception:
                 logger.exception("Closing session %s failed", session.id)
+
+
+def _refuse_untrusted_agent_file(spec: str | None, workspace: str | Path) -> None:
+    """Refuse a stored ``file.py:Class`` agent spec inside an untrusted workspace.
+
+    The spec comes from the session record, which lives in the workspace by
+    default, so the workspace could name its own code. A spec the host
+    passes (the CLI ``--agent`` flag) is an override and is not checked.
+    """
+    from nooa.workspace_trust import is_inside, is_trusted
+    from nooa_atom.session.loader import AgentSpecError, canonical_agent_spec, is_file_spec
+
+    if not spec:
+        return
+    module_name = canonical_agent_spec(spec).rpartition(":")[0]
+    if not module_name or not is_file_spec(module_name):
+        return
+    root = Path(workspace).expanduser().resolve()
+    file_path = Path(module_name).expanduser()
+    if not file_path.is_absolute():
+        file_path = root / file_path
+    # Where the spec names it, or where a symlink there points.
+    if is_inside(file_path, root) and not is_trusted(root):
+        raise AgentSpecError(
+            f"This session's agent {str(file_path)!r} is code inside {root}, which is not "
+            "trusted. Type /trust in a new session in this folder (or add it to "
+            "trusted_folders in your user settings.yaml), then open this session again."
+        )
 
 
 def _admit_delegate(parent: Session, item: Any, source: str) -> Receipt:

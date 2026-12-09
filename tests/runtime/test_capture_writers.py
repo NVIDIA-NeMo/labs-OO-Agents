@@ -79,8 +79,8 @@ async def test_a_write_while_the_file_opens_still_reaches_the_file(
     entered, resume = threading.Event(), threading.Event()
     real_open = OverflowDir.open
 
-    def gated_open(self, max_bytes=None):
-        writer = real_open(self, max_bytes=max_bytes)
+    def gated_open(self, max_bytes=None, *, warn=None):
+        writer = real_open(self, max_bytes=max_bytes, warn=warn)
         entered.set()
         resume.wait(timeout=5)
         return writer
@@ -109,7 +109,7 @@ async def test_a_write_while_the_file_opens_still_reaches_the_file(
     assert result.success, result.stderr
     match = re.search(r"full output: (.+)]", result.stdout)
     assert match, result.stdout
-    contents = Path(match.group(1)).read_text()
+    contents = Path(match.group(1)).read_text(encoding="utf-8")
     assert len(contents) == 204 and contents.startswith("seed")
     assert sorted(contents[4:]) == sorted("A" * 100 + "B" * 100)
 

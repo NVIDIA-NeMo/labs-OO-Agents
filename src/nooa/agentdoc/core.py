@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal
 from nooa.agentdoc._pformat import _pformat_to_str as _pformat
 from nooa.agentdoc._pformat import render_document
 from nooa.agentdoc._structured import format_type as _format_type_impl
+from nooa.agentdoc._structured import is_compiled_callable
 from nooa.agentdoc.doc_config import DocConfig
 from nooa.agentdoc.format import (
     format_value_summary,
@@ -34,6 +35,8 @@ def _is_documentable_collection(obj: list | tuple) -> bool:
         if isinstance(item, type):
             continue
         if inspect.isfunction(item) or inspect.ismethod(item):
+            continue
+        if is_compiled_callable(item):
             continue
         if inspect.ismodule(item):
             continue

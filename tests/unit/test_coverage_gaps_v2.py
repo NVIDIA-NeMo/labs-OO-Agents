@@ -51,27 +51,6 @@ class TestPopGenerationId:
             _generation_id_stack_var.reset(token)
 
 
-class TestExtractCapturedLocals:
-    """_extract_captured_locals() skips bound methods (line 188)."""
-
-    def test_bound_method_skipped(self):
-        from nooa.runtime.actor import _extract_captured_locals
-
-        class _MyClass:
-            def method(self) -> None:
-                pass
-
-        obj = _MyClass()
-        # A bound method has __self__
-        bound = obj.method
-        assert callable(bound) and hasattr(bound, "__self__")
-
-        exec_globals = {"__repl_captured_locals__": {"bm": bound, "x": 42}}
-        result = _extract_captured_locals(exec_globals)
-        assert "bm" not in result  # bound method skipped
-        assert result["x"] == 42  # regular value kept
-
-
 class TestActorGetCode:
     """RuntimeActor.get_code() returns None for nonexistent methods (line 1193)."""
 
@@ -266,42 +245,6 @@ class TestActorExpandVariables:
         assert "{x!r:.2f}" in result
 
 
-class TestActorIndentCode:
-    """_indent_code() with multi-line strings (lines 2000-2001, 2008) and tokenization error (2014-2016)."""
-
-    def _make_runtime(self):
-        from nooa.agent import Agent
-
-        llm = FakeLLMClient()
-
-        class _A(Agent, llm=llm):
-            async def run(self) -> str:
-                """Run."""
-                ...
-
-        return _A().runtime
-
-    def test_indent_code_with_multiline_string(self):
-        runtime = self._make_runtime()
-        code = 'x = """line1\nline2\nline3"""'
-        indented = runtime._indent_code(code, "    ")
-        # First line gets indented
-        assert indented.split("\n")[0].startswith("    ")
-        # String continuation lines preserved
-        assert "line2" in indented
-        assert "line3" in indented
-
-    def test_indent_code_tokenization_fallback(self):
-        """Lines 2014-2016: tokenization fails → simple indentation."""
-        runtime = self._make_runtime()
-        # Malformed code that triggers tokenize.TokenError
-        bad_code = "x = '''\nunclosed triple"
-        # Should not raise; falls back to simple indentation
-        result = runtime._indent_code(bad_code, "    ")
-        assert isinstance(result, str)
-        assert "    " in result
-
-
 class TestActorGenerate:
     """generate() raises RuntimeError when called without context (lines 380, 392)."""
 
@@ -367,6 +310,7 @@ class TestEventManagerSummaryWithTag:
 
         em = EventManager()
         summary = Summary(
+            source_call_ids=[],
             summary_tag="0..5",
             replaced_range=(0, 5),
             children_tags=["0", "1", "2"],
@@ -411,25 +355,6 @@ class TestEventManagerRegisterEventType:
         em.register_event_type(_EmptyTypeEvent)
         # Instance gets event_type from model_post_init
         assert _EmptyTypeEvent().event_type == "_EmptyTypeEvent"
-
-
-class TestEventManagerSetEventQuery:
-    """set_event_query() stores the query (line 227)."""
-
-    def test_set_event_query_stores_value(self):
-        from nooa.runtime.event_manager import EventManager
-
-        em = EventManager()
-        mock_query = MagicMock()
-        em.set_event_query(mock_query)
-        assert em.get_event_query() is mock_query
-
-    def test_set_event_query_none(self):
-        from nooa.runtime.event_manager import EventManager
-
-        em = EventManager()
-        em.set_event_query(None)
-        assert em.get_event_query() is None
 
 
 class TestEventManagerWildcardHandlerException:
@@ -533,6 +458,7 @@ class TestEventManagerAllOriginals:
 
         # Create inner Summary
         inner_summary = Summary(
+            source_call_ids=[],
             summary_tag="0..1",
             replaced_range=(0, 1),
             children_tags=["0", "1"],
@@ -542,6 +468,7 @@ class TestEventManagerAllOriginals:
 
         # Create outer Summary containing the inner Summary
         outer_summary = Summary(
+            source_call_ids=[],
             summary_tag="0..2",
             replaced_range=(0, 2),
             children_tags=["0..1", "2"],  # one child is itself a Summary
@@ -565,6 +492,7 @@ class TestEventManagerAllOriginals:
         em._backend.store("0", t1)
 
         summary = Summary(
+            source_call_ids=[],
             summary_tag="0..5",
             replaced_range=(0, 5),
             children_tags=["0", "999"],  # 999 doesn't exist
@@ -1074,7 +1002,7 @@ class TestAsyncSafety:
 
 
 # =============================================================================
-# runtime/context_builder.py
+# default_context_view.py
 # =============================================================================
 
 
@@ -1082,20 +1010,18 @@ class TestContextBuilderNoneValue:
     """cm[key] = None suppresses the block (disabled_keys mechanism)."""
 
     async def test_none_value_suppresses_block(self):
-        from nooa.runtime.context_builder import _phase_persistent_blocks
+        from nooa.default_context_view import materialize_manager_blocks
         from nooa.runtime.context_manager import ContextManager
+        from nooa.strategies.current_call import CurrentCall
 
         cm = ContextManager()
         cm["my_key"] = "visible"
         cm["my_key"] = None  # suppress via new unified semantics
 
-        async def _resolve(key: str, value: Any) -> str | None:
-            return str(value) if value is not None else None
-
-        blocks, cache = await _phase_persistent_blocks(
-            blocks=[],
-            context_manager=cm,
-            resolve_fn=_resolve,
+        blocks = await materialize_manager_blocks(
+            cm,
+            object(),
+            CurrentCall(id="1", method_name="run", decorator="plan"),
         )
 
         # Block is suppressed (disabled), not rendered
@@ -1188,7 +1114,6 @@ class TestReflexionNoResult:
         mock_base = AsyncMock()
         mock_base.name = "MOCK"
         mock_base.requires_lock = False
-        mock_base.get_block_overrides.return_value = {}
 
         config = ReflexionConfig(max_iterations=1)
         strategy_inst = ReflexionStrategy(base=mock_base, config=config)
@@ -1386,49 +1311,27 @@ class TestErrorFormattingNoUserFramesSimple:
                 assert "all in framework code" in result
 
 
-class TestContextBuilderResolveNoneContent:
-    """_apply_overrides resolve_fn returns None → content = "None" (line 85)."""
+class TestDefaultContextViewNoneContent:
+    """Resolved expression values remain materialized strings."""
 
     async def test_resolve_fn_none_produces_string_none(self):
-        """Line 85: content = 'None' when resolve_fn returns None for non-None value."""
-        from nooa.runtime.context_builder import _apply_overrides
+        from nooa import Agent, DynamicContext
+        from nooa.default_context_view import apply_block_overrides
+        from nooa.strategies.current_call import CurrentCall
 
-        async def _resolve(key: str, value: Any) -> str | None:
-            # Returns None — content should become "None"
-            return None
+        class Example(Agent, llm=object()):
+            pass
 
-        result = await _apply_overrides(
-            blocks=[],
-            overrides={"my_key": "some_static_value"},
-            resolve_fn=_resolve,
-            static_expr=lambda key: f'context["{key}"]',
+        agent = Example()
+        call = CurrentCall(id="1", method_name="run", decorator="plan", agent=agent)
+        result = await apply_block_overrides(
+            (),
+            {"my_key": DynamicContext("None")},
+            agent=agent,
+            call=call,
         )
-        # content should be "None" since resolve returned None
         assert len(result) == 1
         assert result[0].content == "None"
-
-    async def test_protected_block_static_meta(self):
-        """Protected static block gets expr=f'self.context["{key}"]' meta and user_block=False."""
-        from nooa.runtime.context_builder import _phase_persistent_blocks
-        from nooa.runtime.context_manager import ContextManager
-
-        async def _resolve(key: str, value: Any) -> str | None:
-            return "some content"
-
-        # Create a context manager with a static protected block
-        cm = ContextManager()
-        cm.set_static_protected("my_key", "static value")
-
-        result, _ = await _phase_persistent_blocks(
-            blocks=[],
-            context_manager=cm,
-            resolve_fn=_resolve,
-        )
-        assert len(result) == 1
-        assert result[0].key == "my_key"
-        # Meta should contain a static expr and user_block=False (protected)
-        assert "my_key" in result[0].metadata.expr
-        assert result[0].metadata.user_block is False
 
 
 # =============================================================================
@@ -1864,48 +1767,6 @@ class TestGetTypeHintStrUnparameterized:
 # =============================================================================
 
 
-class TestHelperFunctionManagerNonCallable:
-    """HelperFunctionManager.apply skips non-callable results (line 327)."""
-
-    def test_non_callable_func_is_skipped(self):
-        """Line 327: If compiled func is not callable, skip it."""
-        from nooa.strategies.generated_code import HelperFunctionManager
-
-        class _FakeAgent:
-            pass
-
-        agent = _FakeAgent()
-        manager = HelperFunctionManager()
-
-        # Inject a non-callable into namespace to simulate non-callable result
-        namespace = {"not_a_func": 42}
-
-        # The function 'not_a_func' exists in namespace but is not callable
-        # We can test this by having the code define a method that gets compiled
-        # but the namespace value is overridden to be non-callable
-        code = "def not_a_func(self): pass"
-        namespace["not_a_func"] = 42  # Override compiled result with non-callable
-
-        result = manager.apply(
-            code,
-            agent,
-            {},
-            namespace=namespace,
-        )
-        # 'not_a_func' was in namespace as 42 (not callable), so it should be skipped
-        # But the compile step will overwrite it...
-        # Let's just check no error occurs
-        assert result is not None
-
-    def test_type_error_on_class_input(self):
-        """Guard: passing a class instead of instance raises TypeError."""
-        from nooa.strategies.generated_code import HelperFunctionManager
-
-        manager = HelperFunctionManager()
-        with pytest.raises(TypeError, match="instance"):
-            manager.apply("", type, {}, namespace={})
-
-
 class TestReturnValueValidatorPaths:
     """ReturnValueValidator covers various type checking paths (lines 465-466, 490, 507-510, etc.)."""
 
@@ -2056,23 +1917,6 @@ class TestReturnValueValidatorPaths:
         result = validator._collect_async_method_names(agent)
         assert isinstance(result, set)
 
-    def test_exec_with_source_tracking_wrong_name_returns_none(self):
-        """Line 250: _exec_with_source_tracking returns None when method_name not in namespace."""
-        import ast
-
-        from nooa.strategies.generated_code import _exec_with_source_tracking
-
-        # Decorated function with wrong method_name passed — bare exec creates 'actual_func'
-        # but namespace.get('wrong_name') returns None → line 250
-        code = "@identity_decorator\ndef actual_func(self):\n    pass"
-        tree = ast.parse(code)
-        node = tree.body[0]
-        namespace = {"identity_decorator": lambda f: f}
-        method_code = ast.unparse(node)
-
-        result = _exec_with_source_tracking(node, method_code, namespace, "wrong_name")
-        assert result is None  # Line 250: func is None → return None
-
     def test_validate_generic_elements_dict_wrong_key_type(self):
         """Line 575: dict with wrong key type raises TypeError."""
         from nooa.strategies.generated_code import ReturnValueValidator
@@ -2092,22 +1936,6 @@ class TestReturnValueValidatorPaths:
         v = ReturnValueValidator()
         with pytest.raises(TypeError, match="mismatch"):
             v._validate_basic_type(_BrokenStr(), str, "my_method")
-
-    def test_helper_method_manager_non_callable_decorator_skipped(self):
-        """Line 327: Decorator that returns None makes func non-callable → skipped."""
-        from nooa.strategies.generated_code import HelperFunctionManager
-
-        class _FakeAgent:
-            pass
-
-        agent = _FakeAgent()
-        manager = HelperFunctionManager()
-        namespace = {"none_decorator": lambda f: None}
-
-        # Decorator returns None → func not callable → line 327 continue
-        code = "@none_decorator\ndef helper_method(self):\n    pass"
-        result = manager.apply(code, agent, {}, namespace=namespace)
-        assert "helper_method" not in result.installed  # Not installed (non-callable)
 
 
 # =============================================================================

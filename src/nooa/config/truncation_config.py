@@ -27,7 +27,8 @@ Two layers of bounds:
    - ``state_format`` (``FormatConfig``): the agent's ``state`` context block
      (its field values, every turn).
 3. **Char budgets of other model-visible text** (top level):
-   ``placeholder_chars`` (one docstring ``{expr}``); in ``capture``:
+   ``placeholder_chars`` (one docstring ``{expr}``),
+   ``trace_code_preview_chars`` (code in trace previews); in ``capture``:
    ``max_shell_output`` (shell command results).
 
 Read the config in force with ``nooa.config.effective(TruncationConfig)``, when
@@ -289,6 +290,16 @@ class TruncationConfig(BaseModel):
             )
         ),
     ] = 50_000
+    trace_code_preview_chars: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Most characters of each string in a code_execution trace span's input "
+                "preview (the executed code); the preview records the cut. None: only "
+                "the preview's own size limit applies."
+            )
+        ),
+    ] = 10_000
     capture: CaptureConfig = CaptureConfig()
     media_capture: MediaCaptureConfig = MediaCaptureConfig()
     # Generous: rendered every turn, especially PythonOutput.value (the LLM
@@ -315,6 +326,10 @@ class TruncationConfig(BaseModel):
                 errors.append(f"{name} must be > 0 or None, got {v}")
         if self.placeholder_chars is not None and self.placeholder_chars <= 0:
             errors.append(f"placeholder_chars must be > 0 or None, got {self.placeholder_chars}")
+        if self.trace_code_preview_chars is not None and self.trace_code_preview_chars <= 0:
+            errors.append(
+                f"trace_code_preview_chars must be > 0 or None, got {self.trace_code_preview_chars}"
+            )
         if errors:
             raise ValueError("Invalid TruncationConfig:\n" + "\n".join(f"  - {e}" for e in errors))
         return self

@@ -95,7 +95,7 @@ def test_file_backed_writes_into_the_session_folder(tmp_path, monkeypatch):
         assert _render_capture(stream, capture) == (
             f"0123456789\n[... 80 chars omitted; full output: {path}]\n0123456789"
         )
-        assert Path(path).read_text() == "0123456789" * 10
+        assert Path(path).read_text(encoding="utf-8") == "0123456789" * 10
     assert not Path(path).exists()  # the folder's close deletes it
 
 
@@ -169,7 +169,7 @@ def test_file_backed_without_a_session_folder_uses_the_process_default(
     assert folder is not None and path is not None
     assert Path(path).parent == Path(folder.path) and Path(folder.path).parent == tmp_path
     assert f"full output: {path}]" in _render_capture(stream, config.capture)
-    assert Path(path).read_text() == "y" * 50
+    assert Path(path).read_text(encoding="utf-8") == "y" * 50
     again = _make_capture_stream(10, config)
     again.write("z" * 50)
     assert Path(again.close().full_path).parent == Path(folder.path)  # one folder per process

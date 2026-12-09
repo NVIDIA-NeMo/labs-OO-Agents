@@ -31,7 +31,7 @@ def alive(pid: int) -> bool:
     except ProcessLookupError:
         return False
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except (FileNotFoundError, ProcessLookupError):
         return False  # exited (and was reaped) between the two checks
     return "Z" not in stat.split()[2]
@@ -72,7 +72,7 @@ async def test_long_output_bounded_with_retained_file(manager):
     assert r.stdout_path and r.stdout.startswith("1\n2\n")
     assert cut_marker(r.stdout_path, 1_288_895 - 1_048_576) in r.stdout
     assert len(r.stdout.encode()) < 1_049_000 and r.stdout.endswith("199999\n200000\n")
-    assert Path(r.stdout_path).read_text().count("\n") == 200000
+    assert Path(r.stdout_path).read_text(encoding="utf-8").count("\n") == 200000
     # Kept after the result was consumed and after its job: the Shell owns it.
     await asyncio.sleep(0)
     assert Path(r.stdout_path).exists()
@@ -124,7 +124,7 @@ async def test_direct_run_keeps_long_output_until_aclose(tmp_path):
         assert path and text.startswith("line 00000 ")
         assert cut_marker(path, 1_200_000 - 1_048_576) in text
         assert text.endswith("line 39999 " + "x" * 18 + "\n")
-        assert Path(path).read_text() == out
+        assert Path(path).read_text(encoding="utf-8") == out
     short = await sh.run("echo hi")
     assert (short.stdout, short.stdout_path, short.stderr_path) == ("hi\n", None, None)
     assert sorted(Path(r.stdout_path).parent.iterdir()) == sorted(
@@ -165,7 +165,7 @@ async def test_the_head_cut_is_utf8_safe():
         assert head == "\u6f22" * (262_144 // 3) and tail == "\u6f22" * (786_432 // 3)
         # The trimmed byte of the head counts as omitted: 151,425, not 151,424.
         assert line == f"[... 151,425 bytes omitted; full output: {r.stdout_path}]"
-        assert Path(r.stdout_path).read_text() == "\u6f22" * 400_000
+        assert Path(r.stdout_path).read_text(encoding="utf-8") == "\u6f22" * 400_000
     finally:
         await sh.aclose()
 
@@ -193,7 +193,7 @@ async def test_dropped_unowned_shell_keeps_files_until_exit():
     r = await Shell().run("seq 1 300000")  # the temporary Shell is dropped
     gc.collect()
     path = Path(r.stdout_path)
-    assert path.read_text().count("\n") == 300000
+    assert path.read_text(encoding="utf-8").count("\n") == 300000
     del r
     gc.collect()
     assert path.exists()  # never deleted by garbage collection: kept until exit
@@ -221,7 +221,7 @@ async def test_dropped_owned_shell_keeps_files_until_the_owner_closes():
     path = Path(r.stdout_path)
     del r
     gc.collect()  # neither the Shell nor the result is needed: the owner keeps it
-    assert path.read_text().count("\n") == 300000
+    assert path.read_text(encoding="utf-8").count("\n") == 300000
     await owner.aclose()
     assert not path.exists()
 
@@ -248,10 +248,10 @@ async def test_one_shot_cancel_kills_process_group(manager, tmp_path):
     marker = tmp_path / "pid"
     job = manager.launch(Shell().run(f"sleep 60 & echo $! > {marker}; wait"))
     for _ in range(100):
-        if marker.exists() and marker.read_text().strip():
+        if marker.exists() and marker.read_text(encoding="utf-8").strip():
             break
         await asyncio.sleep(0.05)
-    pid = int(marker.read_text())
+    pid = int(marker.read_text(encoding="utf-8"))
     await job.cancel()
     await until_dead(pid)
 
@@ -275,7 +275,9 @@ async def test_persistent_requests_run_in_order(manager, tmp_path):
     assert all(r.returncode == 0 for r in results)
     r = await sh.send("echo $X; pwd")
     assert r.stdout == "4\n/tmp\n"
-    assert (tmp_path / "order.txt").read_text() == "0\n1\n2\n3\n4\n"  # FIFO despite sleeps
+    assert (tmp_path / "order.txt").read_text(
+        encoding="utf-8"
+    ) == "0\n1\n2\n3\n4\n"  # FIFO despite sleeps
 
 
 async def test_independent_shells(manager, tmp_path):
@@ -441,7 +443,7 @@ async def test_background_process_does_not_hold_the_command_and_ends_with_the_sh
     r = await asyncio.wait_for(shell.run("sleep 30 & echo $! >bg.pid; echo hi", timeout=2), 10)
     assert (r.returncode, r.timed_out, r.stdout) == (0, False, "hi\n")
     assert loop.time() - started < 1.5
-    pid = int((tmp_path / "bg.pid").read_text())
+    pid = int((tmp_path / "bg.pid").read_text(encoding="utf-8"))
     try:
         assert alive(pid)  # run() did not kill it: it lives as long as the shell
         await shell.aclose()  # deterministic: bash and its background processes end
@@ -492,7 +494,7 @@ async def test_concurrent_runs_are_fifo(tmp_path):
         calls = [sh.run(f"sleep 0.0{5 - i}; echo {i} >> order.txt; X={i}") for i in range(5)]
         results = await asyncio.gather(*calls, sh.run("echo $X"))
         assert results[-1].stdout == "4\n"  # queued last, saw the state of the others
-        assert (tmp_path / "order.txt").read_text() == "0\n1\n2\n3\n4\n"
+        assert (tmp_path / "order.txt").read_text(encoding="utf-8") == "0\n1\n2\n3\n4\n"
 
 
 async def test_run_and_send_share_one_bash(manager, tmp_path):
@@ -613,6 +615,49 @@ async def test_coroutine_job_summary_uses_cwd_when_command_starts(manager, tmp_p
 async def test_dropped_shell_ends_its_bash(tmp_path):
     pid = int((await Shell(tmp_path).run("echo $$")).stdout)  # a temporary
     await until_dead(pid)
+
+
+async def test_dropped_shell_ends_its_background_processes(tmp_path):
+    import gc
+
+    gc.collect()  # now, not while the Shell runs: pytest keeps an earlier leak's frames
+    sh = Shell(tmp_path)
+    bg = int((await sh.run("sleep 300 & echo $!")).stdout)
+    try:
+        bash = int((await sh.run("echo $$")).stdout)
+        assert alive(bash) and alive(bg)
+        del sh
+        gc.collect()
+        await until_dead(bash, bg)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(bg, 9)
+
+
+async def test_dropped_shell_under_preserve_scope_keeps_its_services(tmp_path):
+    """The scope holds the dropped Shell's session: its exit ends bash only."""
+    import gc
+
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    bg = None
+    try:
+        async with preserve_background_services():
+            sh = Shell(tmp_path)
+            bg = int((await sh.run("sleep 300 & echo $!")).stdout)
+            bash = int((await sh.run("echo $$")).stdout)
+            del sh
+            gc.collect()
+            await asyncio.sleep(0.3)
+            assert alive(bash) and alive(bg)
+        await until_dead(bash)
+        await asyncio.sleep(0.3)  # a kill of the service would show by now
+        assert alive(bg)
+    finally:
+        if bg is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(bg, 9)
+            await until_dead(bg)
 
 
 async def test_owner_closes_its_shells_and_their_background_processes(manager, tmp_path):
@@ -743,7 +788,9 @@ async def test_user_traps_persist_and_work(tmp_path):
             "trap -- 'echo got >>usr1.log' SIGUSR1\ntrap -- ':' DEBUG\ntrap -- 'echo bye' EXIT\n"
         )
         await sh.run("kill -USR1 $$; true")
-        assert (tmp_path / "usr1.log").read_text() == "got\n"  # the user's trap, not ours
+        assert (tmp_path / "usr1.log").read_text(
+            encoding="utf-8"
+        ) == "got\n"  # the user's trap, not ours
         await sh.run("trap - DEBUG")
         r = await sh.run("trap -p DEBUG; trap -p USR1")
         assert r.stdout == "trap -- 'echo got >>usr1.log' SIGUSR1\n"
@@ -1234,7 +1281,7 @@ async def test_run_during_aclose_waits_and_keeps_its_scratch_files(tmp_path, gat
     sh = Shell(tmp_path)
     old = int((await sh.run("echo $$")).stdout)
     await sh.run("sleep 300 & echo $! >bg.pid")  # output pumps that the close ends too
-    bg = int((tmp_path / "bg.pid").read_text())
+    bg = int((tmp_path / "bg.pid").read_text(encoding="utf-8"))
     try:
         gated_close["armed"] = True
         closing = asyncio.create_task(sh.aclose())
@@ -1404,7 +1451,7 @@ async def test_cut_output_is_render_output_of_the_stream(tmp_path):
             + f"\n[... {1_200_000 - 1_048_576:,} bytes omitted; full output: {r.stdout_path}]\n"
             + data[-786_432:]
         )
-        assert Path(r.stdout_path).read_text() == data
+        assert Path(r.stdout_path).read_text(encoding="utf-8") == data
         assert Path(r.stdout_path).name.startswith("nooa-output-")
     finally:
         await sh.aclose()
@@ -1431,6 +1478,25 @@ async def test_direct_runs_share_one_overflow_folder_that_keeps_the_newest(tmp_p
     finally:
         await sh.aclose()
     assert not any(Path(p).exists() for p in paths)
+
+
+async def test_a_background_writer_cut_after_the_result_leaves_no_unnamed_file(tmp_path):
+    """Review of #580 (N2): the result named no file (its stdout was complete then);
+    output cut later must not keep a file nobody can find in the shared folder."""
+    sh = Shell(tmp_path)
+    try:
+        r = await sh.run("(sleep 2; head -c 1100000 /dev/zero | tr '\\0' a) & echo started")
+        assert (r.stdout, r.stdout_path) == ("started\n", None)
+        folder = sh._overflow
+        assert folder is not None
+        for _ in range(100):  # the writer ends; its pump closes the capture
+            await asyncio.sleep(0.1)
+            if not sh._lingering:
+                break
+        assert not sh._lingering
+        assert list(Path(folder.path).iterdir()) == []
+    finally:
+        await sh.aclose()
 
 
 async def test_a_shell_shares_one_overflow_folder_between_jobs_and_direct_runs(manager, tmp_path):
@@ -1489,3 +1555,18 @@ def test_long_command_previews_are_cut_by_the_snapshot():
     assert _blocker(long, None) == "str(len=205, [:80]=" + repr(long[:80]) + ")"
     assert "the Shell command 'ls -la';" in _deadline_note("ls -la")
     assert "str(len=205, [:80]=" + repr(long[:80]) + ")" in _deadline_note(long)
+
+
+def test_deadline_note_quotes_atom_limits_deadline_command_chars():
+    from nooa_atom.agent.work_shell import _deadline_note
+    from nooa_atom.limits import AtomLimits
+
+    from nooa.config.effective import _current_configs_var
+
+    long = "echo " + "x" * 200
+    token = _current_configs_var.set({AtomLimits: AtomLimits(deadline_command_chars=10)})
+    try:
+        note = _deadline_note(long)
+    finally:
+        _current_configs_var.reset(token)
+    assert "str(len=205, [:10]=" + repr(long[:10]) + ")" in note

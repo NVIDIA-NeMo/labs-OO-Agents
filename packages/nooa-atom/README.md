@@ -97,7 +97,7 @@ not repinned. Runs from this branch measure today's `AtomAgent` with one
 `handle` and the role table above.
 
 Atom reads its settings from the `atom` section of `settings.yaml` (user and
-workspace `.nooa/`). The TUI and `nooa-acp` read `coding`; the first time
+workspace `.nooa/`). `nooa-acp` reads `coding`; the first time
 Atom reads a settings file that has `coding` and no `atom`, it adds an `atom`
 copy, and the two sections change independently from then on.
 
@@ -111,8 +111,8 @@ yet, and its API may change until the hosts switch over to it. The ACP
 adapter and the benchmark host move onto it in later changes.
 
 Sessions are stored per workspace, in `<workspace>/.nooa/sessions`
-(`sessions_root(workspace)`), where the `nooa-acp` server and the TUI keep
-theirs; sessions they wrote are listed and load, with their saved agent
+(`sessions_root(workspace)`), where the `nooa-acp` server keeps
+its own; sessions it wrote are listed and load, with their saved agent
 state when it can be restored. `NOOA_SESSIONS_DIR`, or an explicit
 `SessionOptions.sessions_dir` / `--sessions-dir`, names one shared directory
 for all workspaces instead. A `SessionRegistry` serves one such directory;
@@ -234,6 +234,43 @@ level, the adapter shows `Usage: /verbosity silent|concise|verbose`. If Pool
 fails the request, the picker falls back to that text for the rest of the
 connection. Stop cancels an open picker.
 
+### Capturing ACP sessions with NeMo Relay
+
+With `NEMO_RELAY_PLUGIN_CONFIG_PATH` naming a NeMo Relay `plugins.toml` (the
+variable the `nemo-relay` CLI reads), `nooa atom` holds Relay's plugin host
+while it serves and sends each ACP session's turns through NOOA's Relay
+middleware (`nooa[nemo-relay]`). Each turn is one trace, as each run is in
+Relay's own integrations: an `invoke_agent atom` span from the turn's start
+until it settles, over a `chat` span (with the model's output and usage) for
+each model call and an `execute_tool execute_python` span for each cell; a
+session's turns share its `session_id`. Each turn of a child that a traced turn
+delegates to is an `invoke_agent atom` span inside the caller's turn running
+then; a child that ACP loads directly is traced on its own. Every event carries
+`session_id`, `agent_kind: "atom"` and the flat JSON object in
+`NEMO_RELAY_SESSION_METADATA`, which cannot override those two; its keys are
+dot-separated segments of ASCII letters, digits, `_` or `-`, as Relay requires,
+or the server does not start. A delegated child's events also carry its own id
+as `subagent_session_id`. A turn still running when the server stops (end of
+input or SIGTERM) is closed and exported then; a host that kills the server
+with SIGKILL loses that turn. Unset, neither Relay nor
+`nooa_atom/session/relay.py` is imported.
+
+## Configurable limits (`AtomLimits`)
+
+nooa-atom's limits on text the model reads are fields of
+`nooa_atom.limits.AtomLimits`. Set them with `configs=[AtomLimits(...)]` on the
+agent class, the instance or one method (`@strategy(..., configs=[...])`), and
+read the one in force with `nooa.config.effective(AtomLimits)`. Precedence and
+the core `TruncationConfig` fields are in
+[Prompts and context](../../docs/concepts/prompts-and-context.md#output-limits-truncationconfig-and-package-config-models).
+
+| Field | Default | Bounds |
+|---|---|---|
+| `max_job_tail` | 20,000 | the end of each stream on a background job's done update |
+| `instructions_file_chars` | 100,000 | one repository instruction file (`AGENTS.md`) |
+| `instructions_total_chars` | 200,000 | the whole `repository_instructions` block |
+| `deadline_command_chars` | 80 | the Shell command quoted in a cell deadline's note when it stops that command |
+
 ## Todo lookup and cell inspection
 
 `self.todo.get(id_or_title)` looks up an exact ID or a unique exact current title;
@@ -350,6 +387,31 @@ Reflection may summarize only captured completed evidence, preserve archival
 originals, update its own notes block, and conservatively propose obsolete primitive
 bindings for deletion. It is not an automatic background expiry service.
 
+## Reflection
+
+Now and then a root session asks its agent to tidy up: an ordinary message on
+the agent's `system_messages` queue (source `reflection`) that the agent
+handles in a normal turn. It is independent of `experimental_done_reflection`.
+The `nemo.reflection` skill (`nooa_atom.skills.reflection`) owns it. After a
+turn ends with `Done` or `Waiting`, a reflection is due once both
+`min_cells` code cells ran and `min_minutes` minutes passed since the last
+one. Counting starts again after the turn that answers a reflection, and a
+due reflection waits while a prompt is still waiting on work. The message reports the agent's state: the
+context fill, the retained Python variables, the open todos and `self.v`.
+`/reflection` shows the state, `/reflection on|off` turns it on or off (and
+clears a `SessionOptions(reflection=...)` override), `/reflection config
+[BLOCK on|off]` lists or switches the blocks (`rename`, `compact`,
+`variables`, `todo`, `vars`). Changes are saved in `.nooa/settings.yaml`:
+
+```yaml
+atom:
+  reflection:
+    enabled: null          # null: on for ACP hosts, off elsewhere (Gym, nooa-bench)
+    min_cells: 50          # code cells since the last reflection
+    min_minutes: 60        # minutes since the last reflection; both must pass
+    blocks: {}             # name: false switches a block off
+```
+
 ### Native Gym benchmark policy (separate prerequisite)
 
 `nooa_atom.gym:AtomHarness` runs through `nooa_bench.gym_worker`. This native adapter
@@ -414,7 +476,21 @@ Active: methodwriting, repo, shell, skill_writing, todo, workspace_settings, git
 `SkillManager.source_dir` is an inherited implementation directory, not a discovery
 root, so it is hidden from model-facing docs. Discovery still accepts a list of
 skill directories. Individual skills retain their own `source_dir`, and text
-skills retain `read_file(path)` for their files.
+skills list their files in `files` and read or run them with their own `shell`.
+
+In a folder you have not trusted, Atom loads no skills from it: nothing in
+`.nooa/skills` or the workspace's `.agents`/`.cursor`/`.claude` skill
+directories loads (no code skills, text skills or Markdown slash commands),
+skill directories and `active_skills` from the workspace's own settings are
+ignored, its `.nooa/llm_config.yaml` is not used, and a stored session whose
+agent is a `file.py:Class` in the folder does not load. The agent sees
+nothing about it; skills it writes in the session still work. The user gets
+one message at session start; an ACP client that can show forms is asked at
+the first prompt whether to trust the folder, and `/trust` trusts it at any
+time. Headless sessions log a warning and stay untrusted unless the folder is
+in `trusted_folders` (user `settings.yaml` or a `NEMO_OO_SETTINGS` file). Your
+own skill directories (`~/.claude/skills` and the like) load everywhere. See
+[workspace trust](../../docs/workspace-trust.md).
 
 `/skills list` shows every skill with its kind and state; `/skills activate`
 and `/skills deactivate` save the choice for code skills in the workspace

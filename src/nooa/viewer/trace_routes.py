@@ -5,6 +5,7 @@
 Uses otlp_store for trace storage/retrieval (OTLP JSON in SQLite).
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -17,13 +18,13 @@ if TYPE_CHECKING:
     import litellm
 
 import yaml
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 from nooa.unifiedllm.registry import resolve_api_key_from_config
 
-from . import otlp_store
+from . import otlp_store, sources
 from .trace_models import TraceGroup
 
 log = logging.getLogger(__name__)
@@ -83,7 +84,7 @@ class CustomModel(BaseModel):
 def load_models_config() -> dict:
     """Load models configuration from YAML file."""
     if MODELS_CONFIG_FILE.exists():
-        with open(MODELS_CONFIG_FILE) as f:
+        with open(MODELS_CONFIG_FILE, encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
     return {}
 
@@ -141,7 +142,7 @@ def get_known_api_key_patterns() -> list[str]:
 def load_custom_models() -> list[dict]:
     """Load custom models from file."""
     if CUSTOM_MODELS_FILE.exists():
-        with open(CUSTOM_MODELS_FILE) as f:
+        with open(CUSTOM_MODELS_FILE, encoding="utf-8") as f:
             data = json.load(f)
             if isinstance(data, list):
                 return [model for model in data if isinstance(model, dict)]
@@ -150,7 +151,7 @@ def load_custom_models() -> list[dict]:
 
 def save_custom_models(models: list[dict]):
     """Save custom models to file."""
-    with open(CUSTOM_MODELS_FILE, "w") as f:
+    with open(CUSTOM_MODELS_FILE, "w", encoding="utf-8") as f:
         json.dump(models, f, indent=2)
 
 
@@ -256,7 +257,7 @@ def list_traces(
         limit = max(1, min(limit, 500))
         page = max(1, page)
 
-        sessions = otlp_store.list_sessions(experiment=experiment, batch_id=batch_id)
+        sessions = sources.list_sessions(experiment=experiment, batch_id=batch_id)
         sizes = otlp_store.get_session_sizes()
 
         groups = [
@@ -265,7 +266,7 @@ def list_traces(
                 name=s["name"],
                 modified=s["modified"],
                 size=sizes.get(s["id"], 0),
-                event_count=s["span_count"],
+                event_count=s["span_count"] or 0,
                 batch_id=s.get("batch_id"),
             )
             for s in sessions
@@ -338,17 +339,17 @@ def delete_all_traces(confirm: bool = False, batch_id: str | None = None):
 @router.get("/api/experiments")
 def list_experiments_api() -> list[str]:
     """List known experiment names."""
-    return otlp_store.list_experiments()
+    return sources.list_experiments()
 
 
 @router.get("/api/trace-count")
 def get_trace_count(session_id: str) -> dict:
     """Get span count for a specific session."""
     try:
-        sessions = otlp_store.list_sessions()
-        for s in sessions:
-            if s["id"] == session_id:
-                return {"path": session_id, "event_count": s["span_count"]}
+        sources.ensure_session(session_id)
+        summary = otlp_store.get_session_summary(session_id)
+        if summary is not None:
+            return {"path": session_id, "event_count": summary["span_count"]}
         raise FileNotFoundError(session_id)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id}") from e
@@ -359,6 +360,7 @@ def get_trace(session_id: str, limit: int | None = None, offset: int = 0) -> dic
     """Load a specific session's OTLP spans."""
     overall_start = time.time()
     try:
+        sources.ensure_session(session_id)
         spans = otlp_store.get_session_spans(session_id)
         total_count = len(spans)
 
@@ -384,14 +386,84 @@ def get_trace(session_id: str, limit: int | None = None, offset: int = 0) -> dic
         return result
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id}") from e
+    except (sources.SourceConflictError, sources.SourceUnavailableError):
+        raise  # Mapped to client-safe 409/502 responses by the application handlers.
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Error loading session: {str(e)}") from e
+
+
+# MIME types the media endpoint serves inline. Everything else (SVG, HTML,
+# unknown) is served as an octet-stream download so an agent-produced blob can
+# never run script in the viewer's origin.
+_INLINE_MEDIA_TYPES = frozenset(
+    {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "application/pdf",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/ogg",
+        "audio/webm",
+        "audio/flac",
+        "video/mp4",
+        "video/webm",
+        "video/ogg",
+    }
+)
+
+
+@router.get("/api/trace/media")
+def get_trace_media(session_id: str, hash: str, request: Request) -> Response:
+    """Serve one ``show()`` media block of a session as raw bytes.
+
+    LLM spans reference media by block hash (``media_ref_url``) rather than
+    inlining data URLs, so ``/api/trace`` stays small. Responses are sent
+    Media may sit behind viewer auth, so the browser must ask again each time
+    (``private, no-cache``): the auth check runs on every load. A block is
+    addressed by its hash, so the hash is its ETag and an unchanged block costs
+    a ``304 Not Modified`` with no body.
+    """
+    from nooa.tracing._media_parts import describe_media_block, media_bytes
+
+    try:
+        sources.ensure_session(session_id)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}") from e
+    etag = f'"{hash}"'
+    raw = otlp_store.get_media_block(session_id, hash)
+    if raw is None:
+        raise HTTPException(status_code=404, detail="Media block not found in this session")
+    desc = describe_media_block(otlp_store._resolve_image(raw))
+    data = media_bytes(desc) if desc is not None else None
+    if desc is None or data is None:
+        raise HTTPException(status_code=404, detail="Block is not inline media")
+    mime = desc.get("mime_type") or ""
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        # Revalidate every load so viewer auth always runs; the hash is the ETag.
+        "Cache-Control": "private, no-cache",
+        "ETag": etag,
+    }
+    if etag in [tag.strip() for tag in request.headers.get("if-none-match", "").split(",")]:
+        return Response(status_code=304, headers=headers)
+    if mime not in _INLINE_MEDIA_TYPES:
+        mime = "application/octet-stream"
+        headers["Content-Disposition"] = "attachment"
+    if mime != "application/pdf":
+        # The browser's PDF viewer does not run under a sandbox CSP.
+        headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    return Response(content=data, media_type=mime, headers=headers)
 
 
 @router.get("/api/trace/export")
 async def export_trace(session_id: str):
     """Export a trace as a downloadable .jsonl file (OTLP format + annotations)."""
     try:
+        await asyncio.to_thread(sources.ensure_session, session_id)
         bodies = otlp_store.export_session_otlp(session_id)
         annotations = otlp_store.list_annotations(session_id)
     except FileNotFoundError as e:
@@ -421,6 +493,7 @@ async def export_trace(session_id: str):
 def get_trace_resource(session_id: str) -> dict:
     """Get OTLP resource attributes for a session."""
     try:
+        sources.ensure_session(session_id)
         resource = otlp_store.get_session_resource(session_id)
         return resource
     except FileNotFoundError as e:
@@ -469,7 +542,7 @@ def get_provider_status() -> dict[str, Any]:
     stats = otlp_store.get_stats()
     return {
         "provider_type": "otlp_sqlite",
-        "sources": ["otlp"],
+        "sources": ["otlp", *sources.configured_sources()],
         "db_path": str(otlp_store.DB_PATH),
         "stats": stats,
     }

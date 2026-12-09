@@ -168,6 +168,31 @@ async def test_run_log_path_long_line_names_the_log_which_holds_it_whole(agent, 
     )
 
 
+def test_log_size_distinguishes_an_empty_file_from_an_unreadable_file(tmp_path):
+    from nooa_atom.agent.jobs import _file_size
+
+    log = tmp_path / "empty.log"
+    log.write_bytes(b"")
+    assert _file_size(str(log)) == 0
+    assert _file_size(str(tmp_path / "missing.log")) is None
+
+
+async def test_cut_tail_names_the_log_without_inventing_an_unknown_size(
+    agent, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("nooa_atom.agent.jobs._file_size", lambda _path: None)
+    await agent.jobs.run("seq 1 20000", name="unknown_size", log_path="unknown.log")
+    item = await _next(agent)
+    while not (isinstance(item, JobUpdate) and item.done):
+        item = await _next(agent)
+    log = tmp_path / "unknown.log"
+    assert log.read_text(encoding="utf-8") == "".join(f"{i}\n" for i in range(1, 20001))
+    assert item.stdout.splitlines()[0] == (
+        f"[... 88,894 chars omitted; job log (size unavailable): {log}]"
+    )
+    assert "first 0" not in item.stdout
+
+
 async def test_run_log_path_is_relative_to_the_commands_directory(agent, tmp_path):
     (tmp_path / "sub").mkdir()
     await agent.jobs.run("echo hi", name="here", cwd="sub", log_path="run.log")
@@ -228,7 +253,7 @@ def _alive(pid: int) -> bool:
         return False
     # A zombie is dead for our purposes.
     try:
-        return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
+        return Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()[2] != "Z"
     except OSError:
         return True
 
@@ -887,6 +912,25 @@ async def test_a_failing_stream_sends_its_pending_values_then_an_empty_done_upda
     assert agent.jobs.get("b").state == "failed"
 
 
+async def test_a_failing_pipe_reader_fails_the_shell_job(agent, monkeypatch):
+    # #580 review: a pump that raised only put the end-of-stream marker, so a
+    # read error looked like a clean end and the job reported success.
+    import nooa_atom.agent.jobs as jobs_module
+
+    real = jobs_module.bounded_lines
+
+    async def failing(stream, **kwargs):
+        async for line in real(stream, **kwargs):
+            yield line
+        raise OSError("pipe read failed")
+
+    monkeypatch.setattr(jobs_module, "bounded_lines", failing)
+    await agent.jobs.run("echo out", name="p")
+    item = await _next(agent)
+    assert item.done and item.error == "OSError: pipe read failed"
+    assert agent.jobs.get("p").state == "failed"
+
+
 async def test_a_stream_ends_with_its_last_pending_values(agent):
     async def three():
         for i in range(3):
@@ -1109,13 +1153,18 @@ async def test_spawn_rejections_close_the_coroutine(agent):
         lambda: agent.jobs.spawn(work(), name="w", seconds=1),
         lambda: agent.jobs.spawn(work(), name="w", description=5),
     ]
+    gc.collect()  # coroutines other tests left behind warn now, not below
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         for reject in rejections:
             with pytest.raises((TypeError, ValueError)):
                 reject()
         gc.collect()
-    never_awaited = [w for w in caught if "was never awaited" in str(w.message)]
+    never_awaited = [
+        w
+        for w in caught
+        if "was never awaited" in str(w.message) and f"{work.__qualname__}'" in str(w.message)
+    ]
     assert never_awaited == []
     assert agent.jobs.get("w") is None
 

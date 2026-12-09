@@ -34,7 +34,7 @@ async def test_a_long_cell_print_is_cut_and_kept_until_the_session_closes(tmp_pa
         assert found, seen[-3000:]
         path = Path(found.group(1))
         assert path.parent.name.startswith("nooa-overflow-")  # the session's folder
-        assert path.read_text() == "h" * 30_000 + "m" * 10_000 + "t" * 30_000 + "\n"
+        assert path.read_text(encoding="utf-8") == "h" * 30_000 + "m" * 10_000 + "t" * 30_000 + "\n"
     finally:
         await registry.close_all()
     assert not path.exists()  # removed with the session

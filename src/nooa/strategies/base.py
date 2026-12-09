@@ -14,8 +14,9 @@ from nooa.metaclass import AgentMeta
 
 if TYPE_CHECKING:
     from nooa.config.truncation_config import TruncationConfig
-    from nooa.context_blocks import DynamicContext
+    from nooa.context_view import ContextView
     from nooa.decisions import DecisionRequest, DecisionResponse, UnifiedDecisionModel
+    from nooa.runtime.execution_namespace import ExecutionNamespace
     from nooa.runtime.restrictions import RestrictionsConfig
     from nooa.strategies.current_call import CurrentCall
 
@@ -94,20 +95,29 @@ class RuntimeServices(Protocol):
         execution_count: int = 1,
         restrictions: "RestrictionsConfig | None" = None,
         sandbox_executor: Any = None,
+        execution_namespace: "ExecutionNamespace | None" = None,
+        framework_bindings: dict[str, Any] | None = None,
     ) -> Any:
         """Execute Python code with namespace + strategy builtins.
 
         Args:
             code: Python code to execute.
-            builtins: Strategy-provided functions (return_result, message, etc.)
+            builtins: Strategy-provided functions (return_result, message, etc.);
+                they seed a reused ``execution_namespace`` on its first cell only.
             validate: Run planning language validation first.
-            wrap_in_function: Wrap code in an async function for proper await support.
+            wrap_in_function: Return the value of a final expression (REPL
+                style). A cell always runs as an async body (top-level
+                ``await`` and ``return`` work either way).
             timeout: Max seconds before aborting execution (None = no limit).
             tool_call_id: LLM's tool call ID for trace correlation (OpenAI format).
             execution_count: Execution number for Jupyter-style "Cell In[N]" filename.
             restrictions: Code execution restrictions (blocked modules/calls).
                 None uses defaults from RestrictionsConfig().
             sandbox_executor: Optional guarded worker used instead of in-process execution.
+            execution_namespace: The in-process namespace the cell runs in (its
+                globals persist across cells); None runs it in a fresh one.
+            framework_bindings: Dynamic framework names (e.g. strategy classes)
+                offered to the namespace as fallbacks, never as user globals.
 
         Returns:
             ExecutionResult with stdout, error, defined_methods.
@@ -202,11 +212,11 @@ class DecisionRuntimeServices(RuntimeServices, Protocol):
     async def decision_state_inputs(
         self,
     ) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
-        """Resolve explicitly selected context and events for decision state.
+        """Assemble the selected view's supporting context and events for decision state.
 
         Returns:
             A pair containing resolved context blocks and selected chronological
-            events. ``None`` for events means that no event query opted in.
+            events. ``None`` for events means that the view selected no events.
         """
         ...
 
@@ -255,38 +265,17 @@ class GenerationStrategy(ABC, metaclass=AgentMeta):
         """
         return self.__class__.__name__
 
-    def get_block_overrides(self) -> dict[str, "str | DynamicContext | None"]:
-        """Return strategy-specific context block overrides.
+    @property
+    def default_context_view(self) -> "ContextView[Any]":
+        """Default complete assembly policy; method and call views may replace it."""
+        from nooa.default_context_view import ManagedContextView
 
-        Returns:
-            Dict mapping block keys to values:
-            - str: Static content
-            - DynamicContext("expr"): Re-evaluated each turn
-            - None: Remove block
-            Empty dict by default (no overrides).
+        return ManagedContextView()
 
-        Example:
-            def get_block_overrides(self) -> dict[str, str | DynamicContext | None]:
-                return {
-                    "strategy_prompt": DynamicContext("strategy.strategy_instructions(runtime)")
-                }
-        """
-        return {}
-
-    def get_block_order(self) -> list[str] | None:
-        """Return desired ordering of system-role block keys, or None for default.
-
-        When a list is returned, system blocks are reordered to match:
-        - Listed keys appear first, in the given order
-        - Unlisted system blocks keep their relative order and follow after
-
-        Applied after Phase 5 (scoped context) and before events (Phase 6).
-        Only affects Role.SYSTEM blocks; event blocks are always last.
-
-        Returns:
-            List of block keys in desired order, or None to keep default ordering.
-        """
-        return None
+    @property
+    def context_strategy(self) -> "GenerationStrategy":
+        """The strategy context views see as ``call.strategy``; wrappers return their base."""
+        return self
 
     @property
     def traceable(self) -> bool:

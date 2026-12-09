@@ -28,7 +28,7 @@ import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -187,6 +187,20 @@ _SKIP = object()  # collect(): nothing to deliver for this value
 
 class _StderrLine(str):
     """A run's stderr line in a batch; delivered in ``JobUpdate.stderr_lines``."""
+
+
+def _write_all(log: BinaryIO, data: bytes) -> None:
+    """Write all of ``data`` to ``log``, an unbuffered ``FileIO`` whose ``write`` may write less.
+
+    A ``write`` that returns ``None`` or ``0`` (nothing could be written) ends
+    the loop instead of spinning on it.
+    """
+    view = memoryview(data)
+    while view:
+        written = log.write(view)
+        if not written:
+            return
+        view = view[written:]
 
 
 def _strip_newline(line: str) -> str:
@@ -371,12 +385,12 @@ def _text_chars(value: Any) -> int:
     return len(value) if isinstance(value, str) else 0
 
 
-def _file_size(path: str) -> int:
-    """The bytes in ``path`` now (0 when it cannot be read)."""
+def _file_size(path: str) -> int | None:
+    """The bytes in ``path`` now, or ``None`` when it cannot be read."""
     try:
         return os.path.getsize(path)
     except OSError:
-        return 0
+        return None
 
 
 async def _tail_lines(path: Path, offset: int) -> AsyncIterator[str]:
@@ -647,7 +661,7 @@ class JobsApi(Skill):
         cwd: str | Path | None,
         context: tuple[str, dict],
         job: _Job,
-        log: Any = None,
+        log: BinaryIO | None = None,
     ) -> AsyncIterator[StreamEvent | StreamDone]:
         """Run one command in its own process; yield its lines, then a ``StreamDone``.
 
@@ -669,16 +683,18 @@ class JobsApi(Skill):
             env=env,
             start_new_session=True,
         )
-        queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue(_QUEUE_ITEMS)
+        # A line, ``None`` (a stream ended) or the exception a pump failed with.
+        queue: asyncio.Queue[tuple[str, str] | Exception | None] = asyncio.Queue(_QUEUE_ITEMS)
 
         def to_log(data: bytes) -> None:
             if not log.closed:  # the job ended: a pump still stopping writes nothing
-                log.write(data)
+                _write_all(log, data)
 
         async def pump(stream: asyncio.StreamReader, kind: str) -> None:
             # The end marker is put only when the stream ends or fails, never
             # on cancellation: then nobody reads the queue any more, and a put
-            # on a full queue would block the cleanup below forever.
+            # on a full queue would block the cleanup below forever. A failure
+            # puts its exception, which the reader raises: it is not a clean end.
             try:
                 async for line in bounded_lines(
                     stream,
@@ -688,8 +704,8 @@ class JobsApi(Skill):
                     full_path=job.log_path if log is not None else None,
                 ):
                     await queue.put((kind, line))
-            except Exception:
-                await queue.put(None)
+            except Exception as error:
+                await queue.put(error)
                 raise
             await queue.put(None)
 
@@ -724,6 +740,8 @@ class JobsApi(Skill):
                 if entry is None:
                     open_streams -= 1
                     continue
+                if isinstance(entry, Exception):
+                    raise entry  # a pump failed: the job fails (cleanup below)
                 kind, text = entry
                 yield StreamEvent(kind=kind, text=text)
             if not timed_out:
@@ -737,11 +755,17 @@ class JobsApi(Skill):
             if timed_out:
                 _kill_group(proc)
                 await _stop_pumps(tasks)
-                # Lines the pumps had already queued still go out.
+                # Lines the pumps had already queued still go out; a pump's
+                # failure among them is raised once they are out.
+                failure: Exception | None = None
                 while not queue.empty():
                     entry = queue.get_nowait()
-                    if entry is not None:
+                    if isinstance(entry, Exception):
+                        failure = failure or entry
+                    elif entry is not None:
                         yield StreamEvent(kind=entry[0], text=entry[1])
+                if failure is not None:
+                    raise failure
                 await _reap(proc)
             code = 124 if timed_out else (proc.returncode or 0)
             yield StreamDone(kind="done", returncode=code, timed_out=timed_out)
@@ -760,7 +784,7 @@ class JobsApi(Skill):
         timeout: float | None,
         cwd: str | Path | None,
         context: tuple[str, dict],
-        log: Any = None,
+        log: BinaryIO | None = None,
     ) -> AsyncIterator[JobUpdate]:
         """Run one command; yield progress updates (if throttled), then the done update.
 
@@ -797,8 +821,9 @@ class JobsApi(Skill):
             if not text.complete and job.log_path is not None:
                 # The log holds the whole output (both streams): the cut line names it.
                 size = _file_size(job.log_path)
-                text = dataclasses.replace(text, full=Overflow(job.log_path, size, size))
-                return name_job_log(render_output(text), job.log_path)
+                if size is not None:
+                    text = dataclasses.replace(text, full=Overflow(job.log_path, size, size))
+                return name_job_log(render_output(text), job.log_path, size_unknown=size is None)
             return render_output(text)
 
         def finish() -> dict[str, Any]:

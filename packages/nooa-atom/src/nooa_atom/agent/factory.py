@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from nooa.interactive import InteractiveAgent
 from nooa_atom.agent.slash_commands import SlashCommand
 from nooa_atom.session.loader import load_agent_class
+from nooa_atom.skills.reflection import CORE_BLOCKS, Reflection
 from nooa_atom.workspace.controls import behavior_commands
 from nooa_atom.workspace.models import workspace_llm_client
 from nooa_atom.workspace.options import AtomOptions, configure_session_skills
@@ -50,8 +51,9 @@ def create_session_agent(options: SessionOptions, storage: StorageManager) -> In
 
     An Atom agent (``nooa_atom.agent:AtomAgent``, a subclass of it, or any
     other subclass of its private base ``AtomAgentBase``) also gets the workspace's
-    settings (``AtomOptions``): ``cwd``, ``skills_dirs``, ``summarization``
-    and a ``libs_dir`` inside the workspace, each one its ``__init__``
+    settings (``AtomOptions``): ``cwd``, ``skills_dirs``, ``summarization``,
+    a ``libs_dir`` inside the workspace and, when one is configured
+    (``options.render_config`` over ``atom.render_config``), a ``render_config``, each one its ``__init__``
     accepts (a warning names the ones it does not), and then its MCP
     registry and configured skills (``configure_session_skills``) and its
     ``/skills`` and ``/mcp`` controls, before the registry restores any
@@ -82,6 +84,15 @@ def create_session_agent(options: SessionOptions, storage: StorageManager) -> In
             "summarization": atom_options.summarization,
             "libs_dir": workspace / ".nooa" / "skills",
         }
+        render_config = (
+            options.render_config
+            if options.render_config is not None
+            else atom_options.render_config
+        )
+        if render_config is not None:
+            # An explicit session or workspace RenderConfig always wins; without
+            # one the agent class keeps its own default.
+            settings["render_config"] = render_config
         if issubclass(agent_class, AtomAgent):
             # One turn method (handle): the session's turn_method selects the role.
             settings["policy"], settings["instructions"] = role_for(options.turn_method)
@@ -107,8 +118,25 @@ def create_session_agent(options: SessionOptions, storage: StorageManager) -> In
                 "them" if len(missing) > 1 else "it",
             )
     agent = agent_class(**kwargs)
+    if atom_options is not None:
+        from nooa_atom.workspace.settings import untrusted_workspace_notice
+
+        # For the user only (ACP hosts also show it as a message), never the agent.
+        notice = untrusted_workspace_notice(atom_options.working_dir)
+        if notice:
+            logger.warning("Session in %s: %s", options.workspace, notice)
 
     if atom_options is not None and isinstance(agent, AtomAgentBase):
+        # The reflection skill, with the core blocks (registered here only).
+        reflection = Reflection(
+            atom_options.reflection,
+            workspace=atom_options.working_dir,
+            host=options.host,
+            override=options.reflection,
+        )
+        reflection.blocks.update(CORE_BLOCKS)
+        # Registered, not activated: /reflection works, the model's prompt stays as it was.
+        agent.skills.register("nemo.reflection", reflection)
         for warning in configure_session_skills(agent, atom_options):
             logger.warning("Session in %s: %s", options.workspace, warning)
         # The /skills and /mcp controls belong to the agent, not to one host:

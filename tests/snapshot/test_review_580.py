@@ -126,6 +126,22 @@ def test_a_class_namespace_read_is_charged_to_the_work_budget() -> None:
     assert state.nodes_left == 100 - len(small.__dict__)
 
 
+def test_an_instance_or_module_dict_read_is_charged_to_the_work_budget() -> None:
+    # #580 review: ``_safe_dict`` charged a class namespace but copied a plain
+    # ``dict`` (an instance or module ``__dict__``) whole, whatever was left.
+    from nooa.snapshot._limits import _State
+    from nooa.snapshot._raw import _safe_dict
+
+    owner = object()
+    big = {f"a{i}": i for i in range(1_500)}
+    state = _State(Limits(max_nodes=100))
+    assert _safe_dict(owner, big, state) is None  # larger than the work left: fail closed
+    assert state.nodes_left == 100  # nothing copied, nothing charged
+    state = _State(Limits(max_nodes=2_000))
+    assert _safe_dict(owner, big, state) == big
+    assert state.nodes_left == 2_000 - len(big)
+
+
 def test_an_ordinary_class_is_still_read_by_small_nested_captures() -> None:
     class Model(BaseModel):  # BaseModel's own namespace has more than 50 entries
         a: int = 1
@@ -331,3 +347,21 @@ def test_a_colliding_key_past_the_copied_prefix_keeps_a_hidden_field_hidden() ->
     text = render_python(capture(big, Limits(fallback="repr")))
     assert "TOPSECRET" not in text
     assert calls == []
+
+
+def test_a_non_str_key_in_a_huge_dict_does_not_fail_the_whole_object_closed() -> None:
+    # 4618578913: the overrides walk skips a key whose type is not exactly
+    # ``str`` instead of failing the object closed, so the copied prefix stays
+    # listed and the instance's own override still hides its field.
+    class Plain:
+        pass
+
+    big = Plain()
+    big.secret = "TOPSECRET"  # type: ignore[attr-defined]
+    for index in range(5_000):
+        setattr(big, f"a{index:05d}", index)
+    big.__dict__[1234] = "a key that is not a str"
+    set_field_metadata(big, "secret", hidden=True)
+    text = render_python(capture(big, Limits(fallback="repr")))
+    assert "a00000" in text  # the partial copy still lists its first attributes
+    assert "TOPSECRET" not in text and "attributes)" in text
