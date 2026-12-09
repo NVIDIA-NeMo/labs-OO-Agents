@@ -52,7 +52,7 @@ from acp.schema import (
     UserMessageChunk,
 )
 
-from nooa.agentdoc import pformat
+from nooa.agentdoc import pformat, truncating_pformat
 from nooa.context_blocks.events import EventBase, ResultStatus, ToolCallEvent
 from nooa.events import LLMResponse, PythonOutput, Summary
 from nooa.interactive import AgentMessage, Done, NeedInput, Waiting
@@ -63,6 +63,7 @@ from nooa_atom.agent.activity import (
     TerminalCommandOutput,
     TerminalCommandStarted,
 )
+from nooa_atom.limits import AtomLimits
 from nooa_atom.session.items import (
     USAGE_FIELDS,
     AgentEventUpdate,
@@ -88,9 +89,6 @@ _MAX_TITLE_CODE_CHARS = 80
 # Values of return_result(...): the turn's result, not a cell's output.
 _TURN_RESULTS = (Done, NeedInput, Waiting)
 
-# Bound on a rendered Out[n] value; large results belong in the agent's
-# context, not repeated in full inside a client tool card.
-_MAX_VALUE_CHARS = 10_000
 
 OWN_SOURCES = frozenset({"acp", "user:declined"})
 """Already-visible client input/permission answers and silent decline markers.
@@ -137,6 +135,8 @@ class BridgedSession(Protocol):
 
     def model_info(self) -> ModelInfo: ...
 
+    def limits(self) -> AtomLimits: ...
+
     def plan(self) -> list[Any]: ...
 
 
@@ -178,6 +178,22 @@ def _observe_future(future: asyncio.Future[None]) -> None:
     # Retrieving an exception here does not stop an await from raising it.
     if not future.cancelled():
         future.exception()
+
+
+def _render_value(value: Any, max_chars: int) -> str:
+    """An Out[n] value for a tool card, bounded as a whole by ``max_chars``.
+
+    Large results belong in the agent's context, not repeated in full inside
+    a client tool card. A string is shown verbatim, cut to ``max_chars``. Any
+    other value goes through ``truncating_pformat``: a ``nooa.snapshot``
+    capture within ``max_chars``, whose laid-out rendering is cut again to
+    ``max_chars`` around one omission line if it is still longer. So a large
+    list or dict says what it left out instead of filling a multi-megabyte
+    update that clients may reject (#685).
+    """
+    if isinstance(value, str):
+        return pformat(value, max_string=max_chars, unquote_strings=True)
+    return truncating_pformat(value, max_chars=max_chars, max_string=max_chars)
 
 
 def _fenced_code(text: str, language: str) -> str:
@@ -369,6 +385,7 @@ class ACPEventBridge:
         self._plan: list[PlanEntry] = []
         self._children: list[dict[str, Any]] = []
         self._mirrors: dict[str, list[Callable[[], None]]] = {}
+        self._mirrored: dict[str, BridgedSession] = {}  # by id: whose limits its cards use
         # Keep the association through send failure until the request forgets it.
         self._client_inputs: dict[str, _ClientInput] = {}
         # Live admission dedup, including a steer's same-ID queued fallback.
@@ -462,11 +479,13 @@ class ACPEventBridge:
         self._mirrors[child.id] = [
             child.subscribe(lambda update: self._dispatch(on_child_update, update))
         ]
+        self._mirrored[child.id] = child
 
     def _unmirror(self, child_id: str) -> None:
         self._reset_rolling("The subagent ended before this finished.", source=child_id)
         for unsubscribe in self._mirrors.pop(child_id, []):
             unsubscribe()
+        self._mirrored.pop(child_id, None)
         self._fail_tools(
             [key for key in self._open if key[0] == child_id],
             "The subagent ended before this finished.",
@@ -873,7 +892,8 @@ class ACPEventBridge:
             # while the agent is reasoning from one. A turn result from
             # return_result(...) is not output: the turn's own messages show it.
             if event.value is not None and not isinstance(event.value, _TURN_RESULTS):
-                rendered = pformat(event.value, max_string=_MAX_VALUE_CHARS, unquote_strings=True)
+                producer = self._mirrored.get(source, self.session) if source else self.session
+                rendered = _render_value(event.value, producer.limits().acp_value_chars)
                 parts.append(f"Out[{event.execution_count}]: {rendered}")
             cancelled = event.execution_status is ResultStatus.CANCELLED
             output = "\n".join(parts) or ("Cancelled." if cancelled else "Completed.")

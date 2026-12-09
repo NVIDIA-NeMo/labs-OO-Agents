@@ -30,7 +30,7 @@ from nooa_cli.coding import (
     TerminalCommandStarted,
 )
 
-from nooa.agentdoc import pformat
+from nooa.agentdoc import pformat, truncating_pformat
 from nooa.context_blocks.events import EventBase, ResultStatus, ToolCallEvent
 from nooa.events import LLMResponse, PythonOutput
 from nooa.interactive import AgentMessage
@@ -49,6 +49,21 @@ _MAX_VALUE_CHARS = 10_000
 @dataclass(frozen=True, slots=True)
 class _BestEffortUpdate:
     value: Any
+
+
+def _render_value(value: Any) -> str:
+    """An Out[n] value for a tool card, bounded as a whole.
+
+    A string is shown verbatim, cut to ``_MAX_VALUE_CHARS``. Any other value
+    goes through ``truncating_pformat``: a ``nooa.snapshot`` capture within
+    the budget, whose laid-out rendering is cut again to it around one
+    omission line if it is still longer. So a large list or dict says what it
+    left out instead of filling a multi-megabyte update that clients may
+    reject (#685).
+    """
+    if isinstance(value, str):
+        return pformat(value, max_string=_MAX_VALUE_CHARS, unquote_strings=True)
+    return truncating_pformat(value, max_chars=_MAX_VALUE_CHARS, max_string=_MAX_VALUE_CHARS)
 
 
 def _fenced_code(text: str, language: str) -> str:
@@ -166,7 +181,7 @@ class ACPEventBridge:
         # Out[n]. Without this the client is told there was no output while the
         # agent is reasoning from one.
         if event.value is not None:
-            rendered = pformat(event.value, max_string=_MAX_VALUE_CHARS, unquote_strings=True)
+            rendered = _render_value(event.value)
             parts.append(f"Out[{event.execution_count}]: {rendered}")
         output = "\n".join(parts) or "Completed."
         status: Literal["failed", "completed"] = (

@@ -61,6 +61,16 @@ class AtomLimits(BaseModel):
             )
         ),
     ] = 80
+    acp_value_chars: Annotated[
+        int,
+        Field(
+            description=(
+                "Characters kept of a cell's Out[n] value on an ACP Python tool card: "
+                "a string is cut to this length; any other value is rendered within "
+                "it as a whole (truncating_pformat), plus one omission line when cut."
+            )
+        ),
+    ] = 10_000
 
     @model_validator(mode="after")
     def _check(self) -> "AtomLimits":
@@ -74,6 +84,8 @@ class AtomLimits(BaseModel):
             )
             if getattr(self, name) <= 0
         ]
+        if self.acp_value_chars < 4:  # nooa.snapshot's smallest capture budget
+            errors.append(f"acp_value_chars must be >= 4, got {self.acp_value_chars}")
         if errors:
             raise ValueError("Invalid AtomLimits:\n" + "\n".join(f"  - {e}" for e in errors))
         return self

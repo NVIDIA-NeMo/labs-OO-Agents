@@ -41,6 +41,9 @@ to follow semantic versioning.
     description.
   - A worker stopped at its time budget writes the episode it has so far with
     stop reason `timeout_exceeded`, so Gym can grade the sandbox state.
+- `nooa-acp`: a Python card's `Out[n]` value is bounded as a whole, as in
+  `nooa-atom`, so a large list or dict no longer produces a multi-megabyte
+  tool-call update (#685).
 - Snapshot restore's skipped-state report now includes non-restorable static
   context blocks under `context:<key>`, alongside skipped attributes under their
   names. Both still warn and allow the remaining state to restore.
