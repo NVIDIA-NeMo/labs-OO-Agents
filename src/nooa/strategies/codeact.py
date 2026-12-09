@@ -176,6 +176,29 @@ def _raise_if_admission_queue_full(error: Exception | None) -> None:
         raise error
 
 
+TOOL_FAILURE_TEXT_LIMIT = 2000
+"""Characters of a failed tool call's error text kept in the model's history."""
+
+
+def exception_chain(exc: BaseException, *, limit: int | None = None) -> str:
+    """``exc`` and its causes as ``"Type: message <- Cause: message"``, cut to ``limit`` characters.
+
+    Follows ``__cause__``, else ``__context__``, once per exception, so a
+    wrapper (a postcondition failure, a retry error) shows what went wrong.
+    """
+    parts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        parts.append(f"{type(current).__name__}: {current}")
+        current = current.__cause__ or current.__context__
+    text = " <- ".join(parts)
+    if limit is not None and len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text
+
+
 @dataclass(frozen=True)
 class TextOnlyResponseContext:
     """Input passed to a CodeAct text-only response handler.
@@ -1288,14 +1311,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                     # for the rest of a long turn.
                     session.record_api_error()
                     error_name = type(e).__name__
-                    cause_parts = []
-                    exc: BaseException | None = e
-                    seen_ids: set[int] = set()
-                    while exc is not None and id(exc) not in seen_ids:
-                        seen_ids.add(id(exc))
-                        cause_parts.append(f"{type(exc).__name__}: {exc}")
-                        exc = exc.__cause__ or exc.__context__
-                    cause_chain = " <- ".join(cause_parts)
+                    cause_chain = exception_chain(e)
                     error_msg = (
                         f"LLM API error (attempt {session.consecutive_api_errors}/{session.max_retries}): "
                         f"{cause_chain}"
@@ -1772,7 +1788,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         if event is None:
             return  # History was cleared while the call was running.
         assert isinstance(event, ToolCallEvent)
-        content = f"Tool call failed: {type(exc).__name__}: {exc}"
+        content = f"Tool call failed: {exception_chain(exc, limit=TOOL_FAILURE_TEXT_LIMIT)}"
         receipt = event.result
         manager.update(
             event_id,
