@@ -66,6 +66,16 @@ pool connections on their own. Hosts call
 clients. The cached async clients belong to the event loop that first uses
 them, so a host runs its models on one loop.
 
+Decision models are entries of the same files with a decision adapter
+(``systemone-decisions``, ``openai-decisions``)::
+
+    model = load_decision_model("jev", require=Need.IMAGES)
+    answers = await model.adecide(request)
+
+``load_decision_model`` builds a ``DecisionModel`` the same way. Each
+loader takes only entries whose adapter is of its kind (see
+``nooa.llm.registry``) and names the other loader otherwise.
+
 Loading records nothing in traces; tracing is the runtime's job.
 """
 
@@ -85,16 +95,23 @@ import yaml
 from pydantic import BaseModel, ValidationError
 
 from nooa.llm.capabilities import Capabilities
+from nooa.llm.decision_model import DecisionModel
 from nooa.llm.errors import ConfigError, ModelError
 from nooa.llm.limiter import Limiter
 from nooa.llm.llm import LLM, RetrySettings, public_endpoint
-from nooa.llm.registry import adapter_spec, load_adapter_classes, load_connection_factory
+from nooa.llm.registry import (
+    AdapterKind,
+    adapter_spec,
+    load_adapter_classes,
+    load_connection_factory,
+)
 from nooa.llm.requirements import Need, Requirements, check_requirements
 
 __all__ = [
     "MODEL_CONFIG_ENV",
     "MODEL_CONFIG_FILE",
     "close_llm_connections",
+    "load_decision_model",
     "load_llm",
     "model_config_files",
     "old_config_hint",
@@ -286,6 +303,30 @@ def _find_entry(
 
 # ---- entries ----
 
+_LOADERS: dict[str, tuple[str, str]] = {
+    "llm": ("an LLM adapter", "load_llm"),
+    "decision": ("a decision adapter", "load_decision_model"),
+}
+
+
+def _check_kind(alias: str, entry: Mapping[str, Any], kind: AdapterKind) -> None:
+    """Raise ``ConfigError`` when the entry's adapter is not of ``kind``, naming the right loader.
+
+    An entry without a known adapter name is left to ``_parse_entry``.
+    """
+    name = entry.get("adapter") if isinstance(entry, Mapping) else None
+    try:
+        spec = adapter_spec(name) if isinstance(name, str) else None
+    except ModelError:
+        return
+    if spec is None or spec.kind == kind:
+        return
+    what, loader = _LOADERS[spec.kind]
+    raise _fail(
+        alias,
+        f"adapter {name} is {what}, so {_LOADERS[kind][1]} can't load it; use {loader}({alias!r})",
+    )
+
 
 def _error_text(error: Mapping[str, Any]) -> str:
     loc = ".".join(str(part) for part in error.get("loc", ()))
@@ -462,6 +503,23 @@ async def close_llm_connections() -> None:
         raise first
 
 
+def _build_adapter(parsed: _Entry) -> Any:
+    """Build the adapter of a validated entry with its shared connections.
+
+    A failure of the constructor keeps its ``ModelError`` subclass, with the model named.
+    """
+    alias = parsed.alias
+    adapter_class, _ = load_adapter_classes(parsed.adapter)
+    options = _shared_options(parsed)
+    try:
+        adapter = adapter_class(parsed.settings, parsed.capabilities, **options)
+    except ModelError as exc:
+        raise type(exc)(f"model {alias!r}: {exc.message}", retry_after=exc.retry_after) from exc
+    except Exception as exc:  # a constructor that rejects its input without ModelError
+        raise _fail(alias, f"adapter {parsed.adapter} could not be built: {exc}") from exc
+    return adapter
+
+
 def _load_entry(
     entry: Mapping[str, Any],
     *,
@@ -472,16 +530,10 @@ def _load_entry(
     **settings: Any,
 ) -> LLM:
     """Build a checked ``LLM`` from one config entry; see ``load_llm``."""
+    _check_kind(alias, entry, "llm")
     parsed = _parse_entry(entry, alias=alias, overrides=settings)
     check_requirements(require, parsed.capabilities, alias=alias)
-    adapter_class, _ = load_adapter_classes(parsed.adapter)
-    options = _shared_options(parsed)
-    try:
-        adapter = adapter_class(parsed.settings, parsed.capabilities, **options)
-    except ModelError as exc:
-        raise type(exc)(f"model {alias!r}: {exc.message}", retry_after=exc.retry_after) from exc
-    except Exception as exc:  # a constructor that rejects its input without ModelError
-        raise _fail(alias, f"adapter {parsed.adapter} could not be built: {exc}") from exc
+    adapter = _build_adapter(parsed)
     return LLM(
         adapter,
         model=getattr(parsed.settings, adapter_spec(parsed.adapter).model),
@@ -537,3 +589,62 @@ def load_llm(
     entry = _find_entry(alias, config, include_project)
     given = {key: value for key, value in settings.items() if value is not None}
     return _load_entry(entry, alias=alias, require=require, retry=retry, limiter=limiter, **given)
+
+
+def _load_decision_entry(
+    entry: Mapping[str, Any],
+    *,
+    alias: str = "<entry>",
+    require: Requirements | Need | None = None,
+    retry: RetrySettings | None = None,
+    limiter: Limiter | None = None,
+    **settings: Any,
+) -> DecisionModel:
+    """Build a checked ``DecisionModel`` from one config entry; see ``load_decision_model``."""
+    _check_kind(alias, entry, "decision")
+    parsed = _parse_entry(entry, alias=alias, overrides=settings)
+    check_requirements(require, parsed.capabilities, alias=alias)
+    return DecisionModel(
+        _build_adapter(parsed),
+        model=getattr(parsed.settings, adapter_spec(parsed.adapter).model),
+        retry=retry,
+        limiter=limiter,
+        limiter_key=None if limiter is None else _limiter_key(parsed),
+    )
+
+
+def load_decision_model(
+    alias: str,
+    *,
+    require: Requirements | Need | None = None,
+    config: ConfigSource | None = None,
+    include_project: bool = True,
+    retry: RetrySettings | None = None,
+    limiter: Limiter | None = None,
+    **settings: Any,
+) -> DecisionModel:
+    """Load the decision model ``alias`` from the model config, checked against ``require``.
+
+    The entry is found as for ``load_llm`` and must name a decision adapter
+    (``systemone-decisions`` or ``openai-decisions``); an LLM entry is a
+    ``ConfigError`` that says to use ``load_llm``. ``**settings`` (such as
+    ``timeout``) are merged over the entry's settings and validated by the
+    adapter's config schema; a keyword given as ``None`` is not given, as
+    for ``load_llm``. The ``capabilities:`` block says which images a
+    request may carry; ``require`` may ask for ``Need.IMAGES``. Every problem
+    is a ``ConfigError`` naming the model; the endpoint is not contacted.
+    Overriding entry values (including the endpoint or model) is the
+    caller's responsibility: the capabilities are not adjusted, and a mismatch
+    shows up as the provider's error at call time.
+
+    Connections are shared, and ``retry`` and ``limiter`` work as for
+    ``load_llm``. The default ``RetrySettings()`` retries transient failures
+    and timeouts up to 3 times (rate limits up to 3 more); for the
+    ``nooa.decisions`` client's single retry pass
+    ``retry=RetrySettings(max_retries=1, rate_limit_extra_retries=0)``.
+    """
+    entry = _find_entry(alias, config, include_project)
+    given = {key: value for key, value in settings.items() if value is not None}
+    return _load_decision_entry(
+        entry, alias=alias, require=require, retry=retry, limiter=limiter, **given
+    )
