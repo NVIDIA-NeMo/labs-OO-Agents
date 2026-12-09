@@ -290,18 +290,35 @@ it was installed. Direct calls to individual SDK processors bypass this gate.
 
 Commit publishes the complete processor tuple before any terminal SDK shutdown
 flag is set. If subsequent retirement raises, the replacement stays active;
-the exception carries a note explaining that state. Failed retired-exporter
-cleanup is retained and retried on reconfiguration or shutdown. A successful
+the exception carries a note explaining that state. Span dispatch resumes
+before retirement starts, so old shutdown code can emit spans to the replacement
+and a slow shutdown does not itself block span-end dispatch. The reconfiguration
+call still waits for shutdown code and holds its lifecycle lock. Failed cleanup
+is retained and retried after the next replacement commits, or during provider
+shutdown; cleanup success is not a prerequisite for a later replacement. Provider
+shutdown also tracks failed live processors and retries their exporters directly
+after an SDK processor becomes terminal. A successful
 switch closes the retired JSONL exporters before announcing the replacement
 destination. Pass fresh exporter instances when retrying.
 
-Rejected candidates release their worker threads and journal subscriptions.
+Rejected-candidate cleanup attempts to release worker threads and journal
+subscriptions.
 Journal shutdown revokes writer references already captured by callbacks and
 waits up to 30 seconds for admitted writes; a timeout keeps the writer revoked
-and reports the unfinished drain. Construction starts the journal subscription,
+and direct shutdown reports the unfinished drain. Rejected-candidate cleanup
+suppresses cleanup errors to preserve the original rejection: an admitted
+journal write can therefore finish after rejection without that caller receiving
+the cleanup timeout. Revocation still prevents new appends and unregisters the
+candidate's callback. Construction starts the journal subscription,
 so a candidate can receive records before reconfiguration is called. After
 successful refusal cleanup, captured callbacks cannot append to that rejected
 destination.
+Only one preflight SDK flush per processor can remain outstanding after a
+handoff timeout; later attempts wait on it with their own deadlines. Completed
+flushes are removed, so work queued later receives a fresh flush. A provider
+flush counts lifecycle-lock acquisition against its requested timeout and passes
+only the remaining budget to the SDK; the SDK or exporter can itself ignore
+that timeout.
 Journal callbacks serialize block deduplication per writer, so a blocked
 callback can delay other sessions using that writer. Callback registry updates
 do not hold that I/O lock.

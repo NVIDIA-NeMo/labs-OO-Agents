@@ -603,19 +603,18 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
                     "Cannot install a shut down exporter; pass a fresh exporter instance"
                 )
             _prepare_exporters(exporters, prepared)
-            gate.retry_retired()
             retiring = [proc for proc in old if not isinstance(proc, SessionSpanProcessor)]
             keep = tuple(proc for proc in old if isinstance(proc, SessionSpanProcessor))
 
-            with gate.quiesce(_RECONFIGURE_TIMEOUT_MILLIS / 1000):
-                # The dispatcher no longer admits spans into either simple
-                # exporters or adopted batch queues while preflight drains.
-                for proc in retiring:
-                    inner = getattr(proc, "inner", proc)
-                    if isinstance(inner, BatchSpanProcessor):
-                        _flush_before_file_handoff(proc)
+            with contextlib.ExitStack() as handoff:
+                with gate.quiesce(_RECONFIGURE_TIMEOUT_MILLIS / 1000):
+                    # Drain admitted fan-outs and queues before publishing the
+                    # complete replacement. New span ends wait only until commit.
+                    for proc in retiring:
+                        inner = getattr(proc, "inner", proc)
+                        if isinstance(inner, BatchSpanProcessor):
+                            gate.flush_before_handoff(proc, _RECONFIGURE_TIMEOUT_MILLIS)
 
-                with contextlib.ExitStack() as handoff:
                     reserved = set()
                     for proc in retiring:
                         exporter = _span_exporter(proc)
@@ -628,9 +627,7 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
                             handoff.enter_context(exporter.pause())
                             reserved.add(id(exporter))
 
-                    # Commit before the first terminal SDK shutdown flag is
-                    # set. Waiting spans see this entire tuple when released,
-                    # even if an old exporter's shutdown subsequently fails.
+                    # Commit before any SDK processor becomes terminal.
                     with multi._lock:
                         if multi._span_processors is not old:
                             raise RuntimeError(
@@ -639,48 +636,22 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
                             )
                         multi._span_processors = keep + tuple(prepared)
                     committed = True
-                    failures = []
-                    for proc in retiring:
-                        try:
-                            proc.shutdown()
-                        except BaseException as exc:
-                            gate.retired.append(proc)
-                            failures.append(exc)
-                    if failures:
-                        failures[0].add_note(
-                            "The replacement exporters are active. Retired exporter cleanup "
-                            "failed and will be retried on reconfiguration or shutdown."
-                        )
-                        raise failures[0]
+
+                # Reopen dispatch before calling arbitrary exporter code. A
+                # shutdown may itself end spans or remain blocked on external
+                # I/O; the replacement must already be available to callers.
+                try:
+                    gate.retire(retiring)
+                except BaseException as exc:
+                    exc.add_note(
+                        "The replacement exporters are active. Retired exporter cleanup "
+                        "failed and will be retried on reconfiguration or shutdown."
+                    )
+                    raise
         except BaseException:
             if not committed:
                 _release_candidates(exporters, prepared, active)
             raise
-
-
-def _flush_before_file_handoff(processor: Any) -> None:
-    """Bound SDK flush implementations that ignore their timeout argument."""
-    done = threading.Event()
-    failures: list[BaseException] = []
-
-    def flush() -> None:
-        try:
-            if not processor.force_flush(_RECONFIGURE_TIMEOUT_MILLIS):
-                raise TimeoutError("File span processor could not flush before reconfiguration")
-        except BaseException as exc:
-            failures.append(exc)
-        finally:
-            done.set()
-
-    # An unsuccessful flush continues on the original, still-active exporter.
-    # A daemon avoids making a stuck filesystem block interpreter shutdown.
-    threading.Thread(target=flush, name="trace-file-handoff", daemon=True).start()
-    if not done.wait(_RECONFIGURE_TIMEOUT_MILLIS / 1000):
-        raise TimeoutError(
-            "Timed out flushing file spans; tracing reconfiguration was not completed"
-        )
-    if failures:
-        raise failures[0]
 
 
 def _span_exporter(processor: Any) -> SpanExporter | None:

@@ -75,14 +75,29 @@ def test_overlapping_jsonl_shutdowns_do_not_reopen_after_success(tmp_path, monke
     import nooa.tracing._otlp_file_exporter as module
 
     exporter = OtlpJsonFileExporter(tmp_path)
-    entered, release, first_waiting, fail_first, second_called = (
+    entered, release, first_waiting, fail_first, second_at_lock = (
         threading.Event() for _ in range(5)
     )
     original_wait = exporter._idle.wait_for
+    lifecycle_lock = exporter._lifecycle_lock
+
+    class ObservedLifecycleLock:
+        def __enter__(self):
+            if threading.current_thread().name.startswith("second-shutdown"):
+                # Observe the real contention boundary, not a signal sent
+                # before shutdown begins. The first caller still owns it.
+                assert not lifecycle_lock.acquire(blocking=False)
+                second_at_lock.set()
+            lifecycle_lock.acquire()
+
+        def __exit__(self, *args):
+            lifecycle_lock.release()
+
+    monkeypatch.setattr(exporter, "_lifecycle_lock", ObservedLifecycleLock())
 
     def stalled_build(_spans):
         entered.set()
-        assert release.wait(timeout=5)
+        assert release.wait(timeout=10)
         return []
 
     def controlled_wait(predicate, timeout=None):
@@ -90,18 +105,14 @@ def test_overlapping_jsonl_shutdowns_do_not_reopen_after_success(tmp_path, monke
             first_waiting.set()
             # Release the admission lock as a real Condition.wait does, so
             # another shutdown can overlap this wait without a lifecycle lock.
-            assert original_wait(fail_first.is_set, timeout=5)
+            assert original_wait(fail_first.is_set, timeout=10)
             return False
-        return original_wait(predicate, timeout=5)
+        return original_wait(predicate, timeout=10)
 
     def expire_first_wait():
         with exporter._idle:
             fail_first.set()
             exporter._idle.notify_all()
-
-    def second_shutdown():
-        second_called.set()
-        exporter.shutdown()
 
     monkeypatch.setattr(module, "build_resource_spans", stalled_build)
     try:
@@ -115,14 +126,18 @@ def test_overlapping_jsonl_shutdowns_do_not_reopen_after_success(tmp_path, monke
                 with ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="first-shutdown"
                 ) as first:
-                    with ThreadPoolExecutor(max_workers=1) as second:
+                    with ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="second-shutdown"
+                    ) as second:
                         timeout = first.submit(exporter.shutdown)
                         try:
                             assert first_waiting.wait(timeout=5)
-                            closed = second.submit(second_shutdown)
-                            assert second_called.wait(timeout=5)
+                            closed = second.submit(exporter.shutdown)
+                            assert second_at_lock.wait(timeout=5)
                         finally:
                             expire_first_wait()
+                            if not second_at_lock.is_set():
+                                release.set()
                         with pytest.raises(TimeoutError):
                             timeout.result(timeout=5)
                         release.set()
