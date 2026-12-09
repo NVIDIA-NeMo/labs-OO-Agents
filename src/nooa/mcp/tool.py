@@ -15,6 +15,7 @@ import concurrent.futures
 import contextvars
 import copy
 import enum
+import inspect
 import json
 import logging
 import re
@@ -23,10 +24,11 @@ import time
 import types
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
-from dataclasses import dataclass, field
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, assert_never
 
 import anyio
 import httpx2
@@ -717,10 +719,10 @@ def _close_seconds() -> float:
     return max(_CLOSE_SECONDS, worst + 1.0)
 
 
-# How often one call goes to a new session because nothing of it left (``_SessionOwner._unsent``):
-# its own request provably did not leave (``_NotSent``), the session it waited for ended or its
-# client was replaced before the call was sent. A failed opening has its own budget of one resend.
-_MAX_OPENINGS_REPLACED = 3
+# How often one call goes to a new session because nothing of it left: its session failed while
+# it opened, its own request provably did not leave (``_NotSent``), its session ended or its
+# client was replaced before it was sent, or its opening was refused and the token refreshed.
+_MAX_RESENDS = 3
 
 
 @dataclass
@@ -809,68 +811,206 @@ def _type_and_status(exc: BaseException) -> str:
     return type(exc).__name__ + (f" (HTTP {status})" if isinstance(status, int) else "")
 
 
-class _OpeningReplaced(SessionOpenFailed):
-    """A session that had not opened yet was stopped because its tool's client was replaced."""
+# --- what the owner needs of a client ------------------------------------------------------------
 
 
-# --- the messages a session owner takes (``_SessionOwner.submit``) -------------------------------
+class Session(Protocol):
+    """The part of the MCP SDK's ``ClientSession`` a session owner uses."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any: ...
 
 
-@dataclass(eq=False)
-class _Message:
-    """One input of a session owner; ``future`` is its answer, for any thread or loop."""
+class Client(Protocol):
+    """What a session owner needs of an MCP client (``MCPBaseClient`` and its subclasses).
 
-    future: concurrent.futures.Future[Any] = field(
-        default_factory=concurrent.futures.Future, init=False
-    )
-
-
-@dataclass(eq=False)
-class _CallMessage(_Message):
-    """Call the tool ``name`` with ``args``; the answer is the SDK's result.
-
-    ``tool`` is the calling ``MCPTool``: a refresh after a 401 uses its ``_refresh_access_token``
-    and ``_refresh_ctx``. ``context`` is the caller's: the call's task runs in a copy of it.
+    ``connect_to_server()`` opens one session, entered and left by one task. ``reuse_session``
+    (``MCPBaseClient.reuse_session``) says whether calls share one kept session or get one each;
+    a client without the attribute keeps one (``_reuses_session``).
     """
 
-    tool: Any = None
-    name: str = ""
+    def connect_to_server(self) -> AbstractAsyncContextManager[Session]: ...
+
+
+# Refresh the access token after an opening was refused with HTTP 401: a client that carries the
+# new token (the same client when the token lives in it), or None when the refresh failed.
+Refresh = Callable[[], Awaitable["Client | None"]]
+
+
+def _reuses_session(client: Client) -> bool:
+    # Optional in the protocol: clients written before ``reuse_session`` existed keep a session.
+    return getattr(client, "reuse_session", True) is not False
+
+
+# --- the messages: what callers submit, and what the owner's own tasks report --------------------
+
+
+def _answer() -> concurrent.futures.Future[object]:
+    return concurrent.futures.Future()
+
+
+@dataclass(eq=False)
+class _Call:
+    """Call the tool ``name`` with ``args``; the answer is the SDK's result.
+
+    Each attempt runs in a copy of ``context``, the caller's.
+    """
+
+    name: str
     args: dict[str, Any] = field(default_factory=dict)
-    context: contextvars.Context | None = None
-    # Owner-side bookkeeping (only the owner's thread reads and writes these).
-    task: asyncio.Task[None] | None = None
-    # Whether an attempt went to a session: from then on the call may have run.
-    started: bool = False
-    # How often it went to a new session because nothing of it left (``_unsent``).
-    unsent: int = 0
-    # Whether it went to a new session once already because its session failed to open.
-    reopened: bool = False
+    context: contextvars.Context = field(default_factory=contextvars.Context)
+    future: concurrent.futures.Future[object] = field(default_factory=_answer, init=False)
 
 
 @dataclass(eq=False)
-class _Close(_Message):
-    """Close the session: calls in flight fail ("may have run"), queued ones "not sent"."""
+class _Close:
+    """Close the sessions: calls in flight fail ("may have run"), waiting ones "not sent".
+
+    ``retire``: for good (``release_tool(retire=True)``, ``forget_tool``): every later submit is
+    answered at once, and the answer comes once nothing of the owner runs any more.
+    """
+
+    retire: bool = False
+    future: concurrent.futures.Future[object] = field(default_factory=_answer, init=False)
 
 
 @dataclass(eq=False)
-class _Retire(_Close):
-    """Close for good (the server was disconnected): every later submit fails at once."""
+class _ReplaceClient:
+    """New sessions open on ``client`` (a token refresh); the old sessions finish their calls."""
+
+    client: Client
+    future: concurrent.futures.Future[object] = field(default_factory=_answer, init=False)
+
+
+# What callers submit (``_SessionOwner.submit``).
+Message = _Call | _Close | _ReplaceClient
+
+
+@dataclass(frozen=True, eq=False)
+class _CallCancelled:
+    """The caller of ``call`` cancelled its future."""
+
+    call: _Call
+
+
+@dataclass(frozen=True, eq=False)
+class _Opened:
+    """``conn``'s session opened."""
+
+    conn: _Conn
+    session: Session
+
+
+@dataclass(frozen=True, eq=False)
+class _SessionLeft:
+    """``conn``'s task left the session's contexts; ``error`` is why it ended, if it failed."""
+
+    conn: _Conn
+    error: BaseException | None
+
+
+@dataclass(frozen=True, eq=False)
+class _CallFinished:
+    """An attempt of ``record``'s call ended; ``outcome`` None: it was cancelled."""
+
+    record: _CallRecord
+    outcome: _Outcome | None
+
+
+@dataclass(frozen=True, eq=False)
+class _Refreshed:
+    """The token refresh after ``refusal`` ended: the client to open on, or None if it failed."""
+
+    client: Client | None
+    refusal: BaseException
+
+
+_Event = _CallCancelled | _Opened | _SessionLeft | _CallFinished | _Refreshed
+
+
+# --- what an attempt says, and the owner's records -----------------------------------------------
+
+
+class _Kind(enum.Enum):
+    SENT = "the server answered the call (a result, or its error answer)"
+    NOT_SENT = "provably not sent: it may go to a new session"
+    MAY_HAVE_RUN = "it may have run: never sent again"
+    REFUSED = "its session was refused while it opened: sent again only after a token refresh"
+
+
+@dataclass(frozen=True)
+class _Outcome:
+    """What one attempt of a call says about the call and its session (``_outcome``)."""
+
+    kind: _Kind
+    # Whether the session takes the next call.
+    session_usable: bool = False
+    cause: BaseException | None = None
+    result: object = None
+    # The session ended under the call: the reason is the session's, once it has left.
+    ended: bool = False
+
+
+def _outcome(error: BaseException | None, *, opened: bool, failed: bool = False) -> _Outcome:
+    """What an attempt that raised ``error`` says (None: it was cut off as its session ended).
+
+    ``opened``: the session had opened; ``failed``: it has ended or its client reported it ended.
+    The only caller of ``_classify``.
+    """
+    if error is None:
+        return _Outcome(_Kind.MAY_HAVE_RUN, ended=True)
+    failure = _classify(error)
+    if failure is _Failure.NOT_SENT:
+        unsent = next(e for e in _flatten_exceptions(error) if isinstance(e, _NotSent))
+        return _Outcome(_Kind.NOT_SENT, cause=unsent.failure)
+    if not opened:
+        kind = _Kind.NOT_SENT if failure is _Failure.OPEN_FAILED else _Kind.REFUSED
+        return _Outcome(kind, cause=error)
+    if failure is _Failure.HEALTHY and not failed:
+        return _Outcome(_Kind.SENT, session_usable=True, cause=error)
+    return _Outcome(_Kind.MAY_HAVE_RUN, cause=error, ended=failed or failure is _Failure.ENDED)
 
 
 @dataclass(eq=False)
-class _Forget(_Retire):
-    """Retire, awaited by ``forget_tool``: once answered, nothing of the owner runs any more."""
+class _Conn:
+    """One session, entered and left by its own task (``_SessionOwner._hold``)."""
+
+    client: Client
+    stop: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task[BaseException | None] | None = None
+    session: Session | None = None  # once it opened
+    calls: set[_CallRecord] = field(default_factory=set)  # in flight on it
 
 
 @dataclass(eq=False)
-class _ReplaceClient(_Message):
-    """The tool's client was replaced (a token refresh): new sessions open on the new one."""
+class _CallRecord:
+    """The owner's record of one call: its retry budget and its running attempt."""
+
+    call: _Call
+    attempts_left: int = _MAX_RESENDS
+    task: asyncio.Task[_Outcome] | None = None
+    conn: _Conn | None = None
+
+    def started(self) -> bool:
+        """Whether its running attempt began: from then on the call may have run."""
+        return self.task is not None and (
+            inspect.getcoroutinestate(self.task.get_coro()) != inspect.CORO_CREATED
+        )
+
+
+class _State(enum.Enum):
+    IDLE = "idle"  # no session: the next call opens one
+    OPENING = "opening"  # ``_conn`` opens; calls wait
+    REFRESHING = "refreshing"  # an opening was refused with 401: the token refreshes; calls wait
+    OPEN = "open"  # calls go to ``_conn``
+    CLOSING = "closing"  # a close waits for the sessions and calls to end
+    RETIRING = "retiring"  # as closing, and for the refresh; then retired
+    RETIRED = "retired"
 
 
 def _settle(
-    future: concurrent.futures.Future[Any],
+    future: concurrent.futures.Future[object],
     *,
-    result: Any = None,
+    result: object = None,
     error: BaseException | None = None,
 ) -> None:
     """Answer ``future`` unless it is answered or cancelled already (by its caller, any thread)."""
@@ -885,222 +1025,65 @@ def _settle(
         pass
 
 
-class _Holder:
-    """One MCP session, entered and left by its own task on the owner's loop.
-
-    The transport and session contexts of the MCP SDK must be entered and left by the same
-    task. The holder enters them, hands the session out (``ready``), and leaves them when it is
-    stopped or when the transport fails. It runs in an empty context: it outlives the call that
-    opened it and must not keep that caller's context variables (an Agent, for example) alive.
-    """
-
-    def __init__(self, client: Any) -> None:
-        self.client = client
-        loop = asyncio.get_running_loop()
-        self.ready: asyncio.Future[Any] = loop.create_future()
-        # An opening nobody waited for must not log "exception was never retrieved".
-        self.ready.add_done_callback(lambda done: done.cancelled() or done.exception())
-        # Why the session ended, when the transport or the server ended it.
-        self.error: BaseException | None = None
-        # The calls in flight on it.
-        self.calls: set[_CallMessage] = set()
-        # Set when the session takes no new calls and closes once the calls in flight are done.
-        self.draining = False
-        self._stop = asyncio.Event()
-        self.task = loop.create_task(self._own(), context=contextvars.Context())
-        self.task.add_done_callback(self._left)
-
-    def _left(self, task: asyncio.Task[None]) -> None:
-        if not self.ready.done():
-            # Cancelled before it started: its waiters must not wait for an opening that never
-            # comes.
-            self.ready.set_exception(ConnectionError(_CLOSED_WHILE_OPENING))
-
-    async def _own(self) -> None:
-        # Whether the holder left because it was stopped. Being stopped alone does not say so: a
-        # call that fails with the transport stops it too, a moment before the transport's error
-        # arrives here, and that error is still the reason the session ended.
-        asked = False
-        try:
-            async with self.client.connect_to_server() as session:
-                _patch_send(session)
-                self.ready.set_result(session)
-                failure = await self._stopped_or_failed(session)
-                if failure is not None:
-                    # The client saw the session end where the SDK reports it to nobody, for
-                    # example a reply that broke off: that is the reason, whoever stopped it.
-                    self.error = failure
-                    raise failure
-                asked = True
-        except asyncio.CancelledError:
-            if not self.ready.done():
-                self.ready.set_exception(ConnectionError(_CLOSED_WHILE_OPENING))
-            raise
-        except Exception as exc:
-            if asked:
-                return  # we closed it; what the teardown raises is not why it ended
-            if not self.ready.done():
-                closed = ConnectionError(_CLOSED_WHILE_OPENING)
-                self.ready.set_exception(closed if self._stop.is_set() else exc)
-                return
-            # The transport failed under an open session, for example an HTTP 401 or a server that
-            # went away. Its errors arrive here, not in the call that was in flight: keep them.
-            self.error = self.error or exc
-            # Types and statuses only, no traceback: an HTTP error's text holds the server's URL,
-            # whose query may carry a secret.
-            logger.debug(
-                "MCP session ended by its transport: %s",
-                ", ".join(_type_and_status(leaf) for leaf in _flatten_exceptions(exc)),
-            )
-        except BaseException as exc:
-            # A KeyboardInterrupt or SystemExit raised inside the SDK's task groups arrives as a
-            # BaseExceptionGroup. It must not end the owner's loop; the callers get an error.
-            failure = ConnectionError(f"the MCP session ended: {type(exc).__name__}")
-            if not self.ready.done():
-                self.ready.set_exception(failure)
-            else:
-                self.error = failure
-
-    async def _stopped_or_failed(self, session: Any) -> BaseException | None:
-        """Wait until stopped, or until the client reports that the session ended."""
-        failed = _session_failure(session)
-        if failed is None:
-            await self._stop.wait()
-            return None
-        stop = asyncio.ensure_future(self._stop.wait())
-        try:
-            await asyncio.wait({stop, failed}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            stop.cancel()
-        return _failed_with(session)
-
-    @property
-    def opened(self) -> bool:
-        ready = self.ready
-        return ready.done() and not ready.cancelled() and ready.exception() is None
-
-    def failed_with(self) -> BaseException | None:
-        """The error the client reported this open session ended with (``SessionWatch``), if any."""
-        return _failed_with(self.ready.result()) if self.opened else None
-
-    @property
-    def usable(self) -> bool:
-        """Whether a new call may go to this open session."""
-        return (
-            self.opened
-            and not self.task.done()
-            and not self._stop.is_set()
-            and not self.draining
-            and self.failed_with() is None
-        )
-
-    def stop(self) -> None:
-        self._stop.set()
-        if not self.ready.done():
-            # Still opening, perhaps waiting for a person to sign in: the event is not read yet.
-            self.task.cancel()
-
-    def replace(self) -> None:
-        """Stop an opening whose client was replaced: nothing was sent on it."""
-        if not self.ready.done():
-            self.ready.set_exception(
-                _OpeningReplaced("the MCP session was replaced while it opened (a new client)")
-            )
-        self.stop()
-        self.task.cancel()
-
-    async def wait_left(self, timeout: float) -> None:
-        """Wait until the holder has left the session's contexts, at most ``timeout``."""
-        if not self.task.done():
-            await asyncio.wait({self.task}, timeout=timeout)
-
-    async def finish_closing(self) -> None:
-        """Wait for the close; cancel a teardown that takes longer than ``_close_seconds()``."""
-        await self.wait_left(_close_seconds())
-        if not self.task.done():
-            logger.debug("MCP session teardown took too long; cancelling it")
-            self.task.cancel()
-            await self.wait_left(_OWNER_REPORT_SECONDS)
-
-
-# Returned by a call's attempt that went back to the queue (``_SessionOwner._unsent``).
-_REQUEUED = object()
-
-
 class _SessionOwner:
     """The one owner of an ``MCPTool``'s sessions with its server, and of its client and auth.
 
     Every input is a message in one inbox (``submit``), from any thread or event loop, answered
     through a ``concurrent.futures.Future``. The owner runs on its own daemon thread with its
-    own event loop (``mcp-<server>``), started by the first message and ended once nothing is
-    left to do (no session, no call, no refresh): nothing outside that thread touches a session.
+    own event loop (``mcp-<server>``), started by the first call and ended once nothing is left
+    to do: nothing outside that thread touches a session.
 
-    Control messages (``_Close``, ``_Retire``, ``_Forget``, ``_ReplaceClient``) run strictly in
-    the order they came; calls run as tasks on the owner's loop, several at a time on one session.
-    A session opens on the first call, and after a failure on the next one; a token refresh after
-    a 401 while it opens runs here too, once for all the calls that wait. Whether a failed call
-    goes to a new session is decided in one place (``_unsent`` and ``_opening_failed``): only a
-    call that provably was not sent, a bounded number of times.
+    The owner's own tasks (a session's, a call attempt's, a token refresh) report through the
+    same inbox. ``_handle`` takes one message at a time and is the only place the state changes;
+    ``_advance`` then moves the state machine on. Whether a call goes to a new session is decided
+    in one place (``_retry``): only a call that provably was not sent, ``_MAX_RESENDS`` times.
     """
 
-    def __init__(self, server: str, client: Any) -> None:
+    def __init__(
+        self, server: str, client: Client, refresh: Refresh | None = None, *, retired: bool = False
+    ) -> None:
         self.server = server
-        # The state shared with other threads, under ``_lock``. Reentrant: a finalizer
-        # (``_dropped``) may run in a garbage collection inside a locked section.
+        self._refresh = refresh
+        # The inbox and the thread, shared with other threads under ``_lock``. Reentrant: a
+        # finalizer (``_dropped``) may run in a garbage collection inside a locked section.
         self._lock = threading.RLock()
-        self._client = client
-        self._retired = False
-        self._inbox: collections.deque[_Message] = collections.deque()
+        self._inbox: collections.deque[Message | _Event] = collections.deque()
+        self._shut = retired  # a retire shut the inbox: later submits are answered at once
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
         self._thread: threading.Thread | None = None
-        # How many tools use this owner (a tool and its shallow copies): the last one dropped
-        # closes the session.
-        self._users = 0
-        # The owner loop's state: only the owner's thread reads and writes it.
-        self._holder: _Holder | None = None  # the session new calls go to (opening or open)
-        self._holders: set[_Holder] = set()  # every session not left yet, draining ones too
-        self._pending: collections.deque[_CallMessage] = collections.deque()  # wait for a session
-        self._running: set[_CallMessage] = set()  # calls whose task runs
-        self._opening: asyncio.Task[None] | None = None
-        self._refreshing: asyncio.Task[bool] | None = None
+        self._users = 0  # the tool and its shallow copies: the last one dropped closes it
+        # The state: only ``_handle`` changes it, on the owner's thread.
+        self._state = _State.RETIRED if retired else _State.IDLE
+        self._client = client
+        self._conn: _Conn | None = None  # the session new calls go to (opening or open)
+        self._conns: set[_Conn] = set()  # every session not left yet, draining ones too
+        self._pending: collections.deque[_CallRecord] = collections.deque()  # wait for a session
+        self._records: dict[_Call, _CallRecord] = {}  # every call not answered yet
+        self._refreshing: asyncio.Task[Client | None] | None = None
+        self._closes: list[concurrent.futures.Future[object]] = []  # answered once closed
 
     # --- any thread --------------------------------------------------------------------------
 
     @property
-    def client(self) -> Any:
+    def client(self) -> Client:
         return self._client
-
-    @client.setter
-    def client(self, client: Any) -> None:
-        with self._lock:
-            if client is self._client:
-                return
-            self._client = client
-        self.submit(_ReplaceClient())
 
     @property
     def retired(self) -> bool:
-        return self._retired
+        return self._shut
 
     @property
     def state(self) -> str:
-        """``idle``, ``opening``, ``open`` or ``retired``: derived, for reading (the owner's own
-        state is its holder, its opening and its retired flag; a broken session is dropped and
-        the next call opens again, a close returns to ``idle``)."""
-        if self._retired:
-            return "retired"
-        if self._opening is not None:
-            return "opening"
-        holder = self._holder
-        return "open" if holder is not None and holder.usable else "idle"
+        """The state's name, for reading; ``retired`` as soon as a retire was submitted."""
+        return _State.RETIRED.value if self._shut else self._state.value
 
     @property
     def thread(self) -> threading.Thread | None:
         """The owner's thread while it runs."""
         return self._thread
 
-    def adopt(self, tool: Any) -> None:
+    def adopt(self, tool: object) -> None:
         """Count ``tool`` as a user; once every user is dropped, the session is closed."""
         with self._lock:
             self._users += 1
@@ -1113,46 +1096,36 @@ class _SessionOwner:
         if last:
             self.submit(_Close())
 
-    def submit(self, message: _Message) -> concurrent.futures.Future[Any]:
+    def submit(self, message: Message) -> concurrent.futures.Future[object]:
         """Queue ``message``; any thread, any loop. Returns its answer's future.
 
-        After a retire, a call fails at once. A control message while the owner is not running
-        (no session, nothing in flight) is answered at once: there is nothing to stop.
+        After a retire a call fails at once, saying the server was disconnected. A close while
+        the owner is not running is answered at once: nothing runs.
         """
         with self._lock:
-            if isinstance(message, _CallMessage) and self._retired:
-                message.future.set_exception(self.disconnected())
+            if self._shut and isinstance(message, _Call):
+                _settle(message.future, error=self.disconnected())
                 return message.future
-            if isinstance(message, _Retire):
-                self._retired = True
-            if self._loop is None:
-                if not isinstance(message, _CallMessage):
-                    message.future.set_result(None)
+            if isinstance(message, _Close):
+                self._shut = self._shut or message.retire
+                if self._loop is None:
+                    _settle(message.future)
                     return message.future
+            if self._loop is None:
                 self._start()
-            self._inbox.append(message)
-            self._poke_threadsafe()
-        if isinstance(message, _CallMessage):
-            message.future.add_done_callback(self._cancelled_by_caller(message))
+            self._put(message)
+        if isinstance(message, _Call):
+            message.future.add_done_callback(
+                lambda answer: answer.cancelled() and self._put(_CallCancelled(message))
+            )
         return message.future
 
-    def _cancelled_by_caller(
-        self, message: _CallMessage
-    ) -> Callable[[concurrent.futures.Future[Any]], None]:
-        def done(future: concurrent.futures.Future[Any]) -> None:
-            if future.cancelled():
-                self._on_owner_loop(lambda: self._cancel(message))
-
-        return done
-
-    def _on_owner_loop(self, step: Callable[[], None]) -> None:
+    def _put(self, item: Message | _Event) -> None:
+        """Queue ``item`` for the owner's loop, if it runs; any thread."""
         with self._lock:
-            if self._loop is not None:
-                self._loop.call_soon_threadsafe(step)
-
-    def _poke_threadsafe(self) -> None:
-        assert self._loop is not None and self._wake is not None
-        self._loop.call_soon_threadsafe(self._wake.set)
+            if self._loop is not None and self._wake is not None:
+                self._inbox.append(item)
+                self._loop.call_soon_threadsafe(self._wake.set)
 
     def _start(self) -> None:
         """Start the owner's thread and loop (under ``_lock``)."""
@@ -1182,396 +1155,400 @@ class _SessionOwner:
     def disconnected(self) -> ConnectionError:
         return ConnectionError(f"MCP server {self.server!r} was disconnected")
 
-    # --- the owner's thread ----------------------------------------------------------------------
-
-    def _poke(self) -> None:
-        if self._wake is not None:
-            self._wake.set()
-
-    def _idle(self) -> bool:
-        return not (
-            self._holders
-            or self._pending
-            or self._running
-            or self._opening is not None
-            or (self._refreshing is not None and not self._refreshing.done())
-        )
+    # --- the owner's thread: the loop, and the one place the state changes --------------------
 
     async def _serve(self) -> None:
-        wake = self._wake
-        assert wake is not None
+        while (item := await self._next()) is not None:
+            try:
+                self._handle(item)
+            except Exception as exc:  # pragma: no cover - a bug: answer, keep serving
+                logger.exception("MCP session owner failed on %s", type(item).__name__)
+                if isinstance(item, _Call | _Close | _ReplaceClient):
+                    _settle(item.future, error=ConnectionError(f"MCP session owner bug: {exc!r}"))
+
+    async def _next(self) -> Message | _Event | None:
+        """The next input; None once there is nothing left to do (the thread ends)."""
+        assert self._wake is not None
         while True:
             with self._lock:
-                message = self._inbox.popleft() if self._inbox else None
-                if message is None and self._idle():
-                    # Nothing left: the next message starts a new thread.
-                    self._loop = self._wake = None
-                    self._thread = None
-                    return
-            if message is None:
-                wake.clear()
-                await wake.wait()
-                continue
-            try:
-                await self._handle(message)
-            except BaseException as exc:  # pragma: no cover - a bug: answer, keep serving
-                logger.exception("MCP session owner failed on %s", type(message).__name__)
-                _settle(
-                    message.future, error=ConnectionError(f"the MCP session owner failed: {exc!r}")
+                if self._inbox:
+                    return self._inbox.popleft()
+                if not (self._conns or self._records or self._refreshing or self._closes):
+                    self._loop = self._wake = self._thread = None  # the next call starts anew
+                    return None
+                self._wake.clear()
+            await self._wake.wait()
+
+    def _handle(self, item: Message | _Event) -> None:
+        """Take one input: the only place the owner's state changes (with what it calls)."""
+        match item:
+            case _Call():
+                self._take(item)
+            case _CallCancelled(call=call):
+                self._cancel(call)
+            case _ReplaceClient(client=client):
+                self._replace(client)
+                _settle(item.future)
+            case _Close(retire=retire):
+                self._close(item.future, retire)
+            case _Opened(conn=conn, session=session):
+                if conn is self._conn:  # else replaced or stopped while it opened
+                    conn.session = session
+                    self._state = _State.OPEN
+            case _SessionLeft(conn=conn, error=error):
+                self._left(conn, error)
+            case _CallFinished(record=record, outcome=outcome):
+                self._finished(record, outcome)
+            case _Refreshed(client=client, refusal=refusal):
+                self._refreshed(client, refusal)
+            case _:
+                assert_never(item)
+        self._advance()
+
+    def _advance(self) -> None:
+        """Move on from the state the last input left: open, send, or end a close."""
+        match self._state:
+            case _State.IDLE if self._pending and not _reuses_session(self._client):
+                while self._pending:  # each call on a session of its own
+                    record = self._pending.popleft()
+                    self._start_attempt(record, self._attempt_alone(record, self._client))
+            case _State.IDLE if self._pending:
+                self._conn = conn = _Conn(self._client)
+                self._conns.add(conn)
+                conn.task = self._spawn(
+                    self._hold(conn), lambda done: _SessionLeft(conn, _left(done))
                 )
+                self._state = _State.OPENING
+            case _State.OPEN if self._pending:
+                self._send_pending()
+            case _State.CLOSING | _State.RETIRING if not (
+                self._conns or any(r.task for r in self._records.values())
+            ):
+                if self._state is _State.RETIRING and self._refreshing is not None:
+                    return
+                for future in self._closes:
+                    _settle(future)
+                self._closes.clear()
+                if self._state is _State.RETIRING:
+                    self._state = _State.RETIRED
+                else:
+                    self._state = _State.REFRESHING if self._refreshing else _State.IDLE
+                    self._advance()
 
-    async def _handle(self, message: _Message) -> None:
-        if isinstance(message, _CallMessage):
-            if message.future.done():
-                return  # cancelled before it was taken
-            if not getattr(self._client, "reuse_session", True):
-                self._start_task(message, self._call_per_session(message))
-            else:
-                self._pending.append(message)
-                self._pump()
-        elif isinstance(message, _ReplaceClient):
-            self._client_replaced()
-            _settle(message.future)
-        elif isinstance(message, _Close):
-            await self._shut_down(retire=isinstance(message, _Retire))
-            _settle(message.future)
+    def _send_pending(self) -> None:
+        conn = self._conn
+        assert conn is not None and conn.session is not None
+        failure = _failed_with(conn.session)
+        if failure is not None:
+            # Its client reported it ended before the calls went out: nothing was sent on it.
+            self._drain(conn)
+            for record in list(self._pending):
+                self._retry(record, _Outcome(_Kind.NOT_SENT, cause=failure))
+            self._advance()
+            return
+        while self._pending:
+            record = self._pending.popleft()
+            record.conn = conn
+            conn.calls.add(record)
+            self._start_attempt(record, self._attempt(conn, record.call))
 
-    def _start_task(self, call: _CallMessage, work: Coroutine[Any, Any, Any]) -> None:
-        loop = asyncio.get_running_loop()
-        context = call.context.copy() if call.context is not None else contextvars.Context()
-        call.task = task = loop.create_task(self._answer(call, work), context=context)
-        self._running.add(call)
-        task.add_done_callback(lambda _: self._call_done(call, task, work))
+    def _take(self, call: _Call) -> None:
+        if call.future.done():
+            return  # cancelled before it was taken
+        if self._state is _State.RETIRED:
+            _settle(call.future, error=self.disconnected())
+            return
+        record = _CallRecord(call)
+        self._records[call] = record
+        self._pending.append(record)
 
-    def _call_done(
-        self, call: _CallMessage, task: asyncio.Task[None], work: Coroutine[Any, Any, Any]
-    ) -> None:
-        # Also for a task cancelled before it started, which ran nothing of ``_answer``.
-        if task.cancelled():
-            work.close()  # never started: no "coroutine was never awaited"
-            _settle(call.future, error=self._closed_during_the_call(call))
-        self._running.discard(call)
-        if call.task is task:
-            call.task = None
-        for holder in list(self._holders):
-            if call in holder.calls:
-                holder.calls.discard(call)
-                if holder.draining and not holder.calls:
-                    holder.stop()
-        self._poke()
-
-    async def _answer(self, call: _CallMessage, work: Coroutine[Any, Any, Any]) -> None:
-        """Run one attempt of ``call`` and answer it, unless it went back to the queue."""
-        try:
-            result = await work
-        except asyncio.CancelledError:
-            # Cancelled by its caller (answered: cancelled), by a close (answered: closed during
-            # the call), or by the loop's end.
-            _settle(call.future, error=self._closed_during_the_call(call))
-            raise
-        except BaseException as exc:
-            _settle(call.future, error=exc)
-        else:
-            if result is not _REQUEUED:
-                _settle(call.future, result=result)
-
-    def _cancel(self, call: _CallMessage) -> None:
-        """Its caller gave up: forget a queued call, cancel a running one (the SDK tells the
+    def _cancel(self, call: _Call) -> None:
+        """Its caller gave up: forget a waiting call, cancel a running one (the SDK tells the
         server). An opening nobody waits for any more stops: it may wait for a person to sign in,
         and must end with the turn that asked for it."""
-        if call in self._pending:
-            self._pending.remove(call)
-            if not self._pending and self._opening is not None:
-                self._opening.cancel()
-        if call.task is not None:
-            call.task.cancel()
-        self._poke()
-
-    # --- sessions ------------------------------------------------------------------------------
-
-    def _pump(self) -> None:
-        """Send the queued calls to the session, opening one when there is none to use."""
-        while self._pending:
-            if self._opening is not None:
-                return  # they wait for it
-            holder = self._holder
-            if holder is not None and holder.usable and holder.client is self._client:
-                call = self._pending.popleft()
-                holder.calls.add(call)
-                self._start_task(call, self._call_on(call, holder))
-                continue
-            if holder is not None:
-                # It opened, but it ended, its client reported it failed (``failed_with``), or
-                # its client was replaced (a token refresh): nothing of the queued calls was sent
-                # on it. They go to a new session, a bounded number of times.
-                failure = holder.failed_with()
-                self._retire(holder)
-                for call in list(self._pending):
-                    self._count_unsent(call, failure)
-                continue
-            self._opening = opening = asyncio.get_running_loop().create_task(
-                self._open(), context=contextvars.Context()
-            )
-            opening.add_done_callback(self._opened)
-
-    def _opened(self, opening: asyncio.Task[None]) -> None:
-        # Also for an opening cancelled before it started, which ran nothing of ``_open``.
-        if self._opening is opening:
-            self._opening = None
-        self._pump()
-        self._poke()
-
-    async def _open(self) -> None:
-        """Open a session for the queued calls; on a failure decide whether they wait for another."""
-        holder = _Holder(self._client)
-        self._holder = holder
-        self._holders.add(holder)
-        holder.task.add_done_callback(lambda _: self._left(holder))
-        try:
-            await asyncio.shield(holder.ready)
-        except asyncio.CancelledError:
-            # Closed, or every caller gave up: stop the opening (its teardown goes on alone).
-            self._drop(holder)
-            raise
-        except _OpeningReplaced:
-            self._drop(holder)
-            for call in list(self._pending):
-                self._count_unsent(call, None)
-        except Exception as exc:
-            self._drop(holder)
-            await self._opening_failed(holder, exc)
-        # ``_opened`` sends the queued calls.
-
-    async def _opening_failed(self, holder: _Holder, exc: BaseException) -> None:
-        """The queued calls were not sent: they wait for another opening when it may help.
-
-        Once when the client saw the opening fail (``SessionOpenFailed``), or when the server
-        refused it with HTTP 401 and the access token could be refreshed (once for all of them).
-        An opening refused after the client was replaced opens on the new one.
-        """
-        if holder.client is not self._client:
-            return  # replaced while it opened: the queued calls open on the new client
-        failure = _classify(exc)
-        retry = failure is _Failure.OPEN_FAILED
-        if failure is _Failure.UNAUTHORIZED and self._pending:
-            tool = self._pending[0].tool
-            if getattr(tool, "_refresh_ctx", None):
-                retry = await self._refresh(tool, holder.client)
-        for call in list(self._pending):
-            if retry and not call.reopened:
-                call.reopened = True
-            else:
-                self._pending.remove(call)
-                _settle(call.future, error=exc)
-
-    async def _refresh(self, tool: Any, refused: Any) -> bool:
-        """Refresh the access token once for every call refused on ``refused``; True on success.
-
-        A refresh in progress is shared; a client replaced since the refusal is used as it is.
-        The refresh is shielded: a close does not cut it off halfway (a server that rotates its
-        refresh tokens would refuse the next one); a retire does.
-        """
-        if self._client is not refused:
-            return True
-        if self._refreshing is None or self._refreshing.done():
-            self._refreshing = asyncio.get_running_loop().create_task(
-                self._refresh_with(tool), context=contextvars.Context()
-            )
-            self._refreshing.add_done_callback(lambda _: self._poke())
-        return await asyncio.shield(self._refreshing)
-
-    @staticmethod
-    async def _refresh_with(tool: Any) -> bool:
-        try:
-            return bool(await tool._refresh_access_token())
-        except Exception:
-            return False
-
-    def _client_replaced(self) -> None:
-        holder = self._holder
-        if holder is None or holder.client is self._client:
+        record = self._records.get(call)
+        if record is None:
             return
-        if not holder.ready.done():
-            # Opening on the old client: nothing was sent on it. The queued calls open again on
-            # the new client (``_OpeningReplaced``).
-            holder.replace()
+        if record.task is not None:
+            record.task.cancel()
             return
-        self._retire(holder)  # the calls in flight on it get their answers first
-        # Calls still queued for it (it opened, ``_opened`` has not run yet) open again.
-        for call in list(self._pending):
-            self._count_unsent(call, None)
-        self._pump()
+        self._pending.remove(record)
+        del self._records[call]
+        if self._state is _State.OPENING and not self._pending and self._conn is not None:
+            self._stop(self._conn)
+            self._conn = None
+            self._state = _State.IDLE
 
-    def _left(self, holder: _Holder) -> None:
-        self._holders.discard(holder)
-        if self._holder is holder:
-            self._holder = None
-        self._poke()
+    def _replace(self, client: Client) -> None:
+        if client is self._client:
+            return
+        self._client = client
+        conn = self._conn
+        if self._state is _State.OPENING and conn is not None:
+            # Opening on the old client: nothing was sent on it; the calls open on the new one.
+            self._stop(conn)
+            self._conn = None
+            self._state = _State.IDLE
+            for record in list(self._pending):
+                self._retry(record, _Outcome(_Kind.NOT_SENT))
+        elif self._state is _State.OPEN and conn is not None:
+            self._drain(conn)  # the calls in flight on it get their answers first
 
-    def _retire(self, holder: _Holder) -> None:
-        """Take no new call on ``holder``; close it once the calls in flight have their answers."""
-        holder.draining = True
-        if self._holder is holder:
-            self._holder = None
-        if not holder.calls:
-            holder.stop()
-
-    def _drop(self, holder: _Holder) -> None:
-        holder.stop()
-        if self._holder is holder:
-            self._holder = None
-
-    def _count_unsent(self, call: _CallMessage, failure: BaseException | None) -> bool:
-        """Nothing of ``call`` left: let it go to a new session, a bounded number of times.
-
-        Returns whether it may; otherwise it is answered, saying it was not sent.
-        """
-        call.unsent += 1
-        if call.unsent <= _MAX_OPENINGS_REPLACED:
-            return True
-        if call in self._pending:
-            self._pending.remove(call)
-        error: BaseException = (
-            self._replaced_too_often(call.unsent)
-            if failure is None
-            else self._failed_too_often(call.unsent, failure)
+    def _close(self, future: concurrent.futures.Future[object], retire: bool) -> None:
+        """No new session; calls in flight fail at once, waiting ones as not sent; the sessions
+        close (a bounded wait). A retire also stops a token refresh, and waits for it."""
+        if self._state is _State.RETIRED:
+            _settle(future)
+            return
+        self._closes.append(future)
+        waiting = (
+            self._closed_while_refreshing()
+            if self._refreshing is not None
+            else ConnectionError(_CLOSED_WHILE_OPENING)
         )
-        if failure is not None:
-            error.__cause__ = failure
-        _settle(call.future, error=error)
+        if retire and self._refreshing is not None:
+            self._refreshing.cancel()
+        for record in list(self._records.values()):
+            if record.task is None:
+                self._fail(record, waiting)
+            else:
+                _settle(record.call.future, error=self._closed_during_the_call(record))
+                record.task.cancel()
+        self._pending.clear()
+        loop = asyncio.get_running_loop()
+        for conn in self._conns:
+            self._stop(conn)
+            # A server that hangs can hold the teardown: a bounded wait, then it is cancelled.
+            if conn.task is not None:
+                loop.call_later(_close_seconds(), conn.task.cancel)
+        self._conn = None
+        retiring = retire or self._state is _State.RETIRING
+        self._state = _State.RETIRING if retiring else _State.CLOSING
+
+    def _left(self, conn: _Conn, error: BaseException | None) -> None:
+        self._conns.discard(conn)
+        if conn is not self._conn:
+            return  # stopped or drained before: its calls had their answers or get them
+        self._conn = None
+        opening = self._state is _State.OPENING
+        self._state = _State.IDLE
+        if not opening:
+            return  # an open session ended: its calls in flight see it, the next call reopens
+        outcome = _outcome(error or ConnectionError(_CLOSED_WHILE_OPENING), opened=False)
+        if outcome.kind is _Kind.REFUSED:
+            self._refused(list(self._pending), outcome, conn.client)
+        else:
+            for record in list(self._pending):
+                self._retry(record, outcome)
+
+    def _finished(self, record: _CallRecord, outcome: _Outcome | None) -> None:
+        conn, record.task, record.conn = record.conn, None, None
+        if conn is not None:
+            conn.calls.discard(record)
+        if outcome is None:  # cancelled: by its caller, or by a close that answered it
+            self._fail(record, self._closed_during_the_call(record))
+        elif outcome.kind is _Kind.SENT:
+            self._answer(record, outcome)
+        elif outcome.kind is _Kind.REFUSED:
+            self._refused([record], outcome, self._client)
+            if record.call in self._records:
+                self._pending.appendleft(record)
+        elif outcome.kind is _Kind.NOT_SENT:
+            if conn is not None:
+                self._drop(conn)
+            if self._retry(record, outcome):
+                self._pending.appendleft(record)
+        elif conn is not None and outcome.ended and not conn.task.done():
+            # The session ends under the call: its task reports why once it has left.
+            self._drain(conn)
+            record.task = self._spawn(
+                _reason(conn, outcome), lambda done: _CallFinished(record, _result(done))
+            )
+        else:
+            if conn is not None:
+                self._drain(conn)
+                if outcome.ended:
+                    outcome = replace(outcome, cause=_left(conn.task) or outcome.cause, ended=False)
+            self._answer(record, outcome)
+        if conn is not None and conn is not self._conn and not conn.calls:
+            self._stop(conn)  # the last call of a session that takes no new ones
+
+    def _refreshed(self, client: Client | None, refusal: BaseException) -> None:
+        self._refreshing = None
+        if client is not None:
+            self._replace(client)
+        if self._state is not _State.REFRESHING:
+            return
+        self._state = _State.IDLE
+        if client is None:
+            for record in list(self._pending):
+                self._fail(record, refusal)
+
+    # --- the retry policy -----------------------------------------------------------------
+
+    def _retry(self, record: _CallRecord, outcome: _Outcome) -> bool:
+        """Spend one of ``record``'s resends on a provably unsent attempt; True if it may go
+        again (it stays waiting), else it is answered, saying it was not sent."""
+        record.attempts_left -= 1
+        if record.attempts_left >= 0:
+            return True
+        self._answer(record, outcome)
         return False
 
-    async def _unsent(self, call: _CallMessage, holder: _Holder, failure: BaseException) -> Any:
-        """The call's own request provably did not leave ``holder``: queue it for a new session.
+    def _refused(self, records: list[_CallRecord], outcome: _Outcome, client: Client) -> None:
+        """An opening was refused before ``records`` were sent: they go again on a client that
+        was replaced meanwhile, or after a token refresh (HTTP 401; once for all of them)."""
+        if client is not self._client:
+            for record in records:
+                self._retry(record, outcome)
+            return
+        if self._refresh is None or not _unauthorized(outcome.cause):
+            for record in records:
+                self._answer(record, outcome)
+            return
+        for record in records:
+            if record.attempts_left <= 0:
+                self._answer(record, outcome)
+            else:
+                record.attempts_left -= 1
+        if self._refreshing is None:
+            refusal = outcome.cause
+            assert refusal is not None
+            self._refreshing = self._spawn(
+                _refreshed(self._refresh), lambda done: _Refreshed(_result(done), refusal)
+            )
+        self._state = _State.REFRESHING
 
-        This is the no-resend rule's only resend on an open session (``_NotSent``): the client
-        reported the session ended, the SDK's dispatcher is closed, the write found the stream
-        closed, or the request could not connect. Anything else may have run and is not sent again.
-        """
-        self._drop(holder)
-        if not self._count_unsent(call, failure):
-            return _REQUEUED  # answered: failed too often
-        await holder.wait_left(_OWNER_REPORT_SECONDS)
-        if call.future.done():
-            return _REQUEUED  # cancelled or closed meanwhile
-        self._pending.appendleft(call)
-        self._pump()
-        return _REQUEUED
+    # --- sessions and attempts, as tasks that report through the inbox ------------------------
 
-    async def _call_on(self, call: _CallMessage, holder: _Holder) -> Any:
-        """One attempt of ``call`` on the open session of ``holder``."""
-        session = holder.ready.result()
-        _CALL.set(_Attempt())  # this task's own context: whether its request has left
-        call.started = True
-        request = asyncio.ensure_future(session.call_tool(call.name, call.args))
+    def _spawn[T](
+        self,
+        work: Coroutine[Any, Any, T],
+        report: Callable[[asyncio.Task[T]], _Event],
+        context: contextvars.Context | None = None,
+    ) -> asyncio.Task[T]:
+        """Run ``work`` as a task (in an empty context by default); its end is a message."""
+        task = asyncio.get_running_loop().create_task(
+            work, context=context or contextvars.Context()
+        )
+        task.add_done_callback(lambda done: self._put(report(done)))
+        return task
+
+    def _start_attempt(self, record: _CallRecord, work: Coroutine[Any, Any, _Outcome]) -> None:
+        record.task = self._spawn(
+            work, lambda done: _CallFinished(record, _result(done)), record.call.context.copy()
+        )
+
+    def _stop(self, conn: _Conn) -> None:
+        conn.stop.set()
+        if conn.session is None and conn.task is not None:
+            conn.task.cancel()  # still opening, perhaps waiting for a person to sign in
+
+    def _drain(self, conn: _Conn) -> None:
+        """Take no new call on ``conn``; it closes after the calls in flight on it."""
+        if conn is self._conn:
+            self._conn = None
+            self._state = _State.IDLE
+        if not conn.calls:
+            self._stop(conn)
+
+    def _drop(self, conn: _Conn) -> None:
+        self._drain(conn)
+        self._stop(conn)
+
+    async def _hold(self, conn: _Conn) -> BaseException | None:
+        """Enter one session, report it open, leave it when stopped or failed; return why it
+        ended (None when it was stopped). The SDK needs one task to enter and leave it."""
+        opened = stopped = False
         try:
-            try:
-                # The transport's errors reach the holder, not this call: without the race a call
-                # would wait for its read timeout after the session is already gone.
-                await asyncio.wait({request, holder.task}, return_when=asyncio.FIRST_COMPLETED)
-            except asyncio.CancelledError:
-                request.cancel()  # the session stays open for the next calls
-                raise
-        finally:
-            holder.calls.discard(call)
-            if holder.draining and not holder.calls:
-                holder.stop()  # the last call of a session that takes no new ones
-        if not request.done():
-            request.cancel()
-            await asyncio.gather(request, return_exceptions=True)
-            self._drop(holder)
-            raise self._ended_under_a_call(holder) from holder.error
-        if request.cancelled():
-            # Nobody cancelled this call: the SDK cancelled it because its transport died (mcp
-            # 2.x does so for a transport error outside its own catches, such as a JSON reply that
-            # breaks off). That is not the caller's cancellation.
-            self._drop(holder)
-            await holder.wait_left(_OWNER_REPORT_SECONDS)
-            raise self._ended_under_a_call(holder) from holder.error
-        try:
-            return request.result()
+            async with conn.client.connect_to_server() as session:
+                _patch_send(session)
+                opened = True
+                self._put(_Opened(conn, session))
+                failure = await _stopped_or_failed(conn.stop, session)
+                if failure is not None:
+                    raise failure  # the client saw it end where the SDK tells nobody
+                stopped = True
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            failure = _classify(exc)
-            if failure is _Failure.NOT_SENT:
-                unsent = next(e for e in _flatten_exceptions(exc) if isinstance(e, _NotSent))
-                return await self._unsent(call, holder, unsent.failure)
-            reported = _failed_with(session) is not None
-            if failure is _Failure.HEALTHY and not (holder.task.done() or reported):
-                raise  # an error around a healthy session, which keeps its state
-            # No new call on this session; the calls in flight on it get their answers.
-            self._retire(holder)
-            if (reported or failure is _Failure.ENDED) and not holder.calls:
-                # The session ended under the call: its holder reports why (an error of the
-                # transport or of the HTTP client's auth) once it has left it.
-                await holder.wait_left(_OWNER_REPORT_SECONDS)
-            raise self._ended_under_a_call(holder, exc) from (holder.error or exc)
+            if stopped:
+                return None  # we closed it; what the teardown raises is not why it ended
+            if opened:
+                # Types and statuses only: an HTTP error's text holds the server's URL, whose
+                # query may carry a secret.
+                logger.debug(
+                    "MCP session ended by its transport: %s",
+                    ", ".join(_type_and_status(leaf) for leaf in _flatten_exceptions(exc)),
+                )
+            return exc
+        except BaseException as exc:
+            # A KeyboardInterrupt or SystemExit inside the SDK's task groups arrives as a
+            # BaseExceptionGroup. It must not end the owner's loop; the callers get an error.
+            return ConnectionError(f"the MCP session ended: {type(exc).__name__}")
+        return None
 
-    async def _call_per_session(self, call: _CallMessage) -> Any:
-        """One call on a session of its own (``reuse_session = False``, such as SSE).
+    async def _attempt(self, conn: _Conn, call: _Call) -> _Outcome:
+        """One attempt of ``call`` on ``conn``'s open session: send, await, say what it means."""
+        assert conn.session is not None and conn.task is not None
+        _CALL.set(_Attempt())  # this task's own context: whether its request has left
+        request = asyncio.ensure_future(conn.session.call_tool(call.name, call.args))
+        try:
+            # The transport's errors reach the session's task, not this call: without the race a
+            # call would wait for its read timeout after the session is already gone.
+            await asyncio.wait({request, conn.task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            request.cancel()  # cancelled or cut off; the session stays open for the next calls
+        await asyncio.wait({request})
+        if not request.cancelled() and request.exception() is None:
+            return _Outcome(_Kind.SENT, session_usable=True, result=request.result())
+        failed = conn.task.done() or _failed_with(conn.session) is not None
+        error = None if request.cancelled() else request.exception()
+        return _outcome(error, opened=True, failed=failed)
 
-        An opening refused with HTTP 401 was not sent: the token is refreshed and the call goes
-        once more. A 401 once the session opened may come after the call ran: not sent again.
-        """
-        attempt = _Attempt()
-        client = self._client
+    async def _attempt_alone(self, record: _CallRecord, client: Client) -> _Outcome:
+        """One attempt of a call on a session of its own (``reuse_session = False``, as SSE)."""
+        opened = False
         try:
             async with client.connect_to_server() as session:
-                attempt.sent = call.started = True
-                return await session.call_tool(call.name, call.args)
+                opened = True
+                result = await session.call_tool(record.call.name, record.call.args)
         except Exception as exc:
-            refusal = _classify(exc) is _Failure.UNAUTHORIZED and not attempt.sent
-            if not (refusal and getattr(call.tool, "_refresh_ctx", None)):
-                raise
-            if not await self._refresh(call.tool, client):
-                raise
-        try:
-            async with self._client.connect_to_server() as session:
-                call.started = True
-                return await session.call_tool(call.name, call.args)
-        except Exception as again:
-            raise _FailedAfterRefresh(again) from again
+            return _outcome(exc, opened=opened)
+        return _Outcome(_Kind.SENT, result=result)
 
-    async def _shut_down(self, *, retire: bool) -> None:
-        """Close: no new session; calls in flight fail at once, queued ones as not sent; the
-        sessions close (a bounded wait). A retire also stops a token refresh, and waits for it."""
-        refreshing = self._refreshing is not None and not self._refreshing.done()
-        opening = self._opening
-        if opening is not None:
-            opening.cancel()
-        queued = self._closed_while_refreshing() if refreshing else None
-        for call in list(self._pending):
-            _settle(call.future, error=queued or ConnectionError(_CLOSED_WHILE_OPENING))
-        self._pending.clear()
-        for call in list(self._running):
-            _settle(call.future, error=self._closed_during_the_call(call))
-            if call.task is not None:
-                call.task.cancel()
-        holders = list(self._holders)
-        self._holder = None
-        for holder in holders:
-            holder.stop()
-        if opening is not None:
-            await asyncio.wait({opening})
-        if retire and self._refreshing is not None and not self._refreshing.done():
-            self._refreshing.cancel()
-            await asyncio.wait({self._refreshing})
-        # Each is waited for, also one stopped before (retired or failed) that still tears down.
-        # A server that hangs can hold the teardown: the close waits a bounded time.
-        await asyncio.gather(*(holder.finish_closing() for holder in holders))
+    # --- answers: what callers get ------------------------------------------------------------
 
-    # --- what calls report ------------------------------------------------------------------
+    def _answer(self, record: _CallRecord, outcome: _Outcome) -> None:
+        """Answer ``record``'s call with ``outcome``: the one place an outcome becomes an error."""
+        if outcome.kind is _Kind.SENT and outcome.cause is None:
+            self._records.pop(record.call, None)
+            _settle(record.call.future, result=outcome.result)
+            return
+        match outcome.kind:
+            case _Kind.SENT | _Kind.REFUSED:
+                assert outcome.cause is not None
+                error = outcome.cause
+            case _Kind.NOT_SENT:
+                error = self._not_sent_too_often(_MAX_RESENDS - record.attempts_left, outcome.cause)
+            case _Kind.MAY_HAVE_RUN:
+                error = self._ended_under_a_call(outcome.cause)
+        self._fail(record, error)
 
-    def _closed_during_the_call(self, call: _CallMessage) -> ConnectionError:
-        """What a call reports when the tool was closed while its task ran."""
-        if not call.started:
+    def _fail(self, record: _CallRecord, error: BaseException) -> None:
+        if record in self._pending:
+            self._pending.remove(record)
+        self._records.pop(record.call, None)
+        _settle(record.call.future, error=error)
+
+    def _closed_during_the_call(self, record: _CallRecord) -> ConnectionError:
+        """What a call reports when the tool was closed while its attempt ran."""
+        if not record.started():
             return ConnectionError(
                 f"the session with MCP server {self.server!r} was closed before the call was "
                 "sent; the call was not sent"
             )
-        return ConnectionError(
-            f"the session with MCP server {self.server!r} was closed during the call; "
-            "the call may have run"
-        )
+        return self._ended_under_a_call(None)
 
     def _closed_while_refreshing(self) -> ConnectionError:
         """What a call reports when the tool was closed while its opening's refresh ran."""
@@ -1580,47 +1557,78 @@ class _SessionOwner:
             "a token refresh to open; the call was not sent"
         )
 
-    def _replaced_too_often(self, times: int) -> _OpeningReplaced:
-        """What a call reports when its session was replaced each time before it was sent."""
-        return _OpeningReplaced(
-            f"the session with MCP server {self.server!r} was replaced {times} times "
-            "before the call could be sent (a new client each time); the call was not sent"
-        )
-
-    def _failed_too_often(self, times: int, failure: BaseException) -> SessionOpenFailed:
-        """What a call reports when each session it opened failed before the call was sent."""
+    def _not_sent_too_often(self, times: int, failure: BaseException | None) -> ConnectionError:
+        """What a call reports when each session it went to ended or was replaced before it
+        was sent (``failure`` None: its client was replaced each time)."""
+        if failure is None:
+            return SessionOpenFailed(
+                f"the session with MCP server {self.server!r} was replaced {times} times "
+                "before the call could be sent (a new client each time); the call was not sent"
+            )
         details = _describe_exceptions(_flatten_exceptions(failure))
-        return SessionOpenFailed(
+        error = SessionOpenFailed(
             f"the session with MCP server {self.server!r} failed {times} times before "
             "the call could be sent"
             + (f" ({details})" if details else "")
             + "; the call was not sent"
         )
+        error.__cause__ = failure
+        return error
 
-    def _ended_under_a_call(
-        self, holder: _Holder, exc: BaseException | None = None
-    ) -> ConnectionError:
+    def _ended_under_a_call(self, error: BaseException | None) -> ConnectionError:
         """What a call reports when its session ended under it: the server may have run it."""
-        error = holder.error or exc
         if error is None:
             return ConnectionError(
                 f"the session with MCP server {self.server!r} was closed during the call; "
                 "the call may have run"
             )
         details = _describe_exceptions(_flatten_exceptions(error))
-        return ConnectionError(
+        ended = ConnectionError(
             f"the session with MCP server {self.server!r} ended during the call"
             + (f" ({details})" if details else "")
             + "; the call may have run"
         )
+        ended.__cause__ = error
+        return ended
 
 
-class _FailedAfterRefresh(Exception):
-    """A call on a session of its own failed again after the token refresh its opening needed."""
+def _result[T](task: asyncio.Task[T]) -> T | None:
+    """A finished task's result; None when it was cancelled."""
+    return None if task.cancelled() else task.result()
 
-    def __init__(self, error: BaseException) -> None:
-        super().__init__(str(error))
-        self.error = error
+
+def _left(task: asyncio.Task[BaseException | None] | None) -> BaseException | None:
+    """Why a session's task (``_SessionOwner._hold``) ended, once it has: None if it was stopped."""
+    return None if task is None or not task.done() or task.cancelled() else task.result()
+
+
+async def _stopped_or_failed(stop: asyncio.Event, session: Any) -> BaseException | None:
+    """Wait until stopped, or until the session's client reports that it ended."""
+    failed = _session_failure(session)
+    if failed is None:
+        await stop.wait()
+        return None
+    stopping = asyncio.ensure_future(stop.wait())
+    try:
+        await asyncio.wait({stopping, failed}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        stopping.cancel()
+    return _failed_with(session)
+
+
+async def _reason(conn: _Conn, outcome: _Outcome) -> _Outcome:
+    """``outcome`` with the reason ``conn``'s session ended, once it left (a bounded wait)."""
+    assert conn.task is not None
+    await asyncio.wait({conn.task}, timeout=_OWNER_REPORT_SECONDS)
+    return replace(outcome, cause=_left(conn.task) or outcome.cause, ended=False)
+
+
+async def _refreshed(refresh: Refresh) -> Client | None:
+    """Run ``refresh``; a failed refresh is None (the calls get the refusal)."""
+    try:
+        return await refresh()
+    except Exception:
+        return None
 
 
 # The errors the MCP SDK (2.x) makes itself, as opposed to a server's JSON-RPC answer, by code
@@ -1691,18 +1699,22 @@ def _classify(exc: BaseException) -> _Failure:
     for kind, holds in (
         (_Failure.NOT_SENT, lambda leaf: isinstance(leaf, _NotSent)),
         (_Failure.OPEN_FAILED, lambda leaf: isinstance(leaf, SessionOpenFailed)),
-        (
-            _Failure.UNAUTHORIZED,
-            lambda leaf: (
-                isinstance(leaf, httpx2.HTTPStatusError) and leaf.response.status_code == 401
-            ),
-        ),
+        (_Failure.UNAUTHORIZED, _is_401),
         (_Failure.ENDED, lambda leaf: _sdk_error(leaf) == (CONNECTION_CLOSED, "Connection closed")),
         (_Failure.MAY_HAVE_RUN, _session_ended),
     ):
         if any(holds(leaf) for leaf in leaves):
             return kind
     return _Failure.HEALTHY
+
+
+def _is_401(leaf: BaseException) -> bool:
+    return isinstance(leaf, httpx2.HTTPStatusError) and leaf.response.status_code == 401
+
+
+def _unauthorized(exc: BaseException | None) -> bool:
+    """Whether the server refused with HTTP 401 (somewhere in ``exc``'s groups)."""
+    return exc is not None and any(_is_401(leaf) for leaf in _flatten_exceptions(exc))
 
 
 def _session_ended(leaf: BaseException) -> bool:
@@ -1760,7 +1772,7 @@ def release_tool(tool: Any, *, retire: bool = False) -> None:
     """
     owner = _owner_of(tool)
     if owner is not None:
-        owner.submit(_Retire() if retire else _Close())
+        owner.submit(_Close(retire=retire))
 
 
 async def forget_tool(tool: Any) -> None:
@@ -1771,7 +1783,7 @@ async def forget_tool(tool: Any) -> None:
     """
     owner = _owner_of(tool)
     if owner is not None:
-        await asyncio.wrap_future(owner.submit(_Forget()))
+        await asyncio.wrap_future(owner.submit(_Close(retire=True)))
 
 
 class MCPTool:
@@ -1818,25 +1830,25 @@ class MCPTool:
         """
         self._server_name = server_name
         self._refresh_ctx = refresh_ctx or {}
-        self._session_owner = _SessionOwner(server_name, client)
+        self._session_owner = _SessionOwner(server_name, client, _refresher(self))
         self._session_owner.adopt(self)
 
     @property
     def _client(self) -> Any:
-        """The client sessions open on; its owner's (a token refresh replaces it)."""
+        """The client sessions open on: its owner's (a token refresh replaces it)."""
         return self._owner().client
 
     @_client.setter
-    def _client(self, client: Any) -> None:
+    def _client(self, client: Client) -> None:
+        """Replace the client: new sessions open on it, once the owner took the message."""
         owner = _owner_of(self)
         if owner is None:
             # A subclass that did not run MCPTool.__init__.
-            self._session_owner = owner = _SessionOwner(
-                getattr(self, "_server_name", type(self).__name__), client
-            )
+            name = getattr(self, "_server_name", type(self).__name__)
+            self._session_owner = owner = _SessionOwner(name, client, _refresher(self))
             owner.adopt(self)
             return
-        owner.client = client
+        owner.submit(_ReplaceClient(client))
 
     def _owner(self) -> _SessionOwner:
         owner = _owner_of(self)
@@ -1874,20 +1886,11 @@ class MCPTool:
             return await self._invoke(tool_name, clean_args)
         except MCPToolError:
             raise  # The server's own error: its message, not a transport failure.
-        except _FailedAfterRefresh as failed:
-            again = failed.error
-            if isinstance(again, MCPToolError):
-                raise again from None
-            details = _describe_exceptions(_flatten_exceptions(again))
-            raise RuntimeError(
-                f"MCP tool {tool_name!r} on {self._server_name!r} failed after a "
-                "token refresh" + (f": {details}" if details else "")
-            ) from again
         except Exception as exc:
             # Surface the *real* cause: a streaming MCP transport otherwise masks a 401 behind
             # ResponseNotRead / an opaque TaskGroup ExceptionGroup.
             details = _describe_exceptions(_flatten_exceptions(exc))
-            if _classify(exc) is _Failure.UNAUTHORIZED:
+            if _unauthorized(exc):
                 raise RuntimeError(
                     f"MCP tool {tool_name!r} on {self._server_name!r} failed: 401 "
                     f"Unauthorized (token expired and auto-refresh did not succeed). "
@@ -1914,9 +1917,7 @@ class MCPTool:
 
     async def _invoke(self, tool_name: str, clean_args: dict[str, Any]) -> Any:
         """One tool call through the tool's session owner, and what its result means."""
-        call = _CallMessage(
-            tool=self, name=tool_name, args=clean_args, context=contextvars.copy_context()
-        )
+        call = _Call(tool_name, clean_args, contextvars.copy_context())
         result = await asyncio.wrap_future(self._owner().submit(call))
 
         structured = getattr(result, "structured_content", None)
@@ -1972,23 +1973,27 @@ class MCPTool:
             if key != "_session_owner":
                 setattr(clone, key, copy.deepcopy(value, memo))
         if owner is not None:
-            fresh = _SessionOwner(owner.server, copy.deepcopy(owner.client, memo))
-            if owner.retired:
-                fresh.submit(_Retire())
+            fresh = _SessionOwner(
+                owner.server,
+                copy.deepcopy(owner.client, memo),
+                _refresher(clone),
+                retired=owner.retired,
+            )
             clone._session_owner = fresh
             fresh.adopt(clone)
         return clone
 
-    async def _refresh_access_token(self) -> bool:
-        """Refresh the OAuth access token and rebuild the client. Returns True on success.
+    async def _refresh_access_token(self) -> Client | None:
+        """Refresh the OAuth access token: a client that carries it, or None if that failed.
 
         Uses the cached refresh token via ``handle_mcp_oauth`` (use_cache=True),
-        so no human interaction is needed when a valid refresh token exists.
+        so no human interaction is needed when a valid refresh token exists. The tool's owner
+        calls it after an opening was refused with HTTP 401 (``_refresher``) and opens on it.
         """
         ctx = self._refresh_ctx
         server_url = ctx.get("server_url")
         if not server_url:
-            return False
+            return None
         try:
             token = await handle_mcp_oauth(
                 server_url=server_url,
@@ -2005,7 +2010,7 @@ class MCPTool:
             # back to the 60s factory default, so a server deliberately given a
             # longer one starts failing after its first token refresh.
             timeout = ctx.get("tool_call_timeout")
-            self._client = create_mcp_client(
+            return create_mcp_client(
                 transport=ctx.get("transport"),
                 url=server_url,
                 command=ctx.get("command"),
@@ -2014,9 +2019,23 @@ class MCPTool:
                 headers=headers,
                 **({"tool_call_timeout": timeout} if timeout is not None else {}),
             )
-            return True
         except Exception:
-            return False
+            return None
+
+
+def _refresher(tool: MCPTool) -> Refresh:
+    """The owner's ``refresh`` for ``tool``: its ``_refresh_access_token`` when it has a refresh
+    context, through a weak reference (the owner must not keep its tool alive: a dropped tool
+    closes its session)."""
+    alive = weakref.ref(tool)
+
+    async def refresh() -> Client | None:
+        current = alive()
+        if current is None or not current._refresh_ctx:
+            return None
+        return await current._refresh_access_token()
+
+    return refresh
 
 
 def _create_tool_instance(

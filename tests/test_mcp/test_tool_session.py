@@ -301,7 +301,7 @@ async def test_the_only_caller_giving_up_while_the_session_opens_stops_the_openi
     only.cancel()
     with pytest.raises(asyncio.CancelledError):
         await only
-    await _until(lambda: _owner(tool)._opening is None)  # the owner took the cancel
+    await _until(lambda: _owner(tool).state != "opening")  # the owner took the cancel
     client.gate.set()
     await asyncio.sleep(0.01)
     assert (client.opened, client.open_now) == (0, 0)  # the opening was abandoned
@@ -555,8 +555,7 @@ async def test_callers_waiting_on_one_opening_refused_with_401_share_one_refresh
         client = _Client()
         client.script = [release, release, release]  # the calls stay in flight a while
         rebuilt.append(client)
-        tool._client = client
-        return True
+        return client
 
     tool._refresh_access_token = refresh
     calls = [asyncio.create_task(tool._call_tool("bump")) for _ in range(3)]
@@ -596,8 +595,7 @@ async def test_a_call_that_starts_while_a_refresh_runs_waits_for_it_and_uses_the
         await finish.wait()
         client = _Client()
         rebuilt.append(client)
-        tool._client = client
-        return True
+        return client
 
     tool._refresh_access_token = refresh
     first = asyncio.create_task(tool._call_tool("bump"))
@@ -622,7 +620,7 @@ async def test_an_opening_refused_after_the_client_was_replaced_opens_on_the_new
     async def refresh():
         nonlocal refreshes
         refreshes += 1
-        return False
+        return None
 
     tool._refresh_access_token = refresh
     call = asyncio.create_task(tool._call_tool("bump"))
@@ -643,7 +641,7 @@ async def test_callers_waiting_on_an_opening_whose_client_was_replaced_open_on_t
     old.gate = _Gate()  # the opening hangs
     tool = _tool(old)
     waiting = asyncio.create_task(tool._call_tool("bump"))
-    await _until(lambda: _owner(tool)._opening is not None)
+    await _until(lambda: _owner(tool).state == "opening")
     tool._client = new  # what a token refresh does
     later = await tool._call_tool("bump")
     # The queued call goes first, both on the new client's one session.
@@ -690,7 +688,7 @@ async def test_a_call_that_waited_for_a_refresh_that_failed_fails_at_once_as_the
         refreshes += 1
         refreshing.set()
         await finish.wait()
-        return False
+        return None
 
     tool._refresh_access_token = refresh
     first = asyncio.create_task(tool._call_tool("bump"))
@@ -803,7 +801,7 @@ async def test_a_401_under_a_held_session_fails_the_call_and_does_not_send_it_ag
 
     async def refresh() -> bool:
         refreshed.append(True)
-        return True
+        return tool._client
 
     tool._refresh_access_token = refresh
     assert await tool._call_tool("bump") == "bump:1"
@@ -829,7 +827,7 @@ async def test_a_401_with_several_calls_in_flight_sends_none_of_them_again():
 
     async def refresh() -> bool:
         refreshed.append(True)
-        return True
+        return tool._client
 
     tool._refresh_access_token = refresh
     assert await tool._call_tool("bump") == "bump:1"
@@ -1056,7 +1054,7 @@ async def test_replaced_sessions_do_not_accumulate():
         with pytest.raises(RuntimeError):
             await tool._call_tool("bump")
     # The owner does not keep the sessions it replaced.
-    await _until(lambda: client.open_now == 0 and not _owner(tool)._holders)
+    await _until(lambda: client.open_now == 0 and not _owner(tool)._conns)
     await close_tool(tool)
 
 
@@ -1380,7 +1378,7 @@ async def test_an_http_401_in_the_middle_of_a_session_fails_and_the_next_opening
     async def refresh() -> bool:
         refreshed.append(True)
         http_server["flag"].unlink()  # the new token is accepted
-        return True
+        return tool._client
 
     tool._refresh_access_token = refresh
     try:
@@ -2342,8 +2340,7 @@ def test_a_refresh_outlives_the_caller_that_started_it_and_serves_the_next(ends)
         refreshes.append(threading.current_thread().name)
         started.set()
         await finish.wait()
-        tool._client = good
-        return True
+        return good
 
     tool._refresh_access_token = refresh
 
@@ -2398,13 +2395,14 @@ async def test_a_call_whose_session_failed_while_it_opened_is_sent_once_on_a_new
 
 
 @pytest.mark.asyncio
-async def test_an_opening_that_breaks_off_twice_fails_the_call_and_sends_nothing():
+async def test_an_opening_that_breaks_off_each_time_fails_the_call_and_sends_nothing():
+    # A failed opening sent nothing: the call goes again, within the one budget of resends.
     client = _Client()
-    client.open_breaks = 2
+    client.open_breaks = 4
     tool = _tool(client)
-    with pytest.raises(RuntimeError, match="failed while it opened.*broke off"):
+    with pytest.raises(RuntimeError, match="failed 4 times.*failed while it opened.*broke off"):
         await asyncio.wait_for(tool._call_tool("bump"), 5)
-    assert client.opened == 2 and not client.sessions
+    assert client.opened == 4 and not client.sessions
     assert await tool._call_tool("bump") == "bump:1"  # the next call tries again
     await close_tool(tool)
 
@@ -2579,8 +2577,7 @@ def test_event_loops_refused_together_share_one_token_refresh():
         async def _refresh_access_token(self):
             type(self).refreshes += 1
             await asyncio.sleep(0.5)
-            self._client = good
-            return True
+            return good
 
     tool = _Tool(_Refused(), "server", refresh_ctx={"server_url": "https://example/mcp"})
     start = threading.Barrier(2)
@@ -2954,8 +2951,7 @@ async def test_closing_the_tool_fails_the_calls_waiting_on_an_openings_refresh()
         await finish.wait()
         client = _Client()
         rebuilt.append(client)
-        tool._client = client
-        return True
+        return client
 
     tool._refresh_access_token = refresh
     first = asyncio.create_task(tool._call_tool("bump"))  # its opening got the 401

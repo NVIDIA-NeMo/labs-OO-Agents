@@ -1022,7 +1022,7 @@ async def test_a_refreshed_client_keeps_the_configured_tool_call_timeout():
         patch("nooa.mcp.tool.handle_mcp_oauth", new=AsyncMock(return_value=token)),
         patch("nooa.mcp.tool.create_mcp_client", return_value=client) as rebuild,
     ):
-        assert await tool._refresh_access_token() is True
+        assert await tool._refresh_access_token() is client
 
     assert rebuild.call_args.kwargs["tool_call_timeout"] == configured
 

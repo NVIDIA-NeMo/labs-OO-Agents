@@ -501,8 +501,8 @@ def _recording(released):
 
     def submit(owner, message):
         released.append(owner)
-        if isinstance(message, mcp_tool._Retire):
-            owner._retired = True
+        if isinstance(message, mcp_tool._Close) and message.retire:
+            owner._shut = True
         answered = concurrent.futures.Future()
         answered.set_result(None)
         return answered
@@ -802,7 +802,7 @@ async def test_a_granted_tool_never_tries_oauth_on_a_later_401(servers, monkeypa
 
     async def refresh(self):
         refreshes.append(self)
-        return True
+        return self._client
 
     monkeypatch.setattr(MCPTool, "_refresh_access_token", refresh)
     server = FakeHeaderMCPServer(value="granted-key").start()

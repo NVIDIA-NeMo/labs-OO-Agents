@@ -163,7 +163,7 @@ async def test_a_401_under_a_kept_session_is_not_resent(monkeypatch):
 
     async def fake_refresh():
         refreshes.append(1)
-        return True
+        return tool._client
 
     monkeypatch.setattr(tool, "_refresh_access_token", fake_refresh)
     with pytest.raises(RuntimeError, match="401 Unauthorized.*may have run"):
@@ -178,7 +178,7 @@ async def test_a_401_while_the_session_opens_refreshes_and_opens_again(monkeypat
     tool = _make_tool(_RefusedOpeningClient(1), refresh_ctx={"server_url": "https://example/mcp"})
 
     async def fake_refresh():
-        return True  # pretend the token refreshed; the next opening succeeds
+        return tool._client  # pretend the token refreshed; the next opening succeeds
 
     monkeypatch.setattr(tool, "_refresh_access_token", fake_refresh)
     assert await tool._call_tool("x", {}) == "ok"
@@ -189,7 +189,7 @@ async def test_401_refresh_fails_raises_actionable(monkeypatch):
     tool = _make_tool(_RefusedOpeningClient(2), refresh_ctx={"server_url": "https://example/mcp"})
 
     async def fake_refresh():
-        return False
+        return None
 
     monkeypatch.setattr(tool, "_refresh_access_token", fake_refresh)
     with pytest.raises(RuntimeError, match="re-authenticate|Re-authenticate"):
@@ -371,7 +371,7 @@ async def test_a_401_once_a_per_call_session_opened_is_not_resent(monkeypatch):
 
     async def fake_refresh():
         refreshes.append(1)
-        return True
+        return tool._client
 
     monkeypatch.setattr(tool, "_refresh_access_token", fake_refresh)
     with pytest.raises(RuntimeError, match="401 Unauthorized"):
@@ -389,7 +389,7 @@ async def test_a_per_call_session_refused_while_it_opens_refreshes_and_opens_aga
 
     async def fake_refresh():
         refreshes.append(1)
-        return True
+        return tool._client
 
     monkeypatch.setattr(tool, "_refresh_access_token", fake_refresh)
     assert await tool._call_tool("x", {}) == "ok"

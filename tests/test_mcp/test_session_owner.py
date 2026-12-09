@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 import pytest
 
 from nooa.mcp import close_tool, forget_tool, release_tool
-from nooa.mcp.tool import _CallMessage, _Close
+from nooa.mcp.tool import _Call, _Close
 
 from .test_tool_session import _Client, _Gate, _owner, _Refused401, _Session, _tool, _until
 
@@ -54,7 +54,7 @@ async def test_a_close_submitted_after_a_call_comes_after_it():
     assert await tool._call_tool("bump") == "bump:1"
     owner = _owner(tool)
     client.script.append("hang")
-    call = owner.submit(_CallMessage(tool=tool, name="bump"))
+    call = owner.submit(_Call("bump"))
     closed = owner.submit(_Close())
     await asyncio.wait_for(asyncio.wrap_future(closed), 5)
     with pytest.raises(ConnectionError) as raised:
@@ -74,7 +74,7 @@ async def test_a_close_while_a_call_waits_for_the_opening_fails_it_not_sent():
     client.gate = _Gate()
     tool = _tool(client)
     call = asyncio.ensure_future(tool._call_tool("bump"))
-    await _until(lambda: _owner(tool)._opening is not None)
+    await _until(lambda: _owner(tool).state == "opening")
     await close_tool(tool)
     with pytest.raises(RuntimeError, match="closed while it opened; the call was not sent"):
         await asyncio.wait_for(call, 2)
@@ -95,7 +95,7 @@ async def test_a_forget_while_the_session_opens_leaves_no_token_write_behind():
         started.set()
         await finish.wait()
         writes.append("token")  # what a refresh that got through would store
-        return True
+        return tool._client
 
     tool._refresh_access_token = refresh
     call = asyncio.ensure_future(tool._call_tool("bump"))
@@ -116,7 +116,7 @@ async def test_a_submit_after_a_retire_fails_at_once():
     assert await tool._call_tool("bump") == "bump:1"
     release_tool(tool, retire=True)
     # Answered in submit itself, from this thread, before the owner ran anything.
-    late = _owner(tool).submit(_CallMessage(tool=tool, name="bump"))
+    late = _owner(tool).submit(_Call("bump"))
     assert late.done()
     with pytest.raises(ConnectionError, match="was disconnected"):
         late.result(0)
@@ -162,8 +162,7 @@ def test_two_event_loops_and_a_plain_thread_share_one_session_and_one_refresh():
     async def refresh():
         refreshes.append(threading.current_thread().name)
         await asyncio.sleep(0.2)  # long enough for every caller to be refused and wait for it
-        tool._client = good
-        return True
+        return good
 
     tool._refresh_access_token = refresh
     start = threading.Barrier(3)
@@ -175,7 +174,7 @@ def test_two_event_loops_and_a_plain_thread_share_one_session_and_one_refresh():
 
     def plain() -> None:
         start.wait(5)
-        call = _owner(tool).submit(_CallMessage(tool=tool, name="bump"))
+        call = _owner(tool).submit(_Call("bump"))
         results.append(call.result(5).content[0].text)
 
     threads = [threading.Thread(target=target) for target in (on_a_loop, on_a_loop, plain)]

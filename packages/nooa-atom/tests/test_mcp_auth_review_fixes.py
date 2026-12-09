@@ -929,7 +929,7 @@ def _text_reply(payload, text):
 async def test_calls_on_a_signed_in_session_that_failed_may_have_run(monkeypatch):
     # The session fails (a 401) under two calls: each says that it may have run, none is sent
     # again.
-    release = asyncio.Event()
+    release = _ThreadSafeEvent()  # set here, awaited on the owner's thread
     ran: list[str] = []
 
     async def on_call(payload):
@@ -964,7 +964,7 @@ async def test_calls_on_a_signed_in_session_that_failed_may_have_run(monkeypatch
 
 async def test_a_signed_in_call_refused_with_an_http_error_fails_alone(monkeypatch):
     # A 500 to one call ended the session and failed the call in flight beside it.
-    release = asyncio.Event()
+    release = _ThreadSafeEvent()  # set here, awaited on the owner's thread
     ran: list[str] = []
 
     async def on_call(payload):
