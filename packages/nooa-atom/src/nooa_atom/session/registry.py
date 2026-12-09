@@ -738,8 +738,12 @@ class SessionRegistry:
         key = (parent.id, child_id)
         queued = self._queued.get(key, [])
         while queued:
-            receipt, item = queued.pop(0)
-            if parent.withdraw(receipt):
+            receipt, item = queued[0]
+            # The receipt leaves the list only once the withdrawal is done: if its record
+            # cannot be written the outcome stays queued, and a retry finds it here again.
+            withdrawn = parent.withdraw(receipt)
+            queued.pop(0)
+            if withdrawn:
                 if isinstance(item, ChildFailed):
                     raise ChildFailedError(item.error)
                 return item

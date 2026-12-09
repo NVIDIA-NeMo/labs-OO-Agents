@@ -837,6 +837,38 @@ async def test_a_steer_buffered_at_a_crash_is_requeued(
         await fresh.close_all()
 
 
+async def test_a_child_outcome_whose_withdrawal_could_not_be_recorded_can_be_taken_again(
+    registry, root_options, models, monkeypatch
+):
+    models.scripts[None] = []
+    models.scripts["child"] = [work_done("child finished")]
+    parent = await registry.create(root_options)
+    parent.pause_dispatch()  # the outcome stays queued for the parent
+    child = await registry.create(
+        parent.options.inherit(name="child"),
+        parent_id=parent.id,
+        initial_items=[("user_messages", "child work")],
+    )
+    await until(lambda: child.closing)
+    delegate_queue = parent._agent.queue_manager.get_channel("delegates")
+    await until(lambda: delegate_queue.qsize() == 1)
+    original = parent.handle.events.add
+
+    def failing(event, *args, **kwargs):
+        if type(event).__name__ == "ItemWithdrawn":
+            raise OSError("disk full")
+        return original(event, *args, **kwargs)
+
+    monkeypatch.setattr(parent.handle.events, "add", failing)
+    with pytest.raises(OSError):
+        registry.take_queued_result(parent, child.id)
+    assert delegate_queue.qsize() == 1  # still queued, and the registry still knows it
+    monkeypatch.setattr(parent.handle.events, "add", original)
+    result = registry.take_queued_result(parent, child.id)
+    assert result is not None and result.done.explanation == "child finished"
+    assert delegate_queue.qsize() == 0
+
+
 async def test_paused_parent_durably_receives_child_finish_and_consumes_on_resume(
     registry, root_options, models, monkeypatch
 ):
