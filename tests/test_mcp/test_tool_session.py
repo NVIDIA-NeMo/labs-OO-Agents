@@ -2588,10 +2588,15 @@ def test_event_loops_refused_together_share_one_token_refresh():
 
     tool = _Tool(_Refused(), "server", refresh_ctx={"server_url": "https://example/mcp"})
     start = threading.Barrier(2)
+    # ``close_tool`` closes every loop's sessions, also a loop's opening that still waits for
+    # the refresh (its waiter polls every ``_REFRESH_POLL_SECONDS``): close once both loops
+    # have their answers, or a slow loop's calls fail "closed while it waited".
+    answered = threading.Barrier(2)
     results: list[object] = []
 
     async def calls() -> None:
         results.extend(await asyncio.gather(tool._call_tool("bump"), tool._call_tool("bump")))
+        await asyncio.to_thread(answered.wait, 10)
         await close_tool(tool)
 
     def run() -> None:
