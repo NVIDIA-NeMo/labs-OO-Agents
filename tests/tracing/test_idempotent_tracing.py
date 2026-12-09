@@ -9,6 +9,7 @@ and don't accumulate span processors.
 import tempfile
 from pathlib import Path
 
+import pytest
 from otlp_test_helpers import read_all_otlp_jsonl_spans as read_otlp_jsonl_spans_from_dir
 from otlp_test_helpers import read_otlp_jsonl_spans
 
@@ -65,6 +66,64 @@ class TestEnableTracingIdempotency:
             assert any(s["name"] == "replace_test_span" for s in spans2), (
                 f"Span not found in second (replacement) exporter dir. Files: {list(Path(dir2).iterdir())}"
             )
+
+    def test_reconfiguration_rejects_reusing_active_exporter(self):
+        """Reject exporter reuse before shutting down the working destination."""
+        from opentelemetry import trace
+
+        import nooa.tracing as module
+        from nooa.tracing import enable_tracing, exporters, flush_traces
+
+        with tempfile.TemporaryDirectory() as directory:
+            active = exporters.jsonl(directory)
+            enable_tracing(exporters=[active])
+            processors = module._provider._active_span_processor._span_processors
+
+            with pytest.raises(ValueError, match="fresh exporter instance"):
+                enable_tracing(exporters=[active])
+
+            assert module._provider._active_span_processor._span_processors == processors
+            with trace.get_tracer("active-exporter-reuse").start_as_current_span(
+                "old-exporter-remains-active"
+            ):
+                pass
+            flush_traces()
+            spans = read_otlp_jsonl_spans_from_dir(directory)
+            assert any(span["name"] == "old-exporter-remains-active" for span in spans)
+
+    def test_reconfiguration_surfaces_exporter_drain_failure(self, tmp_path):
+        """A failed drain keeps the old processor installed and can be retried."""
+        from opentelemetry.sdk.trace import TracerProvider
+
+        import nooa.tracing as module
+        from nooa.tracing import exporters
+        from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter
+
+        class FailOnceExporter(OtlpJsonFileExporter):
+            def __init__(self, path):
+                super().__init__(path)
+                self.shutdown_calls = 0
+
+            def shutdown(self):
+                self.shutdown_calls += 1
+                if self.shutdown_calls == 1:
+                    raise TimeoutError("synthetic drain timeout")
+                super().shutdown()
+
+        provider = TracerProvider(shutdown_on_exit=False)
+        old = FailOnceExporter(tmp_path / "old")
+        replacement = exporters.jsonl(tmp_path / "new")
+        module._add_exporters(provider, [old])
+        original_processors = provider._active_span_processor._span_processors
+
+        with pytest.raises(TimeoutError, match="synthetic drain timeout"):
+            module._replace_exporters(provider, [replacement])
+
+        assert provider._active_span_processor._span_processors == original_processors
+        module._replace_exporters(provider, [replacement])
+        assert old.shutdown_calls == 3
+        assert len(provider._active_span_processor._span_processors) == 1
+        provider.shutdown()
 
     def test_span_written_once_per_span(self):
         """Each span should be written exactly once with isolated TracerProvider."""

@@ -246,6 +246,8 @@ def context_diagnostics() -> Iterator[None]:
     recording = False
     capture = None
     token = None
+    # Every scope owns its observation window, even when sampling or setup fails.
+    mask = _observer.set(None)
     release_scope = None
     try:
         try:
@@ -264,15 +266,13 @@ def context_diagnostics() -> Iterator[None]:
                 if recording:
                     capture = _Capture(tracer, span)
                     token = _observer.set(capture)
-            else:
-                # Preserve independent-scope semantics, not spill into a parent.
-                token = _observer.set(None)
         except (Exception, asyncio.CancelledError):
             pass  # A broken tracing provider must not prevent the work from running.
         yield
     finally:
         if token is not None:
             _observer.reset(token)
+        _observer.reset(mask)
         if release_scope is not None and not recording:
             release_scope()
         if capture is not None:

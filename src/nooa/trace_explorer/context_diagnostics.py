@@ -109,6 +109,7 @@ def _operation(span: dict[str, Any], config: TruncationConfig) -> dict[str, Any]
         _identity(tag)
         if type(is_archived) is not bool or type(is_summary) is not bool:
             raise ValueError("Invalid context diagnostic reference status")
+        # snapshot: allow metadata budget; preserve full IDs and count omitted references.
         if len(refs) < config.trace_context_max_refs:
             refs.append(
                 {
@@ -288,6 +289,7 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
         seen[key] = record
         capture_key = (trace_id, capture_id)
         if capture_key not in captures:
+            # snapshot: allow metadata budget; omitted captures set output_limited.
             if len(captures) >= budget:
                 output_limited = True
                 continue
@@ -310,6 +312,7 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
                 "observer_errors",
             ):
                 capture[field] = _count(attrs.get(_PREFIX + field))
+        # snapshot: allow metadata budget; omitted rows set output_limited.
         elif stored < budget:
             row = _operation(span, config)
             capture["operations"].append(row)

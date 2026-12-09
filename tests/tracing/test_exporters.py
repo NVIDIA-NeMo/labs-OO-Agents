@@ -3,7 +3,10 @@
 """Tests for exporter factory functions."""
 
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,6 +34,39 @@ class TestJsonlFactory:
             exp = exporters.jsonl()
             assert isinstance(exp, OtlpJsonFileExporter)
             assert exp.trace_dir == Path(tmpdir)
+
+
+def test_jsonl_shutdown_timeout_is_visible_and_retryable(tmp_path, monkeypatch):
+    """A stuck in-flight append blocks handoff only until the configured bound."""
+    import importlib
+
+    from opentelemetry.sdk.trace.export import SpanExportResult
+
+    module = importlib.import_module("nooa.tracing._otlp_file_exporter")
+    exporter = OtlpJsonFileExporter(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+
+    def stalled_build(_spans):
+        entered.set()
+        assert release.wait(timeout=5)
+        return []
+
+    monkeypatch.setattr(module, "build_resource_spans", stalled_build)
+    monkeypatch.setattr(module, "_SHUTDOWN_TIMEOUT_SECONDS", 0.01)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        export = pool.submit(
+            exporter.export, [SimpleNamespace(attributes={"session.id": "handoff"})]
+        )
+        try:
+            assert entered.wait(timeout=5)
+            with pytest.raises(TimeoutError, match="reconfiguration was not completed"):
+                exporter.shutdown()
+            assert exporter.export([]) is SpanExportResult.FAILURE
+        finally:
+            release.set()
+        assert export.result(timeout=5) is SpanExportResult.SUCCESS
+
+    exporter.shutdown()
 
 
 class TestJournalFileFactory:

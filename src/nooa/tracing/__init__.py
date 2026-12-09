@@ -301,7 +301,9 @@ def enable_tracing(
 
     **Reconfigure behaviour:** When called with explicit *exporters* on an
     already-enabled provider, the old exporter processors are shut down and
-    **replaced** by the new ones.  The ``SessionSpanProcessor`` and
+    **replaced** by the new ones. Pass fresh exporter instances; reusing one
+    that is currently active is rejected before the old configuration is
+    retired. The ``SessionSpanProcessor`` and
     instrumentation hooks are preserved.  This lets the auto-probe set up a
     default exporter at import time which is then cleanly replaced when the
     eval pipeline (or user code) specifies the real target.
@@ -549,14 +551,33 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
     multi = provider._active_span_processor
     old_processors = list(getattr(multi, "_span_processors", []))
 
+    active_exporters = {
+        id(exporter) for proc in old_processors if (exporter := _span_exporter(proc)) is not None
+    }
+    if any(id(exporter) in active_exporters for exporter in exporters):
+        raise ValueError(
+            "Cannot reuse an active span exporter during tracing reconfiguration; "
+            "pass a fresh exporter instance"
+        )
+
     # Partition: keep SessionSpanProcessors, shut down the rest
     keep: list = []
+    retiring = [proc for proc in old_processors if not isinstance(proc, SessionSpanProcessor)]
+    # File exporters that drain asynchronously must report a bounded handoff
+    # failure before their SDK processor is shut down or replaced.
+    for proc in retiring:
+        exporter = _span_exporter(proc)
+        if isinstance(exporter, OtlpJsonFileExporter):
+            exporter.shutdown()
+
     for proc in old_processors:
         if isinstance(proc, SessionSpanProcessor):
             keep.append(proc)
         else:
-            with contextlib.suppress(Exception):
-                proc.shutdown()
+            # A failed or timed-out exporter drain must be visible. In
+            # particular, do not install a replacement that could write to
+            # the same file while the retiring exporter can still append.
+            proc.shutdown()
 
     # Replace the processor list (SessionSpanProcessor stays)
     with getattr(multi, "_lock", contextlib.nullcontext()):
@@ -564,6 +585,12 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
 
     # Add new exporter processors
     _add_exporters(provider, exporters)
+
+
+def _span_exporter(processor: Any) -> SpanExporter | None:
+    """Return the exporter wrapped by our scrubber and SDK processor, if any."""
+    inner = getattr(processor, "inner", processor)
+    return getattr(inner, "span_exporter", None)
 
 
 def _default_exporters() -> list[SpanExporter] | None:

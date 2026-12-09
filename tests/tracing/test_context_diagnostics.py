@@ -348,6 +348,87 @@ async def test_scopes_are_task_local_nested_and_finite(traced):
     assert len(captures) == 2 and all(len(c["operations"]) == 1 for c in captures)
 
 
+def test_nonrecording_nested_scope_does_not_leak_reads_to_parent(traced, monkeypatch):
+    """A nested scope dropped by the sampler masks the recording parent."""
+    import importlib
+
+    exporter = traced()
+    agent = _seed()
+    module = importlib.import_module("nooa.tracing.context_diagnostics")
+    tracer = trace.get_tracer("context-diagnostics-test")
+
+    class NonRecordingSpan:
+        def __init__(self, span):
+            self.span = span
+
+        def is_recording(self):
+            return False
+
+        def __getattr__(self, name):
+            return getattr(self.span, name)
+
+    class DropSecondScope:
+        def __init__(self):
+            self.scope_count = 0
+
+        def start_as_current_span(self, name, *args, **kwargs):
+            span_context = tracer.start_as_current_span(name, *args, **kwargs)
+            if name != "context_diagnostics":
+                return span_context
+            self.scope_count += 1
+            if self.scope_count != 2:
+                return span_context
+
+            @contextmanager
+            def nonrecording_scope():
+                with span_context as span:
+                    yield NonRecordingSpan(span)
+
+            return nonrecording_scope()
+
+    tracer_proxy = DropSecondScope()
+    monkeypatch.setattr(module, "trace", SimpleNamespace(get_tracer=lambda *_: tracer_proxy))
+
+    with context_diagnostics():
+        agent.events.get("1")
+        with context_diagnostics():
+            agent.events.get("2")
+        agent.events.get("3")
+
+    captures = build_context_diagnostics(_normalized(exporter))["captures"]
+    operations = captures[0]["operations"]
+    assert [ref["tag"] for op in operations for ref in op["refs"]] == ["1", "3"]
+
+
+def test_nested_scope_capture_setup_failure_does_not_leak_reads(traced, monkeypatch):
+    """A child capture setup failure also leaves the parent observer masked."""
+    import importlib
+
+    exporter = traced()
+    agent = _seed()
+    module = importlib.import_module("nooa.tracing.context_diagnostics")
+    real_capture = module._Capture
+    calls = 0
+
+    def fail_child(tracer, span):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("synthetic capture setup failure")
+        return real_capture(tracer, span)
+
+    monkeypatch.setattr(module, "_Capture", fail_child)
+    with context_diagnostics():
+        agent.events.get("1")
+        with context_diagnostics():
+            agent.events.get("2")
+        agent.events.get("3")
+
+    captures = build_context_diagnostics(_normalized(exporter))["captures"]
+    operations = captures[0]["operations"]
+    assert [ref["tag"] for op in operations for ref in op["refs"]] == ["1", "3"]
+
+
 @pytest.mark.parametrize("failure", [RuntimeError(SECRET), asyncio.CancelledError(SECRET)])
 def test_observer_and_close_failures_cannot_change_results_or_leak_text(
     traced, monkeypatch, failure

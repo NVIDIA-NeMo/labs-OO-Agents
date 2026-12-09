@@ -268,17 +268,23 @@ def test_python_output_excerpt_uses_configured_event_string_limit(monkeypatch):
             stdout="0123456789abcdef",
         )
     )
-    monkeypatch.setattr(
-        events_module,
-        "effective",
-        lambda _config: SimpleNamespace(event_format=SimpleNamespace(max_string=8)),
-    )
+    owners = []
+
+    def configured(_config, owner=None):
+        owners.append(owner)
+        return SimpleNamespace(event_format=SimpleNamespace(max_string=8))
+
+    monkeypatch.setattr(events_module, "effective", configured)
 
     excerpt = agent.events.python_output_excerpt(tag)
 
     assert "stdout (bounded excerpt):\n" in excerpt
-    assert "0123\n[... 8 chars omitted; full output not kept]\ncdef" in excerpt
+    assert (
+        "0123\n[... 8 chars omitted from this excerpt; saved stdout remains available "
+        "on this event]\ncdef"
+    ) in excerpt
     assert "456789ab" not in excerpt
+    assert owners == [agent]
 
 
 def test_python_output_excerpt_preserves_full_stdout_when_limit_is_unbounded(monkeypatch):
@@ -295,7 +301,7 @@ def test_python_output_excerpt_preserves_full_stdout_when_limit_is_unbounded(mon
     monkeypatch.setattr(
         events_module,
         "effective",
-        lambda _config: SimpleNamespace(event_format=SimpleNamespace(max_string=None)),
+        lambda _config, owner=None: SimpleNamespace(event_format=SimpleNamespace(max_string=None)),
     )
 
     excerpt = agent.events.python_output_excerpt(tag)
@@ -334,6 +340,75 @@ def test_python_output_excerpt_rejects_missing_wrong_type_and_non_tag():
         agent.events.python_output_excerpt("not-a-tag")
     with pytest.raises(ValueError, match="one numeric event tag"):
         agent.events.python_output_excerpt("1..3")
+
+
+def test_python_output_excerpt_uses_tag_lookup_without_observing_returned_event(monkeypatch):
+    agent = _TestAgent()
+    tag = agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="cell-1",
+            execution_count=1,
+            execution_status=ResultStatus.COMPLETE,
+            stdout="archived stdout",
+        )
+    )
+    next_tag = agent.event_manager.add(Task(prompt="later event"))
+    agent.events.collapse(tag, next_tag, summary_text="short recap")
+    observations = []
+    monkeypatch.setattr(events_module, "observe_context", lambda *a, **kw: observations.append(kw))
+    monkeypatch.setattr(
+        agent.event_manager._backend,
+        "get_by_id",
+        lambda _event_id: pytest.fail("excerpt lookup must not fall back to UUID"),
+    )
+
+    excerpt = agent.events.python_output_excerpt(tag)
+    with pytest.raises(TypeError, match="not PythonOutput"):
+        agent.events.python_output_excerpt(next_tag)
+
+    assert "archived stdout" in excerpt
+    assert observations == []
+
+
+def test_python_output_excerpt_does_not_treat_numeric_tag_as_uuid_fallback(monkeypatch):
+    agent = _TestAgent()
+    event = PythonOutput(
+        tool_call_id="cell-1",
+        execution_count=1,
+        execution_status=ResultStatus.COMPLETE,
+        stdout="different event",
+    )
+    monkeypatch.setattr(agent.event_manager._backend, "get_by_id", lambda _key: event)
+
+    with pytest.raises(KeyError, match="999"):
+        agent.events.python_output_excerpt("999")
+
+
+def test_rejected_summary_rewrite_is_reported_as_error(monkeypatch):
+    import importlib
+
+    manager_module = importlib.import_module("nooa.runtime.event_manager")
+    agent = _TestAgent()
+    first = agent.event_manager.add(Task(prompt="first"))
+    second = agent.event_manager.add(Task(prompt="second"))
+    tag = agent.events.collapse(first, second, summary_text="original")
+    observations = []
+    monkeypatch.setattr(
+        agent.event_manager._backend,
+        "update",
+        lambda *_a, **_kw: False,
+    )
+    monkeypatch.setattr(
+        manager_module,
+        "observe_context",
+        lambda _manager, operation, **kwargs: observations.append((operation, kwargs)),
+    )
+
+    with pytest.raises(KeyError, match="no longer exists"):
+        agent.events.collapse(first, second, summary_text="replacement")
+
+    assert observations == [("collapse", {"status": "error"})]
+    assert agent.event_manager._backend.get(tag).summary_text == "original"
 
 
 def _agent_with_tasks(count: int = 4):

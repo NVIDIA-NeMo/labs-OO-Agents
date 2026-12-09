@@ -461,6 +461,14 @@ class EventManager:
         # Fallback: check by UUID
         return self._backend.get_by_id(key)
 
+    def get_by_tag(self, tag: str) -> EventBase | None:
+        """Get an event by tag only, including archived events.
+
+        Unlike :meth:`get`, this does not fall back to UUID matching. It is
+        intended for APIs whose input contract requires a stable event tag.
+        """
+        return self._backend.get(tag)
+
     def filter(
         self,
         *,
@@ -717,7 +725,9 @@ class EventManager:
                 and isinstance(existing, Summary)
                 and summary_text != existing.summary_text
             ):
-                self._backend.update(summary_tag, summary_text=summary_text)
+                if not self._backend.update(summary_tag, summary_text=summary_text):
+                    observe_context(self, "collapse", status="error")
+                    raise KeyError(f"Summary '{summary_tag}' no longer exists")
                 changed = True
             observe_context(
                 self,

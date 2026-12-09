@@ -27,6 +27,7 @@ from nooa.tracing._file_locks import file_locks
 from nooa.tracing._otlp_serialize import build_resource_spans
 
 log = logging.getLogger(__name__)
+_SHUTDOWN_TIMEOUT_SECONDS = 30.0
 
 
 class OtlpJsonFileExporter(SpanExporter):
@@ -128,10 +129,22 @@ class OtlpJsonFileExporter(SpanExporter):
         return f"otlp-file:{self.trace_dir / name}"
 
     def shutdown(self) -> None:
-        """Stop accepting exports, then wait for active appends before handoff."""
+        """Stop accepting exports and wait a bounded time for active appends.
+
+        A timeout leaves this exporter closed to new work. Callers must not
+        install another writer for the same target until a later shutdown
+        completes successfully.
+        """
         with self._idle:
             self._shutdown = True
-            self._idle.wait_for(lambda: self._active_exports == 0)
+            if not self._idle.wait_for(
+                lambda: self._active_exports == 0,
+                timeout=_SHUTDOWN_TIMEOUT_SECONDS,
+            ):
+                raise TimeoutError(
+                    "Timed out waiting for active JSONL exports to finish; "
+                    "tracing reconfiguration was not completed"
+                )
             self._initialized_files.clear()
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:

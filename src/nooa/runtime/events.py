@@ -12,12 +12,12 @@ a database-like interface for querying past interactions.
 import re
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Protocol
+from weakref import ref
 
 from nooa.config import TruncationConfig, effective
 from nooa.events import EventBase, PythonOutput
 from nooa.runtime._context_observation import observe_context
 from nooa.skill import Skill
-from nooa.snapshot import cut, render_output
 
 if TYPE_CHECKING:
     from nooa.runtime.event_manager import EventManager
@@ -102,6 +102,7 @@ class EventsApi(Skill):
 
     def __init__(self, agent: "_EventOwner"):
         self._manager = agent.event_manager
+        self._owner_ref = ref(agent)
 
     def query(
         self,
@@ -195,11 +196,13 @@ class EventsApi(Skill):
     def python_output_excerpt(self, tag: str) -> str:
         """Retrieve one PythonOutput event by tag and return its labeled stdout excerpt.
 
-        The stdout excerpt is cut according to
+        The stdout excerpt is bounded by the owning agent's
         ``effective(TruncationConfig).event_format.max_string`` and rendered
-        with an omission marker when it is longer than that configured limit.
-        A ``None`` limit returns the complete stdout. The event is retrieved
-        through the same archive-aware event manager used by ``get``.
+        with an excerpt-omission marker when it is longer than that configured
+        limit. The saved stdout remains on the event and may itself already be
+        limited by output capture. A ``None`` limit returns the complete saved
+        stdout. The event is retrieved by tag from the archive without counting
+        this text excerpt as a returned event in context diagnostics.
 
         Args:
             tag: A single numeric event tag, such as ``"17"``. Summary ranges
@@ -222,7 +225,7 @@ class EventsApi(Skill):
         if ".." in normalized_tag:
             raise ValueError(f"Expected one numeric event tag, got {tag!r}.")
 
-        event = self.get(normalized_tag)
+        event = self._manager.get_by_tag(normalized_tag)
         if event is None:
             raise KeyError(f"No event with tag '{normalized_tag}'")
         if not isinstance(event, PythonOutput):
@@ -231,9 +234,20 @@ class EventsApi(Skill):
             )
 
         stdout = event.stdout
-        limit = effective(TruncationConfig).event_format.max_string
+        owner = self._owner_ref()
+        limit = effective(TruncationConfig, owner).event_format.max_string
         if limit is not None:
-            stdout = render_output(cut(stdout, head=limit - limit // 2, tail=limit // 2))
+            if len(stdout) > limit:
+                head_size = limit - limit // 2
+                tail_size = limit // 2
+                omitted = len(stdout) - limit
+                head = stdout[:head_size]
+                tail = stdout[-tail_size:] if tail_size else ""
+                marker = (
+                    f"[... {omitted:,} chars omitted from this excerpt; "
+                    "saved stdout remains available on this event]"
+                )
+                stdout = "\n".join(part for part in (head, marker, tail) if part)
         if not stdout:
             stdout = "(empty)"
 
