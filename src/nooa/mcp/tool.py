@@ -1084,6 +1084,18 @@ class _SessionOwner:
         return self._retired
 
     @property
+    def state(self) -> str:
+        """``idle``, ``opening``, ``open`` or ``retired``: derived, for reading (the owner's own
+        state is its holder, its opening and its retired flag; a broken session is dropped and
+        the next call opens again, a close returns to ``idle``)."""
+        if self._retired:
+            return "retired"
+        if self._opening is not None:
+            return "opening"
+        holder = self._holder
+        return "open" if holder is not None and holder.usable else "idle"
+
+    @property
     def thread(self) -> threading.Thread | None:
         """The owner's thread while it runs."""
         return self._thread

@@ -858,7 +858,9 @@ class MCPServers:
                         clients.append(client)
             # Each tool's session owner stops first: once it answered, none of its sessions,
             # calls or token refreshes runs any more, so nothing uses or writes the tokens.
-            await asyncio.gather(*(forget_tool(tool) for tool in {id(t): t for t in tools}.values()))
+            await asyncio.gather(
+                *(forget_tool(tool) for tool in {id(t): t for t in tools}.values())
+            )
             for client in clients:
                 await client.aclose()
                 for view in views:

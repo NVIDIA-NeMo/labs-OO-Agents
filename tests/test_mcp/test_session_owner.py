@@ -193,8 +193,9 @@ async def test_the_owners_thread_ends_on_close_and_on_retire():
     client = _Client()
     tool = _tool(client)
     owner = _owner(tool)
-    assert owner.thread is None  # not started before the first call
+    assert owner.thread is None and owner.state == "idle"  # not started before the first call
     assert await tool._call_tool("bump") == "bump:1"
+    assert owner.state == "open"
     first = owner.thread
     assert first is not None and first.is_alive() and first.name == "mcp-server"
     await close_tool(tool)
@@ -204,6 +205,7 @@ async def test_the_owners_thread_ends_on_close_and_on_retire():
     second = owner.thread
     assert second is not None and second is not first
     release_tool(tool, retire=True)
+    assert owner.state == "retired"
     await _no_owner_thread_left(owner)
     await _until(lambda: not second.is_alive(), 5)
     assert client.open_now == 0
