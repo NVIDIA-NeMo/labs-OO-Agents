@@ -802,16 +802,14 @@ class SessionStore:
                     )
                 )
             elif event_type == "SnapshotRestoreFailed":
-                entries.append(
-                    TranscriptEntry(
-                        role="note",
-                        content=(
-                            f"The saved agent state could not be restored "
-                            f"({raw.get('error', '')}); the session went on from an empty state."
-                        ),
-                        timestamp=timestamp,
-                    )
+                content = (
+                    f"The saved agent state was restored only in part ({raw.get('error', '')}); "
+                    "the session went on without the skipped parts."
+                    if raw.get("partial")
+                    else f"The saved agent state could not be restored "
+                    f"({raw.get('error', '')}); the session went on from an empty state."
                 )
+                entries.append(TranscriptEntry(role="note", content=content, timestamp=timestamp))
         return entries
 
     def is_active(self, session_id: str) -> bool:

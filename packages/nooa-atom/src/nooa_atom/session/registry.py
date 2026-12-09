@@ -359,7 +359,8 @@ class SessionRegistry:
                     handle.events.add(
                         SnapshotRestoreFailed(
                             error=f"restored snapshot {snapshot_id}, but skipped "
-                            + "; ".join(f"{k} ({v})" for k, v in lost.items())
+                            + "; ".join(f"{k} ({v})" for k, v in lost.items()),
+                            partial=True,
                         )
                     )
         except Exception as exc:

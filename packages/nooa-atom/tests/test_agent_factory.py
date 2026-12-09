@@ -367,12 +367,13 @@ async def test_a_restore_that_skips_a_context_block_leaves_a_note(
         await root.wait_for_checkpoint()
         await registry.close(session_id)
         monkeypatch.setattr(SQLiteStorageManager, "restore_snapshot", partial_restore)
-        loaded = await registry.load(session_id, llm=FakeLLMClient())
+        await registry.load(session_id, llm=FakeLLMClient())
         expected = "context:note (DeserializationError: not restorable)"
-        notes = [e.error for e in loaded._agent.event_manager.filter(type="SnapshotRestoreFailed")]
-        assert any(expected in n for n in notes) or any(
-            expected in str(getattr(e, "content", "")) for e in loaded.transcript()
-        )
+        [note] = [
+            e.content for e in registry.store.load_transcript(session_id) if expected in e.content
+        ]
+        assert note.startswith("The saved agent state was restored only in part")
+        assert "empty state" not in note
     finally:
         await registry.close_all()
 
