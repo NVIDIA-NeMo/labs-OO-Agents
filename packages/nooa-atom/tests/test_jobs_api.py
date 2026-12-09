@@ -111,6 +111,29 @@ async def test_run_starts_in_the_shell_directory_with_its_exports(agent, tmp_pat
     ]
 
 
+async def test_run_right_after_a_cancelled_shell_call_uses_its_context(agent, tmp_path):
+    # A cell timeout cancels a shell call after its command changed directory and
+    # exported a variable; the tracked directory has not caught up yet.
+    (tmp_path / "sub").mkdir()
+    ready = tmp_path / "ready"
+    call = asyncio.create_task(
+        agent.shell.run(f"cd sub; export JOBS_LATE_VAR=set; touch {ready}; sleep 30")
+    )
+    for _ in range(250):
+        if ready.exists():
+            break
+        await asyncio.sleep(0.02)
+    await asyncio.sleep(0.1)
+    assert not call.done()
+    call.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await call
+
+    await agent.jobs.run('echo "${JOBS_LATE_VAR:-unset}"; pwd', name="after_cancel")
+    item = await _next(agent)
+    assert item.stdout.splitlines() == ["set", str(tmp_path / "sub")]
+
+
 async def test_run_takes_stdin_and_cwd(agent, tmp_path):
     (tmp_path / "d").mkdir()
     await agent.jobs.run("cat; pwd", name="stdin_job", stdin="hello\n", cwd="d")

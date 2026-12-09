@@ -142,7 +142,7 @@ class TestBashSession:
 
 
 class TestPublicStateHelpers:
-    """``is_busy()`` and ``snapshot_cwd_env()``: public, non-blocking state reads."""
+    """``is_busy()`` and ``snapshot_cwd_env()``: public state reads."""
 
     async def test_not_started_is_not_busy_and_has_no_snapshot(self, tmp_path):
         s = BashSession(cwd=tmp_path)
@@ -185,7 +185,7 @@ class TestPublicStateHelpers:
         monkeypatch.setattr(session, "_run_unlocked", cut)
         assert await session.snapshot_cwd_env() is None  # never a wrong environment
 
-    async def test_busy_while_a_command_runs_and_no_snapshot_then(self, session):
+    async def test_busy_while_a_command_runs_and_the_snapshot_waits_for_it(self, session):
         import asyncio
 
         assert session.is_busy() is False
@@ -195,11 +195,12 @@ class TestPublicStateHelpers:
                 break
             await asyncio.sleep(0.01)
         assert session.is_busy() is True
-        assert await session.snapshot_cwd_env() is None  # returns at once, does not wait
+        assert await session.snapshot_cwd_env(timeout=0.05) is None  # still busy
         assert not running.done()
+        assert await session.snapshot_cwd_env() is not None  # waits for the command
+        assert running.done()
         await running
         assert session.is_busy() is False
-        assert await session.snapshot_cwd_env() is not None
 
 
 def test_process_start_time_ignores_non_utf8_comm(monkeypatch):

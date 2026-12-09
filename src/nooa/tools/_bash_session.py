@@ -454,33 +454,40 @@ class BashSession:
         return self._lock.locked() or self._start_lock.locked()
 
     async def snapshot_cwd_env(self, timeout: float = 5.0) -> tuple[str, dict[str, str]] | None:
-        """The session's current directory and exported environment, if it is idle.
+        """The session's current directory and exported environment.
 
-        Returns ``None`` without waiting or starting bash when the session is
-        not started yet, is busy (``is_busy()``), may still run the command of
-        a cancelled call (the next ``run()`` ends it), or the capture fails or
-        takes longer than ``timeout``. The capture runs as one command in the
-        session and changes nothing in it.
+        Waits up to ``timeout`` for a running command (``is_busy()``) to finish,
+        then first ends what a cancelled call left behind, as the next ``run()``
+        would, so the result is what the session's next command will see. The
+        capture itself runs as one command in the session, also bounded by
+        ``timeout``, and changes nothing in it.
+
+        Returns ``None`` without starting bash when the session is not started
+        yet, and ``None`` when it stays busy for ``timeout``, or the capture
+        fails or takes longer than ``timeout``.
         """
         self._ensure_lock_on_current_loop()
-        if (
-            not self._ready
-            or self.is_busy()
-            or self._outstanding_sentinel is not None
-            or self._recovering
-        ):
+        if not self._ready:
             return None
         try:
-            async with self._lock:
-                # Uncapped: a large environment (HPC modules) is far over
-                # capture.max_shell_output, and a cut base64 blob decodes to garbage.
-                out, _err, code, timed_out = await self._run_unlocked(
-                    'printf "%s\\n" "$PWD"; env -0 | base64 | tr -d "\\n"',
-                    timeout,
-                    bounded=False,
-                )
+            async with asyncio.timeout(timeout):
+                await self._lock.acquire()
+        except TimeoutError:
+            return None
+        try:
+            if not self._ready:  # closed meanwhile: do not start it
+                return None
+            # Uncapped: a large environment (HPC modules) is far over
+            # capture.max_shell_output, and a cut base64 blob decodes to garbage.
+            out, _err, code, timed_out = await self._run_unlocked(
+                'printf "%s\\n" "$PWD"; env -0 | base64 | tr -d "\\n"',
+                timeout,
+                bounded=False,
+            )
         except Exception:
             return None
+        finally:
+            self._lock.release()
         if code != 0 or timed_out:
             return None
         first, _, encoded = out.partition("\n")
