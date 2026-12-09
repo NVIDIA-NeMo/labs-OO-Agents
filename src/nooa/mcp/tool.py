@@ -839,6 +839,8 @@ class _CallMessage(_Message):
     context: contextvars.Context | None = None
     # Owner-side bookkeeping (only the owner's thread reads and writes these).
     task: asyncio.Task[None] | None = None
+    # Whether an attempt went to a session: from then on the call may have run.
+    started: bool = False
     # How often it went to a new session because nothing of it left (``_unsent``).
     unsent: int = 0
     # Whether it went to a new session once already because its session failed to open.
@@ -1232,7 +1234,7 @@ class _SessionOwner:
     def _call_done(self, call: _CallMessage, task: asyncio.Task[None]) -> None:
         # Also for a task cancelled before it started, which ran nothing of ``_answer``.
         if task.cancelled():
-            _settle(call.future, error=self._closed_during_the_call())
+            _settle(call.future, error=self._closed_during_the_call(call))
         self._running.discard(call)
         if call.task is task:
             call.task = None
@@ -1245,7 +1247,7 @@ class _SessionOwner:
         except asyncio.CancelledError:
             # Cancelled by its caller (answered: cancelled), by a close (answered: closed during
             # the call), or by the loop's end.
-            _settle(call.future, error=self._closed_during_the_call())
+            _settle(call.future, error=self._closed_during_the_call(call))
             raise
         except BaseException as exc:
             _settle(call.future, error=exc)
@@ -1440,6 +1442,7 @@ class _SessionOwner:
         """One attempt of ``call`` on the open session of ``holder``."""
         session = holder.ready.result()
         _CALL.set(_Attempt())  # this task's own context: whether its request has left
+        call.started = True
         request = asyncio.ensure_future(session.call_tool(call.name, call.args))
         try:
             try:
@@ -1493,7 +1496,7 @@ class _SessionOwner:
         client = self._client
         try:
             async with client.connect_to_server() as session:
-                attempt.sent = True
+                attempt.sent = call.started = True
                 return await session.call_tool(call.name, call.args)
         except Exception as exc:
             refusal = _classify(exc) is _Failure.UNAUTHORIZED and not attempt.sent
@@ -1503,6 +1506,7 @@ class _SessionOwner:
                 raise
         try:
             async with self._client.connect_to_server() as session:
+                call.started = True
                 return await session.call_tool(call.name, call.args)
         except Exception as again:
             raise _FailedAfterRefresh(again) from again
@@ -1519,7 +1523,7 @@ class _SessionOwner:
             _settle(call.future, error=queued or ConnectionError(_CLOSED_WHILE_OPENING))
         self._pending.clear()
         for call in list(self._running):
-            _settle(call.future, error=self._closed_during_the_call())
+            _settle(call.future, error=self._closed_during_the_call(call))
             if call.task is not None:
                 call.task.cancel()
         holders = list(self._holders)
@@ -1537,7 +1541,13 @@ class _SessionOwner:
 
     # --- what calls report ------------------------------------------------------------------
 
-    def _closed_during_the_call(self) -> ConnectionError:
+    def _closed_during_the_call(self, call: _CallMessage) -> ConnectionError:
+        """What a call reports when the tool was closed while its task ran."""
+        if not call.started:
+            return ConnectionError(
+                f"the session with MCP server {self.server!r} was closed before the call was "
+                "sent; the call was not sent"
+            )
         return ConnectionError(
             f"the session with MCP server {self.server!r} was closed during the call; "
             "the call may have run"

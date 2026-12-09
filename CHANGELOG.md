@@ -9,10 +9,14 @@ to follow semantic versioning.
 - Dependencies (#740): `nooa[mcp]` needs `mcp>=2.3,<2.4` and `httpx2>=2.10`
   (mcp 1.x is no longer supported); `nooa.mcp` and nooa-atom's sign-in raise
   `httpx2` errors and the SDK's `MCPError` (was `McpError`).
-- Behaviour change (#740): an `MCPTool` keeps one session per event loop
-  instead of one per call, so per-session server state (a browser page, a stdio
-  process) survives between calls. `await nooa.mcp.close_tool(tool)` or
-  `nooa.mcp.release_tool(tool)` closes it; `reuse_session = False` on a client
+- Behaviour change (#740): an `MCPTool` keeps one session instead of one per
+  call, so per-session server state (a browser page, a stdio process) survives
+  between calls. The session, the client and its token refresh belong to the
+  tool's owner, which runs on a daemon thread of its own (`mcp-<server>`) and
+  takes every call and close from one inbox, in order, from any event loop or
+  thread; shallow copies of a tool share it. `await nooa.mcp.close_tool(tool)`
+  or `nooa.mcp.release_tool(tool)` closes it, and `await
+  nooa.mcp.forget_tool(tool)` retires it and waits until nothing of it runs; `reuse_session = False` on a client
   (the SSE clients) keeps a session per call. A call is never sent twice: one
   whose session fails under it fails with a `ConnectionError` cause saying it
   may have run; only a call that provably was not sent (its session failed
@@ -21,7 +25,7 @@ to follow semantic versioning.
   its status. In nooa-atom, forgetting a sign-in disconnects that URL in every
   view of the agent tree. Known limits: one call's timeout ends its session, and
   the server's state with it (a stdio process); the OAuth provider's lock
-  serializes JSON replies (and can stall two event loops); an HTTP error to the
+  serializes JSON replies; an HTTP error to the
   event stream's GET is logged and the server's own messages are lost; some
   unsent calls say "may have run".
 - Snapshot restore's skipped-state report now includes non-restorable static

@@ -112,9 +112,10 @@ MCP tools appear alongside regular methods — the LLM calls them like any other
 
 Each returned `MCPTool` owns a client/connection. Treat it as stateful and keep
 it per agent instance, just like `ShellTools`. Over stdio and streamable HTTP
-it keeps one session with its server open per event loop from its first call,
-so the server's per-session state (a browser page, a stdio process) lasts
-across calls. Over SSE it opens a new session for each call: no server-session
+it keeps one session with its server open from its first call, whichever event
+loop or thread the calls come from (the session belongs to the tool's owner,
+which runs on a thread of its own), so the server's per-session state (a
+browser page, a stdio process) lasts across calls. Over SSE it opens a new session for each call: no server-session
 state carries over from one call to the next. Close it with
 `await nooa.mcp.close_tool(tool)`; a tool that is dropped closes its session too.
 
