@@ -10,6 +10,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from opentelemetry.sdk.trace.export import SpanExportResult
@@ -106,7 +107,9 @@ def test_failed_activation_is_not_visible_to_concurrent_callback_admission(
     first.shutdown()
     second.shutdown()
     posted = []
-    monkeypatch.setattr(callbacks, "_post_json", lambda *a, **kw: posted.append(a))
+    monkeypatch.setattr(
+        callbacks, "_post_json", lambda *a, **kw: SimpleNamespace(start=lambda: posted.append(a))
+    )
     entered, release = threading.Event(), threading.Event()
     activate = first._activate
 
@@ -149,7 +152,7 @@ def test_jsonl_flush_does_not_join_post_checkpoint_retirement(setup, tmp_path, m
     boundary = setup.owner._flush_boundary()
     selection = _selected(setup.owner, exporter)
     entered, release, retiring = (threading.Event() for _ in range(3))
-    ensure, finish = exporter._ensure_file, selection.finish_retirement
+    ensure, wait_for = exporter._ensure_file, selection._idle.wait_for
 
     def slow(path):
         """This append is deliberately after both captured checkpoints."""
@@ -157,10 +160,12 @@ def test_jsonl_flush_does_not_join_post_checkpoint_retirement(setup, tmp_path, m
         assert release.wait(timeout=10)
         ensure(path)
 
-    def start_retirement(*args, **kwargs):
-        """Publish the replacement before trying to join the later append."""
-        retiring.set()
-        return finish(*args, **kwargs)
+    def retirement_wait(*args, **kwargs):
+        """Signal only after the actual retirement owns its finish lock."""
+        if selection._finishing == threading.get_ident():
+            assert selection._finish_lock.locked()
+            retiring.set()
+        return wait_for(*args, **kwargs)
 
     def write():
         """Enter actual SDK dispatch after the idle checkpoint."""
@@ -168,7 +173,7 @@ def test_jsonl_flush_does_not_join_post_checkpoint_retirement(setup, tmp_path, m
             pass
 
     monkeypatch.setattr(exporter, "_ensure_file", slow)
-    monkeypatch.setattr(selection, "finish_retirement", start_retirement)
+    monkeypatch.setattr(selection._idle, "wait_for", retirement_wait)
     monkeypatch.setattr(setup.owner, "_flush_boundary", lambda: boundary)
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -215,7 +220,9 @@ def test_failed_staging_cannot_reactivate_a_retired_journal(setup, tmp_path, mon
         exporters.journal_file(tmp_path) if portable else exporters.journal("http://staged.invalid")
     )
     posted = []
-    monkeypatch.setattr(callbacks, "_post_json", lambda *args, **kwargs: posted.append(args))
+    monkeypatch.setattr(
+        callbacks, "_post_json", lambda *a, **kw: SimpleNamespace(start=lambda: posted.append(a))
+    )
     tracing.enable_tracing(exporters=[journal])
     tracing.enable_tracing(exporters=[])
     assert not journal._callback_registered

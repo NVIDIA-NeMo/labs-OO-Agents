@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
 import urllib.request
@@ -189,17 +190,9 @@ def _post_json(
     session_id: str = "",
     timeout: float = 15.0,
     on_success: Callable[[], None] | None = None,
-) -> None:
-    """Fire-and-forget JSON POST with retries — dispatched to a daemon thread."""
-
-    def _send() -> None:
-        try:
-            _send_impl()
-        finally:
-            # Self-evict so ``_PENDING_THREADS`` doesn't grow without bound
-            # in long-running processes that never call ``flush_pending``.
-            with _PENDING_LOCK:
-                _PENDING_THREADS.discard(threading.current_thread())
+    defer_start: bool = False,
+) -> _JournalPost:
+    """Admit a POST before dispatch; deferred starts never do I/O under admission."""
 
     def _send_impl() -> None:
         tag = f" [session={session_id}]" if session_id else ""
@@ -273,18 +266,10 @@ def _post_json(
                         tag,
                     )
 
-    t = threading.Thread(target=_send, daemon=True)
-    # Add to the set then start, with the lock held across both.  The
-    # thread's ``finally`` block also acquires this lock to self-evict,
-    # so even if ``_send`` finishes before this block returns, its
-    # ``discard`` blocks until we've added — no risk of a "discard runs
-    # before add, then add leaves a dead-thread reference in the set"
-    # leak.  And ``flush_pending`` can never see the thread as
-    # not-yet-started: it joins with the lock released, but by then the
-    # thread is started and either alive or already self-evicted.
-    with _PENDING_LOCK:
-        _PENDING_THREADS.add(t)
-        t.start()
+    post = _JournalPost(url, _send_impl)
+    if not defer_start:
+        post.start()
+    return post
 
 
 # Process-wide lock guarding the scan-and-append on ``litellm.callbacks``
@@ -303,35 +288,94 @@ _INSTALL_LOCK = threading.RLock()
 # (the eval pipeline's daemon-thread POSTs were getting ClientDisconnect
 # at the receiver because the test process exited before their HTTP
 # request body was fully sent).  Stored as a set so completed threads
-# can be evicted in O(1); ``_send`` self-evicts on its way out.
-_PENDING_THREADS: set[threading.Thread] = set()
+# can be evicted in O(1); the worker self-evicts on its way out.
+_PENDING_THREADS: set[_JournalPost] = set()
 _PENDING_LOCK = threading.Lock()
+_POST_SEQUENCE = 0
 
 
-def flush_pending(timeout: float = 30.0) -> None:
-    """Block until all in-flight journal POSTs have finished or *timeout* expires.
+class _JournalPost(threading.Thread):
+    """An admitted send stays pending even before its worker has been started."""
 
-    Called by ``JournalExporter.force_flush`` so OTel ``force_flush()`` (the
-    eval pipeline calls it before scoring) covers the journal sideband as
-    well as the OTLP span exporter.  Threads that haven't joined within
-    *timeout* are abandoned -- they're daemons, so process exit will kill
-    them, but ``_post_json`` will already have logged a warning if their
-    HTTP POST failed.
+    def __init__(self, url: str, send: Callable[[], None]) -> None:
+        """Register completion ownership without starting any HTTP work."""
+        super().__init__(target=send, daemon=True)
+        self.url = url
+        self.process_id = os.getpid()
+        self.finished = threading.Event()
+        global _POST_SEQUENCE
+        with _PENDING_LOCK:
+            _POST_SEQUENCE += 1
+            self.sequence = _POST_SEQUENCE
+            _PENDING_THREADS.add(self)
+
+    def _complete(self) -> None:
+        """Release the registry reference only after the send exits."""
+        with _PENDING_LOCK:
+            _PENDING_THREADS.discard(self)
+            self.finished.set()
+
+    def start(self) -> None:
+        """A failed worker launch must not leave an unfinishable reservation."""
+        try:
+            super().start()
+        except RuntimeError:
+            if self.ident is None:
+                self._complete()
+            raise
+
+    def run(self) -> None:
+        """Cover reentrant callbacks and release ownership on every worker exit."""
+        try:
+            with exporter_callback():
+                super().run()
+        finally:
+            self._complete()
+
+
+def pending_checkpoint() -> int:
+    """Capture all journal sends admitted so far, including unstarted workers."""
+    with _PENDING_LOCK:
+        return _POST_SEQUENCE
+
+
+def flush_pending(
+    timeout: float = 30.0, *, checkpoint: int | None = None, base_url: str | None = None
+) -> bool:
+    """Report local completion, not delivery; a captured boundary excludes future sends.
+
+    Direct callers without a checkpoint retain the historical drain-until-idle
+    behavior. Exporter selections pass a fixed boundary and destination so
+    unrelated or newer work cannot extend their completion obligation.
     """
     deadline = time.monotonic() + timeout
     while True:
         with _PENDING_LOCK:
-            threads = [t for t in _PENDING_THREADS if t.is_alive()]
-        if not threads:
-            return
-        for t in threads:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return
-            t.join(timeout=remaining)
-        # Loop once more in case new POSTs were dispatched while we were
-        # joining the first batch -- otherwise an LLM call that fires
-        # multiple POSTs back-to-back could partially miss the flush.
+            # A forked child has no copy of the parent's running workers. Do
+            # not wait on their copied, permanently unset completion events.
+            _PENDING_THREADS.difference_update(
+                [post for post in _PENDING_THREADS if post.process_id != os.getpid()]
+            )
+            posts = [
+                post
+                for post in _PENDING_THREADS
+                if (checkpoint is None or post.sequence <= checkpoint)
+                and (
+                    base_url is None
+                    or post.url
+                    in (
+                        base_url.rstrip("/") + "/v1/journal/blocks",
+                        base_url.rstrip("/") + "/v1/journal/calls",
+                    )
+                )
+            ]
+        if not posts:
+            return True
+        for post in posts:
+            if post is threading.current_thread():
+                return False
+            if not post.finished.wait(timeout=max(0.0, deadline - time.monotonic())):
+                return False
 
 
 def _to_ts(t: Any) -> float:
@@ -499,6 +543,8 @@ class MessageJournalCallback(CustomLogger):
 
         for dest in destinations:
             with self._lock:
+                if dest not in self._destinations:
+                    continue
                 if session_id != dest.sent_session:
                     dest.sent_session = session_id
                     dest.sent_hashes = set()
@@ -507,8 +553,8 @@ class MessageJournalCallback(CustomLogger):
                     for h, c in blocks.items()
                     if h not in dest.sent_hashes
                 ]
-            if not new_entries:
-                continue
+                if not new_entries:
+                    continue
 
             def _on_success(
                 d: _Destination = dest,
@@ -522,12 +568,17 @@ class MessageJournalCallback(CustomLogger):
                         return
                     d.sent_hashes.update(hashes)
 
-            _post_json(
-                dest.blocks_url,
-                new_entries,
-                session_id=session_id,
-                on_success=_on_success,
-            )
+            with self._lock:
+                if dest not in self._destinations:
+                    continue
+                post = _post_json(
+                    dest.blocks_url,
+                    new_entries,
+                    session_id=session_id,
+                    on_success=_on_success,
+                    defer_start=True,
+                )
+            post.start()
 
     # ------------------------------------------------------------------
     # Sync hooks
@@ -632,7 +683,11 @@ class MessageJournalCallback(CustomLogger):
         with self._lock:
             destinations = list(self._destinations)
         for dest in destinations:
-            _post_json(dest.calls_url, record, session_id=session_id)
+            with self._lock:
+                if dest not in self._destinations:
+                    continue
+                post = _post_json(dest.calls_url, record, session_id=session_id, defer_start=True)
+            post.start()
 
     def log_failure_event(
         self, kwargs: dict, response_obj: Any, start_time: Any, end_time: Any

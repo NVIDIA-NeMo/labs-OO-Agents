@@ -71,15 +71,20 @@ class SelectedExporter(SpanExporter):
         if isinstance(self.exporter, OtlpJsonFileExporter):
             self.exporter._begin_shutdown(self.generation)
         elif isinstance(self.exporter, JournalFileExporter):
-            self._callback_checkpoint = self.exporter._deactivate(self.generation)
+            if self._callback_checkpoint is None:
+                self._callback_checkpoint = self.exporter._deactivate(self.generation)
         elif isinstance(self.exporter, JournalExporter):
-            self.exporter._deactivate(self.generation)
+            if self._callback_checkpoint is None:
+                self._callback_checkpoint = self.exporter._deactivate(self.generation)
 
     def shutdown(self) -> None:
         """Do not stop a newer activation while draining this selection."""
         if self._shutdown_done:
             return
-        with exporter_callback(), exporter_lease(self.exporter, self.generation):
+        with (
+            exporter_callback(),
+            exporter_lease(self.exporter, self.generation, self._callback_checkpoint),
+        ):
             self.exporter.shutdown()
         self._shutdown_done = True
 
@@ -91,12 +96,28 @@ class SelectedExporter(SpanExporter):
             if self._callback_checkpoint is not None:
                 return self._callback_checkpoint
             return self.exporter._writer._callback_checkpoint()
+        if isinstance(self.exporter, JournalExporter):
+            from nooa.tracing._litellm_journal import pending_checkpoint
+
+            return (
+                self._callback_checkpoint
+                if self._callback_checkpoint is not None
+                else pending_checkpoint()
+            )
         return None
 
     def drain_callbacks(self, timeout: float | None = None) -> bool:
         """Cutover does not wait for portable records; final shutdown must do so."""
         if isinstance(self.exporter, JournalFileExporter) and self._callback_checkpoint is not None:
             return self.exporter._writer._flush_callbacks_until(self._callback_checkpoint, timeout)
+        if isinstance(self.exporter, JournalExporter) and self._callback_checkpoint is not None:
+            from nooa.tracing._litellm_journal import flush_pending
+
+            return flush_pending(
+                timeout=30.0 if timeout is None else timeout,
+                checkpoint=self._callback_checkpoint,
+                base_url=self.exporter._base_url,
+            )
         return True
 
     def flush_checkpoint(self, checkpoint: int | None, timeout_millis: int) -> bool:
@@ -110,10 +131,13 @@ class SelectedExporter(SpanExporter):
 class ExporterSelection(SecretScrubSpanProcessor):
     """A NOOA-owned admission gate independent of private SDK shutdown flags."""
 
-    def __init__(self, inner: Any, exporter: SelectedExporter, lock: Any) -> None:
+    def __init__(
+        self, inner: Any, exporter: SelectedExporter, lock: Any, *, synchronous: bool
+    ) -> None:
         """Share the short control lock; never hold it during SDK I/O."""
         super().__init__(inner)
         self.exporter = exporter
+        self._synchronous = synchronous
         exporter.selection = self
         self._idle = threading.Condition(lock)
         self._sequence = 0
@@ -146,9 +170,10 @@ class ExporterSelection(SecretScrubSpanProcessor):
 
     def close(self) -> None:
         """Called under the owner's lock before publishing a replacement."""
-        if not self._closed:
-            self._closed = True
-            self.exporter.close()
+        self._closed = True
+        # Idempotent revocation must be retryable if an interruption lands
+        # between closing the span gate and revoking journal admission.
+        self.exporter.close()
 
     def checkpoint(self) -> tuple[int, int, int | None]:
         """Called at the same control boundary that captures processor selection."""
@@ -228,7 +253,9 @@ class ExporterSelection(SecretScrubSpanProcessor):
                 timeout=max(0.0, deadline - monotonic()),
             ):
                 return False
-        if isinstance(self.exporter.exporter, (OtlpJsonFileExporter, JournalFileExporter)):
+        if self._synchronous and isinstance(
+            self.exporter.exporter, (OtlpJsonFileExporter, JournalFileExporter)
+        ):
             # These synchronous processors have no SDK queue to flush. Joining
             # retirement here could wait for unrelated post-checkpoint writes.
             remaining = max(0, int((deadline - monotonic()) * 1000))
@@ -267,6 +294,7 @@ class ExporterSpanProcessor(SynchronousMultiSpanProcessor):
         super().__init__()
         self._lock = threading.RLock()
         self._closed = False
+        self._configuring = False
         self._pending: dict[ExporterSelection, None] = {}
 
     def ensure_open(self) -> None:

@@ -253,67 +253,49 @@ write. A late operation span can still arrive, so that report remains partial.
 Other threads and separate processes need their own scope. No cross-process
 coordination is introduced.
 
-The JSONL and portable-journal file exporters in one process share locks per
-stable target file, including relative, symbolic and configured hard-link
-aliases. JSONL exporter shutdown stops accepting new exports and waits for
-active appends before returning, preserving live-reconfiguration handoff.
-Replacement span routing is published before retired JSONL appends drain.
-Provider flush/shutdown still accounts for those detached appends, and removed
-file and HTTP journal destinations stop admitting new records at the routing
-cutover. Journal admission locks are not held during file writes: already
-admitted records may finish, but cannot delay replacement publication. Direct
-SDK provider shutdown and `shutdown_traces()` close reconfiguration and capture
-the final exporter selection together, before draining outside that lock.
-Each selection has its own NOOA-owned span admission gate; this does not depend
-on an SDK processor's private shutdown flag. A dispatcher that reaches an old
-selection after cutover cannot submit new spans there, while sends admitted
-before cutover may complete. Cutover is not a lossless rerouting protocol for
-dispatch already in progress.
+### Exporter lifecycle contracts
 
-All retired processors, including HTTP batches, stay provider-owned until
-teardown completes. Failed construction shuts down only newly staged processors,
-outside the control lock, preserving the previous selection. Interrupted or
-failed teardown remains reachable by subsequent provider shutdown. Reentrant
-callbacks cannot join their own dispatch/export; that retirement remains owned
-for a subsequent control operation rather than blocking the callback.
-Explicit reinitialization transfers unfinished retirement to the new owner.
-Reentrancy is checked across exporter callbacks, not just within one selection,
-so two cleanup callbacks cannot join each other's retirement. Custom exporter
-instances (including subclasses with their own lifecycle) cannot be reselected
-while an earlier selection still owns their teardown; use a fresh instance or
-wait for retirement. Built-in generation-aware instances support re-selection.
+Exporter configuration has three phases: **stage → commit → drain**. Staging
+can roll back without changing the selected routes. Commit revokes old admission
+and publishes the replacement under the same short locks; if interrupted after
+revocation starts, it completes publication before propagating the interruption.
+Drain runs outside those locks, with unfinished cleanup retained by the provider.
 
-Journal registration activation and routing publication share a short admission
-transaction. Failed construction or activation cannot expose a temporarily
-reactivated destination. The admission lock never encloses file or HTTP I/O.
-Portable-journal callback appends have their own completion tickets: cutover
-does not wait for them, but final shutdown drains the records already admitted.
-It does not wait for unfinished model calls or promise an atomic call record.
+| Boundary | Guarantee |
+| --- | --- |
+| Staging | Failed construction/activation cleans up only new processors and unadopted journal registrations. Retained exporters remain selected. Nested configuration from a setup hook is rejected, and an owner closed during setup cannot publish new routes. |
+| Admission | Removed selections reject new spans and journal records at cutover. HTTP sends register completion ownership before releasing journal admission, even before their worker starts. Already admitted work may finish; a stale destination snapshot cannot admit work after revocation. |
+| Publication | Old processors become provider-owned retirements before their routes disappear. File or HTTP I/O never runs under the journal membership lock. Replacement publication does not wait for retired I/O. |
+| Flush | Captures current and retired selections and covered work once. The chosen processor mode determines whether an SDK queue must drain; a file-exporter subclass may still use batching. File and HTTP journal checkpoints exclude later records, and one remaining timeout is shared across the covered waits. |
+| Retirement | Failed/interrupted cleanup remains reachable by later shutdown, including across explicit reinitialization. SDK shutdown return alone is not completion if a tracked export or journal record is still running. |
+| Reentrancy | Exporter callbacks may revoke admission but cannot synchronously join their own or another callback's work. A subsequent **non-reentrant** shutdown is required to drain deferred cleanup and admitted portable-journal appends. |
 
-Flush captures the selected and retired processors and their admitted span work
-under one control boundary. A captured selection cannot disappear from that flush
-by retiring while the flush waits. JSONL writes already entered at that boundary
-are also included, without waiting for future writes. Remaining timeout is shared
-across NOOA waits and passed to SDK/exporter flush calls. An SDK or custom exporter
-that ignores its timeout cannot be preempted; this is not a hard network-I/O
-deadline or a guarantee of remote delivery.
-Synchronous file flushes do not join retirement of later, uncovered writes.
-Public exporter overrides still run through the captured generation/checkpoint;
-an inherited SDK no-op flush is success, while an explicit `False` is preserved.
-If SDK batch shutdown returns with an export still running, the selection stays
-owned, further worker exports are rejected, and subsequent flushes account for
-that admitted export until it exits. SDK shutdown return alone is not evidence
-that the export completed.
+Public exporter overrides still run through their captured generation/checkpoint.
+An inherited SDK no-op flush is success; explicit `False` remains failure.
+Custom exporter instances, including subclasses with their own lifecycle, cannot
+be reselected while an earlier selection still owns teardown: use a fresh instance
+or wait for retirement. Exact built-in generation-aware types support re-selection.
 
-If shutdown rejects a proposed journal exporter, its constructor registration
-is undone without unregistering other exporters' shared destinations.
-A stalled file does not hold a cross-session I/O
-lock against concurrent exports to other files. This is not general resource
-isolation: same-file writes remain serialized, a single multi-session export
-batch is processed in order, and custom processors/exporters or the filesystem
-can introduce their own blocking. Changing links or renaming targets during an
-active write is not coordinated; this is not a cross-process file-locking
-protocol. File-lock entries are reclaimed after use.
+HTTP journal flush returns `False` if covered sends are still pending at its
+deadline; completion means the local workers exited, **not** successful remote
+delivery. HTTP journal shutdown retains its bounded 30-second wait. Pending work
+remains tracked if that expires. A custom SDK/exporter that ignores its timeout
+cannot be forcibly preempted. Shutdown does not wait for unfinished model calls
+or promise atomic call records, and cutover does not losslessly reroute dispatch
+already in progress. Process termination or repeated interruptions can still
+prevent cleanup; a recovered caller should invoke non-reentrant shutdown again.
+HTTP completion accounting ignores copied parent-process workers after a fork;
+this does not make reusing an inherited active provider, or forking a
+multithreaded application, generally safe.
+
+JSONL and portable-journal writers share process-local locks per stable target,
+including relative, symbolic and configured hard-link aliases. Unrelated files
+do not share an I/O lock; same-file writes remain serialized, and a multi-session
+batch is processed in order. Changing links/renaming active targets, cross-process
+locking, and blocking introduced by custom exporters or the filesystem are not
+coordinated. File-lock entries are reclaimed after use.
+
+### Capture completeness
 
 Capture counters and reference checks distinguish complete metadata *within
 the observed public-API window* from partial or unverified metadata. Sampling,

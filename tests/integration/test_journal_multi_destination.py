@@ -47,11 +47,13 @@ def _drive_one_call(
     """
     posts: dict[str, list[tuple[str, object]]] = defaultdict(list)
 
-    def fake_post(url, payload, *, session_id="", timeout=15.0, on_success=None):
+    def fake_post(url, payload, *, session_id="", timeout=15.0, on_success=None, defer_start=False):
+        """Capture successful fan-out through the deferred-launch transport API."""
         u = urlparse(url)
         posts[f"{u.scheme}://{u.netloc}"].append((u.path, payload))
         if on_success is not None:
             on_success()
+        return SimpleNamespace(start=lambda: None)
 
     from nooa.tracing import set_session
 

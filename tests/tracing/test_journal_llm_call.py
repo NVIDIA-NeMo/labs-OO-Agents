@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import litellm
 import pytest
 
@@ -208,14 +210,17 @@ def test_never_raises(monkeypatch, caplog):
 
 
 def test_live_viewer_sink_posts_blocks_and_call(monkeypatch):
+    """The live sink emits the same blocks and call records as portable journals."""
     import nooa.tracing._litellm_journal as journal_mod
 
     posted: list[tuple[str, object]] = []
 
-    def fake_post(url, payload, *, session_id="", timeout=15.0, on_success=None):
+    def fake_post(url, payload, *, session_id="", timeout=15.0, on_success=None, defer_start=False):
+        """Record a successful send through the deferred-start transport API."""
         posted.append((url, payload))
         if on_success:
             on_success()
+        return SimpleNamespace(start=lambda: None)
 
     monkeypatch.setattr(journal_mod, "_post_json", fake_post)
     monkeypatch.setattr(litellm, "callbacks", [MessageJournalCallback("http://viewer:5001")])

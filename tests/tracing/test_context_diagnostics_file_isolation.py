@@ -909,7 +909,11 @@ def test_rejected_reconfiguration_unregisters_only_the_rejected_journal(
 
     monkeypatch.setattr(litellm, "callbacks", [])
     posted = []
-    monkeypatch.setattr(journal_module, "_post_json", lambda url, *a, **kw: posted.append(url))
+    monkeypatch.setattr(
+        journal_module,
+        "_post_json",
+        lambda url, *a, **kw: SimpleNamespace(start=lambda: posted.append(url)),
+    )
     provider = TracerProvider(shutdown_on_exit=False)
     monkeypatch.setattr(tracing, "_provider", provider)
     monkeypatch.setattr(tracing, "_enabled", True)
@@ -955,7 +959,11 @@ def test_http_journal_is_revoked_before_retired_jsonl_drains(tmp_path, monkeypat
 
     monkeypatch.setattr(litellm, "callbacks", [])
     posted = []
-    monkeypatch.setattr(journal_module, "_post_json", lambda url, *a, **kw: posted.append(url))
+    monkeypatch.setattr(
+        journal_module,
+        "_post_json",
+        lambda url, *a, **kw: SimpleNamespace(start=lambda: posted.append(url)),
+    )
     provider = TracerProvider(shutdown_on_exit=False)
     old = exporters.jsonl(tmp_path / "old")
     http = exporters.journal("http://viewer.invalid/v1/traces")
@@ -1023,7 +1031,11 @@ def test_http_journal_reselection_survives_an_old_batch_shutdown(tmp_path, monke
     tracing.enable_tracing(exporters=[http])
     draining, release = threading.Event(), threading.Event()
     posted = []
-    monkeypatch.setattr(journal_module, "_post_json", lambda url, *a, **kw: posted.append(url))
+    monkeypatch.setattr(
+        journal_module,
+        "_post_json",
+        lambda url, *a, **kw: SimpleNamespace(start=lambda: posted.append(url)),
+    )
 
     def flush_pending(*args, **kwargs):
         """Keep the old processor's HTTP shutdown in progress while reselecting."""

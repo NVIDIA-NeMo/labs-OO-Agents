@@ -175,7 +175,9 @@ def test_shutdown_revokes_selected_journal_before_waiting_for_old_file(
         else exporters.journal("http://viewer.invalid")
     )
     posted = []
-    monkeypatch.setattr(callbacks, "_post_json", lambda *a, **kw: posted.append(a))
+    monkeypatch.setattr(
+        callbacks, "_post_json", lambda *a, **kw: SimpleNamespace(start=lambda: posted.append(a))
+    )
     if not journal:
         monkeypatch.setattr(
             selected._span_exporter, "export", lambda spans: SpanExportResult.SUCCESS
@@ -559,7 +561,9 @@ def test_delayed_batch_worker_shutdown_cannot_revoke_reselected_http_journal(
     selection = _selected(setup.owner, journal)
     shutdown = selection.inner.shutdown
     posted = []
-    monkeypatch.setattr(callbacks, "_post_json", lambda *a, **kw: posted.append(a))
+    monkeypatch.setattr(
+        callbacks, "_post_json", lambda *a, **kw: SimpleNamespace(start=lambda: posted.append(a))
+    )
 
     def stop():
         """SDK shutdown must wait for the old worker before invoking exporter shutdown."""

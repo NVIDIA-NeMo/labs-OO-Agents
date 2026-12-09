@@ -48,6 +48,7 @@ from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 
 from nooa._version import __version__
 from nooa.tracing import exporters as exporters_mod
+from nooa.tracing._exporter_context import exporter_callback
 from nooa.tracing._exporter_processor import (
     ExporterSelection,
     ExporterSpanProcessor,
@@ -526,11 +527,17 @@ def attach_trace_context(captured: Any, attributes: dict[str, Any] | None = None
 def _exporter_processor(exp: SpanExporter, owner: ExporterSpanProcessor) -> ExporterSelection:
     """Build a processor without publishing it to the provider."""
     wrapped = SelectedExporter(exp)
-    if isinstance(exp, _LOCAL_EXPORTER_TYPES) or getattr(exp, "synchronous", False):
+    # A user property can reenter shutdown. Like other exporter callbacks it
+    # may revoke admission, but cannot join work while staging owns control.
+    with exporter_callback():
+        synchronous = isinstance(exp, _LOCAL_EXPORTER_TYPES) or bool(
+            getattr(exp, "synchronous", False)
+        )
+    if synchronous:
         inner = SimpleSpanProcessor(wrapped)
     else:
         inner = BatchSpanProcessor(wrapped, schedule_delay_millis=1000, max_queue_size=8192)
-    return ExporterSelection(inner, wrapped, owner._lock)
+    return ExporterSelection(inner, wrapped, owner._lock, synchronous=synchronous)
 
 
 def _processor_exporter(proc: SpanProcessor) -> SpanExporter | None:
@@ -558,7 +565,9 @@ def _exporter_owner(provider: TracerProvider, *, initialize: bool = False) -> Ex
             with owner._lock:
                 # Explicit initialization can reuse an already shut-down SDK
                 # provider (the global SDK provider itself cannot be reset).
-                if owner._closed:
+                # Leave a closed staging owner in place so the transaction's
+                # rejection path can revoke unadopted journal registrations.
+                if owner._closed and not owner._configuring:
                     replacement = ExporterSpanProcessor()
                     # A previous shutdown can fail or be interrupted. Moving
                     # the dispatch owner must not drop still-owned cleanup.
@@ -582,6 +591,8 @@ def _configure_exporters(multi: ExporterSpanProcessor, exporters: list[SpanExpor
     created: list[ExporterSelection] = []
     retired: list[ExporterSelection] = []
     retained_ids: set[int] = set()
+    committed = False
+    staging = False
 
     def discard_staged() -> None:
         """Revoke unpublished registrations while callback admission is locked."""
@@ -594,13 +605,26 @@ def _configure_exporters(multi: ExporterSpanProcessor, exporters: list[SpanExpor
             ):
                 exp._deactivate()
 
+    def publish(keep: list[ExporterSelection]) -> None:
+        """Idempotent, nonblocking commit; safe to finish after an interruption."""
+        multi.register(retired)
+        for processor in retired:
+            processor.close()
+        multi._span_processors = tuple(keep)
+
     try:
         with multi._lock:
             multi._prune()
-            old = list(multi._span_processors)
+            old: list[ExporterSelection] = []
+            for processor in multi._span_processors:
+                assert isinstance(processor, ExporterSelection)
+                old.append(processor)
             retained_ids = {id(_processor_exporter(proc)) for proc in old}
             try:
                 multi.ensure_open()
+                if multi._configuring:
+                    raise RuntimeError("Cannot nest exporter configuration during staging")
+                multi._configuring = staging = True
                 keep: list[ExporterSelection] = []
                 selected: set[int] = set()
                 for exp in exporters:
@@ -629,28 +653,39 @@ def _configure_exporters(multi: ExporterSpanProcessor, exporters: list[SpanExpor
                 # temporary registration rolled back after activation fails.
                 with _INSTALL_LOCK:
                     try:
+                        multi.ensure_open()
                         for processor in created:
                             processor.exporter.activate()
+                        # Custom mode/activation hooks may have shut down the
+                        # provider through its reentrant control lock.
+                        multi.ensure_open()
+                        retired = old
+                        # Irreversible boundary: once revocation starts,
+                        # cancellation must finish the commit, not roll it back.
+                        committed = True
+                        publish(keep)
                     except BaseException:
-                        discard_staged()
+                        if committed:
+                            publish(keep)
+                        else:
+                            discard_staged()
                         raise
-                    for proc in old:
-                        assert isinstance(proc, ExporterSelection)
-                        proc.close()
-                        retired.append(proc)
-                    multi.register(retired)
-                    multi._span_processors = tuple(keep)
             except BaseException:
                 # Revoke staged leases before another transaction can adopt
                 # these instances. Only their potentially blocking cleanup is
                 # deferred until after the control lock has been released.
-                with _INSTALL_LOCK:
-                    discard_staged()
+                if not committed:
+                    with _INSTALL_LOCK:
+                        discard_staged()
                 raise
+            finally:
+                if staging:
+                    multi._configuring = False
     except BaseException:
-        for processor in created:
-            with contextlib.suppress(Exception):
-                processor.finish_retirement()
+        if not committed:
+            for processor in created:
+                with contextlib.suppress(Exception):
+                    processor.finish_retirement()
         with multi._lock:
             multi._prune()
         raise

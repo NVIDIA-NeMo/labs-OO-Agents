@@ -35,10 +35,12 @@ def _capture_posts():
     ``_post_json``.  ``posts_list`` is appended on each call."""
     posts: list[tuple[str, object, str]] = []
 
-    def fake_post(url, payload, *, session_id="", timeout=15.0, on_success=None):
+    def fake_post(url, payload, *, session_id="", timeout=15.0, on_success=None, defer_start=False):
+        """Capture the payload while retaining the transport's deferred-start API."""
         posts.append((url, payload, session_id))
         if on_success is not None:
             on_success()
+        return SimpleNamespace(start=lambda: None)
 
     return posts, fake_post
 

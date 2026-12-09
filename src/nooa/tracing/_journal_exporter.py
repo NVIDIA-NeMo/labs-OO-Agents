@@ -26,12 +26,13 @@ Usage::
 from __future__ import annotations
 
 from collections.abc import Sequence
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
-from nooa.tracing._exporter_context import leased_generation
+from nooa.tracing._exporter_context import leased_checkpoint, leased_generation
 
 if TYPE_CHECKING:
     from nooa.tracing._litellm_journal import MessageJournalCallback
@@ -113,7 +114,7 @@ class JournalExporter(SpanExporter):
         generation = leased_generation(self)
         self._shutdown_generation(self._generation if generation is None else generation)
 
-    def _deactivate(self, generation: int | None = None) -> None:
+    def _deactivate(self, generation: int | None = None) -> int:
         """Drop this exporter's base URL from the shared callback.
 
         If we held the last destination, also drop the callback from
@@ -128,23 +129,27 @@ class JournalExporter(SpanExporter):
         """
         import litellm
 
-        from nooa.tracing._litellm_journal import _INSTALL_LOCK
+        from nooa.tracing._litellm_journal import _INSTALL_LOCK, pending_checkpoint
 
         with _INSTALL_LOCK:
             if not self._callback_registered or (
                 generation is not None and generation != self._generation
             ):
-                return
+                return pending_checkpoint()
             self._callback_registered = False
             self._callback.remove_destination(self._base_url)
             if not self._callback.has_destinations():
                 litellm.callbacks = [c for c in litellm.callbacks if c is not self._callback]
+            return pending_checkpoint()
 
     def _shutdown_generation(self, generation: int) -> None:
         """A retired batch processor must not revoke a newer re-selection."""
         from nooa.tracing._litellm_journal import flush_pending
 
-        self._deactivate(generation)
+        checkpoint = self._deactivate(generation)
+        captured = leased_checkpoint(self)
+        if captured is not None:
+            checkpoint = captured
 
         # Join the journal callback's daemon-thread POSTs before tearing
         # down. OTel's built-in atexit hook calls ``TracerProvider.shutdown``
@@ -152,22 +157,26 @@ class JournalExporter(SpanExporter):
         # join, short-lived processes exit with in-flight journal POSTs
         # killed mid-request, so the viewer receives spans with no message
         # content (issue #168).
-        flush_pending(timeout=30.0)
+        flush_pending(timeout=30.0, checkpoint=checkpoint, base_url=self._base_url)
 
         if generation == self._generation:
             self._span_exporter.shutdown()
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
-        # Flush both halves of the wire:
-        #   1. OTel span batch exporter (HTTP POST /v1/traces)
-        #   2. Journal callback's fire-and-forget POSTs (/v1/journal/*)
-        # Without (2) the eval pipeline's process-exit race truncates
-        # in-flight POSTs at the receiver -- the call record never lands
-        # and the viewer download can't reconstruct messages for that span.
-        from nooa.tracing._litellm_journal import flush_pending
+        """Share one deadline across admitted journal sends and span flushing."""
+        from nooa.tracing._litellm_journal import flush_pending, pending_checkpoint
 
-        flush_pending(timeout=timeout_millis / 1000.0)
-        return self._span_exporter.force_flush(timeout_millis)
+        deadline = monotonic() + timeout_millis / 1000
+        checkpoint = leased_checkpoint(self)
+        if checkpoint is None:
+            checkpoint = pending_checkpoint()
+        if not flush_pending(
+            timeout=max(0.0, deadline - monotonic()),
+            checkpoint=checkpoint,
+            base_url=self._base_url,
+        ):
+            return False
+        return self._span_exporter.force_flush(max(0, int((deadline - monotonic()) * 1000)))
 
     def describe(self) -> str:
         return f"journal:{self._base_url}"
