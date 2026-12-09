@@ -1150,8 +1150,11 @@ async def _opening_with_slow_initialized(monkeypatch, delay: float, status: int)
     async def initialize():
         # The SDK sends the notification in the background once ``initialize`` has returned.
         notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        stateful = {"mcp-session-id": "s1"}  # a server that issued a session ID
         posts.append(
-            asyncio.ensure_future(http.post("https://example.test/mcp", json=notification))
+            asyncio.ensure_future(
+                http.post("https://example.test/mcp", json=notification, headers=stateful)
+            )
         )
         return "initialized"
 
@@ -1191,7 +1194,9 @@ async def test_the_server_to_client_stream_has_no_read_timeout():
         extensions={"timeout": httpx2.Timeout(2.0, connect=5.0).as_dict()},
     )
     watch._set_timeouts(stream)
-    assert stream.extensions["timeout"]["read"] is None
+    # Its headers have a bound (an OAuth provider holds its lock until they arrive); once they
+    # are in, its body has none (see the round 17 tests in test_tool_session).
+    assert stream.extensions["timeout"]["read"] == client_module.EVENT_STREAM_HEADERS_SECONDS
     assert stream.extensions["timeout"]["connect"] == 5.0
     # Any other GET, such as OAuth metadata, keeps its timeouts.
     metadata = httpx2.Request(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import secrets
@@ -39,6 +40,11 @@ logger = logging.getLogger(__name__)
 # Matches the connect timeout the MCP SDK's own SSE transport defaults to.
 CONNECT_TIMEOUT_SECONDS = 5.0
 
+# How long the event stream's GET waits for its answer's headers. An established stream may then
+# stay idle (no read timeout). An ``httpx2.Auth`` such as the SDK's ``OAuthClientProvider`` holds
+# its lock until those headers arrive, and every POST of the session waits for that lock.
+EVENT_STREAM_HEADERS_SECONDS = CONNECT_TIMEOUT_SECONDS
+
 # Closing a streamable-HTTP session sends a DELETE. A server that hangs must not hold the close,
 # and with it the caller of ``close_tool``, for a whole tool-call timeout.
 TERMINATE_TIMEOUT_SECONDS = 2.0
@@ -65,6 +71,11 @@ class _Sent:
     is_request: bool = False
     is_notification: bool = False
     is_reply: bool = False
+
+
+def _is_event_stream(request: httpx2.Request) -> bool:
+    """Whether ``request`` is the GET of a streamable-HTTP session's server-to-client stream."""
+    return request.method == "GET" and "text/event-stream" in request.headers.get("accept", "")
 
 
 def _describe_failure(exc: BaseException) -> str:
@@ -256,11 +267,13 @@ class SessionWatch:
     the error that ended the session. It is set when the server answers a POST
     of an open session with:
 
-    - HTTP 404: it no longer knows the session. The SDK drops a 404 to a message that is not a
-      request (the client's reply to a server's request, or a notification), so a call in flight
-      would wait for its timeout, and passes on a 404 to a request as whatever error the body
-      holds ("Session not found"), which does not say that the session is gone. Only a 404 whose
-      body is a JSON-RPC METHOD_NOT_FOUND error answers that request alone.
+    - HTTP 404 to a POST that carries the server's ``Mcp-Session-Id``: it no longer knows the
+      session (a stateless server, which issued none, answers that request alone). The SDK
+      drops a 404 to a message that is not a request (the client's reply to a server's request,
+      or a notification), so a call in flight would wait for its timeout, and passes on a 404 to
+      a request as whatever error the body holds ("Session not found"), which does not say that
+      the session is gone. Only a 404 whose body is a JSON-RPC METHOD_NOT_FOUND error answers
+      that request alone.
     - HTTP 401 to any POST, whatever its body: the token is no longer good. It is reported as the
       ``httpx2.HTTPStatusError`` it is; a caller needs a 401 to refresh its token.
     - Any other HTTP error to the client's reply to a server's request (a JSON-RPC response or
@@ -286,6 +299,8 @@ class SessionWatch:
     the ``httpx2.HTTPStatusError`` of any such refusal (and of a 401) in place of the SDK's error;
     for a refusal it says that the session could not open and the call was not sent.
 
+    The event stream's GET waits ``EVENT_STREAM_HEADERS_SECONDS`` for its headers (an OAuth
+    provider holds its lock until then), then its body has no read timeout: it may stay idle.
     The session's DELETE at close gets a short timeout. ``session_id`` is the server's
     ``mcp-session-id``, which the SDK's transport no longer hands out.
 
@@ -422,7 +437,15 @@ class SessionWatch:
                 if initialized:
                     self._initialized.set()
 
+        async def headers_arrived(response: httpx2.Response) -> None:
+            # Called once a response's headers are in, before its body is read: the event
+            # stream's body may then stay silent as long as the session is idle.
+            timeout = response.request.extensions.get("timeout")
+            if _is_event_stream(response.request) and isinstance(timeout, dict):
+                timeout["read"] = None
+
         client.send = watched  # type: ignore[method-assign]
+        client.event_hooks["response"].append(headers_arrived)
         return client
 
     def attach(self, session: Any) -> None:
@@ -436,10 +459,11 @@ class SessionWatch:
         if request.method == "DELETE":
             request.extensions["timeout"] = httpx2.Timeout(TERMINATE_TIMEOUT_SECONDS).as_dict()
             return sent
-        if request.method == "GET" and "text/event-stream" in request.headers.get("accept", ""):
-            # The server-to-client stream may stay silent for as long as the session is idle;
-            # the SDK gives it up after two read timeouts, and with it the server's messages.
-            read = None
+        if _is_event_stream(request):
+            # The server-to-client stream may stay silent for as long as the session is idle
+            # (the SDK gives it up after two read timeouts, and with it the server's messages):
+            # its headers have a bound, its body none (``watch``).
+            read = EVENT_STREAM_HEADERS_SECONDS
         elif sent.method == "notifications/initialized":
             # Longer than ``guard`` waits for it, so that the guard decides.
             read = self._initialized_seconds + 1.0
@@ -493,7 +517,14 @@ class SessionWatch:
             if self._open or not is_request:
                 self.fail(refused)
             return response
-        if response.status_code == httpx2.codes.NOT_FOUND and (self._open or not is_request):
+        # Only a server that issued an ``Mcp-Session-Id`` (the request carries it) can lose a
+        # session: a stateless server's 404 answers that request alone, as any other refusal.
+        stateful = bool(request.headers.get(MCP_SESSION_ID))
+        if (
+            response.status_code == httpx2.codes.NOT_FOUND
+            and stateful
+            and (self._open or not is_request)
+        ):
             error = (await _error_body(response))[0] if is_request else None
             if error is not None and error.code == METHOD_NOT_FOUND:
                 return (
@@ -835,6 +866,17 @@ class MCPStreamableHTTPClient(MCPBaseClient):
             not available.
         """
         return self._watches[-1].session_id if self._watches else None
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> MCPStreamableHTTPClient:
+        # A copy has the configuration, not the open sessions: their watches hold futures of
+        # the loop they run on, which cannot be copied, and belong to this client's sessions.
+        clone = object.__new__(type(self))
+        memo[id(self)] = clone
+        for key, value in self.__dict__.items():
+            if key != "_watches":
+                setattr(clone, key, copy.deepcopy(value, memo))
+        clone._watches = []
+        return clone
 
     @asynccontextmanager
     @override
