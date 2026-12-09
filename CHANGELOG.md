@@ -6,6 +6,12 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- A snapshot restored in a fresh process restores core nooa values again
+  (`PromptData`, `Threshold`, `Instructions` and other classes `import nooa`
+  used to load). With lazy exports their modules were not loaded yet, and
+  restoring never imports a module a snapshot names, so they were skipped.
+  Restore now loads nooa's own exported modules (a fixed list in the code)
+  first; snapshot data still cannot make it import anything.
 - `import nooa` no longer loads the framework: every name in `nooa.__all__`
   now loads on first use, and `nooa.<submodule>` is imported on attribute
   access. Importing a light subpackage such as `nooa.overflow` now loads 6

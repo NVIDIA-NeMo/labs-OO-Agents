@@ -37,6 +37,25 @@ class DynamicContextBlock(BaseModel):
     expr: str
 
 
+
+# ``import nooa`` used to load these modules eagerly; with lazy exports a fresh
+# process may not have loaded them yet, and ``deserialize()`` never imports a
+# module (a snapshot must not choose what runs). Their classes (PromptData,
+# Threshold, Instructions, Decision, Media, ...) were always restorable, so
+# restore loads this fixed, code-owned list first. Snapshot data never adds to
+# it. ``nooa.strategies`` and ``nooa.llm_config`` were lazy before and stay so.
+_NOT_PRELOADED = frozenset({"nooa.strategies", "nooa.llm_config"})
+
+
+def _load_core_value_types() -> None:
+    """Import the nooa modules ``import nooa`` used to load, so their classes restore."""
+    import importlib
+
+    import nooa
+
+    for module_name in sorted(set(getattr(nooa, "_LAZY", {}).values()) - _NOT_PRELOADED):
+        importlib.import_module(module_name)
+
 class AgentSnapshot(BaseModel):
     """Intermediate representation of serializable agent state.
 
@@ -160,6 +179,7 @@ class AgentSnapshot(BaseModel):
                 f"Snapshot version mismatch: expected {SNAPSHOT_VERSION}, got {self.version}"
             )
 
+        _load_core_value_types()
         skipped: dict[str, str] = {}
         for block in self.context:
             if isinstance(block, DynamicContextBlock):
