@@ -8,6 +8,11 @@ imports another adapter's SDK. A row also names the settings fields with the
 provider model id and the endpoint address, and how to build the HTTP clients
 that loads for the same endpoint share.
 
+Each row also has a ``kind``: ``"llm"`` for adapters that ``load_llm``
+wraps in an ``LLM``, ``"decision"`` for decision adapters that
+``load_decision_model`` wraps in a ``DecisionModel``. Each loader takes only
+entries of its kind.
+
 ``register_adapter`` adds a row, for plugins and tests.
 """
 
@@ -16,13 +21,14 @@ from __future__ import annotations
 import importlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
 from nooa.llm.errors import ConfigError
 
 __all__ = [
+    "AdapterKind",
     "AdapterSpec",
     "adapter_names",
     "adapter_spec",
@@ -31,6 +37,12 @@ __all__ = [
     "load_connection_factory",
     "register_adapter",
 ]
+
+
+AdapterKind = Literal["llm", "decision"]
+"""What an adapter is for: ``"llm"`` (``load_llm``) or ``"decision"`` (``load_decision_model``)."""
+
+_KINDS = ("llm", "decision")
 
 
 @dataclass(frozen=True)
@@ -47,6 +59,8 @@ class AdapterSpec:
     share: a function (or ``"module:function"`` string) that takes no
     arguments and returns new adapter options (such as ``http_client``), or
     ``None`` when the adapter keeps its own (LiteLLM pools on its own).
+    ``kind`` says which loader takes the adapter's entries: ``"llm"``
+    (``load_llm``) or ``"decision"`` (``load_decision_model``).
     """
 
     adapter: str | type
@@ -54,6 +68,7 @@ class AdapterSpec:
     model: str = "model"
     endpoint: str | None = None
     connections: str | Callable[[], Mapping[str, Any]] | None = None
+    kind: AdapterKind = "llm"
 
 
 _ADAPTERS: dict[str, AdapterSpec] = {
@@ -85,6 +100,20 @@ _ADAPTERS: dict[str, AdapterSpec] = {
         settings="nooa.llm.adapters.litellm_responses:LiteLLMResponsesSettings",
         endpoint="api_base",
     ),
+    "systemone-decisions": AdapterSpec(
+        adapter="nooa.llm.adapters.systemone_decisions:SystemOneDecisionsAdapter",
+        settings="nooa.llm.adapters.systemone_decisions:SystemOneDecisionsSettings",
+        endpoint="endpoint",
+        connections="nooa.llm.adapters.systemone_decisions:connection_options",
+        kind="decision",
+    ),
+    "openai-decisions": AdapterSpec(
+        adapter="nooa.llm.adapters.openai_decisions:OpenAIDecisionsAdapter",
+        settings="nooa.llm.adapters.openai_decisions:OpenAIDecisionsSettings",
+        endpoint="base_url",
+        connections="nooa.llm.adapters.openai_decisions:connection_options",
+        kind="decision",
+    ),
 }
 
 
@@ -96,15 +125,19 @@ def register_adapter(
     model: str = "model",
     endpoint: str | None = None,
     connections: str | Callable[[], Mapping[str, Any]] | None = None,
+    kind: AdapterKind = "llm",
     replace: bool = False,
 ) -> AdapterSpec:
     """Add the adapter ``name`` to the table and return its row.
 
     An existing name is an error unless ``replace`` is true. Classes may be
     given directly or as ``"module:Name"`` strings, imported on first use.
+    ``kind`` is ``"llm"`` or ``"decision"``.
     """
     if not name or not isinstance(name, str):
         raise ValueError("an adapter name must be a non-empty string")
+    if kind not in _KINDS:
+        raise ValueError(f"an adapter kind must be 'llm' or 'decision', got {kind!r}")
     if name in _ADAPTERS and not replace:
         raise ValueError(f"adapter {name!r} is already registered; pass replace=True to replace it")
     spec = AdapterSpec(
@@ -113,14 +146,15 @@ def register_adapter(
         model=model,
         endpoint=endpoint,
         connections=connections,
+        kind=kind,
     )
     _ADAPTERS[name] = spec
     return spec
 
 
-def adapter_names() -> tuple[str, ...]:
-    """The registered adapter names, sorted."""
-    return tuple(sorted(_ADAPTERS))
+def adapter_names(kind: AdapterKind | None = None) -> tuple[str, ...]:
+    """The registered adapter names, sorted; only those of ``kind`` when given."""
+    return tuple(sorted(name for name, spec in _ADAPTERS.items() if kind in (None, spec.kind)))
 
 
 def adapter_spec(name: str) -> AdapterSpec:
