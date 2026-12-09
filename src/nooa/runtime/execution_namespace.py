@@ -489,9 +489,9 @@ def enter_call_namespace(
             reserved=RUNTIME_NAMES - (frozenset(arguments) - ENGINE_NAMES)
         )
     # Entering first: a namespace another call occupies raises before it changes.
-    with namespace.enter(
-        {}, parameter_names=frozenset(call.kwargs) if arguments is None else frozenset()
-    ):
+    with namespace.enter({}) as binding:
+        # Keep the entry contract compatible with custom namespace overrides.
+        binding.parameter_names = frozenset(call.kwargs) if arguments is None else frozenset()
         allowed = namespace.reserved
         seeds = {
             name: value
@@ -914,12 +914,10 @@ class ExecutionNamespace:
         return True
 
     @contextmanager
-    def enter(
-        self, values: Mapping[str, Any], *, parameter_names: frozenset[str] = frozenset()
-    ) -> Iterator[CallBindings]:
+    def enter(self, values: Mapping[str, Any]) -> Iterator[CallBindings]:
         if self._foreground is not None:
             raise RuntimeError("Concurrent/reentrant foreground entry into the same namespace")
-        call = CallBindings(self, dict(values), parameter_names=parameter_names)
+        call = CallBindings(self, dict(values))
         token = _calls.set((*_calls.get(), call))
         self._foreground = call
         try:

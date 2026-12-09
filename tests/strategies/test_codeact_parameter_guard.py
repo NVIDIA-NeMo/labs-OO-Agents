@@ -3,12 +3,14 @@
 """CodeAct explains protected parameter names and lets the model recover."""
 
 import json
+from contextlib import contextmanager
 
 import pytest
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.events import PythonOutput
+from nooa.runtime.execution_namespace import RUNTIME_NAMES, ExecutionNamespace
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.codeact_v2 import CodeActV2
 from nooa.strategies.pure_python import PurePythonStrategy
@@ -19,7 +21,19 @@ from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
     "strategy_type, tool_name",
     [(CodeActStrategy, "execute_python"), (CodeActV2, "python_cell")],
 )
-async def test_codeact_explains_parameter_names_and_recovers(strategy_type, tool_name):
+@pytest.mark.parametrize("custom_namespace", [False, True], ids=["default", "legacy-enter"])
+async def test_codeact_explains_parameter_names_and_recovers(
+    strategy_type, tool_name, custom_namespace
+):
+    class LegacyNamespace(ExecutionNamespace):
+        """A supported extension using the original entry signature."""
+
+        @contextmanager
+        def enter(self, values):
+            with super().enter(values) as binding:
+                yield binding
+
+    namespace = LegacyNamespace(reserved=RUNTIME_NAMES | {"a"}) if custom_namespace else None
     llm = FakeLLMClient(
         scripted_responses=[
             LLMResponse(
@@ -37,6 +51,9 @@ async def test_codeact_explains_parameter_names_and_recovers(strategy_type, tool
     )
 
     class ParameterAgent(Agent, llm=llm):
+        def execution_namespace_for(self, call):
+            return namespace if custom_namespace else super().execution_namespace_for(call)
+
         @strategy(strategy_type(config=CodeActConfig(prefill=None, max_iterations=3)))
         async def increment(self, a: int) -> int:
             """Increment the input by one."""

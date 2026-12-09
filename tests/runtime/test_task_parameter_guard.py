@@ -29,7 +29,8 @@ async def test_parameter_rebinding_is_rejected_before_execution(source, name):
     names = frozenset(parameters)
     seen = []
     ns = ExecutionNamespace(reserved=RUNTIME_NAMES | names, initial={"seen": seen})
-    with ns.enter(parameters, parameter_names=names):
+    with ns.enter(parameters) as binding:
+        binding.parameter_names = names
         with pytest.raises(SyntaxError) as error:
             await ns.cell("seen.append('ran')\n" + source)
         assert str(error.value) == (
@@ -61,14 +62,16 @@ async def test_parameter_rebinding_is_rejected_before_execution(source, name):
 async def test_parameter_objects_and_local_shadowing_are_unchanged(source, parameters, expected):
     names = frozenset(parameters)
     ns = ExecutionNamespace(reserved=RUNTIME_NAMES | names)
-    with ns.enter(parameters, parameter_names=names):
+    with ns.enter(parameters) as binding:
+        binding.parameter_names = names
         assert await ns.cell(source) == expected
 
 
 @pytest.mark.parametrize("name", [*sorted(RUNTIME_NAMES), "custom_reserved"])
 async def test_non_parameter_runtime_diagnostics_are_unchanged(name):
     ns = ExecutionNamespace(reserved=RUNTIME_NAMES | {"custom_reserved", "a"})
-    with ns.enter({"a": 34}, parameter_names=frozenset({"a"})):
+    with ns.enter({"a": 34}) as binding:
+        binding.parameter_names = frozenset({"a"})
         with pytest.raises(SyntaxError) as error:
             await ns.cell(f"{name} = None")
     assert str(error.value) == f"Cannot write or delete reserved runtime global {name!r}"
@@ -76,10 +79,12 @@ async def test_non_parameter_runtime_diagnostics_are_unchanged(name):
 
 async def test_parameter_diagnostics_belong_to_the_current_call_not_the_shared_namespace():
     ns = ExecutionNamespace(reserved=RUNTIME_NAMES | {"a", "b"})
-    with ns.enter({"a": 1}, parameter_names=frozenset({"a"})):
+    with ns.enter({"a": 1}) as binding:
+        binding.parameter_names = frozenset({"a"})
         with pytest.raises(SyntaxError, match="'a' is a task parameter"):
             await ns.cell("a = 2")
-    with ns.enter({"b": 2}, parameter_names=frozenset({"b"})):
+    with ns.enter({"b": 2}) as binding:
+        binding.parameter_names = frozenset({"b"})
         with pytest.raises(SyntaxError, match="reserved runtime global 'a'"):
             await ns.cell("a = 3")
         with pytest.raises(SyntaxError, match="'b' is a task parameter"):
