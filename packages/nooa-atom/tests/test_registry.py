@@ -869,6 +869,38 @@ async def test_a_child_outcome_whose_withdrawal_could_not_be_recorded_can_be_tak
     assert delegate_queue.qsize() == 0
 
 
+async def test_an_answered_question_that_could_not_be_withdrawn_is_no_longer_an_outcome(
+    registry, root_options, models, monkeypatch
+):
+    from nooa_atom.session.items import ChildQuestion, ChildRef
+
+    models.scripts[None] = []
+    parent = await registry.create(root_options)
+    parent.pause_dispatch()
+    ref = ChildRef(id="c", name="kid", depth=1, status="retained", parent_id=parent.id)
+    question = ChildQuestion(child=ref, question="Which branch?")
+    receipt = parent.admit(question, channel="delegates", source="child:kid")
+    key = (parent.id, "c")
+    registry._queued[key] = [(receipt, question)]
+    registry._questions[key] = question
+    delegate_queue = parent._agent.queue_manager.get_channel("delegates")
+    original = parent.handle.events.add
+
+    def failing(event, *args, **kwargs):
+        if type(event).__name__ == "ItemWithdrawn":
+            raise OSError("disk full")
+        return original(event, *args, **kwargs)
+
+    monkeypatch.setattr(parent.handle.events, "add", failing)
+    # The reply was already sent: a failed cleanup must not raise, or the sender would resend.
+    registry._end_question(key)
+    assert key not in registry._questions and key not in registry._queued
+    assert delegate_queue.qsize() == 1 and len(registry._stale_questions[key]) == 1
+    monkeypatch.setattr(parent.handle.events, "add", original)
+    registry._end_question(key)  # the next look at this child's outcomes cleans up
+    assert delegate_queue.qsize() == 0 and key not in registry._stale_questions
+
+
 async def test_paused_parent_durably_receives_child_finish_and_consumes_on_resume(
     registry, root_options, models, monkeypatch
 ):
