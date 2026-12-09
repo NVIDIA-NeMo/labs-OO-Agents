@@ -44,7 +44,7 @@ import httpx2
 from mcp.shared.exceptions import MCPError
 
 from nooa.agentdoc import spec
-from nooa.mcp import MCPManager, release_tool
+from nooa.mcp import MCPManager, forget_tool, release_tool
 from nooa.mcp.tool import tool_retired
 from nooa_atom.skills.mcp_auth import (
     DEFAULT_REDIRECT_URI,
@@ -845,32 +845,38 @@ class MCPServers:
             (view, view._stop_url(url, {name} if view is self else set())) for view in views
         ]
         try:
-            tasks = [task for _, (_, view_tasks, _) in stopping for task in view_tasks]
+            tasks = [task for _, (_, view_tasks, _, _) in stopping for task in view_tasks]
             # All potentially writing auth flows finish before cache deletion.
             completed = await asyncio.gather(*tasks, return_exceptions=True)
-            clients = [client for _, (_, _, view_clients) in stopping for client in view_clients]
+            clients = [client for _, (_, _, view_clients, _) in stopping for client in view_clients]
+            tools = [tool for _, (_, _, _, view_tools) in stopping for tool in view_tools]
             for tool in completed:
                 client = getattr(tool, "_client", None)
-                if client is not None and hasattr(client, "aclose") and client not in clients:
-                    clients.append(client)
+                if client is not None and hasattr(client, "aclose"):
+                    tools.append(tool)
+                    if client not in clients:
+                        clients.append(client)
+            # Each tool's session owner stops first: once it answered, none of its sessions,
+            # calls or token refreshes runs any more, so nothing uses or writes the tokens.
+            await asyncio.gather(*(forget_tool(tool) for tool in {id(t): t for t in tools}.values()))
             for client in clients:
                 await client.aclose()
                 for view in views:
                     view._oauth_clients.pop(client, None)
             FileTokenStorage(url, self._token_path).forget_auth()
         finally:
-            for view, (affected, _, _) in stopping:
+            for view, (affected, _, _, _) in stopping:
                 view._forgetting.difference_update(affected)
                 view._forgetting_urls.discard(url)
         return sorted(stopping[0][1][0])
 
     def _stop_url(
         self, url: str, aliases: set[str]
-    ) -> tuple[set[str], list[asyncio.Task[Any]], list[AuthorizedHTTPClient]]:
+    ) -> tuple[set[str], list[asyncio.Task[Any]], list[AuthorizedHTTPClient], list[Any]]:
         """For ``forget_auth``: stop this view's sign-ins of ``url`` and detach its servers.
 
         Marks them being forgotten; returns the names it affected, the sign-in tasks to wait
-        for and the clients to close.
+        for, the clients to close and the tools to forget (``forget_tool``).
         """
         aliases = set(aliases)
         for alias in self.discovered():
@@ -889,6 +895,7 @@ class MCPServers:
         self._forgetting.update(affected)
         self._forgetting_urls.add(url)
         tasks = []
+        tools = []
         for alias in sorted(affected):
             pending = self._signins.get(alias) or self._opening.get(alias)
             if pending is not None and (
@@ -908,13 +915,13 @@ class MCPServers:
                 closing = client is not None and hasattr(client, "aclose")
                 if closing and client not in clients:
                     clients.append(client)
-                if closing and alias in self._borrowed:
-                    # The parent's sign-in is forgotten for every view: finish its tool, so
-                    # that the parent sees the server disconnected and can connect again.
-                    release_tool(tool, retire=True)
+                if closing:
+                    # The sign-in is forgotten for every view: finish the tool, also a borrowed
+                    # one, so that the parent sees the server disconnected and can connect again.
+                    tools.append(tool)
                 self._detach(alias)
                 self._errors.pop(alias, None)
-        return affected, tasks, clients
+        return affected, tasks, clients, tools
 
     def share_from(self, parent: MCPServers) -> list[str]:
         """Attach the servers ``parent`` connected (a parent session's); return warnings.
@@ -982,14 +989,20 @@ class MCPServers:
         names = set(self._connected) | set(self._signins)
         matched = sorted(self._match(patterns, names))
         tasks = []
+        owned = []
         for name in matched:
             pending = self._signins.pop(name, None)
             if pending is not None:
                 pending.signin.cancel()
                 pending.task.cancel()
                 tasks.append(pending.task)
+            if name in self._connected and name not in self._borrowed:
+                owned.append(self._connected[name])
             self._detach(name)
         await asyncio.gather(*tasks, return_exceptions=True)
+        # The sessions this view opened are closed (for a stdio server, the process has ended)
+        # once this returns.
+        await asyncio.gather(*(forget_tool(tool) for tool in owned))
         return matched
 
     def _definition_mismatch(self, parent: MCPServers, name: str) -> str | None:

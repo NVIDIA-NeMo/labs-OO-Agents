@@ -3,6 +3,7 @@
 """MCPServers: saved definitions, approval, connecting, and signing in."""
 
 import asyncio
+import concurrent.futures
 import json
 import os
 import socket
@@ -352,9 +353,7 @@ async def test_a_call_to_an_http_server_that_forgot_the_session_fails_and_the_ne
         await servers.aclose()
 
 
-def test_closing_from_one_event_loop_does_not_fail_on_a_session_another_loop_holds(
-    servers, counter_server
-):
+def test_two_event_loops_share_one_session_and_closing_from_one_ends_it(servers, counter_server):
     class _Loop:
         def __init__(self):
             self.loop = asyncio.new_event_loop()
@@ -382,20 +381,16 @@ def test_closing_from_one_event_loop_does_not_fail_on_a_session_another_loop_hol
     try:
         remote = first.run(connect())
         client = remote._client
-        assert first.run(bump(remote)) == 1 and second.run(bump(remote)) == 1  # a session each
-        assert len(client._sessions) == 2
-        mine = [c for c in client._sessions if c.task.get_loop() is first.loop]
-        theirs = [c for c in client._sessions if c.task.get_loop() is second.loop]
-        assert len(mine) == 1 and len(theirs) == 1
-        # Before, this raised "attached to a different loop" and left the sign-in client behind.
+        # The session belongs to the tool's owner, not to a loop: both loops' calls share it.
+        assert first.run(bump(remote)) == 1 and second.run(bump(remote)) == 2
+        [session] = client._sessions
+        assert session.loop not in (first.loop, second.loop)
+        # Before, this raised "attached to a different loop" and left the sign-in client behind;
+        # then it waited at most 5 s for the other loop's session. The owner closes it now, and
+        # the close waits until it has (``forget_tool``).
         first.run(servers.aclose())
-        assert mine[0].task.done() and servers._oauth_clients == {}
-        # The other loop's session is asked to stop on its own loop, ends there, and the close
-        # waits for it (bounded). With calls in flight on both loops it may stall instead: the
-        # sign-in provider's lock is shared by both loops, which the client was not built for
-        # (a known limit).
-        assert theirs[0].left.done()
-        assert theirs[0].task.done() and client._sessions == set()
+        assert session.left.done() and session.task.done()
+        assert client._sessions == set() and servers._oauth_clients == {}
     finally:
         first.close()
         second.close()
@@ -500,6 +495,21 @@ def test_share_from_skips_a_server_this_view_defines_differently(tmp_path, monke
     assert "probe" not in other.connected()
 
 
+def _recording(released):
+    """A ``_SessionOwner.submit`` that records the owner and answers at once (no thread)."""
+    from nooa.mcp import tool as mcp_tool
+
+    def submit(owner, message):
+        released.append(owner)
+        if isinstance(message, mcp_tool._Retire):
+            owner._retired = True
+        answered = concurrent.futures.Future()
+        answered.set_result(None)
+        return answered
+
+    return submit
+
+
 def test_disconnect_closes_the_session_of_a_server_this_view_opened_not_a_shared_one(
     tmp_path, monkeypatch
 ):
@@ -507,11 +517,11 @@ def test_disconnect_closes_the_session_of_a_server_this_view_opened_not_a_shared
 
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
     released = []
-    monkeypatch.setattr(mcp_tool._SessionSlot, "stop_all", lambda slot: released.append(slot))
+    monkeypatch.setattr(mcp_tool._SessionOwner, "submit", _recording(released))
 
     class _Tool:
         def __init__(self):
-            self._sessions = mcp_tool._SessionSlot()
+            self._session_owner = mcp_tool._SessionOwner("probe", object())
 
     parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
     tool = _Tool()
@@ -523,7 +533,7 @@ def test_disconnect_closes_the_session_of_a_server_this_view_opened_not_a_shared
     assert released == []
     # The view that opened the server closes its session (for a stdio server, the process).
     parent._detach("probe")
-    assert released == [tool._sessions]
+    assert released == [tool._session_owner]
 
 
 def test_a_tool_this_view_connects_while_the_parents_is_shared_is_its_own_to_close(
@@ -535,11 +545,11 @@ def test_a_tool_this_view_connects_while_the_parents_is_shared_is_its_own_to_clo
 
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
     released = []
-    monkeypatch.setattr(mcp_tool._SessionSlot, "stop_all", lambda slot: released.append(slot))
+    monkeypatch.setattr(mcp_tool._SessionOwner, "submit", _recording(released))
 
     class _Tool:
         def __init__(self):
-            self._sessions = mcp_tool._SessionSlot()
+            self._session_owner = mcp_tool._SessionOwner("probe", object())
 
     parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
     shared = _Tool()
@@ -552,7 +562,7 @@ def test_a_tool_this_view_connects_while_the_parents_is_shared_is_its_own_to_clo
     child._finish("probe", request, own, True)  # the child's own connection completes
     assert child.tool("probe") is own
     child._detach("probe")
-    assert released == [own._sessions] and mcp_tool.tool_retired(own)
+    assert released == [own._session_owner] and mcp_tool.tool_retired(own)
     assert not mcp_tool.tool_retired(shared)  # the parent's stays the parent's
 
 
@@ -575,7 +585,7 @@ def test_a_child_view_drops_a_shared_server_once_its_parent_disconnected_it(
 
     class _Tool:
         def __init__(self):
-            self._sessions = mcp_tool._SessionSlot()
+            self._session_owner = mcp_tool._SessionOwner("probe", object())
 
     parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
     tool = _Tool()

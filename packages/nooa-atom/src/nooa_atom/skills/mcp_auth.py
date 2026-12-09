@@ -26,6 +26,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, contextmanager
@@ -332,6 +333,56 @@ class SignInTimeoutError(TimeoutError):
     """The human callback deadline expired (distinct from a network timeout)."""
 
 
+class _ThreadSafeEvent:
+    """An event that any thread may set and any event loop may wait for.
+
+    A sign-in's redirect runs where the OAuth flow runs: on the host's loop while a server
+    connects, on a tool's session owner (another thread) when a kept session signs in again.
+    The host waits for it on its own loop.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._set = False
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+
+    def is_set(self) -> bool:
+        return self._set
+
+    def set(self) -> None:
+        with self._lock:
+            self._set = True
+            waiters, self._waiters = self._waiters, []
+        for loop, waiter in waiters:
+            try:
+                loop.call_soon_threadsafe(_wake, waiter)
+            except RuntimeError:  # its loop closed meanwhile
+                pass
+
+    def clear(self) -> None:
+        self._set = False
+
+    async def wait(self) -> bool:
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._set:
+                return True
+            waiter: asyncio.Future[None] = loop.create_future()
+            self._waiters.append((loop, waiter))
+        try:
+            await waiter
+        finally:
+            with self._lock:
+                if (loop, waiter) in self._waiters:
+                    self._waiters.remove((loop, waiter))
+        return True
+
+
+def _wake(waiter: asyncio.Future[None]) -> None:
+    if not waiter.done():
+        waiter.set_result(None)
+
+
 class PastedSignIn:
     """Redirect and callback handlers for a sign-in the person completes by pasting.
 
@@ -344,12 +395,13 @@ class PastedSignIn:
 
     def __init__(self, *, timeout: float = SIGN_IN_TIMEOUT_SECONDS) -> None:
         self.url: str | None = None
-        self.url_ready = asyncio.Event()
+        # Thread-safe, both: the flow may run on a session owner's thread, the host elsewhere.
+        self.url_ready = _ThreadSafeEvent()
         self._timeout = timeout
         self._waiting = False
         self._budgets: dict[asyncio.Timeout, float] = {}
-        self._pasted: asyncio.Future[tuple[str, str | None, str | None]] = (
-            asyncio.get_running_loop().create_future()
+        self._pasted: concurrent.futures.Future[tuple[str, str | None, str | None]] = (
+            concurrent.futures.Future()
         )
 
     async def redirect(self, url: str) -> None:
@@ -357,7 +409,7 @@ class PastedSignIn:
         # 401 after the first one starts another flow): each flow waits for
         # its own pasted address, never the previous flow's code and state.
         if self._pasted.done():
-            self._pasted = asyncio.get_running_loop().create_future()
+            self._pasted = concurrent.futures.Future()
         self.url = url
         self.url_ready.set()
 
@@ -373,7 +425,7 @@ class PastedSignIn:
                 budget.reschedule(None)
         try:
             code, state, issuer = await asyncio.wait_for(
-                asyncio.shield(self._pasted), self._timeout
+                asyncio.shield(asyncio.wrap_future(self._pasted)), self._timeout
             )
             return AuthorizationCodeResult(code=code, state=state, iss=issuer)
         except TimeoutError:
@@ -966,9 +1018,9 @@ class _AuthorizedSession(ClientSession):
 class _OpenSession:
     """A session opened through ``AuthorizedHTTPClient.connect_to_server``, for ``aclose``.
 
-    The task that opened it holds it: ``MCPTool``'s owner of a kept session, or a direct caller
-    such as discovery. ``aclose`` cancels ``scope``, on the session's own loop, and waits for
-    ``left``: done once the session has left its contexts (any loop can wait for it).
+    The task that opened it holds it: the session owner of an ``MCPTool`` (on the owner's
+    thread), or a direct caller such as discovery. ``aclose`` cancels ``scope`` and waits for
+    ``left``: done once the session has left its contexts.
     """
 
     def __init__(self) -> None:
@@ -976,11 +1028,6 @@ class _OpenSession:
         self.loop = asyncio.get_running_loop()
         self.scope = anyio.CancelScope()
         self.left: concurrent.futures.Future[None] = concurrent.futures.Future()
-
-
-# How long ``AuthorizedHTTPClient.aclose`` waits for a session another event loop holds to close
-# (its DELETE has a bound of its own); a loop that does not run its tasks must not hold it.
-_OTHER_LOOP_CLOSE_SECONDS = 5.0
 
 
 class AuthorizedHTTPClient(MCPBaseClient):
@@ -1006,37 +1053,26 @@ class AuthorizedHTTPClient(MCPBaseClient):
         self._sessions: set[_OpenSession] = set()
 
     async def aclose(self) -> None:
-        """Forget the sign-in: stop every session opened through this client, and wait for them.
+        """Forget the sign-in: stop the sessions opened through this client on this event loop.
 
         A call in flight on one fails with a connection error, and a later ``connect_to_server``
         raises without reaching the server. A session the calling task holds itself is not
-        stopped under it: it ends when that task leaves it.
+        stopped under it: it ends when that task leaves it. A tool's kept session belongs to
+        its session owner, which another thread runs: ``nooa.mcp.forget_tool`` stops it, and
+        ``MCPServers.forget_auth`` does so before it closes the client.
         """
         self._closed = True
         self._signin.cancel()
         here = asyncio.get_running_loop()
         current = asyncio.current_task()
-        waiting, elsewhere = [], []
+        waiting = []
         for opened in list(self._sessions):
-            if opened.task is current:
-                continue
-            if opened.loop is here:
+            if opened.task is not current and opened.loop is here:
                 opened.scope.cancel()
                 waiting.append(asyncio.wrap_future(opened.left))
-            elif not opened.loop.is_closed():
-                # A session another event loop holds: ask that loop to stop it, and wait a
-                # bounded time for it. Known limit: with two loops, calls on the other loop can
-                # still stall, because the OAuth provider's anyio lock is shared across loops.
-                try:
-                    opened.loop.call_soon_threadsafe(opened.scope.cancel)
-                except RuntimeError:  # the loop closed in between
-                    continue
-                elsewhere.append(asyncio.wrap_future(opened.left))
         # ``asyncio.wait``, not ``gather``: a cancelled ``aclose`` must not cancel ``left``.
         if waiting:
             await asyncio.wait(waiting)
-        if elsewhere:
-            await asyncio.wait(elsewhere, timeout=_OTHER_LOOP_CLOSE_SECONDS)
 
     @property
     def transport(self) -> Literal["sse", "stdio", "streamable-http"]:

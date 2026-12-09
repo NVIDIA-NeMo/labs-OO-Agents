@@ -616,40 +616,38 @@ async def test_forget_auth_refuses_a_sign_in_waiting_on_another_event_loop_befor
         await asyncio.to_thread(finish)
 
 
-async def test_forgetting_waits_for_a_session_another_event_loop_holds():
-    # ``aclose`` only asked the other loop to stop it: the cache could be deleted while that
-    # session still tore down. It waits for it now (bounded).
+async def test_forgetting_waits_for_a_tools_session_to_close_on_its_owner():
+    # ``aclose`` only asked the other loop to stop the session, and waited at most 5 s: the
+    # cache could be deleted while that session still tore down. The session is the tool
+    # owner's now, and ``forget_tool`` returns once the owner has left it, without a bound.
     import contextlib
     import threading
+
+    from nooa.mcp import MCPTool, forget_tool
 
     client = AuthorizedHTTPClient(
         "https://resource.example/mcp", provider=SimpleNamespace(), signin=PastedSignIn()
     )
     torn_down = threading.Event()
 
+    class _Session:
+        async def call_tool(self, name, args):
+            return SimpleNamespace(content=[SimpleNamespace(text="ok")])
+
     @contextlib.asynccontextmanager
     async def transport():
         try:
-            yield SimpleNamespace()
+            yield _Session()
         finally:
             with anyio.CancelScope(shield=True):  # as the SDK's teardown (its DELETE) is
                 await anyio.sleep(0.3)
             torn_down.set()
 
     client._connect_transport = transport
-    opened = threading.Event()
-
-    def other_loop() -> None:
-        async def hold() -> None:
-            with contextlib.suppress(ConnectionError):
-                async with client.connect_to_server():
-                    opened.set()
-                    await asyncio.sleep(10)
-
-        asyncio.run(hold())
-
-    holder = asyncio.get_running_loop().run_in_executor(None, other_loop)
-    await asyncio.to_thread(opened.wait, 5)
-    await asyncio.wait_for(client.aclose(), 5)
+    tool = MCPTool(client, "remote")
+    # The call comes from another event loop, which ends: the session stays the owner's.
+    assert await asyncio.to_thread(asyncio.run, tool._call_tool("echo", {})) == "ok"
+    assert client._sessions and not torn_down.is_set()
+    await asyncio.wait_for(forget_tool(tool), 5)
     assert torn_down.is_set() and not client._sessions
-    await holder
+    await client.aclose()

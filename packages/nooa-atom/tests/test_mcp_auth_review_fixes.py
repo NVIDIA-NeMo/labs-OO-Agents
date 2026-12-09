@@ -22,11 +22,12 @@ from nooa_atom.skills.mcp_auth import (
     FileTokenStorage,
     PastedSignIn,
     SignInTimeoutError,
+    _ThreadSafeEvent,
     oauth_provider,
 )
 
 from nooa.mcp import client as mcp_client
-from nooa.mcp.tool import MCPTool, _flatten_exceptions
+from nooa.mcp.tool import MCPTool, _flatten_exceptions, forget_tool
 
 
 async def seeded_provider(tmp_path):
@@ -95,7 +96,8 @@ async def test_close_drains_session_without_cancelling_direct_tool_caller(
 ):
     storage, provider = await seeded_provider(tmp_path)
     client = AuthorizedHTTPClient(storage.server_url, provider=provider, signin=PastedSignIn())
-    entered, blocked, exited = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    # Thread-safe: a tool's session runs on its owner's thread (``_SessionOwner``).
+    entered, blocked, exited = _ThreadSafeEvent(), _ThreadSafeEvent(), _ThreadSafeEvent()
     owners = []
 
     class Session:
@@ -140,6 +142,10 @@ async def test_close_drains_session_without_cancelling_direct_tool_caller(
     calling = asyncio.create_task(caller())
     try:
         await asyncio.wait_for(blocked.wait(), 2)
+        if during != "body":
+            # A tool's session belongs to its owner, which stops it (``forget_auth`` does this
+            # before it closes the client).
+            await asyncio.wait_for(forget_tool(tool), 2)
         await asyncio.wait_for(client.aclose(), 2)
         assert exited.is_set()
         release_body.set()
@@ -445,6 +451,7 @@ async def test_real_sdk_transport_tool_close_keeps_host_turn_running(tmp_path, m
 
         calling = asyncio.create_task(turn())
         await asyncio.wait_for(entered.wait(), 5)
+        await asyncio.wait_for(forget_tool(tool), 5)  # the owner stops the tool's session
         await asyncio.wait_for(client.aclose(), 5)
         assert await asyncio.wait_for(calling, 2) == "host continued"
         assert all(task is not calling and task.done() for task in owners)
