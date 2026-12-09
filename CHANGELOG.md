@@ -14,6 +14,11 @@ to follow semantic versioning.
     `nooa_bench.gym:BenchAgentHarness` (BenchAgent; the result's `value` is the
     exact output a task asked for) and `nooa_atom.gym:AtomHarness` (Atom under
     its benchmark policy).
+  - Breaking: the environment's tools are named neutrally. The skill that
+    `nooa_bench.gym.bind_gym_tools` puts on an agent is now `agent.task_tools`
+    (class `TaskTools`), not `agent.gym` (class `GymTools`). A prompt or agent
+    code that calls `self.gym.<tool>` must call `self.task_tools.<tool>`; pass
+    `attr="gym"` to keep the old attribute.
   - The environment's tools reach the agent as a skill (`self.task_tools`) and,
     for a tool-calling loop, as function tools. `AtomHarness` takes
     `task_tools_presentation` (`prefix`, `index`, `skill` or `deferred`) to
@@ -23,8 +28,9 @@ to follow semantic versioning.
     loop. A server name that is not a usable attribute name, or that collides,
     is refused.
   - The policy's request settings (payload `sampling`: `temperature`, `top_p`,
-    `max_output_tokens`, `reasoning`) are sent on every model call; an unknown
-    field is refused.
+    `max_output_tokens`, `reasoning`) are sent on every model call, summary
+    calls included; an unknown field is refused. Summary (compaction) calls do
+    not spend `max_policy_calls`.
   - A task's images (payload `task_media`) are passed to the agent's entry
     point as `attachments` and shown to the model with the task: Atom takes
     them as one session message with the task text, BenchAgent as its

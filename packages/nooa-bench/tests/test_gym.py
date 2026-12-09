@@ -580,6 +580,36 @@ async def test_run_gym_episode_policy_budget_is_a_gradable_stop():
     assert len(log) == 1
 
 
+async def test_compaction_calls_do_not_spend_the_policy_call_budget(monkeypatch):
+    """A summary call is recorded with purpose "compaction" and is not a policy turn: it is sent
+    even at the limit, and a policy call after it still has its budget."""
+    from nooa_bench import gym as gym_module
+
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    try:
+        records: list = []
+        client = _RecordingClient(
+            "openai/gym-policy",
+            api_base=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            api_key="nemo-gym",
+            max_policy_calls=1,
+            records=records,
+        )
+        monkeypatch.setattr(gym_module, "summary_fork_active", lambda: True)
+        await client.acall([{"role": "user", "content": "summarise"}])
+        await client.acall([{"role": "user", "content": "summarise again"}])
+        monkeypatch.setattr(gym_module, "summary_fork_active", lambda: False)
+        await client.acall([{"role": "user", "content": "the one policy call"}])
+        with pytest.raises(PolicyCallBudgetExceeded):
+            await client.acall([{"role": "user", "content": "over the limit"}])
+    finally:
+        server.should_exit = True
+        await task
+    assert [record.purpose for record in records] == ["compaction", "compaction", "policy"]
+    assert len(log) == 3
+
+
 async def test_recording_client_budget_counts_calls_in_flight():
     """Concurrent root and child calls at the limit: one goes out, the other is refused."""
     log: list[dict] = []
@@ -1735,6 +1765,58 @@ async def test_an_in_process_episode_does_not_turn_on_process_wide_exports(tmp_p
     assert episode.stop_reason == "completed", episode.error
     assert turned_on == [] and not (tmp_path / "artifacts").exists()
     assert "process-wide" in episode.runtime["artifacts_skipped"]
+
+
+async def test_a_name_shared_by_an_mcp_tool_and_a_task_tool_is_refused(mcp_urls):
+    from nooa_bench.gym import bind_gym_tools
+
+    from nooa.unifiedllm import Tool
+
+    servers = await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}})
+
+    def clash() -> Tool:
+        return Tool(name="mcp__docs__lookup", description="same name", callable=lambda: "x")
+
+    # The worker's order: the task's tools first, then the MCP grants.
+    agent = _shell_agent()
+    bind_gym_tools(agent, [clash()])
+    with pytest.raises(ValueError, match="a tool of that name exists"):
+        bind_mcp_servers(agent, servers)
+    # And the other order.
+    agent = _shell_agent()
+    bind_mcp_servers(agent, servers)
+    with pytest.raises(ValueError, match="a tool of that name exists"):
+        bind_gym_tools(agent, [clash()])
+
+
+async def test_a_policy_harness_refuses_mcp_grants_before_anything_is_connected(
+    tmp_path, monkeypatch
+):
+    from nooa_bench import gym_worker
+
+    async def never(grants):
+        raise AssertionError("an MCP grant was connected before the refusal")
+
+    monkeypatch.setattr(gym_worker, "connect_mcp_servers", never)
+    monkeypatch.setattr(gym_worker, "_import", lambda path: PolicyOnlyAgent)
+    with pytest.raises(ValueError, match="does not take MCP servers"):
+        await gym_worker.run_payload(
+            {
+                "task": "x",
+                "agent": "test_gym:PolicyOnlyAgent",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                "mcp_servers": {"docs": {"url": "http://127.0.0.1:1/mcp"}},
+            },
+            tmp_path / "result.json",
+            handle_sigterm=False,
+        )
+
+
+class PolicyOnlyAgent(ShellAgent):
+    """Probe: a harness that runs under a benchmark policy and takes no MCP servers."""
+
+    benchmark_policy_required = True
 
 
 async def test_mcp_server_names_that_collide_are_refused(mcp_urls):

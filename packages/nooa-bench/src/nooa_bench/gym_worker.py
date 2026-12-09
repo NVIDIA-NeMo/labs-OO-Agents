@@ -287,6 +287,11 @@ async def run_payload(
     NOOA's own exports (``artifacts_dir``, ``otlp_endpoint``) are written only by the worker
     in the sandbox: they are process-wide settings, so an in-process episode skips them and
     says so in the episode's ``runtime``.
+
+    An in-process caller must know where the agent's shell runs. ``run_command`` reaches only an
+    agent whose constructor names it (``ShellAgent``). An agent with a shell of its own (Atom,
+    ``BenchAgentHarness``) runs commands in this process, with this process's files and
+    environment, not in the task sandbox. Run such an agent through ``main`` in the sandbox.
     """
     trace_env = ",".join(sorted(name for name in os.environ if name.startswith(("OTLP_", "OTEL_"))))
     agent_cls = _import(payload["agent"])
@@ -322,19 +327,21 @@ async def run_payload(
     supplied = payload.get("agent_kwargs") or {}
     # MCP servers granted to the rollout, known to the agent by the server's own name.
     mcp_grants = payload.get("mcp_servers") or {}
-    mcp_servers: dict[str, Any] = {}
+    # The grants this worker connects itself. Nothing is connected here: a grant's headers
+    # are sent only once every refusal below has had its say, and inside the running episode.
+    worker_grants: dict[str, Any] = {}
     if mcp_grants:
         if "mcp_servers" in supplied:
             raise ValueError("mcp_servers is given by Gym's grants, not by agent_kwargs")
         if "mcp_servers" in inspect.signature(agent_cls).parameters:
             supplied = {**supplied, "mcp_servers": mcp_grants}  # the agent's own way
         else:
-            mcp_servers = await connect_mcp_servers(mcp_grants)
+            worker_grants = dict(mcp_grants)
     policy_required = (
         getattr(agent_cls, "benchmark_policy_required", False) is True
         or "benchmark_policy" in supplied
     )
-    if policy_required and mcp_servers:
+    if policy_required and worker_grants:
         raise ValueError("this benchmark-policy harness does not take MCP servers")
     if policy_required and payload.get("tool_binding") is not None:
         raise ValueError("a benchmark-policy harness requires tool_binding=null")
@@ -405,21 +412,25 @@ async def run_payload(
     # The task's own media (images), placed by Gym where this process can read them.
     attachments = load_task_media(payload.get("task_media"))
 
-    def invoke(agent: Any) -> Any:
+    async def invoke(agent: Any) -> Any:
         method = getattr(agent, turn_method)
-        if not attachments:
-            return method(payload["task"])
-        if not accepts_attachments(method):
+        if attachments and not accepts_attachments(method):
             raise ValueError(
                 f"the task carries {len(attachments)} image(s), but {payload['agent']}.{turn_method} "
                 "takes no `attachments`; running it without them would be a different task"
             )
-        return method(payload["task"], attachments=attachments)
+        if worker_grants:
+            # Connected here, inside the running episode: the stop handler is installed and the
+            # episode can be rendered, so a stop that lands during a slow discovery still
+            # leaves a `timeout_exceeded` result. The task's own tools are bound by now, so a
+            # name shared between the two grants is refused.
+            bind_mcp_servers(agent, await connect_mcp_servers(worker_grants))
+        if not attachments:
+            return await method(payload["task"])
+        return await method(payload["task"], attachments=attachments)
 
     def build(llm: Any) -> Any:
-        agent = agent_cls(llm=llm, **kwargs)
-        bind_mcp_servers(agent, mcp_servers)
-        return agent
+        return agent_cls(llm=llm, **kwargs)
 
     loop = asyncio.get_running_loop()
     if handle_sigterm:

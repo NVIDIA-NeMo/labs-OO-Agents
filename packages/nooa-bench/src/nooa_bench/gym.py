@@ -340,9 +340,18 @@ class _RecordingClient(ResponsesClient):
         self, messages: Any, tools: Any = None, output_model: Any = None, **kwargs: Any
     ) -> Any:
         self._check_episode_policy(output_model)  # before budget checks/serialization/inference
+        if summary_fork_active():
+            # A compaction (summary) call is not a policy turn: it neither spends the budget
+            # nor is refused by it. It is recorded with purpose "compaction" and sent with the
+            # same declared request settings as every other call of this client.
+            return await super().acall(messages, tools, output_model, **kwargs)
         # Admit synchronously, before the first await: a concurrent root or child call
         # must see this one, which gets its status only when its response arrives.
-        used = sum(1 for r in self._records if r.status_code is not None and r.status_code < 400)
+        used = sum(
+            1
+            for r in self._records
+            if r.purpose == "policy" and r.status_code is not None and r.status_code < 400
+        )
         used += sum(1 for slot in self._slots if not slot.answered)
         if self._max_policy_calls is not None and used >= self._max_policy_calls:
             raise PolicyCallBudgetExceeded(
@@ -515,6 +524,11 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -
     skill.attach(agent)
     extra = getattr(agent, "extra_tools", None)
     if isinstance(extra, list):
+        # MCP grants may already be bound as function tools: a name can belong to one tool only.
+        taken = {tool.name for tool in extra}
+        clash = sorted(tool.name for tool in tools if tool.name in taken)
+        if clash:
+            raise ValueError(f"cannot bind the task's tools {clash}: a tool of that name exists")
         extra.extend(tools)
 
 
