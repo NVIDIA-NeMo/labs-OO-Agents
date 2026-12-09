@@ -16,7 +16,6 @@ import pytest
 import test_mcp_auth as auth_fixtures
 from mcp.server.mcpserver import MCPServer
 from mcp.shared.auth import OAuthClientInformationFull, OAuthMetadata, OAuthToken
-from mcp.shared.exceptions import MCPError
 from nooa_atom.skills import mcp_auth
 from nooa_atom.skills.mcp_auth import (
     AuthorizedHTTPClient,
@@ -439,7 +438,7 @@ async def test_real_sdk_transport_tool_close_keeps_host_turn_running(tmp_path, m
         tool = MCPTool(client, "synthetic")
 
         async def turn():
-            with pytest.raises((RuntimeError, MCPError, ConnectionError), match="may have run"):
+            with pytest.raises(ConnectionError, match="may have run"):
                 await tool._invoke("echo", {"text": "synthetic"})
             assert asyncio.current_task().cancelling() == 0
             return "host continued"

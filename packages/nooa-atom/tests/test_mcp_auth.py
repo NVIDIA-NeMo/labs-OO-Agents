@@ -94,10 +94,12 @@ async def test_a_tool_keeps_one_session_on_the_sign_in_client_until_the_sign_in_
     await _sign_in(server, tokens)
     client = _client(server, PastedSignIn(), tokens)
     tool = MCPTool(client, "fake")
-    for n in range(3):
-        assert f"t{n}" in str(await tool._call_tool("echo", {"text": f"t{n}"}))
-    # One session served the three calls; before, each call opened and closed its own.
+    assert "t0" in str(await tool._call_tool("echo", {"text": "t0"}))
     [session] = client._sessions
+    for n in (1, 2):
+        assert f"t{n}" in str(await tool._call_tool("echo", {"text": f"t{n}"}))
+        # The same session served each call; before, each call opened and closed its own.
+        assert client._sessions == {session} and not session.left.done()
     # An access token that expires under the kept session is refreshed, as it always was.
     server.expire_all_tokens()
     assert "after" in str(await tool._call_tool("echo", {"text": "after"}))
