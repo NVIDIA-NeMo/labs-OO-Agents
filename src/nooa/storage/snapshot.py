@@ -37,7 +37,6 @@ class DynamicContextBlock(BaseModel):
     expr: str
 
 
-
 # ``import nooa`` used to load these modules eagerly; with lazy exports a fresh
 # process may not have loaded them yet, and ``deserialize()`` never imports a
 # module (a snapshot must not choose what runs). Their classes (PromptData,
@@ -55,6 +54,7 @@ def _load_core_value_types() -> None:
 
     for module_name in sorted(set(getattr(nooa, "_LAZY", {}).values()) - _NOT_PRELOADED):
         importlib.import_module(module_name)
+
 
 class AgentSnapshot(BaseModel):
     """Intermediate representation of serializable agent state.
