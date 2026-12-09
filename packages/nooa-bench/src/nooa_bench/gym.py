@@ -551,6 +551,10 @@ class BenchAgentHarness:
         setattr(self.agent, attr, skill)
         skill.attach(self.agent)
 
+    def bind_mcp_servers(self, servers: Mapping[str, Any]) -> None:
+        """Put the MCP servers Gym granted on the BenchAgent, where its code can call them."""
+        bind_mcp_servers(self.agent, servers)
+
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
         from nooa.tools.shell_lifecycle import preserve_background_services
 
@@ -673,7 +677,15 @@ def bind_mcp_servers(agent: Any, servers: Mapping[str, Any]) -> None:
     harnesses give an MCP tool, so two servers may offer tools of the same name. A name the
     agent already uses is refused, not shadowed, and so is one longer than the 64 characters
     model APIs accept for a function name.
+
+    An agent class that defines ``bind_mcp_servers(servers)`` itself is asked to do it, so a
+    harness that wraps the real agent (``BenchAgentHarness``) binds them on that agent.
     """
+    own = getattr(type(agent), "bind_mcp_servers", None)
+    if callable(own):
+        # A harness around another agent puts the servers where the model's code runs.
+        own(agent, servers)
+        return
     extra = getattr(agent, "extra_tools", None)
     taken = {tool.name for tool in extra} if isinstance(extra, list) else set()
     for attr, server in servers.items():
@@ -1284,7 +1296,7 @@ async def run_gym_episode(
                 # after the sandbox that holds the receipt is gone.
                 benchmark_policy_violations=",".join(
                     sorted({str(v.get("code")) for v in receipt.get("violations") or []})
-                )[:300],
+                ),
             )
             if receipt["phase"] != "final" or receipt["verdict"] != "pass":
                 episode.stop_reason, episode.return_value = "error", None

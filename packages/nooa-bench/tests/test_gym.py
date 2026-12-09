@@ -1683,6 +1683,60 @@ async def test_a_tool_loop_calls_a_granted_mcp_tool(mcp_urls):
     assert "docs has spec" in str(event.result.content)
 
 
+async def test_bench_agent_gets_granted_mcp_servers_on_the_agent_that_runs_the_code(
+    mcp_urls, tmp_path
+):
+    from nooa_bench.gym import BenchAgentHarness
+
+    harness = BenchAgentHarness(FakeLLMClient([]), workdir=str(tmp_path))
+    servers = await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}})
+    try:
+        bind_mcp_servers(harness, servers)
+        # The model's code runs on the inner agent, so the server has to be there.
+        assert harness.agent.docs is servers["docs"]
+        assert not hasattr(harness, "docs")
+    finally:
+        await harness.agent.aclose()
+
+
+async def test_an_in_process_episode_does_not_turn_on_process_wide_exports(tmp_path, monkeypatch):
+    """A server that runs episodes in its own process must not have one episode's ATIF or trace
+    settings stay on for the next: those are process-wide in NOOA."""
+    from nooa_bench import gym_worker
+
+    turned_on: list[dict] = []
+    monkeypatch.setattr(
+        gym_worker, "_enable_artifacts", lambda payload: turned_on.append(payload) or {}
+    )
+    log: list[dict] = []
+    server, task, port = await _serve(_final_message_app(log))
+
+    async def run_command(command: str) -> str:
+        return "[exit 0]"
+
+    try:
+        episode = await gym_worker.run_payload(
+            {
+                "task": "say hi",
+                "agent": "nooa_bench.gym:ShellAgent",
+                "model_url": f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+                "workdir": str(tmp_path),
+                "artifacts_dir": str(tmp_path / "artifacts"),
+                "atif": True,
+                "trace_jsonl": True,
+            },
+            tmp_path / "result.json",
+            run_command=run_command,
+            handle_sigterm=False,
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "completed", episode.error
+    assert turned_on == [] and not (tmp_path / "artifacts").exists()
+    assert "process-wide" in episode.runtime["artifacts_skipped"]
+
+
 async def test_mcp_server_names_that_collide_are_refused(mcp_urls):
     url = mcp_urls["docs"]
     with pytest.raises(ValueError, match="would both be self.a_b"):

@@ -645,7 +645,7 @@ class SkillManager(Skill):
         return _server_tools(tool) if tool is not None else []
 
     def _tool_summaries(self, entry: SkillEntry) -> dict[str, str]:
-        """Each known tool's name and the first line of its description, cut to the display width."""
+        """Each known tool's name and the first line of its description, whole."""
         if entry.kind == "mcp":
             target = self._mcp_tool(entry)
         elif entry.kind != "text" and entry.key in self.registry.loaded():
@@ -653,9 +653,7 @@ class SkillManager(Skill):
         else:
             return {}
         return {
-            name: _first_line(getattr(getattr(type(target), name, None), "__doc__", None))[
-                :_DESCRIPTION_WIDTH
-            ]
+            name: _first_line(getattr(getattr(type(target), name, None), "__doc__", None))
             for name in self._tool_names(entry)
         }
 

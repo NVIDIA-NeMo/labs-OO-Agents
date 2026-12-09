@@ -283,15 +283,25 @@ async def run_payload(
     ``main`` calls this inside the task sandbox. A Gym agent server that runs NOOA in its own
     process calls it too, with ``run_command`` set to its shell into the task sandbox and
     ``handle_sigterm=False`` (the server's own signal handling stays in place). Both paths
-    therefore construct the agent, bind tools, enforce the benchmark policy and write
-    artifacts the same way.
+    therefore construct the agent, bind tools and enforce the benchmark policy the same way.
+    NOOA's own exports (``artifacts_dir``, ``otlp_endpoint``) are written only by the worker
+    in the sandbox: they are process-wide settings, so an in-process episode skips them and
+    says so in the episode's ``runtime``.
     """
     trace_env = ",".join(sorted(name for name in os.environ if name.startswith(("OTLP_", "OTEL_"))))
     agent_cls = _import(payload["agent"])
     turn_method = payload.get("turn_method") or "solve"
     workdir = payload.get("workdir") or str(Path.cwd())
     shell_timeout = float(payload.get("shell_timeout_seconds") or 180)
-    artifacts = _enable_artifacts(payload)
+    # NOOA's exports (ATIF, tracing) are set for the whole process. They are turned on only when
+    # this process is the episode (the worker in the sandbox). A server that runs several
+    # episodes in one process would otherwise have one episode write under another's directory.
+    if run_command is None:
+        artifacts = _enable_artifacts(payload)
+    elif payload.get("artifacts_dir") or payload.get("otlp_endpoint"):
+        artifacts = {"artifacts_skipped": "in-process episode: NOOA's exports are process-wide"}
+    else:
+        artifacts = {}
 
     if run_command is None:
 
