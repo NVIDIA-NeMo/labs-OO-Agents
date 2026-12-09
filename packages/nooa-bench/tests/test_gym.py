@@ -1706,6 +1706,21 @@ async def test_granted_mcp_servers_are_known_by_their_own_names(mcp_urls):
     ]
 
 
+async def test_a_granted_mcp_server_never_falls_back_to_this_process_s_oauth_cache(
+    mcp_urls, monkeypatch
+):
+    """A 401 on a grant is reported. It is not retried with a token of another principal."""
+    from nooa.mcp import oauth
+
+    async def never(**kwargs):
+        raise AssertionError("the OAuth cache was consulted for a Gym grant")
+
+    monkeypatch.setattr(oauth, "handle_mcp_oauth", never)
+    servers = await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}})
+    assert servers["docs"]._refresh_ctx == {}
+    assert await servers["docs"]._refresh_access_token() is False
+
+
 async def test_a_tool_loop_calls_a_granted_mcp_tool(mcp_urls):
     llm = FakeLLMClient([_tool_turn("mcp__docs__lookup", key="spec"), LLMResponse(content="done")])
     agent = _shell_agent(llm)

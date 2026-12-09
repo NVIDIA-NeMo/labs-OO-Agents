@@ -283,6 +283,10 @@ async def run_payload(
 ) -> GymEpisode:
     """Run one episode from a payload, write the result to ``output_path``, and return it.
 
+    ``output_path`` and, for a harness under a benchmark policy, ``output_path`` with
+    ``.atom-policy.json`` appended belong to this episode. A caller that runs several episodes
+    gives each a directory of its own, so no episode's file can take another's name.
+
     ``main`` calls this inside the task sandbox. A Gym agent server that runs NOOA in its own
     process calls it too, with ``run_command`` set to its shell into the task sandbox and
     ``handle_sigterm=False`` (the server's own signal handling stays in place). Both paths

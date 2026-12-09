@@ -31,7 +31,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -162,11 +162,14 @@ class GymEpisode:
                 return value.model_dump(mode="json")
             return str(value)
 
-        data = asdict(self)
+        source = self
         if not requests:
-            for call in data["model_calls"]:
-                call["request"] = {}
-        return json.dumps(data, default=default)
+            # Dropped before the copy: `asdict` would otherwise copy every body, which is the
+            # cost this option exists to avoid.
+            source = replace(
+                self, model_calls=[replace(call, request={}) for call in self.model_calls]
+            )
+        return json.dumps(asdict(source), default=default)
 
     @classmethod
     def from_json(cls, text: str) -> GymEpisode:
@@ -676,12 +679,18 @@ async def connect_mcp_servers(
         if not isinstance(url, str) or not url.startswith(("http://", "https://")):
             raise ValueError(f"MCP server {name!r}: 'url' must be an http(s) URL")
         try:
-            connected[attr] = await MCPManager.create_url_server(
+            server = await MCPManager.create_url_server(
                 name,
                 url,
                 headers=dict(grant.get("headers") or {}),
                 transport=grant.get("transport", "streamable-http"),
             )
+            # A grant is used with the identity Gym supplied and no other. NOOA's MCP tool
+            # answers a 401 by looking for a token in this process's OAuth cache and retrying
+            # with it; for a grant that would be a call under a different principal. Without
+            # its refresh context the tool reports the 401.
+            server._refresh_ctx = {}
+            connected[attr] = server
         except Exception as error:
             # The message may quote the URL or a header: name the server and the error type only.
             reason = type(error).__name__

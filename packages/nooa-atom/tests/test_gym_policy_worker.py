@@ -792,6 +792,8 @@ async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_th
     )
     assert episode.stop_reason == "completed", episode.error
     first, second = (json.dumps(body) for body, _ in calls)
+    # This root does not delegate, so it is told nothing about workers.
+    assert "Only you have the task's tools" not in first
     # Except when deferred, the skill is active under a name the model can find.
     assert ("task_tools, todo" in first) is (presentation != "deferred")
     # Only the prefix presentation spells the API out before the model asks.
@@ -811,6 +813,43 @@ async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_th
     state = "available" if presentation == "deferred" else "active"
     assert f"task_tools (code, {state})" in second and "async def message_user" in second
     assert "the user says: Tuesday" in second
+
+
+async def test_an_orchestrating_root_is_told_that_the_tasks_tools_are_its_alone(
+    tmp_path, wire, monkeypatch
+):
+    """A worker the root delegates to has no ``self.task_tools``: the root has to know."""
+    from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import run_gym_episode
+
+    from nooa.unifiedllm import Tool
+
+    monkeypatch.chdir(tmp_path)
+
+    async def message_user(**arguments):
+        return "ok"
+
+    scripts, calls, _ = wire
+    scripts.append(DONE)
+    await run_gym_episode(
+        lambda llm: AtomHarness(
+            llm,
+            turn_method="handle_orchestrate",
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(tmp_path / "output.json.atom-policy.json"),
+        ),
+        lambda agent: agent.solve("ask the user which day it is"),
+        model_url="http://policy.invalid/v1",
+        tools=[Tool(name="message_user", description="Ask the user.", callable=message_user)],
+        policy_required=True,
+        policy_path=tmp_path / "output.json.atom-policy.json",
+    )
+    first = json.dumps(calls[0][0])
+    assert "Only you have the task's tools (`self.task_tools`)" in first
 
 
 async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(

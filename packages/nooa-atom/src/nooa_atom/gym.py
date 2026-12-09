@@ -392,6 +392,15 @@ class AtomHarness(Agent):
             }[presentation]
             if note is not None:
                 agent.context["task_tools"] = Context(note, prefix=True)
+            if self.turn_method == "handle_orchestrate":
+                # The task's tools are bound on the root only. A worker the root delegates to
+                # runs in a session of its own, which shares MCP servers and nothing else, so
+                # the root is told to make these calls itself.
+                agent.context["task_tools_scope"] = Context(
+                    f"Only you have the task's tools (`self.{attr}`). A worker you delegate to "
+                    "does not: call them yourself and hand the worker what it needs.",
+                    prefix=True,
+                )
         await _connect_mcp_grants(session, self._mcp_grants)
 
     @hidden
