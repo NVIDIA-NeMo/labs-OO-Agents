@@ -20,6 +20,9 @@ to follow semantic versioning.
   debug handler is still installed at `import nooa`; its implementation moved
   to `nooa._debug_handler`, and `nooa.runtime.debug_handler` remains its
   public path. (#590)
+- `nooa-acp`: a Python card's `Out[n]` value is bounded as a whole, as in
+  `nooa-atom`, so a large list or dict no longer produces a multi-megabyte
+  tool-call update (#685).
 - Snapshot restore's skipped-state report now includes non-restorable static
   context blocks under `context:<key>`, alongside skipped attributes under their
   names. Both still warn and allow the remaining state to restore.
