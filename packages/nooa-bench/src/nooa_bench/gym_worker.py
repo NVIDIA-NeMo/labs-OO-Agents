@@ -54,6 +54,7 @@ import shlex
 import signal
 import socket
 import sys
+import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -388,7 +389,7 @@ async def run_payload(
     run = asyncio.current_task()
     assert run is not None
 
-    def write(episode) -> None:
+    def write(episode, *, lean: bool = False) -> None:
         policy_failed = (
             policy_required and episode.runtime.get("benchmark_policy_verdict") != "pass"
         )
@@ -413,16 +414,24 @@ async def run_payload(
             **artifacts,
             **({"stop_signal": stop["signal"]} if stop["signal"] else {}),
         )
-        tmp = output_path.with_suffix(".tmp")
-        tmp.write_text(
-            episode.to_json(requests=not payload.get("omit_requests", False)), encoding="utf-8"
-        )
-        tmp.replace(output_path)
+        # A name of its own in the same directory, so the rename is atomic and no other
+        # episode's file can be the staging file of this one.
+        tmp = output_path.with_name(f".{output_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        keep_requests = not lean and not payload.get("omit_requests", False)
+        try:
+            tmp.write_text(episode.to_json(requests=keep_requests), encoding="utf-8")
+            tmp.replace(output_path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def on_sigterm() -> None:
         stop["signal"] = "SIGTERM"
+        # The checkpoint is written inside the supervisor's short grace period, so it leaves
+        # out the request bodies, which repeat the conversation and any images in it. The final
+        # write refreshes it in full when the run winds down in time.
         _checkpoint_then_cancel(
-            lambda: write(render[0]("timeout_exceeded")) if render else None, run.cancel
+            lambda: write(render[0]("timeout_exceeded"), lean=True) if render else None,
+            run.cancel,
         )
 
     # The task's own media (images), placed by Gym where this process can read them. A run that

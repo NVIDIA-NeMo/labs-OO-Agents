@@ -1216,6 +1216,8 @@ async def _completed_worker(tmp_path, agent: str, **payload_extra):
 async def test_worker_awaits_the_configured_turn_method(tmp_path):
     episode, _ = await _completed_worker(tmp_path, "test_gym:RenamedTurnAgent", turn_method="go")
     assert episode.stop_reason == "completed" and episode.return_value == "DONE"
+    # The result was staged under a name of its own and renamed: nothing else is left behind.
+    assert not list(tmp_path.glob("*.tmp")) and not list(tmp_path.glob(".*.tmp"))
     assert episode.terminal_response_id == "resp_2"
 
 
