@@ -185,14 +185,16 @@ Runtime names (`self`, `print`, `return_result`...) resolve through the builtin
 fallback; framework names come from the namespace providers
 (`nooa.runtime.namespace_providers`).
 
-CodeAct protects task parameter **names**, not their objects. A cell cannot
-rebind or delete a parameter (`a = 35`, `a += 1`, `text = text.strip()`,
+In-process CodeAct protects task parameter **names**, not their objects. A cell
+cannot rebind or delete a parameter (`a = 35`, `a += 1`, `text = text.strip()`,
 `del a`), including through loop/import targets or an explicit `global` in
 a helper. Read the pre-loaded value directly or use a new result name
 (`cleaned_text = text.strip()`). In-place mutation (`data.append(1)`,
 `data["k"] = 1`, `data.x = 1`) is allowed, as is helper-local shadowing
 (`def f(a): ...`, `[a for a in range(3)]`). PurePython arguments are ordinary
 Python names and may be rebound or deleted.
+The sandbox worker uses a separate compiler and does not enforce this in-process
+parameter-name guard.
 
 A helper that outlives its cell (used in another call's cell, a late thread,
 or with no cell running) keeps `print`, `pprint`, `show` and `self`: its output

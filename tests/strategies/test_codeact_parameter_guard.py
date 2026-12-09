@@ -11,6 +11,7 @@ from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.events import PythonOutput
 from nooa.runtime.execution_namespace import RUNTIME_NAMES, ExecutionNamespace
+from nooa.runtime.sandbox.cell_core import run_cell_source
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.codeact_v2 import CodeActV2
 from nooa.strategies.pure_python import PurePythonStrategy
@@ -79,9 +80,39 @@ async def test_codeact_explains_parameter_names_and_recovers(
         ]
         + [tool.description for tool in llm.last_tools or []]
     )
-    assert "their names cannot be reassigned, so store results under new names" in " ".join(
-        instructions.split()
-    )
+    normalized = " ".join(instructions.split())
+    assert "In-process cells reject reassignment of parameter names" in normalized
+    assert "Store results under new names." in normalized
+
+
+@pytest.mark.parametrize("strategy_type", [CodeActStrategy, CodeActV2])
+@pytest.mark.parametrize("backend", ["inprocess", "sandbox"])
+async def test_parameter_guidance_scopes_the_guard_to_inprocess(strategy_type, backend):
+    cell_strategy = strategy_type(config=CodeActConfig(execution_backend=backend))
+    if isinstance(cell_strategy, CodeActV2):
+        instructions = cell_strategy._build_execute_python_tool().description
+    else:
+        agent = Agent(llm=FakeLLMClient())
+        try:
+            instructions = await cell_strategy.strategy_instructions(agent.runtime)
+        finally:
+            await agent.aclose()
+    assert (
+        "In-process cells reject reassignment of parameter names; "
+        "sandbox cells do not enforce this restriction."
+    ) in " ".join(instructions.split())
+    assert "Store results under new names." in instructions
+
+
+@pytest.mark.parametrize(
+    "source, expected",
+    [("a += 1\nreturn a", 35), ("del a\nreturn 'a' in globals()", False)],
+)
+async def test_sandbox_cell_core_does_not_enforce_the_parameter_guard(source, expected):
+    namespace = {"a": 34}
+    result = await run_cell_source(source, namespace)
+    assert result.error is None
+    assert result.returned_value == expected
 
 
 async def test_pure_python_parameters_remain_reassignable_and_deletable():
