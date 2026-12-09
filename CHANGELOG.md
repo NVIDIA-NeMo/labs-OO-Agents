@@ -6,6 +6,9 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `nooa.runtime.producers.monitor()` no longer stops with `ValueError` when
+  the command prints a line longer than 64 KiB. The line now arrives in
+  pieces, and the output after it keeps streaming.
 - A provider refusal (`content_filter`, a raw `refusal` finish reason, an
   OpenAI chat `message.refusal`, or a Responses `refusal` content block) now
   raises `nooa.errors.ProviderRefusalError`, a `GenerationError` subclass,
