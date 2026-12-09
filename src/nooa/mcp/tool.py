@@ -22,7 +22,7 @@ import threading
 import time
 import types
 import weakref
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -1224,23 +1224,31 @@ class _SessionOwner:
             await self._shut_down(retire=isinstance(message, _Retire))
             _settle(message.future)
 
-    def _start_task(self, call: _CallMessage, work: Awaitable[Any]) -> None:
+    def _start_task(self, call: _CallMessage, work: Coroutine[Any, Any, Any]) -> None:
         loop = asyncio.get_running_loop()
         context = call.context.copy() if call.context is not None else contextvars.Context()
         call.task = task = loop.create_task(self._answer(call, work), context=context)
         self._running.add(call)
-        task.add_done_callback(lambda _: self._call_done(call, task))
+        task.add_done_callback(lambda _: self._call_done(call, task, work))
 
-    def _call_done(self, call: _CallMessage, task: asyncio.Task[None]) -> None:
+    def _call_done(
+        self, call: _CallMessage, task: asyncio.Task[None], work: Coroutine[Any, Any, Any]
+    ) -> None:
         # Also for a task cancelled before it started, which ran nothing of ``_answer``.
         if task.cancelled():
+            work.close()  # never started: no "coroutine was never awaited"
             _settle(call.future, error=self._closed_during_the_call(call))
         self._running.discard(call)
         if call.task is task:
             call.task = None
+        for holder in list(self._holders):
+            if call in holder.calls:
+                holder.calls.discard(call)
+                if holder.draining and not holder.calls:
+                    holder.stop()
         self._poke()
 
-    async def _answer(self, call: _CallMessage, work: Awaitable[Any]) -> None:
+    async def _answer(self, call: _CallMessage, work: Coroutine[Any, Any, Any]) -> None:
         """Run one attempt of ``call`` and answer it, unless it went back to the queue."""
         try:
             result = await work
