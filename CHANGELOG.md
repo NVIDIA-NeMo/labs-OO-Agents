@@ -6,6 +6,10 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `BashSession.close()` now kills the processes that a cancelled timeout
+  escalation still owed a SIGKILL, also with `keep_background_on_close`.
+  Before, only the next command killed them, so closing the session left
+  them running. Earlier background jobs are still kept.
 - Snapshot restore's skipped-state report now includes non-restorable static
   context blocks under `context:<key>`, alongside skipped attributes under their
   names. Both still warn and allow the remaining state to restore.
