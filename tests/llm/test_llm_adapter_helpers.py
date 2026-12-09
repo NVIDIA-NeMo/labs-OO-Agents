@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from typing import Literal
 
+import httpx
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -28,6 +29,7 @@ from nooa.llm.adapters._shared import (
     check_tool_name,
     effective_settings,
     has_media,
+    http_error_detail,
     json_instruction,
     keep_last_breakpoints,
     merge_fields,
@@ -163,6 +165,16 @@ def test_tool_schema_without_titles_stays_strict():
 def test_strip_fence():
     assert strip_fence('```json\n{"a": 1}\n```') == '{"a": 1}'
     assert strip_fence('{"a": 1}') == '{"a": 1}'
+
+
+def test_http_error_detail_is_short_and_says_it_was_cut():
+    detail = http_error_detail(httpx.Response(400, json={"error": {"message": "x" * 1000}}))
+    assert detail.startswith(": " + "x" * 300 + " [... 700 chars omitted")
+    assert "\n" not in detail and len(detail) < 360
+    assert (
+        http_error_detail(httpx.Response(400, json={"message": " short  text "})) == ": short text"
+    )
+    assert http_error_detail(httpx.Response(500, content=b"")) == ""
 
 
 def test_usage_count_keeps_counts_only():

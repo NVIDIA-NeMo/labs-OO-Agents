@@ -76,7 +76,7 @@ from tests.llm.adapters.litellm_responses_test_helpers import (
     response,
     text_block,
 )
-from tests.llm.contract.suite import PNG, PNG_BASE64, Answer, LookupArgs
+from tests.llm.contract.llm_suite import PNG, PNG_BASE64, Answer, LookupArgs
 
 KEY_ENV = "NOOA_TEST_LITELLM_KEY"
 OPENAI = f"openai/{OPENAI_MODEL}"

@@ -2,15 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Provider-independent LLM interface: the ``LLM`` class, adapters, types and errors.
 
-``load_llm`` builds a checked ``LLM`` from a config entry and
-``close_llm_connections`` closes the HTTP clients loads share; the loader's
+``load_llm`` builds a checked ``LLM`` from a config entry,
+``load_decision_model`` a checked ``DecisionModel`` (typed decisions instead
+of chat turns), and ``close_llm_connections`` closes the HTTP clients loads
+share; the loader's
 helpers live in ``nooa.llm.loader`` and the adapter table in
 ``nooa.llm.registry``. It replaces ``nooa.unifiedllm`` and
 ``nooa.llm_types``.
 """
 
-from nooa.llm.adapter import Adapter
+from nooa.llm.adapter import DecisionAdapter, LLMAdapter
 from nooa.llm.capabilities import Capabilities, MediaSupport
+from nooa.llm.decision_model import DecisionModel
 from nooa.llm.errors import (
     AuthError,
     BadRequest,
@@ -27,7 +30,7 @@ from nooa.llm.errors import (
 )
 from nooa.llm.limiter import ConcurrencyLimiter, Limiter
 from nooa.llm.llm import LLM, RetrySettings
-from nooa.llm.loader import close_llm_connections, load_llm
+from nooa.llm.loader import close_llm_connections, load_decision_model, load_llm
 from nooa.llm.requirements import Need, Requirements
 from nooa.llm.types import (
     CacheBoundary,
@@ -49,7 +52,7 @@ from nooa.llm.types import (
 
 __all__ = [
     "LLM",
-    "Adapter",
+    "LLMAdapter",
     "AuthError",
     "BadRequest",
     "CacheBoundary",
@@ -59,6 +62,8 @@ __all__ = [
     "ConfigError",
     "Content",
     "ContextExceeded",
+    "DecisionAdapter",
+    "DecisionModel",
     "Input",
     "Instructions",
     "LLMRequest",
@@ -85,5 +90,6 @@ __all__ = [
     "Transient",
     "Turn",
     "close_llm_connections",
+    "load_decision_model",
     "load_llm",
 ]

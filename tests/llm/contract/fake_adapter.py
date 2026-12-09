@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""A small in-repo adapter for a made-up chat API, used to run the contract suite.
+"""A small in-repo adapter for a made-up chat API, used to run the LLM contract suite.
 
 It works like a real adapter: it turns a request into a JSON body, sends it
 through a transport (here a fake one that replays recorded responses), maps
 the reply back and maps every transport error to a ``ModelError`` subclass. Real adapters
 replace ``FakeTransport`` with a fake HTTP layer serving recorded responses
-(see the contract suite's module docstring).
+(see the ``llm_suite`` module docstring).
 """
 
 from __future__ import annotations

@@ -66,7 +66,7 @@ from tests.llm.adapters.openai_responses_test_helpers import (
     reasoning,
     response,
 )
-from tests.llm.contract.suite import PNG, PNG_BASE64, Answer, LookupArgs
+from tests.llm.contract.llm_suite import PNG, PNG_BASE64, Answer, LookupArgs
 
 KEY_ENV = "NOOA_TEST_OPENAI_RESPONSES_KEY"
 ALL_MEDIA = Capabilities(

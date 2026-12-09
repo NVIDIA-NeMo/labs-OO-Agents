@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The adapter contract suite: behavior every adapter must have.
+"""The LLM adapter contract suite: behavior every LLM adapter must have.
 
 An adapter is done when its test module passes this suite. The suite talks to
 the adapter directly (not through ``LLM``), because error mapping, media
@@ -8,7 +8,7 @@ encoding and passing reasoning back are the adapter's own job.
 
 How an adapter's test module uses it::
 
-    class TestOpenAIChatContract(AdapterContract):
+    class TestOpenAIChatContract(LLMAdapterContract):
         error_classes = (...)                # ModelError subclasses its API can report
         supports_reasoning_replay = False    # the API returns no reasoning data
 
@@ -112,7 +112,6 @@ from pydantic import BaseModel
 
 from nooa.llm import (
     LLM,
-    Adapter,
     AuthError,
     BadRequest,
     CacheBoundary,
@@ -122,6 +121,7 @@ from nooa.llm import (
     ContextExceeded,
     Input,
     Instructions,
+    LLMAdapter,
     LLMRequest,
     LLMResponse,
     MediaLimit,
@@ -148,7 +148,7 @@ __all__ = [
     "HTTP_ERRORS",
     "MALFORMED_REPLIES",
     "SDK_RETRIED_CASES",
-    "AdapterContract",
+    "LLMAdapterContract",
     "Answer",
     "LookupArgs",
     "UnexpectedTransportError",
@@ -433,7 +433,7 @@ def _check_usage_rule(response: LLMResponse) -> None:
     )
 
 
-class AdapterContract:
+class LLMAdapterContract:
     """Base class of an adapter's contract tests; see the module docstring."""
 
     error_classes: ClassVar[tuple[type[ModelError], ...]] = HTTP_ERRORS
@@ -463,7 +463,7 @@ class AdapterContract:
     capabilities: ClassVar[Capabilities] = FULL_CAPABILITIES
     """Capabilities to build the adapter with; tests needing more than they offer are skipped."""
 
-    def make_adapter(self, case: str, capabilities: Capabilities) -> Adapter:
+    def make_adapter(self, case: str, capabilities: Capabilities) -> LLMAdapter:
         """An adapter on a fake transport replaying ``case``; keep its recorder on ``self``."""
         raise NotImplementedError
 
@@ -471,7 +471,7 @@ class AdapterContract:
         """The request bodies the adapter last made by ``make_adapter`` sent, oldest first."""
         raise NotImplementedError
 
-    def make_raw_adapter(self, reply: bytes | Exception, capabilities: Capabilities) -> Adapter:
+    def make_raw_adapter(self, reply: bytes | Exception, capabilities: Capabilities) -> LLMAdapter:
         """An adapter whose fake transport answers the first request with ``reply``.
 
         Bytes are sent as an HTTP 200 body with the content type
@@ -501,7 +501,7 @@ class AdapterContract:
     def mode(self, request: pytest.FixtureRequest) -> str:
         return request.param
 
-    async def _send(self, adapter: Adapter, request: LLMRequest, mode: str) -> LLMResponse:
+    async def _send(self, adapter: LLMAdapter, request: LLMRequest, mode: str) -> LLMResponse:
         if mode == "sync":
             return adapter.send(request)
         return await adapter.asend(request)
@@ -528,15 +528,15 @@ class AdapterContract:
             return self.media_output_capabilities
         return self.capabilities
 
-    def _adapter(self, case: str) -> Adapter:
+    def _adapter(self, case: str) -> LLMAdapter:
         self._skip_unless_supported(case)
         capabilities = self._capabilities(case)
         adapter = self.make_adapter(case, capabilities)
-        assert isinstance(adapter, Adapter)
+        assert isinstance(adapter, LLMAdapter)
         assert adapter.capabilities == capabilities
         return adapter
 
-    async def _run(self, case: str, mode: str) -> tuple[Adapter, LLMRequest, LLMResponse]:
+    async def _run(self, case: str, mode: str) -> tuple[LLMAdapter, LLMRequest, LLMResponse]:
         adapter = self._adapter(case)
         request = case_requests(case)[0]
         response = await self._send(adapter, request, mode)
@@ -544,7 +544,7 @@ class AdapterContract:
         assert response.model_name
         return adapter, request, response
 
-    async def _fail(self, case: str, mode: str, *, adapter: Adapter | None = None) -> ModelError:
+    async def _fail(self, case: str, mode: str, *, adapter: LLMAdapter | None = None) -> ModelError:
         adapter = adapter or self._adapter(case)
         with pytest.raises(ModelError) as caught:
             await self._send(adapter, case_requests(case)[0], mode)

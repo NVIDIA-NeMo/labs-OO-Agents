@@ -31,12 +31,12 @@ from tests.llm.adapters.litellm_responses_test_helpers import (
     install_replay,
     replay_check,  # noqa: F401 - autouse fixture
 )
-from tests.llm.contract.suite import HTTP_ERRORS, SDK_RETRIED_CASES, AdapterContract
+from tests.llm.contract.llm_suite import HTTP_ERRORS, SDK_RETRIED_CASES, LLMAdapterContract
 
 KEY_ENV = "NOOA_TEST_LITELLM_KEY"
 
 
-class _LiteLLMResponsesContract(AdapterContract):
+class _LiteLLMResponsesContract(LLMAdapterContract):
     # a too-large reply ceiling is a ConfigError here; OutputLimit comes only
     # from a reply cut off at the ceiling (the cut_off case)
     error_classes = tuple(cls for cls in HTTP_ERRORS if cls is not OutputLimit)

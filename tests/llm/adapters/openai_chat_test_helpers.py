@@ -29,7 +29,7 @@ from nooa.llm import (
     RateLimited,
     Transient,
 )
-from tests.llm.contract.suite import error_case
+from tests.llm.contract.llm_suite import error_case
 
 MODEL = "gpt-4.1-mini-2025-04-14"
 

@@ -31,7 +31,7 @@ from nooa.llm import (
     RateLimited,
     Transient,
 )
-from tests.llm.contract.suite import error_case
+from tests.llm.contract.llm_suite import error_case
 
 MODEL = "claude-sonnet-4-6"
 SIGNATURE = "EqQBCkgIBxABGAIqQKZr4mJ9cXbF3hN0Qe5v+ZtT8sLk2Wj/pR7yU1oG6aD4fH9iK3mN5bV8cX2zQ=="
