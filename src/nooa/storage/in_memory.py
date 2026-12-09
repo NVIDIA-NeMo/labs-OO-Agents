@@ -36,7 +36,7 @@ class InMemoryStorageManager:
             "Pass a persistent StorageManager to enable save/restore."
         )
 
-    def restore_snapshot(self, snapshot_id: str, agent: "Agent") -> None:
+    def restore_snapshot(self, snapshot_id: str, agent: "Agent") -> dict[str, str]:
         from nooa.errors.storage import StorageNotConfiguredError
 
         raise StorageNotConfiguredError(

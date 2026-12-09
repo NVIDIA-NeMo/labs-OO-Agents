@@ -141,35 +141,49 @@ class AgentSnapshot(BaseModel):
         Args:
             agent: A freshly constructed Agent instance to restore into.
 
-        An attribute that fails to deserialize is skipped with a warning; the
-        other attributes are still restored. Last, if the agent has a callable
+        An attribute or static context block that fails to deserialize is
+        skipped with a warning; the others are still restored. Last, if the agent has a callable
         ``after_restore`` (``InteractiveAgent`` and its subclasses), it runs
         once, so every restore path repairs what did not survive the restart;
         hosts do not call it again.
 
         Returns:
-            The skipped attributes: name mapped to a short reason
+            Skipped attributes (keyed by name) and static context blocks
+            (keyed by ``"context:<key>"``), mapped to a short reason
             (``"<ExceptionType>: <message>"``). Empty when everything restored.
 
         Raises:
             SerializationError: If the snapshot version doesn't match.
-            DeserializationError: If a static context block can't be restored.
         """
         if self.version != SNAPSHOT_VERSION:
             raise SerializationError(
                 f"Snapshot version mismatch: expected {SNAPSHOT_VERSION}, got {self.version}"
             )
 
+        skipped: dict[str, str] = {}
         for block in self.context:
             if isinstance(block, DynamicContextBlock):
                 agent.context_manager.set_dynamic(block.key, block.expr)
             else:
-                agent.context_manager[block.key] = deserialize(block.value, self.type_allowlist)
+                try:
+                    value = deserialize(block.value, self.type_allowlist)
+                except Exception as exc:
+                    # Like an attribute below: a block whose value cannot be
+                    # restored (e.g. a class from a package not imported yet,
+                    # refused by ``_import_class``) is skipped, not fatal.
+                    logger.warning(
+                        "Snapshot: skipping non-restorable context block %r: %s",
+                        block.key,
+                        exc,
+                        exc_info=True,
+                    )
+                    skipped[f"context:{block.key}"] = f"{type(exc).__name__}: {exc}"
+                    continue
+                agent.context_manager[block.key] = value
 
         if self.disabled_context:
             agent.context_manager.disable(*self.disabled_context)
 
-        skipped: dict[str, str] = {}
         for attr_name, attr_value in self.attributes.items():
             try:
                 value = deserialize(attr_value, self.type_allowlist)
