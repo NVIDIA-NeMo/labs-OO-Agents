@@ -442,9 +442,10 @@ async def run_payload(
                 f"the task carries {len(task_media)} image(s), but {payload['agent']}.{turn_method} "
                 "takes no `attachments`; running it without them would be a different task"
             )
-        # Read here, inside the running episode: the stop handler is installed, so a stop that
-        # lands while a large image is read still leaves a `timeout_exceeded` result.
-        attachments = load_task_media(task_media)
+        # Read here, inside the running episode and off the event loop: the stop handler is
+        # installed and can run during the read, so a stop that lands while a large image is
+        # read still leaves a `timeout_exceeded` result.
+        attachments = await asyncio.to_thread(load_task_media, task_media)
         if worker_grants:
             # Connected here, inside the running episode: the stop handler is installed and the
             # episode can be rendered, so a stop that lands during a slow discovery still
@@ -469,7 +470,9 @@ async def run_payload(
             model_name=payload.get("model_name", "gym-policy"),
             max_policy_calls=payload.get("max_policy_calls"),
             extra_headers=payload.get("headers") or {},
-            cookies=payload.get("cookies") or {},
+            # A copy: the episode writes the model server's cookies back into its mapping, and
+            # a caller that reuses one payload for several episodes must not carry them over.
+            cookies=dict(payload.get("cookies") or {}),
             resource_cookies=resource_cookies,
             context_window=payload.get("context_window"),
             replay_reasoning=bool(payload.get("replay_reasoning", False)),
