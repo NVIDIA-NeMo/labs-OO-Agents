@@ -21,6 +21,7 @@ from .tool import (
     MCPToolError,
     MCPToolSpec,
     close_tool,
+    forget_tool,
     release_tool,
 )
 
@@ -43,5 +44,6 @@ __all__ = [
     "MCPManager",
     "MCPToolSpec",
     "close_tool",
+    "forget_tool",
     "release_tool",
 ]
