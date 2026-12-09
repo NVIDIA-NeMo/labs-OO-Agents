@@ -33,6 +33,7 @@ from nooa.mcp.tool import (  # noqa: E402
     MCPToolSpec,
     _make_dynamic_class,
     _tool_input_schema,
+    close_tool,
 )
 
 
@@ -1286,3 +1287,55 @@ async def test_a_request_that_could_not_connect_is_answered_as_not_sent():
     # A server cannot send the mark: it is random per process.
     forged = ErrorData(code=-32603, message="x", data={"nooa_not_sent": "guess"})
     assert not client_module.not_sent_by_watch(MCPError.from_error_data(forged))
+
+
+def _granted_server_client() -> MagicMock:
+    """A URL server that lists its tools, then refuses every new session with a 401."""
+    session = AsyncMock()
+    remote_tool = MagicMock()
+    remote_tool.name = "echo"
+    remote_tool.description = "Echo a value"
+    remote_tool.input_schema = {"type": "object", "properties": {"message": {"type": "string"}}}
+    session.list_tools.return_value.tools = [remote_tool]
+    request = httpx2.Request("POST", "https://mcp.example.test/mcp")
+    refused = httpx2.HTTPStatusError(
+        "401", request=request, response=httpx2.Response(401, request=request)
+    )
+    client = MagicMock()
+    opened = 0
+
+    class Context:
+        async def __aenter__(self):
+            nonlocal opened
+            opened += 1
+            if opened > 1:  # discovery opens fine; every later opening is refused
+                raise ExceptionGroup("tg", [refused])
+            return session
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    client.connect_to_server.side_effect = lambda: Context()
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_oauth_cache", [True, False])
+async def test_create_url_server_without_the_oauth_cache_never_refreshes_a_401(use_oauth_cache):
+    """A server granted with the caller's headers must never be called under another token."""
+    refresh = AsyncMock(return_value=None)
+    with (
+        patch("nooa.mcp.tool.create_mcp_client", return_value=_granted_server_client()),
+        patch.object(MCPTool, "_refresh_access_token", refresh),
+    ):
+        tool = await MCPManager.create_url_server(
+            "granted",
+            "https://mcp.example.test/mcp",
+            headers={"Authorization": "Bearer rollout"},
+            use_oauth_cache=use_oauth_cache,
+        )
+        with pytest.raises(RuntimeError):
+            await tool._call_tool("echo", {"message": "hi"})
+        await close_tool(tool)
+
+    assert refresh.await_count == (1 if use_oauth_cache else 0)

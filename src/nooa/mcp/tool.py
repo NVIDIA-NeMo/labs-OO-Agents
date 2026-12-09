@@ -2280,12 +2280,18 @@ class MCPManager:
         transport: Literal["sse", "streamable-http"] = "streamable-http",
         tool_call_timeout: timedelta = timedelta(seconds=60),
         discovery_timeout: timedelta = _DEFAULT_MCP_TOOL_DISCOVERY_TIMEOUT,
+        use_oauth_cache: bool = True,
     ) -> MCPTool:
         """Create an HTTP or SSE MCP tool from trusted, explicit client configuration.
 
         Interactive hosts such as ACP already receive a resolved URL and headers
         from their client. This async factory connects and lists tools without
         routing through the synchronous config/OAuth wrapper.
+
+        ``use_oauth_cache=False`` gives the tool no token refresh: a 401 reaches the caller
+        as the server's refusal, and the process's OAuth cache is never looked up. Use it
+        when ``headers`` carry an identity the calls must never leave (a grant for one
+        principal, such as a Gym rollout's).
         """
         if transport not in ("sse", "streamable-http"):
             raise ValueError(f"Unsupported URL MCP transport {transport!r}")
@@ -2297,6 +2303,8 @@ class MCPManager:
             tool_call_timeout=tool_call_timeout,
         )
         tools_result = await _list_server_tools(server_name, client, discovery_timeout)
+        if not use_oauth_cache:
+            return _create_tool_instance(server_name, client, tools_result, None)
         refresh_ctx = {
             "server_url": url,
             "tool_call_timeout": tool_call_timeout,
