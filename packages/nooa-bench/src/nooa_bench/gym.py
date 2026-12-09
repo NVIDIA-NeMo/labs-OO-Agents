@@ -583,12 +583,18 @@ class BenchAgentHarness:
                 await self.agent.aclose()
 
 
+# A safety bound on one file a task brings in, not a limit on text a model reads. The same bound
+# as an Atom session puts on a medium sent with a message.
+MAX_TASK_MEDIA_BYTES = 20_000_000
+
+
 def load_task_media(entries: Iterable[Mapping[str, Any]] | None) -> list[Any]:
     """The media a task brings with it, as NOOA media objects, in order.
 
     ``entries`` are the payload's ``task_media``: ``{"path": ..., "media_type": ...}`` for each
     file the harness placed where this process can read it. Only images are taken; any other
     kind is refused, never dropped, because a task without one of its inputs is a different task.
+    A file over ``MAX_TASK_MEDIA_BYTES`` is refused before it is read.
     """
     from nooa.media import Image
 
@@ -598,6 +604,15 @@ def load_task_media(entries: Iterable[Mapping[str, Any]] | None) -> list[Any]:
         if not kind.startswith("image/"):
             raise ValueError(
                 f"task media {index} is {kind or 'of unknown type'}; only images are supported"
+            )
+        # Checked before the file is read, so the read is bounded: it runs in a thread that
+        # cannot be stopped once started.
+        size = Path(entry["path"]).stat().st_size
+        if (
+            size > MAX_TASK_MEDIA_BYTES
+        ):  # snapshot: allow reject oversized task media; nothing is shown
+            raise ValueError(
+                f"task media {index} is {size} bytes; at most {MAX_TASK_MEDIA_BYTES} are accepted"
             )
         media.append(Image.from_file(entry["path"]))
     return media

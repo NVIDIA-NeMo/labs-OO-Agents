@@ -1994,6 +1994,18 @@ async def test_a_task_without_images_reads_as_it_did_before(tmp_path):
     assert "attachments" not in json.dumps(log[0]["body"]["input"])
 
 
+def test_task_media_over_the_size_bound_is_refused_before_it_is_read(tmp_path, monkeypatch):
+    from nooa_bench import gym as gym_module
+    from nooa_bench.gym import load_task_media
+
+    from nooa.media import Image
+
+    monkeypatch.setattr(gym_module, "MAX_TASK_MEDIA_BYTES", 10)
+    monkeypatch.setattr(Image, "from_file", lambda path: pytest.fail("the file was read"))
+    with pytest.raises(ValueError, match="at most 10 are accepted"):
+        load_task_media([_task_image(tmp_path)])
+
+
 def test_task_media_that_is_not_an_image_is_refused(tmp_path):
     from nooa_bench.gym import load_task_media
 
