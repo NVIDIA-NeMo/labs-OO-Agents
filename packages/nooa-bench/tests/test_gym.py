@@ -1793,9 +1793,8 @@ async def test_an_in_process_episode_does_not_turn_on_process_wide_exports(tmp_p
         first = await gym_worker.run_payload(
             payload("a"), tmp_path / "a.json", run_command=run_command, handle_sigterm=False
         )
-        second = await gym_worker.run_payload(
-            payload("b"), tmp_path / "b.json", handle_sigterm=False
-        )
+        reused = payload("b") | {"cookies": {"session": "caller"}}
+        second = await gym_worker.run_payload(reused, tmp_path / "b.json", handle_sigterm=False)
     finally:
         server.should_exit = True
         await task
@@ -1803,6 +1802,8 @@ async def test_an_in_process_episode_does_not_turn_on_process_wide_exports(tmp_p
         assert episode.stop_reason == "completed", episode.error
         assert "process-wide" in episode.runtime["artifacts_skipped"]
     assert turned_on == [] and not (tmp_path / "a").exists() and not (tmp_path / "b").exists()
+    # The caller's payload is not written to: its cookie mapping is as it was handed over.
+    assert reused["cookies"] == {"session": "caller"}
 
 
 async def test_a_name_shared_by_an_mcp_tool_and_a_task_tool_is_refused(mcp_urls):
