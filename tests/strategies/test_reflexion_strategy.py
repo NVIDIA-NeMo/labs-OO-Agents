@@ -38,6 +38,31 @@ def make_smart_execute_nested(mock_runtime, base_results):
     return smart_side_effect
 
 
+async def test_views_see_the_wrapped_strategy_under_reflexion():
+    """A custom CodeActView subclass works under Reflexion(CodeAct)."""
+    from nooa import Agent, strategy
+    from nooa.default_context_view import CodeActView
+    from nooa.strategies.codeact import CodeActStrategy
+    from nooa.strategies.reflexion import ReflexionStrategy
+
+    seen = []
+
+    class SpyView(CodeActView):
+        async def instruction_blocks(self, owner, call):
+            seen.append(call.strategy)
+            return await super().instruction_blocks(owner, call)
+
+    base = CodeActStrategy()
+
+    class Example(Agent, llm=object()):
+        @strategy(ReflexionStrategy(base=base), context_view=SpyView())
+        async def run(self) -> str: ...
+
+    items = await Example().runtime._prepare_context(Example.run)
+    assert seen == [base]
+    assert "strategy_prompt" in [getattr(item, "key", None) for item in items]
+
+
 class TestReflexionStrategyProperties:
     """Tests for ReflexionStrategy properties."""
 
@@ -58,14 +83,16 @@ class TestReflexionStrategyProperties:
         strategy = ReflexionStrategy(base=base)
         assert strategy.name == "REFLEXION[PURE_PYTHON]"
 
-    def test_block_overrides_delegates_to_base(self):
-        """ReflexionStrategy.get_block_overrides should delegate to base strategy."""
+    def test_context_strategy_delegates_to_base(self):
+        """Context views see the wrapped strategy, through nested wrappers."""
+        from nooa.default_context_view import PurePythonView
         from nooa.strategies.pure_python import PurePythonStrategy
         from nooa.strategies.reflexion import ReflexionStrategy
 
         base = PurePythonStrategy()
-        strategy = ReflexionStrategy(base=base)
-        assert strategy.get_block_overrides() == base.get_block_overrides()
+        strategy = ReflexionStrategy(base=ReflexionStrategy(base=base))
+        assert strategy.context_strategy is base
+        assert isinstance(strategy.default_context_view, PurePythonView)
 
     def test_requires_lock_delegates_to_base(self):
         """ReflexionStrategy.requires_lock should inherit from base."""
@@ -720,3 +747,53 @@ def mock_runtime():
             return None
 
     return MockRuntime()
+
+
+class TestReflexionProviderRefusal:
+    """A provider refusal stops Reflexion instead of being retried (#672)."""
+
+    @pytest.mark.asyncio
+    async def test_refused_reflection_raises_without_rerun(self, mock_runtime):
+        from nooa.errors import ProviderRefusalError
+        from nooa.strategies.current_call import CurrentCall
+        from nooa.strategies.reflexion import ReflexionStrategy
+        from nooa.unifiedllm import AssistantText, LLMResponse
+
+        mock_runtime.execute_nested = AsyncMock(
+            side_effect=make_smart_execute_nested(mock_runtime, [42, 43, 44])
+        )
+        refused = LLMResponse(
+            parts=(AssistantText(text="I can't help with that."),),
+            finish_reason="error",
+            provider_finish_reason="content_filter",
+        )
+        mock_runtime.generate = AsyncMock(return_value=(refused, "event_1"))
+
+        strategy = ReflexionStrategy(config=ReflexionConfig(max_iterations=3))
+        call = CurrentCall(id="call_1", method_name="get_answer", decorator="plan")
+
+        with pytest.raises(ProviderRefusalError, match="reflection request") as info:
+            await strategy.execute(mock_runtime, call)
+
+        assert info.value.provider_finish_reason == "content_filter"
+        assert mock_runtime.generate.call_count == 1  # no rerun after the refusal
+
+    @pytest.mark.asyncio
+    async def test_base_strategy_refusal_is_not_retried(self, mock_runtime):
+        from nooa.errors import ProviderRefusalError
+        from nooa.strategies.current_call import CurrentCall
+        from nooa.strategies.reflexion import ReflexionStrategy
+
+        refusal = ProviderRefusalError("refused", provider_finish_reason="content_filter")
+        mock_runtime.execute_nested = AsyncMock(
+            side_effect=make_smart_execute_nested(mock_runtime, [refusal, 42])
+        )
+        mock_runtime.generate = AsyncMock()
+
+        strategy = ReflexionStrategy(config=ReflexionConfig(max_iterations=3))
+        call = CurrentCall(id="call_1", method_name="get_answer", decorator="plan")
+
+        with pytest.raises(ProviderRefusalError):
+            await strategy.execute(mock_runtime, call)
+
+        mock_runtime.generate.assert_not_called()

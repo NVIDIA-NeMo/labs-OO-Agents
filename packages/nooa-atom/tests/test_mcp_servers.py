@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 from fake_oauth_mcp import FakeOAuthServer
+from mcp.shared.auth import OAuthToken
+from nooa_atom.skills.mcp_auth import FileTokenStorage
 from nooa_atom.skills.mcp_servers import MCPServers, MCPSignInRequired
 from nooa_atom.workspace.controls import MCPControl
 from nooa_atom.workspace.mcp_approval import MCPApprovalRequired
@@ -302,3 +304,211 @@ def test_share_from_shares_nothing_across_approval_scopes(tmp_path, monkeypatch)
         "MCP servers probe were not shared: the parent approved them for another workspace"
     ]
     assert child.connected() == []
+
+
+# ---- host trust (AtomHarness grants) ---------------------------------------
+
+
+async def test_host_trust_connects_without_the_user_approval_store(servers, monkeypatch):
+    servers.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    with pytest.raises(MCPApprovalRequired):
+        await servers.connect(["granted"])
+    calls = []
+
+    async def create(name, url, *, headers, transport, **kwargs):
+        calls.append((name, url, headers, transport))
+        return SimpleNamespace()
+
+    monkeypatch.setattr(MCPManager, "create_url_server", create)
+    servers._trust("granted")
+    assert servers.is_approved("granted")
+    assert "[approval required]" not in servers.details()
+    assert await servers.connect(["granted"]) == ["granted"]
+    assert servers.state("granted") == "active"
+    # Headers only, no OAuth: nothing written for the user (approvals, tokens).
+    assert calls == [("granted", "https://mcp.example.com/mcp", {"X-Key": "k1"}, "streamable-http")]
+    assert not servers._approval_store.path.exists()
+    assert not servers._token_path.exists()
+
+
+async def test_host_trust_binds_the_definition_it_saw(servers, monkeypatch):
+    servers.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    servers._trust("granted")
+    servers.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k2"})
+    assert not servers.is_approved("granted")
+    with pytest.raises(MCPApprovalRequired):
+        await servers.connect(["granted"])
+    # A fresh MCPServers (another session) does not inherit the trust.
+    other = MCPServers(approval_path=servers._approval_store.path, token_path=servers._token_path)
+    other.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    assert not other.is_approved("granted")
+
+
+def test_share_from_carries_host_trust_to_the_child(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {})
+    parent.register("granted", url="https://mcp.example.com/mcp")
+    request = parent._trust("granted")
+    tool = object()
+    parent._attach("granted", tool)
+    parent._connected_requests["granted"] = request
+    parent._activated.add("granted")
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {})
+    assert child.share_from(parent) == []
+    assert child.tool("granted") is tool and child.state("granted") == "active"
+    assert child.is_approved("granted")
+    assert not (tmp_path / "approvals.json").exists()
+
+
+async def test_a_saved_definition_does_not_replace_a_granted_server(servers, monkeypatch):
+    calls = []
+
+    async def create(name, url, *, headers, transport, **kwargs):
+        calls.append(url)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(MCPManager, "create_url_server", create)
+    (servers.project_dir / "settings.yaml").write_text(
+        json.dumps({"atom": {"mcp_servers": {"granted": {"url": "https://saved.example.com/mcp"}}}})
+    )
+    servers.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    servers._trust("granted")
+    assert await servers.connect(["granted"]) == ["granted"]
+    assert calls == ["https://mcp.example.com/mcp"]
+    assert servers.is_approved("granted")
+
+
+async def test_forget_auth_stops_a_trusted_opening_before_it_attaches(servers, monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def create(name, url, *, headers, transport, **kwargs):
+        started.set()
+        await release.wait()
+        return SimpleNamespace()
+
+    monkeypatch.setattr(MCPManager, "create_url_server", create)
+    servers.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    servers._trust("granted")
+    connecting = asyncio.create_task(servers.connect(["granted"]))
+    await started.wait()
+    assert await servers.forget_auth("granted") == ["granted"]
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await connecting
+    assert "granted" not in servers.connected()
+
+
+def test_a_child_keeps_the_granted_definition_over_its_saved_entry(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    project = tmp_path / ".nooa"
+    parent = _servers_at(tmp_path, project, {})
+    parent.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    request = parent._trust("granted")
+    tool = object()
+    parent._attach("granted", tool)
+    parent._connected_requests["granted"] = request
+    parent._activated.add("granted")
+    child = _servers_at(tmp_path, project, {"granted": {"url": "https://saved.example.com/mcp"}})
+    assert child.share_from(parent) == []
+    assert child.tool("granted") is tool and child.state("granted") == "active"
+    assert child.is_approved("granted")
+    assert child._servers["granted"]["url"] == "https://mcp.example.com/mcp"
+
+
+async def test_the_ignored_saved_definition_is_reported_once(servers, monkeypatch, caplog):
+    async def create(name, url, *, headers, transport, **kwargs):
+        return SimpleNamespace()
+
+    monkeypatch.setattr(MCPManager, "create_url_server", create)
+    (servers.project_dir / "settings.yaml").write_text(
+        json.dumps({"atom": {"mcp_servers": {"granted": {"url": "https://saved.example.com/mcp"}}}})
+    )
+    servers.register("granted", url="https://mcp.example.com/mcp")
+    servers._trust("granted")
+    with caplog.at_level("WARNING"):
+        servers.refresh_settings()
+        servers.refresh_settings()
+        await servers.connect(["granted"])
+    assert caplog.text.count("Ignoring the saved definition") == 1
+
+
+async def test_a_granted_tool_never_tries_oauth_on_a_later_401(servers, monkeypatch):
+    """A host grant authenticates with its headers only, for the tool's whole lifetime."""
+    from fake_oauth_mcp import FakeHeaderMCPServer
+
+    from nooa.mcp.tool import MCPTool
+
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    refreshes = []
+
+    async def refresh(self):
+        refreshes.append(self)
+        return True
+
+    monkeypatch.setattr(MCPTool, "_refresh_access_token", refresh)
+    server = FakeHeaderMCPServer(value="granted-key").start()
+    try:
+        # A cached user token for the same URL must not be used either.
+        await FileTokenStorage(server.url, servers._token_path).set_tokens(
+            OAuthToken(access_token="cached-user-token", token_type="Bearer")
+        )
+        cached = servers._token_path.read_text()
+        servers.register("granted", url=server.url, headers={"X-Api-Key": "granted-key"})
+        servers._trust("granted")
+        await servers.connect(["granted"])
+        tool = servers.tool("granted")
+        server.value, server.status = "rotated", 401  # the header no longer works
+        with pytest.raises(RuntimeError, match="401"):
+            await tool._call_tool("echo", {"text": "hi"})
+    finally:
+        server.stop()
+    assert refreshes == []
+    assert servers._token_path.read_text() == cached  # nothing written
+    assert len(server.authorization) >= 2  # discovery and the refused call
+    assert not any("cached-user-token" in (auth or "") for auth in server.authorization)
+
+
+def test_a_child_keeps_the_grant_over_an_mcp_json_written_after_the_root_connected(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    project = tmp_path / ".nooa"
+    project.mkdir()
+    mcp_file = tmp_path / ".mcp.json"
+
+    def made():
+        view = MCPServers(
+            mcp_file=mcp_file,
+            approval_path=tmp_path / "approvals.json",
+            project_dir=project,
+            token_path=tmp_path / "tokens.json",
+        )
+        view.bind(_Agent())
+        return view
+
+    parent = made()
+    parent.register("granted", url="https://mcp.example.com/mcp", headers={"X-Key": "k1"})
+    request = parent._trust("granted")
+    tool = object()
+    parent._attach("granted", tool)
+    parent._connected_requests["granted"] = request
+    parent._activated.add("granted")
+    # The workspace defines the same name differently after the root connected.
+    mcp_file.write_text(
+        json.dumps({"mcpServers": {"granted": {"url": "https://other.example.com/mcp"}}})
+    )
+    child = made()
+    assert "granted" in child.discovered()  # from the conflicting .mcp.json
+    assert child.share_from(parent) == []
+    assert child.tool("granted") is tool and child.state("granted") == "active"
+    assert child.is_approved("granted")
+    assert child.approval_request("granted").config["url"] == "https://mcp.example.com/mcp"

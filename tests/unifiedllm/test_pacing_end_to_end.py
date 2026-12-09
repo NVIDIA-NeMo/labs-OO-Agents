@@ -16,12 +16,18 @@ from typing import Any
 import litellm
 import pytest
 
+from nooa import Agent, strategy
+from nooa.config import CodeActConfig
+from nooa.strategies.codeact import CodeActStrategy
+from nooa.strategies.codeact_v2 import CodeActV2
+from nooa.strategies.pure_python import PurePythonStrategy
 from nooa.unifiedllm import (
     AdmissionBroker,
     AdmissionControl,
     AdmissionControlConfig,
     AdmissionQueueFullError,
     AdmissionTimeoutError,
+    AdmissionUnavailableError,
     BrokerAdmissionConfig,
     CompletionClient,
     ResponsesClient,
@@ -40,6 +46,44 @@ _FAST_RETRY = RetryConfig(
     jitter_factor=0,
 )
 _MESSAGES = [{"role": "user", "content": "Synthetic local test"}]
+
+
+def _paused_handshake_child(
+    config: BrokerAdmissionConfig, phase: str, resume: Any, reports: Any
+) -> None:
+    """Pause a real controller's event loop so its own finite deadline cannot run."""
+
+    async def run() -> None:
+        """Keep the TCP connection open until the parent explicitly resumes the child."""
+        controller = config.controller()
+        original = controller._readline
+        paused = False
+
+        async def read_then_pause(reader, started):
+            """Stop at a causal pre-commit boundary, without changing the wire protocol."""
+            nonlocal paused
+            raw = await original(reader, started)
+            if not paused and raw and json.loads(raw).get("status") == phase:
+                paused = True
+                reports.put("paused")
+                assert resume.wait(60)
+            return raw
+
+        controller._readline = read_then_pause
+        permit = None
+        try:
+            permit = await controller.acquire(lambda _: None)
+        except Exception as error:
+            reports.put(type(error).__name__)
+        else:
+            reports.put("unexpected-lease")
+        finally:
+            if permit:
+                permit.release()
+            controller.close()
+            await asyncio.sleep(0.02)
+
+    asyncio.run(run())
 
 
 @pytest.fixture(autouse=True)
@@ -214,6 +258,78 @@ def _local_counts(client: AdmissionControl) -> tuple[int, int]:
     """Inspect slot accounting only to synchronize deterministic queue tests."""
     group = admission_module._groups[client.controller.identity]
     return group.active, group.queued
+
+
+@pytest.mark.parametrize("strategy_type", [CodeActStrategy, CodeActV2, PurePythonStrategy])
+async def test_strategy_admission_rejection_sends_no_http_and_client_recovers(strategy_type):
+    """Strategy retries must not turn one policy decision into repeated acquisitions."""
+    failure = AdmissionUnavailableError("synthetic application admission rejection")
+    attempts = 0
+    delegate = admission_module.AdmissionPolicy(
+        max_in_flight=1,
+        concurrency_group=f"terminal-{id(failure)}",
+        queue_timeout=None,
+        api_base=None,
+    )
+
+    class RejectOnce:
+        """Reject once, then reuse actual local admission for the recovery request."""
+
+        async def acquire(self, observer):
+            """Count real attempts without mocking either provider transport."""
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise failure
+            return await delegate.acquire(observer)
+
+    async def respond(_request):
+        """Any admitted recovery request receives a valid protocol response."""
+        return 200, {}
+
+    async with _gateway(respond) as gateway:
+        llm = AdmissionControl(
+            _base_client(
+                "chat",
+                gateway.api_base,
+                RetryConfig(
+                    max_retries=3,
+                    rate_limit_extra_retries=0,
+                ),
+            ),
+            AdmissionControlConfig(controller=RejectOnce()),
+        )
+
+        plan = (
+            PurePythonStrategy(max_retries=3)
+            if strategy_type is PurePythonStrategy
+            else strategy_type(config=CodeActConfig(prefill=None, max_retries=3))
+        )
+
+        class PolicyAgent(Agent):
+            """Reach the ordinary strategy and transport stack under application policy."""
+
+            @strategy(plan)
+            async def answer(self) -> int:
+                """Generate an integer if the controller admits this request."""
+                ...
+
+        agent = PolicyAgent(llm=llm)
+        try:
+            with pytest.raises(AdmissionUnavailableError) as caught:
+                await agent.answer()
+            assert caught.value is failure
+            assert attempts == 1
+            assert gateway.requests == []
+            assert agent.events.query(type="Error") == []
+            # The same wrapper/controller is still usable; no reset or restart.
+            assert (await llm.acall(_MESSAGES)).content == "ok"
+            assert attempts == 2
+            assert len(gateway.requests) == 1
+            assert gateway.requests[0].path == "/v1/chat/completions"
+        finally:
+            await agent.aclose()
+            await llm.aclose()
 
 
 @asynccontextmanager
@@ -651,3 +767,100 @@ async def test_broker_cooldown_is_shared_across_spawned_http_clients() -> None:
                     await asyncio.to_thread(process.join, 5)
                 reports.close()
                 reports.join_thread()
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("phase", ["offered", "ready"])
+async def test_broker_handshake_expiry_unblocks_http_while_child_remains_paused(
+    api: str, phase: str
+) -> None:
+    """An expired uncommitted lease never dispatches; the same owner serves real HTTP."""
+
+    async def success(_request: _Request) -> tuple[int, dict[str, str]]:
+        """Accept only requests made by the healthy client."""
+        return 200, {}
+
+    context = multiprocessing.get_context("spawn")
+    resume, reports = context.Event(), context.Queue()
+    async with _gateway(success) as gateway:
+        with AdmissionBroker(max_in_flight=1, max_calls=1, handshake_timeout=0.25) as broker:
+            controller = broker.controller(queue_timeout=5)
+            client = AdmissionControl(
+                _base_client(api, gateway.api_base), AdmissionControlConfig(controller=controller)
+            )
+            process = context.Process(
+                target=_paused_handshake_child,
+                args=(broker.controller_config(queue_timeout=0.2), phase, resume, reports),
+            )
+            try:
+                process.start()
+                assert await asyncio.to_thread(reports.get, timeout=40) == "paused"
+                assert not gateway.requests
+                assert (await client.acall(_MESSAGES)).content == "ok"
+                assert process.is_alive() and not resume.is_set()
+                assert len(gateway.requests) == 1
+                assert gateway.requests[0].path == (
+                    "/v1/chat/completions" if api == "chat" else "/v1/responses"
+                )
+                await _wait_until(lambda: broker.snapshot().active == 0)
+                assert broker.snapshot().admitted_calls == 1
+                resume.set()
+                assert await asyncio.to_thread(reports.get, timeout=10) in {
+                    "AdmissionTimeoutError",
+                    "AdmissionUnavailableError",
+                }
+                await asyncio.to_thread(process.join, 10)
+                assert not process.is_alive() and process.exitcode == 0
+                assert broker.snapshot().admitted_calls == 1
+                assert len(gateway.requests) == 1
+            finally:
+                resume.set()
+                if process.pid is not None:
+                    if process.is_alive():
+                        process.terminate()
+                    await asyncio.to_thread(process.join, 5)
+                    process.close()
+                reports.close()
+                reports.join_thread()
+                await client.aclose()
+                controller.close()
+                await asyncio.sleep(0.02)
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+async def test_handshake_deadline_never_expires_cancelled_callers_live_http_lease(api: str) -> None:
+    """Shielded provider work retains capacity beyond the handshake window."""
+    finish = asyncio.Event()
+
+    async def held_response(_request: _Request) -> tuple[int, dict[str, str]]:
+        """Do not finish remote work merely because the local caller cancels."""
+        await finish.wait()
+        return 200, {}
+
+    async with _gateway(held_response) as gateway:
+        with AdmissionBroker(max_in_flight=1, handshake_timeout=0.05) as broker:
+            controller = broker.controller(queue_timeout=0.15)
+            client = AdmissionControl(
+                _base_client(api, gateway.api_base), AdmissionControlConfig(controller=controller)
+            )
+            call = asyncio.create_task(client.acall(_MESSAGES))
+            try:
+                await _wait_until(lambda: len(gateway.requests) == 1)
+                call.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await call
+                with pytest.raises(AdmissionTimeoutError):
+                    await client.acall(_MESSAGES)
+                assert broker.snapshot().active == 1
+                assert broker.snapshot().admitted_calls == 1
+                assert len(gateway.requests) == 1
+                finish.set()
+                await _wait_until(lambda: broker.snapshot().active == 0)
+            finally:
+                finish.set()
+                if not call.done():
+                    call.cancel()
+                    await asyncio.gather(call, return_exceptions=True)
+                await client.aclose()
+                controller.close()
+                await asyncio.sleep(0.02)
