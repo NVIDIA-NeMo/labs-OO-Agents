@@ -20,6 +20,27 @@ to follow semantic versioning.
   refusal text as its content and is not parsed against `output_model`, so
   `PredictStrategy` raises `ProviderRefusalError` at once instead of retrying
   the refusal as a validation error.
+- Atom: a picture can be sent to a session with a message. A `nooa.media`
+  object (`Image`, and the other media types) is now a session item: it can be
+  admitted on any channel, is recorded with its type and data, and is loaded
+  back as the same class.
+  - `await session.prompt(text, media=[image])` admits the message on
+    `user_messages` as one item, the tuple `(text, image)`: one record, one
+    receipt and one withdrawal for the whole message. A picture sent without
+    text is the `Image` itself. `session.send_message(...)` does the same and
+    returns the receipt.
+  - The first cell of an Atom agent's turn shows the pictures next to the
+    text. Atom's turn methods use their own input inspection
+    (`nooa_atom.agent.prefill.NotificationPrefill`), which looks only at
+    `notification["user_messages"]`. A turn without pictures gets the same
+    first cell as before, and core NOOA is not changed. A session that hosts
+    another agent class gets the tuple and shows its pictures itself.
+  - Over ACP, nooa-atom advertises `promptCapabilities.image` and sends a
+    prompt's text and image blocks as one such tuple. A prompt may be a
+    picture alone. A steer stays text only.
+  - Previews, transcripts and updates show a medium as `[image image/png]`
+    after the message's text, never its data. A medium over 20 MB is refused before anything is admitted.
+  - A model that takes no images gets NOOA's note in place of the picture.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default
