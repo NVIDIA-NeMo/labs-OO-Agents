@@ -360,6 +360,17 @@ class AtomHarness(Agent):
             self.benchmark_guard.record_inputs(gym_tools=names)
 
     @hidden
+    def discard(self) -> None:
+        """Remove the session directory this harness created, if no turn was ever started.
+
+        ``solve`` removes it when it ends. A caller that built the harness and then cannot
+        start the turn (a refused task image, a required MCP server that does not connect)
+        calls this, so nothing is left behind. A directory the caller supplied is not touched.
+        """
+        if not self._used and self._owned_root is not None:
+            shutil.rmtree(self._owned_root, ignore_errors=True)
+
+    @hidden
     def _note_task_tools_scope(self, session: Any) -> None:
         """Tell a delegated worker that it does not have the task's tools.
 

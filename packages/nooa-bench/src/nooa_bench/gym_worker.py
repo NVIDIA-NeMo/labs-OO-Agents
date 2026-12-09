@@ -450,21 +450,31 @@ async def run_payload(
 
     async def invoke(agent: Any) -> Any:
         method = getattr(agent, turn_method)
-        if task_media and not accepts_attachments(method):
-            raise ValueError(
-                f"the task carries {len(task_media)} image(s), but {payload['agent']}.{turn_method} "
-                "takes no `attachments`; running it without them would be a different task"
-            )
-        # Read here, inside the running episode and off the event loop: the stop handler is
-        # installed and can run during the read, so a stop that lands while a large image is
-        # read still leaves a `timeout_exceeded` result.
-        attachments = await asyncio.to_thread(load_task_media, task_media)
-        if worker_grants:
-            # Connected here, inside the running episode: the stop handler is installed and the
-            # episode can be rendered, so a stop that lands during a slow discovery still
-            # leaves a `timeout_exceeded` result. The task's own tools are bound by now, so a
-            # name shared between the two grants is refused.
-            bind_mcp_servers(agent, await connect_mcp_servers(worker_grants))
+        try:
+            if task_media and not accepts_attachments(method):
+                raise ValueError(
+                    f"the task carries {len(task_media)} image(s), but "
+                    f"{payload['agent']}.{turn_method} takes no `attachments`; running it without "
+                    "them would be a different task"
+                )
+            # Read here, inside the running episode and off the event loop: the stop handler is
+            # installed and can run during the read, so a stop that lands while a large image
+            # is read still leaves a `timeout_exceeded` result.
+            attachments = await asyncio.to_thread(load_task_media, task_media)
+            if worker_grants:
+                # Connected here, inside the running episode: the stop handler is installed and
+                # the episode can be rendered, so a stop that lands during a slow discovery
+                # still leaves a `timeout_exceeded` result. The task's own tools are bound by
+                # now, so a name shared between the two grants is refused.
+                bind_mcp_servers(agent, await connect_mcp_servers(worker_grants))
+        except BaseException:
+            # The turn never starts, so the agent's own end-of-turn cleanup never runs. A
+            # harness that set something up at construction (Atom's session directory) is
+            # asked to take it down.
+            discard = getattr(agent, "discard", None)
+            if callable(discard):
+                discard()
+            raise
         if not attachments:
             return await method(payload["task"])
         return await method(payload["task"], attachments=attachments)

@@ -956,6 +956,21 @@ async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
     assert by_description in found["shell command"]
 
 
+def test_a_harness_whose_turn_never_starts_leaves_no_directory_behind(tmp_path):
+    from nooa_atom.gym import AtomHarness
+
+    harness = AtomHarness(object(), workdir=str(tmp_path))
+    owned = harness._owned_root
+    assert owned is not None and owned.exists()
+    harness.discard()
+    assert not owned.exists()
+    # A directory the caller supplied is the caller's.
+    supplied = tmp_path / "sessions"
+    supplied.mkdir()
+    AtomHarness(object(), workdir=str(tmp_path), sessions_dir=str(supplied)).discard()
+    assert supplied.exists()
+
+
 def test_an_unknown_presentation_is_refused():
     from nooa_atom.gym import AtomHarness
 

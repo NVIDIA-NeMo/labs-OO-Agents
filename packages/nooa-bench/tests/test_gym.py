@@ -2070,6 +2070,48 @@ async def test_worker_refuses_a_task_with_images_for_a_run_that_declares_no_imag
     assert not (tmp_path / "result.json").exists()
 
 
+class DiscardProbe(ShellAgent):
+    """Probe: records that the worker asked it to take down what it set up."""
+
+    discarded: list[str] = []
+
+    def discard(self) -> None:
+        type(self).discarded.append("discarded")
+
+    async def old(self, task: str) -> str:
+        return "unused"
+
+
+async def test_an_agent_whose_turn_cannot_start_is_asked_to_discard_what_it_set_up(
+    tmp_path, monkeypatch
+):
+    from nooa_bench import gym_worker
+
+    DiscardProbe.discarded.clear()
+    monkeypatch.setattr(gym_worker, "_import", lambda path: DiscardProbe)
+    log: list[dict] = []
+    server, task, port = await _serve(_final_message_app(log))
+    try:
+        episode = await gym_worker.run_payload(
+            {
+                "task": "What does the screenshot show?",
+                "agent": "probe:DiscardProbe",
+                "turn_method": "old",  # takes no attachments: refused before the turn
+                "model_url": f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+                "workdir": str(tmp_path),
+                "task_media": [_task_image(tmp_path)],
+                "media_inputs": ["image"],
+            },
+            tmp_path / "result.json",
+            handle_sigterm=False,
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason != "completed" and "takes no `attachments`" in (episode.error or "")
+    assert DiscardProbe.discarded == ["discarded"] and log == []
+
+
 async def test_worker_refuses_a_task_with_images_for_an_agent_that_cannot_take_them(tmp_path):
     log: list[dict] = []
     server, task, port = await _serve(_responses_app(log))
