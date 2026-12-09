@@ -277,6 +277,7 @@ async def run_payload(
     *,
     run_command: Callable[[str], Awaitable[str]] | None = None,
     handle_sigterm: bool = True,
+    exports: bool = False,
 ) -> GymEpisode:
     """Run one episode from a payload, write the result to ``output_path``, and return it.
 
@@ -284,8 +285,9 @@ async def run_payload(
     process calls it too, with ``run_command`` set to its shell into the task sandbox and
     ``handle_sigterm=False`` (the server's own signal handling stays in place). Both paths
     therefore construct the agent, bind tools and enforce the benchmark policy the same way.
-    NOOA's own exports (``artifacts_dir``, ``otlp_endpoint``) are written only by the worker
-    in the sandbox: they are process-wide settings, so an in-process episode skips them and
+    NOOA's own exports (``artifacts_dir``, ``otlp_endpoint``) are process-wide settings, so
+    they are turned on only with ``exports=True``, which says that this process runs this one
+    episode and nothing else. ``main`` passes it. Any other caller's episode skips them and
     says so in the episode's ``runtime``.
 
     An in-process caller must know where the agent's shell runs. ``run_command`` reaches only an
@@ -299,9 +301,9 @@ async def run_payload(
     workdir = payload.get("workdir") or str(Path.cwd())
     shell_timeout = float(payload.get("shell_timeout_seconds") or 180)
     # NOOA's exports (ATIF, tracing) are set for the whole process. They are turned on only when
-    # this process is the episode (the worker in the sandbox). A server that runs several
-    # episodes in one process would otherwise have one episode write under another's directory.
-    if run_command is None:
+    # the caller says this process is the episode (``main``). A process that runs several
+    # episodes would otherwise have one episode write under another's directory.
+    if exports:
         artifacts = _enable_artifacts(payload)
     elif payload.get("artifacts_dir") or payload.get("otlp_endpoint"):
         artifacts = {"artifacts_skipped": "in-process episode: NOOA's exports are process-wide"}
@@ -464,7 +466,8 @@ async def run_payload(
 
 
 async def main(input_path: Path, output_path: Path) -> None:
-    await run_payload(json.loads(input_path.read_text(encoding="utf-8")), output_path)
+    # This process is one episode: its exports cannot reach another's.
+    await run_payload(json.loads(input_path.read_text(encoding="utf-8")), output_path, exports=True)
 
 
 if __name__ == "__main__":

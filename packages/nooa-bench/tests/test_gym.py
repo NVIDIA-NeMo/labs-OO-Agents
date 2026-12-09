@@ -1744,27 +1744,33 @@ async def test_an_in_process_episode_does_not_turn_on_process_wide_exports(tmp_p
     async def run_command(command: str) -> str:
         return "[exit 0]"
 
+    def payload(name: str) -> dict:
+        return {
+            "task": "say hi",
+            "agent": "nooa_bench.gym:ShellAgent",
+            "model_url": f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            "workdir": str(tmp_path),
+            "artifacts_dir": str(tmp_path / name),
+            "atif": True,
+            "trace_jsonl": True,
+        }
+
     try:
-        episode = await gym_worker.run_payload(
-            {
-                "task": "say hi",
-                "agent": "nooa_bench.gym:ShellAgent",
-                "model_url": f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
-                "workdir": str(tmp_path),
-                "artifacts_dir": str(tmp_path / "artifacts"),
-                "atif": True,
-                "trace_jsonl": True,
-            },
-            tmp_path / "result.json",
-            run_command=run_command,
-            handle_sigterm=False,
+        # With the caller's shell, and with the worker's default local shell: neither says that
+        # the process is one episode, so neither turns the exports on. Two in a row.
+        first = await gym_worker.run_payload(
+            payload("a"), tmp_path / "a.json", run_command=run_command, handle_sigterm=False
+        )
+        second = await gym_worker.run_payload(
+            payload("b"), tmp_path / "b.json", handle_sigterm=False
         )
     finally:
         server.should_exit = True
         await task
-    assert episode.stop_reason == "completed", episode.error
-    assert turned_on == [] and not (tmp_path / "artifacts").exists()
-    assert "process-wide" in episode.runtime["artifacts_skipped"]
+    for episode in (first, second):
+        assert episode.stop_reason == "completed", episode.error
+        assert "process-wide" in episode.runtime["artifacts_skipped"]
+    assert turned_on == [] and not (tmp_path / "a").exists() and not (tmp_path / "b").exists()
 
 
 async def test_a_name_shared_by_an_mcp_tool_and_a_task_tool_is_refused(mcp_urls):
