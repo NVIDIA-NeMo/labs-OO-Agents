@@ -22,8 +22,6 @@ from typing import TYPE_CHECKING, Any
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
-from nooa.tracing._exporter_context import leased_checkpoint, leased_generation
-from nooa.tracing._file_locks import file_locks
 from nooa.tracing._otlp_serialize import build_resource_spans
 
 if TYPE_CHECKING:
@@ -40,48 +38,11 @@ class JournalFileWriter:
     """Thread-safe writer shared by the span exporter and LiteLLM callback."""
 
     def __init__(self, trace_dir: str | Path) -> None:
-        """Keep session metadata separate from per-target write serialization."""
         self.trace_dir = Path(trace_dir)
         self.trace_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._idle = threading.Condition(self._lock)
-        self._callback_sequence = 0
-        self._callback_active: dict[int, int] = {}
-        self._file_locks = file_locks
         self._initialized_files: set[Path] = set()
         self._default_session: str | None = None
-
-    def _begin_callback(self) -> int:
-        """Admit while the callback still holds its short membership lock."""
-        with self._idle:
-            self._callback_sequence += 1
-            ticket = self._callback_sequence
-            self._callback_active[ticket] = threading.get_ident()
-            return ticket
-
-    def _end_callback(self, ticket: int) -> None:
-        """Release completion ownership even after a failed physical append."""
-        with self._idle:
-            del self._callback_active[ticket]
-            self._idle.notify_all()
-
-    def _callback_checkpoint(self) -> int:
-        """Capture admitted records without joining filesystem I/O."""
-        with self._idle:
-            return self._callback_sequence
-
-    def _flush_callbacks_until(self, checkpoint: int, timeout: float | None) -> bool:
-        """Wait only for covered records; a callback cannot join its own append."""
-        with self._idle:
-            if any(
-                ticket <= checkpoint and thread == threading.get_ident()
-                for ticket, thread in self._callback_active.items()
-            ):
-                return False
-            return self._idle.wait_for(
-                lambda: not any(ticket <= checkpoint for ticket in self._callback_active),
-                timeout=timeout,
-            )
 
     def path_for_session(self, session_id: str | None) -> Path:
         if not session_id:
@@ -92,14 +53,11 @@ class JournalFileWriter:
         return self.trace_dir / f"{session_id}.nooa.jsonl"
 
     def append(self, session_id: str | None, record: dict[str, Any]) -> None:
-        """Append one complete record without serializing unrelated session files."""
         path = self.path_for_session(session_id)
         line = json.dumps(record, separators=(",", ":"), ensure_ascii=False, default=str)
-        with self._file_locks.for_path(path):
+        with self._lock:
             path.parent.mkdir(parents=True, exist_ok=True)
-            with self._lock:
-                initialized = path in self._initialized_files
-            if not initialized:
+            if path not in self._initialized_files:
                 if not path.exists() or path.stat().st_size == 0:
                     manifest = {
                         JOURNAL_ENVELOPE_KEY: {
@@ -111,8 +69,7 @@ class JournalFileWriter:
                     }
                     with open(path, "a", encoding="utf-8") as fh:
                         fh.write(json.dumps(manifest, separators=(",", ":")) + "\n")
-                with self._lock:
-                    self._initialized_files.add(path)
+                self._initialized_files.add(path)
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
 
@@ -156,42 +113,24 @@ class JournalFileExporter(SpanExporter):
     def __init__(self, trace_dir: str | Path) -> None:
         self.trace_dir = Path(trace_dir)
         self._writer = JournalFileWriter(trace_dir)
-        self._generation = 0
         self._callback = self._install_callback()
-        self._callback_registered = True
 
     def _install_callback(self) -> FileMessageJournalCallback:
-        """Install the callback under the shared registration lock."""
-        from nooa.tracing._litellm_journal import _INSTALL_LOCK
-
-        with _INSTALL_LOCK:
-            return self._register_callback()
-
-    def _register_callback(self) -> FileMessageJournalCallback:
-        """Register under the shared callback installation lock."""
         import litellm
 
-        from nooa.tracing._litellm_journal import FileMessageJournalCallback
-
-        for callback in litellm.callbacks:
-            if (
-                isinstance(callback, FileMessageJournalCallback)
-                and type(callback) is FileMessageJournalCallback
-            ):
-                callback.add_writer(self._writer)
-                return callback
-        callback = FileMessageJournalCallback(self._writer)
-        litellm.callbacks.append(callback)
-        return callback
-
-    def _activate(self) -> None:
-        from nooa.tracing._litellm_journal import _INSTALL_LOCK
+        from nooa.tracing._litellm_journal import _INSTALL_LOCK, FileMessageJournalCallback
 
         with _INSTALL_LOCK:
-            if not self._callback_registered:
-                self._callback = self._register_callback()
-                self._callback_registered = True
-                self._generation += 1
+            for callback in litellm.callbacks:
+                if (
+                    isinstance(callback, FileMessageJournalCallback)
+                    and type(callback) is FileMessageJournalCallback
+                ):
+                    callback.add_writer(self._writer)
+                    return callback
+            callback = FileMessageJournalCallback(self._writer)
+            litellm.callbacks.append(callback)
+            return callback
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         try:
@@ -215,36 +154,18 @@ class JournalFileExporter(SpanExporter):
             return SpanExportResult.FAILURE
         return SpanExportResult.SUCCESS
 
-    def _deactivate(self, generation: int | None = None) -> int:
-        """Revoke new journal records at cutover, before unrelated I/O drains."""
+    def shutdown(self) -> None:
         import litellm
 
         from nooa.tracing._litellm_journal import _INSTALL_LOCK
 
         with _INSTALL_LOCK:
-            if not self._callback_registered or (
-                generation is not None and generation != self._generation
-            ):
-                return self._writer._callback_checkpoint()
-            self._callback_registered = False
             self._callback.remove_writer(self._writer)
             if not self._callback.has_writers():
                 litellm.callbacks = [c for c in litellm.callbacks if c is not self._callback]
-            return self._writer._callback_checkpoint()
-
-    def shutdown(self) -> None:
-        """Direct calls drain records; a selection's owner retains that obligation."""
-        generation = leased_generation(self)
-        checkpoint = self._deactivate(generation)
-        if generation is None:
-            self._writer._flush_callbacks_until(checkpoint, None)
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
-        """Use a captured selection boundary when called through NOOA's processor."""
-        checkpoint = leased_checkpoint(self)
-        if checkpoint is None:
-            checkpoint = self._writer._callback_checkpoint()
-        return self._writer._flush_callbacks_until(checkpoint, timeout_millis / 1000)
+        return True
 
     def describe(self, session_id: str | None = None) -> str:
         name = f"{session_id}.nooa.jsonl" if session_id else "*.nooa.jsonl"

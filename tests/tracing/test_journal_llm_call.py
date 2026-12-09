@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import litellm
 import pytest
 
@@ -23,22 +21,9 @@ from nooa.viewer.otlp_store import _resolve_message
 
 class FakeWriter:
     def __init__(self) -> None:
-        """Keep synchronous records and the callback writer's admission protocol."""
         self.blocks: dict[str, str] = {}
         self.calls: list[tuple[str, dict]] = []
         self.block_sessions: list[str] = []
-        self._sequence = 0
-        self._active: set[int] = set()
-
-    def _begin_callback(self) -> int:
-        """Account for an in-memory append just as the real writer does."""
-        self._sequence += 1
-        self._active.add(self._sequence)
-        return self._sequence
-
-    def _end_callback(self, ticket: int) -> None:
-        """Failed appends must release completion ownership too."""
-        self._active.remove(ticket)
 
     def append_blocks(self, session_id: str, blocks: list[dict[str, str]]) -> None:
         if not blocks:  # JournalFileWriter.append_blocks writes nothing for []
@@ -57,12 +42,10 @@ class FailingWriter(FakeWriter):
 
 @pytest.fixture
 def writer(monkeypatch):
-    """Check call content and balanced completion ownership without filesystem I/O."""
     writer = FakeWriter()
     monkeypatch.setattr(litellm, "callbacks", [FileMessageJournalCallback(writer)])
     set_journal_payload(None)
     yield writer
-    assert not writer._active
     set_journal_payload(None)
 
 
@@ -210,17 +193,14 @@ def test_never_raises(monkeypatch, caplog):
 
 
 def test_live_viewer_sink_posts_blocks_and_call(monkeypatch):
-    """The live sink emits the same blocks and call records as portable journals."""
     import nooa.tracing._litellm_journal as journal_mod
 
     posted: list[tuple[str, object]] = []
 
-    def fake_post(url, payload, *, session_id="", timeout=15.0, on_success=None, defer_start=False):
-        """Record a successful send through the deferred-start transport API."""
+    def fake_post(url, payload, *, session_id="", timeout=15.0, on_success=None):
         posted.append((url, payload))
         if on_success:
             on_success()
-        return SimpleNamespace(start=lambda: None)
 
     monkeypatch.setattr(journal_mod, "_post_json", fake_post)
     monkeypatch.setattr(litellm, "callbacks", [MessageJournalCallback("http://viewer:5001")])

@@ -25,18 +25,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import threading
 import time
 import urllib.request
 from collections.abc import Callable
 from typing import Any
-from weakref import WeakValueDictionary
 
 from litellm.integrations.custom_logger import CustomLogger
 from opentelemetry import trace as otel_trace
 
-from nooa.tracing._exporter_context import exporter_callback
 from nooa.tracing._journal_builder import _encode_image
 from nooa.tracing._secret_scrubber import scrub_value
 from nooa.tracing._session import get_session
@@ -190,9 +187,17 @@ def _post_json(
     session_id: str = "",
     timeout: float = 15.0,
     on_success: Callable[[], None] | None = None,
-    defer_start: bool = False,
-) -> _JournalPost:
-    """Admit a POST before dispatch; deferred starts never do I/O under admission."""
+) -> None:
+    """Fire-and-forget JSON POST with retries — dispatched to a daemon thread."""
+
+    def _send() -> None:
+        try:
+            _send_impl()
+        finally:
+            # Self-evict so ``_PENDING_THREADS`` doesn't grow without bound
+            # in long-running processes that never call ``flush_pending``.
+            with _PENDING_LOCK:
+                _PENDING_THREADS.discard(threading.current_thread())
 
     def _send_impl() -> None:
         tag = f" [session={session_id}]" if session_id else ""
@@ -266,10 +271,18 @@ def _post_json(
                         tag,
                     )
 
-    post = _JournalPost(url, _send_impl)
-    if not defer_start:
-        post.start()
-    return post
+    t = threading.Thread(target=_send, daemon=True)
+    # Add to the set then start, with the lock held across both.  The
+    # thread's ``finally`` block also acquires this lock to self-evict,
+    # so even if ``_send`` finishes before this block returns, its
+    # ``discard`` blocks until we've added — no risk of a "discard runs
+    # before add, then add leaves a dead-thread reference in the set"
+    # leak.  And ``flush_pending`` can never see the thread as
+    # not-yet-started: it joins with the lock released, but by then the
+    # thread is started and either alive or already self-evicted.
+    with _PENDING_LOCK:
+        _PENDING_THREADS.add(t)
+        t.start()
 
 
 # Process-wide lock guarding the scan-and-append on ``litellm.callbacks``
@@ -278,9 +291,7 @@ def _post_json(
 # no existing :class:`MessageJournalCallback`, and each append a fresh
 # one -- the per-Destination refcount only converges shared state when
 # both exporters land on the *same* callback object.
-# Configuration commits and callback admission share this short lock. Never
-# hold it through file/HTTP I/O; a transaction may register more than one sink.
-_INSTALL_LOCK = threading.RLock()
+_INSTALL_LOCK = threading.Lock()
 
 
 # In-flight journal POST threads.  ``flush_pending`` waits on them so
@@ -288,94 +299,35 @@ _INSTALL_LOCK = threading.RLock()
 # (the eval pipeline's daemon-thread POSTs were getting ClientDisconnect
 # at the receiver because the test process exited before their HTTP
 # request body was fully sent).  Stored as a set so completed threads
-# can be evicted in O(1); the worker self-evicts on its way out.
-_PENDING_THREADS: set[_JournalPost] = set()
+# can be evicted in O(1); ``_send`` self-evicts on its way out.
+_PENDING_THREADS: set[threading.Thread] = set()
 _PENDING_LOCK = threading.Lock()
-_POST_SEQUENCE = 0
 
 
-class _JournalPost(threading.Thread):
-    """An admitted send stays pending even before its worker has been started."""
+def flush_pending(timeout: float = 30.0) -> None:
+    """Block until all in-flight journal POSTs have finished or *timeout* expires.
 
-    def __init__(self, url: str, send: Callable[[], None]) -> None:
-        """Register completion ownership without starting any HTTP work."""
-        super().__init__(target=send, daemon=True)
-        self.url = url
-        self.process_id = os.getpid()
-        self.finished = threading.Event()
-        global _POST_SEQUENCE
-        with _PENDING_LOCK:
-            _POST_SEQUENCE += 1
-            self.sequence = _POST_SEQUENCE
-            _PENDING_THREADS.add(self)
-
-    def _complete(self) -> None:
-        """Release the registry reference only after the send exits."""
-        with _PENDING_LOCK:
-            _PENDING_THREADS.discard(self)
-            self.finished.set()
-
-    def start(self) -> None:
-        """A failed worker launch must not leave an unfinishable reservation."""
-        try:
-            super().start()
-        except RuntimeError:
-            if self.ident is None:
-                self._complete()
-            raise
-
-    def run(self) -> None:
-        """Cover reentrant callbacks and release ownership on every worker exit."""
-        try:
-            with exporter_callback():
-                super().run()
-        finally:
-            self._complete()
-
-
-def pending_checkpoint() -> int:
-    """Capture all journal sends admitted so far, including unstarted workers."""
-    with _PENDING_LOCK:
-        return _POST_SEQUENCE
-
-
-def flush_pending(
-    timeout: float = 30.0, *, checkpoint: int | None = None, base_url: str | None = None
-) -> bool:
-    """Report local completion, not delivery; a captured boundary excludes future sends.
-
-    Direct callers without a checkpoint retain the historical drain-until-idle
-    behavior. Exporter selections pass a fixed boundary and destination so
-    unrelated or newer work cannot extend their completion obligation.
+    Called by ``JournalExporter.force_flush`` so OTel ``force_flush()`` (the
+    eval pipeline calls it before scoring) covers the journal sideband as
+    well as the OTLP span exporter.  Threads that haven't joined within
+    *timeout* are abandoned -- they're daemons, so process exit will kill
+    them, but ``_post_json`` will already have logged a warning if their
+    HTTP POST failed.
     """
     deadline = time.monotonic() + timeout
     while True:
         with _PENDING_LOCK:
-            # A forked child has no copy of the parent's running workers. Do
-            # not wait on their copied, permanently unset completion events.
-            _PENDING_THREADS.difference_update(
-                [post for post in _PENDING_THREADS if post.process_id != os.getpid()]
-            )
-            posts = [
-                post
-                for post in _PENDING_THREADS
-                if (checkpoint is None or post.sequence <= checkpoint)
-                and (
-                    base_url is None
-                    or post.url
-                    in (
-                        base_url.rstrip("/") + "/v1/journal/blocks",
-                        base_url.rstrip("/") + "/v1/journal/calls",
-                    )
-                )
-            ]
-        if not posts:
-            return True
-        for post in posts:
-            if post is threading.current_thread():
-                return False
-            if not post.finished.wait(timeout=max(0.0, deadline - time.monotonic())):
-                return False
+            threads = [t for t in _PENDING_THREADS if t.is_alive()]
+        if not threads:
+            return
+        for t in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            t.join(timeout=remaining)
+        # Loop once more in case new POSTs were dispatched while we were
+        # joining the first batch -- otherwise an LLM call that fires
+        # multiple POSTs back-to-back could partially miss the flush.
 
 
 def _to_ts(t: Any) -> float:
@@ -467,7 +419,7 @@ class MessageJournalCallback(CustomLogger):
         # litellm_call_id -> (input_skeleton, span_id | None). Entries
         # are removed in log_success_event / log_failure_event.
         self._call_inputs: dict[str, tuple[list[dict], str | None]] = {}
-        self._lock = _INSTALL_LOCK
+        self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Destination management
@@ -543,8 +495,6 @@ class MessageJournalCallback(CustomLogger):
 
         for dest in destinations:
             with self._lock:
-                if dest not in self._destinations:
-                    continue
                 if session_id != dest.sent_session:
                     dest.sent_session = session_id
                     dest.sent_hashes = set()
@@ -553,8 +503,8 @@ class MessageJournalCallback(CustomLogger):
                     for h, c in blocks.items()
                     if h not in dest.sent_hashes
                 ]
-                if not new_entries:
-                    continue
+            if not new_entries:
+                continue
 
             def _on_success(
                 d: _Destination = dest,
@@ -568,17 +518,12 @@ class MessageJournalCallback(CustomLogger):
                         return
                     d.sent_hashes.update(hashes)
 
-            with self._lock:
-                if dest not in self._destinations:
-                    continue
-                post = _post_json(
-                    dest.blocks_url,
-                    new_entries,
-                    session_id=session_id,
-                    on_success=_on_success,
-                    defer_start=True,
-                )
-            post.start()
+            _post_json(
+                dest.blocks_url,
+                new_entries,
+                session_id=session_id,
+                on_success=_on_success,
+            )
 
     # ------------------------------------------------------------------
     # Sync hooks
@@ -683,11 +628,7 @@ class MessageJournalCallback(CustomLogger):
         with self._lock:
             destinations = list(self._destinations)
         for dest in destinations:
-            with self._lock:
-                if dest not in self._destinations:
-                    continue
-                post = _post_json(dest.calls_url, record, session_id=session_id, defer_start=True)
-            post.start()
+            _post_json(dest.calls_url, record, session_id=session_id)
 
     def log_failure_event(
         self, kwargs: dict, response_obj: Any, start_time: Any, end_time: Any
@@ -753,18 +694,14 @@ class FileMessageJournalCallback(MessageJournalCallback):
     def __init__(self, writer: Any) -> None:
         CustomLogger.__init__(self)
         self._call_inputs: dict[str, tuple[list[dict], str | None]] = {}
-        self._lock = _INSTALL_LOCK
+        self._lock = threading.Lock()
         self._writers: dict[Any, int] = {writer: 1}
         self._sent_hashes: dict[Any, dict[str, set[str]]] = {writer: {}}
-        self._writer_locks: dict[Any, WeakValueDictionary[str, Any]] = {
-            writer: WeakValueDictionary()
-        }
 
     def add_writer(self, writer: Any) -> None:
         with self._lock:
             self._writers[writer] = self._writers.get(writer, 0) + 1
             self._sent_hashes.setdefault(writer, {})
-            self._writer_locks.setdefault(writer, WeakValueDictionary())
 
     def remove_writer(self, writer: Any) -> None:
         with self._lock:
@@ -772,7 +709,6 @@ class FileMessageJournalCallback(MessageJournalCallback):
             if refcount <= 0:
                 self._writers.pop(writer, None)
                 self._sent_hashes.pop(writer, None)
-                self._writer_locks.pop(writer, None)
             else:
                 self._writers[writer] = refcount
 
@@ -784,50 +720,20 @@ class FileMessageJournalCallback(MessageJournalCallback):
         if not blocks:
             return
         with self._lock:
-            writers = [
-                (
-                    writer,
-                    self._sent_hashes[writer],
-                    self._writer_locks[writer].setdefault(session_id, threading.Lock()),
-                )
-                for writer in self._writers
-            ]
-        for writer, sessions, writer_lock in writers:
-            # Deduplicate one writer/session without locking other sessions or
-            # holding the membership lock during this target's filesystem I/O.
-            with writer_lock:
-                with self._lock:
-                    if self._sent_hashes.get(writer) is not sessions:
-                        continue  # Revoked before this send was admitted.
-                    sent = sessions.setdefault(session_id, set())
-                    new_entries = [
-                        {"hash": h, "content": content}
-                        for h, content in blocks.items()
-                        if h not in sent
-                    ]
-                    ticket = writer._begin_callback() if new_entries else None
-                if new_entries:
-                    # Revocation may now proceed; this admitted append may finish.
-                    # Failed appends leave hashes retryable on the next call.
-                    try:
-                        with exporter_callback():
-                            writer.append_blocks(session_id, new_entries)
-                        with self._lock:
-                            if self._sent_hashes.get(writer) is sessions:
-                                sent.update(entry["hash"] for entry in new_entries)
-                    finally:
-                        writer._end_callback(ticket)
+            for writer in self._writers:
+                sent = self._sent_hashes.setdefault(writer, {}).setdefault(session_id, set())
+                new_entries = [
+                    {"hash": h, "content": content}
+                    for h, content in blocks.items()
+                    if h not in sent
+                ]
+                # Mark hashes only after the append succeeds.  A disk-full or
+                # serialization failure must remain retryable on the next call.
+                writer.append_blocks(session_id, new_entries)
+                sent.update(entry["hash"] for entry in new_entries)
 
     def _send_call(self, session_id: str, record: dict) -> None:
         with self._lock:
-            writers = [(writer, self._sent_hashes[writer]) for writer in self._writers]
-        for writer, sessions in writers:
-            with self._lock:
-                if self._sent_hashes.get(writer) is not sessions:
-                    continue
-                ticket = writer._begin_callback()
-            try:
-                with exporter_callback():
-                    writer.append_call(session_id, record)
-            finally:
-                writer._end_callback(ticket)
+            writers = list(self._writers)
+        for writer in writers:
+            writer.append_call(session_id, record)

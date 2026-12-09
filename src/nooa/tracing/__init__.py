@@ -37,7 +37,7 @@ from uuid import uuid4
 
 from opentelemetry import trace
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import SpanLimits, SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import (
     BatchSpanProcessor,
     ConsoleSpanExporter,
@@ -48,12 +48,6 @@ from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 
 from nooa._version import __version__
 from nooa.tracing import exporters as exporters_mod
-from nooa.tracing._exporter_context import exporter_callback
-from nooa.tracing._exporter_processor import (
-    ExporterSelection,
-    ExporterSpanProcessor,
-    SelectedExporter,
-)
 
 # NOTE: The old OTel-based ``AtifTrajectoryExporter`` was removed when ATIF
 # export became event-subscriber-based; see
@@ -65,8 +59,6 @@ from nooa.tracing._hooks_impl import (
     set_agent_trace_name,
 )
 from nooa.tracing._journal_api import journal_llm_call
-from nooa.tracing._journal_exporter import JournalExporter
-from nooa.tracing._journal_file_exporter import JournalFileExporter
 from nooa.tracing._metadata import get_all_metadata
 from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter
 from nooa.tracing._otlp_http_exporter import OtlpJsonHttpExporter
@@ -308,8 +300,8 @@ def enable_tracing(
     """Configure tracing with one or more exporters.
 
     **Reconfigure behaviour:** When called with explicit *exporters* on an
-    already-enabled provider, new exporter processors are published before removed processors are
-    shut down. Exporter instances that remain selected retain their processors.  The ``SessionSpanProcessor`` and
+    already-enabled provider, the old exporter processors are shut down and
+    **replaced** by the new ones.  The ``SessionSpanProcessor`` and
     instrumentation hooks are preserved.  This lets the auto-probe set up a
     default exporter at import time which is then cleanly replaced when the
     eval pipeline (or user code) specifies the real target.
@@ -524,176 +516,54 @@ def attach_trace_context(captured: Any, attributes: dict[str, Any] | None = None
     register_hooks_in_current_context()
 
 
-def _exporter_processor(exp: SpanExporter, owner: ExporterSpanProcessor) -> ExporterSelection:
-    """Build a processor without publishing it to the provider."""
-    wrapped = SelectedExporter(exp)
-    # A user property can reenter shutdown. Like other exporter callbacks it
-    # may revoke admission, but cannot join work while staging owns control.
-    with exporter_callback():
-        synchronous = isinstance(exp, _LOCAL_EXPORTER_TYPES) or bool(
-            getattr(exp, "synchronous", False)
-        )
-    if synchronous:
-        inner = SimpleSpanProcessor(wrapped)
-    else:
-        inner = BatchSpanProcessor(wrapped, schedule_delay_millis=1000, max_queue_size=8192)
-    return ExporterSelection(inner, wrapped, owner._lock, synchronous=synchronous)
-
-
-def _processor_exporter(proc: SpanProcessor) -> SpanExporter | None:
-    """Compare original exporter identities rather than selection leases."""
-    return proc.exporter.exporter if isinstance(proc, ExporterSelection) else None
-
-
 def _add_exporters(provider: TracerProvider, exporters: list[SpanExporter]) -> None:
-    """Attach scrubbed processors for each exporter."""
-    _configure_exporters(_exporter_owner(provider, initialize=True), exporters)
+    """Attach span processors for each exporter to *provider*.
 
+    Exporters that are known-local (file, console) or that set
+    ``synchronous = True`` use SimpleSpanProcessor (immediate, no queue).
+    All others use BatchSpanProcessor (async background thread).
 
-def _exporter_owner(provider: TracerProvider, *, initialize: bool = False) -> ExporterSpanProcessor:
-    """Install one stable SDK child; only explicit initialization may reopen it."""
-    multi = provider._active_span_processor
-    with multi._lock:
-        owner = next(
-            (proc for proc in multi._span_processors if isinstance(proc, ExporterSpanProcessor)),
-            None,
-        )
-        if owner is None:
-            owner = ExporterSpanProcessor()
-            multi._span_processors += (owner,)
-        elif initialize:
-            with owner._lock:
-                # Explicit initialization can reuse an already shut-down SDK
-                # provider (the global SDK provider itself cannot be reset).
-                # Leave a closed staging owner in place so the transaction's
-                # rejection path can revoke unadopted journal registrations.
-                if owner._closed and not owner._configuring:
-                    replacement = ExporterSpanProcessor()
-                    # A previous shutdown can fail or be interrupted. Moving
-                    # the dispatch owner must not drop still-owned cleanup.
-                    replacement.register(list(owner._pending))
-                    multi._span_processors = tuple(
-                        replacement if proc is owner else proc for proc in multi._span_processors
-                    )
-                    owner = replacement
-        return owner
+    All processors are wrapped with ``SecretScrubSpanProcessor`` to redact
+    API keys, tokens, and other secrets from span attributes before export.
+    """
+    from nooa.tracing._secret_scrubber import SecretScrubSpanProcessor
+
+    for exp in exporters:
+        if isinstance(exp, _LOCAL_EXPORTER_TYPES) or getattr(exp, "synchronous", False):
+            inner = SimpleSpanProcessor(exp)
+        else:
+            inner = BatchSpanProcessor(
+                exp,
+                schedule_delay_millis=1000,
+                max_queue_size=8192,
+            )
+        provider.add_span_processor(SecretScrubSpanProcessor(inner))
 
 
 def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) -> None:
-    """Publish replacements before draining retired processors; retain reused instances."""
-    _configure_exporters(_exporter_owner(provider), exporters)
+    """Replace all exporter processors on *provider*, keeping SessionSpanProcessor.
 
+    Shuts down the old exporter processors (flushing pending spans), then
+    installs new ones for the given *exporters*.
+    """
+    multi = provider._active_span_processor
+    old_processors = list(getattr(multi, "_span_processors", []))
 
-def _configure_exporters(multi: ExporterSpanProcessor, exporters: list[SpanExporter]) -> None:
-    """Stage transactionally; close and register all retirements before publication."""
-    from nooa.tracing._litellm_journal import _INSTALL_LOCK
+    # Partition: keep SessionSpanProcessors, shut down the rest
+    keep: list = []
+    for proc in old_processors:
+        if isinstance(proc, SessionSpanProcessor):
+            keep.append(proc)
+        else:
+            with contextlib.suppress(Exception):
+                proc.shutdown()
 
-    created: list[ExporterSelection] = []
-    retired: list[ExporterSelection] = []
-    retained_ids: set[int] = set()
-    committed = False
-    staging = False
-
-    def discard_staged() -> None:
-        """Revoke unpublished registrations while callback admission is locked."""
-        for processor in created:
-            processor.close()
-        multi.register(created)
-        for exp in exporters:
-            if id(exp) not in retained_ids and isinstance(
-                exp, (JournalFileExporter, JournalExporter)
-            ):
-                exp._deactivate()
-
-    def publish(keep: list[ExporterSelection]) -> None:
-        """Idempotent, nonblocking commit; safe to finish after an interruption."""
-        multi.register(retired)
-        for processor in retired:
-            processor.close()
+    # Replace the processor list (SessionSpanProcessor stays)
+    with getattr(multi, "_lock", contextlib.nullcontext()):
         multi._span_processors = tuple(keep)
 
-    try:
-        with multi._lock:
-            multi._prune()
-            old: list[ExporterSelection] = []
-            for processor in multi._span_processors:
-                assert isinstance(processor, ExporterSelection)
-                old.append(processor)
-            retained_ids = {id(_processor_exporter(proc)) for proc in old}
-            try:
-                multi.ensure_open()
-                if multi._configuring:
-                    raise RuntimeError("Cannot nest exporter configuration during staging")
-                multi._configuring = staging = True
-                keep: list[ExporterSelection] = []
-                selected: set[int] = set()
-                for exp in exporters:
-                    if id(exp) in selected:
-                        continue
-                    selected.add(id(exp))
-                    existing = next(
-                        (proc for proc in old if _processor_exporter(proc) is exp), None
-                    )
-                    if existing is not None:
-                        assert isinstance(existing, ExporterSelection)
-                        old.remove(existing)
-                        keep.append(existing)
-                    else:
-                        if type(exp) not in (
-                            OtlpJsonFileExporter,
-                            JournalFileExporter,
-                            JournalExporter,
-                        ) and any(proc.exporter.exporter is exp for proc in multi._pending):
-                            raise RuntimeError("Exporter is still retiring; use a new instance")
-                        processor = _exporter_processor(exp, multi)
-                        created.append(processor)
-                        keep.append(processor)
-                # Readers take the same short journal admission lock. They
-                # cannot observe activation until the routing commit, nor a
-                # temporary registration rolled back after activation fails.
-                with _INSTALL_LOCK:
-                    try:
-                        multi.ensure_open()
-                        for processor in created:
-                            processor.exporter.activate()
-                        # Custom mode/activation hooks may have shut down the
-                        # provider through its reentrant control lock.
-                        multi.ensure_open()
-                        retired = old
-                        # Irreversible boundary: once revocation starts,
-                        # cancellation must finish the commit, not roll it back.
-                        committed = True
-                        publish(keep)
-                    except BaseException:
-                        if committed:
-                            publish(keep)
-                        else:
-                            discard_staged()
-                        raise
-            except BaseException:
-                # Revoke staged leases before another transaction can adopt
-                # these instances. Only their potentially blocking cleanup is
-                # deferred until after the control lock has been released.
-                if not committed:
-                    with _INSTALL_LOCK:
-                        discard_staged()
-                raise
-            finally:
-                if staging:
-                    multi._configuring = False
-    except BaseException:
-        if not committed:
-            for processor in created:
-                with contextlib.suppress(Exception):
-                    processor.finish_retirement()
-        with multi._lock:
-            multi._prune()
-        raise
-    for processor in retired:
-        with contextlib.suppress(Exception):
-            processor.finish_retirement()
-    with multi._lock:
-        multi._prune()
+    # Add new exporter processors
+    _add_exporters(provider, exporters)
 
 
 def _default_exporters() -> list[SpanExporter] | None:
@@ -811,12 +681,6 @@ def flush_traces(timeout_millis: int = 30000) -> None:
 def shutdown_traces() -> None:
     """Graceful shutdown: flush pending spans + release resources."""
     if _provider:
-        multi = _provider._active_span_processor
-        with multi._lock:
-            for proc in multi._span_processors:
-                if isinstance(proc, ExporterSpanProcessor):
-                    with proc._lock:
-                        proc.close()
         _provider.force_flush()
         _provider.shutdown()
 

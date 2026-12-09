@@ -253,47 +253,14 @@ write. A late operation span can still arrive, so that report remains partial.
 Other threads and separate processes need their own scope. No cross-process
 coordination is introduced.
 
-### Exporter lifecycle contracts
+### Existing exporter behavior
 
-Exporter configuration has three phases: **stage → commit → drain**. Staging
-can roll back without changing the selected routes. Commit revokes old admission
-and publishes the replacement under the same short locks; if interrupted after
-revocation starts, it completes publication before propagating the interruption.
-Drain runs outside those locks, with unfinished cleanup retained by the provider.
-
-| Boundary | Guarantee |
-| --- | --- |
-| Staging | Failed construction/activation cleans up only new processors and unadopted journal registrations. Retained exporters remain selected. Nested configuration from a setup hook is rejected, and an owner closed during setup cannot publish new routes. |
-| Admission | Removed selections reject new spans and journal records at cutover. HTTP sends register completion ownership before releasing journal admission, even before their worker starts. Already admitted work may finish; a stale destination snapshot cannot admit work after revocation. |
-| Publication | Old processors become provider-owned retirements before their routes disappear. File or HTTP I/O never runs under the journal membership lock. Replacement publication does not wait for retired I/O. |
-| Flush | Captures current and retired selections and covered work once. The chosen processor mode determines whether an SDK queue must drain; a file-exporter subclass may still use batching. File and HTTP journal checkpoints exclude later records, and one remaining timeout is shared across the covered waits. |
-| Retirement | Failed/interrupted cleanup remains reachable by later shutdown, including across explicit reinitialization. SDK shutdown return alone is not completion if a tracked export or journal record is still running. |
-| Reentrancy | Exporter callbacks may revoke admission but cannot synchronously join their own or another callback's work. A subsequent **non-reentrant** shutdown is required to drain deferred cleanup and admitted portable-journal appends. |
-
-Public exporter overrides still run through their captured generation/checkpoint.
-An inherited SDK no-op flush is success; explicit `False` remains failure.
-Custom exporter instances, including subclasses with their own lifecycle, cannot
-be reselected while an earlier selection still owns teardown: use a fresh instance
-or wait for retirement. Exact built-in generation-aware types support re-selection.
-
-HTTP journal flush returns `False` if covered sends are still pending at its
-deadline; completion means the local workers exited, **not** successful remote
-delivery. HTTP journal shutdown retains its bounded 30-second wait. Pending work
-remains tracked if that expires. A custom SDK/exporter that ignores its timeout
-cannot be forcibly preempted. Shutdown does not wait for unfinished model calls
-or promise atomic call records, and cutover does not losslessly reroute dispatch
-already in progress. Process termination or repeated interruptions can still
-prevent cleanup; a recovered caller should invoke non-reentrant shutdown again.
-HTTP completion accounting ignores copied parent-process workers after a fork;
-this does not make reusing an inherited active provider, or forking a
-multithreaded application, generally safe.
-
-JSONL and portable-journal writers share process-local locks per stable target,
-including relative, symbolic and configured hard-link aliases. Unrelated files
-do not share an I/O lock; same-file writes remain serialized, and a multi-session
-batch is processed in order. Changing links/renaming active targets, cross-process
-locking, and blocking introduced by custom exporters or the filesystem are not
-coordinated. File-lock entries are reclaimed after use.
+This feature does not change exporter registration, replacement, file locking,
+flush, or shutdown. Ordinary exporter behavior and limitations still apply.
+Use one exporter configuration for a finite capture, and wait for its work to
+finish before reconfiguring or shutting down tracing. Synchronous export can
+block behind I/O in the same exporter, including I/O for another session.
+The scope neither isolates exporter resources nor guarantees remote delivery.
 
 ### Capture completeness
 

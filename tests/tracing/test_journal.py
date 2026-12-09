@@ -55,12 +55,10 @@ def _posts():
     """Return a list that captures every _post_json call's (url, payload) tuple."""
     calls: list[tuple[str, object]] = []
 
-    def fake_post(url, payload, *, session_id="", timeout=15.0, on_success=None, defer_start=False):
-        """Capture a successful send with the deferred-launch transport shape."""
+    def fake_post(url, payload, *, session_id="", timeout=15.0, on_success=None):
         calls.append((url, payload))
         if on_success is not None:
             on_success()
-        return SimpleNamespace(start=lambda: None)
 
     return calls, fake_post
 
@@ -307,13 +305,9 @@ class TestSentBlocksBounding:
         cb = MessageJournalCallback("http://localhost:5001")
         calls: list[tuple[str, object]] = []
 
-        def failing_post(
-            url, payload, *, session_id="", timeout=15.0, on_success=None, defer_start=False
-        ):
-            """Finish without acknowledging delivery so dedup permits retry."""
+        def failing_post(url, payload, *, session_id="", timeout=15.0, on_success=None):
             calls.append((url, payload))
             # Simulate POST failure: do NOT call on_success
-            return SimpleNamespace(start=lambda: None)
 
         payload = JournalPayload(skeleton=[], blocks={"h1": "block1"})
         with patch(

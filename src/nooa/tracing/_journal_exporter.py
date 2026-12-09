@@ -26,13 +26,10 @@ Usage::
 from __future__ import annotations
 
 from collections.abc import Sequence
-from time import monotonic
 from typing import TYPE_CHECKING
 
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
-
-from nooa.tracing._exporter_context import leased_checkpoint, leased_generation
 
 if TYPE_CHECKING:
     from nooa.tracing._litellm_journal import MessageJournalCallback
@@ -56,9 +53,7 @@ class JournalExporter(SpanExporter):
             endpoint=f"{self._base_url}/v1/traces",
             strip_llm_messages=True,
         )
-        self._generation = 0
         self._callback = self._install()
-        self._callback_registered = True
 
     def _install(self) -> MessageJournalCallback:
         """Register this exporter's base URL on the shared journal callback.
@@ -75,46 +70,31 @@ class JournalExporter(SpanExporter):
         ``_Destination`` refcount only helps when the *same* callback
         is shared).
         """
-        from nooa.tracing._litellm_journal import _INSTALL_LOCK
-
-        with _INSTALL_LOCK:
-            return self._register_callback()
-
-    def _register_callback(self) -> MessageJournalCallback:
-        """Register under the installation lock, without waiting for HTTP I/O."""
         import litellm
 
-        from nooa.tracing._litellm_journal import MessageJournalCallback
-
-        for cb in litellm.callbacks:
-            # File callbacks reuse normalization but are a separate sink.
-            if isinstance(cb, MessageJournalCallback) and type(cb) is MessageJournalCallback:
-                cb.add_destination(self._base_url)
-                return cb
-        cb = MessageJournalCallback(self._base_url)
-        litellm.callbacks.append(cb)
-        return cb
-
-    def _activate(self) -> None:
-        """Give a reselected exporter a new callback-registration generation."""
-        from nooa.tracing._litellm_journal import _INSTALL_LOCK
+        from nooa.tracing._litellm_journal import (
+            _INSTALL_LOCK,
+            MessageJournalCallback,
+        )
 
         with _INSTALL_LOCK:
-            if not self._callback_registered:
-                self._callback = self._register_callback()
-                self._callback_registered = True
-                self._generation += 1
+            for cb in litellm.callbacks:
+                # FileMessageJournalCallback subclasses MessageJournalCallback
+                # to reuse normalization, but is a different sink.  Match the
+                # exact class so exporter construction order cannot mix them.
+                if isinstance(cb, MessageJournalCallback) and type(cb) is MessageJournalCallback:
+                    cb.add_destination(self._base_url)
+                    return cb
+
+            cb = MessageJournalCallback(self._base_url)
+            litellm.callbacks.append(cb)
+            return cb
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         """Export spans with LLM message attributes stripped."""
         return self._span_exporter.export(spans)
 
     def shutdown(self) -> None:
-        """Revoke new journal sends, then join already dispatched HTTP work."""
-        generation = leased_generation(self)
-        self._shutdown_generation(self._generation if generation is None else generation)
-
-    def _deactivate(self, generation: int | None = None) -> int:
         """Drop this exporter's base URL from the shared callback.
 
         If we held the last destination, also drop the callback from
@@ -129,27 +109,7 @@ class JournalExporter(SpanExporter):
         """
         import litellm
 
-        from nooa.tracing._litellm_journal import _INSTALL_LOCK, pending_checkpoint
-
-        with _INSTALL_LOCK:
-            if not self._callback_registered or (
-                generation is not None and generation != self._generation
-            ):
-                return pending_checkpoint()
-            self._callback_registered = False
-            self._callback.remove_destination(self._base_url)
-            if not self._callback.has_destinations():
-                litellm.callbacks = [c for c in litellm.callbacks if c is not self._callback]
-            return pending_checkpoint()
-
-    def _shutdown_generation(self, generation: int) -> None:
-        """A retired batch processor must not revoke a newer re-selection."""
-        from nooa.tracing._litellm_journal import flush_pending
-
-        checkpoint = self._deactivate(generation)
-        captured = leased_checkpoint(self)
-        if captured is not None:
-            checkpoint = captured
+        from nooa.tracing._litellm_journal import _INSTALL_LOCK, flush_pending
 
         # Join the journal callback's daemon-thread POSTs before tearing
         # down. OTel's built-in atexit hook calls ``TracerProvider.shutdown``
@@ -157,26 +117,26 @@ class JournalExporter(SpanExporter):
         # join, short-lived processes exit with in-flight journal POSTs
         # killed mid-request, so the viewer receives spans with no message
         # content (issue #168).
-        flush_pending(timeout=30.0, checkpoint=checkpoint, base_url=self._base_url)
+        flush_pending(timeout=30.0)
 
-        if generation == self._generation:
-            self._span_exporter.shutdown()
+        with _INSTALL_LOCK:
+            self._callback.remove_destination(self._base_url)
+            if not self._callback.has_destinations():
+                litellm.callbacks = [c for c in litellm.callbacks if c is not self._callback]
+
+        self._span_exporter.shutdown()
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
-        """Share one deadline across admitted journal sends and span flushing."""
-        from nooa.tracing._litellm_journal import flush_pending, pending_checkpoint
+        # Flush both halves of the wire:
+        #   1. OTel span batch exporter (HTTP POST /v1/traces)
+        #   2. Journal callback's fire-and-forget POSTs (/v1/journal/*)
+        # Without (2) the eval pipeline's process-exit race truncates
+        # in-flight POSTs at the receiver -- the call record never lands
+        # and the viewer download can't reconstruct messages for that span.
+        from nooa.tracing._litellm_journal import flush_pending
 
-        deadline = monotonic() + timeout_millis / 1000
-        checkpoint = leased_checkpoint(self)
-        if checkpoint is None:
-            checkpoint = pending_checkpoint()
-        if not flush_pending(
-            timeout=max(0.0, deadline - monotonic()),
-            checkpoint=checkpoint,
-            base_url=self._base_url,
-        ):
-            return False
-        return self._span_exporter.force_flush(max(0, int((deadline - monotonic()) * 1000)))
+        flush_pending(timeout=timeout_millis / 1000.0)
+        return self._span_exporter.force_flush(timeout_millis)
 
     def describe(self) -> str:
         return f"journal:{self._base_url}"
