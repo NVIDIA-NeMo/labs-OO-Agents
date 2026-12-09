@@ -6,6 +6,41 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Gym: the NOOA side of a thin NeMo Gym integration. `python -m
+  nooa_bench.gym_worker in.json out.json` runs one Gym episode with any NOOA
+  agent inside the task sandbox and writes the episode summary; a Gym agent
+  server only starts it and reads the result.
+  - Agents: `nooa_bench.gym:ShellAgent` (one shell tool and a tool-call loop),
+    `nooa_bench.gym:BenchAgentHarness` (BenchAgent; the result's `value` is the
+    exact output a task asked for) and `nooa_atom.gym:AtomHarness` (Atom under
+    its benchmark policy).
+  - Breaking: the environment's tools are named neutrally. The skill that
+    `nooa_bench.gym.bind_gym_tools` puts on an agent is now `agent.task_tools`
+    (class `TaskTools`), not `agent.gym` (class `GymTools`). A prompt or agent
+    code that calls `self.gym.<tool>` must call `self.task_tools.<tool>`; pass
+    `attr="gym"` to keep the old attribute.
+  - The environment's tools reach the agent as a skill (`self.task_tools`) and,
+    for a tool-calling loop, as function tools. `AtomHarness` takes
+    `task_tools_presentation` (`prefix`, `index`, `skill` or `deferred`) to
+    choose how the model learns about them.
+  - MCP servers that Gym grants a rollout (payload `mcp_servers`) are connected
+    by name: `agent.<server>`, and `mcp__<server>__<tool>` for a tool-calling
+    loop. A server name that is not a usable attribute name, or that collides,
+    is refused.
+  - The policy's request settings (payload `sampling`: `temperature`, `top_p`,
+    `max_output_tokens`, `reasoning`) are sent on every model call, summary
+    calls included; an unknown field is refused. Summary (compaction) calls do
+    not spend `max_policy_calls`.
+  - A task's images (payload `task_media`) are passed to the agent's entry
+    point as `attachments` and shown to the model with the task: Atom takes
+    them as one session message with the task text, BenchAgent as its
+    `supplied_context` argument, `ShellAgent` in its first message. An agent
+    whose entry point has no `attachments` parameter is refused for a task
+    with images.
+  - Atom's skill search (`self.skills.search`) also matches a skill's
+    description.
+  - A worker stopped at its time budget writes the episode it has so far with
+    stop reason `timeout_exceeded`, so Gym can grade the sandbox state.
 - `nooa-acp`: a Python card's `Out[n]` value is bounded as a whole, as in
   `nooa-atom`, so a large list or dict no longer produces a multi-megabyte
   tool-call update (#685).
