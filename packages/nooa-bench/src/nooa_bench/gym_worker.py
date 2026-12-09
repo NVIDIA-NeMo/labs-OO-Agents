@@ -278,6 +278,7 @@ async def run_payload(
     run_command: Callable[[str], Awaitable[str]] | None = None,
     handle_sigterm: bool = True,
     exports: bool = False,
+    allow_local_shell: bool = False,
 ) -> GymEpisode:
     """Run one episode from a payload, write the result to ``output_path``, and return it.
 
@@ -290,10 +291,12 @@ async def run_payload(
     episode and nothing else. ``main`` passes it. Any other caller's episode skips them and
     says so in the episode's ``runtime``.
 
-    An in-process caller must know where the agent's shell runs. ``run_command`` reaches only an
-    agent whose constructor names it (``ShellAgent``). An agent with a shell of its own (Atom,
-    ``BenchAgentHarness``) runs commands in this process, with this process's files and
-    environment, not in the task sandbox. Run such an agent through ``main`` in the sandbox.
+    ``run_command`` reaches only an agent whose constructor names it (``ShellAgent``). An agent
+    with a shell of its own (Atom, ``BenchAgentHarness``) would run commands in this process,
+    with this process's files and environment, and never use the caller's shell. A caller that
+    supplies ``run_command`` for such an agent is therefore refused, unless it passes
+    ``allow_local_shell=True`` to say that this process is itself the place the task may act
+    in (for example a server that runs inside the task sandbox, or a test).
     """
     trace_env = ",".join(sorted(name for name in os.environ if name.startswith(("OTLP_", "OTEL_"))))
     agent_cls = _import(payload["agent"])
@@ -310,6 +313,17 @@ async def run_payload(
     else:
         artifacts = {}
 
+    if (
+        run_command is not None
+        and not allow_local_shell
+        and "run_command" not in inspect.signature(agent_cls).parameters
+    ):
+        raise ValueError(
+            f"{payload['agent']} does not take run_command: it runs shell commands with a shell "
+            "of its own, in this process, not through the caller's shell into the task sandbox. "
+            "Run it with the worker inside the sandbox, or pass allow_local_shell=True if this "
+            "process is where the task may act"
+        )
     if run_command is None:
 
         async def run_command(command: str) -> str:

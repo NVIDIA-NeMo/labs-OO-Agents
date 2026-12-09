@@ -1729,6 +1729,38 @@ async def test_bench_agent_gets_granted_mcp_servers_on_the_agent_that_runs_the_c
         await harness.agent.aclose()
 
 
+async def test_a_callers_shell_is_not_silently_dropped_for_an_agent_with_its_own_shell(tmp_path):
+    """BenchAgent runs commands with its own local shell. A caller that hands over a shell into
+    the task sandbox would have it ignored, and the model's commands would run in the caller's
+    process: refused, unless the caller says its process is where the task may act."""
+    from nooa_bench import gym_worker
+
+    async def run_command(command: str) -> str:
+        return "[exit 0]"
+
+    payload = {
+        "task": "x",
+        "agent": "nooa_bench.gym:BenchAgentHarness",
+        "model_url": "http://127.0.0.1:1/v1",
+        "workdir": str(tmp_path),
+    }
+    with pytest.raises(ValueError, match="does not take run_command"):
+        await gym_worker.run_payload(
+            payload, tmp_path / "result.json", run_command=run_command, handle_sigterm=False
+        )
+    assert not (tmp_path / "result.json").exists()
+    # With the caller's word for it, the agent is built and the episode runs (and here fails at
+    # its first model call, which is refused: nothing listens on that port).
+    episode = await gym_worker.run_payload(
+        payload,
+        tmp_path / "result.json",
+        run_command=run_command,
+        handle_sigterm=False,
+        allow_local_shell=True,
+    )
+    assert episode.stop_reason != "completed" and (tmp_path / "result.json").exists()
+
+
 async def test_an_in_process_episode_does_not_turn_on_process_wide_exports(tmp_path, monkeypatch):
     """A server that runs episodes in its own process must not have one episode's ATIF or trace
     settings stay on for the next: those are process-wide in NOOA."""
