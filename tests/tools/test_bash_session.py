@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for persistent bash session."""
 
+import asyncio
+
 import pytest
 
 from nooa.tools._bash_session import BashSession
@@ -208,3 +210,40 @@ def test_process_start_time_ignores_non_utf8_comm(monkeypatch):
     record = b"123 (\xff\xfename) " + fields.encode()
     monkeypatch.setattr(_bash_session.Path, "read_bytes", lambda self: record)
     assert _bash_session._process_start_time(123) == "22"
+
+
+async def test_death_diagnostics_leave_out_the_command_text(session, caplog):
+    """A command may carry credentials; the [BASH_DEATH] log and telemetry must not quote it."""
+    with caplog.at_level("ERROR", logger="nooa.tools._bash_session"):
+        await session.run("export API_TOKEN=s3cr3t-value; kill -9 $$", timeout=5)
+    assert "[BASH_DEATH]" in caplog.text
+    assert "s3cr3t-value" not in caplog.text
+
+
+async def test_a_background_job_writing_nonstop_does_not_stall_commands(session):
+    """The drain after a command's sentinel ends in bounded time while a job keeps writing."""
+    writer = "(while :; do echo x; echo y >&2; sleep 0.01; done) &"
+    try:
+        out, _, code = await asyncio.wait_for(session.run(f"{writer} echo started"), timeout=10)
+        assert code == 0 and "started" in out
+        out, _, code = await asyncio.wait_for(session.run("echo next"), timeout=10)
+        assert code == 0 and "next" in out
+
+        async def stream() -> list[tuple[str, str]]:
+            return [item async for item in session.run_stream("echo streamed")]
+
+        items = await asyncio.wait_for(stream(), timeout=10)
+        assert any("streamed" in chunk for name, chunk in items if name == "stdout")
+        assert items[-1] == ("__done__", "0,0")
+    finally:
+        await asyncio.wait_for(session.run("kill %1"), timeout=10)
+
+
+async def test_a_timed_out_command_keeps_the_cwd_it_reported(session, tmp_path):
+    """The record is cut after its cwd line: the cwd is kept, as for a finished command."""
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    await session.run("pwd() { builtin pwd; sleep 1; }")  # holds the record after its cwd
+    _, _, code = await session.run(f"cd {sub}", timeout=0.3)
+    assert code == 124
+    assert session.cwd == sub.resolve()

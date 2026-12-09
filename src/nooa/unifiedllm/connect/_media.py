@@ -171,6 +171,8 @@ def exception_reason(record, kind, exc):
     elif record.get("request_accepted") is True:
         cause = {
             "length": "Reply reached the token limit",
+            # A filtered reply is not parsed, so it reaches this path.
+            "content_filter": "Reply was content-filtered",
             "error": "Reply ended with an error",
             "tool_calls": "Reply was not a completed final answer",
         }.get(record.get("finish_reason"), "Could not read the answer")

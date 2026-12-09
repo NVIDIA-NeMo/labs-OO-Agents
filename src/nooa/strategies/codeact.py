@@ -50,6 +50,7 @@ from nooa.errors import (
     GenerationError,
     IterationLimitExceeded,
     LoopDetectedError,
+    ProviderRefusalError,
     RetryLimitExceeded,
 )
 from nooa.events import (
@@ -134,6 +135,13 @@ OUTPUT_TOKENS_EXHAUSTED_MESSAGE = (
     "Increase `max_tokens` (16384 or more is often needed for reasoning models)."
 )
 """The ``GenerationError`` message when a response stops at its output-token limit."""
+
+PROVIDER_REFUSAL_MESSAGE = (
+    "The model provider refused this request (finish reason {reason!r}). "
+    "Sending the same conversation again will be refused again: change the history "
+    "(for example, undo the last collapse or remove the newest events) before continuing."
+)
+"""The ``ProviderRefusalError`` message when the provider refuses or filters the context."""
 
 MAX_LENGTH_RECOVERIES = 2
 """Cut-off replies per call that get a recovery nudge before the call fails."""
@@ -414,6 +422,7 @@ def _response_debug_details(response: LLMResponse) -> str:
     """Summarize an incomplete provider response for internal diagnostics."""
     parts = [
         f"finish_reason={response.finish_reason!r}",
+        f"provider_finish_reason={response.provider_finish_reason!r}",
         f"content={response.content!r}",
         f"tool_calls={response.tool_calls!r}",
     ]
@@ -1295,6 +1304,11 @@ Standard Python builtins and agent instance (`self`) are available."""
                         DebugTrace(content=f"Failed response: {_response_debug_details(response)}")
                     )
                     turn_state.is_final = True
+                    if response.refused:
+                        raise ProviderRefusalError(
+                            PROVIDER_REFUSAL_MESSAGE.format(reason=response.provider_finish_reason),
+                            provider_finish_reason=response.provider_finish_reason,
+                        )
                     raise GenerationError("The model returned an incomplete response.")
 
                 # A plain-text reply that finishes cut-off text is marked, so the
