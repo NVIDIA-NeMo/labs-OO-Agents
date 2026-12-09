@@ -461,8 +461,6 @@ class Agent(metaclass=AgentMeta):
         # Merge instance-level config if present
         return merge_config(config, instance_truncation)
 
-        return config
-
     @no_trace
     @hidden
     def _resolve_configs(
