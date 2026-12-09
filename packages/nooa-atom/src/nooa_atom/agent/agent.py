@@ -29,8 +29,10 @@ from nooa import Context, hidden, strategy
 from nooa.agentdoc import doc, spec
 from nooa.errors import hints as _hints
 from nooa.interactive import Done, NeedInput, Waiting
+from nooa.runtime.context_vars import capture_overflow
 from nooa.runtime.execution_namespace import ExecutionNamespace
 from nooa.strategies import CodeActV2, PredictStrategy  # noqa: F401
+from nooa_atom.agent.prefill import NotificationPrefill as _NotificationPrefill
 from nooa_atom.agent.work_manager import Job, JobEvent, Throttle, WorkManager
 from nooa_atom.agent.work_shell import CommandResult, Shell
 from nooa_atom.agent.work_subagent import Question, Subagent, note_running_job
@@ -40,6 +42,7 @@ from nooa_atom.tools.repo_tools import RepoTools
 from nooa_atom.tools.todo_list import Todo, TodoList  # noqa: F401
 
 with hidden:
+    import contextvars
     import inspect
     import re
     import sys
@@ -59,9 +62,13 @@ with hidden:
     from nooa.tools import TodoManager
     from nooa.tools.shell_tools import FileWrite, Match
     from nooa_atom.agent import work_shell
-    from nooa_atom.agent.base import AtomAgentBase, session_title_request  # noqa: F401
+    from nooa_atom.agent.base import _ATOM_VIEW, AtomAgentBase, session_title_request  # noqa: F401
     from nooa_atom.agent.conditions import PERSON_NAMES, require_result
-    from nooa_atom.agent.done_reflection import DoneReflectionPlan, reflect_accepted_done
+    from nooa_atom.agent.done_reflection import (
+        CurrentCallPredictView,
+        DoneReflectionPlan,
+        reflect_accepted_done,
+    )
     from nooa_atom.agent.metrics import atom_metrics
     from nooa_atom.agent.reflection_gate import _ReflectionGate
     from nooa_atom.agent.roles import TurnPolicy
@@ -170,7 +177,9 @@ def _mcp_tool_hint(agent: Any, error: BaseException, formatted: str) -> str | No
     name = _error_name(error, formatted, NameError) or _error_name(
         error, formatted, AttributeError, agent
     )
-    server = skills.mcp_tool_server(name) if name else None
+    if not name:
+        return None
+    server = skills.mcp_tool_server(name)
     if server is None:
         return None
     atom_metrics().mcp_tool_name_hint(f"{server}.{name}")
@@ -208,7 +217,7 @@ def _module_not_found_hint(agent: Any, error: BaseException, formatted: str) -> 
     )
 
 
-# After the core cut notice of a cell print kept only in memory (capture config).
+# After the cut line of a cell print no file keeps (capture config; Atom keeps a file by default).
 _CUT_PRINT_HINT = "Write large output to a file and read it with self.files.read(path)."
 
 
@@ -245,7 +254,28 @@ class AtomCodeAct(CodeActV2):
     """
 
     async def execute(self, runtime: Any, call: Any) -> Any:
-        result = await super().execute(runtime, call)
+        # The generation's cell context: the default cwd, the Shell owner and the
+        # cell-output folder. Set for this generation only and reset after it, so
+        # a nested generation (a child agent awaited inside a cell) cannot leave
+        # its own context installed for the parent's later cells.
+        tokens: list[tuple[contextvars.ContextVar[Any], contextvars.Token[Any]]] = []
+        cwd = getattr(runtime.agent, "cwd", None)
+        if cwd is not None:
+            tokens.append((work_shell.default_cwd, work_shell.default_cwd.set(str(cwd))))
+        owner = getattr(runtime.agent, "_shells", None)
+        if owner is not None:  # the session closes the Shells its cells start
+            tokens.append((work_shell.shell_owner, work_shell.shell_owner.set(owner)))
+            # Cell output goes to the session's folder: kept until it closes.
+            # Whether a cell writes a file at all is the agent's
+            # ``TruncationConfig.overflow_files``, read by the capture itself.
+            folder = owner.overflow_dir()
+            if folder is not None:
+                tokens.append((capture_overflow, capture_overflow.set(folder)))
+        try:
+            result = await super().execute(runtime, call)
+        finally:
+            for var, token in reversed(tokens):
+                var.reset(token)
         if (
             call.method_name == "handle"
             and runtime.agent._done_reflection
@@ -348,15 +378,6 @@ class AtomCodeAct(CodeActV2):
         tool = super()._build_execute_python_tool()
         tool.description = tool.description.replace(_LEGACY_TOOL_HINT, _TOOL_HINT)
         return tool
-
-    def _build_builtins(self, runtime: Any, call: Any) -> dict[str, Any]:
-        cwd = getattr(runtime.agent, "cwd", None)
-        if cwd is not None:
-            work_shell.default_cwd.set(str(cwd))
-        owner = getattr(runtime.agent, "_shells", None)
-        if owner is not None:  # the session closes the Shells its cells start
-            work_shell.shell_owner.set(owner)
-        return super()._build_builtins(runtime, call)
 
 
 # ---- turn conditions ---------------------------------------------------------
@@ -537,7 +558,7 @@ def _work_label(work: Any, kind: str) -> dict[str, str]:
     frame = getattr(work, "cr_frame", None)
     owner = frame.f_locals.get("self") if frame is not None else None
     code = getattr(work, "cr_code", None)
-    if code is not None and code.co_name == "run":
+    if frame is not None and code is not None and code.co_name == "run":
         if isinstance(owner, Shell):
             return {"what": "shell command"}
         if isinstance(owner, Subagent):
@@ -594,11 +615,6 @@ req = rev.send(todo)
 await rev.message("also check the docs")  # note, even mid-turn
 """
 
-_CONTEXT: Annotated[dict[str, Any], hidden] = {
-    "state": None,
-    "execution_context": None,
-    "self": Context(expr="doc(type(self), concise=True)", prefix=True),
-}
 _NOTIFICATION: Annotated[Any, hidden] = spec(max_string=50_000, max_length=100, max_depth=10)
 # An invalid return_result value is a cell error the model retries on; the
 # turn fails only when retries beyond this many are needed in one turn (other
@@ -610,9 +626,13 @@ _REMOVED: Annotated[str, hidden] = (
 )
 
 
-class AtomAgent(
+# The ignores: @hidden on InteractiveAgent types the base as Any to pyright,
+# which then rejects the Agent class keywords.
+class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
     AtomAgentBase,
-    truncation=TruncationConfig(capture=CaptureConfig(unrecoverable_hint=_CUT_PRINT_HINT)),
+    truncation=TruncationConfig(  # pyright: ignore[reportCallIssue]
+        capture=CaptureConfig(file_backed=True, unrecoverable_hint=_CUT_PRINT_HINT)
+    ),
 ):
     """You are a careful agent working in one local repository.
 
@@ -739,13 +759,13 @@ class AtomAgent(
             capture_factory=lambda: CaptureScope(self.runtime.truncation_config),
             on_wait_cancelled=note_running_job,
         )
-        self._shells = work_shell.ShellOwner()
-        self.files = Files(self.shell)
+        # ``TruncationConfig.overflow_files`` off: no Shell, job or cell writes a file.
+        # The owner reads it at each capture (``effective(TruncationConfig, self)``),
+        # so a method-level ``@strategy(truncation=...)`` override applies too.
+        self._shells = work_shell.ShellOwner(agent=self)
+        self.files = Files(self._workspace_shell)
         # Atom's own to-do list: membership on the list, content on each item.
         self._install_todo_list()
-        # Commands run as Shell work; the legacy shell skill stays loaded for
-        # self.files and self.repo but is not offered (``/skills`` can still).
-        self.skills.registry.deactivate(["nemo.shell"])
         self._install_context()
 
     @hidden
@@ -771,8 +791,8 @@ class AtomAgent(
         if isinstance(current, TodoList):
             return
         # An earlier session's TodoManager keeps its items, ids, notes and active item.
-        self.todo = TodoList(manager=current) if isinstance(current, TodoManager) else TodoList()
-        self.skills.register("nemo.todo", self.todo)
+        todo = TodoList(manager=current) if isinstance(current, TodoManager) else TodoList()
+        self.skills.register("nemo.todo", todo)
 
     @hidden
     @no_trace
@@ -1045,6 +1065,7 @@ class AtomAgent(
             max_context_tokens=32768,
             event_format=FormatConfig(max_string=40000, max_length=200, max_depth=8),
         ),
+        context_view=CurrentCallPredictView(),
     )
     async def _reflect_done_plan(self, request: dict[str, Any]) -> DoneReflectionPlan:
         """Internal bounded reflection after an already-delivered accepted Done.
@@ -1075,12 +1096,13 @@ class AtomAgent(
     @strategy(
         AtomCodeAct(
             config=CodeActConfig(
+                prefill=_NotificationPrefill(),
                 cell_timeout=1800.0,
                 max_result_retries=_MAX_RESULT_RETRIES,
                 postconditions=[require_role],
             )
         ),
-        context=_CONTEXT,
+        context_view=_ATOM_VIEW,
     )
     async def handle(
         self, notification: Annotated[dict[str, list[Any]], _NOTIFICATION]
@@ -1104,7 +1126,7 @@ class AtomAgent(
 
 
 # "producers" is also core's nemo.producers entry-point skill, which doc() would list.
-for _name in ("shell", "delegates", "producers", "system_messages", "cwd"):
+for _name in ("delegates", "producers", "system_messages", "cwd"):
     spec(AtomAgent, _name, hidden=True)
 # The fix hint of a blocked subprocess/os.system/network import or call.
 _hints.register_hint(
@@ -1137,4 +1159,4 @@ for _method in (
     spec(_method, hidden=True)
 spec(Shell, "current_dir", hidden=True)  # the status block shows a session's directory
 spec(Question, "id", hidden=True)
-del _name, _cls, _members, _member, _method
+del _name, _cls, _members, _member, _method  # pyright: ignore[reportPossiblyUnboundVariable]

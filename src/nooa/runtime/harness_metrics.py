@@ -245,6 +245,8 @@ class HarnessMetrics(BaseModel):
     tool_call_skipped_count: int = 0
     text_only_tool_markup_count: int = 0
     empty_response_count: int = 0
+    length_continuation_count: int = 0
+    length_continuation_models: list[str] = Field(default_factory=list)
     gpt4o_double_quote_fix_count: int = 0
     gpt4o_double_quote_fix_previews: list[str] = Field(default_factory=list)
     variable_refs_resolved: list[str] = Field(default_factory=list)
@@ -287,6 +289,7 @@ class HarnessMetrics(BaseModel):
     llm_queue_admissions: int = 0
     llm_queue_queued: int = 0
     llm_queue_call_cap_rejections: int = 0
+    llm_queue_full_rejections: int = 0
     llm_queue_timeouts: int = 0
     llm_queue_cancellations: int = 0
     llm_queue_unavailable_errors: int = 0
@@ -423,6 +426,10 @@ class HarnessMetrics(BaseModel):
     def empty_response(self) -> None:
         self.empty_response_count += 1
 
+    def length_continuation(self, model_name: str = "") -> None:
+        self.length_continuation_count += 1
+        self._append(self.length_continuation_models, model_name or "unknown")
+
     def gpt4o_double_quote_fix(self, original_preview: str = "") -> None:
         self.gpt4o_double_quote_fix_count += 1
         if original_preview:
@@ -513,6 +520,7 @@ class HarnessMetrics(BaseModel):
 
     # LLM admission (dispatched from unifiedllm callback)
     def record_llm_queue(self, detail: Any) -> None:
+        """Accumulate admission outcomes, keeping rejected attempts out of admissions."""
         if not isinstance(detail, dict):
             return
         outcome = detail.get("outcome")
@@ -520,6 +528,8 @@ class HarnessMetrics(BaseModel):
             self.llm_queue_admissions += 1
         elif outcome == "call_cap":
             self.llm_queue_call_cap_rejections += 1
+        elif outcome == "queue_full":
+            self.llm_queue_full_rejections += 1
         elif outcome == "timeout":
             self.llm_queue_timeouts += 1
         elif outcome == "cancelled":
@@ -848,6 +858,19 @@ _SPAN_SCHEMA: tuple[SchemaEntry, ...] = (
         lambda m: m.empty_response_count,
     ),
     SchemaEntry(
+        "harness.length_continuation.count",
+        "Length continuations",
+        "Response Format Fixups",
+        lambda m: m.length_continuation_count,
+    ),
+    SchemaEntry(
+        "harness.length_continuation.models",
+        "Length continuation models",
+        "Response Format Fixups",
+        lambda m: m.length_continuation_models,
+        True,
+    ),
+    SchemaEntry(
         "harness.gpt4o_double_quote_fix.count",
         "GPT-4o double-quote fixes",
         "Response Format Fixups",
@@ -1098,6 +1121,12 @@ _SPAN_SCHEMA: tuple[SchemaEntry, ...] = (
         "Admission call-cap rejections",
         "LLM Admission",
         lambda m: m.llm_queue_call_cap_rejections,
+    ),
+    SchemaEntry(
+        "harness.llm_queue.full_rejections",
+        "Admission queue-full rejections",
+        "LLM Admission",
+        lambda m: m.llm_queue_full_rejections,
     ),
     SchemaEntry(
         "harness.llm_queue.timeouts",

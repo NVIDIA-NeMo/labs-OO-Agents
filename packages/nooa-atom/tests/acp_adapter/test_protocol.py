@@ -114,6 +114,33 @@ def test_protocol_subprocess_imports_this_checkout(tmp_path):
     ]
 
 
+async def test_an_image_block_sent_over_stdio_reaches_the_turn_as_a_picture(tmp_path):
+    import base64
+
+    from acp.schema import ImageContentBlock
+
+    png = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+        "0000000d49444154789c6360f8cfc0f01f00050001ff8d4d9d0000000049454e44ae426082"
+    )
+    block = ImageContentBlock(
+        type="image", data=base64.b64encode(png).decode(), mimeType="image/png"
+    )
+    client = _RecordingClient()
+    async with _spawn(client, "--sees-picture", cwd=tmp_path) as (connection, _process):
+        initialized = await connection.initialize(PROTOCOL_VERSION)
+        assert initialized.agent_capabilities.prompt_capabilities.image is True
+        session = await connection.new_session(str(tmp_path))
+        response = await asyncio.wait_for(
+            connection.prompt(session.session_id, [text_block("What is this?"), block]),
+            timeout=_HANG_TIMEOUT,
+        )
+    assert response.stop_reason == "end_turn"
+    # The agent's own cell read the message: one tuple of the text and the picture.
+    [said] = client.texts()
+    assert said.startswith("got tuple ['str', 'Image'] 'What is this?' image/png ")
+
+
 async def test_a_session_runs_a_turn_over_stdio(tmp_path):
     client = _RecordingClient()
     incoming: list[dict] = []
@@ -156,6 +183,18 @@ async def test_a_session_runs_a_turn_over_stdio(tmp_path):
     assert completed.title == started.title
     assert completed.title.startswith("python: ")
     assert "NOOA ACP smoke test passed.\n\n" in client.texts()
+
+
+async def test_without_relay_configured_the_server_never_imports_its_relay_module(tmp_path):
+    client = _RecordingClient()
+    async with _spawn(client, "--relay-probe", cwd=tmp_path) as (connection, _process):
+        await connection.initialize(PROTOCOL_VERSION)
+        session = await connection.new_session(str(tmp_path))
+        await asyncio.wait_for(
+            connection.prompt(session.session_id, [text_block("probe")]), _HANG_TIMEOUT
+        )
+
+    assert "relay imported: False\n\n" in client.texts()
 
 
 async def test_cancellation_finishes_open_tools_and_says_so(tmp_path):

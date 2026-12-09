@@ -118,6 +118,21 @@ def add_session_affinity_header(api_params: dict[str, Any]) -> None:
     api_params["extra_headers"] = merged
 
 
+def drop_chat_prompt_cache_key(api_params: dict[str, Any]) -> None:
+    """Leave ``prompt_cache_key`` out of a Chat Completions request.
+
+    NOOA sets the key on every call. LiteLLM 1.97 never sent it on Chat
+    Completions. LiteLLM 1.100 sends it to OpenAI-compatible endpoints and
+    raises ``UnsupportedParamsError`` for other providers (Anthropic, Bedrock,
+    Gemini) unless ``drop_params`` is set. Omit it so the request stays as it
+    was; the session-affinity header is derived from it beforehand. An
+    explicit ``allowed_openai_params`` entry keeps it.
+    """
+    if "prompt_cache_key" in (api_params.get("allowed_openai_params") or ()):
+        return
+    api_params.pop("prompt_cache_key", None)
+
+
 def enable_openai_explicit_cache(api_params: dict[str, Any]) -> None:
     extra = api_params.get("extra_body")
     if extra is not None and not isinstance(extra, Mapping):
@@ -183,39 +198,35 @@ def apply_cache_policy(
     responses: bool,
     instructions: str | None = None,
 ) -> tuple[list[dict[str, Any]], str | None, bool]:
-    """Consume one boundary; direct callers default to their leading instructions."""
+    """Consume one boundary and map it to provider-specific cache metadata."""
+    from nooa.context_blocks.exceptions import UnsupportedContextLayout
+
     clean = []
     boundary = None
     for message in messages:
         if isinstance(message, CacheBoundary):
             if boundary is not None:
-                raise ValueError("Rendered history contains more than one cache boundary")
+                raise UnsupportedContextLayout(
+                    "Rendered history contains more than one cache boundary"
+                )
             boundary = len(clean)
             continue
         reject_boundary_dict(message)
         clean.append(message)
-    if mapping is None:
+    if mapping == "anthropic" and responses:
+        raise ValueError("The Anthropic cache mapping requires CompletionClient")
+    if mapping == "openai" and not responses:
+        raise ValueError("The OpenAI explicit cache mapping requires ResponsesClient")
+    if mapping is None or boundary is None:
         return clean, instructions, False
     automatic = mapping == "auto"
-    if automatic and boundary is None:
-        return clean, instructions, False
-    if boundary is None:
-        boundary = 0
-        for message in clean:
-            if message.get("role") not in {"system", "developer"}:
-                break
-            boundary += 1
     if mapping == "anthropic":
-        if responses:
-            raise ValueError("The Anthropic cache mapping requires CompletionClient")
         for i in range(boundary - 1, -1, -1):
             marked = _mark_anthropic(clean[i])
             if marked is not None:
                 clean[i] = marked
                 break
         return clean, instructions, False
-    if not responses:
-        raise ValueError("The OpenAI explicit cache mapping requires ResponsesClient")
     marked = _mark_responses_cache_breakpoint(clean, boundary)
     if not marked and instructions:
         content, marked = _mark_responses_content(instructions)

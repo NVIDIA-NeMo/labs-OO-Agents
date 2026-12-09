@@ -42,15 +42,16 @@ from nooa_atom.session.items import (
     TranscriptEntry,
     Usage,
 )
+from nooa_atom.session.media_items import media_marker
 
 logger = logging.getLogger(__name__)
 
-_START_EVENT_TYPES = frozenset(("SessionStarted", "TUISessionStart"))
-_TITLE_EVENT_TYPES = frozenset(("SessionTitleUpdated", "TUISessionRename"))
+_START_EVENT_TYPES = frozenset(("SessionStarted",))
+_TITLE_EVENT_TYPES = frozenset(("SessionTitleUpdated",))
 _SETTING_EVENT_TYPES = ("SessionModeChanged", "SessionModelChanged", "SessionReasoningChanged")
 # SessionUserMessage: written by earlier versions of this package, still read.
-_USER_EVENT_TYPES = frozenset(("SessionUserMessage", "TUIUserInput"))
-_AGENT_EVENT_TYPES = frozenset(("AgentMessage", "TUIAgentMessage"))
+_USER_EVENT_TYPES = frozenset(("SessionUserMessage",))
+_AGENT_EVENT_TYPES = frozenset(("AgentMessage",))
 _TURN_EVENT_TYPES = _USER_EVENT_TYPES | _AGENT_EVENT_TYPES
 _TRANSCRIPT_EVENT_TYPES = _TURN_EVENT_TYPES | frozenset(
     ("ItemAdmitted", "TurnEnded", "TurnCancelled", "SnapshotRestoreFailed")
@@ -66,7 +67,7 @@ def sessions_root(workspace: Path, override: Path | None = None) -> Path:
 
     ``override`` if given, else ``$NOOA_SESSIONS_DIR`` if set (one shared
     directory for all workspaces), else ``<workspace>/.nooa/sessions``, where
-    the ``nooa-acp`` server and the TUI keep them.
+    the ``nooa-acp`` server keeps them.
     """
     if override is not None:
         return Path(override)
@@ -116,7 +117,7 @@ def _pid_alive(pid: int) -> bool:
 def _workspace_matches(recorded: str | Path, wanted: str) -> bool:
     """Whether a session's recorded workspace is ``wanted`` (a normalised path).
 
-    The old TUI recorded the directory as typed, so ``../`` or ``.`` is
+    Older hosts recorded the directory as typed, so ``../`` or ``.`` is
     common; a relative record names no directory and cannot be compared, and
     hiding the session would be worse than listing it.
     """
@@ -142,13 +143,16 @@ def _connect_read_only(path: Path) -> sqlite3.Connection:
     return connection
 
 
-def _item_text(item_json: str) -> str:
-    """Text of an admitted item: the string itself, else its JSON."""
+def _item_text(item_json: str, item_type: str = "") -> str:
+    """Text of an admitted item: the string itself, a short line for a medium, else its JSON."""
     try:
         value = json.loads(item_json)
     except (TypeError, json.JSONDecodeError):
         return item_json
-    return value if isinstance(value, str) else item_json
+    if isinstance(value, str):
+        return value
+    # A picture reads as its kind and type, not as its data.
+    return media_marker(value, item_type) or item_json
 
 
 def _optional_str(value: object) -> str | None:
@@ -389,7 +393,7 @@ def _recovery_note(
     if pending:
         lines.append("These queued items had not been read and were not carried over:")
         lines += [
-            f"- [{raw.get('channel', '')}] {_preview(_item_text(str(raw.get('item_json', ''))))}"
+            f"- [{raw.get('channel', '')}] {_preview(_item_text(str(raw.get('item_json', '')), str(raw.get('item_type', ''))))}"
             for raw in pending.values()
         ]
     if children:
@@ -597,8 +601,8 @@ class SessionStore:
         todo_id: str | None = None,
     ) -> SessionHandle:
         session_id = self.validate_id(session_id or str(uuid.uuid4()))
-        # Recorded as a resolved absolute path: a relative one ("../", as the
-        # old TUI wrote) names no directory once the process has moved.
+        # Recorded as a resolved absolute path: a relative one ("../", as
+        # older hosts wrote) names no directory once the process has moved.
         workspace = _normalise_workspace(workspace)
         self.root.mkdir(parents=True, exist_ok=True)
         ignore_in_git(self.root)
@@ -658,14 +662,6 @@ class SessionStore:
         if info is None:
             raise SessionNotFoundError(f"Session {session_id!r} was not found or is invalid")
         ignore_in_git(self.root)
-        owner = self.claim_owner(session_id)
-        if owner is not None:
-            raise SessionAlreadyActiveError(
-                f"Session {session_id!r} is active in another process (pid {owner}, "
-                "TUI claim). Close it there first.",
-                session_id=session_id,
-                owner_pid=owner,
-            )
         foreign = self.foreign_owner(session_id)
         if foreign is not None:
             pid, host = foreign
@@ -780,7 +776,9 @@ class SessionStore:
                 entries.append(
                     TranscriptEntry(
                         role="user",
-                        content=_item_text(str(raw.get("item_json", ""))),
+                        content=_item_text(
+                            str(raw.get("item_json", "")), str(raw.get("item_type", ""))
+                        ),
                         item_id=item_id,
                         timestamp=timestamp,
                     )
@@ -813,40 +811,29 @@ class SessionStore:
                     )
                 )
             elif event_type == "SnapshotRestoreFailed":
-                entries.append(
-                    TranscriptEntry(
-                        role="note",
-                        content=(
-                            f"The saved agent state could not be restored "
-                            f"({raw.get('error', '')}); the session went on from an empty state."
-                        ),
-                        timestamp=timestamp,
-                    )
+                content = (
+                    f"The saved agent state was restored only in part ({raw.get('error', '')}); "
+                    "the session went on without the skipped parts."
+                    if raw.get("partial")
+                    else f"The saved agent state could not be restored "
+                    f"({raw.get('error', '')}); the session went on from an empty state."
                 )
+                entries.append(TranscriptEntry(role="note", content=content, timestamp=timestamp))
         return entries
 
     def is_active(self, session_id: str) -> bool:
-        """Whether another owner holds the session: the file lock, or a live claim.
-
-        The TUI marks a session it runs with a ``<id>.active/owner-*.json``
-        claim naming its process instead of the file lock; a claim whose
-        process is alive on this host counts as active.
-        """
+        """Whether another owner holds the session's file lock."""
         return self._owner(session_id) is not None
 
     def _owner(self, session_id: str) -> str | None:
         """Who holds the session, in words (see ``InUseSession.owner``); ``None`` if nobody.
 
-        Reads the lock record, the TUI claims and a read-only lock probe;
-        writes nothing.
+        Reads the lock record and a read-only lock probe; writes nothing.
         """
         foreign = self.foreign_owner(session_id)
         if foreign is not None:
             pid, host = foreign
             return f"pid {pid} on {host}"
-        claim = self.claim_owner(session_id)
-        if claim is not None:
-            return f"old TUI (pid {claim})"
         lock_path = self.path_for(session_id).with_suffix(".lock")
         if not lock_path.exists() or not _lock_is_held(lock_path):
             return None
@@ -860,7 +847,7 @@ class SessionStore:
 
         These are the sessions ``open`` refuses and hosts leave out of their
         listings: held on another machine (its lock record), by a process
-        here (the kernel lock), or claimed by the old TUI. A crash leaves the
+        here (the kernel lock). A crash leaves the
         record behind, so a session can stay held after its owner is gone;
         ``fork`` recovers such a session without touching it. ``workspace``
         and ``roots_only`` filter as in ``list``; a file that cannot be read
@@ -1006,7 +993,7 @@ class SessionStore:
             return None
         for owner_path in owners:
             try:
-                pid = json.loads(owner_path.read_text()).get("pid")
+                pid = json.loads(owner_path.read_text(encoding="utf-8")).get("pid")
             except (OSError, ValueError, AttributeError):
                 continue
             if isinstance(pid, int) and pid > 0 and _pid_alive(pid):
@@ -1028,19 +1015,19 @@ class SessionStore:
             try:
                 start_row = connection.execute(
                     "SELECT event_type, data FROM events "
-                    "WHERE event_type IN (?, ?) ORDER BY insertion_order LIMIT 1",
+                    "WHERE event_type IN (?) ORDER BY insertion_order LIMIT 1",
                     tuple(_START_EVENT_TYPES),
                 ).fetchone()
                 if start_row is None:
                     return None
 
                 title_rows = connection.execute(
-                    "SELECT data FROM events WHERE event_type IN (?, ?) ORDER BY insertion_order",
+                    "SELECT data FROM events WHERE event_type IN (?) ORDER BY insertion_order",
                     tuple(_TITLE_EVENT_TYPES),
                 ).fetchall()
                 turn_count = int(
                     connection.execute(
-                        "SELECT COUNT(*) FROM events WHERE event_type IN (?, ?) "
+                        "SELECT COUNT(*) FROM events WHERE event_type IN (?) "
                         "OR (event_type = 'ItemAdmitted' "
                         "AND json_extract(data, '$.channel') = 'user_messages')",
                         tuple(_USER_EVENT_TYPES),
@@ -1048,7 +1035,7 @@ class SessionStore:
                 )
                 reply_count = int(
                     connection.execute(
-                        "SELECT COUNT(*) FROM events WHERE event_type IN (?, ?, 'TurnEnded')",
+                        "SELECT COUNT(*) FROM events WHERE event_type IN (?, 'TurnEnded')",
                         tuple(_AGENT_EVENT_TYPES),
                     ).fetchone()[0]
                 )
@@ -1074,7 +1061,6 @@ class SessionStore:
         start = self._decode_data(start_row[1], path)
         if start is None:
             return None
-        start_event_type = str(start_row[0])
         offset = _utc_offset(start)
         started_at = self._timestamp(start, fallback=fallback, utc_offset=offset)
         last_active = fallback
@@ -1140,15 +1126,7 @@ class SessionStore:
             title=title,
             title_is_user_set=title_is_user_set,
             forked_from=forked_from,
-            host=str(
-                start.get(
-                    "host",
-                    start.get(
-                        "origin",
-                        "tui" if start_event_type == "TUISessionStart" else "",
-                    ),
-                )
-            ),
+            host=str(start.get("host", start.get("origin", ""))),
         )
 
     @staticmethod

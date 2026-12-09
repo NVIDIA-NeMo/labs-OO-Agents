@@ -72,7 +72,7 @@ _TEST_LLM_DEFAULT = FakeLLMClient()
 
 def _loaded(path: Path) -> Trajectory:
     """Read the on-disk trajectory, validating schema + normative invariants."""
-    traj = Trajectory.model_validate_json(path.read_text())
+    traj = Trajectory.model_validate_json(path.read_text(encoding="utf-8"))
     assert_atif_normative(traj)
     return traj
 
@@ -555,6 +555,7 @@ def test_compaction_boundary(tmp_path: Path) -> None:
     )
     exporter.on_summary(
         Summary(
+            source_call_ids=[],
             summary_tag="2..3",
             replaced_range=(2, 3),
             summary_text="Earlier steps computed x=1.",

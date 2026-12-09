@@ -75,6 +75,8 @@ First [connect a model](model-connect.md). Then:
 | [Decision models](concepts/decisions.md) | How do I use typed probability, choice, and score decisions? |
 | [Tools and visibility](concepts/tools-and-visibility.md) | How does generated code discover and call capabilities? |
 | [Prompts and context](concepts/prompts-and-context.md) | Where should instructions, inputs, and cross-call information live? |
+| [Context views](context.md) | How do I control exactly what the model sees on each request? |
+| [Summarizing history](summarizing-history.md) | How do I keep long-running agents within the model's context window? |
 | [Connect a model](model-connect.md) | How do I configure and test an endpoint, then use an alias? |
 | [Model configuration](model-configuration.md) | What do model settings mean, and how do I find the effective configuration? |
 | [Media inputs](media.md) | How do I attach images, audio, video, or PDFs, and authorize them on a route? |
@@ -84,6 +86,9 @@ First [connect a model](model-connect.md). Then:
 | [LLM admission control](concepts/llm-admission-control.md) | How can one process or application bound concurrent outbound LLM calls? |
 | [Tracing](concepts/tracing.md) | How do I inspect the complete Python and LLM call tree? |
 | [Safety](concepts/safety.md) | What security boundary does NOOA provide, and what must the deployment provide? |
+| [Workspace trust](workspace-trust.md) | Which folders may run their own code in Atom and `nooa-acp`, and how do I trust one? |
+| [Snapshot model](snapshot-model.md) | How does NOOA cut large values and output, and say what it left out and where the rest is? |
+| [Output files](overflow.md) | Where does the whole output go, how big can it get, and when is it deleted? |
 
 ## A note for users of graph and chain frameworks
 

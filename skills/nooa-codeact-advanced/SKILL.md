@@ -76,7 +76,7 @@ return type. Its action chooses one of three append-only recovery paths:
 |---|---|
 | `TextOnlyResponseAction.return_result(value)` | Validate `value` through CodeAct's normal result path. Invalid values produce model-visible correction feedback. |
 | `TextOnlyResponseAction.retry(*events)` | Append feedback events, then ask the model again. |
-| `TextOnlyResponseAction.tool_calls(*calls)` | Run synthetic calls while retaining the original assistant turn. Use `execute_python`, not TUI-only tools. |
+| `TextOnlyResponseAction.tool_calls(*calls)` | Run synthetic calls while retaining the original assistant turn. Use `execute_python`, not host-only tools. |
 
 The safe default is `retry_text_only_response`: it appends an `Error` asking
 the model to call `return_result(value)` or `execute_python(code)`, then retries.
@@ -127,7 +127,7 @@ Coercion before validation, in order: bare values wrapped to the schema; string 
 
 Two independent mechanisms — set them separately:
 
-1. **Capture time** (`capture: CaptureConfig`) — per-cell stream caps with head/tail truncation: `max_stdout=50_000`, `max_stderr=2_000`, `max_error=10_000` chars; `tail=None` (half the budget); `file_backed=True` (default `False`) streams the *full* output to a temp file and puts its path in the truncation notice so the LLM can grep it.
+1. **Capture time** (`capture: CaptureConfig`) — per-cell stream caps with head/tail truncation: `max_stdout=50_000`, `max_stderr=2_000`, `max_error=10_000` chars; `tail=None` (half the budget); `file_backed=True` (default `False`) also writes the *full* output to a file in the session's `OverflowDir` (`nooa.overflow`), named in the cut line (`[... N chars omitted; full output: PATH]`) so the LLM can grep it; only while `TruncationConfig.overflow_files` is on.
 2. **Render time** (`FormatConfig` triplet = `pformat` bounds `max_string/max_length/max_depth`): `event_format` (event fields, every turn; defaults 10_000/200/5), `prefill_format` (parameter inspection; 2_000/25/4), `context_block_format` (non-string context values; unlimited — overflow handled by block eviction).
 
 When input inspection actually omits values, NOOA emits a developer-facing
@@ -162,7 +162,7 @@ the actual LLM request. Applications that deliberately accept truncated
 previews can filter `nooa.strategies.prefill.PrefillTruncationWarning` through
 Python's standard warnings filters.
 
-Context budget: `max_context_tokens` — or, when unset and the model exposes a context window, half the *usable* window (`(context_window - reserved_output) // 2`, where `reserved_output` is the call's `max_tokens`, else `TruncationConfig.response_reserve_tokens`, default 4096; setting `response_reserve_tokens=0` disables the auto-derived budget). Over-budget triggers **whole-block eviction** of SYSTEM context blocks — newest non-`static` user blocks first, marked `EVICTED: over context budget` in place. Static framework blocks (`system_prompt`, `self`) are never evicted. No token counter is required: eviction sizes blocks as `chars × ratio`, where the ratio is calibrated from each provider response's reported prompt tokens (cold-start ~4 chars/token before the first response). Inspect usage via `agent.context_stats` — token figures are provider-reported (`prompt_tokens`); the context-vs-events breakdown is attributed by character share and `ctx N%` is measured against the usable window.
+Context budget: `max_context_tokens` — or, when unset and the model exposes a context window, half the *usable* window (`(context_window - reserved_output) // 2`, where `reserved_output` is the call's `max_tokens`, else `TruncationConfig.response_reserve_tokens`, default 4096; setting `response_reserve_tokens=0` disables the auto-derived budget). The context view applies it (`call.context_budget`): the default views replace whole live blocks sent after the cache boundary with `EVICTED: over context budget` — user blocks first, starting from the end of the request, then the view's own live blocks such as `state`. Prefix blocks and history are never evicted. Live blocks are only sent after the boundary under `live_context="dynamic"`; under the default `append` they travel as snapshot events (see `nooa-context-views`). No token counter is required: blocks are sized as `chars × ratio`, with the ratio calibrated from each provider response's reported prompt tokens (cold-start ~4 chars/token). Inspect usage via `agent.context_stats` — token figures are provider-reported (`prompt_tokens`); the context-vs-events breakdown is attributed by character share and `ctx N%` is measured against the usable window.
 
 **Dead/stale knobs**: `max_event_tokens` and `min_preserved_events` are read by nothing — events are never evicted by the renderer. Older notes may mention removed flat fields such as `max_block_chars` or `max_stdout_chars`; trust `config/truncation_config.py`.
 
@@ -185,16 +185,11 @@ CodeActConfig(restrictions=RestrictionsConfig(
 
 ## Overriding the strategy prompt
 
-Not a config field — use the decorator's scoped-context:
+Not a config field, and not something `self.context` or `context=` can change: the context view owns the strategy blocks. Override the view's `instruction_blocks` (more view hooks in `nooa-context-views`):
 
-```python
-from nooa.context_blocks import ScopedContext
+See "Subclassing a default view" in `nooa-context-views` for the `LeanView` example.
 
-@strategy(CodeActStrategy(), ScopedContext(context={"strategy_prompt": "My leaner instructions..."}))
-async def solve(self, q: str) -> str: ...
-```
-
-Block order is `[system_prompt, strategy_prompt, execution_context, self]`; both strategy blocks are dynamic expressions you can replace per method.
+Block order is `[system_prompt, strategy_prompt, sandbox, execution_context, self]`.
 
 ## Advanced PredictStrategy (`PredictConfig`)
 
@@ -209,11 +204,12 @@ Single LLM turn, no tools, no code. The prompt is the docstring plus each parame
 
 - Return-type handling: `Optional[X]` unwraps; `dict[K,V]` uses a root-object schema; bare `list`/scalars are wrapped in a hidden `{"value": ...}` schema (Responses-API rejects array-rooted schemas) and unwrapped after validation; models with hidden fields get a public-subset schema and are rehydrated. Non-JSON-serializable **return types** (DataFrame, ndarray) are rejected up front with a pointer to CodeAct (parameters are only size-checked via `max_param_chars`).
 - Reasoning models: the JSON must land in `content`; `reasoning` is only used as a fallback when content is empty. Prose-in-content + JSON-in-reasoning fails and retries.
-- Predict sees **all prior conversation events** by default. Isolate it with `@strategy(PredictStrategy(), ScopedContext(events=EventQuery.current_call()))`.
+- Predict sees all active model-visible history by default. A method's `context_view=` can select only its invocation's events; see `nooa-context-views`.
 - `PredictStrategy(max_retries=3)` (from an old docstring) constructs a broken strategy — always wrap in `PredictConfig`.
 
 ## Related skills
 
 - `nooa-agent-authoring` — the basics this builds on (strategy selection, contracts, visibility).
 - `nooa-context-and-state` — the context blocks that truncation/eviction act on.
+- `nooa-context-views` — the view that applies the budget and decides what each request contains.
 - `nooa-capturing-traces` / `nooa-trace-explorer` — see every prefill cell, tool call, and validation retry in the trace.

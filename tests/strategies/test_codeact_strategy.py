@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
+from nooa.context_blocks import DynamicLiveContext, RenderConfig
 from nooa.events import PythonOutput, ResultStatus
 from nooa.strategies.codeact import CodeActStrategy, return_text_as_result
 from nooa.strategies.codeact_errors import (
@@ -74,12 +75,16 @@ class TestCodeActStrategyProperties:
         strat = CodeActStrategy(config=CodeActConfig())
         assert strat.name == "CODEACT"
 
-    def test_block_overrides_provides_strategy_prompt(self):
-        """CodeActStrategy.get_block_overrides() should provide strategy_prompt block."""
+    async def test_default_view_provides_strategy_prompt(self):
+        """The CodeAct view owns the strategy instruction block."""
+        from nooa import Agent
+        from nooa.strategies.current_call import CurrentCall
+
         strat = CodeActStrategy(config=CodeActConfig())
-        blocks = strat.get_block_overrides()
-        assert "strategy_prompt" in blocks
-        assert blocks["strategy_prompt"] is not None
+        call = CurrentCall(id="test", method_name="run", decorator="strategy", strategy=strat)
+        blocks = await strat.default_context_view.instruction_blocks(Agent(llm=object()), call)
+        assert blocks["strategy_prompt"].value
+        assert blocks["strategy_prompt"].prefix is True
 
 
 class TestCodeActStrategyConfig:
@@ -88,8 +93,8 @@ class TestCodeActStrategyConfig:
     def test_default_max_iterations_is_unlimited(self):
         """Default ``max_iterations`` is ``None`` — unlimited iterations.
 
-        Long-running agent loops (especially in interactive contexts
-        like the TUI) shouldn't hit a finite default they didn't
+        Long-running agent loops (especially in interactive
+        hosts) shouldn't hit a finite default they didn't
         opt into. Callers that *want* a cap pass it explicitly.
         """
         strat = CodeActStrategy(config=CodeActConfig())
@@ -1090,7 +1095,11 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        # The sequences describe the strategy; the live-context snapshot event
+        # belongs to the append render policy, so pin the dynamic policy.
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         result = await agent_instance.get_value()
 
         assert result == 42
@@ -1153,7 +1162,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         result = await agent_instance.simple_task()
 
         assert result == "done"
@@ -1201,7 +1212,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         result = await agent_instance.think_and_answer()
 
         # With str return type, the text content passes validation and becomes the result
@@ -1256,7 +1269,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         result = await agent_instance.think_and_answer()
 
         # BaseModel serialized as JSON string passes str return type validation
@@ -1299,7 +1314,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         result = await agent_instance.compute_stats()
 
         # The LLM self-corrected and returned the proper typed result
@@ -1345,7 +1362,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         result = await agent_instance.do_side_effects()
 
         assert result is None
@@ -1373,7 +1392,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
 
         with pytest.raises(GenerationError):
             await agent_instance.whitespace_task()
@@ -1416,7 +1437,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         result = await agent_instance.think_and_answer()
         assert result == "done"
 
@@ -1452,7 +1475,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         result = await agent_instance.empty_task()
 
         assert result == "corrected answer"
@@ -1490,7 +1515,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         result = await agent_instance.multi_step()
 
         assert result == 3
@@ -1539,7 +1566,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         result = await agent_instance.think_and_answer()
 
         assert result == "done"
@@ -1567,7 +1596,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         result = await agent_instance.compute()
 
         assert result == 7
@@ -1607,7 +1638,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
 
         with pytest.raises(GenerationError) as exc_info:
             await agent_instance.stuck_task()
@@ -1656,7 +1689,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         result = await agent_instance.mixed()
         assert result == 42
 
@@ -1684,7 +1719,9 @@ class TestCodeActStrategyEventSequence:
             scripted_responses=[_resp("text") for _ in range(5)],
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         with pytest.raises(GenerationError) as exc_info:
             await agent_instance.stuck_task()
         # When disabled, the abort message should not appear
@@ -1712,7 +1749,9 @@ class TestCodeActStrategyEventSequence:
             scripted_responses=[_resp("text") for _ in range(4)],
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         captured: list[Any] = []
         agent_instance.event_manager.on("AfterTurn", lambda e: captured.append(e))
 
@@ -1748,7 +1787,9 @@ class TestCodeActStrategyEventSequence:
             ]
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(
+            llm=fake_llm, render_config=RenderConfig(live_context=DynamicLiveContext())
+        )
         result = await agent_instance.compute()
         assert result == 3
 
@@ -2632,7 +2673,9 @@ def mock_runtime():
             """Execute nested strategy (for @strategy methods)."""
             return await strategy.execute(self, call)
 
-        async def expand_variables(self, template, extra_context=None, error_mode="raise"):
+        async def expand_variables(
+            self, template, extra_context=None, error_mode="raise", placeholder_chars="config"
+        ):
             """Simple variable expansion for templates."""
             context = extra_context or {}
             result = template

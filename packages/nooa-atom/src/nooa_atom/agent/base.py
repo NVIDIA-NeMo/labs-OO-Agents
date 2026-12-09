@@ -30,9 +30,11 @@ from nooa.storage.markers import nosnapshot
 from nooa.strategies import CodeActV2, PredictStrategy
 from nooa.tools import MethodWriting, SkillWriting, Todo, TodoManager
 from nooa.tools.shell_tools import ShellTools
+from nooa.workspace_trust import WorkspaceTrustError, is_inside, is_trusted, trust
 from nooa_atom.agent.activity import ActivityShellTools
 from nooa_atom.agent.instructions import RepositoryInstructions
 from nooa_atom.agent.jobs import JobInfo, JobsApi, JobUpdate  # noqa: F401  (visible to cells)
+from nooa_atom.agent.prefill import NotificationPrefill as _NotificationPrefill
 from nooa_atom.agent.slash_commands import SlashCommandRegistry
 
 # Visible to generated cells (cells see this module's globals): the model
@@ -55,6 +57,9 @@ from nooa_atom.tools.repo_tools import RepoTools
 
 with hidden:
     from nooa.agents import TokenBudgetSummarizer
+    from nooa.context_blocks import BlockMetadata, Role
+    from nooa.context_view import Block
+    from nooa.default_context_view import CodeActV2View
     from nooa.runtime.channels import Channel, ChannelReader
     from nooa_atom.agent.conditions import (
         require_result,
@@ -63,6 +68,35 @@ with hidden:
         require_task_result,
     )
     from nooa_atom.session.port import SessionPort, _reject_removed
+
+    class _AtomView(CodeActV2View):
+        """CodeActV2's view with a concise class doc, no state dump and no events API block.
+
+        The strategy's own ``python_cell_state`` block replaces the state dump,
+        and the agent's ``context_usage`` block already says how to inspect and
+        collapse events.
+        """
+
+        events_api = False
+
+        def __init__(self) -> None:
+            super().__init__(state=False)
+
+        async def view_blocks(self, owner: Any, call: Any) -> tuple[Block, ...]:
+            return tuple(
+                _concise_interface(owner) if block.key == "self" else block
+                for block in await super().view_blocks(owner, call)
+            )
+
+    def _concise_interface(owner: Any) -> Block:
+        return Block(
+            key="self",
+            content=doc(type(owner), concise=True),
+            role=Role.SYSTEM,
+            metadata=BlockMetadata(expr="doc(type(self), concise=True)", static=True),
+        )
+
+    _ATOM_VIEW = _AtomView()
 
 if TYPE_CHECKING:
     from nooa.unifiedllm import UnifiedLLM
@@ -82,15 +116,6 @@ __all__ = [
     "Waiting",
     "session_title_request",
 ]
-
-# CodeActV2 replaces the framework context blocks with a concise self doc: the
-# ``state`` dump and the execution-context stub go, and the strategy adds its
-# own compact ``python_cell_state`` block.
-_V2_CONTEXT: Annotated[dict[str, Any], hidden] = {
-    "state": None,
-    "execution_context": None,
-    "self": Context(expr="doc(type(self), concise=True)", prefix=True),
-}
 
 
 class AtomAgentBase(InteractiveAgent):
@@ -155,7 +180,7 @@ class AtomAgentBase(InteractiveAgent):
     # still told it has it.
 
     __protected_skill_attrs__ = frozenset(
-        {"shell", "repo", "todo", "skill_writing", "skills", "workspace_settings", "session"}
+        {"repo", "todo", "skill_writing", "skills", "workspace_settings", "session"}
     )
 
     cwd: Annotated[Path, nosnapshot]
@@ -173,12 +198,16 @@ class AtomAgentBase(InteractiveAgent):
     _command_registry: Annotated[Any, hidden, nosnapshot]
     _system_messages_in: Annotated[Channel, hidden, nosnapshot]
     system_messages: Annotated[Any, nosnapshot]
-    shell: Annotated[ActivityShellTools, nosnapshot]
     repo: Annotated[RepoTools, nosnapshot]
     todo: TodoManager
     skill_writing: Annotated[SkillWriting, nosnapshot]
     skills: Annotated[SkillManager, nosnapshot]
-    _base_shell: Annotated[ShellTools, hidden, nosnapshot]
+    # The workspace shell behind self.repo, skill_writing.run_tests() and
+    # AtomAgent's self.files; it reports commands and edits as activity events.
+    # The model runs its own commands in Shell()s, never in this one.
+    _workspace_shell: Annotated[ActivityShellTools, hidden, nosnapshot]
+    # Whether self.cwd is a trusted folder (nooa.workspace_trust).
+    _workspace_trusted: Annotated[bool, hidden, nosnapshot]
     _instructions: Annotated[RepositoryInstructions, hidden, nosnapshot]
     _summarizers: Annotated[list[Any], hidden, nosnapshot]
     _delegates_in: Annotated[Any, hidden, nosnapshot]
@@ -216,47 +245,62 @@ class AtomAgentBase(InteractiveAgent):
         self._system_messages_in = self.queue_manager.queue("system_messages")
         self.system_messages = self._system_messages_in.reader
         self.cwd = Path(cwd).resolve()
-        self._base_shell = ShellTools(cwd=str(self.cwd))
-        self.shell = ActivityShellTools(self._base_shell, self.event_manager)
-        self.repo = RepoTools(root=self.cwd, session=self.shell.session)
+        self._workspace_shell = ActivityShellTools(
+            ShellTools(cwd=str(self.cwd)), self.event_manager
+        )
         # The Session port finds this channel and does not declare its own.
         self._delegates_in = self.queue_manager.queue("delegates")
         self.delegates = self._delegates_in.reader
         self._jobs_in = self.queue_manager.queue("jobs")
         self._jobs_running = {}
         self.jobs = JobsApi(self)
-        self.todo = TodoManager()
         self.skills = SkillManager(self)
-        self.skills.register("nemo.shell", self.shell)
-        self.skills.register("nemo.repo", self.repo)
-        self.skills.register("nemo.todo", self.todo)
+        self._workspace_trusted = is_trusted(self.cwd)
         # Skills the agent writes live at <project>/.nooa/skills (an older
         # <project>/.nooa/libs is not loaded). get_project_dir() resolves that
-        # per process, which is what a one-workspace host like the TUI wants.
+        # per process, which is what a one-workspace host wants.
         # A host serving several workspaces at once must say which project it
         # means, or every session shares one directory — and SkillWriting puts
         # it on sys.path and activates local.*, so that would expose one
         # workspace's agent-authored code to another. Built after the
         # SkillManager so its skills are in the registry (self.skills.search).
         skills_dir = libs_dir or get_project_dir("skills")
-        self.skill_writing = SkillWriting(self, path=skills_dir)
-        self.skills.register("nemo.skill_writing", self.skill_writing)
-        self.skills.register("nemo.methodwriting", MethodWriting())
+        # Built-in tools are installed only through the registry, which sets
+        # self.repo, self.todo and self.skill_writing. Assigning them here as
+        # well would make register() report an overwrite.
         self.skills.registry.activate(
-            ["nemo.shell", "nemo.repo", "nemo.todo", "nemo.skill_writing", "nemo.methodwriting"]
+            {
+                "nemo.repo": RepoTools(root=self.cwd, session=self._workspace_shell.session),
+                "nemo.todo": TodoManager(),
+                "nemo.methodwriting": MethodWriting(),
+            }
+        )
+        # SkillWriting loads the saved local.* skills while it is built, so it
+        # is built after the tools above: a saved skill named like one of them
+        # is then refused instead of taking the name and failing this install.
+        # An untrusted workspace's saved skills do not load (the host leaves
+        # its skill directories out of skills_dirs); the ones the agent
+        # writes in this session do. /trust loads the rest.
+        load_existing = self._workspace_trusted or not is_inside(skills_dir, self.cwd)
+        self.skills.registry.activate(
+            {
+                "nemo.skill_writing": SkillWriting(
+                    self, path=skills_dir, shell=self._workspace_shell, load_existing=load_existing
+                )
+            }
         )
         # Installed ``nooa.skills`` entry points are part of the shared host
         # surface. Load them so hosts can expose ``@slash_command`` methods,
         # but leave them inactive until the user opts in with ``/skills``.
         # Memory integration is deferred; do not auto-load its entry point.
-        # Also ignore the retired web publisher entry point in older installed
-        # package metadata, and producers (core already sets ``self.producers``).
+        # Also ignore producers (core already sets ``self.producers``) and
+        # core's shell (the model runs commands in its own Shell()s).
         loaded = set(self.skills.loaded())
         installed = []
         for name in self.skills.discovered():
             attr_name = name.rsplit(".", 1)[-1].replace("-", "_")
             if (
-                name in {"nemo.memory", "nemo.web", "nemo.producers"}
+                name in {"nemo.memory", "nemo.producers", "nemo.shell"}
                 or name in loaded
                 or hasattr(self, attr_name)
             ):
@@ -269,7 +313,7 @@ class AtomAgentBase(InteractiveAgent):
         self.slash_commands = SlashCommandRegistry(self, skills_dirs=skills_dirs or ())
 
         self.context["python_cell_tools"] = Context(
-            doc(RepoTools, ActivityShellTools, TodoManager, JobsApi, concise=True),
+            doc(RepoTools, TodoManager, JobsApi, concise=True),
             prefix=True,
         )
         self.context["todo_status"] = Context(expr="self.todo.status()")
@@ -283,13 +327,38 @@ class AtomAgentBase(InteractiveAgent):
         )
         spec(self, "context", hidden=False)
         spec(self, "events", hidden=False)
-        # self.events stays exposed, but the core events_api block is redundant
-        # here: context_usage already says how to inspect and collapse events
+        # self.events stays exposed; _AtomView leaves out the events_api block
+        # because context_usage already says how to inspect and collapse events
         # (``self.events.collapse(...)``, ``print(doc(self.events))``).
-        self.context_manager.remove_protected("events_api")
 
         self._summarization = summarization or SummarizationConfig()
         install_summarizer(self._summarization, self)
+
+    @no_trace
+    def _trust_folder(self) -> str:
+        """``/trust``: trust ``cwd`` (``nooa.workspace_trust.trust``) and load its skills now.
+
+        Returns the reply for the user. Private: the user trusts a folder
+        with ``/trust`` or the host's form, not the model through its API.
+        """
+        from nooa_atom.workspace.settings import load_skills_dirs
+
+        if self._workspace_trusted:
+            return f"This folder is already trusted: {self.cwd}"
+        try:
+            trust(self.cwd)
+        except WorkspaceTrustError as exc:
+            return str(exc)
+        self.skill_writing._load_existing()
+        for path in load_skills_dirs(self.cwd, trusted=True):
+            self.slash_commands.add_skills_dir(path)
+        # Only once the skills loaded: after a failure, /trust tries again.
+        self._workspace_trusted = True
+        return (
+            f"Trusted {self.cwd}. Its skills are loaded (skills in .nooa/skills are active; "
+            "others: /skills activate). Its model settings (.nooa/llm_config.yaml) apply "
+            "from the next session."
+        )
 
     @no_trace
     def _context_usage(self) -> str:
@@ -315,7 +384,7 @@ class AtomAgentBase(InteractiveAgent):
             text = str(path).replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
             return escape(text[:159] + "…" if len(text) > 160 else text, quote=False)
 
-        cwd, root = shown(self.shell.cwd), shown(self.repo.root)
+        cwd, root = shown(self.repo.cwd), shown(self.repo.root)
         count = len(self.vars)
         return (
             f"Working directory (already active for `self.files`, `self.repo` and new `Shell()`s; persists across cells and turns): {cwd}\n"
@@ -653,8 +722,14 @@ class AtomAgentBase(InteractiveAgent):
 
     @hidden
     @strategy(
-        CodeActV2(config=CodeActConfig(cell_timeout=1800.0, postconditions=[require_running_wait])),
-        context=_V2_CONTEXT,
+        CodeActV2(
+            config=CodeActConfig(
+                cell_timeout=1800.0,
+                postconditions=[require_running_wait],
+                prefill=_NotificationPrefill(),
+            )
+        ),
+        context_view=_ATOM_VIEW,
     )
     async def handle(
         self,
@@ -683,11 +758,12 @@ class AtomAgentBase(InteractiveAgent):
     @strategy(
         CodeActV2(
             config=CodeActConfig(
+                prefill=_NotificationPrefill(),
                 cell_timeout=1800.0,
                 postconditions=[require_result, require_running_wait_unattended],
             )
         ),
-        context=_V2_CONTEXT,
+        context_view=_ATOM_VIEW,
     )
     async def handle_batch(
         self,
@@ -725,11 +801,12 @@ class AtomAgentBase(InteractiveAgent):
     @strategy(
         CodeActV2(
             config=CodeActConfig(
+                prefill=_NotificationPrefill(),
                 cell_timeout=1800.0,
                 postconditions=[require_result, require_running_wait_unattended],
             )
         ),
-        context=_V2_CONTEXT,
+        context_view=_ATOM_VIEW,
     )
     async def handle_orchestrate(
         self,
@@ -800,8 +877,14 @@ class AtomAgentBase(InteractiveAgent):
 
     @hidden
     @strategy(
-        CodeActV2(config=CodeActConfig(cell_timeout=1800.0, postconditions=[require_task_result])),
-        context=_V2_CONTEXT,
+        CodeActV2(
+            config=CodeActConfig(
+                cell_timeout=1800.0,
+                postconditions=[require_task_result],
+                prefill=_NotificationPrefill(),
+            )
+        ),
+        context_view=_ATOM_VIEW,
     )
     async def handle_work(
         self,
@@ -854,8 +937,6 @@ class AtomAgentBase(InteractiveAgent):
         closed here: the session closes it when it created it, and a client
         passed in belongs to whoever passed it.
         """
-        # Closing the skills unregisters them, and with them self.shell.
-        shell = self.shell
         self.slash_commands.close()
         try:
             await super().aclose()
@@ -863,7 +944,7 @@ class AtomAgentBase(InteractiveAgent):
             try:
                 await self.skills.aclose()
             finally:
-                await shell.close()
+                await self._workspace_shell.close()
 
 
 # A ClassVar's Annotated metadata is not read by agentdoc; hide it explicitly.

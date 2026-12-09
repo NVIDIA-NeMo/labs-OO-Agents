@@ -76,7 +76,11 @@ def mock_runtime(mock_agent, mock_event_manager):
             return None
 
         async def expand_variables(
-            self, text: str, extra_context=None, error_mode: str = "show"
+            self,
+            text: str,
+            extra_context=None,
+            error_mode: str = "show",
+            placeholder_chars="config",
         ) -> str:
             """Mock expand_variables — returns text unchanged."""
             return text

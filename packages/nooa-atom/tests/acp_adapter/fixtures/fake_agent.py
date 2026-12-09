@@ -5,9 +5,11 @@
 Runs the real server (``nooa_atom.acp.cli.run``) and the real Atom
 agent with a fake model. Flags pick the model's script: ``--blocking``
 (a cell that never ends), ``--shell`` (a cell blocked in a shell command),
-``--question`` (asks which branch, then finishes), ``--noisy`` (prints to
-stdout while building each session's model, as tracing does); default: one message
-and ``Done``. ``--tee PATH`` turns on the in-process tee.
+``--question`` (asks which branch, then finishes), ``--sees-picture`` (says what
+the turn's message holds), ``--noisy`` (prints to
+stdout while building each session's model, as tracing does), ``--relay-probe``
+(says whether the server has imported ``nooa_atom.session.relay``); default: one
+message and ``Done``. ``--tee PATH`` turns on the in-process tee.
 """
 
 import json
@@ -52,10 +54,29 @@ def llm_factory(alias, workspace) -> FakeLLMClient:
             record.write(os.read(0, 4096) or b"<eof>")
     if "--shell" in sys.argv:
         # Blocks inside a real shell command, so cancellation exercises
-        # ActivityShellTools.run rather than a bare asyncio wait.
-        script = [_cell("await self.shell.run('sleep 30', timeout=30)")]
+        # Shell.run rather than a bare asyncio wait.
+        script = [_cell("await Shell().run('sleep 30', timeout=30)")]
     elif "--blocking" in sys.argv:
         script = [_cell("await asyncio.Event().wait()")]
+    elif "--relay-probe" in sys.argv:
+        script = [
+            _cell(
+                "import sys\n"
+                "self.message(f\"relay imported: {'nooa_atom.session.relay' in sys.modules}\")\n"
+                "return_result(Done(explanation='probed'))"
+            )
+        ]
+    elif "--sees-picture" in sys.argv:
+        # Says what the turn was given, read from the cell's own ``notification``.
+        script = [
+            _cell(
+                "item = notification['user_messages'][0]\n"
+                "kinds = [type(part).__name__ for part in item]\n"
+                "self.message(f'got {type(item).__name__} {kinds} {item[0]!r} '\n"
+                "             f'{item[1].media_type} {item[1].size_bytes} bytes')\n"
+                "return_result(Done(explanation='looked'))"
+            )
+        ]
     elif "--question" in sys.argv:
         script = [
             _cell("return_result(NeedInput(question='Which branch?'))"),

@@ -10,7 +10,11 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
-from nooa.context_blocks import ToolCallEvent
+from nooa.context_blocks import (
+    DynamicLiveContext,
+    RenderConfig,
+    ToolCallEvent,
+)
 from nooa.events import PythonOutput, Task
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.codeact_v2 import CodeActV2
@@ -74,9 +78,54 @@ async def test_current_call_id_matches_events(strategy_type, tool_name):
         result = await agent.answer()
         assert result["count"] > 0
         task = next(event for event in agent.events.query(type="Task"))
-        assert task.metadata["call_id"] == result["id"]
+        assert task.call_id == result["id"]
         assert task.tag == result["tag"]
         assert result["id"] != result["tag"]
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "strategy_type,tool_name", [(CodeActStrategy, "execute_python"), (CodeActV2, "python_cell")]
+)
+async def test_helper_from_an_ended_call_prints_into_the_next_calls_cell(strategy_type, tool_name):
+    define = (
+        "def helper():\n"
+        "    print('from helper')\n"
+        "    return self is not None\n"
+        "self.saved['helper'] = helper\n"
+        "return_result(1)"
+    )
+    use = "return_result(self.saved['helper']())"
+
+    def cell(code: str, call_id: str) -> LLMResponse:
+        arguments = json.dumps({"code": code})
+        return LLMResponse(
+            tool_calls=[ToolCall(id=call_id, name=tool_name, arguments=arguments)],
+            finish_reason="tool_calls",
+        )
+
+    llm = FakeLLMClient(scripted_responses=[cell(define, "a"), cell(use, "b")])
+
+    class TestAgent(Agent, llm=llm):
+        @strategy(strategy_type(config=CodeActConfig(prefill=None)))
+        async def define(self) -> int:
+            """Define the helper."""
+            ...
+
+        @strategy(strategy_type(config=CodeActConfig(prefill=None)))
+        async def use(self) -> bool:
+            """Use the helper."""
+            ...
+
+    agent = TestAgent()
+    agent.saved = {}
+    try:
+        assert await agent.define() == 1
+        assert await agent.use() is True
+        outputs = [event.stdout for event in agent.events.query(type="PythonOutput")]
+        assert outputs[-1] == "from helper\n", outputs
     finally:
         await agent.aclose()
 
@@ -89,6 +138,28 @@ def test_cell_state_uses_rebound_input_type(replacement):
     call.execution_locals = {"value": replacement}
     state = CodeActV2._cell_state(call)
     assert state["cell_locals"]["value"] == type(replacement).__name__
+
+
+def test_cell_state_lists_cell_helpers_with_their_docstring():
+    from nooa.strategies.current_call import CurrentCall
+
+    cell: dict = {"__name__": "__cell__"}
+    exec(
+        "def merge(rows):\n"
+        '    """Return the rows merged by id.\n\n    More detail.\n    """\n'
+        "    return rows\n"
+        "def bare():\n    return 1\n"
+        'class Plan:\n    """Steps left to do."""\n',
+        cell,
+    )
+    cell["dumps"] = json.dumps  # imported, not a helper of this cell
+    call = CurrentCall(id="id", method_name="answer", decorator="strategy", kwargs={})
+    call.execution_locals = cell
+    state = CodeActV2._cell_state(call)["cell_locals"]
+    assert state["merge"] == "function: Return the rows merged by id."
+    assert state["bare"] == "function"
+    assert state["Plan"] == "type: Steps left to do."
+    assert "dumps" not in state
 
 
 @pytest.mark.asyncio
@@ -513,7 +584,8 @@ async def test_text_only_retry_preserves_response_and_uses_python_cell():
             """Calculate the result."""
             ...
 
-    agent = TestAgent()
+    # The state block after the boundary is inspected on the retry request.
+    agent = TestAgent(render_config=RenderConfig(live_context=DynamicLiveContext()))
     assert await agent.answer() == 42
     assert agent.event_manager[original.id] is original
     assert any(message is original for message in llm.request_messages)
@@ -886,12 +958,20 @@ async def test_imported_capability_is_advertised_and_executes_without_generic_co
         await agent.aclose()
 
 
-def test_python_cell_owns_the_single_static_execution_context():
+async def test_python_cell_owns_the_single_static_execution_context():
+    from nooa import Agent
+    from nooa.strategies.current_call import CurrentCall
+
     strategy_instance = CodeActV2()
-    assert strategy_instance.get_block_overrides()["execution_context"] is None
-    assert "execution_context" not in strategy_instance.get_static_block_keys()
-    assert "python_cell_context" in strategy_instance.get_static_block_keys()
-    order = strategy_instance.get_block_order()
+    view = strategy_instance.default_context_view
+    call = CurrentCall(
+        id="test", method_name="run", decorator="strategy", strategy=strategy_instance
+    )
+    blocks = await view.instruction_blocks(Agent(llm=object()), call)
+    assert "execution_context" not in blocks
+    assert blocks["python_cell_context"].prefix is True
+    assert blocks["python_cell_state"].prefix is False
+    order = view.block_order
     assert "execution_context" not in order
     assert order.index("python_cell_state") == order.index("python_cell_context") + 1
 
@@ -937,7 +1017,8 @@ async def test_python_cell_state_lists_user_created_locals():
             """Uppercase the question."""
             ...
 
-    agent = TestAgent()
+    # The state block of the last request is inspected: regenerate it every request.
+    agent = TestAgent(render_config=RenderConfig(live_context=DynamicLiveContext()))
     assert await agent.answer("hello") == "HELLO"
     rendered_context = "\n".join(
         str(message.get("content", "")) for message in fake_llm.last_messages

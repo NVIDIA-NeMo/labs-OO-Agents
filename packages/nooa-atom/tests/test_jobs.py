@@ -65,12 +65,10 @@ async def test_waiting_on_a_finished_job_with_its_result_buffered_is_accepted(ag
         _check(agent, "quick")
 
 
-async def test_jobs_use_the_agent_shell_directory_and_exports(agent, tmp_path):
-    (tmp_path / "pkg").mkdir()
-    await agent.shell.run("cd pkg; export ATOM_JOBS_VAR=1")
-    await agent.jobs.run('pwd; echo "$ATOM_JOBS_VAR"', name="where")
+async def test_jobs_start_in_the_agent_workspace(agent, tmp_path):
+    await agent.jobs.run("pwd", name="where")
     item = await asyncio.wait_for(agent.queue_manager.get_channel("jobs").get(), TIMEOUT)
-    assert item.stdout.splitlines() == [str(tmp_path / "pkg"), "1"]
+    assert item.stdout.splitlines() == [str(tmp_path.resolve())]
 
 
 async def test_a_resumed_session_reports_jobs_that_did_not_survive(tmp_path, sessions_dir):
@@ -144,11 +142,11 @@ async def test_jobs_lost_is_reported_when_an_older_snapshot_is_restored(tmp_path
 
 
 def _queues_expr(agent) -> str:
-    return dict(agent.context_manager._raw_items())["queues"].expr
+    return agent.context_manager["queues"].expr
 
 
 async def test_the_queues_block_does_not_name_the_queue_manager(tmp_path):
-    from nooa.storage.snapshot import AgentSnapshot
+    from nooa.storage.snapshot import AgentSnapshot, DynamicContextBlock
 
     agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
     try:
@@ -156,12 +154,42 @@ async def test_the_queues_block_does_not_name_the_queue_manager(tmp_path):
         assert agent._queue_status() == agent.queue_manager.status()
         # An older snapshot still carries the old expression; the restore's after_restore puts it back.
         snapshot = AgentSnapshot.from_agent(agent)
-        for block in snapshot.context:
-            if block.key == "queues":
-                block.expr = "self.queue_manager.status()"
+        [block] = [block for block in snapshot.context if block.key == "queues"]
+        assert isinstance(block, DynamicContextBlock)
+        block.expr = "self.queue_manager.status()"
         restored = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
         snapshot.restore(restored)
         assert "queue_manager" not in _queues_expr(restored)
         await restored.aclose()
     finally:
         await agent.aclose()
+
+
+class _ShortWrites:
+    """A raw file whose ``write`` takes at most ``n`` bytes (as ``FileIO`` may)."""
+
+    def __init__(self, n: int, then_none: bool = False) -> None:
+        self.n, self.then_none, self.data = n, then_none, bytearray()
+
+    def write(self, view) -> int | None:
+        if self.then_none and self.data:
+            return None
+        part = bytes(view[: self.n])
+        self.data += part
+        return len(part)
+
+
+def test_log_writes_loop_over_short_writes():
+    from nooa_atom.agent.jobs import _write_all
+
+    log = _ShortWrites(3)
+    _write_all(log, b"0123456789")
+    assert bytes(log.data) == b"0123456789"
+
+
+def test_log_write_returning_none_does_not_spin():
+    from nooa_atom.agent.jobs import _write_all
+
+    log = _ShortWrites(3, then_none=True)
+    _write_all(log, b"0123456789")
+    assert bytes(log.data) == b"012"

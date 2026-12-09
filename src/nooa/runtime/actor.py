@@ -6,32 +6,32 @@ import ast
 import asyncio
 import contextvars
 import copy
+import dataclasses
 import hashlib
 import inspect
 import io
-import linecache
 import logging
 import math
 import re as _re
 import time
-import tokenize
 import types
 import warnings
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from dataclasses import asdict
-from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
-from nooa.agentdoc import FileBackedTruncatingStringIO, TruncatingStringIO
 from nooa.agentdoc.introspect import methods, variables
-from nooa.context_blocks import (
-    DynamicContext,
-    ResolvedBlock,
-    render_context,
+from nooa.config.effective import (
+    _current_config_owner_var,
+    _current_configs_var,
+    _current_truncation_config_var,
+    layer_configs,
 )
-from nooa.context_blocks.scoped import _scoped_blocks_var, _scoped_events_var
+from nooa.context_blocks import ContextAssemblyError, render_context
+from nooa.context_blocks.scoped import _scoped_blocks_var
+from nooa.snapshot import SharedTextStream, render_output
 
 if TYPE_CHECKING:
     from nooa.config.truncation_config import CaptureConfig, TruncationConfig
@@ -41,29 +41,32 @@ if TYPE_CHECKING:
         DecisionResponse,
         UnifiedDecisionModel,
     )
-    from nooa.runtime.event_query import EventQuery
     from nooa.runtime.restrictions import RestrictionsConfig
+    from nooa.unifiedllm.limits import ContextLimits
 
 from nooa.errors.formatting import rewrite_never_awaited_warnings
 from nooa.events import (
     DecisionCallEnd,
     DecisionCallStart,
     DecisionRecord,
+    EventBase,
     ExecutionResult,
     ExecutionSignal,
     LLMCallEnd,
     LLMCallStart,
     SystemPrompt,
 )
-from nooa.llm_types import LLMUsage
+from nooa.llm_types import CacheBoundary, LLMResponse, LLMUsage
 from nooa.runtime.cell_deadline import run_with_deadline
 from nooa.runtime.context_vars import (
     _current_event_format_var,
+    _generation_call_var,
     _in_exec_middleware,
     _in_generation_session,
     _parent_agent_var,
+    capture_overflow,
 )
-from nooa.runtime.execution_namespace import ExecutionNamespace
+from nooa.runtime.execution_namespace import RUNTIME_NAMES, ExecutionNamespace
 from nooa.runtime.harness_metrics import (
     HarnessMetrics,
     get_harness_metrics,
@@ -171,46 +174,29 @@ warnings.filterwarnings(
 )
 
 
-_TRAILING_CONTEXT_RE = _re.compile(r"^(.*?)(<context>.*?</context>)\s*\Z", _re.DOTALL)
-
-
-def _extract_trailing_context_envelope(messages: list[dict[str, Any]]) -> str:
-    """Pull the trailing ``<context>…</context>`` envelope from messages.
-
-    ``CachedBlockFormatter`` emits dynamic SYSTEM-role blocks as a
-    trailing ``role: "user"`` message that wraps them in a ``<context>``
-    envelope (see ``context_blocks/renderers/cached.py``). This helper
-    extracts that envelope so observability consumers can record
-    per-turn dynamic-block state on the corresponding agent step.
-
-    Returns the envelope (including the ``<context>…</context>`` tags)
-    when the last message is a user message whose content ends in such
-    an envelope; ``""`` otherwise. Idempotent if the envelope is missing
-    (e.g. agents without dynamic blocks).
-    """
-    if not messages:
+def _dynamic_context_trace_snapshot(items: tuple[Any, ...], messages: list[Any]) -> str:
+    """Capture rendered trailing context blocks without adding trace-only markup."""
+    if not items or not messages:
         return ""
-    last = messages[-1]
-    if not isinstance(last, dict) or last.get("role") != "user":
+
+    from nooa.context_blocks.models import BlockPart
+    from nooa.context_blocks.roles import Role
+    from nooa.context_view import Block
+
+    if not isinstance(items[-1], Block) or items[-1].role != Role.USER:
         return ""
-    content = last.get("content", "")
-    if not isinstance(content, str):
+    message = messages[-1]
+    if message.role != Role.USER or not message.parts:
         return ""
-    m = _TRAILING_CONTEXT_RE.match(content)
-    return m.group(2) if m is not None else ""
+    blocks = [part.content for part in message.parts if isinstance(part, BlockPart)]
+    return (message.content or "") if blocks else ""
 
 
-def _snapshot_llm_request(
-    event_manager: Any, messages: list[dict[str, Any]], generation_id: str
-) -> str:
-    """Snapshot the rendered request for observability consumers (e.g. ATIF).
+def _record_system_prompt(event_manager: Any, messages: list[Any], generation_id: str) -> None:
+    """Record the rendered system prompt for observability consumers (e.g. ATIF).
 
-    Emits a :class:`SystemPrompt` event carrying ``messages[0].content``
-    and returns the trailing ``<context>…</context>`` envelope from the
-    same list. Called right after ``_build_messages`` so both reflect the
-    exact bytes about to be sent to the LLM; the returned envelope is
-    stamped onto the matching :class:`LLMResponse`. ``record=False`` keeps
-    the snapshot out of the LLM-visible event timeline.
+    Emits a :class:`SystemPrompt` event carrying ``messages[0].content``.
+    ``record=False`` keeps the snapshot out of the LLM-visible event timeline.
     """
     if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
         content = messages[0].get("content", "")
@@ -220,7 +206,6 @@ def _snapshot_llm_request(
             SystemPrompt(content=content, generation_id=generation_id),
             record=False,
         )
-    return _extract_trailing_context_envelope(messages)
 
 
 # ---------------------------------------------------------------------------
@@ -431,53 +416,41 @@ _current_llm_selection_source_var: contextvars.ContextVar[str | None] = contextv
 
 # Context variable for the resolved truncation config for the current generation call.
 # Set by _execute_with_generation() so that method-level @strategy(truncation=...)
-# overrides are visible to runtime.truncation_config throughout strategy execution.
-_current_truncation_config_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
-    "current_truncation_config", default=None
-)
+# overrides are visible to nooa.config.effective(TruncationConfig) (and so to
+# runtime.truncation_config) throughout strategy execution. Defined in
+# nooa.config.effective, the one place that encodes the override rule
+# (imported above as _current_truncation_config_var).
 
 # Context variable for current strategy being executed
 _current_strategy_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "current_strategy", default=None
 )
 
+# Complete context view selected for the current generation call.
+_current_context_view_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "current_context_view", default=None
+)
+
 # Context variable for inherited decorator context.
 # Set by _execute_with_generation() so that @strategy(context={...})
 # blocks propagate to nested method calls on the same agent.
-# Read by _prepare_context() and passed explicitly to build_context().
+# Read by _prepare_context() and captured on CurrentCall for the selected view.
 _decorator_context_var: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "decorator_context", default=None
 )
 
-# Context variable for inherited decorator event query.
-# Set by _execute_with_generation() so that @strategy(ScopedContext(events=...))
-# event filtering propagates to nested method calls on the same agent.
-# Read by _prepare_context() and passed explicitly to build_context().
-_decorator_events_var: contextvars.ContextVar["EventQuery | None"] = contextvars.ContextVar(
-    "decorator_events", default=None
-)
-
 # Task-local stdout/stderr buffers for async-safe capture
 # Contextvars are per-task, so parallel async executions get isolated buffers
-_stdout_buffer_var: contextvars.ContextVar[io.StringIO | TruncatingStringIO | None] = (
+_stdout_buffer_var: contextvars.ContextVar[io.StringIO | SharedTextStream | Any | None] = (
     contextvars.ContextVar("stdout_buffer", default=None)
 )
-_stderr_buffer_var: contextvars.ContextVar[io.StringIO | TruncatingStringIO | None] = (
+_stderr_buffer_var: contextvars.ContextVar[io.StringIO | SharedTextStream | Any | None] = (
     contextvars.ContextVar("stderr_buffer", default=None)
 )
 
 # Re-export image buffer ContextVar so it's set alongside stdout/stderr
 # Agent call stack - defined in context_vars.py to avoid circular imports.
 from nooa.runtime.context_vars import _get_agent_call_stack  # noqa: E402
-from nooa.runtime.media_capture import (  # noqa: E402
-    _media_buffer_var,
-    _MediaBuffer,
-)
-from nooa.runtime.stream_wrappers import (  # noqa: E402
-    BlockedStdinWrapper,
-    ContextVarStream,
-    _block_stdin_var,
-)
 
 # Task-local stack for generation ID tracking.
 # Uses immutable tuples for parallel task isolation (same pattern as agent call stack).
@@ -520,33 +493,45 @@ def _pop_generation_id() -> str | None:
     return popped
 
 
-def _make_capture_buffer(limit: int, capture: "CaptureConfig") -> TruncatingStringIO:
-    """Create a stdout/stderr capture buffer, file-backed if ``capture`` says so."""
-    kind = FileBackedTruncatingStringIO if capture.file_backed else TruncatingStringIO
-    return kind(limit=limit, tail_chars=capture.tail, unrecoverable_hint=capture.unrecoverable_hint)
+def _make_capture_stream(limit: int, config: "TruncationConfig") -> SharedTextStream:
+    """A cell's stdout or stderr capture: ``limit`` chars kept (head and tail), several writers.
 
-
-def _extract_captured_locals(exec_globals: dict[str, Any]) -> dict[str, Any]:
-    """Extract captured locals from __repl_captured_locals__, filtering out bound methods.
-
-    The wrapper's finally block captures locals into exec_globals["__repl_captured_locals__"].
-    This function extracts them, filtering out bound methods. Modules are preserved
-    so that `import X` in one cell persists to subsequent cells.
-
-    Args:
-        exec_globals: The globals dict from code execution
-
-    Returns:
-        Dict of captured local variables (filtered)
+    ``config``: the agent's resolved ``TruncationConfig``. The tail is
+    ``config.capture.tail`` chars (``None``: half). The whole stream also
+    goes to an overflow file only when ``config.overflow_files`` (the off
+    switch) and ``config.capture.file_backed`` are both on: in the folder
+    the session set in ``capture_overflow``, else ``OverflowDir.default()``
+    (none, memory only, when that cannot be created). With
+    ``overflow_files`` off it never touches ``nooa.overflow``.
+    Read it with ``_render_capture``.
     """
-    captured: dict[str, Any] = {}
-    raw_captured = exec_globals.get("__repl_captured_locals__", {})
-    for k, v in raw_captured.items():
-        # Skip callables that are helper methods (they're handled separately)
-        if callable(v) and hasattr(v, "__self__"):
-            continue  # Skip bound methods
-        captured[k] = v
-    return captured
+    capture = config.capture
+    tail = capture.tail if capture.tail is not None else limit // 2
+    folder = None
+    if config.overflow_files and capture.file_backed:
+        from nooa.overflow import OverflowDir
+
+        folder = capture_overflow.get()
+        if folder is None:
+            folder = OverflowDir.default()
+    return SharedTextStream(unit="chars", head=limit - tail, tail=tail, overflow=folder)
+
+
+def _render_capture(stream: Any, capture: "CaptureConfig") -> str:
+    """A capture stream (or a lease of one) in ``render_output``'s notation, with the config's note."""
+    return render_output(stream.snapshot(), note=capture.unrecoverable_hint)
+
+
+@dataclasses.dataclass(frozen=True)
+class _BuiltRequest:
+    """One request as the view built it: the messages and what they were built from."""
+
+    messages: list[dict[str, Any] | LLMResponse | CacheBoundary]
+    # Ids of the events the view placed in this request.
+    event_ids: frozenset[str]
+    # The trailing context, as recorded on the response for tracing.
+    dynamic_context: str
+    stats: "ContextWindowStats"
 
 
 class _TopLevelReturnFinder(ast.NodeVisitor):
@@ -644,6 +629,9 @@ class ActorRuntime:
         # isolation, read stats from the on_messages_built hook's context_stats kwarg.
         self._last_context_stats: ContextWindowStats | None = None
         self._last_prompt_tokens_actual: int | None = None
+        # Ids of the events the view placed in the last built request, for
+        # recoveries that inspect it (generate() uses its own _BuiltRequest).
+        self._last_context_event_ids: frozenset[str] = frozenset()
         self._event_format_cache: dict[tuple[tuple[str, Any], ...], Any] = {}
         self._event_format_cache_max_entries = 32
         # Chars→tokens ratio, calibrated from the last provider response
@@ -654,6 +642,25 @@ class ActorRuntime:
         # Compact decision provenance keyed by generation_id, added to the
         # generation span when that generation ends.
         self._decision_trace_attributes: dict[str, dict[str, Any]] = {}
+
+    def _select_context_view(
+        self, method: Any, call_context_view: Any = _MISSING, *, strategy: Any = None
+    ) -> Any:
+        """Resolve call, method, and resolved-strategy default view precedence."""
+        from nooa.strategies import get_default_strategy
+
+        base_method = getattr(method, "__func__", method)
+        method_context_view = getattr(base_method, "_strategy_context_view", None)
+        if call_context_view is not _MISSING:
+            if call_context_view is None:
+                raise TypeError("context_view must implement ContextView, not None")
+            return call_context_view
+        if method_context_view is not None:
+            return method_context_view
+        strategy = (
+            strategy or getattr(base_method, "_plan_strategy", None) or get_default_strategy()
+        )
+        return strategy.default_context_view
 
     def _event_format_for_event(self, event: Any) -> Any:
         """Return the FormatConfig to use when serializing an event.
@@ -687,8 +694,8 @@ class ActorRuntime:
     def _ensure_generation_lock_on_current_loop(self) -> None:
         """Recreate _generation_lock if the event loop changed (gl-212).
 
-        asyncio.Lock binds to the first loop that contends it. In the TUI,
-        the agent loop can be recreated after a crash or ESC-cancel, leaving
+        asyncio.Lock binds to the first loop that contends it. In an
+        interactive host, the agent loop can be recreated after a crash or cancel, leaving
         the lock bound to the dead loop. Recreating it avoids RuntimeError.
         """
         loop = asyncio.get_running_loop()
@@ -784,21 +791,13 @@ class ActorRuntime:
                 hm.context_limits_events_collapsed += n_to_archive
                 hm.context_limits_tokens_archived += int(n_to_archive * avg_event_tok)
 
-    def _included_event_ids(self) -> set[int] | None:
-        """``id()`` of the events this request renders (the query ``_phase_events`` applies).
+    def _included_event_ids(self) -> frozenset[str] | None:
+        """IDs of the events the selected view put in the last request.
 
-        None when no query applies (every event is rendered).
+        The view decides which events a request carries, so only that
+        selection is known. None before the first request of this runtime.
         """
-        em = self.event_manager
-        query = (
-            em.get_event_query()
-            or _scoped_events_var.get()
-            or _decorator_events_var.get()
-            or getattr(self.agent, "event_query", None)
-        )
-        if not query:
-            return None
-        return {id(e) for e in query.apply(em.values(), current_call_id=self._agent_call_id)}
+        return self._last_context_event_ids or None
 
     async def _call_with_recovery(
         self,
@@ -883,17 +882,10 @@ class ActorRuntime:
         call-specific information.
 
         Example:
-            # In DynamicContext expressions
-            @strategy(
-                CodeActStrategy(),
-                ScopedContext(events={
-                    "history": DynamicContext(
-                        "self.runtime.event_manager.filter(call_id=self.runtime.current_call.id)"
-                    )
-                })
-            )
-            async def my_method(self):
-                ...  # Only sees events from this method's call
+            # Inside a context view's assemble(agent, call):
+            for event in agent.event_manager.values():
+                if call.id in event.related_call_ids:
+                    yield event
 
             # Or directly in code
             current_id = self.runtime.current_call.id
@@ -931,66 +923,23 @@ class ActorRuntime:
     def truncation_config(self) -> "TruncationConfig":
         """Truncation configuration for the current generation call (RuntimeServices protocol).
 
-        Returns the method-level override (set by @strategy(truncation=...)) if active,
-        otherwise falls back to the agent-level config.
+        ``nooa.config.effective(TruncationConfig, self.agent)``: the method-level
+        override (set by @strategy(truncation=...)) if active, otherwise the
+        agent-level config.
         """
-        override = _current_truncation_config_var.get()
-        if override is not None:
-            return override
-        return self.agent._truncation
+        from nooa.config.effective import effective
+        from nooa.config.truncation_config import TruncationConfig
+
+        return effective(TruncationConfig, self.agent)
 
     async def decision_state_inputs(
         self,
     ) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
-        """Resolve context and events explicitly selected for a decision call.
+        """Assemble the selected view and encode its supporting decision state."""
+        from nooa.decisions.state import decision_context_from_items
 
-        Decision models receive a compact state object rather than the complete
-        chat prompt. Context is included only when supplied through decorator or
-        active ``ScopedContext`` overrides. Events are included only when an
-        effective ``EventQuery`` exists. Metadata and runtime-only events remain
-        excluded, matching their normal model-visibility contract.
-        """
-        from nooa.decisions.state import resolve_decision_context, select_decision_events
-
-        call = self._current_call
-        extra_context = {
-            "method": self._current_method,
-            "call_args": call.args if call is not None else (),
-            "call_kwargs": call.kwargs if call is not None else {},
-            "strategy": _current_strategy_var.get(),
-            "datetime": datetime,
-            "runtime": self,
-        }
-
-        async def _resolve_dynamic(key: str, value: DynamicContext) -> Any:
-            """Evaluate one dynamic decision context block with call state."""
-            try:
-                return await self.evaluate_expression(
-                    value.expr,
-                    extra_context=extra_context,
-                    error_mode="raise",
-                )
-            except Exception as exc:
-                raise ValueError(
-                    f"Failed to resolve decision context block {key!r} "
-                    f"from expression {value.expr!r}: {type(exc).__name__}: {exc}"
-                ) from exc
-
-        resolved_context = await resolve_decision_context(
-            decorator_context=_decorator_context_var.get(),
-            scoped_context=_scoped_blocks_var.get(),
-            disabled_keys=self.agent.context_manager.disabled(),
-            resolve_dynamic=_resolve_dynamic,
-        )
-        events = select_decision_events(
-            self.agent.event_manager.values(),
-            runtime_query=self.agent.event_manager.get_event_query(),
-            scoped_query=_scoped_events_var.get(),
-            decorator_query=_decorator_events_var.get(),
-            agent_query=getattr(self.agent, "event_query", None),
-            current_call_id=self._agent_call_id,
-        )
-        return resolved_context, events
+        items = await self._prepare_context(self._current_method)
+        return decision_context_from_items(items)
 
     async def decide(
         self, request: "DecisionRequest", *, include_raw_response: bool = False
@@ -1157,20 +1106,32 @@ class ActorRuntime:
 
         from nooa.unifiedllm.limits import context_limits_for, reduced_reply_params
 
-        # A limit a recovery learned earlier in this session (e.g. images): stay under it.
-        for recovery in self._request_recoveries:
-            recovery.before_request()
         # Build messages from context + events (timers inside _build_messages).
         # No proactive clamping — recovery is error-driven. If the API rejects
         # with ContextWindowExceededError, the except handler archives events,
         # rebuilds messages, and retries.
-        messages = await self._build_messages(
-            self._current_method,
-            call_args=self._current_call.args if self._current_call else (),
-            call_kwargs=self._current_call.kwargs if self._current_call else {},
-            tools=tools,
-            request_params=kwargs,
-        )
+        # Each build replaces the whole request: messages, event ids, trailing
+        # context and stats always come from the same render.
+        async def build(
+            params: dict[str, Any] = kwargs,
+            *,
+            call_tools: list[Any] | None = tools,
+            client: Any = None,
+        ) -> _BuiltRequest:
+            return await self._build_request(
+                self._current_method,
+                call_args=self._current_call.args if self._current_call else (),
+                call_kwargs=self._current_call.kwargs if self._current_call else {},
+                tools=call_tools,
+                request_params=params,
+                llm_client=client,
+            )
+
+        request = await build()
+        # A limit a recovery learned earlier in this session (e.g. images): keep
+        # this request under it. Recoveries see the events the view selected.
+        if [recovery for recovery in self._request_recoveries if recovery.before_send()]:
+            request = await build()
         _gen_hm = get_harness_metrics()
 
         # Get LLM client from context var (set by _execute_with_generation)
@@ -1180,11 +1141,9 @@ class ActorRuntime:
 
         current_generation_id = self._generation_id_stack[-1] if self._generation_id_stack else None
 
-        # Snapshot system prompt + dynamic context from the rendered messages
-        # (consumed by the ATIF exporter). Captured here, at render time.
-        _dynamic_context = _snapshot_llm_request(
-            self.event_manager, messages, current_generation_id or ""
-        )
+        # Record the system prompt and keep the trailing context captured at
+        # render time (both consumed by the ATIF exporter).
+        _record_system_prompt(self.event_manager, request.messages, current_generation_id or "")
 
         # --- Middleware: llm_call -------------------------------------------
         # record_turn() first so turn_count reflects THIS turn (1-indexed) —
@@ -1238,24 +1197,20 @@ class ActorRuntime:
             if has_mw:
                 from nooa.runtime.middleware import LLMCallContext
 
-                params: dict[str, Any] = {**kwargs, "tools": tools}
+                params: dict[str, Any] = {
+                    **kwargs,
+                    "tools": tools,
+                }
                 if output_model is not None:
                     params["output_model"] = output_model
                 ctx = LLMCallContext(
-                    messages=messages,
+                    messages=request.messages,
                     params=params,
                     agent=self.agent,
                     runtime=self,
                     client=llm_client,
-                    filtered_history=any(
-                        query is not None
-                        for query in (
-                            self.agent.event_manager.get_event_query(),
-                            _scoped_events_var.get(),
-                            _decorator_events_var.get(),
-                            self.agent.event_query,
-                        )
-                    ),
+                    context_view=_current_context_view_var.get(),
+                    event_ids=request.event_ids,
                 )
 
                 async def _core_llm(ctx: LLMCallContext) -> LLMCallContext:
@@ -1268,7 +1223,7 @@ class ActorRuntime:
                         method_name=self._current_method.__name__,
                         messages=ctx.messages,
                         generation_id=current_generation_id or "",
-                        context_stats=self._last_context_stats,
+                        context_stats=request.stats,
                     )
                     om = ctx.params.get("output_model", None)
                     call_params = {k: v for k, v in ctx.params.items() if k != "output_model"}
@@ -1291,16 +1246,13 @@ class ActorRuntime:
                 _emit_llm_start()
 
                 async def _rebuild_middleware_messages() -> None:
-                    nonlocal _dynamic_context
-                    ctx.messages = await self._build_messages(
-                        self._current_method,
-                        call_args=self._current_call.args if self._current_call else (),
-                        call_kwargs=self._current_call.kwargs if self._current_call else {},
-                        tools=ctx.params.get("tools"),
-                        request_params=ctx.params,
-                        llm_client=ctx.client,
+                    nonlocal request
+                    request = await build(
+                        ctx.params, call_tools=ctx.params.get("tools"), client=ctx.client
                     )
-                    _dynamic_context = _snapshot_llm_request(
+                    ctx.messages = request.messages
+                    ctx.event_ids = request.event_ids
+                    _record_system_prompt(
                         self.event_manager, ctx.messages, current_generation_id or ""
                     )
 
@@ -1347,9 +1299,9 @@ class ActorRuntime:
                     "on_messages_built",
                     agent=self.agent,
                     method_name=self._current_method.__name__,
-                    messages=messages,
+                    messages=request.messages,
                     generation_id=current_generation_id or "",
-                    context_stats=self._last_context_stats,
+                    context_stats=request.stats,
                 )
                 # Default prompt_cache_key to per-(agent, strategy) so:
                 #   - Parallel agents (same prefix) get distinct shards by
@@ -1375,21 +1327,15 @@ class ActorRuntime:
                 _emit_llm_start()
 
                 async def _rebuild_messages() -> None:
-                    nonlocal messages, _dynamic_context
-                    messages = await self._build_messages(
-                        self._current_method,
-                        call_args=self._current_call.args if self._current_call else (),
-                        call_kwargs=self._current_call.kwargs if self._current_call else {},
-                        tools=tools,
-                        request_params=_kwargs,
-                    )
-                    _dynamic_context = _snapshot_llm_request(
-                        self.event_manager, messages, current_generation_id or ""
+                    nonlocal request
+                    request = await build(_kwargs)
+                    _record_system_prompt(
+                        self.event_manager, request.messages, current_generation_id or ""
                     )
 
                 async def _call_llm() -> Any:
                     return await llm_client.acall(
-                        messages, tools=tools, output_model=output_model, **_kwargs
+                        request.messages, tools=tools, output_model=output_model, **_kwargs
                     )
 
                 def _recover_window(_cw_exc: BaseException) -> bool:
@@ -1439,7 +1385,7 @@ class ActorRuntime:
             )
         response.model_name = getattr(llm_client, "model", "") or response.model_name
         response.generation_id = current_generation_id or ""
-        response.dynamic_context = _dynamic_context
+        response.dynamic_context = request.dynamic_context
         _notify_llm_call(response=response)
         usage = response.usage
         if usage is not None and usage.input_tokens > 0:
@@ -1485,7 +1431,9 @@ class ActorRuntime:
             code: Python code to execute.
             builtins: Strategy-provided functions (return_result, message, method args, etc.)
             validate: Run planning language validation first.
-            wrap_in_function: If True, wrap code in async function and capture return value.
+            wrap_in_function: If True, return the value of a final expression (REPL
+                style). A cell always runs as an async body: top-level ``await``
+                and ``return`` work either way.
             timeout: Maximum execution time in seconds (default 30s). None to disable.
             tool_call_id: LLM's tool call ID for trace correlation (OpenAI format).
             execution_count: Execution number for Jupyter-style "Cell In[N]" filename.
@@ -1495,13 +1443,34 @@ class ActorRuntime:
                 guarded worker process instead of in-process. The surrounding
                 middleware pipeline, before/after_code_execution hooks and events
                 still run here on the parent, so the sandbox composes with them.
-            execution_namespace: When set, the cell runs in this namespace (its
-                globals persist across the call's cells); None runs it in a
-                fresh per-cell namespace.
+            execution_namespace: The namespace the cell runs in (its globals
+                persist across the call's cells). None (in-process): a fresh
+                namespace for this one cell. The sandbox backend takes none; its
+                worker owns the namespace.
 
         Returns:
             ExecutionResult with stdout, error, defined_methods, and optionally returned_value.
         """
+        if execution_namespace is None and sandbox_executor is None:
+            # One in-process engine: a direct call without a namespace runs in
+            # a fresh one (pass a namespace to keep the names a cell binds).
+            execution_namespace = ExecutionNamespace(reserved=RUNTIME_NAMES)
+            with execution_namespace.enter({}):
+                return await self.execute_code(
+                    code,
+                    builtins=builtins,
+                    validate=validate,
+                    wrap_in_function=wrap_in_function,
+                    timeout=timeout,
+                    tool_call_id=tool_call_id,
+                    execution_count=execution_count,
+                    restrictions=restrictions,
+                    execution_namespace=execution_namespace,
+                    framework_bindings=framework_bindings,
+                )
+        if execution_namespace is not None and sandbox_executor is not None:
+            raise ValueError("A sandbox cell runs in its worker's namespace, not an owned one")
+
         # --- Middleware: execute_python --------------------------------------
         em = self.event_manager
         mid = em._middleware_id
@@ -1575,10 +1544,6 @@ class ActorRuntime:
 
         result: ExecutionResult | None = None
         execution_exception: BaseException | None = None
-        stdout_token: contextvars.Token[Any] | None = None  # Track for cleanup in finally
-        stderr_token: contextvars.Token[Any] | None = None
-        stdin_token: contextvars.Token[Any] | None = None
-        media_token: contextvars.Token[Any] | None = None
         # Initialize buffer vars so the finally block can safely
         # isinstance-check them even if an early validation return
         # exited before they were assigned (caught by NameError previously).
@@ -1599,7 +1564,7 @@ class ActorRuntime:
 
             # The names every cell sees (core, media, strategies...): one registry,
             # shared with the sandbox worker. NOTE: stdout/stderr capture is
-            # handled by ContextVarStream wrappers installed below.
+            # installed below by CaptureScope (runtime/capture_scope.py).
             from nooa.runtime.namespace_providers import cell_namespace_names
 
             core_globals = {"self": self.agent, "asyncio": asyncio, **cell_namespace_names()}
@@ -1630,9 +1595,8 @@ class ActorRuntime:
                 exec_globals, effective_restrictions.blocked_modules
             )
 
+            # In-process only (the sandbox worker seeds its own namespace).
             if execution_namespace is not None:
-                if sandbox_executor is not None or not wrap_in_function:
-                    raise ValueError("Owned namespaces require the in-process async cell engine")
                 if framework_bindings is not None:
                     execution_namespace.update_framework(
                         _strip_blocked_modules(
@@ -1744,56 +1708,26 @@ class ActorRuntime:
             # leaking to the terminal as "<unknown>:N: SyntaxWarning: ..."
             #
             # Each async task gets its own buffers via contextvars, so parallel
-            # executions are isolated. TruncatingStringIO prevents LLMs from
-            # filling the context window.
+            # executions are isolated. The bounded capture streams keep LLMs
+            # from filling the context window.
             truncation_config = self.truncation_config
-            if execution_namespace is not None:
-                from nooa.runtime.capture_scope import CaptureScope
+            from nooa.runtime.capture_scope import CaptureScope
 
-                capture_scope = CaptureScope(truncation_config)
-                capture_scope.__enter__()
-                stdout_buffer, stderr_buffer = capture_scope.stdout, capture_scope.stderr
-                media_buffer = capture_scope.media
-            else:
-                capture = truncation_config.capture
-                stdout_buffer = _make_capture_buffer(capture.max_stdout, capture)
-                stderr_buffer = _make_capture_buffer(capture.max_stderr, capture)
-                stdout_token = _stdout_buffer_var.set(stdout_buffer)
-                stderr_token = _stderr_buffer_var.set(stderr_buffer)
-                # Block stdin reads for this async task (prevents hangs from input(), etc.)
-                stdin_token = _block_stdin_var.set(True)
-                # Media capture buffer for show() calls; scoped per cell by design.
-                media_buffer = _MediaBuffer(
-                    max_attachments=truncation_config.media_capture.max_attachments_per_execution
-                )
-                media_token = _media_buffer_var.set(media_buffer)
-
-                # Install stream wrappers around the CURRENT sys.stdout/sys.stderr/sys.stdin
-                # (which may have been replaced by pytest or other tools)
-                # We only wrap if not already wrapped, and we NEVER restore - the wrappers
-                # are transparent (fall through to original when no buffer/block is set) and
-                # must persist for parallel async executions to work correctly.
-                import sys
-
-                if not isinstance(sys.stdout, ContextVarStream):
-                    sys.stdout = ContextVarStream(sys.stdout, _stdout_buffer_var, "stdout")
-                if not isinstance(sys.stderr, ContextVarStream):
-                    sys.stderr = ContextVarStream(sys.stderr, _stderr_buffer_var, "stderr")
-                if not isinstance(sys.stdin, BlockedStdinWrapper):
-                    sys.stdin = BlockedStdinWrapper(sys.stdin)
+            capture_scope = CaptureScope(truncation_config)
+            capture_scope.__enter__()
+            stdout_buffer, stderr_buffer = capture_scope.stdout, capture_scope.stderr
+            media_buffer = capture_scope.media
 
             # Use the execution-cell filename for parser diagnostics as well as
             # compiled runtime tracebacks.
-            cell_filename = f"Cell In[{execution_count}]"
-            if execution_namespace is not None:
-                # A retained helper must keep its original source even when a
-                # later handle restarts the visible execution counter at one.
-                cell_filename += (
-                    f" [ns:{execution_namespace.identity}:{execution_namespace.epoch + 1}]"
-                )
+            # A retained helper must keep its original source even when a later
+            # handle restarts the visible execution counter at one.
+            cell_filename = (
+                f"Cell In[{execution_count}]"
+                f" [ns:{execution_namespace.identity}:{execution_namespace.epoch + 1}]"
+            )
 
             # Parse AST to find method definitions
-            source_code = code
             try:
                 tree = ast.parse(code, filename=cell_filename)
             except SyntaxError as e:
@@ -1841,8 +1775,6 @@ class ActorRuntime:
                         get_harness_metrics().implicit_return()
 
             returned_value = _NO_RETURN
-            captured_locals: dict[str, Any] = {}
-            wrapper_line_offset = 0  # Lines of wrapper before user code (for error adjustment)
 
             def _frozen_output() -> dict[str, Any]:
                 """Freeze the capture scope, then read this cell's captured output.
@@ -1854,214 +1786,32 @@ class ActorRuntime:
                 if capture_scope is not None:
                     capture_scope.finish()
                 return {
-                    "stdout": stdout_buffer.getvalue(),
-                    "stderr": stderr_buffer.getvalue(),
+                    "stdout": _render_capture(stdout_buffer, truncation_config.capture),
+                    "stderr": _render_capture(stderr_buffer, truncation_config.capture),
                     "images": media_buffer.blocks if media_buffer is not None else [],
                 }
 
             try:
-                if execution_namespace is not None:
-                    from nooa.runtime.async_safety import agent_async_safety_context
+                from nooa.runtime.async_safety import agent_async_safety_context
 
-                    async def run_owned_cell():
-                        # Authorize the task actually executing the cell. wait_for
-                        # may use this same task (e.g. positive timeouts on 3.13),
-                        # so completion also checks the actual generation identity.
-                        with execution_namespace.executing_cell(), agent_async_safety_context():
-                            return await execution_namespace.cell(code, cell_filename)
+                async def run_owned_cell():
+                    # Authorize the task actually executing the cell. wait_for
+                    # may use this same task (e.g. positive timeouts on 3.13),
+                    # so completion also checks the actual generation identity.
+                    with execution_namespace.executing_cell(), agent_async_safety_context():
+                        return await execution_namespace.cell(code, cell_filename)
 
-                    if timeout is None:
-                        result_value = await run_owned_cell()
-                    else:
-                        result_value = await run_with_deadline(run_owned_cell(), timeout)
-                    if has_explicit_return or (implicit_return_added and result_value is not None):
-                        returned_value = result_value
-                elif wrap_in_function:
-                    # REPL mode: wrap entire code in async function to capture return
-                    # Use try/finally to capture locals regardless of how function exits
-                    indented = self._indent_code(code, "        ")
-                    # Initialize the captured locals dict in exec_globals
-                    exec_globals["__repl_captured_locals__"] = {}
-
-                    # Build global declarations for session variables (REPL persistence)
-                    # This allows code like `x = x + 5` to work when x was defined in a prior call
-                    # Without this, Python sees `x = ...` and marks x as local, failing on the RHS
-                    # We need to declare as global any variable that was passed in builtins
-                    global_vars = [
-                        name
-                        for name, val in (builtins or {}).items()
-                        if (
-                            not name.startswith("_")
-                            and name not in ("self", "asyncio", "__builtins__")
-                            and not callable(val)
-                            and not isinstance(val, types.ModuleType)
-                        )
-                    ]
-                    global_decl = f"    global {', '.join(global_vars)}\n" if global_vars else ""
-
-                    # Build the set of global var names for the finally block
-                    global_var_set = set(global_vars)
-
-                    # Calculate wrapper header line count for error line adjustment
-                    # User code starts after: "async def __repl_wrapper__():\n" + global_decl + "    try:\n"
-                    wrapper_header = f"async def __repl_wrapper__():\n{global_decl}    try:\n"
-                    wrapper_line_offset = wrapper_header.count("\n")
-
-                    wrapper = f"""async def __repl_wrapper__():
-{global_decl}    try:
-{indented}
-    finally:
-        # Capture locals for REPL persistence (exclude internals and builtins)
-        # Also capture updated global variables that were declared global
-        __repl_captured_locals__.update({{
-            k: v for k, v in locals().items()
-            if not k.startswith('_') and k not in ('self', 'asyncio')
-        }})
-        # Capture updated values of global variables we declared
-        for _gvar in {repr(global_var_set)}:
-            if _gvar in globals():
-                __repl_captured_locals__[_gvar] = globals()[_gvar]
-"""
-                    # Register wrapper with linecache so traceback can show source lines
-                    linecache.cache[cell_filename] = (
-                        len(wrapper),
-                        None,
-                        wrapper.splitlines(keepends=True),
-                        cell_filename,
-                    )
-
-                    exec(compile(wrapper, cell_filename, "exec"), exec_globals)
-                    # Execute with async safety (blocks Future.result() etc from event loop)
-                    from nooa.runtime.async_safety import agent_async_safety_context
-
-                    coro = exec_globals["__repl_wrapper__"]()
-                    with agent_async_safety_context():
-                        if timeout is not None:
-                            result_value = await run_with_deadline(coro, timeout)
-                        else:
-                            result_value = await coro
-
-                    # Extract captured locals (filter out non-serializable/internal items)
-                    captured_locals = _extract_captured_locals(exec_globals)
-                    # Same-cell names (imports, dicts, ...) were wrapper locals. Publish
-                    # them into this cell's exec_globals, which is the __globals__ of the
-                    # top-level functions re-bound below, so those functions still
-                    # resolve them when called from a later cell (and their default
-                    # arguments evaluate). Mirrors sandbox/cell_core.py, which writes the
-                    # captured locals back into its namespace before re-binding.
-                    exec_globals.update(captured_locals)
-
-                    # Capture return value based on return type:
-                    # - Explicit return: always capture (even None)
-                    # - Implicit return: only capture non-None (like IPython)
-                    if has_explicit_return:
-                        returned_value = result_value
-                    elif implicit_return_added and result_value is not None:
-                        # Suppress None from implicit returns (matches IPython behavior)
-                        returned_value = result_value
-
-                    # Still extract method definitions for helper functions
-                    # Re-execute just the function defs to bind them
-                    func_defs: list[ast.stmt] = [
-                        n
-                        for n in tree.body
-                        if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
-                    ]
-                    if func_defs:
-                        func_tree = ast.Module(body=func_defs, type_ignores=[])
-                        # Persisted helpers are compiled directly from the cell
-                        # AST, not through the async wrapper. Keep their source
-                        # cache aligned before decorators inspect their bodies.
-                        linecache.cache[cell_filename] = (
-                            len(source_code),
-                            None,
-                            source_code.splitlines(keepends=True),
-                            cell_filename,
-                        )
-                        exec(compile(func_tree, cell_filename, "exec"), exec_globals)
-                        # The wrapper's finally block captured the wrapped
-                        # function objects. Persist the direct-compiled versions
-                        # instead so later calls use source-relative line numbers.
-                        for node in func_defs:
-                            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                                if node.name in exec_globals:
-                                    captured_locals[node.name] = exec_globals[node.name]
-
-                    # Attach source code to defined functions for has_ellipsis_body() detection
-                    for method_name, method_code in method_sources.items():
-                        if method_name in exec_globals and callable(exec_globals[method_name]):
-                            try:
-                                exec_globals[method_name]._generated_source = method_code
-                            except (AttributeError, TypeError):
-                                # Some built-in functions don't allow attribute assignment
-                                pass
+                if timeout is None:
+                    result_value = await run_owned_cell()
                 else:
-                    # Original mode: separate function defs from other statements
-                    func_defs = [
-                        n
-                        for n in tree.body
-                        if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
-                    ]
-                    other_stmts: list[ast.stmt] = [
-                        n
-                        for n in tree.body
-                        if not isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
-                    ]
+                    result_value = await run_with_deadline(run_owned_cell(), timeout)
+                # Explicit return: always capture (even None); implicit: non-None only.
+                if has_explicit_return or (implicit_return_added and result_value is not None):
+                    returned_value = result_value
 
-                    # Execute function definitions
-                    if func_defs:
-                        func_tree = ast.Module(body=func_defs, type_ignores=[])
-                        exec(compile(func_tree, cell_filename, "exec"), exec_globals)
-
-                    # Execute other statements
-                    if other_stmts:
-                        other_tree = ast.Module(body=other_stmts, type_ignores=[])
-                        has_await = any(isinstance(n, ast.Await) for n in ast.walk(other_tree))
-                        if has_await:
-                            other_code = ast.unparse(other_tree)
-                            indented = "\n".join("    " + line for line in other_code.split("\n"))
-                            wrapper = f"async def __wrapper__():\n{indented}"
-                            # Register wrapper with linecache so traceback can show source lines
-                            linecache.cache[cell_filename] = (
-                                len(wrapper),
-                                None,
-                                wrapper.splitlines(keepends=True),
-                                cell_filename,
-                            )
-                            exec(compile(wrapper, cell_filename, "exec"), exec_globals)
-                            # Execute with async safety (blocks Future.result() etc)
-                            from nooa.runtime.async_safety import (
-                                agent_async_safety_context,
-                            )
-
-                            coro = exec_globals["__wrapper__"]()
-                            with agent_async_safety_context():
-                                if timeout is not None:
-                                    await run_with_deadline(coro, timeout)
-                                else:
-                                    await coro
-                        else:
-                            # Sync code execution - enable async safety for Future.result() etc
-                            from nooa.runtime.async_safety import (
-                                agent_async_safety_context,
-                            )
-
-                            with agent_async_safety_context():
-                                exec(compile(other_tree, cell_filename, "exec"), exec_globals)
-
-                # The owned compiler attaches source once, by lexical definition,
-                # including nested/class methods; never overwrite it by bare name.
-                if execution_namespace is None:
-                    for method_name, method_code in method_sources.items():
-                        if method_name in exec_globals and callable(exec_globals[method_name]):
-                            try:
-                                exec_globals[method_name]._generated_source = method_code
-                            except (AttributeError, TypeError):
-                                # Some built-in functions don't allow attribute assignment
-                                pass
-
-                # Helpers stay as REPL locals (captured via __repl_captured_locals__).
-                # The names list is kept in ExecutionResult.defined_methods for feedback only.
+                # The owned compiler attaches ``_generated_source`` by lexical
+                # definition (nested/class methods included). The names list
+                # is kept in ExecutionResult.defined_methods for feedback only.
                 defined_methods: dict[str, Any] = {
                     method_name: exec_globals[method_name]
                     for method_name in method_sources
@@ -2074,18 +1824,10 @@ class ActorRuntime:
                     defined_methods=defined_methods,
                     returned_value=returned_value,
                     explicit_return=has_explicit_return,
-                    captured_locals=captured_locals,
-                    wrapper_line_offset=wrapper_line_offset,
                 )
                 return result
 
             except ExecutionSignal as sig:
-                # Extract captured locals even on signal (IPython behavior).
-                # The wrapper function's finally block still runs before this handler,
-                # populating exec_globals["__repl_captured_locals__"] with all variables
-                # that were defined before the signal was raised.
-                captured_locals = _extract_captured_locals(exec_globals)
-
                 result = ExecutionResult(
                     **_frozen_output(),
                     error=None,  # NOT an error
@@ -2093,8 +1835,6 @@ class ActorRuntime:
                     defined_methods={},
                     returned_value=_NO_RETURN,
                     explicit_return=False,
-                    captured_locals=captured_locals,
-                    wrapper_line_offset=wrapper_line_offset,
                 )
                 return result
 
@@ -2107,8 +1847,6 @@ class ActorRuntime:
                 # ordinary execution error so one cell cannot terminate the parent run.
                 # NOTE: asyncio.CancelledError (also BaseException) is deliberately NOT
                 # caught here — real cancellation must still propagate.
-                captured_locals = _extract_captured_locals(exec_globals)
-
                 # ExecutionResult.error is typed Exception | None, so wrap the
                 # BaseException in a RuntimeError (original kept as __cause__).
                 wrapped = RuntimeError(
@@ -2124,26 +1862,16 @@ class ActorRuntime:
                     defined_methods={},
                     returned_value=_NO_RETURN,
                     explicit_return=False,
-                    captured_locals=captured_locals,
-                    wrapper_line_offset=wrapper_line_offset,
                 )
                 return result
 
             except Exception as e:
-                # Extract captured locals even on error (IPython behavior).
-                # The wrapper function's finally block still runs before this handler,
-                # populating exec_globals["__repl_captured_locals__"] with all variables
-                # that were defined before the exception was raised.
-                captured_locals = _extract_captured_locals(exec_globals)
-
                 result = ExecutionResult(
                     **_frozen_output(),
                     error=e,
                     defined_methods={},
                     returned_value=_NO_RETURN,
                     explicit_return=False,
-                    captured_locals=captured_locals,
-                    wrapper_line_offset=wrapper_line_offset,
                 )
                 return result
 
@@ -2162,7 +1890,10 @@ class ActorRuntime:
                 if results is None:
                     results = []
                     error.execution_results = results  # type: ignore[attr-defined]
-                results.append(ExecutionResult(**_frozen_output(), cancelled=True))
+                # No await runs between setting the buffers and defining
+                # _frozen_output, so a cancellation cannot arrive before it exists.
+                frozen = _frozen_output()  # pyright: ignore[reportPossiblyUnboundVariable]
+                results.append(ExecutionResult(**frozen, cancelled=True))
             raise
         finally:
             # NOTE: We do NOT restore sys.stdout/sys.stderr here.
@@ -2170,34 +1901,13 @@ class ActorRuntime:
             # when no buffer is set) and must persist for parallel async executions.
 
             # A capture scope leases the buffer: check the buffer it wraps.
-            captured = capture_scope.stdout.buffer if capture_scope is not None else stdout_buffer
-            if isinstance(captured, TruncatingStringIO) and captured.was_truncated:
-                from nooa.agentdoc._format_observation import record_truncation
-
-                record_truncation("capture.max_stdout")
             if capture_scope is not None:
-                capture_scope.__exit__(None, None, None)
+                captured = capture_scope.stdout.buffer
+                if isinstance(captured, SharedTextStream) and not captured.snapshot().complete:
+                    from nooa.agentdoc._format_observation import record_truncation
 
-            # Reset task-local stdout/stderr buffers and stdin blocking (only if they were set)
-            if stdout_token is not None:
-                _stdout_buffer_var.reset(stdout_token)
-            if stderr_token is not None:
-                _stderr_buffer_var.reset(stderr_token)
-            if stdin_token is not None:
-                _block_stdin_var.reset(stdin_token)
-            if media_token is not None:
-                _media_buffer_var.reset(media_token)
-            # Close file handles for file-backed buffers (but keep files on disk
-            # so the LLM can reference the full output via the path in the notice).
-            # stdout_buffer/stderr_buffer may not be defined if an early return
-            # (validation, SyntaxError) exited before buffer creation.
-            try:
-                if isinstance(stdout_buffer, FileBackedTruncatingStringIO):
-                    stdout_buffer.close()
-                if isinstance(stderr_buffer, FileBackedTruncatingStringIO):
-                    stderr_buffer.close()
-            except NameError:
-                pass
+                    record_truncation("capture.max_stdout")
+                capture_scope.__exit__(None, None, None)
             # Reset parent agent context
             _parent_agent_var.reset(parent_token)
             # The one place a cell's stderr is finalized, for every backend
@@ -2501,7 +2211,10 @@ class ActorRuntime:
             if error_mode == "raise":
                 raise
             elif error_mode == "show":
-                return f"{{ERROR: {e}}}"
+                from nooa.placeholders import bound_placeholder_text
+
+                limit = self.truncation_config.placeholder_chars
+                return f"{{ERROR: {bound_placeholder_text(str(e), limit)}}}"
             else:  # silent
                 return None
 
@@ -2510,6 +2223,8 @@ class ActorRuntime:
         text: str,
         extra_context: dict[str, Any] | None = None,
         error_mode: str = "show",
+        *,
+        placeholder_chars: int | None | Literal["config"] = "config",
     ) -> str:
         """
         Expand {expression} placeholders in text using runtime context.
@@ -2518,6 +2233,10 @@ class ActorRuntime:
             text: Text with {expression} placeholders
             extra_context: Additional variables for evaluation
             error_mode: How to handle errors ("show", "silent", "raise")
+            placeholder_chars: Most characters one placeholder inserts
+                (``None``: whole); ``"config"``: the agent's effective
+                ``TruncationConfig.placeholder_chars``. The ``{ERROR: ...}``
+                text of a failed expression always uses the config.
 
         Returns:
             Text with expressions evaluated and substituted
@@ -2530,8 +2249,13 @@ class ActorRuntime:
         """
         import string
 
+        from nooa.placeholders import render_placeholder
+
         if not text or "{" not in text:
             return text
+        prefill = self.truncation_config.prefill_format  # the agent's limits for values
+        if placeholder_chars == "config":
+            placeholder_chars = self.truncation_config.placeholder_chars
 
         # Use Python's built-in formatter to parse the template
         # This handles format specs, conversions (!r, !s, !a), and escaped braces
@@ -2559,18 +2283,26 @@ class ActorRuntime:
                     result_parts.append(placeholder)
                     continue
 
-                # Apply conversion (!r, !s, !a)
-                if conversion == "r":
-                    value = repr(value)
-                elif conversion == "s":
-                    value = str(value)
-                elif conversion == "a":
-                    value = ascii(value)
-
-                # Apply format spec
+                # The value as bounded text (nooa.placeholders): a
+                # str whole up to the cut, any other value through the
+                # snapshot; a conversion or format spec as written, then cut.
                 if format_spec:
+                    if conversion in ("r", "s", "a"):
+                        # Converted before the format try: a failing repr/str/ascii
+                        # raises in every mode, like {v!s} without a spec.
+                        # The whole converted text: the spec applies to it, and
+                        # render_placeholder cuts only its result, once.
+                        value = formatter.convert_field(value, conversion)
                     try:
-                        result_parts.append(format(value, format_spec))
+                        result_parts.append(
+                            render_placeholder(
+                                value,
+                                None,
+                                format_spec,
+                                max_chars=placeholder_chars,
+                                prefill=prefill,
+                            )
+                        )
                     except Exception:
                         if error_mode == "silent":
                             # Keep original placeholder on format error
@@ -2582,7 +2314,11 @@ class ActorRuntime:
                         else:
                             result_parts.append(f"{{{field_name}:{format_spec} | FORMAT ERROR}}")
                 else:
-                    result_parts.append(str(value))
+                    result_parts.append(
+                        render_placeholder(
+                            value, conversion, max_chars=placeholder_chars, prefill=prefill
+                        )
+                    )
 
         return "".join(result_parts)
 
@@ -2850,11 +2586,11 @@ class ActorRuntime:
         """Execute a method that needs LLM generation."""
         base_method = getattr(method, "__func__", method)
         try:
-            method_params = inspect.signature(method).parameters
+            user_params = inspect.signature(method).parameters
         except (TypeError, ValueError):
-            method_params = {}
-        has_user_llm_param = "llm" in method_params
-        has_user_decision_model_param = "decision_model" in method_params
+            user_params = {}
+        has_user_llm_param = "llm" in user_params
+        has_user_decision_model_param = "decision_model" in user_params
 
         # Extract framework parameters (don't pass to generated method)
         call_strategy = kwargs.pop("_strategy", None)
@@ -2865,6 +2601,9 @@ class ActorRuntime:
             else _MISSING
         )
         call_session_locals = kwargs.pop("_session_locals", None)
+        call_context_view = (
+            kwargs.pop("context_view", _MISSING) if "context_view" not in user_params else _MISSING
+        )
 
         # Get strategy with priority: call-level > decorator > default
         decorator_strategy = getattr(base_method, "_plan_strategy", None)
@@ -2888,6 +2627,10 @@ class ActorRuntime:
         strategy = call_strategy or decorator_strategy or get_default_strategy()
         uses_decision_model = bool(
             isinstance(strategy, GenerationStrategyABC) and strategy.uses_decision_model
+        )
+
+        selected_context_view = self._select_context_view(
+            method, call_context_view, strategy=strategy
         )
 
         # Resolve LLM client with priority: call-level > @strategy decorator > agent's default.
@@ -2994,6 +2737,11 @@ class ActorRuntime:
         # Resolve truncation config: method-level @strategy(truncation=...) > agent-level
         method_truncation = getattr(base_method, "_strategy_truncation", None)
         resolved_truncation = self.agent._truncation.merge_with(method_truncation)
+        # The same for other config models: @strategy(configs=...) > the agent's configs=.
+        resolved_configs = layer_configs(
+            getattr(self.agent, "_configs", None) or {},
+            getattr(base_method, "_strategy_configs", None) or {},
+        )
 
         # Mark that we're in a generation session
         # This allows nested ellipsis method calls to execute inline without deadlocking
@@ -3082,31 +2830,66 @@ class ActorRuntime:
                 raw_docstring = getattr(method, "__doc__", None)
                 expanded_docstring = None
                 if raw_docstring:
-                    expanded_docstring = await self.expand_variables(
-                        raw_docstring, extra_context=merged_kwargs, error_mode="silent"
-                    )
+                    # Under this method's limits (its @strategy(truncation=...)),
+                    # as everything else the call renders.
+                    docstring_token = _current_truncation_config_var.set(resolved_truncation)
+                    docstring_configs_token = _current_configs_var.set(resolved_configs)
+                    docstring_owner_token = _current_config_owner_var.set(self.agent)
+                    try:
+                        expanded_docstring = await self.expand_variables(
+                            raw_docstring, extra_context=merged_kwargs, error_mode="silent"
+                        )
+                    finally:
+                        _current_config_owner_var.reset(docstring_owner_token)
+                        _current_configs_var.reset(docstring_configs_token)
+                        _current_truncation_config_var.reset(docstring_token)
+
+                # The method wrapper assigns the call id, also under @no_trace.
+                # Paths that bypass it on this agent (standalone functions) get
+                # a fresh id. CodeAct stores its display-only Task event tag
+                # separately on call.task_tag.
+                dispatched = _generation_call_var.get()
+                if dispatched is not None and dispatched[0] is self.agent.event_manager:
+                    call_id = dispatched[1]
+                else:
+                    call_id = str(uuid4())
+                enclosing_call = _current_call_var.get()
+
+                # Snapshot inherited + local context before CurrentCall is built.
+                parent_ctx = _decorator_context_var.get()
+                own_ctx = getattr(getattr(method, "__func__", method), "_strategy_context", None)
+                merged_ctx: dict[str, Any] | None = None
+                if parent_ctx or own_ctx:
+                    merged_ctx = {**(parent_ctx or {}), **(own_ctx or {})}
 
                 # Use the shared builder so Annotated parameter specs reach
                 # prefill rendering on agent calls as well as nested strategy calls.
-                # Pass runtime identity, expanded instructions and caller state at
-                # construction. Events must match the wrapper's call ID, not a
-                # builder-generated one.
-                call = CurrentCall.from_method(
-                    method,
-                    args=args,
-                    kwargs=kwargs,
-                    parent_id=(
-                        self._agent_call_stack[-2] if len(self._agent_call_stack) >= 2 else None
+                # Pass the call identity, expanded instructions and caller state at
+                # construction; the invocation facts views read are added before
+                # the call is published. Per-request facts (model, window, budget,
+                # formatting, scoped context) are filled in by _prepare_context().
+                call = dataclasses.replace(
+                    CurrentCall.from_method(
+                        method,
+                        args=args,
+                        kwargs=kwargs,
+                        parent_id=enclosing_call.id if enclosing_call is not None else None,
+                        call_id=call_id,
+                        method_name=method_name,
+                        docstring=expanded_docstring,
+                        session_locals=call_session_locals,
                     ),
-                    call_id=self._agent_call_id or str(uuid4()),
-                    method_name=method_name,
-                    docstring=expanded_docstring,
-                    session_locals=call_session_locals,
+                    strategy=strategy,
+                    _method=method,
+                    _decorator_context=merged_ctx,
                 )
 
                 # Store current call context in context vars for RuntimeServices.generate()
                 # Using context vars (not instance attrs) allows parallel nested calls
                 call_token = _current_call_var.set(call)
+                generation_call_token = _generation_call_var.set(
+                    (self.agent.event_manager, call_id)
+                )
                 method_token = _current_method_var.set(method)
                 llm_token = _current_llm_var.set(llm_client)
                 decision_model_token = _current_decision_model_var.set(decision_model)
@@ -3115,30 +2898,14 @@ class ActorRuntime:
                     llm_selection_source
                 )
                 truncation_token = _current_truncation_config_var.set(resolved_truncation)
+                configs_token = _current_configs_var.set(resolved_configs)
+                config_owner_token = _current_config_owner_var.set(self.agent)
                 event_format_token = _current_event_format_var.set(
                     resolved_truncation.event_format.model_dump()
                 )
+                context_view_token = _current_context_view_var.set(selected_context_view)
 
-                # Propagate decorator context to nested calls:
-                # merge parent's inherited context with this method's @strategy(context={...})
-                parent_ctx = _decorator_context_var.get()
-                own_ctx = getattr(getattr(method, "__func__", method), "_strategy_context", None)
-                merged_ctx: dict[str, Any] | None = None
-                if parent_ctx or own_ctx:
-                    merged_ctx = {}
-                    if parent_ctx:
-                        merged_ctx.update(parent_ctx)
-                    if own_ctx:
-                        merged_ctx.update(own_ctx)
                 decorator_ctx_token = _decorator_context_var.set(merged_ctx)
-
-                # Propagate decorator events to nested calls:
-                # Use this method's EventQuery if present, otherwise inherit parent's
-                parent_evt = _decorator_events_var.get()
-                own_evt = getattr(getattr(method, "__func__", method), "_strategy_events", None)
-                # EventQuery: child overrides parent (not merged like context dicts)
-                active_evt = own_evt if own_evt is not None else parent_evt
-                decorator_evt_token = _decorator_events_var.set(active_evt)
 
                 try:
                     # Set current strategy context var (_prepare_context reads it)
@@ -3152,15 +2919,18 @@ class ActorRuntime:
                 finally:
                     # Restore previous context var values
                     _current_call_var.reset(call_token)
+                    _generation_call_var.reset(generation_call_token)
                     _current_method_var.reset(method_token)
                     _current_llm_var.reset(llm_token)
                     _current_decision_model_var.reset(decision_model_token)
                     _current_llm_model_name_var.reset(llm_model_name_token)
                     _current_llm_selection_source_var.reset(llm_selection_source_token)
                     _current_truncation_config_var.reset(truncation_token)
+                    _current_configs_var.reset(configs_token)
+                    _current_config_owner_var.reset(config_owner_token)
                     _current_event_format_var.reset(event_format_token)
+                    _current_context_view_var.reset(context_view_token)
                     _decorator_context_var.reset(decorator_ctx_token)
-                    _decorator_events_var.reset(decorator_evt_token)
             else:
                 raise TypeError(f"Expected GenerationStrategy instance, got {type(strategy)}")
         except BaseException as e:
@@ -3205,152 +2975,90 @@ class ActorRuntime:
             # (handles nested generation sessions correctly)
             _in_generation_session.set(prev_in_session)
 
-    def _indent_code(self, code: str, indent: str) -> str:
-        """Indent each line of code, preserving multiline string indentation."""
-        lines = code.split("\n")
-        try:
-            # Tokenize to find string literals
-            tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
-
-            # Track which lines are continuation lines of multiline strings
-            # Uses 0-indexed line numbers to match enumerate(lines)
-            string_ranges = set()
-            fstring_middle_type = getattr(tokenize, "FSTRING_MIDDLE", None)
-
-            for token in tokens:
-                # Check for STRING tokens or FSTRING_MIDDLE (Python 3.12+)
-                if token.type == tokenize.STRING or (
-                    fstring_middle_type and token.type == fstring_middle_type
-                ):
-                    # Convert 1-based tokenizer positions to 0-indexed
-                    start_line = token.start[0] - 1
-                    end_line = token.end[0] - 1
-
-                    # Check if this token spans multiple lines
-                    if end_line > start_line:
-                        # Mark continuation lines (not the first line, but include the last)
-                        for line_idx in range(start_line + 1, end_line + 1):
-                            string_ranges.add(line_idx)
-
-            # Indent normal lines, preserve string continuation lines
-            result_lines = []
-            for idx, line in enumerate(lines):
-                if idx in string_ranges:
-                    # String continuation - keep as-is
-                    result_lines.append(line)
-                else:
-                    # Normal code - add indent
-                    result_lines.append(indent + line)
-
-            return "\n".join(result_lines)
-        except (tokenize.TokenError, IndentationError):
-            # Fallback to simple indentation if tokenization fails
-            return "\n".join(indent + line for line in lines)
-
     async def _prepare_context(
         self,
         method: Any,
         call_args: tuple[Any, ...] = (),
         call_kwargs: dict[str, Any] | None = None,
-    ) -> list[ResolvedBlock]:
-        """Gather all blocks, resolve DynamicContext values, return list[ResolvedBlock].
+        *,
+        llm_client: Any = None,
+        limits: "ContextLimits | None" = None,
+        context_budget: int | None = None,
+        count_tokens: Callable[[str], int] | None = None,
+    ) -> Any:
+        """Snapshot call facts, resolve the view, and collect its ordered items.
 
-        Thin wrapper around context_builder.build_context() that constructs
-        the resolve function and strategy from the current runtime state.
-
-        DynamicContext expression errors are displayed inline in the block content
-        (not raised), so a single broken expression doesn't crash the whole
-        context build.
-
-        Args:
-            method: Method being generated
-            call_args: Current call positional arguments
-            call_kwargs: Current call keyword arguments
-
-        Returns:
-            Ordered list of ResolvedBlock ready for render_context()
+        This is the one place per-request facts are resolved: the model and
+        window come from the client and ``limits`` the request is sent with.
+        Content selection and ordering belong entirely to the selected view.
         """
-        from nooa.runtime.context_builder import build_context
+        from dataclasses import replace
 
-        tc = self.agent._truncation
-        call_kwargs = call_kwargs or {}
+        from nooa.context_view import collect_context_items
+        from nooa.strategies.current_call import CurrentCall
+        from nooa.unifiedllm.limits import context_limits_for
 
-        # Get current strategy
-        strategy = getattr(method, "_plan_strategy", None)
+        call = _current_call_var.get()
+        if call is None:
+            try:
+                base_call = CurrentCall.from_method(method, call_args, call_kwargs or {})
+            except (OSError, TypeError):
+                base_call = CurrentCall(
+                    id=str(uuid4()),
+                    method_name=getattr(method, "__name__", "generate"),
+                    decorator="plan",
+                    args=call_args,
+                    kwargs=call_kwargs or {},
+                )
+        else:
+            base_call = call
+
+        base_method = getattr(method, "__func__", method)
+        parent_context = _decorator_context_var.get()
+        own_context = getattr(base_method, "_strategy_context", None)
+        decorator_context = base_call.decorator_context
+        if decorator_context is None and (parent_context or own_context):
+            decorator_context = {**(parent_context or {}), **(own_context or {})}
+
+        strategy = base_call.strategy or getattr(base_method, "_plan_strategy", None)
+        strategy = strategy or _current_strategy_var.get()
         if strategy is None:
-            strategy = _current_strategy_var.get()
+            from nooa.strategies import get_default_strategy
 
-        # Build evaluation context for DynamicContext expressions
-        extra_context = {
-            "method": method,
-            "call_args": call_args,
-            "call_kwargs": call_kwargs,
-            "strategy": strategy,
-            "datetime": datetime,
-            "runtime": self,
-        }
+            strategy = get_default_strategy()
+        if llm_client is None:
+            llm_client = _current_llm_var.get() or getattr(self.agent, "_llm", None)
+            if getattr(strategy, "uses_decision_model", False):
+                llm_client = _current_decision_model_var.get()
+        if limits is None:
+            limits = context_limits_for(llm_client)
+        strategy = strategy.context_strategy
 
-        # Hoist the format kwargs out of the resolve loop — same FormatConfig for
-        # every block this turn, no need to re-dump per resolve.
-        ctx_block_kwargs = tc.context_block_format.model_dump()
-
-        async def _resolve_value(key: str, value: str | DynamicContext) -> str:
-            """Resolve a value (static str or DynamicContext) to a string.
-
-            Errors are displayed inline as "ExceptionType: message" so the
-            LLM can see and fix the problem. Unlike codeact errors (which
-            include full tracebacks), context block errors omit tracebacks
-            because the source is a short expression, not user-written code.
-            """
-            if isinstance(value, DynamicContext):
-                try:
-                    result = await self.evaluate_expression(
-                        value.expr, extra_context=extra_context, error_mode="raise"
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "DynamicContext block %r failed to resolve: %s: %s (expr: %s)",
-                        key,
-                        type(e).__name__,
-                        e,
-                        value.expr,
-                    )
-                    return f"{type(e).__name__}: {e}"
-                if result is None:
-                    return "None"
-                if isinstance(result, str):
-                    return result
-                from nooa.agentdoc import pformat as _pformat_value
-
-                return _pformat_value(result, unquote_strings=True, **ctx_block_kwargs)
-            return value
-
-        build_result = await build_context(
-            context_manager=self.agent.context_manager,
-            event_manager=self.agent.event_manager,
+        call = replace(
+            base_call,
+            agent=self.agent,
             strategy=strategy,
-            resolve_fn=_resolve_value,
-            decorator_context=_decorator_context_var.get(),
-            scoped_context=_scoped_blocks_var.get(),
-            runtime_event_query=self.agent.event_manager.get_event_query(),
-            decorator_event_query=_decorator_events_var.get(),
-            scoped_event_query=_scoped_events_var.get(),
-            agent_event_query=getattr(self.agent, "event_query", None),
-            current_call_id=self._agent_call_id,
-            context_block_format=tc.context_block_format,
+            model=getattr(llm_client, "model", None) or None,
+            context_window=limits.context_window,
+            context_budget=context_budget,
+            _context_format=self.truncation_config.context_block_format,
+            _context_token_counter=count_tokens,
+            _method=method,
+            _decorator_context=decorator_context,
+            _scoped_context=_scoped_blocks_var.get(),
         )
 
-        # Apply the resolved cache (the only side effect)
-        self.agent.context_manager._update_resolved(build_result.resolved_cache)
-
-        # Hidden APIs must not leave even an empty guidance tag in the prompt.
-        # Filter the resolved blocks without mutating persistent registration,
-        # so a later visibility change can expose the guidance again.
-        from nooa.agentdoc.visibility import is_hidden_field
-
-        if is_hidden_field(self.agent, "events"):
-            return [block for block in build_result.blocks if block.key != "events_api"]
-        return build_result.blocks
+        view = _current_context_view_var.get()
+        if view is None:
+            view = self._select_context_view(method, strategy=strategy)
+        try:
+            return await collect_context_items(view, self.agent, call)
+        except ContextAssemblyError:
+            raise
+        except Exception as exc:
+            raise ContextAssemblyError(
+                f"{type(view).__name__}.assemble() failed: {type(exc).__name__}: {exc}"
+            ) from exc
 
     def _update_context_limits(self, llm_client: Any, params: dict[str, Any]):
         """Refresh budgets before dynamic context is rendered or a call is sent."""
@@ -3378,8 +3086,31 @@ class ActorRuntime:
         max_output_tokens: int | None = None,
         request_params: dict[str, Any] | None = None,
         llm_client: Any = None,
-    ) -> list[dict[str, Any]]:
-        """Build messages for LLM API.
+    ) -> list[dict[str, Any] | LLMResponse | CacheBoundary]:
+        """Build the messages for one LLM request (see ``_build_request``)."""
+        request = await self._build_request(
+            method,
+            call_args,
+            call_kwargs,
+            tools=tools,
+            max_output_tokens=max_output_tokens,
+            request_params=request_params,
+            llm_client=llm_client,
+        )
+        return request.messages
+
+    async def _build_request(
+        self,
+        method: Any,
+        call_args: tuple[Any, ...] = (),
+        call_kwargs: dict[str, Any] | None = None,
+        *,
+        tools: list[Any] | None = None,
+        max_output_tokens: int | None = None,
+        request_params: dict[str, Any] | None = None,
+        llm_client: Any = None,
+    ) -> _BuiltRequest:
+        """Build one LLM request: its messages and what they were built from.
 
         Calls _prepare_context() to gather and resolve all blocks,
         then render_context() to format them using the agent's configured
@@ -3402,8 +3133,6 @@ class ActorRuntime:
             params["max_tokens"] = max_output_tokens
         limits = self._update_context_limits(llm_client, params)
         hm = get_harness_metrics()
-        with hm.timer("time_prepare_context"):
-            blocks = await self._prepare_context(method, call_args, call_kwargs)
         tc = self.agent._truncation
 
         effective_context_limit = tc.max_context_tokens
@@ -3437,18 +3166,38 @@ class ActorRuntime:
             # (and spuriously evict) agents with many small context blocks.
             return round(len(text) * ratio)
 
-        with hm.timer("time_render_context"):
-            result = render_context(
-                blocks,
-                block_formatter=self.agent.render_config.block_formatter,
-                provider_formatter=self.agent.render_config.provider_formatter,
-                context_limit=effective_context_limit,
+        with hm.timer("time_prepare_context"):
+            blocks = await self._prepare_context(
+                method,
+                call_args,
+                call_kwargs,
+                llm_client=llm_client,
+                limits=limits,
+                context_budget=effective_context_limit,
                 count_tokens=count_tokens,
-                event_format=tc.event_format,
-                event_format_resolver=self._event_format_for_event,
-                model_context_window=ctx_window,
-                reserved_output_tokens=reserved_output,
             )
+        try:
+            with hm.timer("time_render_context"):
+                result = render_context(
+                    blocks,
+                    block_formatter=self.agent.render_config.block_formatter,
+                    provider_formatter=self.agent.render_config.provider_formatter,
+                    context_format=tc.context_block_format,
+                    event_format=tc.event_format,
+                    event_format_resolver=self._event_format_for_event,
+                    model_context_window=ctx_window,
+                    reserved_output_tokens=reserved_output,
+                )
+        except ContextAssemblyError:
+            raise
+        except Exception as exc:
+            from nooa.unifiedllm.errors import ReasoningReplayError
+
+            if isinstance(exc, ReasoningReplayError):
+                raise
+            raise ContextAssemblyError(
+                f"Rendering assembled context failed: {type(exc).__name__}: {exc}"
+            ) from exc
 
         # ``render_context`` is a framework-agnostic leaf and does not touch the
         # runtime's metrics. The runtime owns ``HarnessMetrics``, so it
@@ -3474,9 +3223,19 @@ class ActorRuntime:
         # generate() writes that actual value back into _last_context_stats after
         # the call. Until then, keep render_context's local estimate as a fallback
         # for diagnostics and context-window error recovery.
-        messages = result.output
-        self._last_context_stats = result.stats.model_copy(
-            update={"output_reserve_is_fallback": limits.reserve_is_fallback}
+        request = _BuiltRequest(
+            messages=result.output,
+            event_ids=frozenset(item.id for item in blocks if isinstance(item, EventBase)),
+            dynamic_context=_dynamic_context_trace_snapshot(tuple(blocks), result.messages),
+            stats=result.stats.model_copy(
+                update={
+                    "max_context_tokens": effective_context_limit,
+                    "output_reserve_is_fallback": limits.reserve_is_fallback,
+                }
+            ),
         )
+        # Mirrors of the latest request for agent.context_stats and recoveries.
+        self._last_context_event_ids = request.event_ids
+        self._last_context_stats = request.stats
         self._last_prompt_tokens_actual = None
-        return messages
+        return request

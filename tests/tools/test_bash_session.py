@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for persistent bash session."""
 
+import asyncio
+
 import pytest
 
 from nooa.tools._bash_session import BashSession
@@ -69,7 +71,7 @@ class TestBashSession:
     async def test_output_truncation(self, session):
         """Very long output should be truncated."""
         out, _, _ = await session.run("python3 -c \"print('x' * 50000)\"")
-        assert len(out) <= 31000  # MAX_OUTPUT_CHARS + truncation message
+        assert len(out) <= 31000  # capture.max_shell_output + truncation message
 
     async def test_truncation_keeps_the_head_and_the_tail(self, session):
         """A long output keeps its end too: a failing command usually ends with its error."""
@@ -78,27 +80,36 @@ class TestBashSession:
         out, err, code = await session.run(f'python3 -c "{script}"')
         assert code == 0
         for text, head, middle, tail in ((out, "H", "M", "T"), (err, "h", "m", "t")):
-            # The standard notice of TruncatingStringIO, then the head, then the tail.
-            assert text.startswith("<truncated-output>\nOutput too large (")
-            assert head * 14000 in text
-            assert tail * 14000 in text
-            assert text.index(head * 14000) < text.index(tail * 14000)
-            assert middle * 1000 not in text
-            assert len(text) <= 31000
+            # nooa.snapshot's render_output: 15,000 head chars, one cut line, 15,000 tail chars.
+            whole = head * 20000 + middle * 20000 + tail * 20000 + ("\n" if head == "H" else "")
+            expected = (
+                whole[:15_000]
+                + f"\n[... {len(whole) - 30_000:,} chars omitted; full output not kept]\n"
+                + whole[-15_000:]
+            )
+            assert text == expected.removesuffix("\n")  # run() strips stdout's last newline
 
     def test_bounded_matches_one_write_and_keeps_both_ends(self):
         """Chunked feeding gives the same text as one write, for every size around the limit."""
-        from nooa.agentdoc import TruncatingStringIO
-        from nooa.tools._bash_session import MAX_OUTPUT_CHARS, _bounded
+        from nooa.config import TruncationConfig, effective
+        from nooa.snapshot import TextStream, render_output
+        from nooa.tools._bash_session import _bounded
 
+        MAX_OUTPUT_CHARS = effective(TruncationConfig).capture.max_shell_output
+        assert MAX_OUTPUT_CHARS == 30_000  # the limit is unchanged
         for size in (MAX_OUTPUT_CHARS, MAX_OUTPUT_CHARS + 1, 65_536, 65_537, 300_000):
             text = "".join(chr(ord("a") + i % 26) for i in range(size))
-            reference = TruncatingStringIO(limit=MAX_OUTPUT_CHARS)
+            reference = TextStream(unit="chars", head=15_000, tail=15_000)
             reference.write(text)
-            assert _bounded(text) == reference.getvalue()
+            assert _bounded(text) == render_output(reference.close())
             if size > MAX_OUTPUT_CHARS:
-                assert text[: MAX_OUTPUT_CHARS // 2] in _bounded(text)
-                assert text[-(MAX_OUTPUT_CHARS // 2) :] in _bounded(text)
+                assert _bounded(text) == (
+                    text[:15_000]
+                    + f"\n[... {size - 30_000:,} chars omitted; full output not kept]\n"
+                    + text[-15_000:]
+                )
+            else:
+                assert _bounded(text) == text
 
     async def test_close_and_restart(self, tmp_path):
         """Session should be closeable and re-startable."""
@@ -154,7 +165,7 @@ class TestPublicStateHelpers:
         assert out.splitlines() == [str(tmp_path / "sub"), "a b=c"]
 
     async def test_snapshot_reads_a_large_environment_whole(self, session, tmp_path):
-        # Over 40 KB of env: its base64 is far past MAX_OUTPUT_CHARS, which a
+        # Over 40 KB of env: its base64 is far past capture.max_shell_output, which a
         # capped read would cut (and then decode to garbage or fail).
         (tmp_path / "sub").mkdir()
         await session.run('cd sub; export BIG_VAR="$(head -c 45000 /dev/zero | tr "\\0" x)"')
@@ -189,3 +200,50 @@ class TestPublicStateHelpers:
         await running
         assert session.is_busy() is False
         assert await session.snapshot_cwd_env() is not None
+
+
+def test_process_start_time_ignores_non_utf8_comm(monkeypatch):
+    """A child may set a non-UTF-8 ``comm``; only the numeric field is decoded."""
+    from nooa.tools import _bash_session
+
+    fields = " ".join(str(n) for n in range(3, 25))  # field N holds "N"; 22 is start time
+    record = b"123 (\xff\xfename) " + fields.encode()
+    monkeypatch.setattr(_bash_session.Path, "read_bytes", lambda self: record)
+    assert _bash_session._process_start_time(123) == "22"
+
+
+async def test_death_diagnostics_leave_out_the_command_text(session, caplog):
+    """A command may carry credentials; the [BASH_DEATH] log and telemetry must not quote it."""
+    with caplog.at_level("ERROR", logger="nooa.tools._bash_session"):
+        await session.run("export API_TOKEN=s3cr3t-value; kill -9 $$", timeout=5)
+    assert "[BASH_DEATH]" in caplog.text
+    assert "s3cr3t-value" not in caplog.text
+
+
+async def test_a_background_job_writing_nonstop_does_not_stall_commands(session):
+    """The drain after a command's sentinel ends in bounded time while a job keeps writing."""
+    writer = "(while :; do echo x; echo y >&2; sleep 0.01; done) &"
+    try:
+        out, _, code = await asyncio.wait_for(session.run(f"{writer} echo started"), timeout=10)
+        assert code == 0 and "started" in out
+        out, _, code = await asyncio.wait_for(session.run("echo next"), timeout=10)
+        assert code == 0 and "next" in out
+
+        async def stream() -> list[tuple[str, str]]:
+            return [item async for item in session.run_stream("echo streamed")]
+
+        items = await asyncio.wait_for(stream(), timeout=10)
+        assert any("streamed" in chunk for name, chunk in items if name == "stdout")
+        assert items[-1] == ("__done__", "0,0")
+    finally:
+        await asyncio.wait_for(session.run("kill %1"), timeout=10)
+
+
+async def test_a_timed_out_command_keeps_the_cwd_it_reported(session, tmp_path):
+    """The record is cut after its cwd line: the cwd is kept, as for a finished command."""
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    await session.run("pwd() { builtin pwd; sleep 1; }")  # holds the record after its cwd
+    _, _, code = await session.run(f"cd {sub}", timeout=0.3)
+    assert code == 124
+    assert session.cwd == sub.resolve()
