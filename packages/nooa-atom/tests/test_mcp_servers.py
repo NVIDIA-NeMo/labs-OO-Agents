@@ -526,6 +526,36 @@ def test_disconnect_closes_the_session_of_a_server_this_view_opened_not_a_shared
     assert released == [tool._sessions]
 
 
+def test_a_tool_this_view_connects_while_the_parents_is_shared_is_its_own_to_close(
+    tmp_path, monkeypatch
+):
+    # ``share_from`` attached the parent's tool while this view's own connection opened; the
+    # opening then attached its own tool, still marked borrowed: disconnect left it open.
+    from nooa.mcp import tool as mcp_tool
+
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    released = []
+    monkeypatch.setattr(mcp_tool._SessionSlot, "stop_all", lambda slot: released.append(slot))
+
+    class _Tool:
+        def __init__(self):
+            self._sessions = mcp_tool._SessionSlot()
+
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    shared = _Tool()
+    parent._attach("probe", shared)
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    approve(child, "probe")
+    request = child.approval_request("probe")
+    assert child.share_from(parent) == [] and child.tool("probe") is shared
+    own = _Tool()
+    child._finish("probe", request, own, True)  # the child's own connection completes
+    assert child.tool("probe") is own
+    child._detach("probe")
+    assert released == [own._sessions] and mcp_tool.tool_retired(own)
+    assert not mcp_tool.tool_retired(shared)  # the parent's stays the parent's
+
+
 @pytest.mark.parametrize(
     "first_look",
     [
@@ -830,7 +860,7 @@ import sys
 
 import anyio
 import uvicorn
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 
 port, journal, drop_list = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 app = MCPServer("fragile")
@@ -842,9 +872,14 @@ def note(what):
         print(what, file=runs)
 
 
+sessions = {}
+
+
 @app.tool()
-def bump() -> str:
+def bump(ctx: Context) -> str:
     note("bump")
+    # Which session the call came on, numbered in the order the sessions first called.
+    note(f"bump-session {sessions.setdefault(id(ctx.session), len(sessions) + 1)}")
     return "ok"
 
 
@@ -949,6 +984,8 @@ async def test_a_listing_that_breaks_off_after_a_call_fails_it_at_once_and_is_no
         assert time.monotonic() - started < 5
         assert fragile_server["runs"]().count("bump") == 1
         assert await servers.agent.remote.bump() == "ok"  # the next call: a new session
+        sessions = [run for run in fragile_server["runs"]() if run.startswith("bump-session")]
+        assert sessions == ["bump-session 1", "bump-session 2"]
     finally:
         await servers.aclose()
 
@@ -986,25 +1023,32 @@ async def test_the_sign_in_client_waits_longer_for_a_requests_reply_than_the_cal
     # httpx2's own read timeout must not fire first and end the transport under other calls.
     from nooa_atom.skills import mcp_auth
 
-    seen = []
+    from nooa.mcp.client import post_read_timeout
+
+    reads = []
+
+    def server(request: httpx2.Request) -> httpx2.Response:
+        # The POST of ``initialize`` as it reaches the network, with its effective timeouts.
+        reads.append((json.loads(request.content)["method"], request.extensions["timeout"]["read"]))
+        return httpx2.Response(403)  # refuse the opening: nothing more to see
 
     class _Watch(mcp_auth.SessionWatch):
-        def __init__(self, tool_call_seconds=None):
-            seen.append(tool_call_seconds)
-            super().__init__(tool_call_seconds)
+        def watch(self, client):
+            client._transport = httpx2.MockTransport(server)
+            return super().watch(client)
 
     monkeypatch.setattr(mcp_auth, "SessionWatch", _Watch)
     client = mcp_auth.AuthorizedHTTPClient(
-        "http://127.0.0.1:9/mcp",
+        "https://mcp.example/mcp",
         provider=httpx2.Auth(),
         signin=mcp_auth.PastedSignIn(),
         tool_call_timeout=timedelta(seconds=7),
     )
-    with pytest.raises(BaseException) as failed:  # noqa: PT011 - nothing listens there
+    with pytest.raises(BaseException):  # noqa: B017, PT011 - the refused opening
         async with client._connect_transport():
             pass
-    assert failed.value is not None
-    assert seen == [7.0]
+    assert reads == [("initialize", post_read_timeout(7.0))]
+    assert post_read_timeout(7.0) > 7.0
 
 
 async def test_a_child_forgetting_a_shared_sign_in_disconnects_the_parents_server(

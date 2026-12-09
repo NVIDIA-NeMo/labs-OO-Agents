@@ -768,6 +768,9 @@ class MCPServers:
                 "Review and approve the current configuration before connecting again."
             )
         self._attach(name, tool)
+        # This view's own tool, also when ``share_from`` attached the parent's meanwhile (while
+        # this connection opened): this view closes it at disconnect.
+        self._borrowed.discard(name)
         self._connected_requests[name] = request
         if activate:
             self._activated.add(name)

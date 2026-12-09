@@ -34,6 +34,9 @@ from mcp.types import (
 )
 from pydantic import ValidationError
 
+from nooa.config import TruncationConfig, effective
+from nooa.snapshot import cut, render_output
+
 logger = logging.getLogger(__name__)
 
 # Establishing the connection is not a tool call, so it keeps its own short budget.
@@ -110,7 +113,7 @@ async def _error_body(response: httpx2.Response) -> tuple[ErrorData | None, str 
         return None, None
     try:
         body = await response.aread()
-    except httpx2.StreamError:  # the body broke off
+    except (httpx2.RequestError, httpx2.StreamError):  # the body broke off: the status stands
         return None, None
     try:
         message = jsonrpc_message_adapter.validate_json(body, by_name=False)
@@ -126,7 +129,18 @@ async def _error_body(response: httpx2.Response) -> tuple[ErrorData | None, str 
     words = error.get("message") if isinstance(error, dict) else None
     if not isinstance(words, str) or not words.strip():
         return None, None
-    return None, words.strip()[:500]
+    return None, _bounded_words(words.strip())
+
+
+def _bounded_words(text: str) -> str:
+    """A server's error message cut to ``effective(TruncationConfig).event_format.max_string``.
+
+    It goes into the error the caller (a model) reads; a cut one says so.
+    """
+    limit = effective(TruncationConfig).event_format.max_string
+    if limit is None:
+        return text
+    return render_output(cut(text, head=limit - limit // 2, tail=limit // 2))
 
 
 # HTTP errors that say the server did not process the request: the call did not run. Any other

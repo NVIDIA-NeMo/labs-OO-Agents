@@ -3008,3 +3008,103 @@ async def test_a_tool_can_be_deep_copied_after_a_call_on_a_streamable_http_clien
     assert await deep._call_tool("bump") == "bump:1"
     await close_tool(deep)
     await close_tool(tool)
+
+
+# --- round 18 (CodeRabbit) ------------------------------------------------------------------------
+
+
+class _BrokenBody(httpx2.AsyncByteStream):
+    """A body that breaks off while it is read, as httpx2 raises it from the transport."""
+
+    async def __aiter__(self):
+        raise httpx2.ReadError("the body broke off")
+        yield b""  # pragma: no cover - makes this an async generator
+
+
+@pytest.mark.asyncio
+async def test_an_error_body_that_breaks_off_while_read_keeps_the_http_status():
+    # ``aread`` raises a ``RequestError`` (not a ``StreamError``) for a body that breaks off: it
+    # escaped the watch before, past the status answer, and could end the SDK's transport.
+    watch = SessionWatch()
+    watch.attach(type("Session", (), {})())
+    request = httpx2.Request(
+        "POST", "https://example/mcp", content=_CALL, headers={"mcp-session-id": "s1"}
+    )
+    broken = httpx2.Response(
+        503, request=request, headers={"content-type": "application/json"}, stream=_BrokenBody()
+    )
+    given = await _seen(watch, broken)
+    assert not watch.failed.done()
+    error = (await given.aread()) and given.json()["error"]
+    assert error["message"] == (
+        "the MCP server answered the request with HTTP 503 Service Unavailable; "
+        "the call may have run"
+    )
+    assert error["data"] == {"http_status": 503}
+
+
+@pytest.mark.asyncio
+async def test_a_long_server_message_in_an_error_body_says_it_was_cut():
+    # The message was cut to 500 characters with nothing to say so.
+    watch = SessionWatch()
+    watch.attach(type("Session", (), {})())
+    request = httpx2.Request(
+        "POST", "https://example/mcp", content=_CALL, headers={"mcp-session-id": "s1"}
+    )
+    words = "start " + "x" * 30_000 + " end"
+    body = {"jsonrpc": "2.0", "error": {"code": -32000, "message": words}}  # no id: not passed on
+    given = await _seen(watch, httpx2.Response(503, request=request, json=body))
+    message = (await given.aread()) and given.json()["error"]["message"]
+    assert message.startswith("the MCP server answered the request with HTTP 503")
+    assert ": start x" in message and message.endswith(" end")
+    assert "chars omitted" in message and len(message) < len(words)
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_client_was_replaced_as_it_opened_takes_no_call():
+    # Another loop's token refresh replaced the client after the opening succeeded and before
+    # the waiting call resumed: the call went out on the old client's session.
+    first, second = _Client(), _Client()
+    tool = _tool(first)
+    connect = first.connect_to_server
+
+    @asynccontextmanager
+    async def replaced_while_opening():
+        async with connect() as session:
+            tool._client = second  # the refresh, between the opening and the call
+            yield session
+
+    first.connect_to_server = replaced_while_opening
+    assert await tool._call_tool("bump") == "bump:1"
+    assert [session.calls for session in first.sessions] == [0]
+    assert [session.calls for session in second.sessions] == [1]
+    await _until(lambda: first.open_now == 0)  # the old session closes
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_transport_failure_is_logged_without_the_text_of_the_error(caplog):
+    # The owner logged the transport's error with its traceback: an HTTP error's text holds the
+    # server's URL, whose query may carry a secret.
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    gate = asyncio.Event()
+    client.script = [gate]
+    request = httpx2.Request("POST", "https://example/mcp?key=s3cret")
+    failure = httpx2.HTTPStatusError(
+        f"Server error '503' for url '{request.url}'",
+        request=request,
+        response=httpx2.Response(503, request=request),
+    )
+    with caplog.at_level("DEBUG", logger="nooa.mcp.tool"):
+        calling = asyncio.create_task(tool._call_tool("bump"))
+        await _until(lambda: client.sessions[-1].calls == 2)
+        client.break_transport(failure)
+        with pytest.raises(RuntimeError, match="may have run"):
+            await calling
+    logged = [record for record in caplog.records if "ended by its transport" in record.message]
+    assert logged and "HTTPStatusError (HTTP 503)" in logged[0].message
+    assert all(record.exc_info is None for record in logged)
+    assert "s3cret" not in caplog.text
+    await close_tool(tool)

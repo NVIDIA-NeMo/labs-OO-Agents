@@ -804,6 +804,12 @@ def _failed_with(session: Any) -> BaseException | None:
     return result if isinstance(result, BaseException) else None
 
 
+def _type_and_status(exc: BaseException) -> str:
+    """``exc``'s type, with the status of an HTTP error: nothing of its text."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return type(exc).__name__ + (f" (HTTP {status})" if isinstance(status, int) else "")
+
+
 class _OpeningReplaced(SessionOpenFailed):
     """A session that had not opened yet was stopped because its tool's client was replaced."""
 
@@ -892,7 +898,12 @@ class _HeldSession:
             # went away. Its errors arrive here, not in the call that was in flight: keep them for it.
             # A failure the client reported is kept as it is, not as the teardown wraps it.
             self.error = self.error or exc
-            logger.debug("MCP session ended by its transport", exc_info=exc)
+            # Types and statuses only, no traceback: an HTTP error's text holds the server's URL,
+            # whose query may carry a secret.
+            logger.debug(
+                "MCP session ended by its transport: %s",
+                ", ".join(_type_and_status(leaf) for leaf in _flatten_exceptions(exc)),
+            )
         except BaseException as exc:
             # A KeyboardInterrupt or SystemExit raised inside the SDK's task groups arrives as a
             # BaseExceptionGroup. Callers must not wait forever on a session that will never open.
@@ -1307,8 +1318,10 @@ class MCPTool:
             if value is not None or key in _preserve_none
         }
 
+        # Per-call session: ``sent`` is set once it opened, from when the call may have run.
+        opened = _Call()
         try:
-            return await self._invoke(tool_name, clean_args)
+            return await self._invoke(tool_name, clean_args, opened)
         except MCPToolError:
             raise  # The server's own error: its message, not a transport failure.
         except Exception as exc:
@@ -1316,9 +1329,12 @@ class MCPTool:
             # ResponseNotRead / an opaque TaskGroup ExceptionGroup.
             leaves = _flatten_exceptions(exc)
             is_401 = _classify(exc) is _Failure.UNAUTHORIZED
-            if is_401 and self._refresh_ctx and not self._reuses_session():
-                # A session per call: a cached access token can expire between connect and call.
-                # Refresh it and try once more. A kept session refreshes when it opens instead.
+            if is_401 and self._refresh_ctx and not self._reuses_session() and not opened.sent:
+                # A session per call whose opening was refused (a cached access token can expire
+                # between connect and call): the call was not sent. Refresh the token and open
+                # once more. A 401 once the session opened may come after the call ran (the
+                # SDK's listing after the reply): not sent again. A kept session refreshes when
+                # it opens instead.
                 refreshed = await self._refresh_access_token()
                 if refreshed:
                     try:
@@ -1357,13 +1373,20 @@ class MCPTool:
         schema = schemas.get(tool_name)
         return isinstance(schema, dict) and _wrapper_schema(schema)
 
-    async def _invoke(self, tool_name: str, clean_args: dict[str, Any]) -> Any:
-        """Single tool-call attempt against the current client/session."""
+    async def _invoke(
+        self, tool_name: str, clean_args: dict[str, Any], opened: _Call | None = None
+    ) -> Any:
+        """Single tool-call attempt against the current client/session.
+
+        ``opened``: with a session per call, its ``sent`` is set once the session opened.
+        """
         if tool_retired(self):
             # Either path: a retired tool opens no session, kept or per call.
             raise ConnectionError(f"MCP server {self._server_name!r} was disconnected")
         if not self._reuses_session():
             async with self._client.connect_to_server() as session:
+                if opened is not None:
+                    opened.sent = True
                 result = await session.call_tool(tool_name, clean_args)
         else:
             result = await self._call_on_held_session(tool_name, clean_args)
@@ -1481,10 +1504,12 @@ class MCPTool:
                 raise
             finally:
                 held.waiters -= 1
-            if not held.usable:
+            if not held.usable or held.client is not self._client:
                 # The session opened, but before this caller resumed it was retired (another
-                # caller saw a replaced client) or it ended, perhaps as its client reported
-                # (``failed_with``). Nothing was sent on it: open on a new session.
+                # caller saw a replaced client), it ended, perhaps as its client reported
+                # (``failed_with``), or its client was replaced (a token refresh on another
+                # loop). Nothing was sent on it: open on a new session (``_hold_session``
+                # retires one whose client was replaced; its calls in flight finish).
                 failure = held.failed_with()
                 if failure is not None:
                     self._drop_session(held)
