@@ -25,6 +25,7 @@ __all__ = [
     "media_marker",
     "media_to_record",
     "parts_from_record",
+    "parts_without_media",
     "parts_to_record",
 ]
 
@@ -119,6 +120,27 @@ def parts_from_record(record: Any) -> tuple[Any, ...] | None:
             parts.append(media_from_record(cls, part))
         except ValueError:
             return None
+    return tuple(parts)
+
+
+def parts_without_media(record: Any) -> tuple[str, ...]:
+    """What is left of a recorded message whose media cannot be rebuilt: its text and notices.
+
+    Each medium is replaced by a short notice, so the recorded data never reaches a model or a
+    person as text.
+    """
+    if not isinstance(record, list):
+        return ("[a message with media could not be restored]",)
+    parts: list[str] = []
+    for part in record:
+        if isinstance(part, str):
+            parts.append(part)
+        elif isinstance(part, dict):
+            name = str(part.get(_PART_CLASS, "media")).rpartition(":")[2].rpartition(".")[2]
+            marker = _recorded_marker(name, part)
+            parts.append(f"{marker[:-1]}: could not be restored]")
+        else:
+            parts.append("[a part of this message could not be restored]")
     return tuple(parts)
 
 

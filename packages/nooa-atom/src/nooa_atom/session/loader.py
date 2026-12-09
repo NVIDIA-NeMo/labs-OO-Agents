@@ -22,6 +22,7 @@ from nooa_atom.session.media_items import (
     MEDIA_MESSAGE_TYPE,
     media_from_record,
     parts_from_record,
+    parts_without_media,
 )
 from nooa_atom.session.options import SessionOptions
 
@@ -203,8 +204,10 @@ def load_typed(type_name: str | None, data: Any) -> Any:
         # A message with media: a tuple of its text and its pictures.
         parts = parts_from_record(value)
         if parts is None:
-            logger.warning("Recorded data is not a message with media; keeping JSON data")
-            return value
+            # A medium's class no longer resolves, or the record is damaged. The recorded data
+            # must not become ordinary input: the text is kept and each medium is a notice.
+            logger.warning("A recorded message with media could not be restored")
+            return parts_without_media(value)
         return parts
     if module_name == "builtins" or not qualname:
         return value

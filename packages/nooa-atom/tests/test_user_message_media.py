@@ -145,10 +145,13 @@ def test_a_tuple_with_media_takes_only_text_and_media():
         item_to_json(("a", 1, _image()))
 
 
-def test_a_recorded_part_of_an_unknown_class_is_kept_as_data():
-    record = json.loads(item_to_json(("look", _image())))
-    record[1]["nooa_media"] = "pathlib:Path"
-    assert load_typed(MEDIA_MESSAGE_TYPE, json.dumps(record)) == record
+def test_a_message_whose_picture_class_is_gone_reloads_as_text_and_a_notice():
+    picture = _image()
+    record = json.loads(item_to_json(("look", picture)))
+    record[1]["nooa_media"] = "some_host.pictures:Screenshot"  # no longer importable
+    restored = load_typed(MEDIA_MESSAGE_TYPE, json.dumps(record))
+    assert restored == ("look", "[screenshot image/png: could not be restored]")
+    assert picture.data_url not in repr(restored)  # the data never becomes ordinary input
 
 
 def test_an_ordinary_tuple_that_looks_like_a_recorded_picture_stays_data():
