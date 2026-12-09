@@ -889,7 +889,7 @@ _PNG = bytes.fromhex(
 
 
 @pytest.mark.parametrize("media_inputs", [("image",), ()], ids=["model-takes-images", "text-only"])
-async def test_atom_is_shown_the_tasks_images_before_it_reads_the_task(
+async def test_atom_is_shown_the_tasks_images_with_the_task(
     tmp_path, wire, monkeypatch, media_inputs
 ):
     from nooa_atom.gym import AtomHarness
@@ -927,11 +927,9 @@ async def test_atom_is_shown_the_tasks_images_before_it_reads_the_task(
         for part in item["content"]
         if part.get("type") == "input_image"
     ]
-    assert "comes with 1 attached image" in text and "Describe the attached screenshot." in text
-    # The note about the image comes before the task itself.
-    assert text.index("comes with 1 attached image") < text.index(
-        "Describe the attached screenshot."
-    )
+    # The task and its image arrive as one message: the first cell prints the text and shows
+    # the image.
+    assert "Describe the attached screenshot." in text and "Image(image/png" in text
     if media_inputs:
         assert len(parts) == 1 and parts[0]["image_url"].startswith("data:image/png;base64,")
     else:

@@ -393,19 +393,6 @@ class AtomHarness(Agent):
             if note is not None:
                 agent.context["task_tools"] = Context(note, prefix=True)
         await _connect_mcp_grants(session, self._mcp_grants)
-        if self._attachments:
-            from nooa.events import Task
-            from nooa.runtime.media_capture import media_to_content_block
-
-            # In the history before the task arrives, so the first request carries them.
-            count = len(self._attachments)
-            session._agent.event_manager.add(
-                Task(
-                    prompt=f"The task you are about to receive comes with {count} attached "
-                    f"{'image' if count == 1 else 'images'}, shown here in the order the task refers to them.",
-                    images=[media_to_content_block(item) for item in self._attachments],
-                )
-            )
 
     @hidden
     def benchmark_policy_receipt(self) -> dict[str, Any] | None:
@@ -502,7 +489,8 @@ class AtomHarness(Agent):
             ):
                 guard.refuse("client_policy_guard_missing")
             root = await registry.create(self.options, prepare=self._prepare_root)
-            outcome = await root.prompt(task)
+            # The task's images go with its text, as one message (session.prompt).
+            outcome = await root.prompt(task, media=self._attachments or None)
             await self._settle_children(registry, root)
         except BaseException as exc:
             error = exc
@@ -594,7 +582,8 @@ class AtomHarness(Agent):
         )
         try:
             root = await registry.create(self.options, prepare=self._prepare_root)
-            outcome = await root.prompt(task)
+            # The task's images go with its text, as one message (session.prompt).
+            outcome = await root.prompt(task, media=self._attachments or None)
             await self._settle_children(registry, root)
         finally:
             # Own teardown to completion even if the caller cancels again.
