@@ -80,6 +80,19 @@ function); LiteLLM adapters pool connections on their own. Hosts call
 clients. The cached async clients belong to the event loop that first uses
 them, so a host runs its models on one loop.
 
+Decision models are entries of the same files with a decision adapter
+(``systemone-decisions``, ``openai-decisions``)::
+
+    model = load_decision_model("jev", require=Need.IMAGES)
+    answers = await model.adecide(request)
+
+``load_decision_model`` builds a ``DecisionModel`` the same way: the
+adapter's config schema checks the settings, the ``capabilities:`` block
+says which images a request may carry, requirements are checked at load,
+connections are shared and ``retry=``/``limiter=`` work as for
+``load_llm``. Each loader takes only entries whose adapter is of its kind
+(see ``nooa.llm.registry``) and names the other loader otherwise.
+
 Loading records nothing in traces; tracing is the runtime's job.
 """
 
@@ -97,16 +110,23 @@ import yaml
 from pydantic import BaseModel, ValidationError
 
 from nooa.llm.capabilities import Capabilities
+from nooa.llm.decision_model import DecisionModel
 from nooa.llm.errors import ConfigError, ModelError
 from nooa.llm.limiter import Limiter
 from nooa.llm.llm import LLM, RetrySettings, public_endpoint
-from nooa.llm.registry import adapter_spec, load_adapter_classes, load_connection_factory
+from nooa.llm.registry import (
+    AdapterKind,
+    adapter_spec,
+    load_adapter_classes,
+    load_connection_factory,
+)
 from nooa.llm.requirements import Need, Requirements, check_requirements
 
 __all__ = [
     "MODEL_CONFIG_ENV",
     "MODEL_CONFIG_FILE",
     "close_llm_connections",
+    "load_decision_model",
     "load_llm",
     "model_config_files",
     "old_config_hint",
@@ -274,6 +294,33 @@ def _find_entry(
 
 # ---- entries ----
 
+_LOADERS: dict[str, tuple[str, str]] = {
+    "llm": ("an LLM adapter", "load_llm"),
+    "decision": ("a decision adapter", "load_decision_model"),
+}
+
+
+def _check_kind(alias: str, entry: Mapping[str, Any], kind: AdapterKind) -> None:
+    """Raise ``ConfigError`` when the entry's adapter is not of ``kind``.
+
+    The message names the loader that takes the entry. An entry without a
+    known adapter name is left to ``_parse_entry``, which says what is wrong.
+    """
+    name = entry.get("adapter")
+    if not isinstance(name, str):
+        return
+    try:
+        spec = adapter_spec(name)
+    except ModelError:
+        return
+    if spec.kind == kind:
+        return
+    what, loader = _LOADERS[spec.kind]
+    raise _fail(
+        alias,
+        f"adapter {name} is {what}, so {_LOADERS[kind][1]} can't load it; use {loader}({alias!r})",
+    )
+
 
 def _error_text(error: Mapping[str, Any]) -> str:
     loc = ".".join(str(part) for part in error.get("loc", ()))
@@ -344,10 +391,19 @@ def _parse_entry(
 
 
 def _load_overrides(
-    alias: str, adapter: str, values: Mapping[str, Any], settings: Mapping[str, Any]
+    alias: str,
+    adapter: str,
+    values: Mapping[str, Any] | None = None,
+    *,
+    settings: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """The settings to merge over the entry's: ``settings`` first, then the named load settings."""
-    if not settings and not any(values[name] is not None for name in _LOAD_SETTINGS):
+    """The settings to merge over the entry's: ``settings`` first, then the named load settings.
+
+    ``values`` maps the names of ``_LOAD_SETTINGS`` to their load values
+    (``None``: not set); decision models, which have none, leave it out.
+    """
+    values = values or {}
+    if not settings and not any(values.get(name) is not None for name in _LOAD_SETTINGS):
         return {}
     try:
         spec = adapter_spec(adapter)
@@ -364,7 +420,7 @@ def _load_overrides(
                 )
     overrides: dict[str, Any] = dict(settings)
     for name in _LOAD_SETTINGS:
-        value = values[name]
+        value = values.get(name)
         if value is None:
             continue
         field = spec.load_setting_field(name)
@@ -615,6 +671,31 @@ async def close_llm_connections() -> None:
         raise first
 
 
+def _build_adapter(parsed: _Entry) -> tuple[Any, str]:
+    """Build the adapter of a validated entry with its shared connections.
+
+    Returns the adapter and the provider model id. A failure of the
+    constructor keeps its ``ModelError`` subclass, with the model named.
+    """
+    alias = parsed.alias
+    spec = adapter_spec(parsed.adapter)
+    model = getattr(parsed.settings, spec.model, None)
+    if not isinstance(model, str) or not model:
+        raise _fail(alias, f"adapter {parsed.adapter} settings have no model name in {spec.model}")
+    adapter_class, _ = load_adapter_classes(parsed.adapter)
+    options = _shared_options(parsed)
+    try:
+        adapter = adapter_class(parsed.settings, parsed.capabilities, **options)
+    except ModelError as exc:
+        raise type(exc)(
+            f"model {alias!r}: {exc.message}",
+            retry_after=exc.retry_after,
+        ) from exc
+    except Exception as exc:  # a constructor that rejects its input without ModelError
+        raise _fail(alias, f"adapter {parsed.adapter} could not be built: {exc}") from exc
+    return adapter, model
+
+
 def _load_entry(
     entry: Mapping[str, Any],
     *,
@@ -629,6 +710,7 @@ def _load_entry(
     """Build a checked ``LLM`` from one config entry; see ``load_llm``."""
     if not isinstance(entry, Mapping):
         raise _fail(alias, f"the entry must be a mapping, got {type(entry).__name__}")
+    _check_kind(alias, entry, "llm")
     name = entry.get("adapter")
     levels = _level_settings(alias, entry)
     # A level with reasoning_settings sends those settings instead of the reasoning field.
@@ -642,7 +724,7 @@ def _load_entry(
                 "reasoning_level": None if chosen is not None else reasoning_level,
                 "max_output_tokens": max_output_tokens,
             },
-            settings,
+            settings=settings,
         )
     if chosen is not None and isinstance(name, str):
         # The level's settings replace the entry's own reasoning field, so the
@@ -662,20 +744,7 @@ def _load_entry(
     _check_reasoning_levels(parsed, base, levels)
     check_requirements(require, parsed.capabilities, alias=alias)
 
-    model = getattr(parsed.settings, spec.model, None)
-    if not isinstance(model, str) or not model:
-        raise _fail(alias, f"adapter {parsed.adapter} settings have no model name in {spec.model}")
-    adapter_class, _ = load_adapter_classes(parsed.adapter)
-    options = _shared_options(parsed)
-    try:
-        adapter = adapter_class(parsed.settings, parsed.capabilities, **options)
-    except ModelError as exc:
-        raise type(exc)(
-            f"model {alias!r}: {exc.message}",
-            retry_after=exc.retry_after,
-        ) from exc
-    except Exception as exc:  # a constructor that rejects its input without ModelError
-        raise _fail(alias, f"adapter {parsed.adapter} could not be built: {exc}") from exc
+    adapter, model = _build_adapter(parsed)
     ceiling = None
     if spec.max_output_tokens is not None:
         ceiling = getattr(parsed.settings, spec.max_output_tokens, None)
@@ -760,6 +829,87 @@ def load_llm(
         require=require,
         reasoning_level=reasoning_level,
         max_output_tokens=max_output_tokens,
+        retry=retry,
+        limiter=limiter,
+        **settings,
+    )
+
+
+def _load_decision_entry(
+    entry: Mapping[str, Any],
+    *,
+    alias: str = "<entry>",
+    require: Requirements | Need | None = None,
+    retry: RetrySettings | None = None,
+    limiter: Limiter | None = None,
+    **settings: Any,
+) -> DecisionModel:
+    """Build a checked ``DecisionModel`` from one config entry; see ``load_decision_model``."""
+    if not isinstance(entry, Mapping):
+        raise _fail(alias, f"the entry must be a mapping, got {type(entry).__name__}")
+    _check_kind(alias, entry, "decision")
+    if "reasoning_settings" in entry:
+        raise _fail(alias, "reasoning_settings: is for LLM entries; decision models don't reason")
+    for key in ("reasoning_level", "max_output_tokens"):
+        if key in settings:
+            raise _fail(alias, f"decision models have no {key}; drop {key}= for this model")
+    name = entry.get("adapter")
+    overrides: dict[str, Any] = {}
+    if isinstance(name, str):
+        overrides = _load_overrides(alias, name, settings=settings)
+    parsed = _parse_entry(entry, alias=alias, overrides=overrides)
+    check_requirements(require, parsed.capabilities, alias=alias)
+    adapter, model = _build_adapter(parsed)
+    return DecisionModel(
+        adapter,
+        model=model,
+        retry=retry,
+        limiter=limiter,
+        limiter_key=None if limiter is None else _limiter_key(parsed),
+    )
+
+
+def load_decision_model(
+    alias: str,
+    *,
+    require: Requirements | Need | None = None,
+    config: ConfigSource | None = None,
+    include_project: bool = True,
+    retry: RetrySettings | None = None,
+    limiter: Limiter | None = None,
+    **settings: Any,
+) -> DecisionModel:
+    """Load the decision model ``alias`` from the model config, checked against ``require``.
+
+    The entry is found as for ``load_llm`` (``config``, ``include_project``)
+    and must name a decision adapter (``systemone-decisions`` or
+    ``openai-decisions``); an LLM entry is a ``ConfigError`` that says to
+    use ``load_llm``. Its settings are validated by the adapter's config
+    schema, ``**settings`` (such as ``timeout``) are merged over them in
+    the adapter's own terms, and its ``capabilities:`` block says which
+    images a request may carry (only ``image/...`` media keys apply;
+    the adapter rejects the rest, ``context_window`` included). Decision
+    models have no ``reasoning_level`` or ``max_output_tokens``; passing
+    one is a ``ConfigError``. ``require``
+    may ask for ``Need.IMAGES``; other needs fail, as the capabilities
+    can't list them. Every problem is a ``ConfigError`` naming the model;
+    the endpoint is not contacted.
+
+    The adapter gets the HTTP clients cached for its adapter, endpoint
+    address and API key variable (closed by ``close_llm_connections``).
+    ``retry`` tunes the ``DecisionModel``'s retries (``RetrySettings``) and
+    ``limiter`` is shared admission control under the key adapter,
+    endpoint address and model id, as for ``load_llm``. The default
+    ``RetrySettings()`` retries transient failures and timeouts up to 3
+    times (rate limits up to 3 more), more than the ``nooa.decisions``
+    client, which retried once; for that behaviour pass
+    ``retry=RetrySettings(max_retries=1, rate_limit_extra_retries=0)``.
+    """
+    entry = _find_entry(alias, config, include_project)
+    return _load_decision_entry(
+        entry,
+        alias=alias,
+        require=require,
         retry=retry,
         limiter=limiter,
         **settings,

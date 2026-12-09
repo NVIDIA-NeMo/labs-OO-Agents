@@ -11,33 +11,21 @@ any other exception into a ``ModelError`` subclass. Adapters only translate.
 from __future__ import annotations
 
 import asyncio
-import logging
-import random
 import time
 from collections.abc import Awaitable, Callable
-from typing import NoReturn
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from nooa.llm._history import apply_history_rule
+from nooa.llm._retry import raise_as_failure, send_with_retries, send_with_retries_sync
 from nooa.llm.adapter import Adapter
 from nooa.llm.capabilities import Capabilities
-from nooa.llm.errors import (
-    BadRequest,
-    CallTimeout,
-    ModelError,
-    RateLimited,
-    Transient,
-)
+from nooa.llm.errors import BadRequest, ModelError
 from nooa.llm.limiter import Limiter
 from nooa.llm.types import LLMRequest, LLMResponse
 
 __all__ = ["LLM", "RetrySettings"]
-
-logger = logging.getLogger(__name__)
-
-_RETRYABLE = (RateLimited, Transient, CallTimeout)
 
 
 class RetrySettings(BaseModel):
@@ -66,14 +54,6 @@ class RetrySettings(BaseModel):
     rate_limit_extra_retries: int = Field(default=3, ge=0)
     rate_limit_base_delay: float = Field(default=3.0, ge=0)
     rate_limit_exponential_base: float = Field(default=3.0, ge=1)
-
-
-class _Call:
-    """The retry counters of one call."""
-
-    def __init__(self) -> None:
-        self.rate_limit_retries = 0
-        self.other_retries = 0
 
 
 def public_endpoint(endpoint: str | None) -> str | None:
@@ -202,22 +182,19 @@ class LLM:
 
         Each attempt holds a slot of the limiter, if there is one.
         """
-        call = _Call()
         try:
             sent = self._prepare(request)
-            while True:
-                try:
-                    if self._limiter is None:
-                        response = await self._adapter.asend(sent)
-                    else:
-                        async with self._limiter.slot(self._limiter_key):
-                            response = await self._adapter.asend(sent)
-                except Exception as exc:
-                    await self._sleep(self._retry_or_raise(exc, call, limited=True))
-                    continue
-                return self._tagged(_checked(response))
+            response = await send_with_retries(
+                lambda: self._adapter.asend(sent),
+                retry=self._retry,
+                sleep=self._sleep,
+                limiter=self._limiter,
+                limiter_key=self._limiter_key,
+            )
+            return self._tagged(_checked(response))
         except Exception as exc:
-            _raise_as_failure(exc)
+            self._tag_partial(exc)
+            raise_as_failure(exc)
 
     def call(self, request: LLMRequest) -> LLMResponse:
         """Blocking twin of ``acall``, through the adapter's ``send``.
@@ -225,20 +202,17 @@ class LLM:
         It bypasses the limiter: it neither waits for a slot nor reports
         rate limits to it.
         """
-        call = _Call()
         try:
             sent = self._prepare(request)
-            while True:
-                try:
-                    response = self._adapter.send(sent)
-                except Exception as exc:
-                    self._sleep_sync(self._retry_or_raise(exc, call, limited=False))
-                    continue
-                return self._tagged(_checked(response))
+            response = send_with_retries_sync(
+                lambda: self._adapter.send(sent),
+                retry=self._retry,
+                sleep_sync=self._sleep_sync,
+            )
+            return self._tagged(_checked(response))
         except Exception as exc:
-            _raise_as_failure(exc)
-
-    # ---- shared by acall and call ----
+            self._tag_partial(exc)
+            raise_as_failure(exc)
 
     def _prepare(self, request: LLMRequest) -> LLMRequest:
         """Check the request, then apply the history rule to a copy of it."""
@@ -258,61 +232,11 @@ class LLM:
         output = response.output.model_copy(update={"replay_scope": self._replay_scope})
         return response.model_copy(update={"output": output})
 
-    def _retry_or_raise(self, exc: Exception, call: _Call, *, limited: bool) -> float:
-        """The wait before retrying after ``exc``; raises the failure when it is not retried.
-
-        With ``limited``, a rate limit also pauses the endpoint in the limiter.
-        """
-        failure = _as_failure(exc)
-        partial = getattr(failure, "partial", None)
-        if isinstance(partial, LLMResponse):  # OutputLimit and Refused
-            failure.partial = self._tagged(partial)  # type: ignore[attr-defined]
-        delay = self._delay(failure, call)
-        if limited and self._limiter is not None and isinstance(failure, RateLimited):
-            if failure.retry_after is not None:
-                pause = failure.retry_after
-            elif delay is not None:
-                pause = delay
-            else:
-                pause = self._retry.rate_limit_base_delay
-            self._limiter.cool_down(self._limiter_key, pause)
-        if delay is None:
-            if failure is exc:
-                raise failure
-            raise failure from exc
-        return delay
-
-    def _delay(self, failure: ModelError, call: _Call) -> float | None:
-        """Seconds to wait before the next attempt, or ``None`` to give up.
-
-        Counts the retry in ``call`` when it returns a wait.
-        """
-        settings = self._retry
-        if not isinstance(failure, _RETRYABLE):
-            return None
-        if isinstance(failure, RateLimited):
-            retry = call.rate_limit_retries + 1
-            cap = settings.max_retries + settings.rate_limit_extra_retries
-            base, factor = settings.rate_limit_base_delay, settings.rate_limit_exponential_base
-        else:
-            retry = call.other_retries + 1
-            cap = settings.max_retries
-            base, factor = settings.base_delay, settings.exponential_base
-        if retry > cap:
-            return None
-        if failure.retry_after is not None:
-            if failure.retry_after > settings.max_delay:
-                return None
-            delay = failure.retry_after
-        else:
-            delay = min(base * factor ** (retry - 1), settings.max_delay)
-            spread = delay * settings.jitter * (2 * random.random() - 1)
-            delay = max(0.0, min(delay + spread, settings.max_delay))
-        if isinstance(failure, RateLimited):
-            call.rate_limit_retries = retry
-        else:
-            call.other_retries = retry
-        return delay
+    def _tag_partial(self, exc: Exception) -> None:
+        """Tag the partial response of a failure (``OutputLimit``, ``Refused``) like a response."""
+        partial = getattr(exc, "partial", None)
+        if isinstance(exc, ModelError) and isinstance(partial, LLMResponse):
+            exc.partial = self._tagged(partial)  # type: ignore[attr-defined]
 
 
 def _checked(response: object) -> LLMResponse:
@@ -322,33 +246,3 @@ def _checked(response: object) -> LLMResponse:
             f"the model adapter returned {type(response).__name__}, not an LLMResponse",
         )
     return response
-
-
-def _raise_as_failure(exc: Exception) -> NoReturn:
-    """Raise ``exc`` as a ``ModelError`` (see ``_as_failure``)."""
-    failure = _as_failure(exc)
-    if failure is exc:
-        raise failure
-    raise failure from exc
-
-
-def _as_failure(exc: Exception) -> ModelError:
-    """``exc`` itself if it is a ``ModelError``, else the failure that stands for it.
-
-    See the ``LLM`` class for the rule; the original exception is kept as
-    ``__cause__``. Call it while ``exc`` is being
-    handled, so an unexpected exception is logged with its traceback.
-    """
-    if isinstance(exc, ModelError):
-        return exc
-    if isinstance(exc, TimeoutError):
-        failure = CallTimeout(f"timed out: {type(exc).__name__}: {exc}")
-    elif isinstance(exc, OSError):
-        failure = Transient(f"connection failed: {type(exc).__name__}: {exc}")
-    else:
-        logger.exception("unexpected exception during a model call; it is not retried")
-        failure = BadRequest(
-            f"unexpected {type(exc).__name__} during the model call (not retried): {exc}",
-        )
-    failure.__cause__ = exc
-    return failure
