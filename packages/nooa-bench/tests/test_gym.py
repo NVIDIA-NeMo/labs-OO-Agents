@@ -1886,6 +1886,49 @@ async def test_bench_agent_harness_returns_the_structured_result_with_its_exact_
     assert "What is 12 + 30?" in str(llm.calls[0].messages)
 
 
+@pytest.mark.parametrize("media_inputs", [("image",), ()], ids=["model-takes-images", "text-only"])
+async def test_bench_agent_harness_shows_the_tasks_images_with_the_task(tmp_path, media_inputs):
+    from nooa_bench.gym import BenchAgentHarness, load_task_media
+
+    code = (
+        "return_result(TaskResult(solution_description='read it', evidence='the picture', "
+        "how_to_verify='look again', value='KIWI'))"
+    )
+    llm = FakeLLMClient([_tool_turn("python_cell", code=code)], media_inputs=media_inputs)
+    harness = BenchAgentHarness(llm, workdir=str(tmp_path))
+    images = load_task_media([_task_image(tmp_path)])
+    result = await harness.solve("What does the picture say?", attachments=images)
+    assert result.value == "KIWI"
+    # The first cell prints the inputs and shows the image: one message holds its output.
+    shown = [
+        message
+        for message in llm.calls[0].messages
+        if isinstance(message.get("content"), (list, tuple))
+        and any("supplied_context" in part.get("text", "") for part in message["content"])
+    ]
+    kinds = [part.get("type") for message in shown for part in message["content"]]
+    text = " ".join(part.get("text", "") for message in shown for part in message["content"])
+    assert "What does the picture say?" in str(llm.calls[0].messages)
+    if media_inputs:
+        assert kinds.count("image_url") == 1
+    else:
+        assert "image_url" not in kinds and "image was removed" in text
+
+
+def test_bench_agent_without_images_gets_the_same_first_cell_as_before():
+    from nooa_bench import bench_agent
+
+    from nooa.strategies.prefill import InspectInputsPrefill
+
+    prefill = bench_agent._SOLVE_STRATEGY.config.prefill
+    call = type("Call", (), {})()
+    call.method_name, call.param_specs, call.return_type = "_solve_task", {}, None
+    call.kwargs = {"description": "fix the bug", "supplied_context": None}
+    assert prefill.get_code(call) == InspectInputsPrefill().get_code(call)
+    call.kwargs = {"description": "fix the bug", "supplied_context": ["notes", {"a": 1}]}
+    assert prefill.get_code(call) == InspectInputsPrefill().get_code(call)
+
+
 async def test_bench_agent_harness_lets_a_model_failure_through(tmp_path):
     from nooa_bench.gym import BenchAgentHarness
 

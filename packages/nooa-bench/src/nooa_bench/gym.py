@@ -532,6 +532,9 @@ class BenchAgentHarness:
 
     Shells the agent started are closed when the task ends, except for services it left
     running on purpose, which stay up for the verifier.
+
+    A task's images (``attachments``) are passed to the agent as its ``supplied_context``
+    argument; its first cell shows them with the task.
     """
 
     def __init__(self, llm: Any, *, workdir: str | None = None, **bench_agent_kwargs: Any) -> None:
@@ -548,12 +551,15 @@ class BenchAgentHarness:
         setattr(self.agent, attr, skill)
         skill.attach(self.agent)
 
-    async def solve(self, task: str) -> Any:
+    async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
         from nooa.tools.shell_lifecycle import preserve_background_services
 
         async with preserve_background_services() as shells:
             shells.adopt(self.agent.shell.session)
             try:
+                if attachments:
+                    return await self.agent._solve_task(task, supplied_context=list(attachments))
+                # No images: the same call, and the same first request, as before.
                 return await self.agent._solve_task(task)
             finally:
                 await self.agent.aclose()
