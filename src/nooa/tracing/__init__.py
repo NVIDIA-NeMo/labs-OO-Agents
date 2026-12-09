@@ -306,7 +306,10 @@ def enable_tracing(
     already-enabled provider, the old exporter processors are shut down and
     **replaced** by the new ones. Pass fresh exporter instances; reusing one
     that is currently active is rejected before the old configuration is
-    retired. The ``SessionSpanProcessor`` and
+    retired. Preparation or preflight failure preserves the old destination.
+    If retirement fails after the atomic switch, the new exporters remain
+    active and the exception includes a note explaining that state.
+    The ``SessionSpanProcessor`` and
     instrumentation hooks are preserved.  This lets the auto-probe set up a
     default exporter at import time which is then cleanly replaced when the
     eval pipeline (or user code) specifies the real target.
@@ -521,16 +524,8 @@ def attach_trace_context(captured: Any, attributes: dict[str, Any] | None = None
     register_hooks_in_current_context()
 
 
-def _add_exporters(provider: TracerProvider, exporters: list[SpanExporter]) -> None:
-    """Attach span processors for each exporter to *provider*.
-
-    Exporters that are known-local (file, console) or that set
-    ``synchronous = True`` use SimpleSpanProcessor (immediate, no queue).
-    All others use BatchSpanProcessor (async background thread).
-
-    All processors are wrapped with ``SecretScrubSpanProcessor`` to redact
-    API keys, tokens, and other secrets from span attributes before export.
-    """
+def _prepare_exporters(exporters: list[SpanExporter], prepared: list[Any]) -> None:
+    """Construct every processor off-provider before publishing any of them."""
     from nooa.tracing._secret_scrubber import SecretScrubSpanProcessor
 
     for exp in exporters:
@@ -542,87 +537,125 @@ def _add_exporters(provider: TracerProvider, exporters: list[SpanExporter]) -> N
                 schedule_delay_millis=1000,
                 max_queue_size=8192,
             )
-        provider.add_span_processor(SecretScrubSpanProcessor(inner))
+        prepared.append(SecretScrubSpanProcessor(inner))
+
+
+def _release_candidates(
+    exporters: list[SpanExporter], prepared: list[Any], active: set[int]
+) -> None:
+    """Stop staged worker threads and revoke only uncommitted destinations."""
+    staged = {id(_span_exporter(proc)): proc for proc in prepared}
+    for key, exp in {id(exp): exp for exp in exporters}.items():
+        if key not in active:
+            with contextlib.suppress(Exception):
+                staged.get(key, exp).shutdown()
+
+
+def _add_exporters(provider: TracerProvider, exporters: list[SpanExporter]) -> None:
+    """Attach a complete set of secret-scrubbed processors atomically.
+
+    Local and explicitly synchronous exporters use SimpleSpanProcessor;
+    others use BatchSpanProcessor. Construction failure leaves the provider
+    unchanged and releases all candidate destinations and worker threads.
+    """
+    from nooa.tracing._dispatch_gate import dispatch_gate
+
+    with _reconfigure_lock:
+        multi = provider._active_span_processor
+        dispatch_gate(multi, _reconfigure_lock)
+        prepared: list[Any] = []
+        active = {id(_span_exporter(proc)) for proc in multi._span_processors}
+        try:
+            _prepare_exporters(exporters, prepared)
+        except BaseException:
+            _release_candidates(exporters, prepared, active)
+            raise
+        with multi._lock:
+            multi._span_processors += tuple(prepared)
 
 
 def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) -> None:
-    """Serialize replacement and release candidate destinations on refusal."""
-    with _reconfigure_lock:
-        old_processors = list(getattr(provider._active_span_processor, "_span_processors", []))
-        active = {id(_span_exporter(proc)) for proc in old_processors}
-        try:
-            _replace_exporters_locked(provider, exporters)
-        except BaseException:
-            # A journal factory registers its callback at construction time.
-            # Refusal must release new candidates, never the active instances.
-            for candidate in {id(exp): exp for exp in exporters}.values():
-                if id(candidate) not in active:
-                    with contextlib.suppress(Exception):
-                        candidate.shutdown()
-            raise
+    """Drain before commit; never roll back to a processor being shut down.
 
-
-def _replace_exporters_locked(provider: TracerProvider, exporters: list[SpanExporter]) -> None:
-    """Replace all exporter processors on *provider*, keeping SessionSpanProcessor.
-
-    Shuts down the old exporter processors (flushing pending spans), then
-    installs new ones for the given *exporters*.
+    Preparation and preflight failures keep the old destinations active.
+    After atomic publication, a retirement failure is reported but the new
+    destinations remain active; failed exporter cleanup is retried separately.
     """
-    multi = provider._active_span_processor
-    old_processors = list(getattr(multi, "_span_processors", []))
+    from nooa.tracing._dispatch_gate import dispatch_gate
 
-    active_exporters = {
-        id(exporter) for proc in old_processors if (exporter := _span_exporter(proc)) is not None
-    }
-    if any(id(exporter) in active_exporters for exporter in exporters):
-        raise ValueError(
-            "Cannot reuse an active span exporter during tracing reconfiguration; "
-            "pass a fresh exporter instance"
-        )
-    if any(isinstance(exp, OtlpJsonFileExporter) and exp.is_shutdown for exp in exporters):
-        raise ValueError(
-            "Cannot install a shut down JSONL exporter; pass a fresh exporter instance"
-        )
+    with _reconfigure_lock:
+        multi = provider._active_span_processor
+        gate = dispatch_gate(multi, _reconfigure_lock)
+        old = tuple(multi._span_processors)
+        active = {id(_span_exporter(proc)) for proc in (*old, *gate.retired)}
+        prepared: list[Any] = []
+        committed = False
+        try:
+            if any(id(exp) in active for exp in exporters):
+                raise ValueError(
+                    "Cannot reuse an active span exporter during tracing reconfiguration; "
+                    "pass a fresh exporter instance"
+                )
+            if len({id(exp) for exp in exporters}) != len(exporters):
+                raise ValueError("Pass a distinct fresh exporter instance for each destination")
+            if any(getattr(exp, "is_shutdown", False) is True for exp in exporters):
+                raise ValueError(
+                    "Cannot install a shut down exporter; pass a fresh exporter instance"
+                )
+            _prepare_exporters(exporters, prepared)
+            gate.retry_retired()
+            retiring = [proc for proc in old if not isinstance(proc, SessionSpanProcessor)]
+            keep = tuple(proc for proc in old if isinstance(proc, SessionSpanProcessor))
 
-    # Partition: keep SessionSpanProcessors, shut down the rest
-    keep: list = []
-    retiring = [proc for proc in old_processors if not isinstance(proc, SessionSpanProcessor)]
-    # Adopted providers may use batching for a file exporter. Empty those queues
-    # while the exporter still accepts writes; a timeout leaves it installed.
-    for proc in retiring:
-        exporter = _span_exporter(proc)
-        inner = getattr(proc, "inner", proc)
-        if isinstance(exporter, OtlpJsonFileExporter) and isinstance(inner, BatchSpanProcessor):
-            _flush_before_file_handoff(proc)
+            with gate.quiesce(_RECONFIGURE_TIMEOUT_MILLIS / 1000):
+                # The dispatcher no longer admits spans into either simple
+                # exporters or adopted batch queues while preflight drains.
+                for proc in retiring:
+                    inner = getattr(proc, "inner", proc)
+                    if isinstance(inner, BatchSpanProcessor):
+                        _flush_before_file_handoff(proc)
 
-    with contextlib.ExitStack() as handoff:
-        # Pause every destination before retiring any processor. Failed drains
-        # restore all reservations; exports waiting for admission then resume.
-        reserved = set()
-        for proc in retiring:
-            exporter = _span_exporter(proc)
-            inner = getattr(proc, "inner", proc)
-            # A batch worker must keep admission until its processor shuts
-            # down: spans can arrive after force_flush but before retirement.
-            if (
-                isinstance(exporter, OtlpJsonFileExporter)
-                and not isinstance(inner, BatchSpanProcessor)
-                and id(exporter) not in reserved
-            ):
-                handoff.enter_context(exporter.pause())
-                reserved.add(id(exporter))
+                with contextlib.ExitStack() as handoff:
+                    reserved = set()
+                    for proc in retiring:
+                        exporter = _span_exporter(proc)
+                        inner = getattr(proc, "inner", proc)
+                        if (
+                            isinstance(exporter, OtlpJsonFileExporter)
+                            and not isinstance(inner, BatchSpanProcessor)
+                            and id(exporter) not in reserved
+                        ):
+                            handoff.enter_context(exporter.pause())
+                            reserved.add(id(exporter))
 
-        for proc in old_processors:
-            if isinstance(proc, SessionSpanProcessor):
-                keep.append(proc)
-            else:
-                proc.shutdown()
-
-        # Replace the processor list (SessionSpanProcessor stays)
-        with getattr(multi, "_lock", contextlib.nullcontext()):
-            multi._span_processors = tuple(keep)
-
-        _add_exporters(provider, exporters)
+                    # Commit before the first terminal SDK shutdown flag is
+                    # set. Waiting spans see this entire tuple when released,
+                    # even if an old exporter's shutdown subsequently fails.
+                    with multi._lock:
+                        if multi._span_processors is not old:
+                            raise RuntimeError(
+                                "Span processors changed during tracing reconfiguration; "
+                                "retry with fresh exporters"
+                            )
+                        multi._span_processors = keep + tuple(prepared)
+                    committed = True
+                    failures = []
+                    for proc in retiring:
+                        try:
+                            proc.shutdown()
+                        except BaseException as exc:
+                            gate.retired.append(proc)
+                            failures.append(exc)
+                    if failures:
+                        failures[0].add_note(
+                            "The replacement exporters are active. Retired exporter cleanup "
+                            "failed and will be retried on reconfiguration or shutdown."
+                        )
+                        raise failures[0]
+        except BaseException:
+            if not committed:
+                _release_candidates(exporters, prepared, active)
+            raise
 
 
 def _flush_before_file_handoff(processor: Any) -> None:

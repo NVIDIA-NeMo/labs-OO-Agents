@@ -274,14 +274,37 @@ continued trace have unverified scope coverage. No cross-trace linkage is inferr
 The JSONL and portable-journal file exporters in one process share locks per
 stable target file, including relative, symbolic and configured hard-link
 aliases. JSONL exporter shutdown stops accepting new exports and waits up to
-30 seconds for active appends. A timeout raises and restores admission.
-Reconfiguration flushes adopted batch processors before retiring their file
-exporters. Synchronous file exporters reserve an idle handoff before any
-processor is retired; waiting exports resume if a reservation fails. A failed
-flush or reservation keeps the original processor list and releases rejected
-candidate exporters, including their journal callbacks. Pass fresh exporters
-when retrying. A successful switch closes the retired JSONL exporters before
-announcing the replacement destination.
+30 seconds for active appends. A timeout raises and restores admission;
+overlapping lifecycle calls are serialized.
+
+Reconfiguration constructs every candidate processor before changing the
+provider. It then gates complete span-end dispatches, waits up to 30 seconds
+for admitted dispatches, flushes adopted batch queues, and reserves idle
+synchronous JSONL exporters. Preparation or preflight failure preserves the
+old processor list. Waiting sampled spans resume on that list after refusal,
+or on the complete replacement list after commit. Existing tracers and live
+spans retain the same dispatcher. When first attaching NOOA to an externally
+configured provider, finish externally running processor callbacks before
+attachment; the gate cannot account for dispatches already in progress before
+it was installed. Direct calls to individual SDK processors bypass this gate.
+
+Commit publishes the complete processor tuple before any terminal SDK shutdown
+flag is set. If subsequent retirement raises, the replacement stays active;
+the exception carries a note explaining that state. Failed retired-exporter
+cleanup is retained and retried on reconfiguration or shutdown. A successful
+switch closes the retired JSONL exporters before announcing the replacement
+destination. Pass fresh exporter instances when retrying.
+
+Rejected candidates release their worker threads and journal subscriptions.
+Journal shutdown revokes writer references already captured by callbacks and
+waits up to 30 seconds for admitted writes; a timeout keeps the writer revoked
+and reports the unfinished drain. Construction starts the journal subscription,
+so a candidate can receive records before reconfiguration is called. After
+successful refusal cleanup, captured callbacks cannot append to that rejected
+destination.
+Journal callbacks serialize block deduplication per writer, so a blocked
+callback can delay other sessions using that writer. Callback registry updates
+do not hold that I/O lock.
 A stalled file does not hold a cross-session I/O
 lock against concurrent exports to other files. This is not general resource
 isolation: same-file writes remain serialized, a single multi-session export

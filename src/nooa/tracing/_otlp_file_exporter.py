@@ -51,6 +51,7 @@ class OtlpJsonFileExporter(SpanExporter):
 
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
+        self._lifecycle_lock = threading.RLock()
         self._active_exports = 0
         self._shutdown = False
         self._paused = False
@@ -65,9 +66,9 @@ class OtlpJsonFileExporter(SpanExporter):
 
     @property
     def is_shutdown(self) -> bool:
-        """Whether this exporter has completed a terminal shutdown."""
+        """Whether admission is closed, including an in-progress shutdown."""
         with self._idle:
-            return self._shutdown and self._active_exports == 0
+            return self._shutdown
 
     # ------------------------------------------------------------------
     # Export
@@ -139,6 +140,12 @@ class OtlpJsonFileExporter(SpanExporter):
 
     @contextmanager
     def pause(self):
+        """Reserve an idle exporter, restoring admission if handoff is refused."""
+        with self._lifecycle_lock, self._pause():
+            yield
+
+    @contextmanager
+    def _pause(self):
         """Reserve an idle handoff without closing admission on a failed drain.
 
         New exports wait until the handoff commits or rolls back. An aborted
@@ -173,9 +180,10 @@ class OtlpJsonFileExporter(SpanExporter):
         """Stop accepting exports and wait a bounded time for active appends.
 
         A timeout restores admission so the current destination keeps working.
-        Callers must not install a replacement until shutdown succeeds.
+        Concurrent lifecycle operations are serialized so a timed-out caller
+        cannot reopen admission after another caller completes shutdown.
         """
-        with self._idle:
+        with self._lifecycle_lock, self._idle:
             self._shutdown = True
             if not self._idle.wait_for(
                 lambda: self._active_exports == 0,

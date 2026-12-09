@@ -92,7 +92,7 @@ class TestEnableTracingIdempotency:
             assert any(span["name"] == "old-exporter-remains-active" for span in spans)
 
     def test_reconfiguration_surfaces_exporter_drain_failure(self, tmp_path):
-        """A failed drain keeps the old processor installed and can be retried."""
+        """A retirement error keeps the committed replacement writable."""
         from opentelemetry.sdk.trace import TracerProvider
 
         import nooa.tracing as module
@@ -119,7 +119,12 @@ class TestEnableTracingIdempotency:
         with pytest.raises(TimeoutError, match="synthetic drain timeout"):
             module._replace_exporters(provider, [replacement])
 
-        assert provider._active_span_processor._span_processors == original_processors
+        assert provider._active_span_processor._span_processors != original_processors
+        with provider.get_tracer(__name__).start_as_current_span("after-retirement-error"):
+            pass
+        assert [span["name"] for span in read_otlp_jsonl_spans_from_dir(tmp_path / "new")] == [
+            "after-retirement-error"
+        ]
         replacement = exporters.jsonl(tmp_path / "retry")
         module._replace_exporters(provider, [replacement])
         assert old.shutdown_calls == 2

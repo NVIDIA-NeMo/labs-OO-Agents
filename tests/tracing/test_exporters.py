@@ -69,6 +69,74 @@ def test_jsonl_shutdown_timeout_is_visible_and_retryable(tmp_path, monkeypatch):
     exporter.shutdown()
 
 
+def test_overlapping_jsonl_shutdowns_do_not_reopen_after_success(tmp_path, monkeypatch):
+    from opentelemetry.sdk.trace.export import SpanExportResult
+
+    import nooa.tracing._otlp_file_exporter as module
+
+    exporter = OtlpJsonFileExporter(tmp_path)
+    entered, release, first_waiting, fail_first, second_called = (
+        threading.Event() for _ in range(5)
+    )
+    original_wait = exporter._idle.wait_for
+
+    def stalled_build(_spans):
+        entered.set()
+        assert release.wait(timeout=5)
+        return []
+
+    def controlled_wait(predicate, timeout=None):
+        if threading.current_thread().name.startswith("first-shutdown"):
+            first_waiting.set()
+            # Release the admission lock as a real Condition.wait does, so
+            # another shutdown can overlap this wait without a lifecycle lock.
+            assert original_wait(fail_first.is_set, timeout=5)
+            return False
+        return original_wait(predicate, timeout=5)
+
+    def expire_first_wait():
+        with exporter._idle:
+            fail_first.set()
+            exporter._idle.notify_all()
+
+    def second_shutdown():
+        second_called.set()
+        exporter.shutdown()
+
+    monkeypatch.setattr(module, "build_resource_spans", stalled_build)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as writer:
+            exporting = writer.submit(
+                exporter.export, [SimpleNamespace(attributes={"session.id": "overlap"})]
+            )
+            try:
+                assert entered.wait(timeout=5)
+                monkeypatch.setattr(exporter._idle, "wait_for", controlled_wait)
+                with ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="first-shutdown"
+                ) as first:
+                    with ThreadPoolExecutor(max_workers=1) as second:
+                        timeout = first.submit(exporter.shutdown)
+                        try:
+                            assert first_waiting.wait(timeout=5)
+                            closed = second.submit(second_shutdown)
+                            assert second_called.wait(timeout=5)
+                        finally:
+                            expire_first_wait()
+                        with pytest.raises(TimeoutError):
+                            timeout.result(timeout=5)
+                        release.set()
+                        closed.result(timeout=5)
+            finally:
+                release.set()
+            assert exporting.result(timeout=5) is SpanExportResult.SUCCESS
+        assert exporter.is_shutdown
+        assert exporter.export([]) is SpanExportResult.FAILURE
+    finally:
+        release.set()
+        expire_first_wait()
+
+
 class TestJournalFileFactory:
     def test_creates_opt_in_journal_file_exporter(self):
         from nooa.tracing._journal_file_exporter import JournalFileExporter
