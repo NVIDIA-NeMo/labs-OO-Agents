@@ -1344,15 +1344,26 @@ async def run_gym_episode(
         snapshot(lambda stop: render(stop, error=interrupted))
     try:
         agent = agent_factory(client)
-        required = policy_required or getattr(agent, "benchmark_policy_required", False) is True
-        if required:
-            guard = getattr(agent, "benchmark_guard", None)
-            if guard is None or not callable(getattr(agent, "benchmark_policy_receipt", None)):
-                raise RuntimeError("required benchmark policy is not implemented by this artifact")
-            if client._required_episode_policy is not guard:
-                guard.refuse("client_policy_not_bound_by_harness")
-        if tools:
-            bind_tools(agent, list(tools))
+        try:
+            required = policy_required or getattr(agent, "benchmark_policy_required", False) is True
+            if required:
+                guard = getattr(agent, "benchmark_guard", None)
+                if guard is None or not callable(getattr(agent, "benchmark_policy_receipt", None)):
+                    raise RuntimeError(
+                        "required benchmark policy is not implemented by this artifact"
+                    )
+                if client._required_episode_policy is not guard:
+                    guard.refuse("client_policy_not_bound_by_harness")
+            if tools:
+                bind_tools(agent, list(tools))
+        except BaseException:
+            # The agent is built but its turn will not start: it is asked to take down what
+            # it set up at construction (an optional ``discard()``), as the worker does for
+            # its own pre-turn steps.
+            discard = getattr(agent, "discard", None)
+            if callable(discard):
+                discard()
+            raise
         hooks = _ToolHooks(tool_calls, compactions=compactions, model_calls=model_calls)
         # The root agent's first turn can already collapse: watch it before it is called.
         hooks._watch(agent)

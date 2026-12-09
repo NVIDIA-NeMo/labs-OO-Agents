@@ -2112,6 +2112,25 @@ async def test_an_agent_whose_turn_cannot_start_is_asked_to_discard_what_it_set_
     assert DiscardProbe.discarded == ["discarded"] and log == []
 
 
+async def test_an_agent_whose_tools_cannot_be_bound_is_asked_to_discard_what_it_set_up():
+    from nooa.unifiedllm import Tool
+
+    DiscardProbe.discarded.clear()
+
+    def failing_binder(agent, tools):
+        raise ValueError("the tools could not be bound")
+
+    episode = await run_gym_episode(
+        lambda llm: DiscardProbe(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+        lambda agent: agent.solve("x"),
+        model_url="http://127.0.0.1:1/v1",
+        tools=[Tool(name="lookup", description="Look up", callable=lambda: "x")],
+        bind_tools=failing_binder,
+    )
+    assert episode.stop_reason != "completed" and "could not be bound" in (episode.error or "")
+    assert DiscardProbe.discarded == ["discarded"]
+
+
 async def test_worker_refuses_a_task_with_images_for_an_agent_that_cannot_take_them(tmp_path):
     log: list[dict] = []
     server, task, port = await _serve(_responses_app(log))
