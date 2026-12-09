@@ -464,7 +464,13 @@ class AtomHarness(Agent):
         self._attachments = list(attachments or ())
         if self._attachments and self.benchmark_guard is not None:
             # They change what the rollout is given, so the receipt names how many.
-            self.benchmark_guard.record_inputs(task_attachments=len(self._attachments))
+            try:
+                self.benchmark_guard.record_inputs(task_attachments=len(self._attachments))
+            except BaseException:
+                # No session was started: take down the directory this harness created. The
+                # receipt and a caller-supplied directory are left as they are.
+                self.discard()
+                raise
         with trusted:
             return await self._solve(task)
 

@@ -971,6 +971,25 @@ def test_a_harness_whose_turn_never_starts_leaves_no_directory_behind(tmp_path):
     assert supplied.exists()
 
 
+async def test_a_failed_receipt_update_for_task_images_leaves_no_directory_behind(tmp_path):
+    from types import SimpleNamespace
+
+    from nooa_atom.gym import AtomHarness
+
+    harness = AtomHarness(object(), workdir=str(tmp_path))
+    owned = harness._owned_root
+    assert owned is not None and owned.exists()
+
+    def failing(**inputs):
+        raise OSError("receipt could not be written")
+
+    # Stands in for the policy guard of a guarded run: only its receipt update is reached.
+    harness.benchmark_guard = SimpleNamespace(record_inputs=failing)
+    with pytest.raises(OSError):
+        await harness.solve("describe it", attachments=[object()])
+    assert not owned.exists()
+
+
 def test_an_unknown_presentation_is_refused():
     from nooa_atom.gym import AtomHarness
 
