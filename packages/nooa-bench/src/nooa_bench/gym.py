@@ -608,9 +608,8 @@ def load_task_media(entries: Iterable[Mapping[str, Any]] | None) -> list[Any]:
         # Checked before the file is read, so the read is bounded: it runs in a thread that
         # cannot be stopped once started.
         size = Path(entry["path"]).stat().st_size
-        if (
-            size > MAX_TASK_MEDIA_BYTES
-        ):  # snapshot: allow reject oversized task media; nothing is shown
+        # snapshot: allow reject oversized task media; nothing is shown
+        if size > MAX_TASK_MEDIA_BYTES:
             raise ValueError(
                 f"task media {index} is {size} bytes; at most {MAX_TASK_MEDIA_BYTES} are accepted"
             )
