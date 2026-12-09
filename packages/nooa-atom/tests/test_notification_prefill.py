@@ -1,67 +1,79 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Atom's first cell shows the pictures sent with a user's message, and nothing else."""
+"""Notification metadata must reach the executed CodeAct input prefill."""
 
-from types import SimpleNamespace
+import pytest
+from atom_test_agents import python_cell
+from nooa_atom.agent.base import AtomAgentBase
 
-from nooa_atom.agent.prefill import NotificationPrefill
-
-from nooa.media import Image
-from nooa.strategies.prefill import InspectInputsPrefill
-
-_PNG = bytes.fromhex(
-    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
-    "0000000d49444154789c6360f8cfc0f01f00050001ff8d4d9d0000000049454e44ae426082"
-)
+from nooa import strategy
+from nooa.config import CodeActConfig
+from nooa.strategies import CodeActV2
+from nooa.unifiedllm import FakeLLMClient
 
 
-def _image() -> Image:
-    return Image.from_bytes(_PNG, media_type="image/png")
+class PlainInputAgent(AtomAgentBase):
+    @strategy(CodeActV2(config=CodeActConfig()))
+    async def inspect_plain(self, data: dict) -> None:
+        """Inspect an ordinary input without notification-specific metadata."""
+        ...
 
 
-def _call(notification):
-    return SimpleNamespace(
-        method_name="handle",
-        kwargs={"notification": notification},
-        param_specs={},
-        return_type=None,
+@pytest.mark.parametrize("method", ["handle", "handle_batch"])
+async def test_notification_prefill_keeps_nested_task_middle(tmp_path, method):
+    marker = "TASK_MIDDLE_MUST_BE_VISIBLE"
+    text = "a" * 1500 + marker + "z" * 1500
+    assert len(text) > 2731
+    notification = {
+        "user_messages": [text],
+        # Exercise both collection length and depth beyond the default caps.
+        "context": ["item"] * 15
+        + [{"payload": {"items": [{"task": text, "leaf": "DEEP_LEAF"}]}}]
+        + ["item"] * 15,
+        "system_messages": ["housekeeping"],
+    }
+    llm = FakeLLMClient(
+        [
+            python_cell(
+                "return_result(Done(explanation='finished', result=TaskResult("
+                "solution_description='a', evidence='b', how_to_verify='c')))",
+                "done",
+            )
+        ],
+        strict_exhaustion=True,
     )
+    agent = AtomAgentBase(llm=llm, cwd=tmp_path)
+    try:
+        await getattr(agent, method)(notification)
+    finally:
+        await agent.aclose()
+
+    # These are the actual generated code and captured PythonOutput presented
+    # after prefill execution, not merely the annotation or a pformat unit test.
+    rendered = "\n".join(str(m) for m in llm.calls[0].messages)
+    assert "pprint(notification, max_length=100, max_string=50000, max_depth=10)" in rendered
+    output = next(
+        str(m["content"])
+        for m in llm.calls[0].messages
+        if m["role"] == "user" and "PythonOutput(" in str(m.get("content", ""))
+    )
+    assert output.count(text) == 2
+    assert "DEEP_LEAF" in output and "housekeeping" in output
+    assert "str(len=" not in output
 
 
-def _shows(notification) -> list[str]:
-    code = NotificationPrefill().get_code(_call(notification))
-    return [line for line in code.split("\n") if line.startswith("show(")]
+async def test_ordinary_input_prefill_still_truncates(tmp_path):
+    marker = "PLAIN_MIDDLE_MUST_BE_TRUNCATED"
+    text = "a" * 1500 + marker + "z" * 1500
+    llm = FakeLLMClient([python_cell("return_result(None)", "done")], strict_exhaustion=True)
+    agent = PlainInputAgent(llm=llm, cwd=tmp_path)
+    try:
+        await agent.inspect_plain({"items": [text]})
+    finally:
+        await agent.aclose()
 
-
-def test_the_pictures_of_a_message_are_shown_by_the_expression_that_reaches_each():
-    notification = {
-        "user_messages": ["plain", ("What is this?", _image(), _image()), _image()],
-    }
-    assert _shows(notification) == [
-        "show(notification['user_messages'][1][1])",
-        "show(notification['user_messages'][1][2])",
-        "show(notification['user_messages'][2])",
-    ]
-    # Each expression reaches a picture.
-    for line in _shows(notification):
-        assert isinstance(eval(line[5:-1], {"notification": notification}), Image)  # noqa: S307
-
-
-def test_the_pictures_come_right_after_the_notification_is_printed():
-    lines = NotificationPrefill().get_code(_call({"user_messages": [("look", _image())]}))
-    lines = lines.split("\n")
-    printed = next(i for i, line in enumerate(lines) if line.startswith("pprint(notification,"))
-    assert lines[printed + 1] == "show(notification['user_messages'][0][1])"
-
-
-def test_a_turn_without_pictures_gets_the_same_cell_as_before():
-    call = _call({"user_messages": ["plain"], "system_messages": [{"note": "x"}]})
-    assert NotificationPrefill().get_code(call) == InspectInputsPrefill().get_code(call)
-
-
-def test_media_anywhere_else_is_not_searched_for():
-    notification = {
-        "user_messages": [{"nested": _image()}, ["in a list", _image()]],
-        "delegates": [_image()],
-    }
-    assert _shows(notification) == []
+    rendered = "\n".join(str(m) for m in llm.calls[0].messages)
+    assert "pprint(data, max_length=25, max_string=2000, max_depth=4)" in rendered
+    assert marker not in rendered
+    assert f"str(len={len(text)}, [:1000]=" in rendered
+    assert "[-1000:]=" in rendered
