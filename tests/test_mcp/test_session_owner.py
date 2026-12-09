@@ -204,7 +204,8 @@ async def test_the_owners_thread_ends_on_close_and_on_retire():
     second = owner.thread
     assert second is not None and second is not first
     release_tool(tool, retire=True)
-    assert owner.state == "retired"
+    assert owner.retired  # at once; the state follows once the owner took the retire
+    await _until(lambda: owner.state == "retired")
     await _no_owner_thread_left(owner)
     await _until(lambda: not second.is_alive(), 5)
     assert client.open_now == 0
