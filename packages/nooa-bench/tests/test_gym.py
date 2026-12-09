@@ -1988,6 +1988,26 @@ async def test_worker_gives_the_tasks_images_to_the_agent(tmp_path):
     assert len(_image_parts(log[0]["body"])) == 1
 
 
+async def test_worker_refuses_a_task_with_images_for_a_run_that_declares_no_image_input(tmp_path):
+    from nooa_bench import gym_worker
+
+    for media_inputs in ([], None, ["pdf"]):
+        with pytest.raises(ValueError, match="media_inputs does not list 'image'"):
+            await gym_worker.run_payload(
+                {
+                    "task": "What does the screenshot show?",
+                    "agent": "nooa_bench.gym:ShellAgent",
+                    "model_url": "http://127.0.0.1:1/v1",
+                    "workdir": str(tmp_path),
+                    "task_media": [_task_image(tmp_path)],
+                    "media_inputs": media_inputs,
+                },
+                tmp_path / "result.json",
+                handle_sigterm=False,
+            )
+    assert not (tmp_path / "result.json").exists()
+
+
 async def test_worker_refuses_a_task_with_images_for_an_agent_that_cannot_take_them(tmp_path):
     log: list[dict] = []
     server, task, port = await _serve(_responses_app(log))
@@ -1995,7 +2015,11 @@ async def test_worker_refuses_a_task_with_images_for_an_agent_that_cannot_take_t
         tmp_path,
         port,
         "test_gym:NoAttachmentsAgent",
-        payload_extra={"turn_method": "old", "task_media": [_task_image(tmp_path)]},
+        payload_extra={
+            "turn_method": "old",
+            "task_media": [_task_image(tmp_path)],
+            "media_inputs": ["image"],
+        },
     )
     try:
         async with asyncio.timeout(60):

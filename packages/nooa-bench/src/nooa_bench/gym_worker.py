@@ -411,16 +411,26 @@ async def run_payload(
             lambda: write(render[0]("timeout_exceeded")) if render else None, run.cancel
         )
 
-    # The task's own media (images), placed by Gym where this process can read them.
-    attachments = load_task_media(payload.get("task_media"))
+    # The task's own media (images), placed by Gym where this process can read them. A run that
+    # declares a model without image input would get a note in place of each image, which is a
+    # different task: it is refused here, before anything runs.
+    task_media = list(payload.get("task_media") or ())
+    if task_media and "image" not in (payload.get("media_inputs") or ()):
+        raise ValueError(
+            f"the task carries {len(task_media)} image(s), but the run's media_inputs does not "
+            "list 'image'; running it without them would be a different task"
+        )
 
     async def invoke(agent: Any) -> Any:
         method = getattr(agent, turn_method)
-        if attachments and not accepts_attachments(method):
+        if task_media and not accepts_attachments(method):
             raise ValueError(
-                f"the task carries {len(attachments)} image(s), but {payload['agent']}.{turn_method} "
+                f"the task carries {len(task_media)} image(s), but {payload['agent']}.{turn_method} "
                 "takes no `attachments`; running it without them would be a different task"
             )
+        # Read here, inside the running episode: the stop handler is installed, so a stop that
+        # lands while a large image is read still leaves a `timeout_exceeded` result.
+        attachments = load_task_media(task_media)
         if worker_grants:
             # Connected here, inside the running episode: the stop handler is installed and the
             # episode can be rendered, so a stop that lands during a slow discovery still
