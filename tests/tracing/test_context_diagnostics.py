@@ -664,7 +664,7 @@ def test_summary_observation_does_not_recursively_load_the_archive(traced, monke
     monkeypatch.setattr(
         collector, "effective", lambda _: TruncationConfig(trace_context_max_refs=2)
     )
-    traced()
+    exporter = traced()
     agent = _seed(100)
     seen = []
     original_get = agent.event_manager.get
@@ -677,7 +677,10 @@ def test_summary_observation_does_not_recursively_load_the_archive(traced, monke
     monkeypatch.setattr(agent.event_manager, "get", counted_get)
     with context_diagnostics():
         agent.events.collapse("1", "100", SECRET)
-    assert seen == ["1", "2"]
+    assert seen == []
+    [row] = _capture(exporter)["operations"]
+    assert [ref["tag"] for ref in row["refs"]] == ["1", "2"]
+    assert row["omitted_refs"] == 98
 
 
 def test_collector_handles_invalid_identities_with_explicit_omissions(traced):
@@ -692,6 +695,92 @@ def test_collector_handles_invalid_identities_with_explicit_omissions(traced):
     capture = _capture(exporter)
     assert not capture["references_complete"]
     assert capture["operations"][0]["omitted_refs"] == 1
+
+
+@pytest.mark.parametrize("stage", ["lookup", "update"])
+def test_rejected_rewrite_leaves_a_readable_gap_in_the_real_report(
+    traced, monkeypatch, notification_seed, stage
+):
+    exporter = traced()
+    agent = notification_seed()
+    with context_diagnostics():
+        agent.events.collapse("1", "2", "original")
+        with monkeypatch.context() as mutation:
+            if stage == "update":
+                mutation.setattr(agent.event_manager._backend, "update", lambda *_a, **_kw: False)
+            else:
+                original_get = agent.event_manager._backend.get
+                lookups = 0
+
+                def disappear(tag):
+                    nonlocal lookups
+                    if tag == "1..2":
+                        lookups += 1
+                        if lookups == 2:
+                            return None
+                    return original_get(tag)
+
+                mutation.setattr(agent.event_manager._backend, "get", disappear)
+            with pytest.raises(KeyError, match="no longer exists"):
+                agent.events.collapse("1", "2", "replacement")
+        agent.events.get("1")
+
+    capture = _capture(exporter)
+    assert [row["operation"] for row in capture["operations"]] == ["collapse", "get"]
+    assert [row["sequence"] for row in capture["operations"]] == [1, 3]
+    assert capture["expected_operations"] == 3
+    assert capture["recorded_operations"] == 2
+    assert capture["omitted_operations"] == 1
+    assert not capture["metadata_complete"]
+    assert "partial or unverified" in format_context_diagnostics(
+        build_context_diagnostics(_normalized(exporter))
+    )
+
+
+def test_rejected_archive_status_write_does_not_claim_an_archived_child(
+    traced, monkeypatch, notification_seed
+):
+    exporter = traced()
+    agent = notification_seed()
+    original_set_status = agent.event_manager._backend.set_status
+
+    def reject_second(tag, status):
+        return False if tag == "2" else original_set_status(tag, status)
+
+    monkeypatch.setattr(agent.event_manager._backend, "set_status", reject_second)
+    with context_diagnostics():
+        agent.events.collapse("1", "2", SECRET)
+
+    capture = _capture(exporter)
+    [row] = capture["operations"]
+    assert [(ref["tag"], ref["archived"]) for ref in row["refs"]] == [("1", True)]
+    assert row["omitted_refs"] == 1
+    assert not capture["references_complete"]
+
+
+def test_cross_trace_operation_is_not_counted_as_recorded_on_the_scope_trace(traced):
+    from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
+
+    exporter = traced()
+    agent = _seed()
+    context = SpanContext(
+        trace_id=123, span_id=456, is_remote=False, trace_flags=TraceFlags(TraceFlags.SAMPLED)
+    )
+    with context_diagnostics():
+        scope_trace = trace.get_current_span().get_span_context().trace_id
+        agent.events.get("1")
+        with trace.use_span(NonRecordingSpan(context)):
+            agent.events.get("2")
+        agent.events.get("3")
+
+    captures = build_context_diagnostics(_normalized(exporter))["captures"]
+    own = next(capture for capture in captures if capture["trace_id"] == f"{scope_trace:032x}")
+    continued = next(capture for capture in captures if capture is not own)
+    assert own["recorded_operations"] == len(own["operations"]) == 2
+    assert own["expected_operations"] == 3 and own["omitted_operations"] == 1
+    assert not own["metadata_complete"]
+    assert continued["trace_id"] == f"{context.trace_id:032x}"
+    assert len(continued["operations"]) == 1 and not continued["metadata_complete"]
 
 
 def test_dropped_call_records_stay_unknown_without_borrowing_usage(traced):
@@ -1447,24 +1536,24 @@ def test_deferred_completion_is_one_shot_and_closed_scopes_ignore_it(traced):
     assert capture["recorded_operations"] == capture["omitted_operations"] == 1
 
 
-async def test_slow_diagnostic_child_reads_precede_commit_and_do_not_lock_other_archives(
+async def test_slow_provenance_reads_precede_commit_and_do_not_lock_other_archives(
     traced, monkeypatch, notification_seed
 ):
-    """A slow metadata lookup must precede mutation and release the capture lock."""
+    """Required provenance reads also supply metadata without extra lookups."""
     import threading
 
     exporter = traced()
     first, second = notification_seed(), notification_seed()
     reading, release, notified = threading.Event(), threading.Event(), threading.Event()
-    original_get = first.event_manager.get
+    original_get = first.event_manager._backend.get
     states = []
 
     def slow_get(tag):
-        """Hold a diagnostic-only read, inspecting the archive at that boundary."""
-        if tag == "1":
+        """Hold the provenance read before mutation, outside the capture lock."""
+        if tag == "1" and not reading.is_set():
             states.append(
                 (
-                    first.event_manager._backend.get("1..2") is None,
+                    original_get("1..2") is None,
                     original_get("1").status,
                 )
             )
@@ -1472,7 +1561,7 @@ async def test_slow_diagnostic_child_reads_precede_commit_and_do_not_lock_other_
             assert release.wait(timeout=10)
         return original_get(tag)
 
-    monkeypatch.setattr(first.event_manager, "get", slow_get)
+    monkeypatch.setattr(first.event_manager._backend, "get", slow_get)
     second.event_manager.on("Summary", lambda event: notified.set())
     pending = None
     try:
@@ -1593,8 +1682,8 @@ def test_nested_summary_notification_defers_all_diagnostic_exports(
     assert notified == expected and at_export == [expected] * 4
     assert child_reads == ["1"]  # The inner subscriber's public read only.
     capture = _capture(exporter)
-    assert capture["metadata_complete"] and not capture["references_complete"]
-    assert capture["operations"][1]["omitted_refs"] == 2
+    assert capture["metadata_complete"] and capture["references_complete"]
+    assert capture["operations"][1]["omitted_refs"] == 0
 
 
 async def test_counter_sealing_can_precede_serialized_scope_export(traced, monkeypatch):

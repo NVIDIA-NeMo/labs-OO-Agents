@@ -61,7 +61,7 @@ def test_jsonl_shutdown_timeout_is_visible_and_retryable(tmp_path, monkeypatch):
             assert entered.wait(timeout=5)
             with pytest.raises(TimeoutError, match="reconfiguration was not completed"):
                 exporter.shutdown()
-            assert exporter.export([]) is SpanExportResult.FAILURE
+            assert exporter.export([]) is SpanExportResult.SUCCESS
         finally:
             release.set()
         assert export.result(timeout=5) is SpanExportResult.SUCCESS

@@ -23,6 +23,7 @@ from nooa.snapshot import (
     TextStream,
     Unavailable,
     capture,
+    cut,
     render_json,
     render_output,
     render_python,
@@ -72,6 +73,18 @@ def test_render_output_not_kept() -> None:
     assert render_output(_cut()) == (
         "HEAD\n[... 1,234,567 bytes omitted; full output not kept]\nTAIL"
     )
+
+
+def test_render_output_retained_text_has_an_accurate_recovery_location() -> None:
+    text = cut("0123456789", head=2, tail=2)
+    assert render_output(text, retained_at='self.events["7"].stdout') == (
+        '01\n[... 6 chars omitted; saved text: self.events["7"].stdout]\n89'
+    )
+    assert render_output(cut("fits", head=4, tail=0), retained_at="saved") == "fits"
+    # A real overflow artifact takes precedence over the in-memory source.
+    assert render_output(
+        _cut(full=Overflow("/tmp/out", 1_234_575, 1_234_575)), retained_at="saved"
+    ) == ("HEAD\n[... 1,234,567 bytes omitted; full output: /tmp/out]\nTAIL")
 
 
 def test_render_output_chars_unit() -> None:

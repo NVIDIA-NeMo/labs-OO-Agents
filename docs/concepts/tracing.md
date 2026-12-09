@@ -216,12 +216,17 @@ The reference setting has a protocol maximum of 100,000, shared with the
 reader's work cap, so validated collection settings cannot produce an
 operation that exceeds the reader's reference bound.
 
-New-summary creation prepares bounded child identities and its sequence before
-changing the archive, without holding the capture lock during storage reads.
+New-summary creation reuses its required provenance reads to prepare bounded,
+detached child identities and its sequence before changing the archive. It
+adds no diagnostic-only child reads and holds no capture lock during storage
+reads. A rejected archive-status write omits that child's reference instead
+of claiming it was archived; the report marks the reference graph incomplete.
 Same-range rewrites are observed after the stored text is updated; a no-op is
 observed after resolving the existing range. Neither same-range path emits a
 new Summary notification. If creation fails after reservation, that unexported
 operation counts as omitted rather than reporting a successful compaction.
+The same applies when a summary disappears before a same-range rewrite: the
+failed operation leaves an explicit sequence gap, and the report remains readable.
 
 After storage succeeds, diagnostic exports wait until every participating
 type/wildcard notification finishes, including synchronous nesting and workers
@@ -232,11 +237,10 @@ Export cleanup preserves a notification's original exception. Subscriber reads
 retain their observed sequence. Synchronous export can still delay an operation's
 return after notification; unrelated application tracing is not deferred.
 
-If a handler starts another compaction, its diagnostic-only child lookups are
-omitted and counted rather than adding storage I/O to the outer notification.
-That capture's reference graph is explicitly partial; required application
-reads still execute normally. Child identities already captured before
-notification are not re-read if a subscriber changes or clears the archive.
+If a handler starts another compaction, it also reuses required provenance
+reads rather than adding storage I/O to the outer notification. Child
+identities already captured before notification are not re-read if a
+subscriber changes or clears the archive.
 
 Await child tasks within the scope. A child that outlives it is not part of
 that sealed observation window. Nested scopes are independent captures, not
@@ -262,11 +266,22 @@ synchronously and can delay scope exit, including behind a serialized operation
 write. A late operation span can still arrive, so that report remains partial.
 Other threads and separate processes need their own scope. No cross-process
 coordination is introduced.
+If code continues a different trace while retaining the observer, operation
+rows stay on their actual exported trace. They do not increment the original
+trace's recorded-operation count: its scope shows omissions, and rows on the
+continued trace have unverified scope coverage. No cross-trace linkage is inferred.
 
 The JSONL and portable-journal file exporters in one process share locks per
 stable target file, including relative, symbolic and configured hard-link
-aliases. JSONL exporter shutdown stops accepting new exports and waits for
-active appends before returning, preserving live-reconfiguration handoff.
+aliases. JSONL exporter shutdown stops accepting new exports and waits up to
+30 seconds for active appends. A timeout raises and restores admission.
+Reconfiguration flushes adopted batch processors before retiring their file
+exporters. Synchronous file exporters reserve an idle handoff before any
+processor is retired; waiting exports resume if a reservation fails. A failed
+flush or reservation keeps the original processor list and releases rejected
+candidate exporters, including their journal callbacks. Pass fresh exporters
+when retrying. A successful switch closes the retired JSONL exporters before
+announcing the replacement destination.
 A stalled file does not hold a cross-session I/O
 lock against concurrent exports to other files. This is not general resource
 isolation: same-file writes remain serialized, a single multi-session export

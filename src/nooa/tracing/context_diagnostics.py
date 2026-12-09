@@ -18,9 +18,10 @@ from weakref import WeakKeyDictionary
 from opentelemetry import trace
 
 from nooa.config import TruncationConfig, effective
-from nooa.context_blocks import EventStatus
-from nooa.events import EventBase, PythonOutput, Summary, Task
+from nooa.events import EventBase, Summary
 from nooa.runtime._context_observation import (
+    _CompactionReferences,
+    _context_reference,
     _observer,
     complete_context_export,
     context_exports_deferred,
@@ -32,15 +33,6 @@ _PREFIX = "nooa.context."
 # Protocol work/identity bounds, not previews of user values. Oversize identities
 # are omitted and counted rather than cut into possibly ambiguous identifiers.
 _MAX_IDENTITY_CHARS = 128
-
-
-def _reference_kind(event: EventBase) -> str:
-    """Distinguish tasks from observations without exporting custom type names."""
-    if isinstance(event, Task):
-        return "Task"
-    if isinstance(event, PythonOutput):
-        return "PythonOutput"
-    return "Other"
 
 
 class _Capture:
@@ -58,6 +50,14 @@ class _Capture:
         self.closed = False
         self.lock = threading.RLock()
 
+    def prepare_references(self) -> _CompactionReferences | None:
+        """Reuse required provenance reads only while another operation fits."""
+        with self.lock:
+            config = effective(TruncationConfig)
+            if not self.closed and self.total < config.trace_context_max_operations:
+                return _CompactionReferences(config.trace_context_max_refs)
+        return None
+
     def __call__(
         self, *, defer_export: bool = False, **operation: Any
     ) -> Callable[[], None] | None:
@@ -68,6 +68,10 @@ class _Capture:
             if self.closed:
                 return
             self.total += 1
+            if operation["operation"] == "collapse" and operation["status"] != "ok":
+                # A failed mutation is a coverage gap, never a successful
+                # summary row with missing identity/action fields.
+                return
             try:
                 config = effective(TruncationConfig)
                 if self.total > config.trace_context_max_operations:
@@ -108,6 +112,7 @@ class _Capture:
         requested_count: int | None,
         generation_id: str | None,
         turn_number: int | None,
+        references: _CompactionReferences | None = None,
     ) -> Callable[[], None]:
         """Prepare a normal span so SDK event-count limits do not discard operations."""
         from nooa.tracing import capture_trace_context
@@ -135,12 +140,12 @@ class _Capture:
             attrs[_PREFIX + "summary_id"] = summary.id
             attrs[_PREFIX + "summary_tag"] = summary.tag
             total = len(summary.children_tags)
-            # snapshot: metadata collection budget, not an event-content preview.
+            # snapshot: allow metadata collection budget, not an event-content preview.
             # Nested compaction must not add diagnostic storage I/O between
             # another Summary's handlers. Keep its missing references explicit.
             events = (
                 []
-                if context_exports_deferred()
+                if references is not None or context_exports_deferred()
                 else [
                     manager.get(tag)
                     for tag in summary.children_tags[: config.trace_context_max_refs]
@@ -149,25 +154,31 @@ class _Capture:
         else:
             total = len(events)
         refs = []
-        # snapshot: bounded metadata collection, not a preview of event content.
+        # snapshot: allow bounded metadata collection, not a preview of event content.
         for event in islice(events, config.trace_context_max_refs):
             if event is None or not self._identity(event.id) or not self._identity(event.tag):
                 continue
-            refs.append(event)
-        attrs[_PREFIX + "ref_ids"] = [event.id for event in refs]
-        attrs[_PREFIX + "ref_tags"] = [event.tag for event in refs]
-        # Creation metadata is prepared before mutation and emitted only after
-        # success. Those children are archived by the committed compaction.
-        attrs[_PREFIX + "ref_archived"] = [
-            summary is not None or event.status == EventStatus.ARCHIVED for event in refs
-        ]
-        attrs[_PREFIX + "ref_summaries"] = [isinstance(event, Summary) for event in refs]
-        # Fixed categories only: event_type and custom class names can contain
-        # application data. This optional v1 array is absent in older captures.
-        attrs[_PREFIX + "ref_kinds"] = [_reference_kind(event) for event in refs]
-        attrs[_PREFIX + "ref_count"] = total
-        attrs[_PREFIX + "omitted_refs"] = total - len(refs)
-        attrs[_PREFIX + "digest"] = metadata_digest(attrs)
+            refs.append(_context_reference(event))
+
+        def set_references() -> None:
+            """Finalize confirmed archive statuses, without any storage I/O."""
+            values = refs
+            if references is not None:
+                # snapshot: allow metadata budget; retain complete IDs and explicit omissions.
+                values = [
+                    ref
+                    for ref in islice(references.refs.values(), config.trace_context_max_refs)
+                    if self._identity(ref.id) and self._identity(ref.tag)
+                ]
+            attrs[_PREFIX + "ref_ids"] = [ref.id for ref in values]
+            attrs[_PREFIX + "ref_tags"] = [ref.tag for ref in values]
+            attrs[_PREFIX + "ref_archived"] = [ref.archived for ref in values]
+            attrs[_PREFIX + "ref_summaries"] = [ref.summary for ref in values]
+            attrs[_PREFIX + "ref_kinds"] = [ref.kind for ref in values]
+            attrs[_PREFIX + "ref_count"] = total
+            attrs[_PREFIX + "omitted_refs"] = total - len(values)
+
+        set_references()
         attrs["openinference.span.kind"] = "CHAIN"
         parent_context = capture_trace_context()
         started = False
@@ -180,6 +191,11 @@ class _Capture:
                     return
                 started = True
             try:
+                if references is not None:
+                    set_references()
+                attrs[_PREFIX + "digest"] = metadata_digest(
+                    {key: value for key, value in attrs.items() if key != "openinference.span.kind"}
+                )
                 with self.tracer.start_as_current_span(
                     "context_operation",
                     context=parent_context,
@@ -194,7 +210,12 @@ class _Capture:
                         self.errors += 1
             else:
                 with self.lock:
-                    if not self.closed and recording:
+                    if (
+                        not self.closed
+                        and recording
+                        and span.get_span_context().trace_id
+                        == self.span.get_span_context().trace_id
+                    ):
                         self.recorded += 1
 
         return emit

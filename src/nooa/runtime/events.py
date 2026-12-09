@@ -18,6 +18,7 @@ from nooa.config import TruncationConfig, effective
 from nooa.events import EventBase, PythonOutput
 from nooa.runtime._context_observation import observe_context
 from nooa.skill import Skill
+from nooa.snapshot import cut, render_output
 
 if TYPE_CHECKING:
     from nooa.runtime.event_manager import EventManager
@@ -102,7 +103,12 @@ class EventsApi(Skill):
 
     def __init__(self, agent: "_EventOwner"):
         self._manager = agent.event_manager
-        self._owner_ref = ref(agent)
+        try:
+            self._owner_ref = ref(agent)
+        except TypeError:
+            # Lightweight owners such as SimpleNamespace need not support
+            # weak references. Keep their configuration available as before.
+            self._owner_ref = lambda: agent
 
     def query(
         self,
@@ -237,17 +243,10 @@ class EventsApi(Skill):
         owner = self._owner_ref()
         limit = effective(TruncationConfig, owner).event_format.max_string
         if limit is not None:
-            if len(stdout) > limit:
-                head_size = limit - limit // 2
-                tail_size = limit // 2
-                omitted = len(stdout) - limit
-                head = stdout[:head_size]
-                tail = stdout[-tail_size:] if tail_size else ""
-                marker = (
-                    f"[... {omitted:,} chars omitted from this excerpt; "
-                    "saved stdout remains available on this event]"
-                )
-                stdout = "\n".join(part for part in (head, marker, tail) if part)
+            stdout = render_output(
+                cut(stdout, head=limit - limit // 2, tail=limit // 2),
+                retained_at=f'self.events["{normalized_tag}"].stdout',
+            )
         if not stdout:
             stdout = "(empty)"
 

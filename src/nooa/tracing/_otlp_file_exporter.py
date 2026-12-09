@@ -17,6 +17,7 @@ import json
 import logging
 import threading
 from collections.abc import Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -52,6 +53,7 @@ class OtlpJsonFileExporter(SpanExporter):
         self._idle = threading.Condition(self._lock)
         self._active_exports = 0
         self._shutdown = False
+        self._paused = False
         self._file_locks = file_locks
         self._initialized_files: set[Path] = set()
         self._default_file: Path | None = None
@@ -61,6 +63,12 @@ class OtlpJsonFileExporter(SpanExporter):
         """Path to the timestamp-based file used for spans without session.id."""
         return self._default_file
 
+    @property
+    def is_shutdown(self) -> bool:
+        """Whether this exporter has completed a terminal shutdown."""
+        with self._idle:
+            return self._shutdown and self._active_exports == 0
+
     # ------------------------------------------------------------------
     # Export
     # ------------------------------------------------------------------
@@ -68,6 +76,7 @@ class OtlpJsonFileExporter(SpanExporter):
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         """Export spans, routing each to the file matching its ``session.id``."""
         with self._idle:
+            self._idle.wait_for(lambda: not self._paused or self._shutdown)
             if self._shutdown:
                 return SpanExportResult.FAILURE
             self._active_exports += 1
@@ -128,12 +137,43 @@ class OtlpJsonFileExporter(SpanExporter):
         name = f"{session_id}.jsonl" if session_id else "*.jsonl"
         return f"otlp-file:{self.trace_dir / name}"
 
+    @contextmanager
+    def pause(self):
+        """Reserve an idle handoff without closing admission on a failed drain.
+
+        New exports wait until the handoff commits or rolls back. An aborted
+        multi-exporter switch resumes every reserved exporter without refusing
+        spans merely because another destination was slow.
+        """
+        with self._idle:
+            already_closed = self._shutdown
+            if not already_closed:
+                self._paused = True
+        if already_closed:
+            # An adopted provider can still contain a retired processor.
+            yield
+            return
+        try:
+            with self._idle:
+                if not self._idle.wait_for(
+                    lambda: self._active_exports == 0,
+                    timeout=_SHUTDOWN_TIMEOUT_SECONDS,
+                ):
+                    raise TimeoutError(
+                        "Timed out waiting for active JSONL exports to finish; "
+                        "tracing reconfiguration was not completed"
+                    )
+            yield
+        finally:
+            with self._idle:
+                self._paused = False
+                self._idle.notify_all()
+
     def shutdown(self) -> None:
         """Stop accepting exports and wait a bounded time for active appends.
 
-        A timeout leaves this exporter closed to new work. Callers must not
-        install another writer for the same target until a later shutdown
-        completes successfully.
+        A timeout restores admission so the current destination keeps working.
+        Callers must not install a replacement until shutdown succeeds.
         """
         with self._idle:
             self._shutdown = True
@@ -141,11 +181,14 @@ class OtlpJsonFileExporter(SpanExporter):
                 lambda: self._active_exports == 0,
                 timeout=_SHUTDOWN_TIMEOUT_SECONDS,
             ):
+                self._shutdown = False
+                self._idle.notify_all()
                 raise TimeoutError(
                     "Timed out waiting for active JSONL exports to finish; "
                     "tracing reconfiguration was not completed"
                 )
             self._initialized_files.clear()
+            self._idle.notify_all()
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         # No-op: export() opens files in append mode and closes them immediately,

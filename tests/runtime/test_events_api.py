@@ -280,8 +280,7 @@ def test_python_output_excerpt_uses_configured_event_string_limit(monkeypatch):
 
     assert "stdout (bounded excerpt):\n" in excerpt
     assert (
-        "0123\n[... 8 chars omitted from this excerpt; saved stdout remains available "
-        "on this event]\ncdef"
+        f'0123\n[... 8 chars omitted; saved text: self.events["{tag}"].stdout]\ncdef'
     ) in excerpt
     assert "456789ab" not in excerpt
     assert owners == [agent]
@@ -307,6 +306,30 @@ def test_python_output_excerpt_preserves_full_stdout_when_limit_is_unbounded(mon
     excerpt = agent.events.python_output_excerpt(tag)
 
     assert excerpt.endswith(f"stdout (bounded excerpt):\n{stdout}")
+
+
+def test_python_output_excerpt_supports_nonweakref_owner_with_its_own_limits():
+    from nooa.config import FormatConfig, TruncationConfig
+    from nooa.runtime.event_manager import EventManager
+
+    owner = SimpleNamespace(
+        event_manager=EventManager(),
+        _truncation=TruncationConfig(event_format=FormatConfig(max_string=4)),
+    )
+    api = events_module.EventsApi(owner)
+    tag = owner.event_manager.add(
+        PythonOutput(
+            tool_call_id="cell",
+            execution_count=1,
+            execution_status=ResultStatus.COMPLETE,
+            stdout="0123456789",
+        )
+    )
+
+    assert api.python_output_excerpt(tag).endswith(
+        f'01\n[... 6 chars omitted; saved text: self.events["{tag}"].stdout]\n89'
+    )
+    assert owner.event_manager.get(tag).stdout == "0123456789"
 
 
 def test_python_output_excerpt_can_read_archived_tag():

@@ -28,6 +28,7 @@ import contextvars
 import logging
 import os
 import sys
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
@@ -81,6 +82,8 @@ logger = logging.getLogger(__name__)
 _enabled: bool = False
 _provider: TracerProvider | None = None
 _hooks: OpenInferenceHooks | None = None  # retained so we can re-register per-Task
+_reconfigure_lock = threading.RLock()
+_RECONFIGURE_TIMEOUT_MILLIS = 30_000
 # Per execution context (thread / asyncio task), see quiet_trace_target().
 _announce_target: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "nooa_tracing_announce_target", default=True
@@ -543,6 +546,23 @@ def _add_exporters(provider: TracerProvider, exporters: list[SpanExporter]) -> N
 
 
 def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) -> None:
+    """Serialize replacement and release candidate destinations on refusal."""
+    with _reconfigure_lock:
+        old_processors = list(getattr(provider._active_span_processor, "_span_processors", []))
+        active = {id(_span_exporter(proc)) for proc in old_processors}
+        try:
+            _replace_exporters_locked(provider, exporters)
+        except BaseException:
+            # A journal factory registers its callback at construction time.
+            # Refusal must release new candidates, never the active instances.
+            for candidate in {id(exp): exp for exp in exporters}.values():
+                if id(candidate) not in active:
+                    with contextlib.suppress(Exception):
+                        candidate.shutdown()
+            raise
+
+
+def _replace_exporters_locked(provider: TracerProvider, exporters: list[SpanExporter]) -> None:
     """Replace all exporter processors on *provider*, keeping SessionSpanProcessor.
 
     Shuts down the old exporter processors (flushing pending spans), then
@@ -559,32 +579,75 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
             "Cannot reuse an active span exporter during tracing reconfiguration; "
             "pass a fresh exporter instance"
         )
+    if any(isinstance(exp, OtlpJsonFileExporter) and exp.is_shutdown for exp in exporters):
+        raise ValueError(
+            "Cannot install a shut down JSONL exporter; pass a fresh exporter instance"
+        )
 
     # Partition: keep SessionSpanProcessors, shut down the rest
     keep: list = []
     retiring = [proc for proc in old_processors if not isinstance(proc, SessionSpanProcessor)]
-    # File exporters that drain asynchronously must report a bounded handoff
-    # failure before their SDK processor is shut down or replaced.
+    # Adopted providers may use batching for a file exporter. Empty those queues
+    # while the exporter still accepts writes; a timeout leaves it installed.
     for proc in retiring:
         exporter = _span_exporter(proc)
-        if isinstance(exporter, OtlpJsonFileExporter):
-            exporter.shutdown()
+        inner = getattr(proc, "inner", proc)
+        if isinstance(exporter, OtlpJsonFileExporter) and isinstance(inner, BatchSpanProcessor):
+            _flush_before_file_handoff(proc)
 
-    for proc in old_processors:
-        if isinstance(proc, SessionSpanProcessor):
-            keep.append(proc)
-        else:
-            # A failed or timed-out exporter drain must be visible. In
-            # particular, do not install a replacement that could write to
-            # the same file while the retiring exporter can still append.
-            proc.shutdown()
+    with contextlib.ExitStack() as handoff:
+        # Pause every destination before retiring any processor. Failed drains
+        # restore all reservations; exports waiting for admission then resume.
+        reserved = set()
+        for proc in retiring:
+            exporter = _span_exporter(proc)
+            inner = getattr(proc, "inner", proc)
+            # A batch worker must keep admission until its processor shuts
+            # down: spans can arrive after force_flush but before retirement.
+            if (
+                isinstance(exporter, OtlpJsonFileExporter)
+                and not isinstance(inner, BatchSpanProcessor)
+                and id(exporter) not in reserved
+            ):
+                handoff.enter_context(exporter.pause())
+                reserved.add(id(exporter))
 
-    # Replace the processor list (SessionSpanProcessor stays)
-    with getattr(multi, "_lock", contextlib.nullcontext()):
-        multi._span_processors = tuple(keep)
+        for proc in old_processors:
+            if isinstance(proc, SessionSpanProcessor):
+                keep.append(proc)
+            else:
+                proc.shutdown()
 
-    # Add new exporter processors
-    _add_exporters(provider, exporters)
+        # Replace the processor list (SessionSpanProcessor stays)
+        with getattr(multi, "_lock", contextlib.nullcontext()):
+            multi._span_processors = tuple(keep)
+
+        _add_exporters(provider, exporters)
+
+
+def _flush_before_file_handoff(processor: Any) -> None:
+    """Bound SDK flush implementations that ignore their timeout argument."""
+    done = threading.Event()
+    failures: list[BaseException] = []
+
+    def flush() -> None:
+        try:
+            if not processor.force_flush(_RECONFIGURE_TIMEOUT_MILLIS):
+                raise TimeoutError("File span processor could not flush before reconfiguration")
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            done.set()
+
+    # An unsuccessful flush continues on the original, still-active exporter.
+    # A daemon avoids making a stuck filesystem block interpreter shutdown.
+    threading.Thread(target=flush, name="trace-file-handoff", daemon=True).start()
+    if not done.wait(_RECONFIGURE_TIMEOUT_MILLIS / 1000):
+        raise TimeoutError(
+            "Timed out flushing file spans; tracing reconfiguration was not completed"
+        )
+    if failures:
+        raise failures[0]
 
 
 def _span_exporter(processor: Any) -> SpanExporter | None:

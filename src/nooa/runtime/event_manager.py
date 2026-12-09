@@ -26,7 +26,11 @@ from nooa.events import (
     EventBase,
     Summary,
 )
-from nooa.runtime._context_observation import defer_context_exports, observe_context
+from nooa.runtime._context_observation import (
+    defer_context_exports,
+    observe_context,
+    prepare_context_references,
+)
 from nooa.runtime.context_vars import _current_event_format_var, _generation_call_var
 from nooa.runtime.event_backend import EventBackend, InMemoryBackend
 
@@ -695,8 +699,12 @@ class EventManager:
 
         # Uniform provenance includes nested summaries without traversing archives.
         source_call_ids: set[str] = set()
+        references = prepare_context_references()
         for tag in tags_to_collapse:
-            source_call_ids.update(self[tag].related_call_ids)
+            event = self[tag]
+            source_call_ids.update(event.related_call_ids)
+            if references is not None:
+                references.add(event)
 
         # Calculate the full range for the new summary (flatten nested summaries)
         actual_start = min(self._parse_tag_start(t) for t in tags_to_collapse)
@@ -713,6 +721,9 @@ class EventManager:
         # is an error that leaves history unchanged.
         if tags_to_collapse == [summary_tag]:
             existing = self._backend.get(summary_tag)
+            if not isinstance(existing, Summary):
+                observe_context(self, "collapse", status="error")
+                raise KeyError(f"Summary '{summary_tag}' no longer exists")
             changed = False
             if (start_num, end_num) != (actual_start, actual_end):
                 raise ValueError(
@@ -762,12 +773,19 @@ class EventManager:
         )
         summary.tag = summary_tag
         finish = observe_context(
-            self, "collapse", summary=summary, action="create", defer_export=True
+            self,
+            "collapse",
+            summary=summary,
+            action="create",
+            defer_export=True,
+            references=references,
         )
 
         # Archive the events and remove from active list
         for tag in tags_to_collapse:
-            self._backend.set_status(tag, EventStatus.ARCHIVED)
+            updated = self._backend.set_status(tag, EventStatus.ARCHIVED)
+            if references is not None:
+                references.archived(tag, updated)
             self._backend.remove_active_tag(tag)
 
         # Find insertion point (where first collapsed tag was)

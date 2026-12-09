@@ -120,8 +120,9 @@ class TestEnableTracingIdempotency:
             module._replace_exporters(provider, [replacement])
 
         assert provider._active_span_processor._span_processors == original_processors
+        replacement = exporters.jsonl(tmp_path / "retry")
         module._replace_exporters(provider, [replacement])
-        assert old.shutdown_calls == 3
+        assert old.shutdown_calls == 2
         assert len(provider._active_span_processor._span_processors) == 1
         provider.shutdown()
 

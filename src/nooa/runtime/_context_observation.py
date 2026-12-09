@@ -10,9 +10,11 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from typing import Any
 
-from nooa.events import EventBase, Summary
+from nooa.context_blocks import EventStatus
+from nooa.events import EventBase, PythonOutput, Summary, Task
 
 _observer: ContextVar[Callable[..., Callable[[], None] | None] | None] = ContextVar(
     "nooa_context_observer", default=None
@@ -20,6 +22,68 @@ _observer: ContextVar[Callable[..., Callable[[], None] | None] | None] = Context
 _log = logging.getLogger(__name__)
 # Internal notification-work cap, not a user-content preview or display limit.
 _MAX_DEFERRED_SCOPES = 128
+
+
+@dataclass(frozen=True)
+class _ContextReference:
+    """Detached identity metadata; never retain an event or its text."""
+
+    id: str
+    tag: str
+    archived: bool
+    summary: bool
+    kind: str
+
+
+def _context_reference(event: EventBase) -> _ContextReference:
+    """Use fixed categories; custom type names can contain application text."""
+    return _ContextReference(
+        id=event.id,
+        tag=event.tag,
+        archived=event.status == EventStatus.ARCHIVED,
+        summary=isinstance(event, Summary),
+        kind="Task"
+        if isinstance(event, Task)
+        else "PythonOutput"
+        if isinstance(event, PythonOutput)
+        else "Other",
+    )
+
+
+class _CompactionReferences:
+    """Bound child metadata during required provenance reads, before mutation."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.refs: dict[str, _ContextReference] = {}
+
+    def add(self, event: EventBase) -> None:
+        """Collect bounded identity data without affecting required reads."""
+        try:
+            # snapshot: allow metadata budget; omitted children are counted by the capture.
+            if len(self.refs) < self.limit:
+                self.refs[event.tag] = _context_reference(event)
+        except (Exception, asyncio.CancelledError) as exc:
+            _warn_failure(exc)
+
+    def archived(self, tag: str, updated: bool) -> None:
+        """Only confirmed archive writes may establish an archived child."""
+        if tag in self.refs:
+            if updated:
+                self.refs[tag] = replace(self.refs[tag], archived=True)
+            else:
+                self.refs.pop(tag)
+
+
+def prepare_context_references() -> _CompactionReferences | None:
+    """Ask an admitted observer for bounded provenance metadata, without reads."""
+    try:
+        observer = _observer.get()
+        prepare = getattr(observer, "prepare_references", None)
+        return prepare() if prepare is not None else None
+    except (Exception, asyncio.CancelledError) as exc:
+        _warn_failure(exc)
+        return None
 
 
 class _DeferredExports:
@@ -163,6 +227,7 @@ def observe_context(
     generation_id: str | None = None,
     turn_number: int | None = None,
     defer_export: bool = False,
+    references: _CompactionReferences | None = None,
 ) -> Callable[[], None] | None:
     """Notify an explicit observer; never change the operation or expose its text.
 
@@ -189,6 +254,7 @@ def observe_context(
             generation_id=generation_id,
             turn_number=turn_number,
             defer_export=defer_export or window is not None,
+            references=references,
         )
         if finish is not None and (defer_export or window is not None):
 
