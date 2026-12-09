@@ -21,6 +21,7 @@ exits).
 
 import asyncio
 import base64
+import codecs
 import logging
 import os
 import secrets
@@ -30,34 +31,30 @@ import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+from nooa._bounded_text import cut_text
 from nooa._platform import require_posix
-from nooa.agentdoc import TruncatingStringIO
 from nooa.tools._bash_process import _BashProcess
 
 logger = logging.getLogger(__name__)
 
-MAX_OUTPUT_CHARS = 30_000
-"""Characters kept of each of a command's stdout and stderr: the first and last half."""
-_BOUNDED_CHUNK_CHARS = 65_536  # Pieces fed to the truncating buffer by _bounded
 _DRAIN_TIMEOUT = 0.05  # Seconds to wait for remaining output after sentinel
 _SIGTERM_GRACE = 5.0  # Seconds to wait for sentinel after SIGTERM
 _SIGKILL_GRACE = 2.0  # Seconds to wait for sentinel after SIGKILL
 
 
 def _bounded(text: str) -> str:
-    """``text`` cut to ``MAX_OUTPUT_CHARS``: its head and tail around the standard notice.
+    """``text`` cut to ``capture.max_shell_output``: its head and tail around ``render_output``'s line.
 
-    The tail matters as much as the head: a failing command usually ends
-    with its error.
+    ``HEAD``, ``[... N chars omitted; full output not kept]``, ``TAIL`` (half
+    of the limit each). The limit is ``TruncationConfig.capture.max_shell_output``
+    of the config in force (``nooa.config.effective(TruncationConfig)``; 30,000 by
+    default). The tail matters as much as the head: a failing command usually
+    ends with its error.
     """
-    if len(text) <= MAX_OUTPUT_CHARS:
-        return text
-    buffer = TruncatingStringIO(limit=MAX_OUTPUT_CHARS)
-    # Feed the buffer in bounded pieces: one write of the whole stream would
-    # copy everything past the head a second time before the tail is trimmed.
-    for start in range(0, len(text), _BOUNDED_CHUNK_CHARS):
-        buffer.write(text[start : start + _BOUNDED_CHUNK_CHARS])
-    return buffer.getvalue()
+    from nooa.config.effective import effective
+    from nooa.config.truncation_config import TruncationConfig
+
+    return cut_text(text, effective(TruncationConfig).capture.max_shell_output)
 
 
 def _process_start_time(pid: int) -> str | None:
@@ -408,7 +405,7 @@ class BashSession:
         try:
             async with self._lock:
                 # Uncapped: a large environment (HPC modules) is far over
-                # MAX_OUTPUT_CHARS, and a cut base64 blob decodes to garbage.
+                # capture.max_shell_output, and a cut base64 blob decodes to garbage.
                 out, _err, code, timed_out = await self._run_unlocked(
                     'printf "%s\\n" "$PWD"; env -0 | base64 | tr -d "\\n"',
                     timeout,
@@ -441,7 +438,7 @@ class BashSession:
         """Actual run implementation (caller must hold self._lock).
 
         Returns (stdout, stderr, exit_code, timed_out). With ``bounded=False``
-        the output is returned whole instead of cut to ``MAX_OUTPUT_CHARS``
+        the output is returned whole instead of cut to ``capture.max_shell_output``
         (for internal reads such as ``snapshot_cwd_env`` that must be complete).
         """
         if not self._ready:
@@ -546,6 +543,12 @@ class BashSession:
         # while watching the control fd for the sentinel.
         stdout_queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue()
         stderr_queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue()
+        # One decoder per stream, so a character split across two reads is held
+        # back until the rest arrives instead of becoming two U+FFFD (#719).
+        decoders = {
+            name: codecs.getincrementaldecoder("utf-8")(errors="replace")
+            for name in ("stdout", "stderr")
+        }
 
         async def _read_stream(stream, name, queue):
             try:
@@ -553,7 +556,8 @@ class BashSession:
                     chunk = await stream.read(4096)
                     if not chunk:
                         break
-                    queue.put_nowait((name, chunk.decode("utf-8", errors="replace")))
+                    if text := decoders[name].decode(chunk):
+                        queue.put_nowait((name, text))
             except asyncio.CancelledError:
                 pass
             except Exception:
@@ -589,9 +593,13 @@ class BashSession:
                     chunk = await asyncio.wait_for(stream.read(4096), timeout=_DRAIN_TIMEOUT)
                     if not chunk:
                         break
-                    yield (name, chunk.decode("utf-8", errors="replace"))
+                    if text := decoders[name].decode(chunk):
+                        yield (name, text)
                 except (TimeoutError, Exception):
                     break
+            # Whatever is still held back was never completed: show it as U+FFFD.
+            if text := decoders[name].decode(b"", final=True):
+                yield (name, text)
 
         # Parse exit code
         exit_code = -1 if not ctrl_lines else 0

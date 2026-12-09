@@ -43,7 +43,24 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
     from nooa._visible import visible
     from nooa.agent import Agent
     from nooa.agentdoc import hidden, spec
-    from nooa.context_blocks import Context, ContextWindowStats, DynamicContext
+    from nooa.context_blocks import (
+        Context,
+        ContextAssemblyError,
+        ContextWindowStats,
+        DynamicContext,
+    )
+    from nooa.context_view import (
+        Block,
+        CacheBoundary,
+        ContextItem,
+        ContextView,
+        apply_context_budget,
+        collect_context_items,
+        context_text,
+        evaluate_context_expression,
+        is_model_visible,
+        replayable,
+    )
     from nooa.decisions import (
         BooleanDecision,
         ChoiceDecision,
@@ -59,7 +76,9 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
         Threshold,
         UnifiedDecisionModel,
     )
+    from nooa.decisions.context_view import DecisionContextView
     from nooa.decorators import strategy
+    from nooa.default_context_view import CodeActView, PredictView
     from nooa.errors import (
         CodeSyntaxError,
         DynamicMethodAdditionError,
@@ -81,7 +100,6 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
     from nooa.runtime.channels import Channel, QueueManager, QueueOutput
     from nooa.runtime.context import ContextApi
     from nooa.runtime.context_manager import ContextManager
-    from nooa.runtime.event_query import EventQuery
     from nooa.runtime.events import EventsApi
     from nooa.skill import Skill, SkillFile, TextSkill, get_slash_commands, slash_command
     from nooa.skill_registry import skill_from_module
@@ -115,8 +133,19 @@ _LAZY = {
     "hidden": "nooa.agentdoc",
     "spec": "nooa.agentdoc",
     "Context": "nooa.context_blocks",
+    "ContextAssemblyError": "nooa.context_blocks",
     "ContextWindowStats": "nooa.context_blocks",
     "DynamicContext": "nooa.context_blocks",
+    "Block": "nooa.context_view",
+    "CacheBoundary": "nooa.context_view",
+    "ContextItem": "nooa.context_view",
+    "ContextView": "nooa.context_view",
+    "apply_context_budget": "nooa.context_view",
+    "collect_context_items": "nooa.context_view",
+    "context_text": "nooa.context_view",
+    "evaluate_context_expression": "nooa.context_view",
+    "is_model_visible": "nooa.context_view",
+    "replayable": "nooa.context_view",
     "BooleanDecision": "nooa.decisions",
     "ChoiceDecision": "nooa.decisions",
     "Criteria": "nooa.decisions",
@@ -130,7 +159,10 @@ _LAZY = {
     "ScoreDecision": "nooa.decisions",
     "Threshold": "nooa.decisions",
     "UnifiedDecisionModel": "nooa.decisions",
+    "DecisionContextView": "nooa.decisions.context_view",
     "strategy": "nooa.decorators",
+    "CodeActView": "nooa.default_context_view",
+    "PredictView": "nooa.default_context_view",
     "CodeSyntaxError": "nooa.errors",
     "DynamicMethodAdditionError": "nooa.errors",
     "GenerationError": "nooa.errors",
@@ -159,7 +191,6 @@ _LAZY = {
     "QueueOutput": "nooa.runtime.channels",
     "ContextApi": "nooa.runtime.context",
     "ContextManager": "nooa.runtime.context_manager",
-    "EventQuery": "nooa.runtime.event_query",
     "EventsApi": "nooa.runtime.events",
     "Skill": "nooa.skill",
     "SkillFile": "nooa.skill",
@@ -224,8 +255,21 @@ __all__ = [
     # Types
     "ContextWindowStats",  # Re-exported from context_blocks
     "Context",  # Re-exported from context_blocks
+    "ContextAssemblyError",  # Re-exported from context_blocks
     "DynamicContext",  # Re-exported from context_blocks (deprecated, use Context)
-    "EventQuery",  # Event filtering configuration
+    "Block",
+    "CacheBoundary",
+    "ContextItem",
+    "ContextView",
+    "CodeActView",
+    "PredictView",
+    "DecisionContextView",
+    "apply_context_budget",
+    "collect_context_items",
+    "context_text",
+    "evaluate_context_expression",
+    "is_model_visible",
+    "replayable",
     "ContextApi",  # LLM-facing context API wrapper (Skill)
     "ContextManager",  # Context block state backend
     "EventsApi",  # Runtime events query API

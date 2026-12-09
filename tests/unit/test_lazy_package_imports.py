@@ -71,7 +71,11 @@ def test_subpackage_import_loads_only_stdlib_and_nooa_init():
     )
     loaded = _run(code).splitlines()
     nooa_modules = {m for m in loaded if m == "nooa" or m.startswith("nooa.")}
-    extra = {m for m in nooa_modules - _INIT_MODULES if not m.startswith("nooa.overflow")}
+    extra = {
+        m
+        for m in nooa_modules - _INIT_MODULES
+        if not (m == "nooa.overflow" or m.startswith("nooa.overflow."))
+    }
     assert extra == set()
     third_party = {
         m
