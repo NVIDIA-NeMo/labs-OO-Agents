@@ -337,12 +337,32 @@ class SessionRegistry:
         damaged) does not stop the load: a warning is logged, a
         ``SnapshotRestoreFailed`` note goes in the transcript, and the
         session goes on with a newly built agent, since the failed restore
-        may have changed part of the first one.
+        may have changed part of the first one. A restore that skipped a
+        static context block also gets a ``SnapshotRestoreFailed`` note that
+        names the skipped blocks, so a partial resume is never silent.
         """
         try:
             # A restore runs the agent's after_restore() (AgentSnapshot.restore),
             # before the session is wired below.
-            restored = handle.storage.restore_latest_snapshot(agent)
+            snapshot_id = handle.storage.get_latest_snapshot_id()
+            restored = snapshot_id is not None
+            if restored:
+                skipped = handle.storage.restore_snapshot(snapshot_id, agent) or {}
+                lost = {k: v for k, v in skipped.items() if k.startswith("context:")}
+                if lost:
+                    logger.warning(
+                        "Session %s: restored snapshot %s without %s",
+                        handle.id,
+                        snapshot_id,
+                        ", ".join(lost),
+                    )
+                    handle.events.add(
+                        SnapshotRestoreFailed(
+                            error=f"restored snapshot {snapshot_id}, but skipped "
+                            + "; ".join(f"{k} ({v})" for k, v in lost.items()),
+                            partial=True,
+                        )
+                    )
         except Exception as exc:
             logger.warning(
                 "Session %s: could not restore its latest saved state", handle.id, exc_info=True

@@ -457,8 +457,14 @@ class AtomHarness(Agent):
             finally:
                 guard.detach()
         # Keep f497's owned-directory cleanup after verified session teardown.
-        # Failed policy/cleanup evidence is retained rather than deleted.
-        if self._owned_root is not None and receipt["verdict"] == "pass":
+        # Failed policy/cleanup evidence is retained rather than deleted. So are the records of
+        # a rollout in which the guard refused a call for a closing session: the refusal is not
+        # in the receipt, so the records are the only account of it, however the rollout ends.
+        if (
+            self._owned_root is not None
+            and receipt["verdict"] == "pass"
+            and guard.closing_refusals == 0
+        ):
             shutil.rmtree(self._owned_root, ignore_errors=True)
         # Keep cancellation semantics; its final receipt still carries failures.
         if isinstance(error, asyncio.CancelledError):

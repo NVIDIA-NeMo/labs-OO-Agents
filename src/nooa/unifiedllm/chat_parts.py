@@ -27,6 +27,19 @@ from .replay_state import (
 from .response_parts import _capture_summary, _require_encrypted_reasoning, _restore_summary
 
 
+def chat_message_refusal(message: Any) -> str | None:
+    """The refusal text of a Chat-Completions message, or None if it has none.
+
+    OpenAI reports a refusal in ``message.refusal``; LiteLLM keeps that field in
+    ``provider_specific_fields``.
+    """
+    refusal = _field(message, "refusal")
+    fields = _field(message, "provider_specific_fields")
+    if not refusal and isinstance(fields, dict):
+        refusal = fields.get("refusal")
+    return refusal if isinstance(refusal, str) and refusal else None
+
+
 def capture_chat_parts(message: Any, scope: str | None) -> tuple[AssistantPart, ...]:
     """Capture one normalized Chat response as the durable assistant-turn record.
 
@@ -123,6 +136,8 @@ def capture_chat_parts(message: Any, scope: str | None) -> tuple[AssistantPart, 
         raise ReasoningReplayError("Malformed provider_specific_fields in provider response.")
     if fields:
         known = {"thought_signatures"}
+        if isinstance(fields.get("refusal"), str):
+            known.add("refusal")  # captured as answer text below, not provider state
         # LiteLLM moves a readable ``reasoning`` field (vLLM, NVIDIA Inference Hub)
         # to ``reasoning_content`` but keeps a copy here. That copy is the text
         # already captured above, not unknown provider state.
@@ -143,7 +158,9 @@ def capture_chat_parts(message: Any, scope: str | None) -> tuple[AssistantPart, 
     content = _field(message, "content")
     if content is not None and not isinstance(content, str):
         raise ReasoningReplayError("Chat assistant content must be a string or null.")
-    parts.append(AssistantText(text=content or "", native=native_text or None))
+    # A refusal arrives with empty content; keep its explanation as the answer text.
+    text = content or chat_message_refusal(message) or ""
+    parts.append(AssistantText(text=text, native=native_text or None))
 
     calls = _field(message, "tool_calls")
     if calls is None:

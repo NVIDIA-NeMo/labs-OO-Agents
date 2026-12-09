@@ -8,6 +8,7 @@ context block, agent level only), ``prefill_format`` (InspectInputsPrefill witho
 and ``placeholder_chars`` (the method's own docstring, the system prompt).
 """
 
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -109,7 +110,11 @@ def test_tail_does_not_constrain_the_shell_and_job_limits():
 
 
 async def _state_expr(agent: Agent) -> str:
-    return agent.context_manager._blocks["state"].expr
+    from nooa.default_context_view import agent_state_block
+
+    block = await agent_state_block(agent, None)  # type: ignore[arg-type]
+    assert block is not None and block.metadata is not None
+    return block.metadata.expr or ""
 
 
 async def test_state_block_follows_the_agent_state_format():
@@ -127,7 +132,7 @@ async def test_state_block_class_level_state_format():
 
     agent = Small()
     try:
-        expr = agent.context_manager._blocks["state"].expr
+        expr = await _state_expr(agent)
         assert expr == "pformat(self, max_length=2, max_string=5, max_depth=2)"
     finally:
         await agent.aclose()
@@ -189,14 +194,18 @@ class _Doc(Agent):
 async def _task_prompt(method_name: str, agent_kwargs: dict[str, Any]) -> tuple[str, str]:
     llm = FakeLLMClient.with_tool_call(
         "execute_python",
-        {"code": "return_result(self._resolve_system_prompt())"},
+        {"code": "return_result('done')"},
         strict_exhaustion=False,
     )
     agent = _Doc(llm=llm, **agent_kwargs)
     agent.value = "S" * 300
     try:
-        system = await getattr(agent, method_name)("T" * 300)
-        return str(llm.calls[0].messages), system
+        await getattr(agent, method_name)("T" * 300)
+        request = str(llm.calls[0].messages)
+        # The system prompt as sent: the view's <system_prompt> block.
+        system = re.search(r"<system_prompt>\\n(.*?)\\n</system_prompt>", request)
+        assert system is not None, request[:500]
+        return request, system.group(1)
     finally:
         await agent.aclose()
 
