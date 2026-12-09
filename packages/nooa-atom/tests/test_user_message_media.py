@@ -14,7 +14,6 @@ from nooa_atom.session.session import _preview, item_to_json, type_name
 from nooa_atom.session.store import SessionStore, _item_text
 
 from nooa.media import File, Image
-from nooa.unifiedllm import FakeLLMClient
 
 TIMEOUT = 20
 _PNG = bytes.fromhex(
@@ -196,31 +195,6 @@ async def test_a_message_with_pictures_reaches_a_listener_as_one_update(make_ses
     )
     session.send_message("look", media=[_image()])
     assert seen == ["look [image image/png]"]
-
-
-@pytest.mark.parametrize("media_inputs", [("image",), ()], ids=["model-takes-images", "text-only"])
-async def test_the_model_sees_the_picture_with_the_text_in_its_first_request(
-    make_session, media_inputs
-):
-    llm = FakeLLMClient(
-        [reply("It is a white pixel.")], strict_exhaustion=True, media_inputs=media_inputs
-    )
-    session, _ = make_session(llm=llm)
-    await asyncio.wait_for(session.prompt("What is in this picture?", media=[_image()]), TIMEOUT)
-    # The message that prints what arrived: the picture's line, the task text, and the picture.
-    [arrival] = [
-        message
-        for message in llm.calls[0].messages
-        if isinstance(message.get("content"), (list, tuple))
-        and any("What is in this picture?" in part.get("text", "") for part in message["content"])
-    ]
-    text = " ".join(part.get("text", "") for part in arrival["content"])
-    kinds = [part.get("type") for part in arrival["content"]]
-    assert "Image(image/png" in text
-    if media_inputs:
-        assert kinds.count("image_url") == 1  # the picture, in the same message as the text
-    else:
-        assert "image_url" not in kinds and "image was removed" in text  # a note, never the picture
 
 
 async def test_a_picture_that_was_admitted_but_not_handled_is_there_after_a_reload(make_session):

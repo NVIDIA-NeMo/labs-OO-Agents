@@ -26,10 +26,12 @@ to follow semantic versioning.
     receipt and one withdrawal for the whole message. A picture sent without
     text is the `Image` itself. `session.send_message(...)` does the same and
     returns the receipt.
-  - The turn's first cell shows the pictures next to the text. Core NOOA: the
-    input-inspection cell now also shows media found inside an argument (in a
-    dict, list, tuple or pydantic model), by the expression that reaches each.
-    A call without media gets the same first cell as before.
+  - The first cell of an Atom agent's turn shows the pictures next to the
+    text. Atom's turn methods use their own input inspection
+    (`nooa_atom.agent.prefill.NotificationPrefill`), which looks only at
+    `notification["user_messages"]`. A turn without pictures gets the same
+    first cell as before, and core NOOA is not changed. A session that hosts
+    another agent class gets the tuple and shows its pictures itself.
   - Over ACP, nooa-atom advertises `promptCapabilities.image` and sends a
     prompt's text and image blocks as one such tuple. A prompt may be a
     picture alone. A steer stays text only.

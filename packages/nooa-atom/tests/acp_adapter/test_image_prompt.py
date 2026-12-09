@@ -8,7 +8,7 @@ import base64
 import pytest
 from acp import RequestError, text_block
 from acp.schema import ImageContentBlock
-from atom_test_agents import ScriptedModels, reply
+from atom_test_agents import ATOM_SPEC, AtomModels, CellLLM, ScriptedModels, reply
 from nooa_atom.acp.protocol import initialize_response
 
 TIMEOUT = 30
@@ -40,9 +40,46 @@ async def test_a_prompt_with_an_image_block_is_sent_as_one_message(make_adapter,
     assert [e.content for e in adapter.session(session_id).transcript() if e.role == "user"] == [
         "What is this? [image image/png]"
     ]
-    # What arrived is printed for the model: the picture's line and the text, in one message.
-    arrival = str(models.llms[None].calls[0].messages)
-    assert "Image(image/png" in arrival and "What is this?" in arrival
+
+
+class _AtomWithModel(AtomModels):
+    """The real Atom agent, with a scripted model that takes the given media."""
+
+    def __init__(self, scripts, media_inputs):
+        super().__init__(scripts)
+        self.media_inputs = media_inputs
+
+    def __call__(self, options, storage):
+        llm = CellLLM(list(self.scripts.get(options.name, [])), media_inputs=self.media_inputs)
+        return super().__call__(options.model_copy(update={"llm": llm}), storage)
+
+
+@pytest.mark.parametrize("media_inputs", [("image",), ()], ids=["model-takes-images", "text-only"])
+async def test_the_atom_agents_model_gets_the_picture_with_the_text(
+    make_adapter, workspace, media_inputs
+):
+    models = _AtomWithModel({None: [reply("It is a white pixel.")]}, media_inputs)
+    adapter = await make_adapter(models, agent_spec=ATOM_SPEC)
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    response = await asyncio.wait_for(
+        adapter.prompt(session_id, [text_block("What is this?"), _image_block()]), TIMEOUT
+    )
+    assert response.stop_reason == "end_turn"
+    # The first cell prints what arrived and shows the picture, so the model reads the text and
+    # gets the picture in the same message. A model that takes no images gets NOOA's note.
+    [arrival] = [
+        message
+        for message in models.llms[None].calls[0].messages
+        if isinstance(message.get("content"), (list, tuple))
+        and any("What is this?" in part.get("text", "") for part in message["content"])
+    ]
+    text = " ".join(part.get("text", "") for part in arrival["content"])
+    kinds = [part.get("type") for part in arrival["content"]]
+    assert "Image(image/png" in text
+    if media_inputs:
+        assert kinds.count("image_url") == 1
+    else:
+        assert "image_url" not in kinds and "image was removed" in text
 
 
 async def test_a_prompt_that_is_only_a_picture_is_taken(make_adapter, workspace):

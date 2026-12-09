@@ -34,6 +34,7 @@ from nooa.workspace_trust import WorkspaceTrustError, is_inside, is_trusted, tru
 from nooa_atom.agent.activity import ActivityShellTools
 from nooa_atom.agent.instructions import RepositoryInstructions
 from nooa_atom.agent.jobs import JobInfo, JobsApi, JobUpdate  # noqa: F401  (visible to cells)
+from nooa_atom.agent.prefill import NotificationPrefill as _NotificationPrefill
 from nooa_atom.agent.slash_commands import SlashCommandRegistry
 
 # Visible to generated cells (cells see this module's globals): the model
@@ -721,7 +722,13 @@ class AtomAgentBase(InteractiveAgent):
 
     @hidden
     @strategy(
-        CodeActV2(config=CodeActConfig(cell_timeout=1800.0, postconditions=[require_running_wait])),
+        CodeActV2(
+            config=CodeActConfig(
+                cell_timeout=1800.0,
+                postconditions=[require_running_wait],
+                prefill=_NotificationPrefill(),
+            )
+        ),
         context_view=_ATOM_VIEW,
     )
     async def handle(
@@ -751,6 +758,7 @@ class AtomAgentBase(InteractiveAgent):
     @strategy(
         CodeActV2(
             config=CodeActConfig(
+                prefill=_NotificationPrefill(),
                 cell_timeout=1800.0,
                 postconditions=[require_result, require_running_wait_unattended],
             )
@@ -793,6 +801,7 @@ class AtomAgentBase(InteractiveAgent):
     @strategy(
         CodeActV2(
             config=CodeActConfig(
+                prefill=_NotificationPrefill(),
                 cell_timeout=1800.0,
                 postconditions=[require_result, require_running_wait_unattended],
             )
@@ -868,7 +877,13 @@ class AtomAgentBase(InteractiveAgent):
 
     @hidden
     @strategy(
-        CodeActV2(config=CodeActConfig(cell_timeout=1800.0, postconditions=[require_task_result])),
+        CodeActV2(
+            config=CodeActConfig(
+                cell_timeout=1800.0,
+                postconditions=[require_task_result],
+                prefill=_NotificationPrefill(),
+            )
+        ),
         context_view=_ATOM_VIEW,
     )
     async def handle_work(

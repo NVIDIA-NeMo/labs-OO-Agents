@@ -77,72 +77,6 @@ def _is_media(value: Any) -> bool:
         return False
 
 
-# Internal work caps for the search below, not limits on what a model reads.
-_NESTED_MEDIA_DEPTH = 6
-_NESTED_MEDIA_COUNT = 20
-_NESTED_MEDIA_NODES = 2000
-
-
-def _nested_media_paths(value: Any, name: str) -> list[str]:
-    """Python expressions that reach the media inside ``value``, a parameter called ``name``.
-
-    Looks into dicts with string or integer keys, lists, tuples and pydantic models, in order,
-    and stops at a fixed depth, a fixed number of media and a fixed number of values looked at.
-    A picture sent with a message (``notification["user_messages"][0]``) is found this way.
-
-    A field that the model is not shown is not searched: one declared with ``repr=False`` or
-    ``exclude=True``, or hidden with ``nooa.hidden``. Printing the argument leaves such a
-    field out, and showing its media would give the model what the caller kept from it.
-    """
-    from pydantic import BaseModel
-
-    from nooa.agentdoc._visibility import is_hidden_field
-
-    found: list[str] = []
-    budget = [_NESTED_MEDIA_NODES]
-
-    def spent() -> bool:
-        """Count one entry looked at; say whether the search must stop."""
-        budget[0] -= 1
-        return budget[0] < 0 or len(found) >= _NESTED_MEDIA_COUNT
-
-    def walk(item: Any, path: str, depth: int) -> None:
-        if _is_media(item):
-            found.append(path)
-            return
-        if depth >= _NESTED_MEDIA_DEPTH:
-            return
-        # Every entry counts, also one that is skipped, and a loop ends when the budget does:
-        # a very wide container must not be walked to its end.
-        if isinstance(item, dict):
-            for key, child in item.items():
-                if spent():
-                    return
-                if isinstance(key, bool):
-                    continue
-                # The plain value of the key: a str or int subclass (an Enum mixed with str)
-                # prints as something that is not Python, and looks up the same entry.
-                if isinstance(key, str):
-                    walk(child, f"{path}[{str.__repr__(key)}]", depth + 1)
-                elif isinstance(key, int):
-                    walk(child, f"{path}[{int.__repr__(key)}]", depth + 1)
-        elif isinstance(item, (list, tuple)):
-            for index, child in enumerate(item):
-                if spent():
-                    return
-                walk(child, f"{path}[{index}]", depth + 1)
-        elif isinstance(item, BaseModel):
-            for name, field in type(item).model_fields.items():
-                if spent():
-                    return
-                if not field.repr or field.exclude or is_hidden_field(item, name):
-                    continue
-                walk(getattr(item, name, None), f"{path}.{name}", depth + 1)
-
-    walk(value, name, 0)
-    return found
-
-
 def _get_complex_type(annotation: Any) -> type | None:
     """Extract a complex type from an annotation that should be documented.
 
@@ -282,11 +216,6 @@ class InspectInputsPrefill:
                 p_md = p_spec.get("max_depth", max_depth)
                 code_lines.append(
                     f"pprint({param}, max_length={p_ml}, max_string={p_ms}, max_depth={p_md})"
-                )
-                # Media inside the parameter (a message's attachments) are shown here too, each by
-                # the expression that reaches it, so the model sees them with the text they belong to.
-                code_lines.extend(
-                    f"show({path})" for path in _nested_media_paths(call.kwargs.get(param), param)
                 )
 
         # Always show return type for complex types (show_return_type hardcoded to True)
