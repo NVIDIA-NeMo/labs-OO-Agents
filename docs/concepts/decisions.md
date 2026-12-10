@@ -552,9 +552,9 @@ async def is_urgent(message: str) -> bool:
     ...
 ```
 
-`nooa connect` can validate and save this entry with
-`--api-style systemone`. Minimal setup sends one small typed boolean routing probe and skips
-chat-only tool, reasoning, session, and reply-limit checks.
+`nooa connect` sets up a System One decision model with the
+`systemone-decisions` adapter; see
+[Check native decisions with Connect](#check-native-decisions-with-connect).
 
 ### Use OpenAI's Decisions API
 
@@ -604,8 +604,8 @@ OpenAI can refuse an individual question. The client then raises
 `raw` holds the complete response, including the answers to other questions.
 The call's `DecisionRecord` is stored as a failure.
 
-`nooa connect` validates and saves these entries with `--api-style openai`,
-sending one predicate routing probe for minimal setup, plus fresh typed smoke cases for full setup.
+`nooa connect` sets up an OpenAI Decisions model with the `openai-decisions`
+adapter; see [Check native decisions with Connect](#check-native-decisions-with-connect).
 
 This uses OpenAI's native decision endpoint. `DecisionModel.from_llm(...)` with
 an OpenAI chat model is different: it uses the chat API and provides no
@@ -745,25 +745,67 @@ Contract references:
 
 ### Check native decisions with Connect
 
-Use `nooa connect MODEL --stage decision --endpoint FULL_URL --api-style openai`
-(or `systemone`) to run fresh bounded fixtures through an actual Agent
-`DecideStrategy`. One composite result checks boolean, literal choice and
-ordinal score reconstruction; positive and negative boolean fixtures check
-simple semantics. Review answer correctness alongside request acceptance. Schema
-validation includes finite normalized distributions and weighted score
-consistency. There are no retries, and each request has a deadline and shares
-the approved reservation budget.
+`nooa connect` sets up a decision model like any other model, with one of
+the two decision adapters and its Connect plugin:
 
-`--stage media --test-media-inputs image` runs that baseline before inspecting a
-generated red PNG through a named `Image` parameter. Passing requires actual
-wire attachment evidence, typed access, and the correct known color. OpenAI
-Decisions uses `input_image`. Direct TypeSafe requires explicit
-`--decision-image-transport typesafe_multipart --typesafe-danger-zone-images`;
-System One JSON blocks image requests before sending. Use OpenAI Decisions or
-an approved direct TypeSafe multipart connection, or leave images off. Decision
-audio, video and PDF inputs are unavailable.
+- `systemone-decisions`: a System One endpoint (TypeSafe's Jev). The
+  address is the complete decisions URL.
+- `openai-decisions`: OpenAI's Decisions API or a compatible server. The
+  address is the API root; requests go to `{base_url}/decisions`.
 
-`--media-inputs image` enables images without testing. Connect
-saves permission, image transport and explicit TypeSafe opt-in in runtime YAML,
-separately from sanitized case outcomes and usage. It never saves encoded
-images, raw responses or test questions there. See [Connect](../model-connect.md).
+Give the adapter with `--adapter` (or `--kind decision` to let Connect try
+both), the address with `--endpoint` and the key variable with
+`--api-key-env`:
+
+```sh
+uv run nooa connect typesafe/jev-1.13 --as decisions \
+  --adapter systemone-decisions \
+  --endpoint https://openrouter.ai/api/alpha/decisions \
+  --api-key-env OPENROUTER_API_KEY
+```
+
+The checks go through `load_decision_model` and the adapter itself: a
+yes/no question first (every other check needs it), then a choice and a
+score question, and one image check per image type the adapter can send.
+A failure reads by its error class, as for LLM checks; `--probe minimal`
+sends only the yes/no question, `--probe none` nothing. `--stage find`,
+`plan`, `check` and `save` run the same steps one at a time (see
+[Connect](../model-connect.md)).
+
+Images are checked only where the entry can send them. `openai-decisions`
+checks PNG, JPEG, WebP and GIF inline (written with `url: false`, since
+links are not checked). `systemone-decisions` sends images only over the
+direct TypeSafe multipart transport, which the plugin asks about
+(`image_transport` and the `typesafe_danger_zone_images` opt-in, or
+`--set image_transport=typesafe_multipart --set
+typesafe_danger_zone_images=true`); with the default `json` transport no
+image check is sent. A passed image check adds its MIME type (such as
+`image/png`) as a key of `capabilities.media`. Decision audio, video and PDF inputs are not
+available.
+
+Connect saves the entry in `model_config.yaml`:
+
+```yaml
+models:
+  decisions:
+    adapter: systemone-decisions
+    model: typesafe/jev-1.13
+    endpoint: https://openrouter.ai/api/alpha/decisions
+    api_key_env: OPENROUTER_API_KEY
+    capabilities: {}
+    # Optional preferences (defaults shown):
+    # timeout: 60.0  # seconds per request
+  luna:
+    adapter: openai-decisions
+    model: gpt-6-luna
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    capabilities:
+      media:
+        image/png: {inline: true, url: false}
+        image/jpeg: {inline: true, url: false}
+```
+
+Load such an entry with `load_decision_model("decisions")`. The entry
+holds settings and checked capabilities only, never test questions,
+replies or images; `--save-checks FILE` keeps the check record.

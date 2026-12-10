@@ -1,223 +1,213 @@
 # Model configuration
 
-Start with [nooa connect](model-connect.md) to configure the reply/output token
-limit, known context window, media formats, and other model settings, and test
-your route. This page explains the saved settings and how configuration files
-are loaded.
+Your agents use a model by its *alias*, a name you give an entry in
+`model_config.yaml`. The easiest way to add one is
+[nooa connect](model-connect.md): it finds which API the endpoint speaks,
+checks what the model supports and writes the entry for you. This page
+explains what an entry holds, so you can read, edit or write one by hand.
+The [nooa-model-configuration](../skills/nooa-model-configuration/SKILL.md)
+skill is the short version for agents.
 
-You can also edit `llm_config.yaml` directly, or use the
-[nooa-model-configuration](../skills/nooa-model-configuration/SKILL.md) skill.
-
-Get the exact model ID, API format, and limits from the endpoint's
-documentation. Leave out anything you do not know.
-
-## Write the configuration
-
-Add an entry under `models:` and keep any existing entries:
+## An entry
 
 ```yaml
 models:
   my-model:
-    model_name: openai/your-model
-    client_type: completion
-    api_base: https://gateway.example/v1
+    adapter: openai-chat
+    model: your-model-id
+    base_url: https://gateway.example/v1
     api_key_env: MY_MODEL_KEY
-    max_tokens: 8192
+    max_completion_tokens: 8192
+    response_format: json_schema
+    capabilities:
+      tools: true
+      media:
+        image/png: {inline: true, url: true}
+        image/jpeg: {inline: true, url: true}
+      context_window: 131072
 ```
 
-| Setting | What it means |
+An entry has three parts:
+
+| Part | What it means |
 |---|---|
-| `my-model` | The alias your agents use. |
-| `model_name` | A prefix (`openai/` or `anthropic/`, see below), then the exact model ID the endpoint expects. The prefix is not sent. |
-| `client_type` | `completion` or `responses`, see below. |
-| `api_base` | The API base URL, not the full request URL. Leave off `/chat/completions`, `/responses`, or `/messages`. |
-| `api_key_env` | The environment variable that holds the key. Never put the key itself in this file. Use `''` for a local server with no key. |
-| `max_tokens` | The reply limit per request, including reasoning. Use what you need, not the model's maximum. Connect suggests a published recommendation or 32,768, adjusted to known limits. |
-| `context_window` | Optional. The model's context window, if documented. |
-| `media_inputs` | Optional. Which media the model can receive. See [below](#explicit-media-inputs-migration). |
+| `adapter:` | Required. Which API the endpoint speaks; see the table below. |
+| `capabilities:` | What the model supports at this endpoint. A capability left out means "not supported". |
+| everything else | The adapter's own settings, in the adapter's own terms. The adapter checks them when the model loads; an unknown key is an error that names it. |
 
-Pick `model_name` and `client_type` by the endpoint's API:
+Never put an API key in this file. `api_key_env` names the environment
+variable that holds it; use `api_key_env: null` for a local server that takes
+no key.
 
-| Endpoint API | `model_name` | `client_type` |
-|---|---|---|
-| OpenAI-compatible Chat Completions | `openai/your-model` | `completion` |
-| OpenAI Responses | `openai/your-model` | `responses` |
-| Anthropic Messages | `anthropic/your-model` | `completion` |
+## Adapters
 
-For Anthropic, set `api_base` to the server root without the final `/v1`.
+Each adapter speaks one API. Pick the one the endpoint's documentation names:
 
-For Responses entries, also add:
+| `adapter` | API | Address setting | Reply ceiling | Reasoning field |
+|---|---|---|---|---|
+| `openai-chat` | OpenAI Chat Completions, and servers compatible with it (vLLM, SGLang, Ollama, NVIDIA, OpenRouter, Gemini's OpenAI endpoint) | `base_url` | `max_completion_tokens` | `reasoning_effort` |
+| `openai-responses` | OpenAI Responses | `base_url` | `max_output_tokens` | `reasoning_effort` |
+| `anthropic-messages` | Anthropic Messages, and gateways that speak it | `base_url` (the server root, without `/v1`) | `max_tokens` | `effort` |
+| `litellm-chat` | any model LiteLLM routes, in the Chat Completions format | `api_base` | `max_tokens` | `reasoning_effort` |
+| `litellm-responses` | models LiteLLM routes, with Responses API items | `api_base` | `max_output_tokens` | `reasoning_effort` |
+| `systemone-decisions` | System One decision endpoints (decision models) | `endpoint` (the full URL) | | |
+| `openai-decisions` | OpenAI's Decisions API (decision models) | `base_url` | | |
+
+`model` is always the exact model id the endpoint expects. The address is
+the API base URL, not a full request URL: leave off `/chat/completions`,
+`/responses` or `/messages`. Prefer the native adapters (`openai-chat`,
+`openai-responses`, `anthropic-messages`); use a LiteLLM adapter only for an
+endpoint none of them can talk to.
+
+Each adapter's settings are a Pydantic schema; print them with:
+
+```python
+from nooa.llm.registry import adapter_settings_schema
+
+print(adapter_settings_schema("openai-chat")["properties"].keys())
+```
+
+The adapter's module docstring (for example `nooa.llm.adapters.openai_chat`)
+explains each setting.
+
+## Capabilities
+
+| Key | Value |
+|---|---|
+| `tools` | `true` when the model takes tools. |
+| `media` | The media types the model takes, keyed by MIME type: an exact type (`image/png`, `application/pdf`) or a whole kind (`image/*`), each with `inline` and `url`. A type with no key is not supported. See [media](media.md). |
+| `media_output` | The media kinds the model produces (`image`, `audio`, `video`); the adapter's own settings turn that output on. |
+| `context_window` | The most tokens of conversation plus reply, if known. |
+| `max_output_tokens` | The highest reply ceiling the model may be loaded with, if known. |
+| `reasoning_levels` | The model's own reasoning level names, such as `[low, medium, high]` or `[off, on]`. See [reasoning levels](reasoning-levels.md). |
+
+Capabilities are facts, not wishes: list only what the endpoint really
+supports. Connect writes the ones its checks confirmed.
+
+A typed answer (an output type) works with every model, so it is not a
+capability. How the adapter asks for it is one of its settings:
+`response_format` (`openai-chat`, `litellm-chat`) or `text_format`
+(`openai-responses`, `litellm-responses`) set to `json_schema` or
+`json_object`, or `structured_outputs: true` for `anthropic-messages`.
+Left unset, the adapter asks for the answer in a last instruction.
+Connect checks each way and writes the one that works.
+
+## Loading a model
+
+```python
+from nooa.llm import Need, load_llm
+
+llm = load_llm("my-model")
+llm = load_llm("my-model", require=Need.TOOLS, max_output_tokens=4096)
+llm = load_llm("my-model", temperature=0.2)
+```
+
+`reasoning_level` and `max_output_tokens` are the standard load settings:
+they work for every adapter and are sent as that adapter's own field (see the
+table above). Any other keyword is an adapter setting and replaces the
+entry's value for this load. `require=` names what the caller needs
+(`Need.TOOLS`, `Need.IMAGES`, ...); a model without it fails at load.
+
+Loading never contacts the endpoint. It checks the entry against the
+adapter's schema and the capabilities and fails with a `ConfigError` that
+names the model and the problem. An entry of the old format (for example
+one with `model_name:` or `client_type:` and no `adapter:`) fails the same
+way: set the model up again with `nooa connect`, or add `adapter:` and
+rename its keys by hand.
+
+To check a file without any request, load it directly; a dummy key is
+enough, because nothing is sent:
+
+```python
+import os
+from nooa.llm import load_llm
+
+os.environ.setdefault("MY_MODEL_KEY", "unused")
+llm = load_llm("my-model", config="model_config.yaml")
+print("Entry loads; the endpoint and the key have not been tested.")
+```
+
+Use Connect to check the endpoint itself.
+
+### Optional preferences
+
+Connect writes the settings it didn't check as comments below the entry,
+with their defaults:
 
 ```yaml
-    store: false
-    include: [reasoning.encrypted_content]
+models:
+  my-model:
+    adapter: openai-chat
+    model: your-model-id
+    base_url: https://gateway.example/v1
+    api_key_env: MY_MODEL_KEY
+    capabilities:
+      tools: true
+    # Optional preferences (defaults shown):
+    # max_completion_tokens: null  # reply ceiling
+    # temperature: null
+    # instruction_role: system  # or developer
 ```
 
-This keeps the model's reasoning between turns. If the endpoint rejects
-`include`, set `include: []`.
+Remove the `#` of a line to set it; each line loads as written.
 
-To add reasoning levels, see [reasoning levels](reasoning-levels.md). Only add
-request settings whose exact form you know.
+## Decision models
 
-### Decision models
-
-Decision models go in the same `models:` list, with `client_type: decision`:
+Decision models answer typed decisions instead of chatting. Their entries
+live in the same file, with a decision adapter:
 
 ```yaml
 models:
   decisions:
-    model_name: typesafe/jev-1.13
-    client_type: decision
-    api_style: systemone
+    adapter: systemone-decisions
+    model: typesafe/jev-1.13
     endpoint: https://openrouter.ai/api/alpha/decisions
     api_key_env: OPENROUTER_API_KEY
+  luna:
+    adapter: openai-decisions
+    model: gpt-6-luna
+    api_key_env: OPENAI_API_KEY
 ```
 
-- `endpoint` is the full decisions request URL. NOOA adds nothing to it.
-- `api_style` is `systemone` for System One endpoints, or `openai` for OpenAI's
-  Decisions API (for example `endpoint: https://api.openai.com/v1/decisions`
-  with `model_name: gpt-6-luna`).
-- Use the alias with `decision_model="decisions"` on an agent or method.
-  `get_llm_client("decisions")` does not work: decision models do not chat.
-- Decision models take no `media_inputs`.
+Load one with `load_decision_model("decisions")`; `load_llm` refuses a
+decision entry and says which loader to use. A decision entry's
+`capabilities:` may list image MIME types under `media` (such as
+`image/png: {inline: true, url: false}`) when the endpoint takes images.
 
-## Check the file locally
+The agent and method option `decision_model="alias"` still uses the
+`nooa.decisions` clients and reads the older `llm_config.yaml` entries
+described in [decisions](concepts/decisions.md).
 
-This loads the file and checks that the alias exists. It sends no requests:
+## Which files are read
 
-```python
-from pathlib import Path
-from nooa.unifiedllm.registry import reload_registry
+`load_llm` and `load_decision_model` read, in order (a later file replaces
+whole entries of an earlier one):
 
-entries = reload_registry(Path("llm_config.yaml"))
-assert "my-model" in entries
-print("Model configuration loaded; endpoint and credentials have not been tested.")
-```
+1. the user file, normally `~/.config/nooa/model_config.yaml`;
+2. the project file, `<project>/.nooa/model_config.yaml`;
+3. the files listed in `NOOA_MODEL_CONFIG`, comma-separated.
 
-This does not test the key or the endpoint. Use Connect to check the route.
+A `null` entry removes an alias defined by an earlier file. The project file
+is read only when `include_project` is true (the default); a host that may
+run in an untrusted workspace passes `include_project=False`.
+`nooa.llm.loader.model_config_files()` returns the files in this order, and
+`nooa config show` prints them. To read one file only, pass
+`config="path/to/model_config.yaml"`.
 
-## Configuration discovery and precedence
+An older `llm_config.yaml` is not read. When no model is configured and one
+sits where `model_config.yaml` would be, the error says so: set the models up
+again with `nooa connect`.
 
-Automatic discovery reads existing files in this order (later aliases win):
+## Writing entries without checks
 
-1. User configuration: normally `~/.config/nooa/llm_config.yaml`; honors
-   `XDG_CONFIG_HOME` or the explicit `NEMO_OO_USER_DIR` directory override.
-2. Project configuration: normally `<project-root>/.nooa/llm_config.yaml`;
-   `NEMO_OO_PROJECT_DIR` overrides the directory containing this file.
-3. Comma-separated paths in `NEMO_OO_LLM_CONFIG`, in the order supplied.
-
-Later files replace the **whole model entry**. Call
-`nooa.llm_config.llm_config_chain()` to see which files your application reads.
-When running from source, NOOA uses the source checkout as the project root.
-For a file elsewhere, use one of the explicit loading methods below.
-
-For the standalone file above, either explicitly reload it in each application
-as shown, or make it discoverable before launching the application:
+Connect can write an entry without any model call. The entry claims only
+what the metadata and your options say, since nothing was checked:
 
 ```sh
-export NEMO_OO_LLM_CONFIG="$PWD/llm_config.yaml"
+uv run nooa connect your-model-id --as my-model \
+  --endpoint https://gateway.example/v1 --adapter openai-chat \
+  --api-key-env MY_MODEL_KEY --probe none --no-metadata --yes
 ```
 
-`reload_registry(Path(...))` loads only the supplied file(s); call
-`reload_registry()` without arguments to return to automatic discovery.
-Connect's `--output FILE` chooses where to write, not what Python will load.
-
-## Skipping checks (reference)
-
-`nooa connect` can write the entry for you without test requests. Add
-`--no-probe` to skip model checks and `--no-catalogue` to skip public model
-details:
-
-```sh
-uv run nooa connect your-model --as my-model \
-  --endpoint https://gateway.example/v1 --api-style chat \
-  --api-key-env MY_MODEL_KEY --no-probe --no-catalogue
-```
-
-For a decision model:
-
-```sh
-uv run nooa connect typesafe/jev-1.13 --as decisions \
-  --endpoint https://openrouter.ai/api/alpha/decisions \
-  --api-style systemone --api-key-env OPENROUTER_API_KEY \
-  --no-probe --no-catalogue
-```
-
-These examples use the default user configuration destination. Supplying the
-exact model, endpoint, and API style avoids model discovery; `--no-catalogue`
-avoids metadata lookup. The entry is saved as **unverified**. Connect still asks
-before saving (skip with `--yes`). See [Connect](model-connect.md) to test the model later.
-
-When asking an agent to change configuration, specify the target alias and file.
-Keep other entries and user settings, and use an environment variable for the key.
-
-## Explicit media inputs (migration)
-
-A model receives media only if its entry lists the kinds in `media_inputs`.
-Without `media_inputs`, or with `media_inputs: []`, the model is text-only.
-Media used to be sent without this setting, so add it to existing entries for
-models that accept media.
-
-```yaml
-models:
-  vision-model:
-    model_name: openai/your-model
-    media_inputs: [image, pdf]
-  text-model:
-    model_name: openai/your-text-model
-    media_inputs: []
-```
-
-| Value | Sends |
-|---|---|
-| `image` | Images |
-| `audio` | Audio |
-| `video` | Video |
-| `pdf` | Files with MIME type exactly `application/pdf` |
-
-- List only kinds the endpoint really supports. NOOA does not check.
-- `pdf` covers only `application/pdf`. Other files, such as Word documents, are
-  never sent. A `.pdf` file name alone is not enough.
-- A model with no `media_inputs` setting logs a one-time warning that it is
-  text-only. Add `media_inputs: []` to silence it.
-- Each entry has its own list. A config file that redefines an alias replaces
-  the whole entry, including `media_inputs`.
-
-For Python clients, pass the same list:
-
-```python
-from nooa.unifiedllm import CompletionClient, ResponsesClient
-
-chat = CompletionClient("openai/your-model", media_inputs=["image", "audio"])
-responses = ResponsesClient("openai/your-model", media_inputs=["image", "pdf"])
-```
-
-`get_llm_client("vision-model", media_inputs=[])` replaces the configured list.
-
-### What happens to media the model cannot receive
-
-Pass media as method arguments or use `show()` while CodeAct runs. When a
-format is missing from `media_inputs`, NOOA sends a short note instead of the
-attachment, for example:
-
-- `[An image was removed here because this model is not set up to receive images.]`
-- `[A file was removed here. Only PDF files can be sent to a model.]`
-
-Stored history keeps the original attachments. Using that history with a model
-configured for those formats can send them again. See the
-[media guide](media.md#text-only-requests-and-replay).
-
-To let a model receive an implemented input, add the kind to its entry and
-keep any valid kinds already listed. Native Anthropic Messages and Responses
-implement image/PDF inputs, not audio/video. Chat implements `input_audio` and
-`video_url` extensions, but a selected backend may reject them; untested Chat
-permissions remain unverified. Native audio/video flags must be explicitly
-repaired (choose supported formats, text-only, or another interface), not saved
-as untested. Connect never silently removes legacy flags to repair a profile.
-Direct clients and legacy aliases can still make text-only calls, but reject
-actual enabled unsupported native attachments locally before HTTP; disabled
-attachments are filtered first. Original history and raw test evidence are not
-rewritten.
-
-Connect can test media for you with generated samples. See
-[Connect media setup](model-connect.md#choose-media-inputs-during-setup).
+When you ask an agent to change the configuration, name the alias and the
+file, keep the other entries, and keep keys in environment variables.
