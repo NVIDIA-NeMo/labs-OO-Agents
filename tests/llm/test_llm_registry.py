@@ -185,7 +185,7 @@ def test_built_in_rows_load_their_connect_plugin():
         assert isinstance(plugin, ConnectPlugin)
         assert plugin.adapter == name
         with_plugin.add(name)
-    assert {"openai-chat", "openai-responses"} <= with_plugin
+    assert {"openai-chat", "openai-responses", "anthropic-messages"} <= with_plugin
 
 
 def test_connect_plugin_round_trip(registered):

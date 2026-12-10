@@ -19,26 +19,29 @@ from nooa.llm.loader import close_llm_connections
 
 
 @contextlib.contextmanager
-def served(adapter: str, handler: Callable[[dict[str, Any]], httpx.Response]) -> Iterator[list]:
+def served(
+    adapter: str, handler: Callable[[dict[str, Any]], Any], *, http: Any = httpx
+) -> Iterator[list]:
     """The adapter's row, with HTTP clients that answer each JSON body with ``handler``.
 
-    Yields the list of request bodies seen. The original row is restored.
-    Shared HTTP clients an earlier load cached are closed first, so the
-    checks get the recorded server's clients.
+    ``http`` is the HTTP library the adapter's SDK is built on (``httpx``,
+    or ``httpx2`` for ``anthropic``). Yields the list of request bodies
+    seen. The original row is restored. Shared HTTP clients an earlier load
+    cached are closed first, so the checks get the recorded server's clients.
     """
     asyncio.run(close_llm_connections())
     bodies: list[dict[str, Any]] = []
 
-    def answer(request: httpx.Request) -> httpx.Response:
+    def answer(request: Any) -> Any:
         body = json.loads(request.content or b"{}")
         bodies.append(body)
         return handler(body)
 
     def connections() -> dict[str, Any]:
-        transport = httpx.MockTransport(answer)
+        transport = http.MockTransport(answer)
         return {
-            "http_client": httpx.AsyncClient(transport=transport),
-            "sync_http_client": httpx.Client(transport=transport),
+            "http_client": http.AsyncClient(transport=transport),
+            "sync_http_client": http.Client(transport=transport),
         }
 
     original = registry._ADAPTERS[adapter]
