@@ -3214,3 +3214,31 @@ async def test_a_bug_while_the_owner_takes_a_finished_call_still_answers_it(monk
         await asyncio.wait_for(tool._call_tool("bump"), 5)
     await close_tool(tool)
     assert not _owner(tool)._records
+
+
+@pytest.mark.asyncio
+async def test_a_close_waits_for_the_cleanup_of_a_cancelled_call():
+    # The close cancelled the attempt, whose ``finally`` cancelled the SDK's request but did not
+    # wait for it: close_tool returned while the request still cleaned up (the SDK writes its
+    # cancellation to the server then).
+    cleaned = threading.Event()
+    entered = threading.Event()
+
+    class _SlowCleanup(_Session):
+        async def call_tool(self, name, args):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.3)  # the SDK's courtesy cancellation write
+                cleaned.set()
+
+    client = _Client()
+    client.session_class = _SlowCleanup
+    tool = _tool(client)
+    calling = asyncio.create_task(tool._call_tool("bump"))
+    await _until(entered.is_set)
+    await close_tool(tool)
+    assert cleaned.is_set()
+    with pytest.raises(RuntimeError, match="its outcome is unknown"):
+        await calling

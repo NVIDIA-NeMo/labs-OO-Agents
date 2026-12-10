@@ -1482,7 +1482,10 @@ async def _attempt(conn: _Conn, session: Session, call: _Call) -> _Outcome:
         await asyncio.wait({request, conn.task}, return_when=asyncio.FIRST_COMPLETED)
     finally:
         request.cancel()  # cancelled or cut off; the session stays open for the next calls
-    await asyncio.wait({request})
+        # Also when a close cancelled this attempt: its cleanup (the SDK tells the server) ends
+        # before the attempt does, so the close waits for it (bounded: ``_close`` cancels the
+        # session's teardown after ``_close_seconds``, which ends the request too).
+        await asyncio.wait({request})
     if not request.cancelled() and request.exception() is None:
         return _Outcome(result=request.result())
     error = None if request.cancelled() else request.exception()
