@@ -46,7 +46,9 @@ from mcp.types import (
 )
 from pydantic import ValidationError
 
+from nooa.mcp import client as client_module
 from nooa.mcp import close_tool, release_tool
+from nooa.mcp import tool as tool_module
 from nooa.mcp.client import (
     NOTIFICATION_TIMEOUT_SECONDS,
     MCPStdioClient,
@@ -3160,3 +3162,54 @@ async def test_a_transport_failure_is_logged_without_the_text_of_the_error(caplo
     assert all(record.exc_info is None for record in logged)
     assert "s3cret" not in caplog.text
     await close_tool(tool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "read"),
+    [
+        (200, None),
+        (401, client_module.EVENT_STREAM_HEADERS_SECONDS),
+        (307, client_module.EVENT_STREAM_HEADERS_SECONDS),
+    ],
+)
+async def test_only_a_successful_event_stream_loses_its_read_timeout(status, read):
+    # A 401's body was left without a read timeout: httpx2 drains it before the OAuth flow's next
+    # request, under the provider's lock, and a body that never came held every POST.
+    watch = SessionWatch()
+    async with watch.watch(httpx2.AsyncClient()) as client:
+        request = client.build_request(
+            "GET", "https://example/mcp", headers={"accept": "text/event-stream"}
+        )
+        watch._set_timeouts(request)
+        for hook in client.event_hooks["response"]:
+            await hook(httpx2.Response(status, request=request))
+        assert request.extensions["timeout"]["read"] == read
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [[429], {"code": 429}, "429"])
+async def test_a_server_error_with_an_odd_http_status_answers_the_call(status):
+    # An unhashable ``http_status`` raised TypeError in the owner: the caller waited for ever.
+    client = _Client()
+    tool = _tool(client)
+    client.script.append(MCPError(INTERNAL_ERROR, "busy", data={"http_status": status}))
+    with pytest.raises(RuntimeError, match="its outcome is unknown"):
+        await asyncio.wait_for(tool._call_tool("bump"), 5)
+    assert await tool._call_tool("bump") == "bump:2"  # the session stays
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_bug_while_the_owner_takes_a_finished_call_still_answers_it(monkeypatch):
+    def broken(exc):
+        raise ValueError("a bug")
+
+    monkeypatch.setattr(tool_module, "refused_by_server", broken)
+    client = _Client()
+    tool = _tool(client)
+    client.script.append(_answer(INTERNAL_ERROR, "no"))
+    with pytest.raises(RuntimeError, match="its outcome is unknown"):
+        await asyncio.wait_for(tool._call_tool("bump"), 5)
+    await close_tool(tool)
+    assert not _owner(tool)._records

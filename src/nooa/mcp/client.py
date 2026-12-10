@@ -149,7 +149,8 @@ def refused_by_server(exc: BaseException) -> bool:
     """Whether ``exc`` is ``SessionWatch``'s answer to a request the server refused with a status
     that says it did not process it (``_NOT_PROCESSED``, ``_refusal_answer``)."""
     data = getattr(getattr(exc, "error", None), "data", None)
-    return isinstance(data, dict) and data.get("http_status") in _NOT_PROCESSED
+    status = data.get("http_status") if isinstance(data, dict) else None
+    return isinstance(status, int) and status in _NOT_PROCESSED
 
 
 def _unreachable_answer(
@@ -449,10 +450,15 @@ class SessionWatch:
                     self._initialized.set()
 
         async def headers_arrived(response: httpx2.Response) -> None:
-            # Called once a response's headers are in, before its body is read: the event
-            # stream's body may then stay silent as long as the session is idle.
+            # Called once a response's headers are in, before its body is read: a successful
+            # event stream's body may then stay silent as long as the session is idle. An error's
+            # or a redirect's body keeps its bound: httpx2 drains it before an auth flow goes on.
             timeout = response.request.extensions.get("timeout")
-            if _is_event_stream(response.request) and isinstance(timeout, dict):
+            if (
+                response.is_success
+                and _is_event_stream(response.request)
+                and isinstance(timeout, dict)
+            ):
                 timeout["read"] = None
 
         client.send = watched  # type: ignore[method-assign]

@@ -1155,10 +1155,17 @@ class _SessionOwner:
     def _take(self, item: Message | _Event) -> None:
         try:
             self._handle(item)
-        except Exception as exc:  # pragma: no cover - a bug: answer, keep serving
+        except Exception as exc:  # a bug: answer, keep serving
             logger.exception("MCP session owner failed on %s", type(item).__name__)
+            bug: ConnectionError = ConnectionError(f"MCP session owner bug: {exc!r}")
+            if isinstance(item, _CallFinished):  # the call was sent: it may have run
+                self._records.pop(item.record.call, None)
+                item, bug = (
+                    item.record.call,
+                    MCPCallOutcomeUnknown(self.server, item.record.call.name, bug),
+                )
             if isinstance(item, _Call | _Close | _ReplaceClient):
-                _settle(item.future, error=ConnectionError(f"MCP session owner bug: {exc!r}"))
+                _settle(item.future, error=bug)
 
     def _handle(self, item: Message | _Event) -> None:
         """Take one input: the only place the owner's state changes (with what it calls)."""
