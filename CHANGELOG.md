@@ -12,52 +12,55 @@ to follow semantic versioning.
 - Behaviour change (#740): an `MCPTool` keeps one session instead of one per
   call, so per-session server state (a browser page, a stdio process) survives
   between calls. The session, the client and its token refresh belong to the
-  tool's owner, which runs on a daemon thread of its own (`mcp-<server>`) and
-  takes every call and close from one inbox, in order, from any event loop or
-  thread; shallow copies of a tool share it. `await nooa.mcp.close_tool(tool)`
-  (also `forget_tool`) closes it for good and waits until nothing of it runs;
-  `nooa.mcp.release_tool(tool)` does it without waiting (its `retire=` flag is
-  gone: every close retires); `reuse_session = False` on a client (the SSE
-  clients) keeps a session per call. Fire and forget: a call is sent once its
-  session is open and never sent again. A failed opening sends nothing
-  (`nooa.mcp.tool.MCPCallNotSent`; a 401 while opening refreshes the token once
-  for all waiting calls); any failure after sending, a 401 included, is
-  `MCPCallOutcomeUnknown` ("... its outcome is unknown, so it was not
-  repeated. Check whether it took effect before calling it again."), and the
-  next call opens a new session if that one broke (a server's own JSON-RPC
-  error answer keeps it, whatever its code). The one exception: an HTTP
-  404 under a stateful session for a tool the server marked read-only
-  (`readOnlyHint`) is resent once on a new session. An HTTP error to one
-  request (a 429, a 503) fails that call alone, in the SDK's words: "Server
-  returned an error response", without the status; a 401 (with no `httpx2.Auth`
-  on the client), or a 404 to a POST that carried the server's
-  `Mcp-Session-Id`, ends the session (`nooa.mcp.client.SessionWatch`, one
-  httpx2 response hook), and every other call in flight on it fails too, with
-  its outcome unknown. Everything else is the SDK's: a 429 now reads
-  "Server returned an error response" (no "refused the request with HTTP
-  429"), so does a 401/403/503 to `initialize` (`SessionOpenRefused` and
-  `SessionOpenFailed` are gone; the call is `MCPCallNotSent`); an HTTP error
-  to a notification or to the client's reply to a server's request is
-  ignored (a call waiting on that reply fails at its timeout); a
-  notification the server never answers ends the SDK's writer at the read
-  timeout, and the next call fails "Connection closed" and opens a new
-  session; a request that cannot connect, or a JSON reply that outlives the
-  read timeout (the call timeout), ends the transport: the other calls in
-  flight on it fail with their outcome unknown (an SSE reply's sibling goes
-  on); the event stream's GET and the session's DELETE keep the call timeout
-  (the close cancels a DELETE that hangs after its bound). The SDK's own
-  give-ups end a session without a ping: "Connection closed" (code -32000,
-  those exact words) and any error with the timeout code -32001, also when a
-  server sends it; a server's other -32000 errors keep the session. In nooa-atom, forgetting a sign-in disconnects that URL in every
-  view of the agent tree. Known limits: one call's timeout ends its session, and
-  the server's state with it (a stdio process); the OAuth provider's lock
-  serializes JSON replies; an HTTP error to the
-  event stream's GET is logged and the server's own messages are lost; a call
-  sent on a session that had died unnoticed (a killed stdio server) fails with
-  its outcome unknown, though it never reached the server; a 401 that ends an
-  open session cannot be told to belong to one call (it may answer the SDK's
-  own `tools/list` after a call that ran), so every call in flight on it fails
-  with its outcome unknown, none as refused.
+  tool's owner. The owner runs on a daemon thread of its own (`mcp-<server>`)
+  and takes every call and close from one inbox, in order, from any event loop
+  or thread. Shallow copies of a tool share it.
+  `await nooa.mcp.close_tool(tool)` (also `forget_tool`) closes the tool for
+  good and waits until nothing of it runs. `nooa.mcp.release_tool(tool)` does
+  the same without waiting (its `retire=` flag is gone: every close retires).
+  `reuse_session = False` on a client (the SSE clients) keeps a session per
+  call.
+  Fire and forget: a call is sent once its session is open and never sent
+  again. A failed opening sends nothing (`nooa.mcp.tool.MCPCallNotSent`); a
+  401 while opening refreshes the token once for all waiting calls. Any
+  failure after sending, a 401 included, is `MCPCallOutcomeUnknown` ("... its
+  outcome is unknown, so it was not repeated. Check whether it took effect
+  before calling it again."). The one exception: after an HTTP 404 for a
+  session the server forgot, a call to a tool the server marked read-only
+  (`readOnlyHint`) is resent once on a new session.
+  The next call opens a new session when the last one broke. That happens on
+  a transport error, on the SDK's own "Connection closed" (code -32000, those
+  exact words) or a timeout (code -32001, even when the server sends it), on
+  HTTP 404 to a POST that carried the server's `Mcp-Session-Id`, and on HTTP
+  401 when the client has no `httpx2.Auth`
+  (`nooa.mcp.client.SessionWatch`, one httpx2 response hook). Every other
+  call in flight on a session that ended fails with its outcome unknown. A
+  server's own JSON-RPC error answer keeps the session.
+  Any other HTTP failure is reported by the SDK, in its words. A 429 or a 503
+  to a call reads "Server returned an error response", without the status
+  (previously "refused the request with HTTP 429"). So does an HTTP error to
+  `initialize` (`SessionOpenRefused` and `SessionOpenFailed` are gone; the call
+  is `MCPCallNotSent`). An HTTP error to a notification, or to the client's
+  reply to a server's request, is ignored; a call that waits on that reply
+  fails at its timeout. A notification the server never answers ends the
+  SDK's writer at the read timeout; the next call fails "Connection closed"
+  and opens a new session. A request that cannot connect, or a JSON reply
+  slower than the read timeout (the call's timeout), ends the transport, and
+  the other calls in flight on it fail with their outcome unknown (beside an
+  SSE reply they go on). The event stream's GET and the session's DELETE use
+  the call timeout; the close cancels a DELETE that is still hanging after the
+  close's bound.
+  In nooa-atom, forgetting a sign-in disconnects that URL in every view of
+  the agent tree.
+  Known limits:
+  - One call's timeout ends its session, and the server's state with it (a
+    stdio process).
+  - The OAuth provider's lock serializes JSON replies.
+  - When the event stream's GET fails, the server's own messages are lost.
+  - A call sent on a session that had died unnoticed (a killed stdio server)
+    fails with its outcome unknown, though it never reached the server.
+  - At interpreter exit no session is closed: a stdio server ends on stdin
+    EOF, and an HTTP session gets no DELETE (the server expires it).
 - Gym: the NOOA side of a thin NeMo Gym integration. `python -m
   nooa_bench.gym_worker in.json out.json` runs one Gym episode with any NOOA
   agent inside the task sandbox and writes the episode summary; a Gym agent
