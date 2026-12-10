@@ -1896,9 +1896,9 @@ def test_a_result_without_requests_keeps_everything_else():
 _NAMED_MCP_SERVER = """
 import sys
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-app = FastMCP(sys.argv[2], host="127.0.0.1", port=int(sys.argv[1]), log_level="WARNING")
+app = MCPServer(sys.argv[2], log_level="WARNING")
 
 
 @app.tool()
@@ -1907,7 +1907,7 @@ def lookup(key: str) -> str:
     return f"{sys.argv[2]} has {key}"
 
 
-app.run(transport="streamable-http")
+app.run(transport="streamable-http", host="127.0.0.1", port=int(sys.argv[1]))
 """
 
 
@@ -1989,7 +1989,7 @@ async def test_a_granted_mcp_server_never_falls_back_to_this_process_s_oauth_cac
     monkeypatch.setattr(oauth, "handle_mcp_oauth", never)
     servers = await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}})
     assert servers["docs"]._refresh_ctx == {}
-    assert await servers["docs"]._refresh_access_token() is False
+    assert await servers["docs"]._refresh_access_token() is None
 
 
 async def test_a_tool_loop_calls_a_granted_mcp_tool(mcp_urls):
