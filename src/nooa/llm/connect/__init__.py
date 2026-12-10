@@ -24,6 +24,7 @@ the small attachments of the media checks.
 """
 
 from nooa.llm.connect._fixtures import media_fixture
+from nooa.llm.connect._merge import merge_findings
 from nooa.llm.connect._metadata import (
     PROVIDERS,
     Discovery,
@@ -78,6 +79,7 @@ __all__ = [
     "discover",
     "match_models",
     "media_fixture",
+    "merge_findings",
     "model_facts",
     "normalize_endpoint",
     "registry_write_lock",
