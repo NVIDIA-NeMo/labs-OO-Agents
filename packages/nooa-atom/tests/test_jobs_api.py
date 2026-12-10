@@ -201,6 +201,25 @@ async def test_a_run_after_a_recovery_that_needs_a_restart_says_it_used_the_fall
     assert item.note == info.note
 
 
+async def test_a_fallback_run_starts_in_the_directory_its_note_names(agent, tmp_path):
+    # cwd= goes through a symlink that changes right after run() returns,
+    # before the background job starts its process.
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "a")
+
+    async def fallback():
+        return str(tmp_path), dict(os.environ), True
+
+    agent.jobs._shell_context = fallback
+    info = await agent.jobs.run("pwd", name="moved", cwd="link")
+    (tmp_path / "link").unlink()
+    (tmp_path / "link").symlink_to(tmp_path / "b")
+    item = await _next(agent)
+    assert item.stdout == f"{tmp_path / 'a'}\n"
+    assert info.note is not None and str(tmp_path / "a") in info.note
+
+
 async def test_run_takes_stdin_and_cwd(agent, tmp_path):
     (tmp_path / "d").mkdir()
     await agent.jobs.run("cat; pwd", name="stdin_job", stdin="hello\n", cwd="d")

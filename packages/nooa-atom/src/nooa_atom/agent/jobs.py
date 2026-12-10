@@ -673,20 +673,21 @@ class JobsApi(Skill):
         command: str,
         stdin: str | None,
         timeout: float | None,
-        cwd: str | Path | None,
         context: tuple[str, dict],
         job: _Job,
         log: BinaryIO | None = None,
     ) -> AsyncIterator[StreamEvent | StreamDone]:
         """Run one command in its own process; yield its lines, then a ``StreamDone``.
 
+        ``context`` is the command's directory, already resolved by ``run``
+        (the one its ``JobInfo.note`` names), and its environment.
+
         With ``log`` (an open binary file, from ``log_path=``) every byte the
         command writes goes there as it is read, stdout and stderr together,
         and a line cut at ``_LINE_CHARS`` names that file.
         """
         require_posix("Background shell jobs")
-        base, env = context
-        directory = Path(base) if cwd is None else (Path(base) / Path(cwd)).resolve()
+        directory, env = context
         proc = job.proc = await asyncio.create_subprocess_exec(
             "bash",
             "-c",
@@ -694,7 +695,7 @@ class JobsApi(Skill):
             stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=str(directory),
+            cwd=directory,
             env=env,
             start_new_session=True,
         )
@@ -797,7 +798,6 @@ class JobsApi(Skill):
         command: str,
         stdin: str | None,
         timeout: float | None,
-        cwd: str | Path | None,
         context: tuple[str, dict],
         log: BinaryIO | None = None,
     ) -> AsyncIterator[JobUpdate]:
@@ -816,7 +816,7 @@ class JobsApi(Skill):
 
         async def source() -> AsyncIterator[Any]:
             try:
-                async for event in self._lines(command, stdin, timeout, cwd, context, job, log):
+                async for event in self._lines(command, stdin, timeout, context, job, log):
                     yield event
             finally:
                 if log is not None:
@@ -1063,8 +1063,9 @@ class JobsApi(Skill):
         throttle = _throttle(items, seconds)
         self._check_free(name, replace)  # fail before the await, stopping nothing
         base, env, fallback = await self._shell_context()
-        context = (base, env)
+        # Resolved once: the command starts here, and the note names it.
         directory = Path(base) if cwd is None else (Path(base) / Path(cwd)).resolve()
+        context = (str(directory), env)
         # Again: a child or job may have taken the name during the await, and
         # opening the log below truncates it.
         self._check_free(name, replace)
@@ -1090,7 +1091,7 @@ class JobsApi(Skill):
                 "Could not read the agent shell (not started, busy or failing): "
                 f"this job uses {directory}, without variables exported in the shell."
             )
-        return self._start(job, self._run_job(job, cmd, stdin, timeout, cwd, context, log))
+        return self._start(job, self._run_job(job, cmd, stdin, timeout, context, log))
 
     def spawn(
         self,
