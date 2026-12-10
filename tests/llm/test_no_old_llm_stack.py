@@ -40,9 +40,6 @@ ALLOWED = {
     "src/nooa/decisions/": "Decisions client",
     # TODO(remove-unifiedllm): the deprecated ACP package.
     "packages/nooa-acp/src/": "deprecated nooa-acp package",
-    # TODO(remove-unifiedllm): Connect writes and checks the old model config.
-    "packages/nooa-cli/src/nooa_cli/commands/connect.py": "Connect",
-    "packages/nooa-cli/src/nooa_cli/commands/_connect_*": "Connect",
     # TODO(remove-unifiedllm): the gym policy client wraps the old Responses client.
     "packages/nooa-bench/src/nooa_bench/gym.py": "bench gym",
     # TODO(remove-unifiedllm): the trace viewer's playground re-run calls LiteLLM with the
