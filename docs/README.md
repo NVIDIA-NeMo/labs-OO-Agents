@@ -40,8 +40,8 @@ directory. For code you can run immediately, use the
 
 ### Connect a model and use media
 
-1. [Connect a model](model-connect.md) — guided setup for aliases, reply limits,
-   known context size, media formats, and model checks.
+1. [Connect a model](model-connect.md) — find the adapter an endpoint speaks,
+   check what the model supports, and save an alias.
 2. [Media API](media.md) — images, audio, video, PDFs, and CodeAct `show()`.
 
 ### Learn by building
@@ -78,8 +78,9 @@ First [connect a model](model-connect.md). Then:
 | [Context views](context.md) | How do I control exactly what the model sees on each request? |
 | [Summarizing history](summarizing-history.md) | How do I keep long-running agents within the model's context window? |
 | [Connect a model](model-connect.md) | How do I configure and test an endpoint, then use an alias? |
-| [Model configuration](model-configuration.md) | What do model settings mean, and how do I find the effective configuration? |
-| [Media inputs](media.md) | How do I attach images, audio, video, or PDFs, and authorize them on a route? |
+| [Model configuration](model-configuration.md) | What does a `model_config.yaml` entry hold (adapter, settings, capabilities), and which files are read? |
+| [Reasoning levels](reasoning-levels.md) | How do I list a model's reasoning levels and load it with one? |
+| [Media inputs](media.md) | How do I attach images, audio, video, or PDFs, and declare the media a model takes? |
 | [Local models](local-models.md) | How do I run NOOA with local models? |
 | [Orchestration](concepts/orchestration.md) | How do I make a workflow deterministic without turning it into one giant prompt? |
 | [Multi-agent systems](concepts/multi-agent-systems.md) | When should I use another agent, and what state does it share? |

@@ -8,7 +8,8 @@ For each page:
   ``load_llm`` or ``load_decision_model`` (by the adapter's kind), and so
   does every commented preference line once it is uncommented;
 - every ``python`` block compiles and its ``from nooa... import`` names
-  exist; blocks without ``await`` run against the page's entries, offline;
+  exist; on the setup pages, blocks that use ``nooa.llm`` and don't
+  ``await`` run against the page's entries, offline;
 - every ``nooa connect`` command line parses and passes the command's option
   checks (the stage or guided setup itself is not run).
 
@@ -36,7 +37,14 @@ ROOT = Path(__file__).parents[1]
 PAGES = [
     "docs/model-configuration.md",
     "docs/model-connect.md",
+    "docs/media.md",
+    "docs/reasoning-levels.md",
+    "docs/local-models.md",
+    "README.md",
+    "docs/tour.md",
 ]
+RUN_PYTHON = {page for page in PAGES if page.startswith("docs/") and page != "docs/tour.md"}
+"""Pages whose ``nooa.llm`` blocks run; on the others they are compiled and import-checked only."""
 _FENCE = re.compile(r"^```(\w+)\n(.*?)^```", re.S | re.M)
 _PREFERENCE = re.compile(r"^(\s*)# (\w+: .*?)(\s+# .*)?$")
 
@@ -94,7 +102,7 @@ def _all_entries(page: str) -> dict:
 @pytest.mark.parametrize("page", PAGES)
 def test_every_entry_and_preference_loads(page, offline, monkeypatch):
     blocks = [block for block in _blocks(page, "yaml") if _models(block)]
-    assert blocks, f"{page} shows no model entry"
+    assert blocks or page not in RUN_PYTHON, f"{page} shows no model entry"
     for number, block in enumerate(blocks):
         models = _models(block)
         for entry in models.values():
@@ -143,7 +151,7 @@ def test_python_blocks(page, offline, monkeypatch):
     for code in _blocks(page, "python"):
         tree = ast.parse(code)
         _check_imports(tree, page)
-        if "await " in code:
+        if "await " in code or page not in RUN_PYTHON or "nooa.llm" not in code:
             compile(code, page, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
             continue
         exec(compile(tree, page, "exec"), {"__name__": "doc_example"})

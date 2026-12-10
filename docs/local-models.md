@@ -1,45 +1,20 @@
-# Local Models
+# Local models
 
-NOOA uses LiteLLM model strings through `get_llm_client()`. Any
-OpenAI-compatible endpoint can be used with an `openai/` model string,
-`api_base="<endpoint>/v1"`, and whatever API key that endpoint requires.
+vLLM, SGLang and Ollama all serve the OpenAI Chat Completions API, so a local
+model is an `openai-chat` entry with the server's address. The quickest way
+is [nooa connect](model-connect.md):
 
-Two common local backends also have provider-specific LiteLLM routes:
-
-- Ollama: `ollama_chat/<model>`, base URL without `/v1`, no API key.
-- vLLM: `hosted_vllm/<model>`, base URL with `/v1`, optional API key.
-
-The provider-specific shapes below are the recommended defaults for Ollama and
-vLLM because they match LiteLLM's provider adapters and the repository's
-compatibility tests.
-
-## Ollama
-
-```bash
-ollama serve
+```sh
+uv run nooa connect Qwen/Qwen3-32B --as qwen3 --endpoint http://localhost:8000/v1 --api-key-env ""
 ```
 
-```bash
-# another shell
-ollama pull qwen3.6:27b
-```
-
-```python
-from nooa.unifiedllm.registry import get_llm_client
-
-llm = get_llm_client(
-    "ollama_chat/qwen3.6:27b",
-    api_base="http://localhost:11434",
-)
-```
-
-Use a model name shown by `ollama list`. Do not pass an API key for normal local
-Ollama. For smaller hardware, substitute a smaller pulled model.
+It finds the adapter, checks tools, answer formats, media and the thinking
+toggle, and writes the entry. The sections below show the entries by hand.
 
 ## vLLM
 
 ```bash
-vllm serve Qwen/Qwen3.6-27B --host 127.0.0.1 --port 8000
+vllm serve Qwen/Qwen3-32B --host 127.0.0.1 --port 8000
 ```
 
 ```bash
@@ -47,51 +22,85 @@ vllm serve Qwen/Qwen3.6-27B --host 127.0.0.1 --port 8000
 curl http://localhost:8000/v1/models
 ```
 
-```python
-from nooa.unifiedllm.registry import get_llm_client
-
-llm = get_llm_client(
-    "hosted_vllm/Qwen/Qwen3.6-27B",
-    api_base="http://localhost:8000/v1",
-)
+```yaml
+models:
+  local-vllm:
+    adapter: openai-chat
+    model: Qwen/Qwen3-32B
+    base_url: http://localhost:8000/v1
+    api_key_env: null
+    capabilities:
+      tools: true
+      context_window: 32768
 ```
 
-Use the id from `/v1/models` after `hosted_vllm/`. If vLLM was started with
-`--api-key token-abc123` or `VLLM_API_KEY`, pass the same key:
+Use the id from `/v1/models` as `model`. If vLLM was started with
+`--api-key` (or `VLLM_API_KEY`), put the key in an environment variable and
+name it in `api_key_env`. Tool calls need vLLM's tool parser options
+(`--enable-auto-tool-choice --tool-call-parser ...`); without them, leave
+`tools` out. Bind vLLM to `0.0.0.0` only behind authentication and network
+access controls.
 
-```python
-llm = get_llm_client(
-    "hosted_vllm/Qwen/Qwen3.6-27B",
-    api_base="http://localhost:8000/v1",
-    api_key="token-abc123",
-)
+## SGLang
+
+```bash
+python -m sglang.launch_server --model-path Qwen/Qwen3-32B --port 30000
 ```
 
-Bind vLLM to `0.0.0.0` only when the server is protected by authentication and
-network access controls.
+```yaml
+models:
+  local-sglang:
+    adapter: openai-chat
+    model: Qwen/Qwen3-32B
+    base_url: http://localhost:30000/v1
+    api_key_env: null
+```
 
-## Aliases
+## Ollama
 
-Put repeated local config in `.nooa/llm_config.yaml`:
+```bash
+ollama serve
+ollama pull qwen3:32b
+```
 
 ```yaml
 models:
   local-ollama:
-    model_name: ollama_chat/qwen3.6:27b
-    api_base: http://localhost:11434
-
-  local-vllm:
-    model_name: hosted_vllm/Qwen/Qwen3.6-27B
-    api_base: http://localhost:8000/v1
-    # api_key_env: VLLM_API_KEY  # only when vLLM requires auth
+    adapter: openai-chat
+    model: qwen3:32b
+    base_url: http://localhost:11434/v1
+    api_key_env: null
 ```
 
-Then call:
+Use a model name shown by `ollama list`. Ollama's OpenAI API is under `/v1`.
+
+## Server options in the request
+
+`extra_body` adds fields to every request, for server options the Chat
+Completions API has no field for, such as vLLM's chat template options:
+
+```yaml
+models:
+  qwen3-no-thinking:
+    adapter: openai-chat
+    model: Qwen/Qwen3-32B
+    base_url: http://localhost:8000/v1
+    api_key_env: null
+    extra_body:
+      chat_template_kwargs: {enable_thinking: false}
+```
+
+To switch thinking per load instead, list `[off, on]` as reasoning levels
+with `reasoning_settings`; see [reasoning levels](reasoning-levels.md#levels-that-need-other-settings).
+
+## Use it
 
 ```python
-llm = get_llm_client("local-ollama")
-llm = get_llm_client("local-vllm")
+from nooa.llm import load_llm
+
+llm = load_llm("local-vllm")
 ```
 
-References: [LiteLLM Ollama](https://docs.litellm.ai/docs/providers/ollama),
-[LiteLLM vLLM](https://docs.litellm.ai/docs/providers/vllm).
+A server that only takes `max_tokens`, not `max_completion_tokens`, needs a
+`litellm-chat` entry instead; Connect tries LiteLLM when `openai-chat`
+doesn't work.
