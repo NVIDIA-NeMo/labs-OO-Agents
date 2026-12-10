@@ -1170,7 +1170,8 @@ def _with_reasoning(history: list[dict], earlier: list[ModelCallRecord]) -> list
     before: dict[str, list[dict]] = {}
     for record in earlier:
         pending: list[dict] = []
-        output = (record.response or {}).get("output")
+        response = record.response
+        output = response.get("output") if isinstance(response, dict) else None
         for item in output if isinstance(output, list) else []:
             if _is_reasoning(item):
                 pending.append(item)

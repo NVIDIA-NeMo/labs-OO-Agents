@@ -1933,6 +1933,12 @@ def test_a_malformed_earlier_response_never_stops_the_record_being_built():
         ),
         _record([_TASK], _FINAL, invocation="root"),
     ]
+    records.insert(
+        1,
+        ModelCallRecord(
+            invocation_id="root", request={"input": [_TASK]}, response=[{"x": 1}], status_code=200
+        ),
+    )
     output_items, _, terminal = _terminal(records)
     assert output_items == _FINAL
     assert terminal == "resp"
