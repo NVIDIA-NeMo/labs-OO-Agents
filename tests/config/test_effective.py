@@ -547,6 +547,13 @@ def test_the_merge_check_copies_a_value_two_fields_share_once():
     assert merged.left is merged.right is shared  # the merge keeps them one list
 
 
+async def _state_expr(agent):
+    from nooa.default_context_view import agent_state_block
+
+    block = await agent_state_block(agent, None)
+    return block.metadata.expr
+
+
 async def test_the_state_block_expression_ignores_a_method_level_override():
     # #580 review: the expression read effective(TruncationConfig, self), which
     # returns a running method's override first, so an agent built inside a
@@ -561,11 +568,11 @@ async def test_the_state_block_expression_ignores_a_method_level_override():
     token = _current_truncation_config_var.set(method)
     try:
         agent = Agent(llm=FakeLLMClient([]))  # built while the method runs
-        assert agent._state_block_expr() == expected
+        assert await _state_expr(agent) == expected
     finally:
         _current_truncation_config_var.reset(token)
     try:
-        assert agent._state_block_expr() == expected
+        assert await _state_expr(agent) == expected
     finally:
         await agent.aclose()
 

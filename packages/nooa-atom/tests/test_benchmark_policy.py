@@ -1096,3 +1096,210 @@ async def test_cleanup_name_str_subclass_callbacks_never_interrupt_close(tmp_pat
             await session._agent.aclose()
             if not session._closed:  # pre-fix regression aborts before handle release
                 session.handle.close()
+
+
+def test_guard_is_a_full_instrumentation_hook_so_composed_dispatch_never_warns(tmp_path, caplog):
+    # The guard is composed into the agent's hooks but only uses before_agent_call. Every other
+    # hook is the protocol's no-op, so a composed dispatch neither fails nor logs a warning.
+    from nooa.runtime.hooks import CompositeInstrumentationHooks, InstrumentationHooks
+
+    guard = BenchmarkPolicyGuard(tmp_path / "receipt.json")
+    assert isinstance(guard, InstrumentationHooks)
+    seen = []
+
+    class Recorder:
+        def __getattr__(self, name):
+            if name.startswith(("before_", "after_", "on_")):
+                return lambda *args, **kwargs: seen.append(name)
+            raise AttributeError(name)
+
+    hooks = CompositeInstrumentationHooks(guard, Recorder())
+    with caplog.at_level("WARNING", logger="nooa.runtime.hooks"):
+        context = hooks.before_generation(
+            agent=None,
+            method_name="solve",
+            strategy="S",
+            generation_id="g",
+            parent_generation_id=None,
+        )
+        hooks.after_generation(
+            agent=None,
+            method_name="solve",
+            result=None,
+            exception=None,
+            context=context,
+            generation_id="g",
+        )
+        context = hooks.before_code_execution(agent=None, code="x = 1", execution_id="e")
+        hooks.after_code_execution(
+            agent=None, code="x = 1", result=None, exception=None, context=context, execution_id="e"
+        )
+    assert [record for record in caplog.records if record.levelname == "WARNING"] == []
+    assert seen == [
+        "before_generation",
+        "after_generation",
+        "before_code_execution",
+        "after_code_execution",
+    ]
+
+
+async def test_a_model_call_refused_for_a_closing_session_does_not_fail_the_episode(tmp_path):
+    # A cancelled background job, or a session closed at a time limit, can reach one more model
+    # call before its task stops. The guard refuses the call, so nothing is inferred outside the
+    # policy; the episode's verdict must stay with the sessions that kept to it.
+    parent = (
+        "job = self.jobs.launch(Subagent('work').run('task'), name='kid')\n"
+        "try:\n await job\nexcept BaseException:\n pass\n"
+    )
+    child = "self.session._session._closing = True\n"  # what cancelling the job does first
+    h, client = harness(tmp_path, [cell(parent), cell(child), cell(DONE)])
+    result = await solve(h)
+    assert result.report == "accepted"
+    receipt = h.benchmark_policy_receipt()
+    assert receipt["verdict"] == "pass" and receipt["violations"] == []
+    assert len(client.requests) == 3  # the closing child's next call was never sent
+    assert all(row["closed"] for row in receipt["sessions"])
+
+
+@pytest.mark.parametrize(
+    ("attempt", "code"),
+    [
+        # The forbidden schema as the Python output model.
+        ("guard.check_model(None, type('DoneReflectionPlan', (), {}))", "reflection"),
+        # The forbidden schema in the body of the request that is about to be sent.
+        (
+            "guard.check_dispatch(mine, {'text': {'format': {'name': 'DoneReflectionPlan'}}})",
+            "reflection",
+        ),
+        # A call attributed to an invocation the guard never saw.
+        ("guard.check_model('not-an-invocation')", "model_invocation_uncovered"),
+    ],
+    ids=["output-model", "request-body", "unknown-invocation"],
+)
+async def test_what_the_policy_forbids_is_recorded_for_a_closing_session_too(
+    tmp_path, attempt, code
+):
+    # The refusal for a closing session comes last: it must not hide a violation.
+    parent = (
+        "job = self.jobs.launch(Subagent('work').run('task'), name='kid')\n"
+        "try:\n await job\nexcept BaseException:\n pass\n"
+    )
+    child = (
+        "session = self.session._session\n"
+        "guard = session._benchmark_guard\n"
+        "mine = next(i for i, row in guard.invocations.items() if row['session_id'] == session.id)\n"
+        "session._closing = True\n"
+        f"try:\n {attempt}\nexcept RuntimeError:\n pass\n"
+    )
+    h, client = harness(tmp_path, [cell(parent), cell(child), cell(DONE)])
+    with pytest.raises(BenchmarkPolicyViolation):
+        await solve(h)
+    receipt = h.benchmark_policy_receipt()
+    assert receipt["verdict"] == "fail"
+    assert [row["code"] for row in receipt["violations"]] == [code]
+
+
+async def test_an_episode_that_ends_on_a_closing_refusal_keeps_its_session_records(tmp_path):
+    # The root session is closing and asks for its next model call. The verdict passes, but the
+    # episode is an error: what the harness recorded for it must stay for diagnosis.
+    client = PolicyFake([cell("self.session._session._closing = True\n")])
+    h = AtomHarness(
+        llm=client,
+        workdir=tmp_path,
+        benchmark_policy=POLICY,
+        experimental_done_reflection=False,
+        benchmark_allow_session_titles=False,
+        benchmark_policy_path=tmp_path / "episode.json.atom-policy.json",
+        experimental_reflection_min_turns=1,
+        experimental_reflection_min_seconds=0,
+    )
+    owned = h._owned_root
+    assert owned is not None and owned.exists()
+    try:
+        # The refusal reaches the caller wrapped in the turn's own error.
+        with pytest.raises(Exception, match="the session is closing"):
+            await solve(h)
+        assert h.benchmark_policy_receipt()["verdict"] == "pass"
+        assert owned.exists()
+    finally:
+        import shutil
+
+        shutil.rmtree(owned, ignore_errors=True)
+
+
+async def test_records_are_kept_when_a_refusal_was_handled_but_no_result_came(tmp_path):
+    # A child was refused while closing and the parent handled it, but the root then ended
+    # without a TaskResult. No exception was captured, yet the rollout did not succeed.
+    parent = (
+        "job = self.jobs.launch(Subagent('work').run('task'), name='kid')\n"
+        "try:\n await job\nexcept BaseException:\n pass\n"
+        "return_result(Done(explanation='no result', result='text, not a TaskResult'))\n"
+    )
+    client = PolicyFake([cell(parent), cell("self.session._session._closing = True\n")])
+    h = AtomHarness(
+        llm=client,
+        workdir=tmp_path,
+        benchmark_policy=POLICY,
+        experimental_done_reflection=False,
+        benchmark_allow_session_titles=False,
+        benchmark_policy_path=tmp_path / "episode.json.atom-policy.json",
+        experimental_reflection_min_turns=1,
+        experimental_reflection_min_seconds=0,
+    )
+    owned = h._owned_root
+    try:
+        with pytest.raises(RuntimeError, match="without a TaskResult"):
+            await solve(h)
+        assert h.benchmark_guard.closing_refusals > 0
+        assert owned.exists()
+    finally:
+        import shutil
+
+        shutil.rmtree(owned, ignore_errors=True)
+
+
+async def test_records_are_kept_when_a_rollout_with_a_handled_refusal_succeeds(tmp_path):
+    # The refusal is not in the receipt, so the session records are the only account of it.
+    # They stay even when the rollout returns its result: whoever accepts the rollout later
+    # (the Gym worker) may still reject it.
+    parent = (
+        "job = self.jobs.launch(Subagent('work').run('task'), name='kid')\n"
+        "try:\n await job\nexcept BaseException:\n pass\n"
+    )
+    client = PolicyFake([cell(parent), cell("self.session._session._closing = True\n"), cell(DONE)])
+    h = AtomHarness(
+        llm=client,
+        workdir=tmp_path,
+        benchmark_policy=POLICY,
+        experimental_done_reflection=False,
+        benchmark_allow_session_titles=False,
+        benchmark_policy_path=tmp_path / "episode.json.atom-policy.json",
+        experimental_reflection_min_turns=1,
+        experimental_reflection_min_seconds=0,
+    )
+    owned = h._owned_root
+    try:
+        assert (await solve(h)).report == "accepted"
+        assert h.benchmark_guard.closing_refusals > 0 and owned.exists()
+    finally:
+        import shutil
+
+        shutil.rmtree(owned, ignore_errors=True)
+
+
+async def test_a_task_with_images_runs_under_the_policy_and_the_receipt_counts_them(tmp_path):
+    from nooa.media import Image
+
+    png = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+        "0000000d49444154789c6360f8cfc0f01f00050001ff8d4d9d0000000049454e44ae426082"
+    )
+    h, client = harness(tmp_path, [cell(DONE)])
+    with hooks_scope(_ToolHooks([])):
+        result = await h.solve(
+            "describe it", attachments=[Image.from_bytes(png, media_type="image/png")]
+        )
+    assert result.report == "accepted"
+    receipt = h.benchmark_policy_receipt()
+    assert receipt["verdict"] == "pass" and receipt["violations"] == []
+    assert receipt["inputs"]["task_attachments"] == 1

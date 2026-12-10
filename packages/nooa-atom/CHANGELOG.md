@@ -7,6 +7,15 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `nooa-atom`: an ACP Python card's `Out[n]` value is bounded as a whole, not
+  only per string. A large list, dict or nested value used to fill a
+  multi-megabyte `ToolCallProgress` update, which a WebSocket client with the
+  default 1 MiB limit rejects (close code 1009). Values other than strings now
+  render with `truncating_pformat` (a `nooa.snapshot` capture, cut again after
+  layout if needed) within 10,000 characters plus one omission line, and say
+  what they left out (`list(len=1000000, [:1018]=[...], ...)`); strings are
+  unchanged. The bound is the new `AtomLimits.acp_value_chars` (#685).
+
 - `nooa-atom`: `run_task` keeps its result when a job's outcome is delivered
   after the root returned `Done`. The queued `JobEvent` used to start a late
   turn, and `TaskRun.events` then held the turn loop's live-payload events
@@ -38,6 +47,16 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   folder and loads its skills without a restart. `write_settings_updates` now
   locks and replaces the file atomically. **Existing users must trust their
   folders once.**
+- `nooa-atom`: `nooa atom` now ends a `session/prompt` with `end_turn` by
+  default when its turn ends `Waiting`, instead of keeping it open until a
+  later turn ends. The turns the awaited work starts stream as ordinary
+  `session/update` notifications. This suits ACP clients such as T3 Code
+  that show an open prompt as running and send the next message as a steer.
+  Opt out with `--keep-prompt-open-on-waiting` (or
+  `NOOA_ATOM_KEEP_PROMPT_OPEN_ON_WAITING=1`).
+  `AtomACPAgent(end_turn_on_waiting=True)` is the server default;
+  `Session.waiting_ends_outcome` (still `False` on a bare Session) is the
+  Session side.
 
 - `nooa-atom`: compatibility with the removed native TUI is deleted. Atom no
   longer reads the `tui:` settings section (`tui.additional_skills_dirs`,
