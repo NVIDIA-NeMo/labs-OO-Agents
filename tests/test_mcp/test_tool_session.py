@@ -10,6 +10,8 @@ call in flight. The second part runs real stdio and streamable-HTTP servers.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
 import copy
 import gc
 import json
@@ -85,7 +87,8 @@ class _Gate:
             self._set = True
             waiters, self._waiters = self._waiters, []
         for loop, future in waiters:
-            if not loop.is_closed():
+            # Its loop may close at any time (an owner's ends once its close is answered).
+            with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(lambda f=future: f.done() or f.set_result(None))
 
     async def wait(self) -> bool:
@@ -95,7 +98,11 @@ class _Gate:
                 return True
             future = loop.create_future()
             self._waiters.append((loop, future))
-        await future
+        try:
+            await future
+        finally:
+            with self._lock, contextlib.suppress(ValueError):
+                self._waiters.remove((loop, future))  # a cancelled waiter waits no more
         return True
 
 
@@ -314,7 +321,7 @@ async def test_the_only_caller_giving_up_while_the_session_opens_stops_the_openi
     client.gate = _Gate()
     tool = _tool(client)
     only = asyncio.create_task(tool._call_tool("bump"))
-    await asyncio.sleep(0.01)
+    await _until(lambda: client.gate._waiters)  # the opening waits
     only.cancel()
     with pytest.raises(asyncio.CancelledError):
         await only
@@ -333,7 +340,7 @@ async def test_a_call_cancelled_in_flight_keeps_the_session():
     assert await tool._call_tool("bump") == "bump:1"
     client.script.append("hang")
     slow = asyncio.create_task(tool._call_tool("bump"))
-    await asyncio.sleep(0.01)
+    await _until(lambda: client.sessions[0].calls == 2)  # in flight
     slow.cancel()
     with pytest.raises(asyncio.CancelledError):
         await slow
@@ -559,9 +566,13 @@ async def test_calls_sent_together_to_a_session_that_died_while_idle_are_not_sen
     results = await asyncio.gather(
         tool._call_tool("bump"), tool._call_tool("bump"), return_exceptions=True
     )
-    assert all("its outcome is unknown" in str(result) for result in results), results
-    assert client.opened == 1
-    assert await tool._call_tool("bump") == "bump:1"
+    # The two are submitted one after the other: the second may reach the old session, or come
+    # after it was dropped and open the replacement. Neither is sent again.
+    unknown = [r for r in results if "its outcome is unknown" in str(r)]
+    ran = [r for r in results if not isinstance(r, BaseException)]
+    assert unknown and ran in ([], ["bump:1"]), results
+    assert client.opened == 1 + len(ran)
+    assert await tool._call_tool("bump") == f"bump:{1 + len(ran)}"  # the replacement session
     assert client.opened == 2
     await close_tool(tool)
 
@@ -810,9 +821,11 @@ async def test_the_only_caller_cancelled_while_the_session_opens_returns_before_
     # A stdio teardown waits for the process; the cancelled caller does not wait for it.
     class _SlowTeardown(_Client):
         torn_down = False
+        entered = False
 
         @asynccontextmanager
         async def connect_to_server(self):
+            self.entered = True
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
@@ -824,7 +837,7 @@ async def test_the_only_caller_cancelled_while_the_session_opens_returns_before_
     client = _SlowTeardown()
     tool = _tool(client)
     only = asyncio.create_task(tool._call_tool("bump"))
-    await asyncio.sleep(0.01)
+    await _until(lambda: client.entered)  # the opening runs
     only.cancel()
     started = time.monotonic()
     with pytest.raises(asyncio.CancelledError):
@@ -1414,6 +1427,7 @@ def _start_http(script, port: int, flag) -> subprocess.Popen:
         except OSError:
             time.sleep(0.05)
     process.kill()
+    process.wait()  # the caller never gets the process: reap it here
     pytest.fail("the MCP HTTP test server did not start within 20 seconds")
 
 
@@ -1518,8 +1532,13 @@ async def test_calls_sent_together_to_an_http_server_that_restarted_all_fail_onc
         results = await asyncio.gather(
             *(tool._call_tool("bump") for _ in range(3)), return_exceptions=True
         )
-        assert all("its outcome is unknown" in str(result) for result in results), results
-        assert _number(await tool._call_tool("bump")) == 1
+        # Each call that reached the old session fails once (not sent again); one submitted after
+        # the owner dropped it runs on the replacement, whose counter it moves.
+        unknown = [r for r in results if "its outcome is unknown" in str(r)]
+        ran = sorted(_number(r) for r in results if not isinstance(r, BaseException))
+        assert unknown and len(unknown) + len(ran) == 3, results
+        assert ran == list(range(1, len(ran) + 1)), results
+        assert _number(await tool._call_tool("bump")) == len(ran) + 1
     finally:
         await close_tool(tool)
 
@@ -2006,9 +2025,11 @@ async def test_a_lost_reply_to_the_servers_ping_fails_the_call_at_once_through_t
             await watch.guard(session.initialize())
             watch.attach(session)
             call = asyncio.create_task(session.call_tool("asks", {}))
-            failure = await asyncio.wait_for(asyncio.shield(watch.failed), 5)
-            call.cancel()
-            await asyncio.gather(call, return_exceptions=True)
+            try:
+                failure = await asyncio.wait_for(asyncio.shield(watch.failed), 5)
+            finally:
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
     finally:
         hold.set()
     if status == 401:
@@ -2658,15 +2679,20 @@ def test_event_loops_refused_together_share_one_token_refresh():
         await asyncio.to_thread(answered.wait, 10)
         await close_tool(tool)
 
-    def run() -> None:
-        start.wait()
-        asyncio.run(calls())
+    def run(done: concurrent.futures.Future) -> None:
+        try:
+            start.wait()
+            asyncio.run(calls())
+        except BaseException as exc:  # the test's failure, not a thread's silent one
+            done.set_exception(exc)
+        else:
+            done.set_result(None)  # only once its close is done too
 
-    threads = [threading.Thread(target=run) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(10)
+    workers = [concurrent.futures.Future() for _ in range(2)]
+    for done in workers:
+        threading.Thread(target=run, args=(done,), daemon=True).start()
+    for done in workers:
+        done.result(timeout=10)
     assert len(results) == 4 and all(str(result).startswith("bump:") for result in results)
     assert _Tool.refreshes == 1  # not one per loop: a rotated refresh token is good only once
 

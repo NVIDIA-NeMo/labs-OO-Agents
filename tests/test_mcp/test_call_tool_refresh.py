@@ -18,8 +18,10 @@ def _http_401() -> httpx2.HTTPStatusError:
 class _FakeSession:
     def __init__(self, fail_times: int):
         self._fail_times = fail_times
+        self.calls = 0  # every call_tool entry: a resend shows
 
     async def call_tool(self, name, args):
+        self.calls += 1
         if self._fail_times > 0:
             self._fail_times -= 1
             raise ExceptionGroup("tg", [_http_401()])
@@ -169,6 +171,7 @@ async def test_a_401_under_a_kept_session_is_not_resent(monkeypatch):
     with pytest.raises(RuntimeError, match="401 Unauthorized"):
         await tool._call_tool("x", {})
     assert refreshes == []
+    assert tool._client._session.calls == 1  # sent once, not again
     assert await tool._call_tool("x", {}) == "ok"
 
 
