@@ -1811,6 +1811,121 @@ def test_the_conversation_keeps_tool_calls_a_summary_collapsed():
     assert conversation[-1] == final[0]
 
 
+def _thought(id, text="thinking"):
+    return {"type": "reasoning", "id": id, "summary": [{"type": "summary_text", "text": text}]}
+
+
+def _call(call_id):
+    return {"type": "function_call", "call_id": call_id, "name": "shell", "arguments": "{}"}
+
+
+def _result(call_id):
+    return {"type": "function_call_output", "call_id": call_id, "output": "ok"}
+
+
+_FINAL = [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}]
+_TASK = {"role": "user", "content": "task"}
+
+
+def test_reasoning_before_a_tool_call_is_kept_in_the_stored_record():
+    r1 = _thought("rs1")
+    records = [
+        _record([_TASK], [r1, _call("c1")], invocation="root"),
+        _record([_TASK, _call("c1"), _result("c1")], _FINAL, invocation="root"),
+    ]
+    output_items, conversation, _ = _terminal(records)
+    assert output_items[:3] == [r1, _call("c1"), _result("c1")]
+    assert conversation[1:4] == [r1, _call("c1"), _result("c1")]
+
+
+def test_two_tool_calls_after_one_piece_of_reasoning_share_it():
+    r1 = _thought("rs1")
+    history = [_TASK, _call("c1"), _call("c2"), _result("c1"), _result("c2")]
+    records = [
+        _record([_TASK], [r1, _call("c1"), _call("c2")], invocation="root"),
+        _record(history, _FINAL, invocation="root"),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert output_items[:3] == [r1, _call("c1"), _call("c2")]
+    assert output_items.count(r1) == 1
+
+
+def test_a_tool_call_without_reasoning_gets_none():
+    r2 = _thought("rs2")
+    records = [
+        _record([_TASK], [_call("c1")], invocation="root"),
+        _record([_TASK, _call("c1"), _result("c1")], [r2, _call("c2")], invocation="root"),
+        _record(
+            [_TASK, _call("c1"), _result("c1"), _call("c2"), _result("c2")],
+            _FINAL,
+            invocation="root",
+        ),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert output_items[:5] == [_call("c1"), _result("c1"), r2, _call("c2"), _result("c2")]
+
+
+def test_reasoning_the_last_request_already_holds_is_not_doubled():
+    r1 = _thought("rs1")
+    records = [
+        _record([_TASK], [r1, _call("c1")], invocation="root"),
+        _record([_TASK, r1, _call("c1"), _result("c1")], _FINAL, invocation="root"),
+    ]
+    output_items, conversation, _ = _terminal(records)
+    assert sum(item == r1 for item in output_items) == 1
+    assert sum(item == r1 for item in conversation) == 1
+
+
+def test_replayed_reasoning_carried_only_by_an_earlier_request_is_not_doubled():
+    r1 = _thought("rs1")
+    records = [
+        _record([_TASK], [r1, _call("c1")], invocation="root"),
+        _record([_TASK, r1, _call("c1"), _result("c1")], [_call("c2")], invocation="root"),
+        # A summary replaced the first exchange in the last request.
+        _record([{"role": "user", "content": "summary"}, _call("c2")], _FINAL, invocation="root"),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert sum(item == r1 for item in output_items) == 1
+    assert output_items.index(r1) < output_items.index(_call("c1"))
+
+
+def test_reasoning_survives_a_summary_that_shortened_the_history():
+    r1, r2 = _thought("rs1"), _thought("rs2")
+    records = [
+        _record([_TASK], [r1, _call("c1")], invocation="root"),
+        _record([_TASK, _call("c1"), _result("c1")], [r2, _call("c2")], invocation="root"),
+        _record(
+            [_TASK, _call("c1"), _result("c1"), _call("c2"), _result("c2")],
+            [_call("c3")],
+            invocation="root",
+        ),
+        # The summary replaced both exchanges: the last request holds neither call.
+        _record([{"role": "user", "content": "summary"}, _call("c3")], _FINAL, invocation="root"),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert output_items[:5] == [r1, _call("c1"), _result("c1"), r2, _call("c2")]
+
+
+def test_reasoning_with_no_tool_call_after_it_is_not_invented_into_the_history():
+    records = [
+        _record([_TASK], [_thought("rs1")], invocation="root"),
+        _record([_TASK], _FINAL, invocation="root"),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert output_items == _FINAL
+
+
+def test_a_childs_reasoning_never_enters_the_roots_record():
+    kid = _thought("kid")
+    records = [
+        _record([_TASK], [_call("c1")], invocation="root"),
+        _record([{"role": "user", "content": "sub"}], [kid, _call("k1")], invocation="child"),
+        _record([_TASK, _call("c1"), _result("c1")], _FINAL, invocation="root"),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert kid not in output_items
+
+
 def test_episode_json_round_trip_keeps_compactions():
     from nooa_bench.gym import CompactionRecord
 
