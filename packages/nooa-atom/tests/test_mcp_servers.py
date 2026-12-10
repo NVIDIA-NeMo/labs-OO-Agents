@@ -4,6 +4,7 @@
 
 import asyncio
 import concurrent.futures
+import copy
 import json
 import os
 import socket
@@ -721,6 +722,25 @@ def test_share_from_carries_host_trust_to_the_child(tmp_path, monkeypatch):
     assert child.tool("granted") is tool and child.state("granted") == "active"
     assert child.is_approved("granted")
     assert not (tmp_path / "approvals.json").exists()
+
+
+def test_a_rejected_share_keeps_this_views_own_definition(tmp_path, monkeypatch):
+    # The parent grants "granted" at A; this view connected its own "granted" at B. The share is
+    # refused, and the definition stays B's: status, approval and a reconnect describe B.
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {})
+    parent.register("granted", url="https://a.example.com/mcp")
+    parent._trust("granted")
+    parent._attach("granted", object())
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {})
+    child.register("granted", url="https://b.example.com/mcp")
+    own = object()
+    child._connected["granted"] = own
+    mine = copy.deepcopy(child._servers["granted"])
+    assert child.share_from(parent) == [
+        "MCP server 'granted' was not shared: it is connected here already"
+    ]
+    assert child.tool("granted") is own and child._servers["granted"] == mine
 
 
 async def test_a_saved_definition_does_not_replace_a_granted_server(servers, monkeypatch):

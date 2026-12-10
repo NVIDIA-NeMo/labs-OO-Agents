@@ -949,6 +949,10 @@ class MCPServers:
                 "the parent approved them for another workspace"
             ]
         for name, tool in parent._connected.items():
+            if self._connected.get(name, tool) is not tool:
+                # Checked first: a rejected share keeps this view's tool and its definition.
+                warnings.append(f"MCP server {name!r} was not shared: it is connected here already")
+                continue
             granted = name in parent._trusted and name in parent._registered_server_names
             if granted:
                 # A host grant takes precedence over a same-named saved entry here too,
@@ -957,8 +961,6 @@ class MCPServers:
                 self._registered_server_names.add(name)
                 self._settings_server_names.discard(name)
             mismatch = None if granted else self._definition_mismatch(parent, name)
-            if not mismatch and self._connected.get(name, tool) is not tool:
-                mismatch = "it is connected here already"
             if mismatch:
                 warnings.append(f"MCP server {name!r} was not shared: {mismatch}")
                 continue
