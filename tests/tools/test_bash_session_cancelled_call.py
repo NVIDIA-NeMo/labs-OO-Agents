@@ -302,6 +302,28 @@ async def test_close_kills_a_cancelled_escalations_targets_but_keeps_background_
     assert _alive(job)
 
 
+async def test_a_target_close_could_not_check_is_retried_by_the_next_call(
+    tmp_path, reap, monkeypatch
+):
+    """close() keeps a target it skipped, so the next call can still kill it."""
+    proc = await asyncio.create_subprocess_exec("sleep", "60")
+    reap.append(proc.pid)
+    identity = bash_session._process_start_time(proc.pid)
+    s = BashSession(cwd=tmp_path)
+    try:
+        await s.run("true")
+        s._unkilled = {proc.pid: identity}
+        real_start_time = bash_session._process_start_time
+        monkeypatch.setattr(bash_session, "_process_start_time", lambda pid: None)
+        await s.close()  # e.g. /proc could not be read: no signal sent
+        assert _alive(proc.pid)
+        monkeypatch.setattr(bash_session, "_process_start_time", real_start_time)
+        await s.run("true")
+        await asyncio.wait_for(proc.wait(), 2)
+    finally:
+        await s.close()
+
+
 async def test_without_process_identities_the_next_call_kills_no_retained_pid(
     tmp_path, reap, monkeypatch
 ):
