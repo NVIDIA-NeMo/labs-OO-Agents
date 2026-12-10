@@ -1182,6 +1182,75 @@ async def test_a_call_that_ends_after_the_stop_does_not_replace_the_deadline_res
     assert GymEpisode.from_json(result.read_text()).stop_reason == "timeout_exceeded"
 
 
+async def test_an_old_checkpoint_is_not_kept_when_the_stop_could_not_save(tmp_path, monkeypatch):
+    """A stop keeps the result it wrote itself. When neither the deadline save nor the final write
+    succeeds, the worker ends with no result: an earlier checkpoint is not the stop's result."""
+    import os
+    import signal
+    from pathlib import Path
+
+    from nooa_bench import gym_worker
+
+    stalled = asyncio.Event()
+    posts: list[str] = []
+
+    async def post(self, url, json=None, headers=None):
+        posts.append(url)
+        if len(posts) == 1:
+            return httpx.Response(200, json={"ok": True}, request=httpx.Request("POST", url))
+        stalled.set()
+        await asyncio.Event().wait()  # until the run is cancelled
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    bound: list = []
+
+    class ToolUser(ShellAgent):
+        async def use_tool(self, task: str) -> str:
+            await bound[0].callable()  # ends, and leaves a checkpoint
+            return await bound[0].callable()  # stalls until the stop
+
+    imports = {"tests:ToolUser": ToolUser, "tests:bind": lambda agent, tools: bound.extend(tools)}
+    original_import = gym_worker._import
+    monkeypatch.setattr(
+        gym_worker, "_import", lambda name: imports.get(name) or original_import(name)
+    )
+    result = tmp_path / "result.json"
+    original_replace = Path.replace
+    saves: list[str] = []
+
+    def replace_once(self, target):
+        if saves:
+            raise OSError("disk full")
+        saves.append("checkpoint")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", replace_once)
+    run = asyncio.create_task(
+        gym_worker.run_payload(
+            {
+                "task": "use the tool",
+                "agent": "tests:ToolUser",
+                "turn_method": "use_tool",
+                "tool_binding": "tests:bind",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                "tools": [{"type": "function", "name": "wait", "description": "Wait."}],
+                "tool_access": {"base_url": "http://127.0.0.1:1", "headers": {}, "cookies": {}},
+            },
+            result,
+            handle_sigterm=True,
+        )
+    )
+    async with asyncio.timeout(30):
+        await stalled.wait()
+        assert GymEpisode.from_json(result.read_text()).stop_reason == "checkpoint"
+        os.kill(os.getpid(), signal.SIGTERM)
+        [outcome] = await asyncio.gather(run, return_exceptions=True)
+    assert isinstance(outcome, OSError)
+    assert not result.exists()
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
 async def test_an_interrupt_that_declines_lets_the_cancellation_propagate():
     """`interrupt` returning None is the worker's answer to any cancellation it did not ask for."""
     log: list[dict] = []

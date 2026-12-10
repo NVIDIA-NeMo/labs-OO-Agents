@@ -460,13 +460,17 @@ async def run_payload(
 
     def on_sigterm() -> None:
         stop["signal"] = "SIGTERM"
+
         # The checkpoint is written inside the supervisor's short grace period, so it leaves
         # out the request bodies, which repeat the conversation and any images in it. The final
         # write refreshes it in full when the run winds down in time.
-        _checkpoint_then_cancel(
-            lambda: write(render[0]("timeout_exceeded"), lean=True) if render else None,
-            run.cancel,
-        )
+        def deadline_save() -> None:
+            nonlocal deadline_saved
+            if render:
+                write(render[0]("timeout_exceeded"), lean=True)
+                deadline_saved = True
+
+        _checkpoint_then_cancel(deadline_save, run.cancel)
 
     # The task's own media (images), placed by Gym where this process can read them. A run that
     # declares a model without image input would get a note in place of each image, which is a
@@ -513,6 +517,7 @@ async def run_payload(
         return agent_cls(llm=llm, **kwargs)
 
     checkpointed = False
+    deadline_saved = False  # the stop's own result reached the file
 
     def checkpoint(episode) -> None:
         nonlocal checkpointed
@@ -556,8 +561,8 @@ async def run_payload(
         # The run ends here without a final result (SIGINT, an internal cancellation, a failure
         # of this function). That stays "no result", as before there were checkpoints: only a
         # process that could not run this code leaves one behind. A stop by SIGTERM keeps its
-        # `timeout_exceeded` checkpoint.
-        if checkpointed and not stop["signal"]:
+        # `timeout_exceeded` result, when that one was written; an older checkpoint is not it.
+        if checkpointed and not deadline_saved:
             output_path.unlink(missing_ok=True)
         raise
     finally:
@@ -566,7 +571,7 @@ async def run_payload(
     try:
         write(episode)
     except BaseException:
-        if checkpointed and not stop["signal"]:
+        if checkpointed and not deadline_saved:
             output_path.unlink(missing_ok=True)
         raise
     return episode
