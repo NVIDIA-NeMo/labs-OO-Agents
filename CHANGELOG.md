@@ -6,6 +6,10 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Gym worker (`nooa_bench`): MCP servers Gym grants a rollout are connected with
+  `use_oauth_cache=False` (#740), and the worker closes the ones it connected when the
+  episode ends. `connect_mcp_servers` releases the servers it had connected when a
+  required one fails.
 - Dependencies (#740): `nooa[mcp]` needs `mcp>=2.3,<2.4` and `httpx2>=2.10`
   (mcp 1.x is no longer supported); `nooa.mcp` and nooa-atom's sign-in raise
   `httpx2` errors and the SDK's `MCPError` (was `McpError`).
