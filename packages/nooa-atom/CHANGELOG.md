@@ -48,7 +48,12 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   most, then the paste text). Declining cancels the sign-in. When the
   loopback listener (or a pasted prompt) finishes it first, the form is
   withdrawn with `$/cancel_request` and the outcome is posted; a late answer
-  is ignored. URL-only clients keep the URL elicitation.
+  is ignored. Which dialog: T3 Code gets the form whenever it advertises
+  `elicitation.form`, also with `elicitation.url`. Another non-Pool client
+  advertising both gets the URL elicitation when a loopback listener
+  catches the return, else (the address must be pasted) the form. A
+  form-only client gets the form; a URL-only client, and Pool, get the URL
+  elicitation; a client with neither gets the pasted sign-in text.
 
 - `nooa-atom`: MCP sign-in through ACP URL elicitation. When the client
   advertises `elicitation.url`, an MCP server's OAuth sign-in in a root
@@ -59,9 +64,9 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   (`mcp_auth.LoopbackCallback`), NOOA sends `elicitation/complete` and
   reports the outcome; declining cancels the sign-in. Servers with
   `oauth_client_id` or `oauth_redirect_uri`, clients without the capability
-  and a listener that cannot bind keep the pasted sign-in and its text. A
-  sandbox host router may forward the `127.0.0.1:<port>` callback (the
-  `redirect_uri` is in the link's query); the installer handles that. New
+  and a listener that cannot bind keep the pasted sign-in and its text. Over
+  SSH or in a sandbox no listener is opened: the person copies the address
+  the browser ended on and pastes it (in the form or as a prompt). New
   `MCPServers.set_url_sign_in`, `wait_sign_in`, `cancel_sign_in`,
   `MCPSignInRequired.via_url` and `Session.mcp_servers()`.
 - `nooa-atom`: a pasted MCP sign-in address finishes the sign-in. A prompt
