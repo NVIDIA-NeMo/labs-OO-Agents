@@ -3,8 +3,10 @@
 """Connect on the ``nooa.llm`` adapters: library code, no prompts and no printing.
 
 Connect sets up one model entry in two steps: it finds the adapter whose
-API the endpoint speaks, then runs that adapter's checks through the
-adapter itself. Each adapter has one Connect plugin (``ConnectPlugin``),
+API the endpoint speaks (``find_adapters``: the native adapters first,
+the LiteLLM adapters only as a fallback when none of them works), then
+runs that adapter's checks through the adapter itself (``plan`` builds
+them). Each adapter has one Connect plugin (``ConnectPlugin``),
 which the adapter table names (``nooa.llm.registry.load_connect_plugin``);
 LLM adapters and decision adapters have the same plugin interface. Adding a
 provider means adding an adapter and its plugin.
@@ -25,6 +27,14 @@ entry from the checks that passed. The built-in adapters' plugins are in
 ``nooa.llm.connect.plugins``.
 """
 
+from nooa.llm.connect._find import (
+    AdapterSearch,
+    Detection,
+    Plan,
+    adapter_order,
+    find_adapters,
+    plan,
+)
 from nooa.llm.connect._fixtures import media_fixture
 from nooa.llm.connect._merge import merge_findings
 from nooa.llm.connect._metadata import (
@@ -62,28 +72,34 @@ from nooa.llm.connect._write import (
 __all__ = [
     "ALIAS_MISSING",
     "PROVIDERS",
+    "AdapterSearch",
     "Check",
     "CheckResult",
     "ConnectPlugin",
+    "Detection",
     "Discovery",
     "DiscoveryError",
     "Endpoint",
     "Finding",
     "ModelFacts",
+    "Plan",
     "Preference",
     "Question",
     "WriteError",
+    "adapter_order",
     "alias_target",
     "catalogue",
     "check_entry",
     "check_record",
     "default_failure",
     "discover",
+    "find_adapters",
     "match_models",
     "media_fixture",
     "merge_findings",
     "model_facts",
     "normalize_endpoint",
+    "plan",
     "registry_write_lock",
     "render_entry",
     "run_checks",
