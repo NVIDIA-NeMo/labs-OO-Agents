@@ -1008,18 +1008,20 @@ async def test_a_worker_killed_without_warning_leaves_the_work_so_far(tmp_path):
 async def test_a_payload_of_another_version_is_refused(tmp_path):
     from nooa_bench import gym_worker
 
-    with pytest.raises(ValueError, match="payload version 1, but the payload says 2"):
-        await gym_worker.run_payload(
-            {
-                "task": "x",
-                "agent": "nooa_bench.gym:ShellAgent",
-                "model_url": "http://127.0.0.1:1/v1",
-                "workdir": str(tmp_path),
-                "payload_version": 2,
-            },
-            tmp_path / "result.json",
-            handle_sigterm=False,
-        )
+    # 2 is another version; True and 1.0 compare equal to 1 in Python and still do not name it.
+    for version in (2, True, 1.0, "1"):
+        with pytest.raises(ValueError, match="payload version 1, but the payload says"):
+            await gym_worker.run_payload(
+                {
+                    "task": "x",
+                    "agent": "nooa_bench.gym:ShellAgent",
+                    "model_url": "http://127.0.0.1:1/v1",
+                    "workdir": str(tmp_path),
+                    "payload_version": version,
+                },
+                tmp_path / "result.json",
+                handle_sigterm=False,
+            )
     assert not (tmp_path / "result.json").exists()
 
 

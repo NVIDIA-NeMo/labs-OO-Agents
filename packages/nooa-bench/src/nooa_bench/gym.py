@@ -1272,7 +1272,9 @@ async def run_gym_episode(
     required = policy_required
     gap_receipt: dict[str, Any] | None = None
 
-    def render(stop: str, *, error: str | None = None, return_value: Any = None) -> GymEpisode:
+    def render(
+        stop: str, *, error: str | None = None, return_value: Any = None, verdict: bool = True
+    ) -> GymEpisode:
         output_items, conversation, terminal_response_id = _terminal(model_calls)
         # A finished run's last tool calls ran, but no later request carried their outputs.
         answered = {
@@ -1309,7 +1311,13 @@ async def run_gym_episode(
             compactions=compactions,
         )
         nonlocal gap_receipt
-        if required or client._required_episode_policy is not None:
+        policy = required or client._required_episode_policy is not None
+        if policy and not verdict:
+            # A checkpoint in the middle of the run: the policy's receipt is not read, written or
+            # judged for it, so a checkpoint can never change the rollout's verdict. The episode
+            # only says that a policy applies and that it carries no verdict.
+            episode.runtime.update(benchmark_policy_required="true")
+        elif policy:
             guard = client._required_episode_policy
             if guard is None:
                 if gap_receipt is None:
@@ -1356,7 +1364,11 @@ async def run_gym_episode(
         snapshot(lambda stop: render(stop, error=interrupted))
     if checkpoint is not None:
         client._after_call = lambda: checkpoint(
-            render("checkpoint", error="the worker ended before it wrote a final result")
+            render(
+                "checkpoint",
+                error="the worker ended before it wrote a final result",
+                verdict=False,
+            )
         )
     try:
         agent = agent_factory(client)
