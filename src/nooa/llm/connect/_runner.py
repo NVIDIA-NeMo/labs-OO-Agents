@@ -1,0 +1,434 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Run a plugin's checks through ``load_llm`` and the real adapter.
+
+For each ``Check`` the runner builds a candidate entry (the adapter, the
+settings, the check's settings, its timeout and its trial capabilities),
+loads it the way the runtime does (``load_llm``, or ``load_decision_model``
+for a decision adapter) with retries off, sends the check's request through
+the loaded ``LLM`` or ``DecisionModel`` and lets the check judge the reply.
+Nothing reads HTTP bodies: the reply and its usage are the evidence, and the
+adapter's own tests cover how it builds requests.
+
+Failures are read by their ``ModelError`` class (see ``default_failure``);
+a plugin may refine that per check (``ConnectPlugin.failure``). An
+``AuthError`` stops the run. A candidate that doesn't load is ``invalid``
+and is never sent. The run stops before a check whose token estimate would
+take it over ``budget_tokens``.
+
+The run closes the shared HTTP clients its loads added when it ends
+(``scoped_connections``); clients a host loaded before stay open.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import os
+import secrets
+import time
+from collections.abc import AsyncIterator, Mapping, Sequence
+from typing import Any, TypedDict
+
+from nooa.llm.connect._records import CheckResult, scrub_media
+from nooa.llm.connect._types import Check, ConnectPlugin, Finding
+from nooa.llm.errors import (
+    AuthError,
+    BadRequest,
+    CallTimeout,
+    ConfigError,
+    ContextExceeded,
+    MediaLimit,
+    MediaRejected,
+    ModelError,
+    OutputLimit,
+    RateLimited,
+    Refused,
+    Transient,
+)
+from nooa.llm.llm import RetrySettings
+from nooa.llm.loader import load_decision_model, load_llm, scoped_connections
+from nooa.llm.registry import adapter_spec, load_adapter_classes
+from nooa.llm.types import LLMRequest, LLMResponse
+
+__all__ = ["NO_RETRY", "default_failure", "estimate_tokens", "run_checks"]
+
+NO_RETRY = RetrySettings(max_retries=0, rate_limit_extra_retries=0)
+"""Checks are sent once: a retry would hide what the endpoint does."""
+
+_KEY_PREFIX = "NOOA_CONNECT_KEY_"
+_GRACE_SECONDS = 5.0
+
+
+def estimate_tokens(checks: Sequence[Check]) -> int:
+    """The sum of the checks' token estimates, to show before anything is sent."""
+    return sum(check.token_estimate for check in checks)
+
+
+def default_failure(check: Check, exc: ModelError) -> Finding:
+    """How a failed call reads, by its error class.
+
+    - ``BadRequest`` (including ``DecisionRefused``), ``MediaRejected`` and
+      ``MediaLimit``: ``failed``, the feature is left out.
+    - ``ContextExceeded``: ``failed``, and the context window may be wrong.
+    - ``RateLimited``, ``Transient`` and ``CallTimeout``: ``unclear``, the
+      feature is left out and the check should be run again.
+    - ``OutputLimit`` (the reply was cut off at its ceiling): ``unclear``;
+      a higher reply cap may help.
+    - ``Refused`` (the model or a content filter declined the check):
+      ``unclear``, the check's content was refused, not the feature.
+    - ``AuthError``: ``failed``; the runner stops the run.
+    - any other ``ModelError``: ``unclear``.
+    """
+    message = exc.message
+    if isinstance(exc, AuthError):
+        return Finding("failed", detail=f"the endpoint refused the key: {message}")
+    if isinstance(exc, ContextExceeded):
+        return Finding(
+            "failed",
+            detail=f"the endpoint says the request is longer than its context window; "
+            f"check context_window: {message}",
+        )
+    if isinstance(exc, (BadRequest, MediaRejected, MediaLimit)):
+        return Finding("failed", detail=f"the endpoint rejected the check: {message}")
+    if isinstance(exc, (RateLimited, Transient, CallTimeout)):
+        return Finding(
+            "unclear",
+            detail=f"no clear answer ({type(exc).__name__}); run the check again later: {message}",
+        )
+    if isinstance(exc, OutputLimit):
+        return Finding(
+            "unclear", detail=f"the reply hit the reply cap; raise the reply cap: {message}"
+        )
+    if isinstance(exc, Refused):
+        return Finding("unclear", detail=f"the model declined the check's content: {message}")
+    return Finding("unclear", detail=f"no clear answer ({type(exc).__name__}): {message}")
+
+
+class _Scrubber:
+    """Takes the keys and the temporary variable's name out of every text the run keeps.
+
+    The keys are the typed key and the value of the user's key variable
+    (an endpoint may echo the key it refused); values shorter than four
+    characters are left, as they would match ordinary text.
+    """
+
+    def __init__(self, key: str | None, variable: str | None, user_variable: str | None) -> None:
+        values = [key, os.environ.get(user_variable) if user_variable else None]
+        self._keys = sorted(
+            {value for value in values if value and len(value) >= 4}, key=len, reverse=True
+        )
+        self._variable = variable
+        self._user_variable = user_variable or "the API key variable"
+
+    def text(self, value: str) -> str:
+        for key in self._keys:
+            value = value.replace(key, "***")
+        if self._variable:
+            value = value.replace(self._variable, self._user_variable)
+        return scrub_media(value)
+
+    def data(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, Mapping):
+            return {key: self.data(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.data(item) for item in value]
+        return value
+
+    def finding(self, finding: Finding) -> Finding:
+        return dataclasses.replace(
+            finding,
+            detail=self.text(finding.detail),
+            capabilities=self.data(finding.capabilities),
+            settings=self.data(finding.settings),
+            reasoning_settings=self.data(finding.reasoning_settings),
+        )
+
+    def result(self, result: CheckResult) -> CheckResult:
+        return dataclasses.replace(
+            result,
+            detail=self.text(result.detail),
+            finding=None if result.finding is None else self.finding(result.finding),
+            usage=None if result.usage is None else self.data(result.usage),
+            model_name=None if result.model_name is None else self.text(result.model_name),
+        )
+
+
+def _candidate(
+    adapter: str,
+    settings: Mapping[str, Any],
+    check: Check,
+    fields: Mapping[str, Any],
+    key_variable: str | None,
+) -> dict[str, Any]:
+    """The entry one check loads: adapter, settings, the check's settings, timeout and trial."""
+    entry: dict[str, Any] = {"adapter": adapter, **settings, **check.settings}
+    if "timeout" in fields:
+        entry["timeout"] = check.timeout_seconds
+    if key_variable is not None:
+        entry["api_key_env"] = key_variable
+    capabilities = check.trial.model_dump(mode="json", exclude_defaults=True)
+    if capabilities:
+        entry["capabilities"] = capabilities
+    if check.reasoning_settings is not None:
+        entry["reasoning_settings"] = {
+            level: dict(values) for level, values in check.reasoning_settings.items()
+        }
+    return entry
+
+
+def _media_type(part: Any) -> str | None:
+    """The MIME type of a media part, or ``None`` when ``part`` is not media."""
+    from nooa.media import Audio, File, Image, Video
+
+    if isinstance(part, (Image, Audio, Video, File)):
+        return getattr(part, "media_type", None) or "application/octet-stream"
+    return None
+
+
+def _unclaimed(request: LLMRequest, trial: Any) -> str | None:
+    """What the request uses that the trial capabilities don't claim, or ``None``.
+
+    The ``LLM`` class would reject the tools or mask the media before the
+    request reaches the endpoint, so such a check could never test them.
+    """
+    if request.tools and not trial.tools:
+        return "tools"
+    for turn in request.turns:
+        parts = getattr(turn, "parts", None)
+        if not isinstance(parts, (list, tuple)):
+            continue
+        for part in parts:
+            content = getattr(part, "content", None)
+            inner = content if isinstance(content, (list, tuple)) else [part]
+            for item in inner:
+                media_type = _media_type(item)
+                if media_type is not None and trial.media_support(media_type) is None:
+                    return f"{media_type} media"
+    return None
+
+
+class _Reported(TypedDict):
+    """What a reply reported, passed on to the check's ``CheckResult``."""
+
+    usage: Mapping[str, Any] | None
+    model_name: str | None
+    tokens: int
+
+
+def _usage_tokens(usage: Mapping[str, Any] | None) -> int | None:
+    if not usage:
+        return None
+    total = usage.get("total_tokens")
+    if isinstance(total, int) and not isinstance(total, bool):
+        return total
+    parts = [usage.get("input_tokens"), usage.get("output_tokens")]
+    counted = [part for part in parts if isinstance(part, int) and not isinstance(part, bool)]
+    return sum(counted) if counted else None
+
+
+async def _run_one(
+    plugin: ConnectPlugin,
+    alias: str,
+    kind: str,
+    entry: dict[str, Any],
+    check: Check,
+) -> CheckResult:
+    """Load the candidate, send the check once and judge the reply."""
+    start = time.monotonic()
+    call: Any  # the call: an LLM's acall or a decision model's adecide
+
+    def result(status: Any, **fields: Any) -> CheckResult:
+        return CheckResult(check.name, status, seconds=time.monotonic() - start, **fields)
+
+    try:
+        if kind == "decision":
+            from nooa.decisions.client import DecisionRequest
+
+            if not isinstance(check.request, DecisionRequest):
+                return result("invalid", detail="a decision check needs a DecisionRequest")
+            if check.reasoning_level is not None or check.reply_cap is not None:
+                return result(
+                    "invalid", detail="decision models have no reasoning level or reply cap"
+                )
+            if check.request.attachments and check.trial.media_support("image") is None:
+                return result(
+                    "invalid",
+                    detail="the request has images, which the check's trial capabilities "
+                    "don't claim",
+                )
+            model = load_decision_model(alias, config={alias: entry}, retry=NO_RETRY)
+            call = model.adecide(check.request)
+        else:
+            if not isinstance(check.request, LLMRequest):
+                return result("invalid", detail="an LLM check needs an LLMRequest")
+            unclaimed = _unclaimed(check.request, check.trial)
+            if unclaimed is not None:
+                return result(
+                    "invalid",
+                    detail=f"the request uses {unclaimed}, which the check's trial "
+                    "capabilities don't claim",
+                )
+            llm = load_llm(
+                alias,
+                config={alias: entry},
+                retry=NO_RETRY,
+                reasoning_level=check.reasoning_level,
+                max_output_tokens=check.reply_cap,
+            )
+            call = llm.acall(check.request)
+    except ConfigError as exc:
+        return result("invalid", detail=f"the candidate does not load: {exc.message}")
+
+    try:
+        reply = await asyncio.wait_for(call, check.timeout_seconds + _GRACE_SECONDS)
+    except (ModelError, TimeoutError) as caught:
+        exc = (
+            caught
+            if isinstance(caught, ModelError)
+            else CallTimeout(f"no reply within {check.timeout_seconds:g} seconds")
+        )
+        if isinstance(exc, ConfigError):
+            return result("invalid", detail=f"the check can't be sent: {exc.message}")
+        finding = plugin.failure(check, exc) or default_failure(check, exc)
+        return result(
+            finding.status,
+            detail=finding.detail,
+            finding=finding,
+            error=type(exc).__name__,
+            tokens=check.token_estimate,
+            stopped=isinstance(exc, AuthError),
+        )
+
+    if isinstance(reply, LLMResponse):
+        usage = None if reply.usage is None else reply.usage.model_dump(mode="json")
+        model_name: str | None = reply.model_name
+    else:  # a DecisionResponse
+        usage = dict(reply.usage) if reply.usage else None
+        model_name = reply.model or None
+    tokens = _usage_tokens(usage)
+    reported: _Reported = {
+        "usage": usage,
+        "model_name": model_name,
+        "tokens": check.token_estimate if tokens is None else tokens,
+    }
+    try:
+        finding = check.judge(reply)
+    except Exception as exc:  # a judge that fails is a bug in the plugin
+        return result("invalid", detail=f"the check's judge failed: {exc!r}", **reported)
+    if not isinstance(finding, Finding):
+        return result(
+            "invalid",
+            detail=f"the judge returned {type(finding).__name__}, not a Finding",
+            **reported,
+        )
+    return result(finding.status, detail=finding.detail, finding=finding, **reported)
+
+
+async def run_checks(
+    plugin: ConnectPlugin,
+    alias: str,
+    settings: Mapping[str, Any],
+    checks: Sequence[Check],
+    *,
+    budget_tokens: int | None = None,
+    api_key: str | None = None,
+) -> AsyncIterator[CheckResult]:
+    """Run ``checks`` in order and yield one ``CheckResult`` per check.
+
+    ``settings`` are the entry's adapter settings (``plugin.settings(...)``),
+    ``alias`` the name the candidate loads under. A check is ``skipped`` when
+    a check it ``needs`` did not pass, when every check named in its
+    ``unless`` passed or any named in its ``unless_any``, when its token estimate would take the run over
+    ``budget_tokens`` (``None``: no budget; the run stops there), or after
+    an ``AuthError`` stopped the run. The settings a passed check found
+    (``Finding.settings``) apply to the checks after it, as they will in
+    the written entry; a check's own ``settings`` still win.
+
+    ``api_key`` is a key the user typed instead of setting the variable: it
+    goes into a temporary variable of this process for the run only (the
+    candidates' ``api_key_env`` names it), the user's environment is never
+    changed, and neither the key nor the temporary name appears in any
+    result. Nor does the value of the settings' key variable, which an
+    endpoint may echo in an error. Without ``api_key`` the variable the settings name must be set;
+    else this raises ``ConfigError`` before anything is sent. An adapter
+    without ``api_key_env`` can't take a typed key (``ConfigError``).
+
+    The shared HTTP clients the run's loads added are closed when it ends
+    (also when the caller stops early: close the iterator, for example with
+    ``contextlib.aclosing``); clients cached before the run stay open.
+    """
+    spec = adapter_spec(plugin.adapter)
+    _, settings_model = load_adapter_classes(plugin.adapter)
+    fields = settings_model.model_fields
+    variable_field = fields.get("api_key_env")
+    user_variable = settings.get("api_key_env")
+    if user_variable is None and "api_key_env" not in settings and variable_field is not None:
+        user_variable = variable_field.get_default(call_default_factory=True)
+    key_variable: str | None = None
+    if api_key is not None:
+        if variable_field is None:
+            raise ConfigError(f"adapter {plugin.adapter} takes no API key variable (api_key_env)")
+        key_variable = _KEY_PREFIX + secrets.token_hex(8).upper()
+    elif isinstance(user_variable, str) and not os.environ.get(user_variable):
+        raise ConfigError(
+            f"the API key variable {user_variable} is not set; set it or give the key"
+        )
+    scrub = _Scrubber(
+        api_key, key_variable, user_variable if isinstance(user_variable, str) else None
+    )
+    passed: set[str] = set()
+    found: dict[str, Any] = {}  # the settings of passed findings, applied to later checks
+    spent = 0
+    stopped: str | None = None
+    if key_variable is not None and api_key is not None:
+        os.environ[key_variable] = api_key
+    try:
+        async with scoped_connections():
+            for check in checks:
+                if stopped is not None:
+                    yield CheckResult(check.name, "skipped", detail=stopped)
+                    continue
+                missing = [name for name in check.needs if name not in passed]
+                if missing:
+                    yield CheckResult(
+                        check.name, "skipped", detail=f"needs {', '.join(missing)} to pass first"
+                    )
+                    continue
+                if check.unless and all(name in passed for name in check.unless):
+                    yield CheckResult(
+                        check.name,
+                        "skipped",
+                        detail=f"not needed: {', '.join(check.unless)} passed",
+                    )
+                    continue
+                instead = [name for name in check.unless_any if name in passed]
+                if instead:
+                    yield CheckResult(
+                        check.name, "skipped", detail=f"not needed: {', '.join(instead)} passed"
+                    )
+                    continue
+                if budget_tokens is not None and spent + check.token_estimate > budget_tokens:
+                    stopped = (
+                        f"not sent: the token budget ({budget_tokens}) would be exceeded "
+                        f"({spent} spent, this check needs about {check.token_estimate})"
+                    )
+                    yield CheckResult(check.name, "skipped", detail=stopped)
+                    continue
+                entry = _candidate(
+                    plugin.adapter, {**settings, **found}, check, fields, key_variable
+                )
+                outcome = scrub.result(await _run_one(plugin, alias, spec.kind, entry, check))
+                spent += outcome.tokens
+                if outcome.status == "passed":
+                    passed.add(check.name)
+                    if outcome.finding is not None:
+                        found.update(outcome.finding.settings)
+                if outcome.stopped:
+                    stopped = "not sent: the endpoint refused the key"
+                yield outcome
+    finally:
+        if key_variable is not None:
+            os.environ.pop(key_variable, None)
