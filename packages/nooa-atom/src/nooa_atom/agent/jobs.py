@@ -642,9 +642,10 @@ class JobsApi(Skill):
 
         Reads them from the running agent shell session
         (``BashSession.snapshot_cwd_env``), which waits up to 5 s for a running
-        command and first ends a command a cancelled call left behind. Falls
-        back to the shell's tracked directory and this process's ``os.environ``
-        when bash has not started, stays busy, or the capture fails.
+        command and first ends a command a cancelled call left behind (which
+        can take several more seconds). Falls back to the shell's tracked
+        directory and this process's ``os.environ`` when bash has not started,
+        stays busy, needs a restart to recover, or the capture fails.
         """
         session = getattr(getattr(self._agent, "shell", None), "session", None)
         snapshot = getattr(session, "snapshot_cwd_env", None)

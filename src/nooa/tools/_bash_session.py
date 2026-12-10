@@ -464,7 +464,14 @@ class BashSession:
 
         Returns ``None`` without starting bash when the session is not started
         yet, and ``None`` when it stays busy for ``timeout``, or the capture
-        fails or takes longer than ``timeout``.
+        fails or takes longer than ``timeout``. It also returns ``None``, and
+        leaves the reset to the next ``run()``, when ending a cancelled call
+        needs a restart of bash (a recovery that was itself cancelled): a
+        restart loses session-only state and background work.
+
+        ``timeout`` bounds the wait for a running command and, separately, the
+        capture. Ending a cancelled call's command can add up to about 7 s
+        (SIGTERM, then SIGKILL grace), and resets the session if even that fails.
         """
         self._ensure_lock_on_current_loop()
         if not self._ready:
@@ -477,6 +484,8 @@ class BashSession:
         try:
             if not self._ready:  # closed meanwhile: do not start it
                 return None
+            if self._recovering and self._outstanding_sentinel is None:
+                return None  # the next run() resets bash (_finish_abandoned_command)
             # Uncapped: a large environment (HPC modules) is far over
             # capture.max_shell_output, and a cut base64 blob decodes to garbage.
             out, _err, code, timed_out = await self._run_unlocked(
