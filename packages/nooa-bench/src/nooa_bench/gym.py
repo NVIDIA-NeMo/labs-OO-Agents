@@ -1151,7 +1151,8 @@ def _is_tool_call(item: Any) -> bool:
     return (
         isinstance(item, dict)
         and str(item.get("type", "")).endswith("_call")
-        and bool(item.get("call_id"))
+        and isinstance(item.get("call_id"), str)
+        and bool(item["call_id"])
     )
 
 
@@ -1169,12 +1170,12 @@ def _with_reasoning(history: list[dict], earlier: list[ModelCallRecord]) -> list
     before: dict[str, list[dict]] = {}
     for record in earlier:
         pending: list[dict] = []
-        for item in (record.response or {}).get("output") or []:
+        output = (record.response or {}).get("output")
+        for item in output if isinstance(output, list) else []:
             if _is_reasoning(item):
                 pending.append(item)
             elif _is_tool_call(item):
                 fresh = [r for r in pending if _item_key(r) not in held]
-                held.update(_item_key(r) for r in fresh)
                 before.setdefault(item["call_id"], []).extend(fresh)
                 pending = []
     if not before:

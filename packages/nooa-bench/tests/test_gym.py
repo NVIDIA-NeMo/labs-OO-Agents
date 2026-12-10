@@ -1906,6 +1906,38 @@ def test_reasoning_survives_a_summary_that_shortened_the_history():
     assert output_items[:5] == [r1, _call("c1"), _result("c1"), r2, _call("c2")]
 
 
+def test_identical_reasoning_without_an_id_is_kept_for_each_call():
+    t = {"type": "reasoning", "summary": []}
+    records = [
+        _record([_TASK], [t, _call("c1")], invocation="root"),
+        _record([_TASK, _call("c1"), _result("c1")], [t, _call("c2")], invocation="root"),
+        _record(
+            [_TASK, _call("c1"), _result("c1"), _call("c2"), _result("c2")],
+            _FINAL,
+            invocation="root",
+        ),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert output_items[:6] == [t, _call("c1"), _result("c1"), t, _call("c2"), _result("c2")]
+
+
+def test_a_malformed_earlier_response_never_stops_the_record_being_built():
+    bad_call = {"type": "function_call", "call_id": ["not", "hashable"], "name": "shell"}
+    records = [
+        _record([_TASK], [_thought("rs1"), bad_call], invocation="root"),
+        ModelCallRecord(
+            invocation_id="root",
+            request={"input": [_TASK]},
+            response={"id": "r2", "output": "not a list"},
+            status_code=200,
+        ),
+        _record([_TASK], _FINAL, invocation="root"),
+    ]
+    output_items, _, terminal = _terminal(records)
+    assert output_items == _FINAL
+    assert terminal == "resp"
+
+
 def test_reasoning_with_no_tool_call_after_it_is_not_invented_into_the_history():
     records = [
         _record([_TASK], [_thought("rs1")], invocation="root"),
