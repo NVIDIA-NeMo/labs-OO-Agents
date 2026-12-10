@@ -932,6 +932,144 @@ async def test_an_interrupted_episode_propagates_the_cancellation_by_default():
         await task
 
 
+async def test_the_episode_is_checkpointed_after_every_task_tool_call():
+    """A tool can change the Resources server's cookies. The checkpoint taken when the call ends
+    holds them, so a worker killed during the next model request still leaves them behind."""
+    from nooa.unifiedllm import Tool
+
+    cookies = {"sid": "start"}
+
+    async def login() -> str:
+        cookies["sid"] = "after-login"
+        return "ok"
+
+    async def broken() -> str:
+        cookies["sid"] = "after-broken"
+        raise RuntimeError("tool failed")
+
+    bound: list[Tool] = []
+    seen: list[dict[str, str]] = []
+
+    async def turn(agent):
+        assert await bound[0].callable() == "ok"
+        with pytest.raises(RuntimeError, match="tool failed"):
+            await bound[1].callable()
+        return "done"
+
+    def failing_checkpoint(item) -> None:
+        seen.append(dict(item.resource_cookies))
+        raise OSError("disk full")  # a failed save never fails the tool call
+
+    episode = await run_gym_episode(
+        lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+        turn,
+        model_url="http://127.0.0.1:1/v1",
+        resource_cookies=cookies,
+        tools=[
+            Tool(name="login", description="Log in.", callable=login),
+            Tool(name="broken", description="Fail.", callable=broken),
+        ],
+        bind_tools=lambda agent, tools: bound.extend(tools),
+        checkpoint=failing_checkpoint,
+    )
+    assert episode.stop_reason == "completed", episode.error
+    assert seen == [{"sid": "after-login"}, {"sid": "after-broken"}]
+    assert [tool.name for tool in bound] == ["login", "broken"]
+
+
+async def test_the_episode_is_checkpointed_after_every_model_call():
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    # Read at the time of the call: the episode's records are the live lists of the run.
+    seen: list[tuple[str, int, object]] = []
+    try:
+        episode = await run_gym_episode(
+            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda agent: agent.solve("say hi"),
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            checkpoint=lambda item: seen.append(
+                (item.stop_reason, len(item.model_calls), item.return_value)
+            ),
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "completed"
+    # One checkpoint for each model call, holding the calls made so far, and never a finished episode.
+    assert seen == [("checkpoint", n, None) for n in range(1, len(episode.model_calls) + 1)]
+
+
+async def test_a_worker_killed_without_warning_leaves_the_work_so_far(tmp_path):
+    """SIGKILL cannot be handled. The result file then holds the last checkpoint, which says so."""
+    import os
+    import signal
+    import sys
+
+    log: list[dict] = []
+    release = asyncio.Event()
+    server, task, port = await _serve(_stalling_app(log, release))
+    inputs, result = tmp_path / "input.json", tmp_path / "result.json"
+    inputs.write_text(
+        json.dumps(
+            {
+                "task": "say hi",
+                "agent": "nooa_bench.gym:ShellAgent",
+                "model_url": f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+                "workdir": str(tmp_path),
+                "payload_version": 1,
+            }
+        )
+    )
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "nooa_bench.gym_worker",
+        str(inputs),
+        str(result),
+        env=dict(os.environ),
+    )
+    try:
+        await _wait_for(lambda: len(log) == 2 and result.exists(), timeout=60)
+        process.send_signal(signal.SIGKILL)
+        async with asyncio.timeout(10):
+            assert await process.wait() == -signal.SIGKILL
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        release.set()
+        server.should_exit = True
+        await task
+    episode = GymEpisode.from_json(result.read_text())
+    assert (
+        episode.stop_reason == "checkpoint"
+        and "ended before it wrote a final result" in episode.error
+    )
+    assert len(episode.model_calls) == 1 and episode.model_calls[0].request == {}  # lean: no bodies
+    assert episode.runtime["payload_version"] == "1"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+async def test_a_payload_of_another_version_is_refused(tmp_path):
+    from nooa_bench import gym_worker
+
+    # 2 is another version; True and 1.0 compare equal to 1 in Python and still do not name it.
+    for version in (2, True, 1.0, "1", None):
+        with pytest.raises(ValueError, match="payload version 1, but the payload says"):
+            await gym_worker.run_payload(
+                {
+                    "task": "x",
+                    "agent": "nooa_bench.gym:ShellAgent",
+                    "model_url": "http://127.0.0.1:1/v1",
+                    "workdir": str(tmp_path),
+                    "payload_version": version,
+                },
+                tmp_path / "result.json",
+                handle_sigterm=False,
+            )
+    assert not (tmp_path / "result.json").exists()
+
+
 async def test_worker_checkpoints_its_episode_on_sigterm(tmp_path):
     """The sandbox supervisor sends SIGTERM at the agent's time budget and waits a short grace
     period; the worker must leave result.json behind so Gym grades the sandbox state."""
@@ -978,6 +1116,139 @@ async def test_worker_checkpoints_its_episode_on_sigterm(tmp_path):
     assert episode.runtime["stop_signal"] == "SIGTERM"
     assert [r.status_code for r in episode.model_calls] == [200, None]
     assert episode.runtime["python"] == sys.executable
+
+
+async def test_a_call_that_ends_after_the_stop_does_not_replace_the_deadline_result(
+    tmp_path, monkeypatch
+):
+    """SIGTERM writes the deadline result first and then cancels the run. A task tool call that
+    the cancellation ends must not save over that result on its way out."""
+    import os
+    import signal
+
+    from nooa_bench import gym_worker
+
+    started = asyncio.Event()
+
+    async def stalled_post(self, url, json=None, headers=None):
+        started.set()
+        await asyncio.Event().wait()  # until the run is cancelled
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", stalled_post)
+    bound: list = []
+
+    class ToolUser(ShellAgent):
+        async def use_tool(self, task: str) -> str:
+            return await bound[0].callable()
+
+    imports = {"tests:ToolUser": ToolUser, "tests:bind": lambda agent, tools: bound.extend(tools)}
+    original_import = gym_worker._import
+    monkeypatch.setattr(
+        gym_worker, "_import", lambda name: imports.get(name) or original_import(name)
+    )
+    written: list[tuple[str, str | None]] = []
+    original_to_json = GymEpisode.to_json
+
+    def recording_to_json(self, **kwargs):
+        written.append((self.stop_reason, self.runtime.get("teardown")))
+        return original_to_json(self, **kwargs)
+
+    monkeypatch.setattr(GymEpisode, "to_json", recording_to_json)
+    result = tmp_path / "result.json"
+    run = asyncio.create_task(
+        gym_worker.run_payload(
+            {
+                "task": "use the tool",
+                "agent": "tests:ToolUser",
+                "turn_method": "use_tool",
+                "tool_binding": "tests:bind",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                "tools": [{"type": "function", "name": "wait", "description": "Wait."}],
+                "tool_access": {"base_url": "http://127.0.0.1:1", "headers": {}, "cookies": {}},
+            },
+            result,
+            handle_sigterm=True,
+        )
+    )
+    async with asyncio.timeout(30):
+        await started.wait()
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.gather(run, return_exceptions=True)
+    # The deadline save, then the final write as the run wound down: no save from the tool call
+    # that the cancellation ended (it would show as a `checkpoint` that the stop relabelled).
+    assert written and all(stop == "timeout_exceeded" for stop, _ in written)
+    assert not any((teardown or "").startswith("checkpoint") for _, teardown in written)
+    assert GymEpisode.from_json(result.read_text()).stop_reason == "timeout_exceeded"
+
+
+async def test_an_old_checkpoint_is_not_kept_when_the_stop_could_not_save(tmp_path, monkeypatch):
+    """A stop keeps the result it wrote itself. When neither the deadline save nor the final write
+    succeeds, the worker ends with no result: an earlier checkpoint is not the stop's result."""
+    import os
+    import signal
+    from pathlib import Path
+
+    from nooa_bench import gym_worker
+
+    stalled = asyncio.Event()
+    posts: list[str] = []
+
+    async def post(self, url, json=None, headers=None):
+        posts.append(url)
+        if len(posts) == 1:
+            return httpx.Response(200, json={"ok": True}, request=httpx.Request("POST", url))
+        stalled.set()
+        await asyncio.Event().wait()  # until the run is cancelled
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    bound: list = []
+
+    class ToolUser(ShellAgent):
+        async def use_tool(self, task: str) -> str:
+            await bound[0].callable()  # ends, and leaves a checkpoint
+            return await bound[0].callable()  # stalls until the stop
+
+    imports = {"tests:ToolUser": ToolUser, "tests:bind": lambda agent, tools: bound.extend(tools)}
+    original_import = gym_worker._import
+    monkeypatch.setattr(
+        gym_worker, "_import", lambda name: imports.get(name) or original_import(name)
+    )
+    result = tmp_path / "result.json"
+    original_replace = Path.replace
+    saves: list[str] = []
+
+    def replace_once(self, target):
+        if saves:
+            raise OSError("disk full")
+        saves.append("checkpoint")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", replace_once)
+    run = asyncio.create_task(
+        gym_worker.run_payload(
+            {
+                "task": "use the tool",
+                "agent": "tests:ToolUser",
+                "turn_method": "use_tool",
+                "tool_binding": "tests:bind",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                "tools": [{"type": "function", "name": "wait", "description": "Wait."}],
+                "tool_access": {"base_url": "http://127.0.0.1:1", "headers": {}, "cookies": {}},
+            },
+            result,
+            handle_sigterm=True,
+        )
+    )
+    async with asyncio.timeout(30):
+        await stalled.wait()
+        assert GymEpisode.from_json(result.read_text()).stop_reason == "checkpoint"
+        os.kill(os.getpid(), signal.SIGTERM)
+        [outcome] = await asyncio.gather(run, return_exceptions=True)
+    assert isinstance(outcome, OSError)
+    assert not result.exists()
+    assert not list(tmp_path.glob(".*.tmp"))
 
 
 async def test_an_interrupt_that_declines_lets_the_cancellation_propagate():
