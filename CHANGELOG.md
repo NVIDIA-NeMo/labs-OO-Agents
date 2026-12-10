@@ -15,19 +15,27 @@ to follow semantic versioning.
   tool's owner, which runs on a daemon thread of its own (`mcp-<server>`) and
   takes every call and close from one inbox, in order, from any event loop or
   thread; shallow copies of a tool share it. `await nooa.mcp.close_tool(tool)`
-  or `nooa.mcp.release_tool(tool)` closes it, and `await
-  nooa.mcp.forget_tool(tool)` retires it and waits until nothing of it runs; `reuse_session = False` on a client
-  (the SSE clients) keeps a session per call. A call is never sent twice: one
-  whose session fails under it fails with a `ConnectionError` cause saying it
-  may have run; only a call that provably was not sent (its session failed
-  while it opened, `nooa.mcp.SessionOpenFailed`, or its own request never left)
-  goes to a new session. An HTTP error to one request fails that call alone with
-  its status. In nooa-atom, forgetting a sign-in disconnects that URL in every
+  (also `forget_tool`) closes it for good and waits until nothing of it runs;
+  `nooa.mcp.release_tool(tool)` does it without waiting (its `retire=` flag is
+  gone: every close retires); `reuse_session = False` on a client (the SSE
+  clients) keeps a session per call. Fire and forget: a call is sent once its
+  session is open and never sent again. A failed opening sends nothing
+  (`nooa.mcp.tool.MCPCallNotSent`; a 401 while opening refreshes the token once
+  for all waiting calls); a 401 or another refusal on a sent call is the
+  server's refusal; any other failure after sending is
+  `MCPCallOutcomeUnknown` ("... its outcome is unknown, so it was not
+  repeated. Check whether it took effect before calling it again."), and the
+  next call opens a new session if that one broke. The one exception: an HTTP
+  404 under a stateful session for a tool the server marked read-only
+  (`readOnlyHint`) is resent once on a new session. An HTTP error to one
+  request fails that call alone with its status. In nooa-atom, forgetting a sign-in disconnects that URL in every
   view of the agent tree. Known limits: one call's timeout ends its session, and
   the server's state with it (a stdio process); the OAuth provider's lock
   serializes JSON replies; an HTTP error to the
-  event stream's GET is logged and the server's own messages are lost; some
-  unsent calls say "may have run".
+  event stream's GET is logged and the server's own messages are lost; a call
+  sent on a session that had died unnoticed (a killed stdio server) fails with
+  its outcome unknown, though it never reached the server; a 401 that ends a
+  session gives every call on it the refusal.
 - Snapshot restore's skipped-state report now includes non-restorable static
   context blocks under `context:<key>`, alongside skipped attributes under their
   names. Both still warn and allow the remaining state to restore.
