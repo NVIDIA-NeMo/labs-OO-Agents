@@ -578,8 +578,28 @@ async def test_a_session_that_closes_while_answering_keeps_no_new_question():
     assert session._command_confirms == {}
 
 
-async def test_an_address_the_listener_took_is_still_taken_when_pasted(servers, oauth_server):
+async def test_an_address_the_listener_took_is_still_taken_when_pasted(
+    servers, oauth_server, monkeypatch
+):
     """While its code is exchanged, and after, the address never reaches the model."""
+    from nooa.mcp import MCPManager
+
+    # The connection cannot finish before the paste reaches complete_sign_in: the
+    # paste then finds the sign-in still waiting, so it is the paste that reports it.
+    pasted = asyncio.Event()
+    original_connect = MCPManager.create_url_server
+    original_complete = servers.complete_sign_in
+
+    async def held(*args, **kwargs):
+        await pasted.wait()
+        return await original_connect(*args, **kwargs)
+
+    async def complete(name, address):
+        pasted.set()
+        return await original_complete(name, address)
+
+    monkeypatch.setattr(MCPManager, "create_url_server", held)
+    monkeypatch.setattr(servers, "complete_sign_in", complete)
     _url_mode(servers)
     servers.register("remote", url=oauth_server.url)
     approve(servers, "remote")
@@ -593,6 +613,7 @@ async def test_an_address_the_listener_took_is_still_taken_when_pasted(servers, 
         # The pasted prompt showed the outcome: the URL handler does not show it again.
         assert servers.finished_by_paste("remote")
         assert "is connected" in await servers.wait_sign_in("remote")
+        # Pasted again after the connection finished: taken, not marked as finished by it.
         assert servers.pasted_sign_in_name(location) == "remote"
         assert "is connected" in await servers.pasted_sign_in(location)
     finally:

@@ -50,10 +50,13 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   withdrawn with `$/cancel_request` and the outcome is posted; a late answer
   is ignored. Which dialog: T3 Code gets the form whenever it advertises
   `elicitation.form`, also with `elicitation.url`. Another non-Pool client
-  advertising both gets the URL elicitation when a loopback listener
-  catches the return, else (the address must be pasted) the form. A
-  form-only client gets the form; a URL-only client, and Pool, get the URL
-  elicitation; a client with neither gets the pasted sign-in text.
+  advertising both gets the URL elicitation when a loopback listener is
+  open for the sign-in (if the browser's return does not reach it, the
+  address can still be pasted as a prompt), else (no listener: the address
+  must be pasted) the form. A form-only client gets the form; a URL-only
+  client, and Pool when it advertises `elicitation.url`, get the URL
+  elicitation; a client with neither, and Pool without `elicitation.url`,
+  get the pasted sign-in text.
 
 - `nooa-atom`: MCP sign-in through ACP URL elicitation. When the client
   advertises `elicitation.url`, an MCP server's OAuth sign-in in a root
@@ -64,9 +67,12 @@ based on [Keep a Changelog](https://keepachangelog.com/).
   (`mcp_auth.LoopbackCallback`), NOOA sends `elicitation/complete` and
   reports the outcome; declining cancels the sign-in. Servers with
   `oauth_client_id` or `oauth_redirect_uri`, clients without the capability
-  and a listener that cannot bind keep the pasted sign-in and its text. Over
-  SSH or in a sandbox no listener is opened: the person copies the address
-  the browser ended on and pastes it (in the form or as a prompt). New
+  and a listener that cannot bind keep the pasted sign-in and its text. In a
+  detected remote session (`nooa.mcp.oauth.remote_session()`: one of
+  `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY` is set, or `SANDBOX_VM_ID` is set
+  with `SBX_NO_DISPLAY` 1/true/yes/on) no listener is opened: the person
+  copies the address the browser ended on and pastes it (in the form or as
+  a prompt). Other sandboxes open the listener as usual. New
   `MCPServers.set_url_sign_in`, `wait_sign_in`, `cancel_sign_in`,
   `MCPSignInRequired.via_url` and `Session.mcp_servers()`.
 - `nooa-atom`: a pasted MCP sign-in address finishes the sign-in. A prompt
