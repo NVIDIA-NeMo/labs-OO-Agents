@@ -62,6 +62,11 @@ to follow semantic versioning.
   - HTTP: a server stuck for good loses its session after about the call
     timeout + 60 s (the read timeout), and the next call opens a new one.
     stdio: each later call waits its full timeout; the session is kept.
+  - SSE: the SDK sends a session's POSTs one at a time. A legacy server that
+    holds one POST's HTTP answer makes later calls on that session wait until
+    it answers (they then succeed) or about 300 s pass (the SDK's SSE read
+    timeout: they then fail with their outcome unknown, and the next call opens
+    a new session), whichever comes first.
   - The OAuth provider's lock serializes JSON replies.
   - When the event stream's GET fails, the server's own messages are lost.
   - A call sent on a session that had died unnoticed (a killed stdio server)
