@@ -41,6 +41,7 @@ from nooa_atom.session.items import (
     TranscriptEntry,
     Usage,
 )
+from nooa_atom.session.media_items import media_marker
 
 logger = logging.getLogger(__name__)
 
@@ -141,13 +142,16 @@ def _connect_read_only(path: Path) -> sqlite3.Connection:
     return connection
 
 
-def _item_text(item_json: str) -> str:
-    """Text of an admitted item: the string itself, else its JSON."""
+def _item_text(item_json: str, item_type: str = "") -> str:
+    """Text of an admitted item: the string itself, a short line for a medium, else its JSON."""
     try:
         value = json.loads(item_json)
     except (TypeError, json.JSONDecodeError):
         return item_json
-    return value if isinstance(value, str) else item_json
+    if isinstance(value, str):
+        return value
+    # A picture reads as its kind and type, not as its data.
+    return media_marker(value, item_type) or item_json
 
 
 def _optional_str(value: object) -> str | None:
@@ -388,7 +392,7 @@ def _recovery_note(
     if pending:
         lines.append("These queued items had not been read and were not carried over:")
         lines += [
-            f"- [{raw.get('channel', '')}] {_preview(_item_text(str(raw.get('item_json', ''))))}"
+            f"- [{raw.get('channel', '')}] {_preview(_item_text(str(raw.get('item_json', '')), str(raw.get('item_type', ''))))}"
             for raw in pending.values()
         ]
     if children:
@@ -769,7 +773,9 @@ class SessionStore:
                 entries.append(
                     TranscriptEntry(
                         role="user",
-                        content=_item_text(str(raw.get("item_json", ""))),
+                        content=_item_text(
+                            str(raw.get("item_json", "")), str(raw.get("item_type", ""))
+                        ),
                         item_id=item_id,
                         timestamp=timestamp,
                     )

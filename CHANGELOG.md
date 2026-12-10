@@ -36,6 +36,44 @@ to follow semantic versioning.
   sent on a session that had died unnoticed (a killed stdio server) fails with
   its outcome unknown, though it never reached the server; a 401 that ends a
   session gives every call on it the refusal.
+- Gym: the NOOA side of a thin NeMo Gym integration. `python -m
+  nooa_bench.gym_worker in.json out.json` runs one Gym episode with any NOOA
+  agent inside the task sandbox and writes the episode summary; a Gym agent
+  server only starts it and reads the result.
+  - Agents: `nooa_bench.gym:ShellAgent` (one shell tool and a tool-call loop),
+    `nooa_bench.gym:BenchAgentHarness` (BenchAgent; the result's `value` is the
+    exact output a task asked for) and `nooa_atom.gym:AtomHarness` (Atom under
+    its benchmark policy).
+  - Breaking: the environment's tools are named neutrally. The skill that
+    `nooa_bench.gym.bind_gym_tools` puts on an agent is now `agent.task_tools`
+    (class `TaskTools`), not `agent.gym` (class `GymTools`). A prompt or agent
+    code that calls `self.gym.<tool>` must call `self.task_tools.<tool>`; pass
+    `attr="gym"` to keep the old attribute.
+  - The environment's tools reach the agent as a skill (`self.task_tools`) and,
+    for a tool-calling loop, as function tools. `AtomHarness` takes
+    `task_tools_presentation` (`prefix`, `index`, `skill` or `deferred`) to
+    choose how the model learns about them.
+  - MCP servers that Gym grants a rollout (payload `mcp_servers`) are connected
+    by name: `agent.<server>`, and `mcp__<server>__<tool>` for a tool-calling
+    loop. A server name that is not a usable attribute name, or that collides,
+    is refused.
+  - The policy's request settings (payload `sampling`: `temperature`, `top_p`,
+    `max_output_tokens`, `reasoning`) are sent on every model call, summary
+    calls included; an unknown field is refused. Summary (compaction) calls do
+    not spend `max_policy_calls`.
+  - A task's images (payload `task_media`) are passed to the agent's entry
+    point as `attachments` and shown to the model with the task: Atom takes
+    them as one session message with the task text, BenchAgent as its
+    `supplied_context` argument, `ShellAgent` in its first message. An agent
+    whose entry point has no `attachments` parameter is refused for a task
+    with images.
+  - Atom's skill search (`self.skills.search`) also matches a skill's
+    description.
+  - A worker stopped at its time budget writes the episode it has so far with
+    stop reason `timeout_exceeded`, so Gym can grade the sandbox state.
+- `nooa-acp`: a Python card's `Out[n]` value is bounded as a whole, as in
+  `nooa-atom`, so a large list or dict no longer produces a multi-megabyte
+  tool-call update (#685).
 - Snapshot restore's skipped-state report now includes non-restorable static
   context blocks under `context:<key>`, alongside skipped attributes under their
   names. Both still warn and allow the remaining state to restore.
@@ -50,6 +88,27 @@ to follow semantic versioning.
   refusal text as its content and is not parsed against `output_model`, so
   `PredictStrategy` raises `ProviderRefusalError` at once instead of retrying
   the refusal as a validation error.
+- Atom: a picture can be sent to a session with a message. A `nooa.media`
+  object (`Image`, and the other media types) is now a session item: it can be
+  admitted on any channel, is recorded with its type and data, and is loaded
+  back as the same class.
+  - `await session.prompt(text, media=[image])` admits the message on
+    `user_messages` as one item, the tuple `(text, image)`: one record, one
+    receipt and one withdrawal for the whole message. A picture sent without
+    text is the `Image` itself. `session.send_message(...)` does the same and
+    returns the receipt.
+  - The first cell of an Atom agent's turn shows the pictures next to the
+    text. Atom's turn methods use their own input inspection
+    (`nooa_atom.agent.prefill.NotificationPrefill`), which looks only at
+    `notification["user_messages"]`. A turn without pictures gets the same
+    first cell as before, and core NOOA is not changed. A session that hosts
+    another agent class gets the tuple and shows its pictures itself.
+  - Over ACP, nooa-atom advertises `promptCapabilities.image` and sends a
+    prompt's text and image blocks as one such tuple. A prompt may be a
+    picture alone. A steer stays text only.
+  - Previews, transcripts and updates show a medium as `[image image/png]`
+    after the message's text, never its data. A medium over 20 MB is refused before anything is admitted.
+  - A model that takes no images gets NOOA's note in place of the picture.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default
@@ -156,6 +215,23 @@ to follow semantic versioning.
   `adopt_host_trust`; nothing is written to the user's settings. A grant whose
   name the workspace already configures is refused, and granted servers never
   fall back to a cached OAuth token on a 401.
+- A shell call (`ShellTools.run`, `BashSession.run`/`run_stream`) cancelled
+  while its command runs, for example by a cell timeout, no longer breaks the
+  shell. Before, every later command returned empty output, and the first one
+  waited behind the abandoned command until its own timeout. Now the next call
+  stops that command as a timeout does, unless it has finished, drops its
+  output, and runs in the same bash: the directory, variables, functions and
+  earlier background jobs are kept, also with `keep_background_on_close`.
+  While such a command is pending, `BashSession.snapshot_cwd_env()` returns
+  `None` at once.
+- A background job that writes output without pause no longer stalls every
+  later `BashSession` command: the read of a command's remaining output stops
+  after 0.5 s per stream.
+- A `BashSession` call cancelled while it reads a finished command's last
+  output still records the background jobs that command started, so a later
+  command's timeout no longer kills them.
+- `BashSession`'s `[BASH_DEATH]` log and its shell-death telemetry give the
+  last command's length instead of its text, which may carry credentials.
 - nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
   `render_output`'s line (`[... N bytes omitted; full output not kept] Read
   the file for the rest.`) instead of `[... truncated ...]`; the line is not
