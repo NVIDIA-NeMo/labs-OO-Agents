@@ -208,6 +208,31 @@ def test_a_job_registered_before_the_loop_runs_starts_with_the_turn_loop():
     assert skill.handle.state == "done"
 
 
+def test_a_source_name_does_not_take_over_a_job_waiting_for_the_loop():
+    class Watching(CISkill):
+        def attach(self, agent):
+            super().attach(agent)
+            self.handle = self.watch(7, ["failed"])
+
+    skill = Watching()
+    agent = Host(("tools.ci", skill))  # no running loop: the job waits to start
+    with pytest.raises(ValueError, match="already feeds"):
+        skill.register_producer("gitlab_ci", "mr-7")
+    assert skill.handle.state == "running"
+    assert skill.handle._pending is not None  # the job still starts later
+
+    async def run():
+        agent.turns.start()
+        try:
+            await _until(lambda: agent.seen)
+        finally:
+            await agent.turns.stop()
+            await agent.aclose()
+
+    asyncio.run(run())
+    assert agent.seen == [{"gitlab_ci": ["mr-7: failed"]}]
+
+
 def test_a_job_removed_before_the_loop_runs_is_closed_without_a_warning():
     class Watching(CISkill):
         def attach(self, agent):

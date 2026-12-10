@@ -435,8 +435,11 @@ class Skill:
         running = {h.label: h for h in qm.running_handles() if h.name == channel}
         key = label or channel
         if key in running:
-            if isinstance(producer, str) and running[key]._task is None:
-                return running[key]
+            existing = running[key]
+            # Only a source handle (no task, nothing waiting to start) is reused;
+            # a job deferred until the loop runs also has no task yet.
+            if isinstance(producer, str) and existing._task is None and existing._pending is None:
+                return existing
             _close_producer(producer)
             raise ValueError(f"a producer labelled {key!r} already feeds channel {channel!r}")
         if isinstance(producer, str):
