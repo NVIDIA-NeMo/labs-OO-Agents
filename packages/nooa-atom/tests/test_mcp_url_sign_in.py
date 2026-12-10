@@ -311,12 +311,17 @@ def _state_of(url: str) -> str:
     return parse_qs(urlsplit(url).query)["state"][0]
 
 
-async def test_the_signin_exposes_its_link_state_while_waiting():
+async def test_the_signin_exposes_its_link_state_until_it_is_stopped():
     signin = PastedSignIn()
     assert signin.state is None
     await signin.redirect("https://auth.example/authorize?state=abc&client_id=x")
     assert signin.state == "abc"
+    assert not signin.answered
     signin.complete("http://localhost/callback?code=c&state=abc")
+    # Still recognised once taken (a paste of it must not reach the model) ...
+    assert signin.answered and signin.state == "abc"
+    # ... but not once the sign-in was stopped.
+    signin.cancel()
     assert signin.state is None
 
 
@@ -356,8 +361,10 @@ async def test_a_pasted_address_finishes_the_matching_sign_in(servers, oauth_ser
         message = await servers.pasted_sign_in(f"  {address}\n")
         assert message.startswith("Signed in; MCP server 'remote' is connected (tools: echo")
         assert servers.finished_by_paste("remote") and not servers.finished_by_paste("remote")
-        # Nothing waits any more: the same address is an ordinary message now.
-        assert await servers.pasted_sign_in(address) is None
+        # Finished: the same address is still taken, never an ordinary message.
+        again = await servers.pasted_sign_in(address)
+        assert again.startswith("Signed in; MCP server 'remote' is connected")
+        assert not servers.finished_by_paste("remote")
     finally:
         await servers.aclose()
 
@@ -509,3 +516,56 @@ async def test_a_closing_session_drops_and_refuses_its_questions():
     with pytest.raises(SessionClosedError):
         await session.answer_command("q1", True)
     assert ran == []
+
+
+async def test_an_address_the_listener_took_is_still_taken_when_pasted(servers, oauth_server):
+    """While its code is exchanged, and after, the address never reaches the model."""
+    _url_mode(servers)
+    servers.register("remote", url=oauth_server.url)
+    approve(servers, "remote")
+    with pytest.raises(MCPSignInRequired):
+        await servers.connect(["remote"])
+    try:
+        location = await asyncio.to_thread(oauth_server.consent, servers.sign_in_url("remote"))
+        await _get(location)  # the listener takes it; the exchange may still run
+        assert servers.pasted_sign_in_name(location) == "remote"
+        assert "is connected" in await servers.pasted_sign_in(location)
+        assert "is connected" in await servers.wait_sign_in("remote")
+        assert servers.pasted_sign_in_name(location) == "remote"
+        assert "is connected" in await servers.pasted_sign_in(location)
+    finally:
+        await servers.aclose()
+
+
+async def test_a_refused_paste_does_not_hide_the_later_outcome(servers, oauth_server):
+    servers.register("remote", url=oauth_server.url)
+    approve(servers, "remote")
+    with pytest.raises(MCPSignInRequired):
+        await servers.connect(["remote"])
+    try:
+        address = await asyncio.to_thread(oauth_server.consent, servers.sign_in_url("remote"))
+        refused = f"{address}&error=access_denied"
+        assert "did not connect" in await servers.pasted_sign_in(refused)
+        assert not servers.finished_by_paste("remote")
+        assert "is connected" in await servers.pasted_sign_in(address)
+    finally:
+        await servers.aclose()
+
+
+async def test_a_new_registration_drops_the_old_clients_tokens(tmp_path):
+    from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+
+    storage = FileTokenStorage("https://mcp.example/mcp", tmp_path / "tokens.json")
+
+    def client(client_id):
+        return OAuthClientInformationFull(
+            client_id=client_id, redirect_uris=["http://localhost/callback"]
+        )
+
+    await storage.set_client_info(client("a"))
+    await storage.set_tokens(OAuthToken(access_token="t", refresh_token="r"))
+    await storage.set_client_info(client("a"))  # the same registration keeps them
+    assert (await storage.get_tokens()).refresh_token == "r"
+    await storage.set_client_info(client("b"))
+    assert await storage.get_tokens() is None
+    assert (await storage.get_client_info()).client_id == "b"

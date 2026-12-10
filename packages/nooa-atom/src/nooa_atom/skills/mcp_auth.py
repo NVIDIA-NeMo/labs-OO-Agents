@@ -330,6 +330,10 @@ class FileTokenStorage:
                 # An older SDK model must not erase the native issuer when
                 # round-tripping the very same registration.
                 fields["client_info"]["issuer"] = previous_issuer
+            if isinstance(previous, dict) and previous.get("client_id") != client_info.client_id:
+                # A new registration (use_redirect_uri dropped the old one):
+                # the old client's tokens must not be refreshed with its id.
+                fields.update(tokens=None, expires_at=None)
             if isinstance(tokens, dict) and tokens.get("refresh_token") and not entry.get("issuer"):
                 # SDK step-up may persist a registration before new tokens.
                 # Derive this binding from the same locked snapshot we update.
@@ -426,10 +430,20 @@ class PastedSignIn:
 
     @property
     def state(self) -> str | None:
-        """The ``state`` of the waiting sign-in's link (its redirect carries it back), or ``None``."""
-        if self.url is None or self._pasted.done():
+        """The ``state`` of the last sign-in's link (its redirect carries it back), or ``None``.
+
+        Kept once the address came back (``answered``) and after the sign-in
+        succeeded, so a later paste of that address is still recognised;
+        ``None`` once it was cancelled or timed out.
+        """
+        if self.url is None:
             return None
         return parse_qs(urlsplit(self.url).query).get("state", [None])[0]
+
+    @property
+    def answered(self) -> bool:
+        """Whether the current flow got its address (or ended): ``complete`` would refuse it."""
+        return self._pasted.done()
 
     async def redirect(self, url: str) -> None:
         # One handler pair serves every sign-in of the client's lifetime (a

@@ -7,6 +7,18 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `nooa-atom`: MCP sign-in review fixes. The `set_url_sign_in` handler gets a
+  third argument, `paste` (no live loopback listener: the form says to paste
+  the address). A URL sign-in dialog is withdrawn (`$/cancel_request`, then
+  `elicitation/complete`) when its sign-in ends first, so the prompt no
+  longer waits for the client and a late dismissal stops nothing. A pasted
+  address of a sign-in the listener already took, or one that connected, is
+  still taken, never admitted. A new client registration drops the old
+  client's stored tokens. A closing session refuses pasted sign-ins and
+  answers to its questions; `CommandResult.failed` says a confirmed action
+  failed (its ACP card closes as failed). A pasted sign-in address sent with
+  attachments says they were not sent on.
+
 - `nooa-atom`: MCP sign-in as one form dialog. When the client advertises
   `elicitation.form` (and is not Pool), an MCP server's sign-in in a root
   session is one `elicitation/create` with `mode: "form"`: the message has

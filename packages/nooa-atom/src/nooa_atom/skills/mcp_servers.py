@@ -974,7 +974,10 @@ class MCPServers:
                 f"No sign-in is waiting for MCP server {name!r}; connect it first "
                 f"(/mcp approve {name})."
             )
-        pending.signin.complete(pasted)
+        if not pending.signin.answered:  # else the listener took it: wait for its outcome
+            pending.signin.complete(pasted)
+            # Only an accepted address: a refused one must not hide a later outcome.
+            self._pasted_names.add(name)
         try:
             await asyncio.wait_for(asyncio.shield(pending.task), _FINISH_SIGN_IN_SECONDS)
         except Exception:
@@ -988,10 +991,11 @@ class MCPServers:
         raise RuntimeError(self._errors.get(name) or f"MCP server {name!r} did not connect")
 
     def pasted_sign_in_name(self, text: str) -> str | None:
-        """The server whose waiting sign-in ``text`` (a bare redirect address) belongs to.
+        """The server whose sign-in ``text`` (a bare redirect address) belongs to.
 
         ``text`` must be only a URL with a ``code`` and a ``state`` equal to
-        a waiting sign-in's link ``state``; anything else gives ``None``.
+        the link ``state`` of a waiting sign-in, one whose address the
+        listener already took, or one that connected; anything else gives ``None``.
         """
         callback = pasted_callback(text)
         if callback is None:
@@ -999,6 +1003,10 @@ class MCPServers:
         _code, state = callback
         for name, pending in self._signins.items():
             if same_state(pending.signin.state, state):
+                return name
+        # A finished sign-in's address (its code already used) is still a credential.
+        for client, (name, _url) in self._oauth_clients.items():
+            if same_state(client._signin.state, state):
                 return name
         return None
 
@@ -1012,8 +1020,9 @@ class MCPServers:
         name = self.pasted_sign_in_name(text)
         if name is None:
             return None
-        self._pasted_names.add(name)
         try:
+            if name not in self._signins:  # it finished already
+                return self._sign_in_outcome(name)
             return await self.complete_sign_in(name, text.strip())
         except (ValueError, RuntimeError) as exc:
             return f"MCP server {name!r} did not connect after the sign-in: {exc}"
