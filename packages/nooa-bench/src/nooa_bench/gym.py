@@ -244,6 +244,8 @@ class _RecordingClient(ResponsesClient):
         self._slot_of: dict[int, _PolicySlot] = {}
         self._episode_policy_guard: Any = None
         self._required_episode_policy: Any = None
+        # Called after every completed model call, so the episode runner can checkpoint.
+        self._after_call: Callable[[], None] | None = None
         self._http.httpx_async.event_hooks = {
             "request": [self._on_request],
             "response": [self._on_response],
@@ -338,6 +340,11 @@ class _RecordingClient(ResponsesClient):
             record.response = response.json()
         except ValueError:
             record.response = {"_raw": response.text}
+        if self._after_call is not None:
+            try:
+                self._after_call()
+            except Exception:  # a checkpoint that cannot be written must not fail the model call
+                logger.warning("The episode checkpoint could not be written", exc_info=True)
 
     async def acall(
         self, messages: Any, tools: Any = None, output_model: Any = None, **kwargs: Any
@@ -1212,6 +1219,7 @@ async def run_gym_episode(
     bind_tools: ToolBinder = bind_gym_tools,
     interrupt: Callable[[], str | None] | None = None,
     snapshot: Callable[[Callable[[str], GymEpisode]], None] | None = None,
+    checkpoint: Callable[[GymEpisode], None] | None = None,
     policy_required: bool = False,
     policy_path: str | Path | None = None,
 ) -> GymEpisode:
@@ -1235,6 +1243,10 @@ async def run_gym_episode(
     far under a given stop reason. A caller that must checkpoint on a deadline (the worker,
     inside the supervisor's TERM grace) renders and writes it synchronously, before the
     cancelled agent's own cleanup gets to run.
+    ``checkpoint`` is called after every completed model call with the episode so far, under
+    the stop reason ``checkpoint``. A caller that writes it down (the worker) leaves the work
+    so far behind even if the process is killed without warning. Such an episode is not a
+    finished one: whoever reads it decides what the end of the process means.
     """
     model_calls: list[ModelCallRecord] = []
     tool_calls: list[ToolCallRecord] = []
@@ -1342,6 +1354,10 @@ async def run_gym_episode(
 
     if snapshot is not None:
         snapshot(lambda stop: render(stop, error=interrupted))
+    if checkpoint is not None:
+        client._after_call = lambda: checkpoint(
+            render("checkpoint", error="the worker ended before it wrote a final result")
+        )
     try:
         agent = agent_factory(client)
         try:

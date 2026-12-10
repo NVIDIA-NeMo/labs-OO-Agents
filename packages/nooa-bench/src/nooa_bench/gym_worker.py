@@ -29,6 +29,10 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   additionally ships the same spans live to a collector (NOOA's native OTLP tracing).
 * ``omit_requests``: write the result without each model call's request body. Requests repeat
   the conversation, so a result that keeps them grows with the square of the rollout's length.
+* ``payload_version``: the version of this format the caller writes. A payload that names a
+  version this worker does not read is refused, so a Gym agent and a NOOA that do not match
+  fail at once and say why. A payload without it is read as the current version. The result's
+  ``runtime`` names the version the worker wrote.
 * ``model_url``, ``model_name``, ``max_policy_calls``, ``headers``, ``cookies``,
   ``context_window``, ``replay_reasoning``, ``media_inputs``, ``sampling``: the model seam.
   ``sampling`` holds the request fields sent on every policy call (``temperature``, ``top_p``,
@@ -39,8 +43,20 @@ SIGTERM and waits a short grace period before SIGKILL. The worker uses that wind
 to stop the agent and write the episode it has so far with stop reason
 ``timeout_exceeded``, so Gym grades the sandbox state instead of failing the rollout.
 The checkpoint is written the moment the run is interrupted, before any cleanup, and
-only SIGTERM earns it: SIGINT, an internal cancellation or a crash leave no result and
-stay failures. Gym cross-checks the stop reason against the supervisor's receipt.
+only SIGTERM earns it: SIGINT or an internal cancellation leave no ``timeout_exceeded``
+result and stay failures. Gym cross-checks the stop reason against the supervisor's receipt.
+
+The worker also writes the episode so far after every model call, without the request
+bodies, under the stop reason ``checkpoint``. A worker that is killed without warning
+(SIGKILL after the grace period, or the kernel ending it for memory) therefore still leaves
+the work so far behind. A ``checkpoint`` result is not a finished episode: Gym reads how
+the process ended from its supervisor and decides what the result means. The final write
+replaces it, and a worker that ends by its own code without a final result removes it, so
+SIGINT, an internal cancellation or a crash still leave no result.
+
+A harness under a benchmark policy (Atom) has no verdict until its turn ends, so its
+``checkpoint`` result, and a stop that lands before its turn starts, are reported as an
+error: an incomplete receipt is never read as a pass.
 """
 
 from __future__ import annotations
@@ -272,6 +288,11 @@ def _enable_artifacts(payload: dict[str, Any]) -> dict[str, str]:
     return enabled
 
 
+# The version of the payload and of the result this worker reads and writes. It goes up when a
+# key changes its meaning or a required key is added, never for a new optional key.
+PAYLOAD_VERSION = 1
+
+
 async def run_payload(
     payload: dict[str, Any],
     output_path: Path,
@@ -303,6 +324,12 @@ async def run_payload(
     ``allow_local_shell=True`` to say that this process is itself the place the task may act
     in (for example a server that runs inside the task sandbox, or a test).
     """
+    version = payload.get("payload_version")
+    if version is not None and version != PAYLOAD_VERSION:
+        raise ValueError(
+            f"this worker reads payload version {PAYLOAD_VERSION}, but the payload says {version!r}: "
+            "the NOOA in the sandbox and the Gym agent that wrote the payload do not match"
+        )
     trace_env = ",".join(sorted(name for name in os.environ if name.startswith(("OTLP_", "OTEL_"))))
     agent_cls = _import(payload["agent"])
     turn_method = payload.get("turn_method") or "solve"
@@ -415,6 +442,7 @@ async def run_payload(
             version=sys.version.split()[0],
             hostname=socket.gethostname(),
             trace_env=trace_env,
+            payload_version=str(PAYLOAD_VERSION),
             **artifacts,
             **({"stop_signal": stop["signal"]} if stop["signal"] else {}),
         )
@@ -482,6 +510,13 @@ async def run_payload(
     def build(llm: Any) -> Any:
         return agent_cls(llm=llm, **kwargs)
 
+    checkpointed = False
+
+    def checkpoint(episode) -> None:
+        nonlocal checkpointed
+        write(episode, lean=True)
+        checkpointed = True
+
     loop = asyncio.get_running_loop()
     if handle_sigterm:
         loop.add_signal_handler(signal.SIGTERM, on_sigterm)
@@ -505,13 +540,29 @@ async def run_payload(
             bind_tools=bind_tools,
             interrupt=lambda: "timeout_exceeded" if stop["signal"] else None,
             snapshot=render.append,
+            # After every model call, without the request bodies: a worker that is killed
+            # without warning still leaves the work so far in the result file.
+            checkpoint=checkpoint,
             policy_required=policy_required,
             policy_path=policy_path,
         )
+    except BaseException:
+        # The run ends here without a final result (SIGINT, an internal cancellation, a failure
+        # of this function). That stays "no result", as before there were checkpoints: only a
+        # process that could not run this code leaves one behind. A stop by SIGTERM keeps its
+        # `timeout_exceeded` checkpoint.
+        if checkpointed and not stop["signal"]:
+            output_path.unlink(missing_ok=True)
+        raise
     finally:
         if handle_sigterm:
             loop.remove_signal_handler(signal.SIGTERM)
-    write(episode)
+    try:
+        write(episode)
+    except BaseException:
+        if checkpointed and not stop["signal"]:
+            output_path.unlink(missing_ok=True)
+        raise
     return episode
 
 

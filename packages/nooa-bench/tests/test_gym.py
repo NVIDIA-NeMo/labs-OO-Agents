@@ -932,6 +932,97 @@ async def test_an_interrupted_episode_propagates_the_cancellation_by_default():
         await task
 
 
+async def test_the_episode_is_checkpointed_after_every_model_call():
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    # Read at the time of the call: the episode's records are the live lists of the run.
+    seen: list[tuple[str, int, object]] = []
+    try:
+        episode = await run_gym_episode(
+            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda agent: agent.solve("say hi"),
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            checkpoint=lambda item: seen.append(
+                (item.stop_reason, len(item.model_calls), item.return_value)
+            ),
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "completed"
+    # One checkpoint for each model call, holding the calls made so far, and never a finished episode.
+    assert seen == [("checkpoint", n, None) for n in range(1, len(episode.model_calls) + 1)]
+
+
+async def test_a_worker_killed_without_warning_leaves_the_work_so_far(tmp_path):
+    """SIGKILL cannot be handled. The result file then holds the last checkpoint, which says so."""
+    import os
+    import signal
+    import sys
+
+    log: list[dict] = []
+    release = asyncio.Event()
+    server, task, port = await _serve(_stalling_app(log, release))
+    inputs, result = tmp_path / "input.json", tmp_path / "result.json"
+    inputs.write_text(
+        json.dumps(
+            {
+                "task": "say hi",
+                "agent": "nooa_bench.gym:ShellAgent",
+                "model_url": f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+                "workdir": str(tmp_path),
+                "payload_version": 1,
+            }
+        )
+    )
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "nooa_bench.gym_worker",
+        str(inputs),
+        str(result),
+        env=dict(os.environ),
+    )
+    try:
+        await _wait_for(lambda: len(log) == 2 and result.exists(), timeout=60)
+        process.send_signal(signal.SIGKILL)
+        async with asyncio.timeout(10):
+            assert await process.wait() == -signal.SIGKILL
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        release.set()
+        server.should_exit = True
+        await task
+    episode = GymEpisode.from_json(result.read_text())
+    assert (
+        episode.stop_reason == "checkpoint"
+        and "ended before it wrote a final result" in episode.error
+    )
+    assert len(episode.model_calls) == 1 and episode.model_calls[0].request == {}  # lean: no bodies
+    assert episode.runtime["payload_version"] == "1"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+async def test_a_payload_of_another_version_is_refused(tmp_path):
+    from nooa_bench import gym_worker
+
+    with pytest.raises(ValueError, match="payload version 1, but the payload says 2"):
+        await gym_worker.run_payload(
+            {
+                "task": "x",
+                "agent": "nooa_bench.gym:ShellAgent",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                "payload_version": 2,
+            },
+            tmp_path / "result.json",
+            handle_sigterm=False,
+        )
+    assert not (tmp_path / "result.json").exists()
+
+
 async def test_worker_checkpoints_its_episode_on_sigterm(tmp_path):
     """The sandbox supervisor sends SIGTERM at the agent's time budget and waits a short grace
     period; the worker must leave result.json behind so Gym grades the sandbox state."""
