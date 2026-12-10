@@ -344,9 +344,11 @@ async def test_a_call_to_an_http_server_that_forgot_the_session_fails_and_the_ne
     try:
         assert [_count(await remote.bump()) for _ in range(2)] == [1, 2]  # one session
         counter_server["restart"]()  # the server no longer knows that session
-        # The SDK's 404 error ("Session terminated") alone is no proof that the call did not run:
-        # it fails, and is not sent again. The next call opens a new session.
-        with pytest.raises(RuntimeError, match="may have run"):
+        # The server lost the session (HTTP 404): ``bump`` is not marked read-only, so it may
+        # have run; it fails, and is not sent again. The next call opens a new session.
+        with pytest.raises(
+            RuntimeError, match="no longer knows the session.*its outcome is unknown"
+        ):
             await remote.bump()
         assert [_count(await remote.bump()) for _ in range(2)] == [1, 2]
     finally:
@@ -989,7 +991,7 @@ async def test_a_listing_that_breaks_off_after_a_call_fails_it_at_once_and_is_no
     try:
         started = time.monotonic()
         # The call waited for the whole 60 s timeout before; now it fails at once. It ran.
-        with pytest.raises(RuntimeError, match="may have run"):
+        with pytest.raises(RuntimeError, match="its outcome is unknown"):
             await servers.agent.remote.bump()
         assert time.monotonic() - started < 5
         assert fragile_server["runs"]().count("bump") == 1
@@ -1016,13 +1018,13 @@ async def test_a_cancelled_call_that_later_fails_the_transport_does_not_run_the_
             await asyncio.sleep(0.05)
         cancelled.cancel()
         await asyncio.gather(cancelled, return_exceptions=True)
-        # The next call either went out before the transport failed (it may have run), or its
-        # write found the stream closed and it went, once, to a new session.
+        # The next call went out on the session before or after the transport failed: it
+        # succeeds, or fails with its outcome unknown; it is never sent twice.
         try:
             assert await remote.slow(seconds=5) == "done"
         except RuntimeError as exc:
-            assert "may have run" in str(exc)
-        assert fragile_server["runs"]().count("slow") == 1
+            assert "its outcome is unknown" in str(exc)
+        assert fragile_server["runs"]().count("slow") <= 1  # never twice
     finally:
         await servers.aclose()
 

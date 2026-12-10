@@ -444,7 +444,7 @@ async def test_real_sdk_transport_tool_close_keeps_host_turn_running(tmp_path, m
         tool = MCPTool(client, "synthetic")
 
         async def turn():
-            with pytest.raises(ConnectionError, match="may have run"):
+            with pytest.raises(ConnectionError, match="its outcome is unknown"):
                 await tool._invoke("echo", {"text": "synthetic"})
             assert asyncio.current_task().cancelling() == 0
             return "host continued"
@@ -479,8 +479,11 @@ async def test_real_sdk_pending_callback_cleanup_does_not_cancel_host(server, tm
             await tool._invoke("echo", {"text": "synthetic"})
         except Exception as error:
             if stop == "expire":
+                # The opening waited for the sign-in: the call was not sent (its cause says why).
+                assert "was not sent" in str(error)
                 assert any(
-                    isinstance(leaf, SignInTimeoutError) for leaf in _flatten_exceptions(error)
+                    isinstance(leaf, SignInTimeoutError)
+                    for leaf in _flatten_exceptions(error.__cause__ or error)
                 )
             assert asyncio.current_task().cancelling() == 0
             return "host continued"
@@ -700,28 +703,25 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
             expected = (
                 f"refused the request with HTTP {status}"
                 if status == 429
-                else f"answered the request with HTTP {status}.*the call may have run"
+                else f"answered the request with HTTP {status}.*its outcome is unknown"
             )
             with pytest.raises(Exception, match=expected) as caught:
                 await asyncio.wait_for(call("echo", {}), 2)
-            assert ("may have run" in str(caught.value)) is (status == 503)
+            assert ("its outcome is unknown" in str(caught.value)) is (status == 503)
             assert secret not in str(caught.value)
             assert refreshes == 0 and calls == 1
             assert asyncio.current_task().cancelling() == 0
             return
         if invoke == "_invoke":
-            with pytest.raises(ConnectionError, match="may have run") as caught:
+            # A 401 on a sent call: the server's refusal, as it is (not sent again).
+            with pytest.raises(httpx2.HTTPStatusError) as caught:
                 await asyncio.wait_for(tool._invoke("echo", {}), 2)
-            leaves = _flatten_exceptions(caught.value.__cause__)
-            assert any(
-                isinstance(leaf, httpx2.HTTPStatusError) and leaf.response.status_code == status
-                for leaf in leaves
-            )
+            assert caught.value.response.status_code == status
         else:
             with pytest.raises(RuntimeError) as caught:
                 await asyncio.wait_for(tool._call_tool("echo", {}), 2)
             assert f"HTTP {status}" in str(caught.value)
-            assert "may have run" in str(caught.value)
+            assert "Re-authenticate" in str(caught.value)  # the refusal's wording
             assert secret not in str(caught.value)
             assert refreshes == 0  # a call that failed under its session is not sent again
         assert calls == 1
@@ -926,9 +926,8 @@ def _text_reply(payload, text):
     return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
 
 
-async def test_calls_on_a_signed_in_session_that_failed_may_have_run(monkeypatch):
-    # The session fails (a 401) under two calls: each says that it may have run, none is sent
-    # again.
+async def test_calls_on_a_signed_in_session_that_failed_are_not_sent_again(monkeypatch):
+    # The session fails (a 401) under two calls: none is sent again.
     release = _ThreadSafeEvent()  # set here, awaited on the owner's thread
     ran: list[str] = []
 
@@ -952,9 +951,9 @@ async def test_calls_on_a_signed_in_session_that_failed_may_have_run(monkeypatch
                 break
             await asyncio.sleep(0.01)
         for call in (tool._call_tool("boom", {}), slow):
-            with pytest.raises(
-                RuntimeError, match="ended during the call .*HTTP 401.*may have run"
-            ):
+            # The 401 ends the session: each call on it gets the server's refusal (which call's
+            # request it answered cannot be told), and none is sent again.
+            with pytest.raises(RuntimeError, match="401 Unauthorized.*Re-authenticate"):
                 await asyncio.wait_for(call, 5)
         assert ran == ["slow", "boom"]  # neither was sent again
     finally:
@@ -988,7 +987,7 @@ async def test_a_signed_in_call_refused_with_an_http_error_fails_alone(monkeypat
             await asyncio.sleep(0.01)
         # A 500 may come after the call ran: it says so, and the session goes on.
         with pytest.raises(
-            RuntimeError, match="answered the request with HTTP 500.*; the call may have run"
+            RuntimeError, match="answered the request with HTTP 500.*its outcome is unknown"
         ) as caught:
             await asyncio.wait_for(tool._call_tool("boom", {}), 5)
         assert "refused" not in str(caught.value)
@@ -1023,7 +1022,7 @@ async def test_a_signed_in_call_whose_reply_breaks_off_fails_at_once(monkeypatch
     try:
         reply_lost = (
             "(SSE stream ended without a response|Connection closed|RemoteProtocolError)"
-            ".*may have run"
+            ".*its outcome is unknown"
         )
         with pytest.raises(RuntimeError, match=reply_lost):
             await asyncio.wait_for(tool._call_tool("echo", {}), 5)  # the read timeout is 60 s
