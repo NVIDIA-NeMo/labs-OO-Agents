@@ -894,7 +894,7 @@ async def test_a_401_under_a_held_session_fails_the_call_and_does_not_send_it_ag
     call = asyncio.create_task(tool._call_tool("bump"))
     await asyncio.sleep(0.01)
     client.break_transport(_http_401())  # raised in the session's owner, as the SDK does
-    with pytest.raises(RuntimeError, match="HTTP 401"):
+    with pytest.raises(RuntimeError, match=r"HTTP 401.*its outcome is unknown"):
         await asyncio.wait_for(call, 5)
     assert refreshed == [] and client.sessions[0].calls == 2 and client.opened == 1
     assert await tool._call_tool("bump") == "bump:1"  # the next call: a new session
@@ -905,7 +905,8 @@ async def test_a_401_under_a_held_session_fails_the_call_and_does_not_send_it_ag
 @pytest.mark.asyncio
 async def test_a_401_with_several_calls_in_flight_sends_none_of_them_again():
     # The transport failed on one request; the others were accepted and may be running on the
-    # server. Which is which cannot be told, so no call is repeated and none refreshes the token.
+    # server. Which is which cannot be told, so no call is repeated, none refreshes the token, and
+    # none is "refused": each may have run.
     client = _Client()
     tool = _tool(client, refresh_ctx={"server_url": "https://example/mcp"})
     refreshed = []
@@ -922,7 +923,7 @@ async def test_a_401_with_several_calls_in_flight_sends_none_of_them_again():
     await asyncio.sleep(0.01)
     client.break_transport(_http_401())
     for call in (first, second):
-        with pytest.raises(RuntimeError, match="401 Unauthorized"):
+        with pytest.raises(RuntimeError, match=r"HTTP 401.*its outcome is unknown"):
             await asyncio.wait_for(call, 5)
     assert refreshed == []
     assert client.sessions[0].calls == 3 and client.opened == 1  # nothing was sent twice
@@ -1481,7 +1482,7 @@ async def test_an_http_401_in_the_middle_of_a_session_fails_and_the_next_opening
         assert _number(await tool._call_tool("bump")) == 1
         http_server["flag"].write_text("")  # the token has expired
         started = time.monotonic()
-        with pytest.raises(RuntimeError, match="401 Unauthorized"):
+        with pytest.raises(RuntimeError, match=r"HTTP 401 Unauthorized.*its outcome is unknown"):
             await tool._call_tool("bump")
         assert time.monotonic() - started < 15  # not the tool-call timeout
         assert refreshed == []  # not sent again under the session

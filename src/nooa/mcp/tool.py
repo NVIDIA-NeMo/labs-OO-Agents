@@ -724,8 +724,8 @@ def _close_seconds() -> float:
 #
 # Not sent (``MCPCallNotSent``): the session could not open, or the call was closed before it
 # was sent. Outcome unknown (``MCPCallOutcomeUnknown``): the call was sent and failed; it is never
-# repeated. The server's refusal (HTTP 401, or another status that says the request was not
-# processed): the server's own words (``MCPTool._call_tool``).
+# repeated, a 401 under an open session included. The server's refusal (a status of that request
+# alone that says it was not processed, ``_refused``): the server's own words.
 
 
 class MCPCallNotSent(ConnectionError, RuntimeError):
@@ -782,8 +782,10 @@ def _unauthorized(exc: BaseException | None) -> bool:
 
 
 def _refused(exc: BaseException) -> bool:
-    """Whether the server refused the request: HTTP 401, or a status that says it did not run it."""
-    return _unauthorized(exc) or any(refused_by_server(leaf) for leaf in _flatten_exceptions(exc))
+    """Whether the server refused this request alone with a status that says it did not run it
+    (``SessionWatch``'s answer). Not a 401 under an open session: it ends the session, and which
+    request it answered (a call, or the SDK's ``tools/list`` after one) cannot be told."""
+    return any(refused_by_server(leaf) for leaf in _flatten_exceptions(exc))
 
 
 # Errors after which a session takes no further call: its connection broke, or a call timed out
