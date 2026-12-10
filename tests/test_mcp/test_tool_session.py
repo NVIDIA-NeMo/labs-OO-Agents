@@ -2051,8 +2051,8 @@ async def test_a_real_listing_that_breaks_off_after_a_call_fails_it_at_once(frag
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fragile_server", ["sse", "json"], indirect=True)
 async def test_a_real_call_that_times_out_fails_alone_and_the_session_goes_on(fragile_server):
-    # The SDK's timeout is the call's only clock (httpx2 has no read timeout): the timed-out
-    # call's POST stays open, the sibling finishes, and later calls use the same session, also
+    # The SDK's timeout is the call's clock (httpx2 reads for it + STUCK_REQUEST_GRACE_SECONDS):
+    # the timed-out call's POST stays open, the sibling finishes, and later calls use the same session, also
     # after the call timeout passed again.
     client = MCPStreamableHTTPClient(
         url=fragile_server["url"], tool_call_timeout=timedelta(seconds=2)

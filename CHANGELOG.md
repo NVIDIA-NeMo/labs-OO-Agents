@@ -46,17 +46,17 @@ to follow semantic versioning.
   ignored; a call that waits on that reply fails at its timeout. A request
   that cannot connect ends the transport,
   and the other calls in flight on it fail with their outcome unknown. The
-  session's httpx2 client has only a connect timeout: the SDK's call timeout
-  is a call's one clock (an httpx2 read timeout of one POST ended the whole
-  transport). The close cancels a DELETE that is still hanging after the
+  SDK's call timeout is a call's clock; the session's httpx2 client reads for
+  the call timeout + 60 s (an httpx2 read timeout of one POST ends the whole
+  transport), so a slow call costs neither its sibling nor the session unless
+  its POST hangs a full minute past its timeout. The close cancels a DELETE that is still hanging after the
   close's bound.
   In nooa-atom, forgetting a sign-in disconnects that URL in every view of
   the agent tree.
   Known limits:
-  - A server stuck for good makes every later call wait its full timeout; the
-    session is not replaced (as in Codex). One that never answers a
-    notification (the SDK's courtesy cancel after a timeout) blocks the SDK's
-    writer: later calls then wait until their caller gives up.
+  - HTTP: a server stuck for good loses its session after about the call
+    timeout + 60 s (the read timeout), and the next call opens a new one.
+    stdio: each later call waits its full timeout; the session is kept.
   - The OAuth provider's lock serializes JSON replies.
   - When the event stream's GET fails, the server's own messages are lost.
   - A call sent on a session that had died unnoticed (a killed stdio server)
