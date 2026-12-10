@@ -20,6 +20,7 @@ from mcp.types import Tool as MCPRemoteTool  # noqa: E402
 from nooa.mcp import client as client_module  # noqa: E402
 from nooa.mcp import oauth  # noqa: E402
 from nooa.mcp.client import (  # noqa: E402
+    STUCK_REQUEST_GRACE_SECONDS,
     MCPBaseClient,
     MCPSSEClient,
     MCPStdioClient,
@@ -392,9 +393,9 @@ async def test_streamable_http_applies_tool_call_timeout(
 ):
     """streamable-http gives the session the caller's tool_call_timeout: its only clock.
 
-    The transport uses whatever httpx2 client it is handed; httpx2's own 5s default (or any read
-    timeout) would end the whole transport when one call's POST waits longer, so the client has
-    no read, write or pool timeout.
+    The transport uses whatever httpx2 client it is handed; its read timeout ends the whole
+    transport, so it waits the call timeout + STUCK_REQUEST_GRACE_SECONDS: only a server stuck
+    past that loses the session. No write or pool timeout.
     """
     with (
         patch("nooa.mcp.client.httpx2.AsyncClient") as mock_async_client,
@@ -408,7 +409,8 @@ async def test_streamable_http_applies_tool_call_timeout(
             pass
 
     timeout = mock_async_client.call_args.kwargs["timeout"]
-    assert timeout.read is timeout.write is timeout.pool is None
+    assert timeout.read == 90 + STUCK_REQUEST_GRACE_SECONDS == 150
+    assert timeout.write is timeout.pool is None
     # Opening the connection is not a tool call and keeps its own short budget.
     assert timeout.connect == 5.0
     assert mock_session_class.call_args.kwargs["read_timeout_seconds"] == 90

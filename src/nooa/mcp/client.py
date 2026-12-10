@@ -22,6 +22,10 @@ from mcp.client.streamable_http import MCP_SESSION_ID, streamable_http_client
 # Establishing the connection is not a tool call, so it keeps its own short budget.
 # Matches the connect timeout the MCP SDK's own SSE transport defaults to.
 CONNECT_TIMEOUT_SECONDS = 5.0
+# The SDK leaves a timed-out call's POST open. Unbounded, a server stuck for good hangs every later
+# call with no limit and fills the connection pool; at the call timeout + this grace, a slow call
+# costs neither its sibling nor the session unless its POST hangs a full minute past its timeout.
+STUCK_REQUEST_GRACE_SECONDS = 60.0
 
 
 class SessionExpired(ConnectionError):
@@ -105,21 +109,26 @@ async def open_watched_session(
     make_session: Callable[[Any, Any], ClientSession],
     *,
     headers: dict[str, str] | None,
+    call_timeout: float,
     auth: httpx2.Auth | None = None,
 ) -> AsyncGenerator[ClientSession, None]:
     """Open a streamable-HTTP session that ``watch`` watches; yield the SDK's session once open.
 
     ``make_session(read, write)`` makes the SDK's session over the transport's streams. Its
-    httpx2 client waits ``CONNECT_TIMEOUT_SECONDS`` to connect and has no read timeout: the SDK's
-    request timeout is the only clock a call has (an httpx2 timeout of one POST would end the whole
-    transport, the session's other calls with it). An opening the watch saw refused with HTTP 401 raises
+    httpx2 client waits ``CONNECT_TIMEOUT_SECONDS`` to connect and reads for ``call_timeout`` +
+    ``STUCK_REQUEST_GRACE_SECONDS``: the SDK's request timeout is a call's clock, and the read
+    timeout (which ends the whole transport) only a stuck server's. An opening the watch saw refused with HTTP 401 raises
     that ``httpx2.HTTPStatusError`` (the SDK reports it as "Server returned an error response"),
     so that the token can be refreshed.
     """
     http_client = watch.watch(
         httpx2.AsyncClient(
             headers=headers or None,
-            timeout=httpx2.Timeout(None, connect=CONNECT_TIMEOUT_SECONDS),
+            timeout=httpx2.Timeout(
+                None,
+                connect=CONNECT_TIMEOUT_SECONDS,
+                read=call_timeout + STUCK_REQUEST_GRACE_SECONDS,
+            ),
             auth=auth,
         )
     )
@@ -433,6 +442,7 @@ class MCPStreamableHTTPClient(MCPBaseClient):
                 watch,
                 lambda read, write: ClientSession(read, write, read_timeout_seconds=seconds),
                 headers=self._headers,
+                call_timeout=seconds,
             ) as session:
                 yield session
         finally:

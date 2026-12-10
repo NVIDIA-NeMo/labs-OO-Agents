@@ -1148,6 +1148,7 @@ class AuthorizedHTTPClient(MCPBaseClient):
             SessionWatch(),
             lambda read, write: _AuthorizedSession(read, write, self._signin, seconds),
             headers=self._headers,
+            call_timeout=seconds,
             auth=self._provider,
         ) as session:
             yield session
