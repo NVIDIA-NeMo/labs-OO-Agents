@@ -6,6 +6,10 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `BashSession.close()` now kills the processes that a cancelled timeout
+  escalation still owed a SIGKILL, also with `keep_background_on_close`.
+  Before, only the next command killed them, so closing the session left
+  them running. Earlier background jobs are still kept.
 - Gym: the NOOA side of a thin NeMo Gym integration. `python -m
   nooa_bench.gym_worker in.json out.json` runs one Gym episode with any NOOA
   agent inside the task sandbox and writes the episode summary; a Gym agent
