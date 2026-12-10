@@ -7,6 +7,25 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `nooa-atom`: **MCP server names that worked before are refused** (#708):
+  a name with two separators in a row (`a__b`, `a--b`, `a  b`, `a -b`)
+  cannot be connected any more, since a tool-calling host
+  names its tools `mcp__<server>__<tool>`, which must read one way. Rename
+  such servers in `.mcp.json` or the `atom.mcp_servers` settings (and approve
+  them again: the approval is bound to the definition).
+- `nooa-atom`: MCP sign-in in remote sessions and without a listener. Over
+  SSH or in a sandbox without a browser route (`nooa.mcp.oauth.remote_session`,
+  the checks the OAuth browser fallback already used) NOOA opens no loopback
+  listener: the sign-in goes as the form (paste path). Without a listener the
+  paste text and the URL dialog say the paste is needed ("After you sign in,
+  copy the address the browser ended on and paste it here.") rather than
+  only if the page doesn't load. `/mcp approve NAME` over ACP shows the
+  question ("Approve and connect …?") and "Review the source config before
+  you approve." in the permission card; Stop while the form's link is sent
+  cancels the sign-in; closing a session during the approval question returns
+  `cancelled`; an approval whose server was removed from the config says that
+  nothing connected.
+
 - `nooa-atom`: MCP sign-in review fixes. The `set_url_sign_in` handler gets a
   third argument, `paste` (no live loopback listener: the form says to paste
   the address). A URL sign-in dialog is withdrawn (`$/cancel_request`, then

@@ -178,22 +178,29 @@ class MCPSignInRequired(RuntimeError):
             # The client shows the link (and, for a form, the address box) itself.
             text = f"MCP server {name!r} needs a sign-in."
         else:
-            text = paste_sign_in_text(name, url)
+            text = paste_sign_in_text(name, url, paste)
         super().__init__(text)
 
 
 # The line every sign-in prompt ends with: a pasted address finishes the sign-in.
 PASTE_HINT = "If the page doesn't load after you sign in, copy its address and paste it here."
+# The same without a listener (``MCPSignInRequired.paste``): only the paste finishes it.
+PASTE_REQUIRED_HINT = "After you sign in, copy the address the browser ended on and paste it here."
 
 
-def paste_sign_in_text(name: str, url: str) -> str:
+def paste_hint(paste: bool) -> str:
+    """The paste line of a sign-in prompt; ``paste``: nothing catches the browser's return."""
+    return PASTE_REQUIRED_HINT if paste else PASTE_HINT
+
+
+def paste_sign_in_text(name: str, url: str, paste: bool = False) -> str:
     """The instructions for a sign-in the person finishes by pasting the address.
 
     The pasted address alone finishes it (``MCPServers.pasted_sign_in``);
     ``/mcp auth NAME ADDRESS`` still works too.
     """
     return (
-        f"MCP server {name!r} needs a sign-in. Open this link and sign in. {PASTE_HINT}"
+        f"MCP server {name!r} needs a sign-in. Open this link and sign in. {paste_hint(paste)}"
         f"\n\nSign-in link:\n{url}"
     )
 
@@ -886,11 +893,16 @@ class MCPServers:
         URL mode needs the host's handler, the connection still opening
         (a later sign-in of a connected client has nobody to show it to) and
         a listener that binds; only a handler pair's first sign-in tries it.
+        Not in a remote session (SSH, a sandbox): the browser could not reach
+        the listener, so the person pastes the address (``paste``), the form.
         """
+        from nooa.mcp.oauth import remote_session
+
         redirect = DEFAULT_REDIRECT_URI
         opening = self._opening.get(name)
         if (
             self._url_sign_in is not None
+            and not remote_session()
             and not signin.url_mode_tried
             and opening is not None
             and opening.signin is signin

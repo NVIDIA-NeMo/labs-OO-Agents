@@ -72,6 +72,10 @@ async def test_approve_asks_for_permission_and_allow_approves_and_connects(
     request = _servers(session).approval_request("probe")
     assert f"sha256:{request.fingerprint}" in review
     assert request.approval_command not in review
+    # What Approve does, and where the whole definition is.
+    assert review.endswith(
+        "Review the source config before you approve.\n\nApprove and connect to MCP server 'probe'?"
+    )
     assert [(o.option_id, o.name, o.kind) for o in options] == [
         ("approve", "Approve", "allow_once"),
         ("cancel", "Cancel", "reject_once"),
@@ -154,6 +158,48 @@ async def test_an_approval_that_fails_closes_the_card_as_failed(
     assert probe == []
     [closed] = client.updates(session_id, ToolCallProgress)
     assert closed.status == "failed"
+
+
+async def test_closing_the_session_during_the_question_cancels_the_prompt(
+    atom_adapter, workspace, client, probe
+):
+    asked = asyncio.Event()
+
+    async def hold(session_id, tool_call, options, **kwargs):
+        asked.set()
+        await asyncio.Event().wait()  # the person never answers
+
+    client.request_permission = hold
+    adapter = await atom_adapter([])
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    prompt = asyncio.ensure_future(adapter.prompt(session_id, [text_block("/mcp approve probe")]))
+    await asyncio.wait_for(asked.wait(), TIMEOUT)
+    await adapter.close_session(session_id)
+    response = await asyncio.wait_for(prompt, TIMEOUT)
+    assert response.stop_reason == "cancelled"
+    assert probe == []
+
+
+async def test_approve_says_when_the_definition_was_removed_before_it_connected():
+    from nooa_atom.workspace.controls import MCPControl
+
+    class Servers:
+        configured = {"probe": {}}
+
+        def approve(self, name, confirmation):
+            self.configured = {}  # an external edit removed it
+
+        async def connect(self, patterns):
+            return []
+
+        def discovered(self):
+            return self.configured
+
+    result = await MCPControl._approve_and_connect(Servers(), "probe", "code", "probe")
+    assert (
+        str(result)
+        == "Approved probe.\nMCP server 'probe' is no longer configured, so nothing connected."
+    )
 
 
 async def _run_command(adapter, workspace, text):

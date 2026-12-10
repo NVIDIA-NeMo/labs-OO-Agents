@@ -230,7 +230,8 @@ async def test_without_a_url_handler_the_text_asks_to_paste_the_address(servers,
         url = servers.sign_in_url("remote")
         assert str(needed.value) == (
             "MCP server 'remote' needs a sign-in. Open this link and sign in. "
-            "If the page doesn't load after you sign in, copy its address and paste it here."
+            # No listener: only the pasted address finishes it.
+            "After you sign in, copy the address the browser ended on and paste it here."
             f"\n\nSign-in link:\n{url}"
         )
         assert _redirect_of(url) == DEFAULT_REDIRECT_URI
@@ -257,6 +258,37 @@ async def test_a_listener_that_cannot_bind_falls_back_to_pasting(
         assert _redirect_of(servers.sign_in_url("remote")) == DEFAULT_REDIRECT_URI
     finally:
         await servers.aclose()
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [{"SSH_CONNECTION": "10.0.0.1 22 10.0.0.2 22"}, {"SANDBOX_VM_ID": "vm", "SBX_NO_DISPLAY": "1"}],
+    ids=["ssh", "sandbox"],
+)
+async def test_a_remote_session_skips_the_listener_and_is_pasted(
+    servers, oauth_server, monkeypatch, environment
+):
+    """Over SSH or in a sandbox the browser cannot reach a loopback listener: paste."""
+    for variable, value in environment.items():
+        monkeypatch.setenv(variable, value)
+    shown = _url_mode(servers)
+    servers.register("remote", url=oauth_server.url)
+    approve(servers, "remote")
+    with pytest.raises(MCPSignInRequired) as needed:
+        await servers.connect(["remote"])
+    try:
+        assert needed.value.via_url and needed.value.paste
+        assert [(name, paste) for name, _, paste in shown] == [("remote", True)]
+        assert _redirect_of(servers.sign_in_url("remote")) == DEFAULT_REDIRECT_URI
+    finally:
+        await servers.aclose()
+
+
+def test_without_a_listener_the_text_says_the_paste_is_needed():
+    """No listener (``paste``): pasting is not just for a page that doesn't load."""
+    text = str(MCPSignInRequired("remote", "https://auth.example/a", paste=True))
+    assert "After you sign in, copy the address the browser ended on and paste it here." in text
+    assert "doesn't load" not in text
 
 
 async def test_cancel_sign_in_stops_the_sign_in_and_closes_the_listener(servers, oauth_server):
@@ -516,6 +548,27 @@ async def test_a_closing_session_drops_and_refuses_its_questions():
     with pytest.raises(SessionClosedError):
         await session.answer_command("q1", True)
     assert ran == []
+
+
+async def test_a_session_that_closes_while_answering_keeps_no_new_question():
+    """close() dropped the questions: a follow-up asked meanwhile is not kept."""
+    from nooa_atom.workspace.controls import ControlConfirm, ControlResult
+
+    async def never():
+        raise AssertionError("not asked")
+
+    session = None
+
+    async def on_yes():
+        session._closing = True  # close() began while the action ran
+        session._command_confirms.clear()
+        follow_up = ControlConfirm(review="r", question="q", title="t", fallback="f", on_yes=never)
+        return ControlResult.ok(follow_up)
+
+    session = _confirming_session(on_yes)
+    answered = await session.answer_command("q1", True)
+    assert answered.confirm is None
+    assert session._command_confirms == {}
 
 
 async def test_an_address_the_listener_took_is_still_taken_when_pasted(servers, oauth_server):

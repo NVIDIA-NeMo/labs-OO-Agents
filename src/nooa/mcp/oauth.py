@@ -90,6 +90,18 @@ class OAuthToken:
         return time.time() >= (self.obtained_at + self.expires_in - leeway)
 
 
+def remote_session() -> bool:
+    """True in an SSH session or a sandbox with no browser route in.
+
+    There a browser cannot reach a ``localhost`` callback of this process: the
+    SSH and sandbox checks of ``_system_browser_available`` (see there).
+    """
+    no_display = os.environ.get("SBX_NO_DISPLAY", "").strip().lower()
+    if os.environ.get("SANDBOX_VM_ID") and no_display in {"1", "true", "yes", "on"}:
+        return True
+    return any(os.environ.get(variable) for variable in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"))
+
+
 def _system_browser_available() -> bool:
     """True if a real system browser can be launched for the OAuth redirect.
 
@@ -111,10 +123,7 @@ def _system_browser_available() -> bool:
     # SBX_NO_DISPLAY=1 means there is no browser/callback route into the sandbox.
     # Treating the forwarded WAYLAND_DISPLAY as usable makes OAuth launch on the
     # host and then strand the browser at a sandbox-local localhost callback.
-    no_display = os.environ.get("SBX_NO_DISPLAY", "").strip().lower()
-    if os.environ.get("SANDBOX_VM_ID") and no_display in {"1", "true", "yes", "on"}:
-        return False
-
+    #
     # A browser launched from SSH may be rendered locally through X forwarding or
     # opened by a desktop/IDE bridge, but its ``localhost`` is then ambiguous. In
     # particular, host browser bridges send the callback to the user's laptop while
@@ -122,7 +131,7 @@ def _system_browser_available() -> bool:
     # every SSH session; it works with or without display forwarding and needs no
     # tunnel. An explicit browser_open hook can still opt into loopback forwarding.
     # Windows OpenSSH sets these variables too, so the check is OS-independent.
-    if any(os.environ.get(variable) for variable in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+    if remote_session():
         return False
 
     try:

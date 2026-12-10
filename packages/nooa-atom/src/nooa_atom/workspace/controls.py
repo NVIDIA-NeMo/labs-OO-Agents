@@ -488,6 +488,16 @@ class MCPControl(BehaviorControl):
                 ControlMessage(f"Approved {_safe_display(name)}.", "success"),
                 ControlMessage(str(needed)),
             )
+        if name not in servers.discovered():
+            # Removed from the config after approve(): connect() found nothing.
+            return ControlResult.ok(
+                ControlMessage(f"Approved {_safe_display(name)}.", "success"),
+                ControlMessage(
+                    f"MCP server {_safe_display(name)!r} is no longer configured, "
+                    "so nothing connected.",
+                    "warning",
+                ),
+            )
         return ControlResult.ok(
             ControlMessage(f"Approved and connected to {_safe_display(name)}.", "success")
         )

@@ -528,8 +528,8 @@ MCP sign-in uses the MCP SDK's OAuth support (discovery, client
 registration, PKCE, token refresh). Because a sandbox cannot receive a
 browser callback, sign-in is manual: the link is shown (as an agent message
 when the agent activated the server, in the command output for
-`/mcp approve`) with "If the page doesn't load after you sign in, copy its
-address and paste it here.", the person opens it and signs in, then pastes
+`/mcp approve`) with "After you sign in, copy the address the browser
+ended on and paste it here.", the person opens it and signs in, then pastes
 the address the browser ends on as a message. A message that is only a URL
 with a `code` and the `state` of a waiting sign-in's link finishes that
 sign-in (`Session.take_pasted_sign_in`, called before the text is admitted):
@@ -552,7 +552,12 @@ The person accepts and signs in in the browser; the page it lands on says
 `elicitation/complete` and an agent message with the outcome. When the
 browser cannot reach the listener (it runs on another machine), the person
 pastes the address instead; NOOA then also sends `elicitation/complete` and
-closes the listener. Declining
+closes the listener. In a remote session (SSH: `SSH_CONNECTION`,
+`SSH_CLIENT` or `SSH_TTY`; a sandbox with `SANDBOX_VM_ID` and
+`SBX_NO_DISPLAY`, the checks of `nooa.mcp.oauth.remote_session`) NOOA opens
+no listener: the sign-in goes as the form when the client shows forms, and
+its text says to paste the address ("After you sign in, copy the address
+the browser ended on and paste it here."). Declining
 cancels the sign-in. This applies to root sessions and to servers without
 `oauth_client_id` or `oauth_redirect_uri` (those keep the pasted sign-in);
 a stored client registration for another redirect address is registered

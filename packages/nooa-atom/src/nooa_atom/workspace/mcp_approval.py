@@ -266,6 +266,9 @@ class MCPApprovalRequest:
                     f"  {self.approval_command}",
                 )
             )
+        else:
+            # Long arguments may be cut short above: the config has them all.
+            lines.extend(("", "Review the source config before you approve."))
         return "\n".join(lines)
 
 

@@ -676,3 +676,41 @@ async def test_a_client_with_both_gets_its_link_dialog_unless_t3_or_a_paste_is_n
     if form:
         assert ("the page won't load: that's expected" in message) == paste
     client.elicitation_gate.set()
+
+
+async def test_stop_while_the_form_link_is_sent_cancels_the_sign_in(
+    make_adapter, workspace, client, fake_servers, monkeypatch
+):
+    adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
+    gate, sending = asyncio.Event(), asyncio.Event()
+
+    async def slow_publish(session, text):
+        sending.set()
+        await gate.wait()  # the link is still flushing to the client
+
+    monkeypatch.setattr(adapter, "_publish_text", slow_publish)
+    fake_servers.handler("remote", URL, False)
+    await asyncio.wait_for(sending.wait(), TIMEOUT)
+    waiting = asyncio.ensure_future(adapter._wait_sign_ins(session_id))
+    await asyncio.sleep(0.05)
+    await adapter.cancel(session_id)
+    assert await asyncio.wait_for(waiting, TIMEOUT) is False
+    assert fake_servers.cancelled == ["remote"]
+
+
+async def test_without_a_listener_the_link_dialog_says_the_paste_is_needed(
+    make_adapter, workspace, client, fake_servers
+):
+    adapter, session_id = await _session(make_adapter, workspace)
+    client.elicitation_gate = asyncio.Event()
+    fake_servers.handler("remote", URL, True)
+    await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
+    [(_, message, mode)] = _elicitations(client)
+    assert isinstance(mode, ElicitationUrlSessionMode)
+    assert message == (
+        "Sign in to MCP server 'remote'. "
+        "After you sign in, copy the address the browser ended on and paste it here."
+    )
+    client.elicitation_answers = [{"action": "cancel"}]
+    client.elicitation_gate.set()
+    await client.wait_for(lambda: fake_servers.cancelled == ["remote"], TIMEOUT)

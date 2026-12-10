@@ -1378,7 +1378,8 @@ class Session:
         from nooa_atom.workspace.controls import ControlResult
 
         confirm = value.confirm if isinstance(value, ControlResult) else None
-        if confirm is None:
+        # A closing session dropped its questions (close): no new one to answer.
+        if confirm is None or self.closing:
             return None
         confirm_id = uuid.uuid4().hex
         self._command_confirms[confirm_id] = confirm

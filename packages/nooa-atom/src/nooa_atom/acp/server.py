@@ -174,6 +174,10 @@ def _sign_in_form(name: str, url: str, paste: bool) -> tuple[str, ElicitationSch
     as plain text, where only a terminal that detects URLs makes it
     clickable. The clickable link goes to the thread (``_sign_in_link_text``).
     """
+    # The spec keeps credentials out of form mode, and the address carries the
+    # OAuth code. Acceptable here: the code is single-use and bound to this
+    # sign-in's PKCE verifier (useless without it), and the alternative, pasting
+    # it as a chat message, sends it through the same client anyway.
     if not paste:
         after = (
             "The sign-in finishes on its own once you're signed in. If the page "
@@ -1169,6 +1173,7 @@ class AtomACPAgent:
         """
         if not self._signs_in_by_form():
             return False
+        # TODO: drop the t3-code check once T3 shows URL elicitations in the thread.
         if not self._client_opens_urls() or self._client_name.startswith("t3-code"):
             return True
         return paste
@@ -1193,7 +1198,7 @@ class AtomACPAgent:
             if self._sign_in_uses_form(paste):
                 sign_in = self._form_sign_in(session, servers, name, url, paste)
             else:
-                sign_in = self._url_sign_in(session, servers, name, url)
+                sign_in = self._url_sign_in(session, servers, name, url, paste)
             task = self._spawn(sign_in, name="nooa-acp-mcp-sign-in")
             # The open prompt waits for it: clients tie a dialog to the turn
             # it was asked in and drop it when that turn ends (T3 does).
@@ -1203,7 +1208,9 @@ class AtomACPAgent:
 
         install(handler)
 
-    async def _url_sign_in(self, session: Session, servers: Any, name: str, url: str) -> None:
+    async def _url_sign_in(
+        self, session: Session, servers: Any, name: str, url: str, paste: bool = False
+    ) -> None:
         """Ask the client to open a sign-in link, then report how the sign-in ended.
 
         The link dialog stays open while the sign-in waits. The sign-in
@@ -1213,13 +1220,15 @@ class AtomACPAgent:
         sign-in. Then send ``elicitation/complete`` and publish the outcome
         (a paste's prompt already showed it). decline/cancel (or Stop):
         cancel the sign-in. A failed request: publish the paste instructions.
+        ``paste``: no listener catches the browser's return, so the paste is
+        not optional.
         """
-        from nooa_atom.skills.mcp_servers import PASTE_HINT, paste_sign_in_text
+        from nooa_atom.skills.mcp_servers import paste_hint, paste_sign_in_text
 
         conn = self._require_conn()
         elicitation_id = uuid.uuid4().hex
         request = conn.create_elicitation(
-            message=f"Sign in to MCP server {name!r}. {PASTE_HINT}",
+            message=f"Sign in to MCP server {name!r}. {paste_hint(paste)}",
             mode=ElicitationUrlSessionMode(
                 session_id=session.id, elicitation_id=elicitation_id, url=url
             ),
@@ -1238,7 +1247,7 @@ class AtomACPAgent:
             if not waiter.done():
                 response = ask.result()
                 if response is None:
-                    await self._publish_text(session, paste_sign_in_text(name, url))
+                    await self._publish_text(session, paste_sign_in_text(name, url, paste))
                     return
                 action = (
                     response.get("action")
@@ -1286,9 +1295,10 @@ class AtomACPAgent:
         message, schema = _sign_in_form(name, url, paste)
         # Once per sign-in, not per form: the thread shows a clickable link
         # where the form (plain text in some clients) may not.
-        await self._publish_text(session, _sign_in_link_text(name, url))
         waiter = asyncio.ensure_future(servers.wait_sign_in(name))
         try:
+            # Inside the try: Stop while it flushes cancels the sign-in too.
+            await self._publish_text(session, _sign_in_link_text(name, url))
             for _ in range(_SIGN_IN_FORMS):
                 request = _withdrawable(conn, _form_elicitation(conn, session.id, message, schema))
                 ask = asyncio.ensure_future(self._client_call(session.id, request))
@@ -1309,7 +1319,7 @@ class AtomACPAgent:
                     return
                 response = ask.result()
                 if response is None:
-                    await self._publish_text(session, paste_sign_in_text(name, url))
+                    await self._publish_text(session, paste_sign_in_text(name, url, paste))
                     return
                 if isinstance(response, dict):
                     action, content = response.get("action"), response.get("content")
@@ -1347,7 +1357,7 @@ class AtomACPAgent:
                         "in the browser first; paste the address only if the page doesn't load."
                     )
                 await self._publish_text(session, note)
-            await self._publish_text(session, paste_sign_in_text(name, url))
+            await self._publish_text(session, paste_sign_in_text(name, url, paste))
             await self._publish_sign_in_outcome(session, servers, name, waiter)
         except asyncio.CancelledError:
             # Stop ends the sign-in too, as decline does.
@@ -1546,7 +1556,8 @@ class AtomACPAgent:
                 title=confirm.title,
                 kind="other",
                 status="pending",
-                content=[tool_content(text_block(confirm.review))],
+                # The question says what Approve does (e.g. connect, running a local process).
+                content=[tool_content(text_block(f"{confirm.review}\n\n{confirm.question}"))],
             ),
             options=[
                 PermissionOption(option_id="approve", name="Approve", kind="allow_once"),
@@ -1555,7 +1566,9 @@ class AtomACPAgent:
         )
         response = await self._client_call(session.id, request)
         if response is _CANCELLED or not self._client_answer_is_current(session, bridge, epoch):
-            await session.answer_command(confirm.id, False)
+            # A closing session already dropped the question.
+            with suppress(SessionClosedError):
+                await session.answer_command(confirm.id, False)
             await bridge.flush()
             return PromptResponse(stop_reason="cancelled")
         if response is None:
