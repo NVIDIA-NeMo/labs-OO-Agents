@@ -101,6 +101,11 @@ Outcome = Done | NeedInput | Waiting | TurnCancelledOutcome
 _FINISHED_KEPT = 256
 """How many finished items' outcomes ``outcome()`` still answers."""
 
+PASTED_SIGN_IN_MEDIA_NOTE = (
+    "The attachments sent with the sign-in address were not sent on; send them again."
+)
+"""Added to a pasted sign-in's outcome when the prompt also had attachments."""
+
 OutcomeKind = Literal["done", "need_input", "waiting", "cancelled", "error"]
 _MODES = ("auto", "ask")
 
@@ -489,6 +494,7 @@ class Session:
             return
         if self._close_task is None:
             self._closing = True
+            self._command_confirms.clear()
             self._agent.turns.pause()
             self._close_task = asyncio.ensure_future(self._close())
         await asyncio.shield(self._close_task)
@@ -765,6 +771,8 @@ class Session:
         """
         signed_in = await self.take_pasted_sign_in(text)
         if signed_in is not None:
+            if media:
+                signed_in += f"\n\n{PASTED_SIGN_IN_MEDIA_NOTE}"
             return Done(explanation="MCP sign-in finished from a pasted address", message=signed_in)
         receipt = self.send_message(text, media=media, source=source)
         return await self.outcome(receipt.item_id)
@@ -799,7 +807,9 @@ class Session:
         show. The text is not admitted, recorded or logged: its code is a
         credential, so it never reaches the model or the transcript.
         ``None``: not such an address (or no sign-in waits); admit it as usual.
+        ``SessionClosedError`` once the session is closing.
         """
+        self._ensure_open()
         servers = self.mcp_servers()
         take = getattr(servers, "pasted_sign_in", None)
         if not callable(take):
@@ -1380,11 +1390,20 @@ class Session:
         """Answer a command's question (``CommandResult.confirm``); each is answered once.
 
         Only hosts call this, for the person: the agent never sees the
-        question. ``KeyError`` if the id is unknown or already answered.
+        question. ``KeyError`` if the id is unknown or already answered;
+        ``SessionClosedError`` once the session is closing (``close`` drops
+        the questions). ``failed``: the action ran and failed.
         """
+        from nooa_atom.workspace.controls import ControlResult
+
+        self._ensure_open()
         confirm = self._command_confirms.pop(confirm_id)
         result = await confirm.answer(yes)
-        return CommandResult(text=str(result), confirm=self._command_confirm(result))
+        return CommandResult(
+            text=str(result),
+            confirm=self._command_confirm(result),
+            failed=isinstance(result, ControlResult) and not result.success,
+        )
 
     # ---- title, mode, usage -----------------------------------------
 

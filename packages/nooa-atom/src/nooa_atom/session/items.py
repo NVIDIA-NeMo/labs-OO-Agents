@@ -510,13 +510,15 @@ class CommandResult(BaseModel):
 
     ``output_to_agent`` says whether the command meant its output for the
     agent; the host decides whether to send it on. ``confirm`` is a question
-    for the person, if the command asks one.
+    for the person, if the command asks one. ``failed``: the action the
+    person confirmed ran and failed (``Session.answer_command``).
     """
 
     text: str
     output_to_agent: bool = False
     data: dict[str, Any] | None = None
     confirm: CommandConfirm | None = None
+    failed: bool = False
 
 
 class _Update(BaseModel):

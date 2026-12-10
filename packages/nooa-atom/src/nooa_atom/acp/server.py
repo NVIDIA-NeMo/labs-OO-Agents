@@ -99,6 +99,7 @@ from nooa_atom.session.loader import ATOM_AGENT, canonical_agent_spec
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.registry import ChildActiveElsewhereError, SessionRegistry
 from nooa_atom.session.session import (
+    PASTED_SIGN_IN_MEDIA_NOTE,
     ItemWithdrawnError,
     Session,
     SessionClosedError,
@@ -769,7 +770,10 @@ class AtomACPAgent:
             raise RequestError.invalid_params({"reason": "prompt is required"})
         session, bridge = self._followed(session_id)
         text = self._prompt_text([SimpleNamespace(**block) for block in blocks])
-        signed_in = await _take_pasted_sign_in(session, text)
+        try:
+            signed_in = await _take_pasted_sign_in(session, text)
+        except SessionClosedError:
+            raise RequestError.resource_not_found(session_id) from None
         if signed_in is not None:
             await AtomACPAgent._say(bridge, signed_in)
             return {"inputId": input_id}
@@ -888,6 +892,8 @@ class AtomACPAgent:
             # A pasted sign-in address finishes its sign-in; it never reaches the agent.
             signed_in = await _take_pasted_sign_in(session, text)
             if signed_in is not None:
+                if media:
+                    signed_in += f"\n\n{PASTED_SIGN_IN_MEDIA_NOTE}"
                 return await self._say(bridge, signed_in)
             slash = _slash_invocation(text)
             if slash is not None:
@@ -1559,8 +1565,9 @@ class AtomACPAgent:
             logger.warning(
                 "A command's confirmation failed in session %s", session.id, exc_info=True
             )
-            answered = CommandResult(text=f"Confirmation failed: {exc}")
-        bridge.publish(update_tool_call(tool_call_id, status="completed" if yes else "failed"))
+            answered = CommandResult(text=f"Confirmation failed: {exc}", failed=True)
+        status = "completed" if yes and not answered.failed else "failed"
+        bridge.publish(update_tool_call(tool_call_id, status=status))
         if answered.confirm is not None:
             return await self._confirm_command(session, bridge, answered)
         return await self._say(bridge, answered.text)

@@ -239,6 +239,30 @@ async def test_an_address_with_another_state_goes_to_the_model(
     assert other in submitted
 
 
+async def test_a_pasted_address_with_a_picture_says_the_picture_was_not_sent(
+    make_adapter, workspace, client, fake_servers
+):
+    import base64
+
+    from acp.schema import ImageContentBlock
+    from nooa_atom.session.session import PASTED_SIGN_IN_MEDIA_NOTE
+
+    png = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+        "0000000d49444154789c6360f8cfc0f01f00050001ff8d4d9d0000000049454e44ae426082"
+    )
+    picture = ImageContentBlock(
+        type="image", data=base64.b64encode(png).decode(), mimeType="image/png"
+    )
+    adapter, session_id = await _session(make_adapter, workspace)
+    session = adapter.session(session_id)
+    response = await adapter.prompt(session_id, [text_block(PASTED), picture])
+    assert response.stop_reason == "end_turn"
+    assert fake_servers.pasted == [PASTED]
+    assert PASTED_SIGN_IN_MEDIA_NOTE in client.texts(AgentMessageChunk, session_id)[-1]
+    assert not session.handle.events.filter(type="ItemAdmitted")
+
+
 FORM_CAPABLE = ClientCapabilities(
     elicitation=ElicitationCapabilities(form=ElicitationFormCapabilities())
 )

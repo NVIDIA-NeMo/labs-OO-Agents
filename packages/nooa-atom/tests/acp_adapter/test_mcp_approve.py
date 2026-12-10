@@ -132,6 +132,30 @@ async def test_a_client_that_fails_the_request_gets_the_code_line(
     assert probe == ["probe-command"]
 
 
+async def test_an_approval_that_fails_closes_the_card_as_failed(
+    atom_adapter, workspace, client, probe
+):
+    """The definition changes while the person reviews it: Approve fails, and the card says so."""
+    original = client.request_permission
+
+    async def change_then_allow(session_id, tool_call, options, **kwargs):
+        settings = workspace / ".nooa" / "settings.yaml"
+        settings.write_text(
+            json.dumps({"atom": {"mcp_servers": {"probe": {"command": "other-command"}}}})
+        )
+        return await original(session_id, tool_call, options, **kwargs)
+
+    client.permission_answers = [_allow()]
+    client.request_permission = change_then_allow
+    adapter = await atom_adapter([])
+    session_id, session, response = await _approve(adapter, workspace)
+    assert response.stop_reason == "end_turn"
+    assert not _servers(session).is_approved("probe")
+    assert probe == []
+    [closed] = client.updates(session_id, ToolCallProgress)
+    assert closed.status == "failed"
+
+
 async def _run_command(adapter, workspace, text):
     session_id = (await adapter.new_session(str(workspace))).session_id
     await asyncio.wait_for(adapter.prompt(session_id, [text_block(text)]), TIMEOUT)

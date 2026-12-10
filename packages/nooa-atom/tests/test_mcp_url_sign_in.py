@@ -418,6 +418,7 @@ async def test_session_prompt_takes_a_pasted_address_without_admitting_it(monkey
     monkeypatch.setattr(Session, "mcp_servers", lambda self: Servers())
     monkeypatch.setattr(Session, "send_message", send_message)
     session = Session.__new__(Session)
+    session._closed = session._closing = False
     outcome = await session.prompt("http://localhost/callback?code=SECRET&state=good")
     assert isinstance(outcome, Done)
     assert outcome.message == "Signed in; MCP server 'remote' is connected (tools: echo)."
@@ -426,3 +427,79 @@ async def test_session_prompt_takes_a_pasted_address_without_admitting_it(monkey
     with pytest.raises(RuntimeError, match="admitted"):
         await session.prompt("http://localhost/callback?code=SECRET&state=other")
     assert submitted == ["http://localhost/callback?code=SECRET&state=other"]
+
+
+async def test_session_prompt_with_attachments_says_they_were_not_sent(monkeypatch):
+    from nooa_atom.session.session import PASTED_SIGN_IN_MEDIA_NOTE, Session
+
+    class Servers:
+        async def pasted_sign_in(self, text):
+            return "Signed in; MCP server 'remote' is connected (tools: echo)."
+
+    monkeypatch.setattr(Session, "mcp_servers", lambda self: Servers())
+    session = Session.__new__(Session)
+    session._closed = session._closing = False
+    picture = object()  # never looked at: the sign-in takes the prompt first
+    outcome = await session.prompt(
+        "http://localhost/callback?code=SECRET&state=good", media=[picture]
+    )
+    assert outcome.message.endswith(PASTED_SIGN_IN_MEDIA_NOTE)
+    assert "SECRET" not in outcome.model_dump_json()
+
+
+async def test_a_closing_session_does_not_take_a_pasted_address(monkeypatch):
+    from nooa_atom.session.session import Session, SessionClosedError
+
+    taken = []
+
+    class Servers:
+        async def pasted_sign_in(self, text):
+            taken.append(text)
+            return "Signed in."
+
+    monkeypatch.setattr(Session, "mcp_servers", lambda self: Servers())
+    session = Session.__new__(Session)
+    session.id = "s1"
+    session._closed, session._closing = False, True
+    with pytest.raises(SessionClosedError):
+        await session.take_pasted_sign_in("http://localhost/callback?code=c&state=s")
+    assert taken == []
+
+
+def _confirming_session(on_yes):
+    from nooa_atom.session.session import Session
+    from nooa_atom.workspace.controls import ControlConfirm
+
+    session = Session.__new__(Session)
+    session.id = "s1"
+    session._closed = session._closing = False
+    session._command_confirms = {
+        "q1": ControlConfirm(review="r", question="q", title="t", fallback="f", on_yes=on_yes)
+    }
+    return session
+
+
+async def test_answer_command_says_when_the_confirmed_action_failed():
+    from nooa_atom.workspace.controls import ControlResult
+
+    async def fails():
+        return ControlResult.err("The definition changed while you reviewed it.")
+
+    answered = await _confirming_session(fails).answer_command("q1", True)
+    assert answered.failed and "changed" in answered.text
+    assert not (await _confirming_session(fails).answer_command("q1", False)).failed
+
+
+async def test_a_closing_session_drops_and_refuses_its_questions():
+    from nooa_atom.session.session import SessionClosedError
+
+    ran = []
+
+    async def on_yes():
+        ran.append(True)
+
+    session = _confirming_session(on_yes)
+    session._closing = True
+    with pytest.raises(SessionClosedError):
+        await session.answer_command("q1", True)
+    assert ran == []
