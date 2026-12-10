@@ -634,8 +634,7 @@ def _make_dynamic_class(
         "_tool_method_names",
         "_tool_output_schemas",
         "_tool_read_only",
-        # What ``MCPTool.__init__`` sets on the instance.
-        "_server_name",
+        "_server_name",  # these three: what MCPTool.__init__ sets on the instance
         "_refresh_ctx",
         "_session_owner",
         *dir(MCPTool),
