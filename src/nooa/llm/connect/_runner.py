@@ -13,7 +13,9 @@ adapter's own tests cover how it builds requests.
 Failures are read by their ``ModelError`` class (see ``default_failure``);
 a plugin may refine that per check (``ConnectPlugin.failure``). An
 ``AuthError`` stops the run. A candidate that doesn't load is ``invalid``
-and is never sent. The run stops before a check whose token estimate would
+and is never sent; so is a check whose call fails with ``ConfigError``
+(for example a setting LiteLLM won't send for the model), unless the
+plugin reads that failure as a finding. The run stops before a check whose token estimate would
 take it over ``budget_tokens``.
 
 The run closes the shared HTTP clients its loads added when it ends
@@ -296,9 +298,10 @@ async def _run_one(
                 if isinstance(caught, ModelError)
                 else CallTimeout(f"no reply within {check.timeout_seconds:g} seconds")
             )
-        if isinstance(exc, ConfigError):
+        refined = plugin.failure(check, exc)
+        if isinstance(exc, ConfigError) and refined is None:
             return None, result("invalid", detail=f"the check can't be sent: {exc.message}")
-        finding = plugin.failure(check, exc) or default_failure(check, exc)
+        finding = refined or default_failure(check, exc)
         return None, result(
             finding.status,
             detail=finding.detail,

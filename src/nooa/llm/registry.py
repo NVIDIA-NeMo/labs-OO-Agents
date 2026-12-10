@@ -158,6 +158,9 @@ _ADAPTERS: dict[str, AdapterSpec] = {
         max_output_tokens="max_tokens",
         reasoning_level="reasoning_effort",
         endpoint="api_base",
+        connect="nooa.llm.connect.plugins.litellm_chat:LiteLLMChatConnect",
+        connect_search="fallback",
+        connect_label="LiteLLM (chat)",
     ),
     "litellm-responses": AdapterSpec(
         adapter="nooa.llm.adapters.litellm_responses:LiteLLMResponsesAdapter",
@@ -165,6 +168,9 @@ _ADAPTERS: dict[str, AdapterSpec] = {
         max_output_tokens="max_output_tokens",
         reasoning_level="reasoning_effort",
         endpoint="api_base",
+        connect="nooa.llm.connect.plugins.litellm_responses:LiteLLMResponsesConnect",
+        connect_search="fallback",
+        connect_label="LiteLLM (responses)",
     ),
     "systemone-decisions": AdapterSpec(
         adapter="nooa.llm.adapters.systemone_decisions:SystemOneDecisionsAdapter",

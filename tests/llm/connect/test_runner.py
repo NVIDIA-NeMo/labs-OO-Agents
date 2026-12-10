@@ -254,6 +254,20 @@ def test_a_plugin_may_refine_a_failure():
     )
 
 
+def test_a_config_error_at_send_is_invalid_unless_the_plugin_reads_it():
+    ScriptAdapter.script.extend([ConfigError("setting x is not sent"), ConfigError("x again")])
+    plugin = ScriptPlugin()
+    [result] = run(plugin, SETTINGS, [text_check()])
+    assert result.status == "invalid" and "setting x is not sent" in result.detail
+    plugin.refine = lambda check, exc: Finding("failed", detail="x is not offered")
+    [result] = run(plugin, SETTINGS, [text_check()])
+    assert (result.status, result.detail, result.error) == (
+        "failed",
+        "x is not offered",
+        "ConfigError",
+    )
+
+
 def test_an_auth_failure_stops_the_run():
     ScriptAdapter.script.extend([AuthError("invalid key"), reply()])
     results = run(ScriptPlugin(), SETTINGS, [text_check("a"), text_check("b"), text_check("c")])
