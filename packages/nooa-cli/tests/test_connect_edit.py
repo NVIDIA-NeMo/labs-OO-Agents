@@ -1,307 +1,323 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Registry-based editing and credential selection never need discovery."""
+"""``nooa connect --edit-model``: start from a saved entry, check again, replace only it."""
 
-import os
+import socket
 
 import pytest
 import yaml
 from click.testing import CliRunner
 from nooa_cli.commands.connect import command
 
+from tests.llm.connect.chat_server import chat_endpoint
+
+KEY = "sk-edit-secret-123456"
+SAVED = """\
+# my models
+models:
+  other:
+    adapter: openai-chat
+    model: other
+    api_key_env: null
+  local:  # the local server
+    adapter: openai-chat
+    model: qwen3
+    base_url: https://vllm.example/v1
+    api_key_env: SERVER_KEY
+    temperature: 0.2
+    capabilities:
+      context_window: 32768
+  legacy:
+    model_name: openai/old
+    api_base: https://old.example/v1
+"""
+
 
 @pytest.fixture
-def registry(tmp_path, monkeypatch):
-    from nooa_cli.commands import _connect_prompts as _connect_prompts
-
-    from nooa import llm_config
-
-    monkeypatch.setattr(
-        _connect_prompts, "choose_reply_limit", lambda suggested, ceiling, **kw: suggested
-    )
-
-    path = tmp_path / "llm_config.yaml"
-    entry = {
-        "model_name": "openai/vendor/model",
-        "api_style": "chat",
-        "transport": "litellm",
-        "api_base": "https://api.test/v1",
-        "api_key_env": "EDIT_TEST_KEY",
-        "context_window": 50000,
-        "max_tokens": 8192,
-        "reasoning_levels": {"high": {"chat_template_kwargs": {"enable_thinking": True}}},
-        "reasoning_default": "high",
-        "extra_body": {"custom": 123},
-        "custom_metadata": "keep me",
-        "cache_breakpoint": None,
-    }
-    path.write_text(yaml.safe_dump({"models": {"saved": entry}}))
-    monkeypatch.setattr(llm_config, "llm_config_chain", lambda: [path])
-    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path))
-    monkeypatch.setenv("EDIT_TEST_KEY", "test-key")
-    return path, entry
+def registry(monkeypatch, tmp_path):
+    monkeypatch.setenv("SERVER_KEY", KEY)
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path / "project"))
+    monkeypatch.setattr(socket.socket, "connect", lambda *a, **k: pytest.fail("socket opened"))
+    path = tmp_path / "project" / "model_config.yaml"
+    path.parent.mkdir()
+    path.write_text(SAVED)
+    return path
 
 
-@pytest.mark.parametrize("selector", [[], ["saved"]])
-def test_edit_jumps_to_settings_preserving_custom_fields(registry, monkeypatch, selector):
-    from nooa_cli.commands import _connect_prompts as _connect_prompts
+def edit(args, answers):
+    with chat_endpoint() as bodies:
+        result = CliRunner().invoke(
+            command,
+            ["--no-metadata", *args],
+            input="".join(answer + "\n" for answer in answers),
+        )
+    assert KEY not in result.output
+    return result, bodies
 
-    from nooa.unifiedllm import connect
 
-    path, original = registry
+@pytest.mark.parametrize("selector", [["--edit-model", "local"], ["--edit-model"]])
+def test_edit_keeps_the_adapter_and_custom_settings_and_replaces_only_the_alias(registry, selector):
+    answers = [] if selector[-1] == "local" else ["local"]
+    # reply ceiling, write
+    result, bodies = edit([*selector, "--probe", "none"], [*answers, "", ""])
+    assert result.exit_code == 0, result.output
+    assert "Editing: local" in result.output
+    assert all(sent == [] for sent in bodies.values())  # the adapter is known: no find calls
+    text = registry.read_text()
+    assert text.startswith("# my models\n")
+    data = yaml.safe_load(text)["models"]
+    assert data["other"] == {"adapter": "openai-chat", "model": "other", "api_key_env": None}
+    assert data["local"]["temperature"] == 0.2
+    assert data["local"]["capabilities"] == {"context_window": 32768}
+    assert data["legacy"]["model_name"] == "openai/old"
 
-    async def forbidden(*args, **kwargs):
-        raise AssertionError("Editing does not discover models or fetch metadata")
 
-    monkeypatch.setattr(connect, "discover", forbidden)
-    monkeypatch.setattr(connect, "catalogue", forbidden)
-
-    def edit(data, **kwargs):
-        assert data["context_length"] == 50000
-        data["context_length"] = 64000
-        return data
-
-    monkeypatch.setattr(_connect_prompts, "edit_model_details", edit)
-    result = CliRunner().invoke(
-        command,
-        ["--edit-model", *selector, "--media-inputs", "", "--no-probe"],
-        input=("saved\n" if not selector else "")
-        + "default\nchange\nlimits\nrecommended\ndefault\nsave\ny\ny\n",
+def test_edit_runs_the_checks_again(registry):
+    # reply ceiling, budget, run checks, write
+    result, bodies = edit(
+        ["--edit-model", "local", "--levels", "low", "--test-media-inputs", "-"], ["", "", "", ""]
     )
     assert result.exit_code == 0, result.output
-    actual = yaml.safe_load(path.read_text())["models"]["saved"]
-    assert actual["context_window"] == 64000
-    for key in (
-        "model_name",
-        "transport",
-        "max_tokens",
-        "reasoning_levels",
-        "extra_body",
-        "custom_metadata",
-        "cache_breakpoint",
-    ):
-        assert actual[key] == original[key]
-    assert "Choose a provider" not in result.output
-    assert "Model server URL" not in result.output
+    assert bodies["openai-responses"] == [] and bodies["openai-chat"]
+    local = yaml.safe_load(registry.read_text())["models"]["local"]
+    assert local["capabilities"]["tools"] is True
+    assert local["capabilities"]["reasoning_levels"] == ["low"]
 
 
-def test_edit_cancel_preserves_file(registry, monkeypatch):
-    from nooa_cli.commands import _connect_prompts as _connect_prompts
-
-    path, _ = registry
-    before = path.read_bytes()
-    monkeypatch.setattr(_connect_prompts, "edit_model_details", lambda data, **kwargs: data)
-    result = CliRunner().invoke(
-        command,
-        ["--edit-model", "saved", "--media-inputs", "", "--no-probe"],
-        input="default\nsave\nn\n",
-    )
-    assert result.exit_code == 0, result.output
-    assert path.read_bytes() == before
-    assert not path.with_name("secrets.yaml").exists()
+def test_edit_cancel_preserves_the_file(registry):
+    result, _ = edit(["--edit-model", "local", "--probe", "none"], ["", "n"])
+    assert result.exit_code == 1
+    assert registry.read_text() == SAVED
 
 
-def test_edit_decision_model_preserves_flat_entry(registry):
-    path, _ = registry
-    original = {
-        "model_name": "decision-model",
-        "client_type": "decision",
-        "api_style": "systemone",
-        "endpoint": "https://decision.example/v1/systemone",
-        "api_key_env": "EDIT_TEST_KEY",
-        "custom_metadata": "keep me",
-    }
-    path.write_text(yaml.safe_dump({"models": {"saved": original}}))
-
-    result = CliRunner().invoke(
-        command,
-        ["--edit-model", "saved", "--no-probe", "--yes"],
-    )
-
-    assert result.exit_code == 0, result.output
-    actual = yaml.safe_load(path.read_text())["models"]["saved"]
-    for key, value in original.items():
-        assert actual[key] == value
-    assert "max_tokens" not in actual
-    assert "context_window" not in actual
-    assert "No context window selected" not in result.output
+def test_an_entry_in_the_old_format_must_be_set_up_again(registry):
+    result, _ = edit(["--edit-model", "legacy"], [])
+    assert result.exit_code == 1
+    assert "old format" in result.output
+    assert registry.read_text() == SAVED
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_endpoint_reuses_saved_variable_unless_explicit(registry, explicit):
-    path, _ = registry
-    argv = [
-        "new-model",
-        "--as",
-        "new-alias",
-        "--endpoint",
-        "https://api.test/v1/",
-        "--api-style",
-        "chat",
-        "--media-inputs",
-        "",
-        "--no-probe",
-        "--no-catalogue",
-        "--yes",
-    ]
-    if explicit:
-        argv += ["--api-key-env", "EXPLICIT_KEY"]
-    result = CliRunner().invoke(command, argv)
-    assert result.exit_code == 0, result.output
-    entry = yaml.safe_load(path.read_text())["models"]["new-alias"]
-    assert entry["api_key_env"] == ("EXPLICIT_KEY" if explicit else "EDIT_TEST_KEY")
-    assert "test-key" not in result.output
-
-
-@pytest.mark.parametrize("choice", ["y", "n"])
-def test_pasted_key_is_saved_only_with_separate_consent(registry, monkeypatch, choice):
-    path, _ = registry
-    monkeypatch.delenv("NEW_TEST_KEY", raising=False)
-    result = CliRunner().invoke(
-        command,
-        [
-            "model",
-            "--as",
-            "new",
-            "--endpoint",
-            "https://other.test/v1",
-            "--api-style",
-            "chat",
-            "--api-key-env",
-            "NEW_TEST_KEY",
-            "--prompt-key",
-            "--media-inputs",
-            "",
-            "--no-probe",
-            "--no-catalogue",
-        ],
-        input=f"private-value\n262144\n262144\nsave\ny\n{choice}\n",
-    )
-    assert result.exit_code == 0, result.output
-    secret = path.with_name("secrets.yaml")
-    assert secret.exists() == (choice == "y")
-    if choice == "y":
-        assert yaml.safe_load(secret.read_text()) == {"env": {"NEW_TEST_KEY": "private-value"}}
-        assert secret.stat().st_mode & 0o777 == 0o600
-    assert "private-value" not in result.output + path.read_text()
-    assert "NEW_TEST_KEY" not in os.environ
-
-
-def test_registry_matching_does_not_cross_server_paths(registry):
-    from nooa_cli.commands._connect_registry import credential_names
-
-    path, entry = registry
-    assert credential_names({"a": (entry, path)}, "https://api.test") == ["EDIT_TEST_KEY"]
-    assert credential_names({"a": (entry, path)}, "https://api.test/other/v1") == []
-    assert credential_names({"a": (entry, path)}, "https://different.test/v1") == []
-
-
-def test_selected_endpoint_key_reaches_runtime_http(registry, monkeypatch):
-    import httpx
-
-    from tests.unifiedllm.connect.connect_http import mock_http, response_body
-
-    sent = []
-
-    def handle(request):
-        sent.append(request)
-        assert request.headers["authorization"] == "Bearer test-key"
-        return httpx.Response(200, json=response_body("chat"))
-
-    mock_http(monkeypatch, handle)
-    result = CliRunner().invoke(
-        command,
-        [
-            "new-model",
-            "--as",
-            "new",
-            "--endpoint",
-            "https://api.test/v1",
-            "--api-style",
-            "chat",
-            "--no-catalogue",
-            "--probe",
-            "minimal",
-            "--yes",
-        ],
-    )
-    assert result.exit_code == 0, result.output
-    assert len(sent) == 1
-
-
-def test_final_save_cancel_does_not_persist_pasted_key(registry):
-    path, _ = registry
-    before = path.read_bytes()
-    result = CliRunner().invoke(
-        command,
-        [
-            "model",
-            "--as",
-            "new",
-            "--endpoint",
-            "https://api.test/v1",
-            "--api-style",
-            "chat",
-            "--api-key-env",
-            "NEW_TEST_KEY",
-            "--prompt-key",
-            "--media-inputs",
-            "",
-            "--no-probe",
-            "--no-catalogue",
-        ],
-        input="private-value\n262144\n262144\nsave\nn\n",
-    )
-    assert result.exit_code == 0, result.output
-    assert path.read_bytes() == before
-    assert not path.with_name("secrets.yaml").exists()
-
-
-def test_edit_model_with_working_dir_warns_when_source_is_not_the_target(
-    registry, tmp_path, monkeypatch
-):
-    """--edit-model finds an alias via entries(), which only redirects to
-    the --working-dir target's own file when that file already exists on
-    disk (it cannot read a file that isn't there yet) -- otherwise the
-    alias comes from the general chain instead. Saving that into the
-    working-dir target without saying so looks like an in-place edit of the
-    target's own prior settings, when it is actually a copy of a different
-    file's data into a project that never defined this alias.
-    """
-    from nooa_cli.commands import _connect_prompts as _connect_prompts
-
-    from nooa.unifiedllm import connect
-
-    path, _ = registry
-
-    async def forbidden(*args, **kwargs):
-        raise AssertionError("Editing does not discover models or fetch metadata")
-
-    monkeypatch.setattr(connect, "discover", forbidden)
-    monkeypatch.setattr(connect, "catalogue", forbidden)
-    monkeypatch.setattr(
-        _connect_prompts, "choose_reply_limit", lambda suggested, ceiling, **kw: suggested
-    )
-
-    target = tmp_path / "target_project"
-    target.mkdir()
-    result = CliRunner().invoke(
-        command,
+def test_an_explicit_endpoint_or_key_variable_overrides_the_saved_one(registry, monkeypatch):
+    monkeypatch.setenv("OTHER_KEY", KEY)
+    result, _ = edit(
         [
             "--edit-model",
-            "saved",
-            "--working-dir",
-            str(target),
-            "--media-inputs",
-            "",
-            "--no-probe",
-            "--yes",
+            "local",
+            "--probe",
+            "none",
+            "--api-key-env",
+            "OTHER_KEY",
+            "--endpoint",
+            "https://vllm2.example/v1",
         ],
+        ["", ""],
     )
     assert result.exit_code == 0, result.output
-    normalized_output = " ".join(result.output.split())
-    assert "Editing saved from" in normalized_output
-    assert "does not define" in normalized_output and "yet" in normalized_output
-    assert "copying it in from" in normalized_output
-    saved = yaml.safe_load((target / ".nooa" / "llm_config.yaml").read_text())
-    assert saved["models"]["saved"]["model_name"] == "openai/vendor/model"
+    local = yaml.safe_load(registry.read_text())["models"]["local"]
+    assert local["api_key_env"] == "OTHER_KEY"
+    assert local["base_url"] == "https://vllm2.example/v1"
+
+
+def test_edit_keeps_a_hand_set_reply_limit_and_a_decision_timeout(registry):
+    registry.write_text(
+        SAVED
+        + """\
+  tuned:
+    adapter: openai-chat
+    model: qwen3
+    base_url: https://vllm.example/v1
+    api_key_env: SERVER_KEY
+    capabilities:
+      context_window: 32768
+      max_output_tokens: 4096
+  triage:
+    adapter: systemone-decisions
+    model: typesafe/jev-1.13
+    endpoint: https://decide.example/v1/decisions
+    api_key_env: SERVER_KEY
+    timeout: 90.0
+"""
+    )
+    # reply ceiling, write
+    result, _ = edit(["--edit-model", "tuned", "--probe", "none"], ["", ""])
+    assert result.exit_code == 0, result.output
+    tuned = yaml.safe_load(registry.read_text())["models"]["tuned"]
+    assert tuned["capabilities"] == {"context_window": 32768, "max_output_tokens": 4096}
+    # image transport, image opt-in, write
+    result, _ = edit(["--edit-model", "triage", "--probe", "none"], ["", "", ""])
+    assert result.exit_code == 0, result.output
+    triage = yaml.safe_load(registry.read_text())["models"]["triage"]
+    assert triage["timeout"] == 90.0
+
+
+def test_max_output_tokens_option_sets_the_reply_limit(registry):
+    result, _ = edit(
+        ["--edit-model", "local", "--probe", "none", "--max-output-tokens", "2048"], ["", ""]
+    )
+    assert result.exit_code == 0, result.output
+    local = yaml.safe_load(registry.read_text())["models"]["local"]
+    assert local["capabilities"]["max_output_tokens"] == 2048
+
+
+def test_edit_keeps_the_media_output_connect_does_not_check(registry):
+    registry.write_text(
+        SAVED
+        + """\
+  speaker:
+    adapter: openai-chat
+    model: qwen3
+    base_url: https://vllm.example/v1
+    api_key_env: SERVER_KEY
+    modalities: [text, audio]
+    audio: {voice: alloy, format: wav}
+    capabilities:
+      context_window: 32768
+      media_output: [audio/wav]
+"""
+    )
+    result, _ = edit(["--edit-model", "speaker", "--probe", "none", "--yes"], [])
+    assert result.exit_code == 0, result.output
+    speaker = yaml.safe_load(registry.read_text())["models"]["speaker"]
+    assert speaker["capabilities"]["media_output"] == ["audio/wav"]
+
+
+def test_a_change_while_the_replace_question_is_open_is_a_conflict(registry, monkeypatch):
+    import types
+
+    from nooa_cli.commands import _connect_flow as flow
+    from nooa_cli.commands import _connect_wizard as wizard
+
+    from nooa.llm.connect import WriteError
+
+    target = registry.parent / "other.yaml"
+    target.write_text("models:\n  work:\n    adapter: openai-chat\n    model: first-seen\n")
+
+    def confirm(text, default=False):
+        if "Replace" in text:  # another writer replaces the alias meanwhile
+            target.write_text("models:\n  work:\n    adapter: openai-chat\n    model: theirs\n")
+        return True
+
+    monkeypatch.setattr(wizard.prompts, "confirm", confirm)
+    where = flow.endpoint("m1", base_url="https://vllm.example/v1", api_key_env=None)
+    setup = wizard.Setup(
+        opts=types.SimpleNamespace(output=target, output_given=True, working_dir=None, yes=False),
+        plan=flow.make_plan("openai-chat", where, {}),
+        alias="work",
+        model="m1",
+    )
+    with pytest.raises(WriteError):
+        wizard._save(setup)
+    assert "model: theirs" in target.read_text()
+
+
+def test_an_edit_is_not_saved_over_a_change_made_since_it_started(registry, monkeypatch):
+    from nooa_cli.commands import _connect_wizard as wizard
+
+    def checks(setup):  # another writer changes the alias while the checks run
+        registry.write_text(registry.read_text().replace("model: qwen3", "model: theirs"))
+
+    monkeypatch.setattr(wizard, "_checks", checks)
+    result, _ = edit(["--edit-model", "local", "--yes"], [])
+    assert result.exit_code != 0, result.output
+    assert "changed during the edit" in result.output
+    local = yaml.safe_load(registry.read_text())["models"]["local"]
+    assert local["model"] == "theirs" and local["temperature"] == 0.2
+
+
+def test_an_edit_starts_from_the_entry_it_compares_against(registry, monkeypatch):
+    from nooa_cli.commands import _connect_registry as reg
+
+    original = reg.entries
+
+    def entries(extra_path=None):  # another writer changes the alias right after this read
+        found = original(extra_path)
+        registry.write_text(registry.read_text().replace("model: qwen3", "model: theirs"))
+        return found
+
+    monkeypatch.setattr(reg, "entries", entries)
+    result, _ = edit(["--edit-model", "local", "--probe", "none", "--yes"], [])
+    assert result.exit_code == 0, result.output
+    local = yaml.safe_load(registry.read_text())["models"]["local"]
+    # Built from the same read as the snapshot: their change is not silently undone.
+    assert local["model"] == "theirs" and local["temperature"] == 0.2
+
+
+def test_an_edit_saved_to_another_file_asks_before_replacing_an_alias_found_there(
+    registry, monkeypatch
+):
+    from nooa_cli.commands import _connect_wizard as wizard
+
+    other = registry.parent / "other.yaml"
+
+    def checks(setup):  # the other file gains the alias after the edit started
+        other.write_text("models:\n  local:\n    adapter: openai-chat\n    model: theirs\n")
+
+    asked = []
+
+    def confirm(text, default=False):
+        asked.append(text)
+        return "Replace" not in text  # refuse the replacement
+
+    monkeypatch.setattr(wizard, "_checks", checks)
+    monkeypatch.setattr(wizard.prompts, "confirm", confirm)
+    # reply ceiling, then (after refusing to replace) another alias
+    result, _ = edit(["--edit-model", "local", "--output", str(other)], ["", "local-2"])
+    assert result.exit_code == 0, result.output
+    assert any("local already exists" in text and "Replace" in text for text in asked)
+    models = yaml.safe_load(other.read_text())["models"]
+    assert models["local"]["model"] == "theirs"
+    assert models["local-2"]["model"] == "qwen3"
+
+
+def test_the_guided_check_record_does_not_replace_an_old_llm_config(registry):
+    legacy = registry.parent / "llm_config.yaml"
+    legacy.write_text("models:\n  work:\n    model_name: openai/old\n")
+    result, _ = edit(["--edit-model", "local", "--yes", "--save-checks", str(legacy)], [])
+    assert result.exit_code == 1, result.output
+    assert "not a check record" in result.output
+    assert legacy.read_text() == "models:\n  work:\n    model_name: openai/old\n"
+    assert registry.read_text() == SAVED  # nothing saved either
+
+
+def _key_setup():
+    import types
+
+    return types.SimpleNamespace(api_key="sk-new-key-123456", api_key_env="NEW_KEY")
+
+
+def _secrets(registry):
+    path = registry.parent.parent / "user" / "secrets.yaml"
+    return (yaml.safe_load(path.read_text()) or {}).get("env") if path.exists() else None
+
+
+def test_a_failed_save_takes_back_a_new_key_an_unchanged_entry_already_named(registry, monkeypatch):
+    from nooa_cli.commands import _connect_flow as flow
+    from nooa_cli.commands import _connect_wizard as wizard
+
+    registry.write_text(registry.read_text().replace("SERVER_KEY", "NEW_KEY"))
+
+    def failing_save(*args, **kwargs):
+        raise OSError("disk full")  # before the entry was replaced
+
+    monkeypatch.setattr(flow, "save", failing_save)
+    with pytest.raises(wizard.Stop):
+        wizard._save_with_key(_key_setup(), registry, "local", {}, [], None)
+    assert "NEW_KEY" not in (_secrets(registry) or {})  # the old entry does not get the new key
+
+
+def test_a_failed_save_keeps_a_new_key_another_entry_took_meanwhile(registry, monkeypatch):
+    from nooa_cli.commands import _connect_flow as flow
+    from nooa_cli.commands import _connect_wizard as wizard
+
+    def failing_save(*args, **kwargs):  # another writer adds an entry reading the key
+        registry.write_text(
+            registry.read_text()
+            + "  theirs:\n    adapter: openai-chat\n    model: m\n    api_key_env: NEW_KEY\n"
+        )
+        raise OSError("disk full")
+
+    monkeypatch.setattr(flow, "save", failing_save)
+    with pytest.raises(wizard.Stop):
+        wizard._save_with_key(_key_setup(), registry, "fresh", {}, [], None)
+    assert (_secrets(registry) or {}).get("NEW_KEY") == "sk-new-key-123456"
