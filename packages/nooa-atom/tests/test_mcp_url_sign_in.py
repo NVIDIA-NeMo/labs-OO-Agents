@@ -24,6 +24,13 @@ servers = fixtures.servers
 oauth_server = fixtures.oauth_server
 
 
+@pytest.fixture(autouse=True)
+def _local_session(monkeypatch):
+    """Not over SSH or in a sandbox, whatever shell runs the tests; a test may set them."""
+    for variable in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "SANDBOX_VM_ID", "SBX_NO_DISPLAY"):
+        monkeypatch.delenv(variable, raising=False)
+
+
 async def _get(url: str) -> httpx.Response:
     async with httpx.AsyncClient(trust_env=False) as client:
         return await client.get(url)
@@ -583,6 +590,8 @@ async def test_an_address_the_listener_took_is_still_taken_when_pasted(servers, 
         await _get(location)  # the listener takes it; the exchange may still run
         assert servers.pasted_sign_in_name(location) == "remote"
         assert "is connected" in await servers.pasted_sign_in(location)
+        # The pasted prompt showed the outcome: the URL handler does not show it again.
+        assert servers.finished_by_paste("remote")
         assert "is connected" in await servers.wait_sign_in("remote")
         assert servers.pasted_sign_in_name(location) == "remote"
         assert "is connected" in await servers.pasted_sign_in(location)
@@ -600,6 +609,30 @@ async def test_a_refused_paste_does_not_hide_the_later_outcome(servers, oauth_se
         refused = f"{address}&error=access_denied"
         assert "did not connect" in await servers.pasted_sign_in(refused)
         assert not servers.finished_by_paste("remote")
+        assert "is connected" in await servers.pasted_sign_in(address)
+    finally:
+        await servers.aclose()
+
+
+async def test_a_pasted_sign_in_waits_for_a_slow_connection(servers, oauth_server, monkeypatch):
+    """A connection still listing its tools is not reported as failed: the paste waits."""
+    from nooa.mcp import MCPManager
+
+    original = MCPManager.create_url_server
+
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(0.3)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(MCPManager, "create_url_server", slow)
+    # Any caller-side wait shorter than the connection (there was one of 60 s).
+    monkeypatch.setattr(mcp_servers, "_FINISH_SIGN_IN_SECONDS", 0.05, raising=False)
+    servers.register("remote", url=oauth_server.url)
+    approve(servers, "remote")
+    with pytest.raises(MCPSignInRequired):
+        await servers.connect(["remote"])
+    try:
+        address = await asyncio.to_thread(oauth_server.consent, servers.sign_in_url("remote"))
         assert "is connected" in await servers.pasted_sign_in(address)
     finally:
         await servers.aclose()

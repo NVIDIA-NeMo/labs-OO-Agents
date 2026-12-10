@@ -83,8 +83,6 @@ from nooa_atom.workspace.mcp_approval import (
 logger = logging.getLogger(__name__)
 
 _ALLOWED_CONNECT_KWARGS = {"tool_call_timeout"}
-# How long /mcp auth waits for the token exchange and tool listing to finish.
-_FINISH_SIGN_IN_SECONDS = 60.0
 
 State = Literal["available", "active", "connected", "needs-auth", "failed"]
 
@@ -988,12 +986,13 @@ class MCPServers:
             )
         if not pending.signin.answered:  # else the listener took it: wait for its outcome
             pending.signin.complete(pasted)
-            # Only an accepted address: a refused one must not hide a later outcome.
-            self._pasted_names.add(name)
-        try:
-            await asyncio.wait_for(asyncio.shield(pending.task), _FINISH_SIGN_IN_SECONDS)
-        except Exception:
-            pass
+        # Only an accepted (or already taken) address: a refused one raised above and
+        # must not hide a later outcome.
+        self._pasted_names.add(name)
+        # Until it ends (its steps have their own deadlines); wait, not shield: a
+        # cancelled caller leaves the connection running.
+        await asyncio.wait({pending.task})
+        await asyncio.sleep(0)  # let the task's completion callback run first
         return self._sign_in_outcome(name)
 
     def _sign_in_outcome(self, name: str) -> str:
