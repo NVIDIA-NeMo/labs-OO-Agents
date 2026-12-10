@@ -180,6 +180,68 @@ async def test_closing_the_session_during_the_question_cancels_the_prompt(
     assert probe == []
 
 
+class _Rpc:
+    """The JSON-RPC connection under the fake client: request ids and notifications."""
+
+    def __init__(self, client) -> None:
+        self.client = client
+        self._next_request_id = 7
+
+    async def send_notification(self, method, params=None):
+        self.client.log.append(("notification", method, params))
+
+
+async def test_stop_during_the_question_withdraws_it_and_does_not_approve(
+    atom_adapter, workspace, client, probe
+):
+    asked = asyncio.Event()
+
+    async def hold(session_id, tool_call, options, **kwargs):
+        asked.set()
+        await asyncio.Event().wait()  # the person never answers
+
+    client.request_permission = hold
+    client._conn = _Rpc(client)
+    adapter = await atom_adapter([])
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    prompt = asyncio.ensure_future(adapter.prompt(session_id, [text_block("/mcp approve probe")]))
+    await asyncio.wait_for(asked.wait(), TIMEOUT)
+    await adapter.cancel(session_id)
+    response = await asyncio.wait_for(prompt, TIMEOUT)
+    assert response.stop_reason == "cancelled"
+    assert ("notification", "$/cancel_request", {"requestId": 7}) in client.log
+    assert not _servers(adapter.session(session_id)).is_approved("probe")
+    assert probe == []
+
+
+async def test_stop_while_the_approved_server_connects_ends_the_prompt_cancelled(
+    atom_adapter, workspace, client, monkeypatch, probe
+):
+    connecting, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_create(name, *, command, **kwargs):
+        connecting.set()
+        await release.wait()
+        probe.append(command)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(MCPManager, "create_stdio_server", slow_create)
+    client.permission_answers = [_allow()]
+    adapter = await atom_adapter([])
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    prompt = asyncio.ensure_future(adapter.prompt(session_id, [text_block("/mcp approve probe")]))
+    await asyncio.wait_for(connecting.wait(), TIMEOUT)
+    await adapter.cancel(session_id)
+    release.set()
+    response = await asyncio.wait_for(prompt, TIMEOUT)
+    assert response.stop_reason == "cancelled"
+    # What the approval did stays done, and its card says so.
+    session = adapter.session(session_id)
+    assert _servers(session).is_approved("probe")
+    [closed] = client.updates(session_id, ToolCallProgress)
+    assert closed.status == "completed"
+
+
 async def test_approve_says_when_the_definition_was_removed_before_it_connected():
     from nooa_atom.workspace.controls import MCPControl
 

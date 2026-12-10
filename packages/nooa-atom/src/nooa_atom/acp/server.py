@@ -1549,7 +1549,8 @@ class AtomACPAgent:
         assert confirm is not None
         epoch = self._ask_epochs.get(session.id, 0)
         tool_call_id = f"confirm-{confirm.id}"
-        request = self._require_conn().request_permission(
+        conn = self._require_conn()
+        request = conn.request_permission(
             session_id=session.id,
             tool_call=ToolCallUpdate(
                 tool_call_id=tool_call_id,
@@ -1564,7 +1565,8 @@ class AtomACPAgent:
                 PermissionOption(option_id="cancel", name="Cancel", kind="reject_once"),
             ],
         )
-        response = await self._client_call(session.id, request)
+        # Stop withdraws the question ($/cancel_request); the answer stays "no".
+        response = await self._client_call(session.id, _withdrawable(conn, request))
         if response is _CANCELLED or not self._client_answer_is_current(session, bridge, epoch):
             # A closing session already dropped the question.
             with suppress(SessionClosedError):
@@ -1587,6 +1589,10 @@ class AtomACPAgent:
             answered = CommandResult(text=f"Confirmation failed: {exc}", failed=True)
         status = "completed" if yes and not answered.failed else "failed"
         bridge.publish(update_tool_call(tool_call_id, status=status))
+        if not self._client_answer_is_current(session, bridge, epoch):
+            # Stop came while the action ran: what it did stays done (the card says so).
+            await bridge.flush()
+            return PromptResponse(stop_reason="cancelled")
         if answered.confirm is not None:
             return await self._confirm_command(session, bridge, answered)
         return await self._say(bridge, answered.text)
