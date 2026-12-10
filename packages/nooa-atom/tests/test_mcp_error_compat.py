@@ -13,8 +13,8 @@ def test_both_mcp_skill_modules_agree_on_the_error_class():
 
 
 async def test_the_sign_in_response_timeout_is_the_sdks_request_timeout():
-    """The timeout nooa-atom enforces itself reads like the SDK's own. (The tool retires a session
-    whose call took its whole timeout, ``nooa.mcp.tool._timed_out``, whatever the error says.)"""
+    """The timeout nooa-atom enforces itself reads like the SDK's own: its code ends the session
+    as the SDK's does (``nooa.mcp.tool._breaks_session``)."""
 
     class _Budget:
         def expired(self) -> bool:

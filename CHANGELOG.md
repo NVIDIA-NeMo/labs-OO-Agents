@@ -45,7 +45,10 @@ to follow semantic versioning.
   read timeout (the call timeout), ends the transport: the other calls in
   flight on it fail with their outcome unknown (an SSE reply's sibling goes
   on); the event stream's GET and the session's DELETE keep the call timeout
-  (the close cancels a DELETE that hangs after its bound). In nooa-atom, forgetting a sign-in disconnects that URL in every
+  (the close cancels a DELETE that hangs after its bound). The SDK's own
+  give-ups end a session without a ping: "Connection closed" (code -32000,
+  those exact words) and any error with the timeout code -32001, also when a
+  server sends it; a server's other -32000 errors keep the session. In nooa-atom, forgetting a sign-in disconnects that URL in every
   view of the agent tree. Known limits: one call's timeout ends its session, and
   the server's state with it (a stdio process); the OAuth provider's lock
   serializes JSON replies; an HTTP error to the

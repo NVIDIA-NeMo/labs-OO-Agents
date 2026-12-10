@@ -122,10 +122,6 @@ class _Session:
             except (anyio.ClosedResourceError, anyio.BrokenResourceError):
                 raise MCPError(CONNECTION_CLOSED, "Connection closed")  # noqa: B904
 
-    async def send_ping(self):
-        if self.closed or self.gone:
-            raise MCPError(CONNECTION_CLOSED, "Connection closed")
-
     async def call_tool(self, name, args):
         if self.closed:
             await self.send_request(anyio.ClosedResourceError())  # a closed stream: not written
@@ -952,38 +948,29 @@ async def test_a_401_with_several_calls_in_flight_sends_none_of_them_again():
         _answer(-32000, "upstream gateway: Session terminated by peer"),
         _answer(-32603, "Connection closed"),
         _answer(-32000, "internal server error"),
-        _answer(REQUEST_TIMEOUT, "the upstream service did not answer"),
         _answer(PARSE_ERROR, "Parse error"),
         _answer(INTERNAL_ERROR, "Server returned an error: quota"),
-        # The SDK's own codes, with words that only start like the SDK's fixed messages.
-        _answer(REQUEST_TIMEOUT, "Request timed out waiting for the upstream API"),
-        _answer(REQUEST_TIMEOUT, "Timed out talking to the database"),
-        _answer(CONNECTION_CLOSED, "Connection closed by upstream database"),
-        _answer(CONNECTION_CLOSED, "SSE stream of the upstream service closed"),
         _answer(INTERNAL_ERROR, "Server returned an error response from the backend"),
         _answer(INVALID_REQUEST, "Unexpected content type in the tool's arguments"),
+        _answer(CONNECTION_CLOSED, "Connection closed by upstream database"),
+        _answer(CONNECTION_CLOSED, "SSE stream of the upstream service closed"),
     ],
     ids=[
         "timed-out-text",
         "session-terminated-text",
         "connection-closed-text",
         "generic-code",
-        "timeout-code-from-the-server",
         "parse-error-from-the-server",
         "internal-error-from-the-server",
-        "request-timed-out-upstream",
-        "timed-out-database",
-        "connection-closed-upstream",
-        "sse-stream-upstream",
         "error-response-from-backend",
         "unexpected-content-type-in-arguments",
+        "connection-closed-upstream",
+        "sse-stream-upstream",
     ],
 )
 async def test_a_server_answer_that_only_resembles_a_dead_session_keeps_the_session(answer):
     # -32000 is JSON-RPC's generic "server error", and servers word their errors freely. A
-    # server's answer keeps the session whatever its code: even the codes the SDK uses for a
-    # closed connection and a timeout (the session still answers a ping; the call did not take
-    # its whole timeout).
+    # server's answer keeps the session whatever its words.
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
@@ -992,6 +979,27 @@ async def test_a_server_answer_that_only_resembles_a_dead_session_keeps_the_sess
         await tool._call_tool("bump")
     assert await tool._call_tool("bump") == "bump:3"
     assert client.opened == 1  # and no second attempt of the failed call
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [_answer(CONNECTION_CLOSED, "Connection closed"), _answer(REQUEST_TIMEOUT, "anything")],
+    ids=["connection-closed", "timeout-code"],
+)
+async def test_an_error_the_sdk_gives_up_with_ends_the_session(answer):
+    # The SDK's writer ended ("Connection closed": every later call failed at once) or the call
+    # took its whole timeout: the next call opens a new session. A server that sends the same
+    # answer itself only costs a new session.
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script.append(answer)
+    with pytest.raises(RuntimeError, match="its outcome is unknown"):
+        await tool._call_tool("bump")
+    assert await tool._call_tool("bump") == "bump:1"
+    assert client.opened == 2
     await close_tool(tool)
 
 
