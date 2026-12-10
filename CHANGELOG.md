@@ -6,6 +6,11 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Connect: `connect.openrouter_entry(record)` returns the entry Connect saves
+  for an OpenRouter catalogue record, without test calls, and
+  `connect.saved_entry(entry)` the form `write()` saves (normalised, without
+  `provenance`); `write()` uses it. `connect.catalogue()` takes `timeout=`
+  and `outputs=` (defaults unchanged: 30 seconds, `"text,decisions"`).
 - `BashSession.close()` now kills the processes that a cancelled timeout
   escalation still owed a SIGKILL, also with `keep_background_on_close`.
   Before, only the next command killed them, so closing the session left
