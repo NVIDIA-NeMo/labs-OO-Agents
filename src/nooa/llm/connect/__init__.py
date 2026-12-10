@@ -9,10 +9,19 @@ which the adapter table names (``nooa.llm.registry.load_connect_plugin``);
 LLM adapters and decision adapters have the same plugin interface. Adding a
 provider means adding an adapter and its plugin.
 
+``run_checks`` sends a plugin's checks through ``load_llm`` and the real
+adapter (``load_decision_model`` for decision adapters) and yields a
+``CheckResult`` per check; ``save_checks`` keeps the record.
+``secret_values`` names what Connect hides from every text it shows or
+keeps: the values of the variables the ``*_env`` settings name and the
+credential headers of the ``*headers`` settings.
 ``write_entry`` saves a checked entry into an LLM config file, with the
 plugin's optional preferences as comments.
 """
 
+from nooa.llm.connect._records import CheckResult, check_record, save_checks
+from nooa.llm.connect._runner import default_failure, run_checks
+from nooa.llm.connect._secrets import secret_values
 from nooa.llm.connect._types import (
     Check,
     ConnectPlugin,
@@ -35,6 +44,7 @@ from nooa.llm.connect._write import (
 __all__ = [
     "ALIAS_MISSING",
     "Check",
+    "CheckResult",
     "ConnectPlugin",
     "Endpoint",
     "Finding",
@@ -44,7 +54,12 @@ __all__ = [
     "WriteError",
     "alias_target",
     "check_entry",
+    "check_record",
+    "default_failure",
     "registry_write_lock",
     "render_entry",
+    "run_checks",
+    "save_checks",
+    "secret_values",
     "write_entry",
 ]
