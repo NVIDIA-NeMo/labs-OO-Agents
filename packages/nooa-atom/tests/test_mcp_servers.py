@@ -495,6 +495,19 @@ def test_share_from_skips_a_server_this_view_defines_differently(tmp_path, monke
     assert "probe" not in other.connected()
 
 
+def test_share_from_keeps_a_server_this_view_connected_itself(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    parent._connected["probe"] = object()
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    own = object()
+    child._connected["probe"] = own
+    assert child.share_from(parent) == [
+        "MCP server 'probe' was not shared: it is connected here already"
+    ]
+    assert child.tool("probe") is own and "probe" not in child._borrowed
+
+
 def _recording(released):
     """A ``_SessionOwner.submit`` that records the owner and answers at once (no thread)."""
     from nooa.mcp import tool as mcp_tool

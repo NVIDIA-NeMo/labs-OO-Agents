@@ -957,6 +957,8 @@ class MCPServers:
                 self._registered_server_names.add(name)
                 self._settings_server_names.discard(name)
             mismatch = None if granted else self._definition_mismatch(parent, name)
+            if not mismatch and self._connected.get(name, tool) is not tool:
+                mismatch = "it is connected here already"
             if mismatch:
                 warnings.append(f"MCP server {name!r} was not shared: {mismatch}")
                 continue

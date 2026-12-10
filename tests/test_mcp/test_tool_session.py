@@ -1018,8 +1018,8 @@ async def test_a_retired_tool_does_not_open_a_session_for_a_reference_somebody_k
     release_tool(tool)  # what the owner does when it disconnects the server
     with pytest.raises(RuntimeError, match="was disconnected"):
         await tool._call_tool("bump")
-    await asyncio.sleep(0.01)
-    assert (client.opened, client.open_now) == (1, 0)
+    await _until(lambda: client.open_now == 0)
+    assert client.opened == 1
 
 
 def test_the_sse_client_asks_for_a_session_per_call_and_the_others_keep_one():
@@ -1030,13 +1030,14 @@ def test_the_sse_client_asks_for_a_session_per_call_and_the_others_keep_one():
     assert MCPStdioClient.reuse_session is True and MCPStreamableHTTPClient.reuse_session is True
 
 
-def test_a_server_tool_named_like_a_member_of_the_tool_class_is_refused():
+@pytest.mark.parametrize("name", ["_call_tool", "_session_owner"])
+def test_a_server_tool_named_like_a_member_of_the_tool_class_is_refused(name):
     from mcp.types import ListToolsResult, Tool
 
     from nooa.mcp.tool import _create_tool_instance
 
     listed = ListToolsResult(
-        tools=[Tool(name="_call_tool", description="x", inputSchema={"type": "object"})]
+        tools=[Tool(name=name, description="x", inputSchema={"type": "object"})]
     )
     with pytest.raises(ValueError, match="reserved method name"):
         _create_tool_instance("server", _Client(), listed)

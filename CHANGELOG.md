@@ -41,11 +41,10 @@ to follow semantic versioning.
   to a call reads "Server returned an error response", without the status
   (previously "refused the request with HTTP 429"). So does an HTTP error to
   `initialize` (`SessionOpenRefused` and `SessionOpenFailed` are gone; the call
-  is `MCPCallNotSent`). An HTTP error to a notification, or to the client's
-  reply to a server's request, is ignored; a call that waits on that reply
-  fails at its timeout. A notification the server never answers ends the
-  SDK's writer at the read timeout; the next call fails "Connection closed"
-  and opens a new session. A request that cannot connect ends the transport,
+  is `MCPCallNotSent`). Any other HTTP error to a notification, or to the
+  client's reply to a server's request (all but the 404 and 401 above), is
+  ignored; a call that waits on that reply fails at its timeout. A request
+  that cannot connect ends the transport,
   and the other calls in flight on it fail with their outcome unknown. The
   session's httpx2 client has only a connect timeout: the SDK's call timeout
   is a call's one clock (an httpx2 read timeout of one POST ended the whole
@@ -55,7 +54,9 @@ to follow semantic versioning.
   the agent tree.
   Known limits:
   - A server stuck for good makes every later call wait its full timeout; the
-    session is not replaced (as in Codex).
+    session is not replaced (as in Codex). One that never answers a
+    notification (the SDK's courtesy cancel after a timeout) blocks the SDK's
+    writer: later calls then wait until their caller gives up.
   - The OAuth provider's lock serializes JSON replies.
   - When the event stream's GET fails, the server's own messages are lost.
   - A call sent on a session that had died unnoticed (a killed stdio server)
