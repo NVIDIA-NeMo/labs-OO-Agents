@@ -516,6 +516,10 @@ async def run_payload(
 
     def checkpoint(episode) -> None:
         nonlocal checkpointed
+        if stop["signal"]:
+            # The stop already wrote the deadline result, with the policy's verdict. A call that
+            # ends while the run winds down must not replace it with a save that carries none.
+            return
         write(episode, lean=True)
         checkpointed = True
 

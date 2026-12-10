@@ -1118,6 +1118,70 @@ async def test_worker_checkpoints_its_episode_on_sigterm(tmp_path):
     assert episode.runtime["python"] == sys.executable
 
 
+async def test_a_call_that_ends_after_the_stop_does_not_replace_the_deadline_result(
+    tmp_path, monkeypatch
+):
+    """SIGTERM writes the deadline result first and then cancels the run. A task tool call that
+    the cancellation ends must not save over that result on its way out."""
+    import os
+    import signal
+
+    from nooa_bench import gym_worker
+
+    started = asyncio.Event()
+
+    async def stalled_post(self, url, json=None, headers=None):
+        started.set()
+        await asyncio.Event().wait()  # until the run is cancelled
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", stalled_post)
+    bound: list = []
+
+    class ToolUser(ShellAgent):
+        async def use_tool(self, task: str) -> str:
+            return await bound[0].callable()
+
+    imports = {"tests:ToolUser": ToolUser, "tests:bind": lambda agent, tools: bound.extend(tools)}
+    original_import = gym_worker._import
+    monkeypatch.setattr(
+        gym_worker, "_import", lambda name: imports.get(name) or original_import(name)
+    )
+    written: list[tuple[str, str | None]] = []
+    original_to_json = GymEpisode.to_json
+
+    def recording_to_json(self, **kwargs):
+        written.append((self.stop_reason, self.runtime.get("teardown")))
+        return original_to_json(self, **kwargs)
+
+    monkeypatch.setattr(GymEpisode, "to_json", recording_to_json)
+    result = tmp_path / "result.json"
+    run = asyncio.create_task(
+        gym_worker.run_payload(
+            {
+                "task": "use the tool",
+                "agent": "tests:ToolUser",
+                "turn_method": "use_tool",
+                "tool_binding": "tests:bind",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                "tools": [{"type": "function", "name": "wait", "description": "Wait."}],
+                "tool_access": {"base_url": "http://127.0.0.1:1", "headers": {}, "cookies": {}},
+            },
+            result,
+            handle_sigterm=True,
+        )
+    )
+    async with asyncio.timeout(30):
+        await started.wait()
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.gather(run, return_exceptions=True)
+    # The deadline save, then the final write as the run wound down: no save from the tool call
+    # that the cancellation ended (it would show as a `checkpoint` that the stop relabelled).
+    assert written and all(stop == "timeout_exceeded" for stop, _ in written)
+    assert not any((teardown or "").startswith("checkpoint") for _, teardown in written)
+    assert GymEpisode.from_json(result.read_text()).stop_reason == "timeout_exceeded"
+
+
 async def test_an_interrupt_that_declines_lets_the_cancellation_propagate():
     """`interrupt` returning None is the worker's answer to any cancellation it did not ask for."""
     log: list[dict] = []
