@@ -420,8 +420,9 @@ class ActivityShellTools(Skill):
         # Shorten the shell's Text, not the string rendered from it (#686).
         output, output_truncated = _command_output(
             command_id,
-            _card_text(result.stdout_text, result.stdout),
-            _card_text(result.stderr_text, result.stderr),
+            # An older core's ShellResult has neither attribute: cut its strings.
+            _card_text(getattr(result, "stdout_text", None), result.stdout),
+            _card_text(getattr(result, "stderr_text", None), result.stderr),
         )
         if output is not None:
             self._emit(output)

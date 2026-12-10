@@ -134,6 +134,25 @@ async def test_card_stays_bounded_without_a_text(tmp_path):
     assert card.stdout.count("A") == CARD_LIMIT
 
 
+class _OlderCoreShell(ShellTools):
+    """A shell from a core release whose ``ShellResult`` has no ``Text`` attributes."""
+
+    async def run(self, command, **kwargs):
+        result = ShellResult("A" * (CARD_LIMIT * 3))
+        del result.stdout_text, result.stderr_text
+        return result
+
+
+async def test_card_works_with_an_older_core(tmp_path):
+    shell, events = _observed(_OlderCoreShell(cwd=str(tmp_path)))
+    result = await shell.run("anything")
+
+    assert result == "A" * (CARD_LIMIT * 3)
+    card = _card(events)
+    assert card.truncated
+    assert card.stdout.count("A") == CARD_LIMIT
+
+
 async def test_output_the_shell_kept_whole_is_still_cut_for_the_card(tmp_path):
     """The CLI card is half the shell's limit, so complete output can still be cut."""
     printed = "BEGIN" + "X" * 20_000 + "END"
