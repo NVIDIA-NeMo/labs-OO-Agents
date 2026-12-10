@@ -128,6 +128,8 @@ _ADAPTERS: dict[str, AdapterSpec] = {
         reasoning_level="reasoning_effort",
         endpoint="base_url",
         connections="nooa.llm.adapters.openai_chat:connection_options",
+        connect="nooa.llm.connect.plugins.openai_chat:OpenAIChatConnect",
+        connect_label="OpenAI Chat Completions",
     ),
     "openai-responses": AdapterSpec(
         adapter="nooa.llm.adapters.openai_responses:OpenAIResponsesAdapter",

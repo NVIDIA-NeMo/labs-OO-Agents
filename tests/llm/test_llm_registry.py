@@ -175,10 +175,17 @@ def test_missing_class_is_a_config_failure(registered):
 # ---- Connect plugins ----
 
 
-def test_rows_have_no_connect_plugin_until_one_is_written():
+def test_built_in_rows_load_their_connect_plugin():
+    with_plugin = set()
     for name in adapter_names():
         if adapter_spec(name).connect is None:
             assert load_connect_plugin(name) is None
+            continue
+        plugin = load_connect_plugin(name)
+        assert isinstance(plugin, ConnectPlugin)
+        assert plugin.adapter == name
+        with_plugin.add(name)
+    assert "openai-chat" in with_plugin
 
 
 def test_connect_plugin_round_trip(registered):
