@@ -95,7 +95,7 @@ async def test_a_sign_in_is_a_url_elicitation_completed_after_it_connects(
     adapter, session_id = await _session(make_adapter, workspace)
     assert fake_servers.handler is not None
     client.elicitation_answers = [{"action": "accept"}]
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
     [(_, message, mode)] = _elicitations(client)
     assert message == (
@@ -125,7 +125,7 @@ async def test_a_failed_sign_in_is_completed_and_reported(
     client.elicitation_answers = [{"action": "accept"}]
     fake_servers.outcome = RuntimeError("Connection failed: SignInTimeoutError")
     fake_servers.finished.set()
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await client.wait_for(
         lambda: any("did not connect" in t for t in client.texts(AgentMessageChunk, session_id)),
         TIMEOUT,
@@ -140,7 +140,7 @@ async def test_declining_the_prompt_cancels_the_sign_in(
 ):
     adapter, session_id = await _session(make_adapter, workspace)
     client.elicitation_answers = [{"action": action}]
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await client.wait_for(
         lambda: any("cancelled" in t for t in client.texts(AgentMessageChunk, session_id)),
         TIMEOUT,
@@ -161,7 +161,7 @@ async def test_a_failed_elicitation_shows_the_paste_instructions(
         raise RuntimeError("no url elicitation after all")
 
     monkeypatch.setattr(client, "create_elicitation", fail)
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await client.wait_for(
         lambda: any("paste it here" in t for t in client.texts(AgentMessageChunk, session_id)),
         TIMEOUT,
@@ -198,7 +198,7 @@ async def test_a_pasted_address_finishes_the_url_sign_in_without_the_model(
     adapter, session_id = await _session(make_adapter, workspace)
     session = adapter.session(session_id)
     client.elicitation_answers = [{"action": "accept"}]
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
     [(_, _message, mode)] = _elicitations(client)
     response = await adapter.prompt(session_id, [text_block(f"  {PASTED}\n")])
@@ -300,7 +300,7 @@ async def test_a_form_client_gets_one_form_with_the_link_and_an_address_box(
     adapter, session_id = await _session(make_adapter, workspace, capabilities)
     adapter._client_name = client_name
     client.elicitation_gate = asyncio.Event()
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
     [(_, message, mode)] = _elicitations(client)
     # The form is plain text in some clients (Roy): the bare URL, no Markdown.
@@ -348,7 +348,7 @@ async def test_a_pasted_address_in_the_form_finishes_the_sign_in_without_the_mod
     adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
     session = adapter.session(session_id)
     client.elicitation_answers = [{"action": "accept", "content": {"address": f" {PASTED} "}}]
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await client.wait_for(
         lambda: any("is connected" in t for t in _texts(client, session_id)), TIMEOUT
     )
@@ -374,7 +374,7 @@ async def test_an_empty_or_wrong_address_says_so_and_shows_the_form_again(
         {"action": "accept", "content": {"address": answer}},
         {"action": "accept", "content": {"address": PASTED}},
     ]
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await client.wait_for(
         lambda: any("is connected" in t for t in _texts(client, session_id)), TIMEOUT
     )
@@ -393,7 +393,7 @@ async def test_declining_the_form_cancels_the_sign_in(
 ):
     adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
     client.elicitation_answers = [{"action": action}]
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await client.wait_for(
         lambda: any("cancelled" in t for t in _texts(client, session_id)), TIMEOUT
     )
@@ -407,7 +407,7 @@ async def test_the_loopback_finishing_first_withdraws_the_form(
     adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
     client._conn = FakeRpc(client)
     client.elicitation_gate = asyncio.Event()
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
     fake_servers.finished.set()
     await client.wait_for(
@@ -440,7 +440,7 @@ async def test_a_composer_paste_withdraws_the_form_and_reports_once(
     adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
     client._conn = FakeRpc(client)
     client.elicitation_gate = asyncio.Event()
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
     response = await adapter.prompt(session_id, [text_block(PASTED)])
     assert response.stop_reason == "end_turn"
@@ -462,7 +462,7 @@ async def test_a_failed_form_request_shows_the_paste_instructions(
         raise RuntimeError("no forms after all")
 
     monkeypatch.setattr(client, "create_elicitation", fail)
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await client.wait_for(
         lambda: any("paste it here" in t for t in _texts(client, session_id)), TIMEOUT
     )
@@ -530,7 +530,7 @@ async def test_the_open_prompt_waits_for_the_sign_in_dialog(
     """Clients drop a dialog when its turn ends, so the prompt answers after it."""
     adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
     client.elicitation_gate = asyncio.Event()
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
     waiting = asyncio.ensure_future(adapter._wait_sign_ins(session_id))
     await asyncio.sleep(0.05)
@@ -546,7 +546,7 @@ async def test_stop_ends_the_sign_in_dialog_the_prompt_waits_for(
 ):
     adapter, session_id = await _session(make_adapter, workspace, FORM_CAPABLE)
     client.elicitation_gate = asyncio.Event()
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
     waiting = asyncio.ensure_future(adapter._wait_sign_ins(session_id))
     await asyncio.sleep(0.05)
@@ -561,7 +561,7 @@ async def test_stop_while_waiting_for_a_url_sign_in_cancels_the_sign_in(
 ):
     adapter, session_id = await _session(make_adapter, workspace)
     client.elicitation_answers = [{"action": "accept"}]
-    fake_servers.handler("remote", URL)
+    fake_servers.handler("remote", URL, False)
     await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
     waiting = asyncio.ensure_future(adapter._wait_sign_ins(session_id))
     await asyncio.sleep(0.05)
@@ -569,6 +569,64 @@ async def test_stop_while_waiting_for_a_url_sign_in_cancels_the_sign_in(
     await adapter.cancel(session_id)
     assert await asyncio.wait_for(waiting, TIMEOUT) is False
     assert fake_servers.cancelled == ["remote"]
+
+
+async def test_a_later_waiter_does_not_erase_stop_for_an_earlier_one(
+    make_adapter, workspace, client, fake_servers, monkeypatch
+):
+    adapter, session_id = await _session(make_adapter, workspace)
+    client.elicitation_answers = [{"action": "accept"}]
+    fake_servers.handler("remote", URL, False)
+    await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
+    gate = asyncio.Event()
+    cancel_sign_in = fake_servers.cancel_sign_in
+
+    async def slow_cancel(name):
+        await gate.wait()  # the stopped sign-in is still cleaning up
+        return await cancel_sign_in(name)
+
+    monkeypatch.setattr(fake_servers, "cancel_sign_in", slow_cancel)
+    first = asyncio.ensure_future(adapter._wait_sign_ins(session_id))
+    await asyncio.sleep(0.05)
+    await adapter.cancel(session_id)
+    await asyncio.sleep(0.05)
+    # A prompt that ends now waits for the same cleanup; Stop came before it.
+    second = asyncio.ensure_future(adapter._wait_sign_ins(session_id))
+    await asyncio.sleep(0.05)
+    gate.set()
+    assert await asyncio.wait_for(first, TIMEOUT) is False
+    assert await asyncio.wait_for(second, TIMEOUT) is True
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "Signed in; MCP server 'remote' is connected (tools: echo).",
+        RuntimeError("Sign-in cancelled."),
+    ],
+)
+async def test_a_sign_in_that_ends_first_withdraws_the_link_dialog(
+    make_adapter, workspace, client, fake_servers, outcome
+):
+    """The browser, a paste, the timeout or a revoke ends it while the client has not answered."""
+    adapter, session_id = await _session(make_adapter, workspace)
+    client.elicitation_gate = asyncio.Event()
+    fake_servers.handler("remote", URL, False)
+    await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
+    [(_, _message, mode)] = _elicitations(client)
+    waiting = asyncio.ensure_future(adapter._wait_sign_ins(session_id))
+    fake_servers.outcome = outcome
+    fake_servers.finished.set()
+    # The prompt does not wait for the client any more.
+    assert await asyncio.wait_for(waiting, TIMEOUT) is True
+    assert ("elicitation_complete", mode.elicitation_id) in client.log
+    expected = "is connected" if isinstance(outcome, str) else "did not connect"
+    assert expected in client.texts(AgentMessageChunk, session_id)[-1]
+    # A late dismissal of the withdrawn dialog stops nothing (not a newer sign-in).
+    client.elicitation_answers = [{"action": "decline"}]
+    client.elicitation_gate.set()
+    await asyncio.sleep(0.05)
+    assert fake_servers.cancelled == []
 
 
 async def test_the_form_goes_out_with_the_schema_type():
@@ -585,7 +643,7 @@ async def test_the_form_goes_out_with_the_schema_type():
     class Conn:
         _conn = Rpc()
 
-    message, schema = _sign_in_form("remote", URL)
+    message, schema = _sign_in_form("remote", URL, False)
     assert await _form_elicitation(Conn(), "sess_1", message, schema) == {"action": "cancel"}
     [(method, params)] = sent
     assert method == "elicitation/create"
@@ -594,29 +652,27 @@ async def test_the_form_goes_out_with_the_schema_type():
     assert params["requestedSchema"]["properties"]["address"]["type"] == "string"
 
 
-PASTE_URL = "https://auth.example/authorize?redirect_uri=http%3A%2F%2Flocalhost%2Fcallback"
-
-
 @pytest.mark.parametrize(
-    ("client_name", "url", "form"),
+    ("client_name", "paste", "form"),
     [
-        ("zed", URL, False),
-        ("zed", PASTE_URL, True),
-        ("t3-code", URL, True),
-        ("t3-code-provider-auth", URL, True),
+        ("zed", False, False),
+        # No live listener (a fixed redirect, even a loopback one, or a bind failure).
+        ("zed", True, True),
+        ("t3-code", False, True),
+        ("t3-code-provider-auth", False, True),
     ],
 )
 async def test_a_client_with_both_gets_its_link_dialog_unless_t3_or_a_paste_is_needed(
-    make_adapter, workspace, client, fake_servers, client_name, url, form
+    make_adapter, workspace, client, fake_servers, client_name, paste, form
 ):
     adapter, session_id = await _session(make_adapter, workspace, BOTH_CAPABLE)
     adapter._client_name = client_name
     client.elicitation_gate = asyncio.Event()
-    fake_servers.handler("remote", url)
+    fake_servers.handler("remote", URL, paste)
     await asyncio.wait_for(client.elicitation_started.wait(), TIMEOUT)
     [(_, message, mode)] = _elicitations(client)
     expected = ElicitationFormSessionMode if form else ElicitationUrlSessionMode
     assert isinstance(mode, expected)
     if form:
-        assert "the page won't load: that's expected" in message or url == URL
+        assert ("the page won't load: that's expected" in message) == paste
     client.elicitation_gate.set()

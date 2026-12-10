@@ -126,8 +126,8 @@ async def test_the_listener_closes_when_the_sign_in_times_out():
 
 
 def _url_mode(servers):
-    shown: list[tuple[str, str]] = []
-    servers.set_url_sign_in(lambda name, url: shown.append((name, url)))
+    shown: list[tuple[str, str, bool]] = []
+    servers.set_url_sign_in(lambda name, url, paste: shown.append((name, url, paste)))
     return shown
 
 
@@ -146,8 +146,8 @@ async def test_url_mode_signs_in_through_the_loopback_listener(servers, oauth_se
     try:
         assert needed.value.via_url
         assert str(needed.value) == ("MCP server 'remote' needs a sign-in.")
-        [(name, url)] = shown
-        assert name == "remote" and url == servers.sign_in_url("remote")
+        [(name, url, paste)] = shown
+        assert name == "remote" and url == servers.sign_in_url("remote") and not paste
         redirect = _redirect_of(url)
         assert redirect.startswith("http://127.0.0.1:") and redirect.endswith("/callback")
         # The browser follows the authorisation server's redirect to the listener.
@@ -196,7 +196,10 @@ async def test_url_mode_registers_again_when_the_stored_registration_differs(ser
 
 @pytest.mark.parametrize(
     "settings",
-    [{"oauth_redirect_uri": "http://localhost:9/cb"}, {"oauth_client_id": "fixed"}],
+    [
+        {"oauth_redirect_uri": "http://localhost:9/cb"},
+        {"oauth_client_id": "fixed"},
+    ],
 )
 async def test_a_configured_redirect_or_client_id_shows_the_prompt_and_is_pasted(
     servers, oauth_server, settings
@@ -209,9 +212,11 @@ async def test_a_configured_redirect_or_client_id_shows_the_prompt_and_is_pasted
         await servers.connect(["remote"])
     try:
         assert needed.value.via_url and needed.value.paste
-        assert [name for name, _ in shown] == ["remote"]
+        # The handler is told: no listener catches the return, even a loopback one.
+        assert [(name, paste) for name, _, paste in shown] == [("remote", True)]
         assert str(needed.value) == "MCP server 'remote' needs a sign-in."
-        assert not _redirect_of(servers.sign_in_url("remote")).startswith("http://127.0.0.1:")
+        redirect = settings.get("oauth_redirect_uri", DEFAULT_REDIRECT_URI)
+        assert _redirect_of(servers.sign_in_url("remote")) == redirect
     finally:
         await servers.aclose()
 
@@ -247,7 +252,8 @@ async def test_a_listener_that_cannot_bind_falls_back_to_pasting(
         await servers.connect(["remote"])
     try:
         assert needed.value.via_url and needed.value.paste
-        assert [name for name, _ in shown] == ["remote"]
+        # The handler is told: no listener catches the return, even a loopback one.
+        assert [(name, paste) for name, _, paste in shown] == [("remote", True)]
         assert _redirect_of(servers.sign_in_url("remote")) == DEFAULT_REDIRECT_URI
     finally:
         await servers.aclose()

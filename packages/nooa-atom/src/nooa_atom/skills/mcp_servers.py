@@ -24,7 +24,8 @@ are stored per user, so later connections need no sign-in.
 
 A host whose client opens links on this machine (ACP URL elicitation)
 installs ``set_url_sign_in(handler)``. Every sign-in is then told to
-``handler(name, url)`` (the client shows the link) and
+``handler(name, url, paste)`` (the client shows the link; ``paste``: as
+``MCPSignInRequired.paste``) and
 ``MCPSignInRequired.via_url`` is set so callers show a short line instead of
 the paste instructions. A server without a configured ``oauth_client_id`` or
 ``oauth_redirect_uri`` signs in through a one-off loopback listener
@@ -339,8 +340,8 @@ class MCPServers:
         self._trusted: dict[str, str] = {}
         # Granted names whose saved same-named entry was already reported as ignored.
         self._grant_overrides_warned: set[str] = set()
-        # Told (name, link) of a sign-in its client opens (set_url_sign_in).
-        self._url_sign_in: Callable[[str, str], None] | None = None
+        # Told (name, link, paste) of a sign-in its client opens (set_url_sign_in).
+        self._url_sign_in: Callable[[str, str, bool], None] | None = None
         # Servers whose sign-in a pasted address finished (pasted_sign_in).
         self._pasted_names: set[str] = set()
         # Unusable server names already told about (refresh_settings).
@@ -351,8 +352,11 @@ class MCPServers:
         self.agent = agent
         self._notify = notify
 
-    def set_url_sign_in(self, handler: Callable[[str, str], None] | None) -> None:
-        """Hand sign-ins to the host's client: ``handler(name, url)`` (``None``: paste).
+    def set_url_sign_in(self, handler: Callable[[str, str, bool], None] | None) -> None:
+        """Hand sign-ins to the host's client: ``handler(name, url, paste)`` (``None``: paste).
+
+        ``paste``: no live loopback listener catches the browser's return, so
+        the person pastes the address it ended on.
 
         Every sign-in uses it; ``handler`` is called before ``connect`` raises
         ``MCPSignInRequired(via_url=True)``. Only servers without
@@ -755,7 +759,7 @@ class MCPServers:
             via_url = handler is not None
             if via_url:
                 try:
-                    handler(name, url)
+                    handler(name, url, paste)
                 except Exception:
                     logger.warning("The host could not take the sign-in of %r", name, exc_info=True)
                     via_url = False

@@ -165,21 +165,7 @@ _FORM_LEFT_OPEN = "If the sign-in dialog is still open, you can close it."
 _SIGN_IN_FORMS = 3
 
 
-def _returns_by_itself(url: str) -> bool:
-    """Whether the browser's return from the sign-in at ``url`` reaches NOOA itself.
-
-    True for a loopback redirect (``http://127.0.0.1:<port>/…``: the
-    listener catches it); a fixed redirect such as ``http://localhost/callback``
-    (MaaS) is pasted.
-    """
-    from urllib.parse import parse_qs, urlsplit
-
-    redirect = (parse_qs(urlsplit(url).query).get("redirect_uri") or [""])[0]
-    parts = urlsplit(redirect)
-    return parts.scheme == "http" and parts.hostname == "127.0.0.1" and parts.port is not None
-
-
-def _sign_in_form(name: str, url: str) -> tuple[str, ElicitationSchema]:
+def _sign_in_form(name: str, url: str, paste: bool) -> tuple[str, ElicitationSchema]:
     """The message and schema of an MCP sign-in form: the link and one address box.
 
     One optional ``type: "string"`` property: clients such as T3 Code show
@@ -188,7 +174,7 @@ def _sign_in_form(name: str, url: str) -> tuple[str, ElicitationSchema]:
     as plain text, where only a terminal that detects URLs makes it
     clickable. The clickable link goes to the thread (``_sign_in_link_text``).
     """
-    if _returns_by_itself(url):
+    if not paste:
         after = (
             "The sign-in finishes on its own once you're signed in. If the page "
             "doesn't load afterwards, copy its address from the browser and paste it below."
@@ -428,7 +414,9 @@ class AtomACPAgent:
         self._client_name: str = ""
         # Sign-in dialogs each session's open prompt waits for (_wait_sign_ins).
         self._sign_ins: dict[str, set[asyncio.Task[Any]]] = {}
-        self._stopped_sign_ins: set[str] = set()
+        # How often Stop ended a session's sign-in dialogs: a waiter that sees
+        # it change since it began was stopped (_wait_sign_ins).
+        self._sign_in_stops: dict[str, int] = {}
         self._followers: dict[str, list[tuple[Receipt, str]]] = {}
         # Receipts of injected messages, by session and item id, for revoke.
         self._injects: dict[str, dict[str, Receipt]] = {}
@@ -1005,10 +993,10 @@ class AtomACPAgent:
         prompt that started a sign-in answers only after it (Submit,
         Dismiss, or the browser coming back). False: Stop ended them.
         """
+        stops = self._sign_in_stops.get(session_id, 0)
         while pending := self._sign_ins.get(session_id):
-            self._stopped_sign_ins.discard(session_id)
             await asyncio.wait(set(pending))
-            if session_id in self._stopped_sign_ins:
+            if self._sign_in_stops.get(session_id, 0) != stops:
                 return False
         return True
 
@@ -1171,8 +1159,8 @@ class AtomACPAgent:
         """
         return self._client_shows_forms() and not self._pool_forms
 
-    def _sign_in_uses_form(self, url: str) -> bool:
-        """Form (link plus address box) or URL elicitation for the sign-in at ``url``.
+    def _sign_in_uses_form(self, paste: bool) -> bool:
+        """Form (link plus address box) or URL elicitation for a sign-in.
 
         A form for T3 Code (``clientInfo.name`` ``t3-code…``: it shows URL
         elicitations only in its settings), for a sign-in whose browser
@@ -1183,7 +1171,7 @@ class AtomACPAgent:
             return False
         if not self._client_opens_urls() or self._client_name.startswith("t3-code"):
             return True
-        return not _returns_by_itself(url)
+        return paste
 
     def _install_url_sign_in(self, session: Session) -> None:
         """Hand the session's MCP sign-ins to the client as a form or URL elicitation, if it can.
@@ -1201,9 +1189,9 @@ class AtomACPAgent:
         if not callable(install):
             return
 
-        def handler(name: str, url: str) -> None:
-            if self._sign_in_uses_form(url):
-                sign_in = self._form_sign_in(session, servers, name, url)
+        def handler(name: str, url: str, paste: bool) -> None:
+            if self._sign_in_uses_form(paste):
+                sign_in = self._form_sign_in(session, servers, name, url, paste)
             else:
                 sign_in = self._url_sign_in(session, servers, name, url)
             task = self._spawn(sign_in, name="nooa-acp-mcp-sign-in")
@@ -1218,11 +1206,13 @@ class AtomACPAgent:
     async def _url_sign_in(self, session: Session, servers: Any, name: str, url: str) -> None:
         """Ask the client to open a sign-in link, then report how the sign-in ended.
 
-        accept: wait for the sign-in (the loopback listener catches the
-        redirect, or the person pastes the address), send
-        ``elicitation/complete`` and publish the outcome (a paste's prompt
-        already showed it). decline/cancel (or Stop): cancel the sign-in. A
-        failed request: publish the paste instructions.
+        The link dialog stays open while the sign-in waits. The sign-in
+        ending first (the loopback listener, a pasted prompt, its timeout, or
+        a revoke) withdraws the dialog with ``$/cancel_request``, so a later
+        dismissal of it cannot stop another sign-in. accept: wait for the
+        sign-in. Then send ``elicitation/complete`` and publish the outcome
+        (a paste's prompt already showed it). decline/cancel (or Stop):
+        cancel the sign-in. A failed request: publish the paste instructions.
         """
         from nooa_atom.skills.mcp_servers import PASTE_HINT, paste_sign_in_text
 
@@ -1234,36 +1224,52 @@ class AtomACPAgent:
                 session_id=session.id, elicitation_id=elicitation_id, url=url
             ),
         )
-        response = await self._client_call(session.id, request)
-        if response is None:
-            await self._publish_text(session, paste_sign_in_text(name, url))
-            return
-        action = (
-            response.get("action")
-            if isinstance(response, dict)
-            else getattr(response, "action", None)
-        )
-        if response is _CANCELLED or action != "accept":
-            # Not when a pasted address finished it while the prompt was open.
-            if await servers.cancel_sign_in(name):
-                await self._publish_text(session, f"Sign-in to MCP server {name!r} cancelled.")
-            return
+        waiter = asyncio.ensure_future(servers.wait_sign_in(name))
         try:
-            text = await servers.wait_sign_in(name)
+            ask = asyncio.ensure_future(self._client_call(session.id, _withdrawable(conn, request)))
+            try:
+                await asyncio.wait({ask, waiter}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                if not ask.done():
+                    # The sign-in ended first (or this task was cancelled):
+                    # withdraw the dialog; a late answer is dropped.
+                    ask.cancel()
+                    await asyncio.gather(ask, return_exceptions=True)
+            if not waiter.done():
+                response = ask.result()
+                if response is None:
+                    await self._publish_text(session, paste_sign_in_text(name, url))
+                    return
+                action = (
+                    response.get("action")
+                    if isinstance(response, dict)
+                    else getattr(response, "action", None)
+                )
+                if response is _CANCELLED or action != "accept":
+                    # Not when a pasted address finished it while the prompt was open.
+                    if await servers.cancel_sign_in(name):
+                        await self._publish_text(
+                            session, f"Sign-in to MCP server {name!r} cancelled."
+                        )
+                    return
+                await asyncio.wait({waiter})
         except asyncio.CancelledError:
             # Stop ends the sign-in too, as decline does.
             await servers.cancel_sign_in(name)
             raise
-        except Exception as exc:
-            text = f"MCP server {name!r} did not connect after the sign-in: {exc}"
+        finally:
+            if not waiter.done():
+                waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
         try:
             await conn.complete_elicitation(elicitation_id=elicitation_id)
         except Exception:
             logger.warning("elicitation/complete failed in session %s", session.id, exc_info=True)
-        if not servers.finished_by_paste(name):
-            await self._publish_text(session, text)
+        await self._publish_sign_in_outcome(session, servers, name, waiter)
 
-    async def _form_sign_in(self, session: Session, servers: Any, name: str, url: str) -> None:
+    async def _form_sign_in(
+        self, session: Session, servers: Any, name: str, url: str, paste: bool
+    ) -> None:
         """Show one sign-in form: the link and a box for the address the browser ended on.
 
         The form stays open while the sign-in waits. The loopback listener
@@ -1277,7 +1283,7 @@ class AtomACPAgent:
         from nooa_atom.skills.mcp_servers import paste_sign_in_text
 
         conn = self._require_conn()
-        message, schema = _sign_in_form(name, url)
+        message, schema = _sign_in_form(name, url, paste)
         # Once per sign-in, not per form: the thread shows a clickable link
         # where the form (plain text in some clients) may not.
         await self._publish_text(session, _sign_in_link_text(name, url))
@@ -1630,7 +1636,7 @@ class AtomACPAgent:
         self._cancel_client_calls(session_id)
         # Stop also ends the sign-in dialogs the open prompt waits for.
         if pending := self._sign_ins.get(session_id):
-            self._stopped_sign_ins.add(session_id)
+            self._sign_in_stops[session_id] = self._sign_in_stops.get(session_id, 0) + 1
             for task in list(pending):
                 task.cancel()
         # A prompt request must be answered: a prompt whose message no turn
