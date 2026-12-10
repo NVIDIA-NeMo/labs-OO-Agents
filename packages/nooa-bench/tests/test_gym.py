@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shlex
 import signal
 import socket
@@ -48,6 +49,7 @@ from nooa.llm import (
     LLMRequest,
     MediaSupport,
     ToolCall,
+    Transient,
 )
 from nooa.llm.testing import fake_llm
 from nooa.llm_types import LLMResponse
@@ -561,9 +563,11 @@ def test_recording_client_keeps_openai_explicit_cache_off():
         )
         return json.dumps(client._adapter._body(request))
 
-    # No breakpoint is marked and the option is not sent: the request has the old shape.
+    # No breakpoint is marked and the option is not sent: the request has the old shape
+    # (its only prompt-cache field is the key).
     default = body()
-    assert "prompt_cache" not in default
+    assert "prompt_cache_options" not in default and "prompt_cache_breakpoint" not in default
+    assert '"prompt_cache_key": "nooa-' in default
     # Still an opt-in for providers that support it.
     explicit = body(prompt_cache_options={"mode": "explicit"})
     assert '"prompt_cache_breakpoint": {"mode": "explicit"}' in explicit
@@ -714,7 +718,8 @@ async def test_a_tool_call_cut_off_at_the_output_limit_is_not_executed():
 
 
 async def test_a_failed_attempt_is_retried_recorded_and_not_counted():
-    """The LLM class retries a server error; each attempt is recorded, only the answer counts."""
+    """Asked to retry, the LLM class retries a server error; each attempt is recorded, only
+    the answer counts."""
     log: list[dict] = []
     error = {"error": {"message": "overloaded", "type": "server_error"}}
     replies = [(500, error), (200, _shell_call_response())]
@@ -725,6 +730,7 @@ async def test_a_failed_attempt_is_retried_recorded_and_not_counted():
         base_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
         max_policy_calls=1,
         records=records,
+        max_retries=1,
     )
     try:
         response = await client.acall(_ask("go"))
@@ -737,6 +743,99 @@ async def test_a_failed_attempt_is_retried_recorded_and_not_counted():
     assert any(isinstance(part, ToolCall) for part in response.output.parts)
     assert [r.status_code for r in records] == [500, 200] and len(log) == 2
     assert all(entry["headers"]["x-session-id"] == "root" for entry in log)
+
+
+async def test_a_server_error_is_not_retried_by_default():
+    """Without max_retries a failed request is sent once: one record, and the error surfaces."""
+    log: list[dict] = []
+    error = {"error": {"message": "overloaded", "type": "server_error"}}
+    replies = [(500, error), (200, _shell_call_response())]
+    server, task, port = await _serve(_scripted_app(log, replies))
+    records: list = []
+    client = _RecordingClient(
+        "gym-policy",
+        base_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+        max_policy_calls=1,
+        records=records,
+    )
+    try:
+        with pytest.raises(Transient):
+            await client.acall(_ask("go"))
+    finally:
+        await client.aclose()
+        server.should_exit = True
+        await task
+    assert [r.status_code for r in records] == [500] and len(log) == 1
+
+
+_CACHE_KEY = re.compile(r"nooa-[0-9a-f]{32}")
+
+
+async def test_every_request_of_a_rollout_carries_the_clients_one_cache_key():
+    """Body key and x-session-affinity header: one value for every request of the rollout."""
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    try:
+        episode = await run_gym_episode(
+            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda agent: agent.solve("task"),
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "completed", episode.error
+    assert len(log) == 2
+    [key] = {entry["body"]["prompt_cache_key"] for entry in log}
+    assert _CACHE_KEY.fullmatch(key)
+    assert all(entry["headers"]["x-session-affinity"] == key for entry in log)
+
+
+async def test_root_and_child_calls_share_the_key_each_client_has_its_own_and_gyms_header_wins():
+    from nooa_bench import gym as gym_module
+
+    log: list[dict] = []
+    replies = [(200, _shell_call_response()) for _ in range(4)]
+    server, task, port = await _serve(_scripted_app(log, replies))
+    shared, other, routed = (
+        _RecordingClient(
+            "gym-policy",
+            base_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            max_policy_calls=None,
+            records=[],
+            headers=headers,
+        )
+        for headers in ({}, {}, {"X-Session-Affinity": "gym-route"})
+    )
+    try:
+        await shared.acall(_ask("root"))
+        # A child session's call: same client, its own invocation.
+        context = gym_module._current_invocation.set("child-call")
+        try:
+            await shared.acall(_ask("child"))
+        finally:
+            gym_module._current_invocation.reset(context)
+        await other.acall(_ask("another rollout"))
+        await routed.acall(_ask("routed by Gym"))
+    finally:
+        for client in (shared, other, routed):
+            await client.aclose()
+        server.should_exit = True
+        await task
+    root, child, second, gym_routed = log
+    assert [root["headers"]["x-session-id"], child["headers"]["x-session-id"]] == [
+        "root",
+        "child-call",
+    ]
+    key = root["body"]["prompt_cache_key"]
+    assert _CACHE_KEY.fullmatch(key)
+    for entry in (root, child):
+        assert entry["body"]["prompt_cache_key"] == entry["headers"]["x-session-affinity"] == key
+    other_key = second["body"]["prompt_cache_key"]
+    assert _CACHE_KEY.fullmatch(other_key) and other_key != key
+    assert second["headers"]["x-session-affinity"] == other_key
+    assert _CACHE_KEY.fullmatch(gym_routed["body"]["prompt_cache_key"])
+    assert gym_routed["headers"]["x-session-affinity"] == "gym-route"
 
 
 def test_the_policy_model_declares_its_window_and_media():

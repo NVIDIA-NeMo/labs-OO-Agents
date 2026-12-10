@@ -34,9 +34,11 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   fail at once and say why. A payload without it is read as the current version. The result's
   ``runtime`` names the version the worker wrote.
 * ``model_url``, ``model_name``, ``max_policy_calls``, ``headers``, ``cookies``,
-  ``context_window``, ``replay_reasoning``, ``media_inputs``, ``sampling``: the model seam.
-  ``sampling`` holds the request fields sent on every policy call (``temperature``, ``top_p``,
-  ``max_output_tokens``, ``reasoning``).
+  ``context_window``, ``replay_reasoning``, ``media_inputs``, ``sampling``, ``max_retries``:
+  the model seam. ``sampling`` holds the request fields sent on every policy call
+  (``temperature``, ``top_p``, ``max_output_tokens``, ``reasoning``). ``max_retries`` (default
+  0) is how often a model request that failed with a server error, a timeout or a rate limit
+  is sent again.
 
 When the sandbox supervisor stops the worker at the agent's time budget it sends
 SIGTERM and waits a short grace period before SIGKILL. The worker uses that window
@@ -549,6 +551,7 @@ async def run_payload(
             replay_reasoning=bool(payload.get("replay_reasoning", False)),
             media_inputs=tuple(payload.get("media_inputs") or ()),
             sampling=payload.get("sampling"),
+            max_retries=int(payload.get("max_retries") or 0),
             tools=tools,
             bind_tools=bind_tools,
             interrupt=lambda: "timeout_exceeded" if stop["signal"] else None,

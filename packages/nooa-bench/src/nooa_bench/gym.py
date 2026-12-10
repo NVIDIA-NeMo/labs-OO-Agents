@@ -58,6 +58,7 @@ from nooa.llm import (
     LLMResponse,
     MediaSupport,
     OutputLimit,
+    RetrySettings,
     Tool,
     ToolCall,
 )
@@ -295,6 +296,8 @@ _REASONING_SETTINGS = {
     "mode": "reasoning_mode",
 }
 
+_SESSION_AFFINITY_HEADER = "x-session-affinity"
+
 
 class _GymResponsesAdapter(OpenAIResponsesAdapter):
     """The ``openai-responses`` adapter with the request body a Gym model server takes.
@@ -304,7 +307,8 @@ class _GymResponsesAdapter(OpenAIResponsesAdapter):
     ``instructions`` field, the conversation's own messages without an item ``type``, no
     ``store``/``include`` fields (a Gym server keeps no responses and has no encrypted
     reasoning), and earlier reasoning items only with ``replay_reasoning``. The settings never
-    hold ``truncation`` or prompt-cache options, so neither is sent.
+    hold ``truncation``, and prompt-cache options only when the harness asks for them; the
+    settings' ``prompt_cache_key`` is sent as the base adapter sends it.
     """
 
     def __init__(self, *args: Any, replay_reasoning: bool, **kwargs: Any) -> None:
@@ -317,8 +321,6 @@ class _GymResponsesAdapter(OpenAIResponsesAdapter):
         body = super()._body(request)
         body.pop("store", None)
         body.pop("include", None)
-        # The base adapter always sends a prompt cache key; Gym's servers take no such field.
-        body.pop("prompt_cache_key", None)
         # Without a key variable the adapter drops the Authorization header from each request;
         # here it comes from the client's default headers (Gym's own, or a placeholder).
         if set(body.get("extra_headers") or {}) == {"Authorization"}:
@@ -367,7 +369,15 @@ class _RecordingClient(LLM):
     cut off at ``max_output_tokens`` while calling tools. Per HTTP request (httpx event hooks):
     the ``x-session-id`` header naming the invocation, the policy check of the body about to be
     dispatched, and the record of the request and its response exactly as sent and received.
-    Retries are the ``LLM`` class's; each attempt is one request and one record.
+    Retries are off unless ``max_retries`` asks for them (the ``LLM`` class's, for server
+    errors, timeouts and rate limits alike); each attempt is one request and one record, and
+    only an answered attempt spends the budget.
+
+    The client has one prompt cache key, ``nooa-`` and 32 hex digits, made when it is built:
+    like the key every openai-responses adapter makes for itself, one key per LLM object, so
+    every request of the rollout (root agent and child sessions alike) carries it as ``prompt_cache_key``, and as
+    the ``x-session-affinity`` header (a routing hint that keeps the rollout on the worker
+    holding its prefix) unless Gym's own headers set that header.
     """
 
     def __init__(
@@ -385,6 +395,7 @@ class _RecordingClient(LLM):
         media_inputs: tuple[str, ...] = (),
         sampling: Mapping[str, Any] | None = None,
         prompt_cache_options: Mapping[str, Any] | None = None,
+        max_retries: int = 0,
     ) -> None:
         unknown_media = sorted(set(media_inputs) - _MEDIA_KINDS)
         if unknown_media:
@@ -415,6 +426,11 @@ class _RecordingClient(LLM):
         default_headers = dict(headers or {})
         if not any(key.lower() == "authorization" for key in default_headers):
             default_headers["Authorization"] = "Bearer nemo-gym"
+        # One prompt cache key for the client (one per rollout), set in the adapter settings so
+        # the adapter sends it as its own; Gym's own affinity header wins.
+        cache_key = f"nooa-{uuid4().hex}"
+        if not any(key.lower() == _SESSION_AFFINITY_HEADER for key in default_headers):
+            default_headers[_SESSION_AFFINITY_HEADER] = cache_key
         settings = OpenAIResponsesSettings(
             model=model_name,
             base_url=base_url,
@@ -430,6 +446,7 @@ class _RecordingClient(LLM):
             prompt_cache_options=prompt_cache_options,
             # An output type is asked for as a strict JSON schema, as Gym's servers take it.
             text_format="json_schema",
+            prompt_cache_key=cache_key,
             **fields,
         )
         # Media the policy takes reach it; everything else is replaced by a short note in the
@@ -460,6 +477,9 @@ class _RecordingClient(LLM):
             model=model_name,
             max_output_tokens=settings.max_output_tokens,
             reasoning_level=settings.reasoning_effort,
+            # A Gym rollout is graded on what the policy did, and its model server counts each
+            # request; a retried request is a second call the rollout did not ask for.
+            retry=RetrySettings(max_retries=max_retries, rate_limit_extra_retries=0),
         )
         self._max_policy_calls = max_policy_calls
         self._records = records
@@ -1492,6 +1512,7 @@ async def run_gym_episode(
     replay_reasoning: bool = False,
     media_inputs: tuple[str, ...] = (),
     sampling: Mapping[str, Any] | None = None,
+    max_retries: int = 0,
     tools: list[TaskTool] | None = None,
     bind_tools: ToolBinder = bind_gym_tools,
     interrupt: Callable[[], str | None] | None = None,
@@ -1513,6 +1534,9 @@ async def run_gym_episode(
     ``sampling`` holds the request fields sent on every policy call: ``temperature``, ``top_p``,
     ``max_output_tokens`` and ``reasoning`` (for example ``{"effort": "high"}``). A run that
     declares them does not depend on what the endpoint does when a field is absent.
+    ``max_retries`` is how often a model request that failed with a server error, a timeout
+    or a rate limit is sent again; by default never. Every attempt is recorded; only an
+    answered one spends the policy call budget.
     ``interrupt`` is consulted when this coroutine is cancelled. It returns the stop reason
     the episode should finish with (the worker answers ``timeout_exceeded`` only after the
     sandbox supervisor's SIGTERM) or ``None`` to let the cancellation propagate, which is
@@ -1541,6 +1565,7 @@ async def run_gym_episode(
         replay_reasoning=replay_reasoning,
         media_inputs=media_inputs,
         sampling=sampling,
+        max_retries=max_retries,
     )
     stop_reason, error, return_value = "completed", None, None
     interrupted = "the agent was stopped before it finished"
