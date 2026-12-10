@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Terminal prompts for the connect wizard.
 
-The shared library ``nooa.unifiedllm.connect`` never reads the terminal; all
-questions to the user live here. In an interactive terminal the prompts use
-prompt_toolkit (menus, completion, checkboxes). When standard input is not a
+The library ``nooa.llm.connect`` never reads the terminal; all questions
+to the user live here. In an interactive terminal the prompts use
+prompt_toolkit (menus and completion). When standard input is not a
 terminal (a pipe or script), they fall back to Click's plain line input and
 accept the same typed answers as before, so scripted runs keep working.
 
@@ -19,28 +19,6 @@ import sys
 import click
 
 from . import _connect_view as view
-
-
-def choose_structured_output_mode(current=None):
-    """Ask how NOOA should request structured (typed JSON) answers from this endpoint.
-
-    The answer is always the user's choice; it is never taken from catalogue
-    information. Returns None for the standard request format, else
-    ``"auto"`` or ``"anthropic"`` (Anthropic's native JSON output format).
-    """
-    view.note(
-        "Choose how NOOA requests typed JSON answers. Native JSON uses Anthropic’s format; unknown servers must be tested. Standard uses the usual request format."
-    )
-    choice = labelled_choice(
-        "Answer format",
-        (
-            ("none", "Standard JSON"),
-            ("auto", "Auto"),
-            ("anthropic", "Native JSON (Anthropic format)"),
-        ),
-        default=current or "none",
-    )
-    return None if choice == "none" else choice
 
 
 def environment_names(defaults=()):
@@ -163,7 +141,7 @@ def prompt(
                 [
                     (
                         "class:help",
-                        " Skip tests: restart with --no-probe\n"
+                        " Skip checks: restart with --probe none\n"
                         " Manual setup: docs/model-configuration.md\n"
                         " Agent workflow: nooa-connect\n"
                         " Enter uses the suggested default. Typing replaces it. Right Arrow edits it.\n"
@@ -249,293 +227,31 @@ def confirm(text, *, default):
     return default if not value else value in {"yes", "y"}
 
 
-def manual_model_limits(context=None, input_limit=None, *, edit=False):
-    """Ask for the context window and input token limit; return ``(context, input_limit)``.
+def context_window(current=None):
+    """Ask for the model's context window in tokens; Enter keeps ``current``, ``-`` leaves it unknown.
 
-    Each value must be a whole number of at least 2 tokens. A known value
-    (greater than 1) is kept without asking unless ``edit`` is set. Both values
-    are collected before either is returned, so cancelling half-way applies
-    nothing.
+    Returns a whole number of at least 2, or ``None`` for unknown.
     """
-    view.note("Enter your server limits. Ctrl-C cancels setup.")
-
-    def count(label, current):
-        if not edit and isinstance(current, int) and not isinstance(current, bool) and current > 1:
-            return current
-        while True:
-            value = prompt(
-                label, default=str(current) if current else "", show_default=bool(current)
-            ).strip()
-            if value.isascii() and value.isdecimal() and int(value) > 0:
-                number = int(value)
-                if number > 1:
-                    return number
-                view.note(
-                    "The context bound must leave room for input and a positive reply: enter at least 2 tokens.",
-                    err=True,
-                )
-                continue
-            view.note("Enter a positive whole number.", err=True)
-
-    return (
-        count("Context window (tokens)", context),
-        count("Input token limit (tokens)", input_limit),
-    )
-
-
-def edit_model_details(model, *, reasoning=True):
-    """Let the user correct the published details of a model; return an edited copy.
-
-    ``model`` is a catalogue-style dict (``context_length``,
-    ``top_provider.max_completion_tokens``, ``reasoning``). It is copied, so the
-    original is not changed. ``-`` marks a value as unknown. Reasoning levels
-    are only asked for when ``reasoning`` is true. No requests are sent and no
-    files are written.
-    """
-    from copy import deepcopy
-
-    edited = deepcopy(model)
-    view.note(
-        "Edit the settings below. Enter keeps a suggestion; - leaves it unknown. Ctrl-C cancels setup."
-    )
-
-    def count(label, current):
-        while True:
-            value = prompt(label, default=str(current) if current else "-").strip()
-            if value == "-":
-                return None
-            if value.isascii() and value.isdecimal() and int(value) > 0:
-                return int(value)
-            view.note("Enter a positive whole number, or - for unknown.", err=True)
-
-    edited["context_length"] = count("Context window (tokens)", model.get("context_length"))
-    edited["top_provider"] = dict(model.get("top_provider") or {})
-    edited["top_provider"]["max_completion_tokens"] = count(
-        "Model reply maximum (tokens)",
-        edited["top_provider"].get("max_completion_tokens"),
-    )
-    if not reasoning:
-        return edited
-    reasoning = edited["reasoning"] = dict(model.get("reasoning") or {})
     while True:
         value = prompt(
-            "Reasoning levels (comma-separated)",
-            default=", ".join(reasoning.get("supported_efforts") or []) or "-",
-        )
-        levels = [] if value.strip() == "-" else [v.strip() for v in value.split(",")]
-        if all(levels) and len(set(levels)) == len(levels):
-            break
-        view.note("Enter distinct level names separated by commas, or - for unknown.", err=True)
-    reasoning["supported_efforts"] = levels
-    reasoning["default_effort"] = None
-    if levels:
-        previous = (model.get("reasoning") or {}).get("default_effort")
-        value = prompt(
-            "Default reasoning level",
-            choices=(*levels, "-"),
-            default=previous if previous in levels else "-",
-        )
-        reasoning["default_effort"] = None if value == "-" else value
-    return edited
-
-
-def choose_reply_limit(suggested, ceiling=None, *, output_ceiling=None, source="connect_default"):
-    """Ask for the reply cap to save (maximum reply tokens per request) and return it.
-
-    The reply cap is what each request asks for; it may be lower than what
-    the model allows. ``suggested`` is the recommended value and ``source``
-    says where it came from (shown in its label).
-
-    ``ceiling`` is the upper bound every choice must stay within: the smaller
-    of the context window and the model's maximum reply length, when known.
-    ``output_ceiling`` is the model's own published maximum reply length (never
-    derived from the context window). It is offered as a "Model maximum" menu
-    item so the user can pick exactly that value without typing a custom one.
-    """
-    view.note("\n  Room for each reply, including thinking and the final answer.")
-    view.note("  Choose a smaller limit for short replies, or leave more room for thinking.\n")
-    origin = {
-        "connect_default": "NOOA default",
-        "catalogue_recommendation": "catalogue recommendation",
-    }.get(source, "current setting")
-    smaller = {name: cap for name, cap in (("smaller", 8192), ("short", 2048)) if cap < suggested}
-    larger = {
-        name: cap
-        for name, cap in (("high", 65536), ("extended", 131072))
-        if cap > suggested and (ceiling is None or cap <= ceiling)
-    }
-    maximum = (
-        {"max": output_ceiling}
-        if output_ceiling is not None
-        and output_ceiling > suggested
-        and output_ceiling not in larger.values()
-        and (ceiling is None or output_ceiling <= ceiling)
-        else {}
-    )
-    selected = prompt(
-        "Reply limit",
-        choices=("recommended", *larger, *maximum, *smaller, "custom"),
-        default="recommended",
-        open_menu=True,
-        labels={
-            "recommended": f"Recommended — {suggested:,} tokens ({origin})",
-            **{
-                name: f"{'High' if name == 'high' else 'Extended'} reply limit — {cap:,} tokens"
-                for name, cap in larger.items()
-            },
-            **{name: f"Model maximum — {cap:,} tokens" for name, cap in maximum.items()},
-            **{name: f"{cap:,} tokens" for name, cap in smaller.items()},
-            "custom": "Custom…",
-        },
-    )
-    if selected != "custom":
-        return {**smaller, **larger, **maximum}.get(selected, suggested)
-    if ceiling is not None:
-        view.note(f"  Known upper limit: {ceiling:,} tokens.")
-    while True:
-        value = prompt("Maximum tokens per reply", default=str(suggested))
-        if value.isascii() and value.isdecimal() and int(value) > 0:
-            cap = int(value)
-            if ceiling is None or cap <= ceiling:
-                return cap
-        view.note(
-            f"Enter a positive whole number{f' at most {ceiling:,}' if ceiling else ''}.", err=True
-        )
-
-
-def parse_media_inputs(value):
-    """Parse a ``--media-inputs`` value into a list of media kinds, or None if not given.
-
-    Accepts a comma-separated string or a list. An empty string or ``-``
-    means no media. Raises ``ValueError`` for unknown kinds. This only parses
-    what the user typed; it does not consult catalogue information.
-    """
-    from nooa.unifiedllm.media_inputs import validate_media_inputs
-
-    if value is None:
-        return None
-    if isinstance(value, (list, tuple)):
-        return list(validate_media_inputs(value))
-    return list(
-        validate_media_inputs(
-            []
-            if not value.strip() or value.strip() == "-"
-            else [item.strip() for item in value.split(",")]
-        )
-    )
-
-
-def choose_media_inputs(current=(), *, available=("image", "audio", "video", "pdf")):
-    """Let the user pick media inputs to enable without testing; return the chosen kinds.
-
-    ``current`` is pre-selected and ``available`` limits the choice. A terminal
-    shows checkboxes; without a terminal a comma-separated answer is read
-    (``-`` turns all media off). Ctrl-C raises ``click.Abort``.
-    """
-    if not sys.stdin.isatty():
-        while True:
-            value = prompt(
-                "Enable media inputs manually (not tested; "
-                + ",".join(available)
-                + "; - to turn all off)",
-                default=",".join(current) or "-",
-            )
-            try:
-                parsed = parse_media_inputs(value)
-                if any(kind not in available for kind in parsed):
-                    raise ValueError("Choose only: " + ", ".join(available))
-                return parsed
-            except ValueError as exc:
-                view.note(str(exc), err=True)
-
-    from prompt_toolkit.application import Application
-    from prompt_toolkit.key_binding import KeyBindings
-    from prompt_toolkit.layout import HSplit, Layout
-    from prompt_toolkit.output import ColorDepth
-    from prompt_toolkit.styles import Style
-    from prompt_toolkit.widgets import CheckboxList, Frame, Label
-
-    checks = CheckboxList(
-        values=[(kind, view.media_label(kind)) for kind in available],
-        default_values=[kind for kind in current if kind in available],
-    )
-    help_open = False
-
-    def toolbar():
-        text = (
-            "F1 Close help\nNone checked = text only\nSkip tests: restart with --no-probe\n"
-            "Manual setup: docs/model-configuration.md\nAgent workflow: nooa-connect\n"
-            if help_open
-            else "None checked = text only\n"
-        ) + "↑↓ Move · Space Toggle · Enter Confirm\nCtrl-C Cancel · F1 Help"
-        width = max(8, view.shutil.get_terminal_size((80, 24)).columns - 2)
-        return "\n".join(
-            part
-            for line in text.splitlines()
-            for part in view.textwrap.wrap(line, width=width, break_on_hyphens=False)
-        )
-
-    bindings = KeyBindings()
-
-    @bindings.add("enter", eager=True)
-    def accept(event):
-        selected = checks.current_values
-        # Keep previously enabled kinds in their order, then add newly checked ones.
-        event.app.exit(
-            result=[kind for kind in current if kind in selected]
-            + [kind for kind in available if kind in selected and kind not in current]
-        )
-
-    @bindings.add("c-c")
-    def cancel(event):
-        event.app.exit(exception=KeyboardInterrupt())
-
-    @bindings.add("f1")
-    def toggle_help(event):
-        nonlocal help_open
-        help_open = not help_open
-        event.app.invalidate()
-
-    app = Application(
-        layout=Layout(
-            HSplit(
-                [
-                    Frame(checks, title="Choose media inputs"),
-                    Label(toolbar),
-                ]
-            ),
-            focused_element=checks,
-        ),
-        key_bindings=bindings,
-        style=Style.from_dict({})
-        if "NO_COLOR" in os.environ
-        else Style.from_dict(
-            {
-                "checkbox-selected": "ansicyan bold",
-                "frame.border": "ansibrightblack",
-            }
-        ),
-        color_depth=ColorDepth.DEPTH_1_BIT if "NO_COLOR" in os.environ else None,
-        full_screen=False,
-    )
-    try:
-        return app.run()
-    except (EOFError, KeyboardInterrupt):
-        raise click.Abort() from None
+            "Context window (tokens; - if unknown)",
+            default=str(current) if current else "-",
+        ).strip()
+        if value == "-":
+            return None
+        if value.isascii() and value.isdecimal() and int(value) > 1:
+            return int(value)
+        view.note("Enter a whole number of at least 2, or - for unknown.", err=True)
 
 
 def choice_label(value):
-    """Return the menu label for a choice value; unknown values (e.g. reasoning levels) as is."""
+    """The menu label of a choice value; adapter names get their display name, others as is."""
+    from ._connect_view import adapter_label
+
     return {
-        "discover": "Find what works (sends a few small test requests)",
-        "systemone": "System One Decisions",
-        "openai": "OpenAI Decisions",
-        "chat": "OpenAI-compatible Chat",
-        "responses": "OpenAI Responses",
-        "anthropic": "Anthropic Messages",
         "-": "Unknown / not configured",
         "": "Continue without catalogue settings",
-    }.get(value, value)
+    }.get(value, adapter_label(value) if isinstance(value, str) else str(value))
 
 
 def key_source(default, names):
@@ -614,7 +330,7 @@ def labelled_choice(message, options, *, default):
 
     def menu_toolbar(help_open):
         text = (
-            "F1 Close help\nSkip tests: restart with --no-probe\nManual setup: docs/model-configuration.md\nAgent workflow: nooa-connect\n↑↓ Choose · Enter Continue · Ctrl-C Cancel"
+            "F1 Close help\nSkip checks: restart with --probe none\nManual setup: docs/model-configuration.md\nAgent workflow: nooa-connect\n↑↓ Choose · Enter Continue · Ctrl-C Cancel"
             if help_open
             else "↑↓ Choose · Enter Continue\nCtrl-C Cancel · F1 Help"
         )
@@ -660,54 +376,3 @@ def labelled_choice(message, options, *, default):
                 return value
     except (EOFError, KeyboardInterrupt):
         raise click.Abort() from None
-
-
-def review_media_inputs(current=()):
-    """After media tests, ask whether to keep the result or choose by hand.
-
-    Returns ``"keep"`` or ``"manual"``.
-    """
-    return labelled_choice(
-        "How would you like to continue?",
-        (
-            ("keep", "Continue with " + (", ".join(current) or "text only")),
-            ("manual", "Choose media inputs manually"),
-        ),
-        default="keep",
-    )
-
-
-def choose_media_mode(*, editing=False):
-    """Ask whether to test all media inputs or choose them by hand.
-
-    Returns ``"test"`` or ``"manual"``. The default is ``"manual"`` when editing
-    an existing entry and ``"test"`` otherwise.
-    """
-    return labelled_choice(
-        "How would you like to configure media inputs?",
-        (
-            ("test", "Test all media inputs (generated samples)"),
-            ("manual", "Choose media inputs manually"),
-        ),
-        default="manual" if editing else "test",
-    )
-
-
-def choose_decision_images(current=()):
-    """Ask whether a decision model should receive images.
-
-    Returns ``"keep"`` (only offered when images are already set up),
-    ``"text"`` (no images), ``"manual"`` (enable without testing) or ``"test"``.
-    """
-    view.note("Image tests use a generated sample.")
-    options = (("keep", "Keep current image settings"),) if current else ()
-    return labelled_choice(
-        "Should this decision model receive images?",
-        (
-            *options,
-            ("text", "Leave images off"),
-            ("manual", "Enable images without testing"),
-            ("test", "Test images before enabling"),
-        ),
-        default="keep" if current else "text",
-    )

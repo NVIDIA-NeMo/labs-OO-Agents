@@ -7,7 +7,7 @@ Subcommands:
 - ``show``   — print the resolved layers for ``model_config.yaml``,
                ``settings.yaml``, and ``secrets.yaml`` (secret values
                redacted — only key names shown).
-- ``path``   — print the user-level ``llm_config.yaml`` path.
+- ``path``   — print the user-level ``model_config.yaml`` path.
 
 All three files share the same directories and precedence (user →
 project → env-var override); see :mod:`nooa.layered_config`.
@@ -20,8 +20,8 @@ The config chain (last wins):
 3. ``NOOA_MODEL_CONFIG`` env var — comma-separated YAML paths;
    the global override, highest priority.
 
-``show`` lists the model config that ``nooa.llm.load_llm`` reads. ``path``
-still prints the old ``llm_config.yaml`` that ``nooa connect`` writes.
+``show`` lists the model config that ``nooa.llm.load_llm`` reads; ``path``
+prints the user file (``nooa connect`` offers it as a save target).
 """
 
 import os
@@ -249,5 +249,7 @@ def _show_layered_file(label: str, filename: str, env_var: str, summarize) -> No
 
 @command.command("path")
 def path_cmd():
-    """Print the user-level ``llm_config.yaml`` path (the file ``nooa connect`` writes)."""
-    click.echo(str(_user_config_path("llm_config.yaml")))
+    """Print the user-level ``model_config.yaml`` path."""
+    from nooa.llm.loader import MODEL_CONFIG_FILE
+
+    click.echo(str(_user_config_path(MODEL_CONFIG_FILE)))

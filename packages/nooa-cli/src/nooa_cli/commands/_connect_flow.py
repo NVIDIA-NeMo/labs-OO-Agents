@@ -1,0 +1,429 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""What ``nooa connect`` does, shared by the stages and the guided setup; no prompts.
+
+Each function is a small synchronous step over ``nooa.llm.connect``:
+read the endpoint's metadata (``fetch_facts``), find the adapters it speaks
+(``find``), build one adapter's checks (``make_plan``), send them
+(``run``), build the entry from the checks that passed (``build_entry``)
+and save it (``save``). The stages print each step's result as JSON; the
+guided setup asks the user in between. Nothing here imports ``nooa`` at
+module load, so ``nooa connect --help`` stays fast.
+"""
+
+import asyncio
+import dataclasses
+from pathlib import Path
+
+KINDS = ("llm", "decision")
+MEDIA_KINDS = ("image", "pdf", "audio", "video")
+
+
+class FlowError(ValueError):
+    """A step can't go on: a wrong option or answer. The message is safe to show."""
+
+
+def parse_sets(values):
+    """``--set KEY=VALUE`` answers as a dict; each value is read as YAML (``null``, ``8192``...).
+
+    Values are read as the loader reads its files (``off``/``on`` stay names).
+    """
+    import yaml
+
+    from nooa.llm.loader import parse_config_text
+
+    answers = {}
+    for item in values or ():
+        key, sep, raw = item.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            raise FlowError(f"--set takes KEY=VALUE, got {item!r}")
+        try:
+            answers[key] = parse_config_text(raw) if raw.strip() else None
+        except yaml.YAMLError:
+            raise FlowError(f"--set {key}: the value is not valid YAML") from None
+    return answers
+
+
+def parse_kinds(value):
+    """A comma-separated list of media kinds; ``""`` or ``-`` is none, ``None`` not given."""
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        kinds = [str(kind).strip() for kind in value]
+    else:
+        text = value.strip()
+        kinds = [] if text in ("", "-") else [part.strip() for part in text.split(",")]
+    unknown = [kind for kind in kinds if kind not in MEDIA_KINDS]
+    if unknown:
+        raise FlowError(
+            f"unknown media kind {', '.join(unknown)}; choose from {', '.join(MEDIA_KINDS)}"
+        )
+    return list(dict.fromkeys(kinds))
+
+
+def parse_levels(value):
+    """A comma-separated list of reasoning level names, or ``None`` when not given."""
+    if value is None:
+        return None
+    levels = [part.strip() for part in value.split(",") if part.strip()]
+    if len(set(levels)) != len(levels):
+        raise FlowError("--levels: each level once")
+    return levels
+
+
+def adapters(kind=None):
+    """The adapters that have a Connect plugin, of ``kind`` when given, in table order."""
+    from nooa.llm.registry import connect_adapters
+
+    return connect_adapters(kind)
+
+
+def label(adapter):
+    """The name shown for ``adapter``: its row's ``connect_label``, else the adapter's name."""
+    from nooa.llm.registry import adapter_spec
+
+    try:
+        return adapter_spec(adapter).connect_label or adapter
+    except Exception:  # an unknown name is shown as it is
+        return adapter
+
+
+def adapter_kind(adapter):
+    """``"llm"`` or ``"decision"`` for ``adapter``; ``FlowError`` for an unknown one."""
+    from nooa.llm.registry import adapter_spec
+
+    try:
+        spec = adapter_spec(adapter)
+    except Exception:
+        spec = None
+    if spec is None or spec.connect is None:
+        raise FlowError(f"unknown adapter {adapter!r}; choose one of {', '.join(adapters())}")
+    return spec.kind
+
+
+def preset(provider):
+    """The provider preset, ``None`` for ``custom`` or none; ``FlowError`` if unknown."""
+    from nooa.llm.connect import PROVIDERS
+
+    if provider in (None, "", "custom"):
+        return None
+    if provider not in PROVIDERS:
+        raise FlowError(
+            f"unknown provider {provider!r}; choose one of {', '.join([*PROVIDERS, 'custom'])}"
+        )
+    return PROVIDERS[provider]
+
+
+def listing_style(adapter, provider=None):
+    """How the model listing is read, as the row of the adapter (else the preset's) says."""
+    from nooa.llm.registry import adapter_spec
+
+    found = preset(provider)
+    name = adapter or (found.adapter if found else None)
+    if name is None:
+        return "openai"
+    try:
+        return adapter_spec(name).connect_listing
+    except Exception:  # an unknown adapter is reported where it is used
+        return "openai"
+
+
+def endpoint(model, *, base_url=None, api_key_env=None, provider=None, facts=None):
+    """The ``nooa.llm.connect.Endpoint`` the plugins read."""
+    from nooa.llm.connect import Endpoint
+
+    return Endpoint(
+        model=model, base_url=base_url, api_key_env=api_key_env, provider=provider, metadata=facts
+    )
+
+
+def discover(base_url, *, adapter=None, provider=None, api_key=None, models_url=None):
+    """The endpoint's model listing (GETs only); ``DiscoveryError`` when it fails."""
+    from nooa.llm import connect
+
+    return asyncio.run(
+        connect.discover(
+            base_url,
+            listing=listing_style(adapter, provider),
+            api_key=api_key,
+            models_url=models_url,
+        )
+    )
+
+
+@dataclasses.dataclass
+class Facts:
+    """What the metadata said about one model: the facts, notices, and the records behind them."""
+
+    facts: object = None
+    notices: tuple = ()
+    records: tuple = ()
+    requests: int = 0
+
+
+def fetch_facts(
+    base_url,
+    model,
+    *,
+    adapter=None,
+    provider=None,
+    api_key=None,
+    models_url=None,
+    litellm=False,
+    catalogue=True,
+    catalogue_model=None,
+    listing=None,
+):
+    """The ``ModelFacts`` the listing and the public catalogue give for ``model``; GETs only.
+
+    A failed listing or catalogue is a notice, not an error. The catalogue
+    record is used only when ``catalogue_model`` names it or exactly one
+    record has the model's id.
+    """
+    from nooa.llm import connect
+
+    async def collect():
+        details = await connect.server_details(
+            base_url,
+            model,
+            listing_style=listing_style(adapter, provider),
+            api_key=api_key,
+            listing=listing,
+            models_url=models_url,
+            litellm=litellm,
+            catalogue_id=catalogue_model,
+        )
+        notices = list(details.notices)
+        record = details.catalogue_model
+        requests = details.requests
+        openrouter = connect.normalize_endpoint(base_url) == "https://openrouter.ai/api/v1"
+        if record is None and catalogue and not openrouter:
+            try:
+                records = await connect.catalogue()
+                requests += 1
+            except Exception:
+                records = []
+                notices.append("The public model catalogue could not be read.")
+            if catalogue_model is not None:
+                matches = [item for item in records if item.get("id") == catalogue_model]
+            else:
+                matches = connect.match_models(model, records)
+            if len(matches) == 1:
+                record = matches[0]
+            elif len(matches) > 1:
+                notices.append("Several catalogue records match; pick one with --catalogue-model.")
+        facts = connect.model_facts(
+            model,
+            base_url=base_url,
+            endpoint_model=details.model,
+            catalogue=record,
+            source=base_url,
+        )
+        return Facts(facts, tuple(notices), tuple(details.records), requests)
+
+    return asyncio.run(collect())
+
+
+def with_overrides(facts, *, context_window=None, max_output_tokens=None, levels=None, media=None):
+    """``facts`` with what the user gave instead: context window, reply limit, levels, media."""
+    from nooa.llm.connect import ModelFacts
+
+    facts = facts or ModelFacts()
+    changes = {}
+    if context_window is not None:
+        changes["context_window"] = context_window
+    if max_output_tokens is not None:
+        changes["max_output_tokens"] = max_output_tokens
+    if levels is not None:
+        changes["reasoning_levels"] = tuple(levels)
+    if media is not None:
+        changes["media"] = tuple(media)
+    if not changes:
+        return facts
+    sources = dict(facts.sources)
+    sources.update({key: "user" for key in changes if key != "reasoning_levels"})
+    return dataclasses.replace(facts, sources=sources, **changes)
+
+
+def find(where, *, kind="llm", answers=None, budget_tokens=None, api_key=None):
+    """Which adapters ``where`` speaks (``AdapterSearch``): one short call per adapter tried.
+
+    The native adapters of ``kind`` are tried first and its fallback
+    adapters (LiteLLM's) only when none of them worked; each adapter's row
+    says which it is.
+    """
+    from nooa.llm import connect
+
+    return asyncio.run(
+        connect.find_adapters(
+            where,
+            kind=kind,
+            answers=answers or {},
+            budget_tokens=budget_tokens,
+            api_key=api_key,
+        )
+    )
+
+
+def make_plan(adapter, where, answers=None):
+    """The ``Plan`` of ``adapter``: its settings, known capabilities and checks; no calls."""
+    from nooa.llm import connect
+
+    adapter_kind(adapter)
+    unknown = sorted(set(answers or {}) - _setting_names(adapter))
+    if unknown:
+        raise FlowError(f"adapter {adapter} has no setting {', '.join(unknown)}")
+    return connect.plan(adapter, where, answers or {})
+
+
+def _setting_names(adapter):
+    from nooa.llm.registry import load_adapter_classes
+
+    return set(load_adapter_classes(adapter)[1].model_fields)
+
+
+def selected_checks(plan, probe="all"):
+    """The plan's checks for ``probe``: ``all``, ``minimal`` (the first, basic check) or ``none``."""
+    if probe == "none":
+        return ()
+    if probe == "minimal":
+        return plan.checks[:1]
+    return plan.checks
+
+
+def run(plan, alias, checks, *, budget_tokens=None, api_key=None, on_result=None):
+    """Send ``checks`` through the plan's adapter; return the ``CheckResult`` list.
+
+    ``on_result`` is called with each result as it arrives (for progress).
+    """
+    from nooa.llm import connect
+
+    async def collect():
+        results = []
+        async for result in connect.run_checks(
+            plan.plugin,
+            alias,
+            plan.settings,
+            list(checks),
+            budget_tokens=budget_tokens,
+            api_key=api_key,
+        ):
+            results.append(result)
+            if on_result is not None:
+                on_result(result)
+        return results
+
+    return asyncio.run(collect())
+
+
+def build_entry(plan, results):
+    """The entry from the plan's settings, its known capabilities and the passed checks."""
+    from nooa.llm.connect import merge_findings
+
+    return merge_findings(plan.adapter, plan.settings, plan.known, results)
+
+
+def preferences(entry, passed=()):
+    """The optional settings written as comments under ``entry`` (its plugin's list).
+
+    ``passed`` names the checks that passed, so a preference is offered only
+    where a check showed it works.
+    """
+    from nooa.llm.capabilities import Capabilities
+    from nooa.llm.registry import load_connect_plugin
+
+    adapter = entry.get("adapter")
+    plugin = load_connect_plugin(adapter) if isinstance(adapter, str) else None
+    if plugin is None:
+        raise FlowError(f"the entry's adapter {adapter!r} has no Connect plugin")
+    settings = {
+        key: value for key, value in entry.items() if key not in ("adapter", "capabilities")
+    }
+    try:
+        capabilities = Capabilities.model_validate(entry.get("capabilities") or {})
+    except Exception:
+        capabilities = Capabilities()
+    return list(plugin.preferences(settings, capabilities, frozenset(passed)))
+
+
+def passed_checks(results):
+    """The names of the checks that passed, from ``CheckResult``s or their JSON records."""
+    names = set()
+    for result in results or ():
+        status = result.get("status") if isinstance(result, dict) else result.status
+        name = result.get("name") if isinstance(result, dict) else result.name
+        if status == "passed" and isinstance(name, str):
+            names.add(name)
+    return names
+
+
+def render(alias, entry, prefs=()):
+    """The YAML text the entry is saved as, preferences as comments; no checks."""
+    from nooa.llm.connect import render_entry
+
+    return render_entry(alias, entry, prefs)
+
+
+def check_entry(alias, entry, prefs=()):
+    """Check that the entry and each preference load (no network); return its YAML text."""
+    from nooa.llm.connect import check_entry as check
+
+    return asyncio.run(check(alias, entry, prefs))
+
+
+def current_entry(path, alias):
+    """``alias_target`` of ``alias`` in the file ``path`` (``ALIAS_MISSING`` if not there)."""
+    from nooa.llm.connect import alias_target
+
+    return alias_target(read_models(path), alias)
+
+
+def read_models(path):
+    """The ``models:`` mapping of the file ``path`` (``{}`` when it doesn't exist).
+
+    Read as the loader reads it, so an entry compares equal to what
+    ``write_entry`` sees (``off``/``on`` level names stay strings).
+    """
+    import yaml
+
+    from nooa.llm.loader import parse_config_text
+
+    path = Path(path)
+    if not path.exists():
+        return {}
+    try:
+        data = parse_config_text(path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f" (line {mark.line + 1})" if mark is not None else ""
+        raise FlowError(f"{path} is not valid YAML{where}") from None
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or not isinstance(models, (dict, type(None))):
+        raise FlowError(f"{path} must hold a models: mapping")
+    return dict(models or {})
+
+
+def missing(value):
+    """Whether ``current_entry`` found no entry."""
+    from nooa.llm.connect import ALIAS_MISSING
+
+    return value is ALIAS_MISSING
+
+
+def save(path, alias, entry, prefs, *, expected):
+    """Write the entry to ``path`` (checked first; ``WriteError`` if the file changed)."""
+    from nooa.llm.connect import write_entry
+
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    asyncio.run(write_entry(path, alias, entry, expected=expected, preferences=prefs))
+
+
+def facts_data(facts):
+    """``ModelFacts`` as JSON data (``None`` stays ``None``)."""
+    if facts is None:
+        return None
+    data = dataclasses.asdict(facts)
+    data["reasoning"] = dict(facts.reasoning)
+    data["sources"] = dict(facts.sources)
+    return data

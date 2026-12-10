@@ -1,13 +1,35 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The Connect CLI stays lazy and preserves its scripted interface."""
+"""The Connect command stays lazy, and its options fit together before anything runs."""
 
 import json
 import subprocess
 import sys
 
+import pytest
 from click.testing import CliRunner
 from nooa_cli.commands.connect import command
+
+REMOVED = (
+    "--api-style",
+    "--listing-style",
+    "--systemone-endpoint",
+    "--share-interface-key",
+    "--reasoning-template",
+    "--levels-file",
+    "--structured-output-mode",
+    "--decision-image-transport",
+    "--typesafe-danger-zone-images",
+    "--media-inputs ",
+    "--no-probe",
+    "--no-cache",
+    "--output-tokens",
+    "--reasoning-output-tokens",
+    "--reply-tokens",
+    "--discovery-file",
+    "--catalogue-file",
+    "--allow-unverified",
+)
 
 
 def test_connect_entrypoint_does_not_import_framework():
@@ -23,94 +45,113 @@ def test_connect_entrypoint_does_not_import_framework():
     assert result.returncode == 0, result.stderr
 
 
-def test_connect_help_lists_options():
-    result = CliRunner().invoke(command, ["--help"])
+def test_help_lists_the_plugin_options_and_not_the_removed_ones():
+    result = CliRunner().invoke(command, ["--help"], env={"COLUMNS": "200", "NO_COLOR": "1"})
     assert result.exit_code == 0, result.output
-    assert "--edit-model" in result.output
-    assert "--stage" in result.output
+    for option in ("--adapter", "--kind", "--set", "--save-checks", "--stage", "--edit-model"):
+        assert option in result.output
+    for option in REMOVED:
+        assert option not in result.output, option
+    assert "model_config.yaml" in result.output
 
 
-def test_connect_plan_uses_library_without_http():
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        (["--set", "novalue"], "KEY=VALUE"),
+        (["--adapter", "no-such-adapter"], "unknown adapter"),
+        (["--adapter", "openai-chat", "--kind", "decision"], "not decision"),
+        (["--provider", "nowhere"], "unknown provider"),
+        (["--test-media-inputs", "smell"], "unknown media kind"),
+        (["--test-media-inputs", "image", "--probe", "none"], "--probe all"),
+        (["--levels", "low,low"], "each level once"),
+        (["--stage", "plan", "--save-checks", "x.json"], "--save-checks"),
+        (["--input", __file__], "--stage save"),
+        (["--stage", "plan", "--edit-model", "x"], "--edit-model"),
+        (["--no-metadata", "--stage", "discover"], "metadata stages"),
+        (["--no-metadata", "--models-url", "https://x/models"], "--no-metadata"),
+        (["--output", "a.yaml", "--working-dir", "."], "mutually exclusive"),
+        (["--working-dir", ".", "--stage", "plan"], "--working-dir only applies"),
+    ],
+)
+def test_option_errors_are_usage_errors(args, message):
+    result = CliRunner().invoke(command, args)
+    assert result.exit_code == 2, result.output
+    assert message in result.output
+
+
+def test_unknown_stage_keeps_the_usage_exit_code():
+    assert CliRunner().invoke(command, ["--stage", "routing"]).exit_code == 2
+
+
+def test_working_dir_expands_tilde_and_rejects_a_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "file").write_text("")
+    result = CliRunner().invoke(command, ["--working-dir", "~/missing"])
+    assert result.exit_code == 2 and "does not exist" in result.output
+    result = CliRunner().invoke(command, ["--working-dir", "~/file"])
+    assert result.exit_code == 2 and "is not a directory" in result.output
+
+
+def test_set_values_are_read_as_yaml():
     result = CliRunner().invoke(
         command,
         [
-            "example",
-            "--stage",
-            "plan",
-            "--api-style",
-            "chat",
+            "m",
             "--endpoint",
-            "https://models.example/v1",
+            "https://x.example/v1",
             "--api-key-env",
             "",
-            "--as",
-            "local",
+            "--adapter",
+            "openai-chat",
+            "--no-metadata",
+            "--stage",
+            "plan",
+            "--set",
+            "max_completion_tokens=8192",
+            "--set",
+            "extra_body={chat_template_kwargs: {enable_thinking: true}}",
         ],
     )
-    assert result.exit_code == 0, result.output
-    # Stage JSON is the stdout contract; result.output also holds stderr notices.
+    settings = json.loads(result.stdout)["data"]["settings"]
+    assert settings["max_completion_tokens"] == 8192
+    assert settings["extra_body"] == {"chat_template_kwargs": {"enable_thinking": True}}
+    assert settings["api_key_env"] is None
+
+
+def test_a_set_key_the_adapter_does_not_have_is_an_error():
+    result = CliRunner().invoke(
+        command,
+        [
+            "m",
+            "--endpoint",
+            "https://x.example/v1",
+            "--adapter",
+            "openai-chat",
+            "--no-metadata",
+            "--stage",
+            "plan",
+            "--set",
+            "max_tokens=1",
+        ],
+    )
     report = json.loads(result.stdout)
-    assert report["stage"] == "plan"
-    assert report["ok"] is True
+    assert result.exit_code == 1
+    assert "no setting max_tokens" in report["error"]["message"]
 
 
-def test_connect_usage_error_preserves_exit_code():
-    result = CliRunner().invoke(command, ["--stage", "not-a-stage"])
-    assert result.exit_code == 2
-
-
-ROUTING_STAGE_ARGS = [
-    "example",
-    "--stage",
-    "routing",
-    "--api-style",
-    "chat",
-    "--endpoint",
-    "https://models.example/v1",
-    "--api-key-env",
-    "",
-    "--as",
-    "local",
-]
-
-
-def _deny_http(monkeypatch, stderr_notice=None):
-    import httpx
-
-    from tests.unifiedllm.connect.connect_http import mock_http
-
-    # The SDK validates credentials before sending even a mocked request.
-    monkeypatch.setenv("OPENAI_API_KEY", "test-connect-key")
-
-    def deny(request):
-        if stderr_notice is not None:
-            print(stderr_notice, file=sys.stderr)
-        return httpx.Response(401, json={"error": {"message": "denied"}})
-
-    mock_http(monkeypatch, deny)
-
-
-def test_connect_failed_stage_preserves_exit_code(monkeypatch):
-    _deny_http(monkeypatch)
-    result = CliRunner().invoke(command, ROUTING_STAGE_ARGS)
-    assert result.exit_code == 1, result.output
-    report = json.loads(result.stdout)
-    assert report["ok"] is False
-    assert report["data"]["entry"]["provenance"]["probes"]["routing"]["status_code"] == 401
-
-
-def test_connect_stage_json_survives_stderr_tracing_notice(monkeypatch):
-    """A tracing-style stderr notice must not corrupt the stage's JSON output.
-
-    Agent construction intentionally suppresses tracing setup messages. Emit the
-    notice during the mocked request to test CLI stream separation independently
-    of tracing startup and its process-global state.
-    """
-    notice = "OTLP_ENDPOINT (http://127.0.0.1:9/v1/traces) is not reachable — tracing disabled."
-    _deny_http(monkeypatch, stderr_notice=notice)
-
-    result = CliRunner().invoke(command, ROUTING_STAGE_ARGS)
-
-    assert result.exit_code == 1, result.output
-    assert notice in result.stderr, result.output
-    assert json.loads(result.stdout)["ok"] is False
+def test_connect_does_not_print_the_otel_tracing_line(tmp_path):
+    result = CliRunner().invoke(
+        command,
+        [
+            "m",
+            "--endpoint",
+            "https://x.example/v1",
+            "--adapter",
+            "openai-chat",
+            "--no-metadata",
+            "--stage",
+            "plan",
+        ],
+    )
+    assert "OTel" not in result.output
