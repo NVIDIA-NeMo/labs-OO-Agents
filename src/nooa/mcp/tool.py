@@ -931,20 +931,28 @@ _Event = _CallCancelled | _Opened | _SessionLeft | _CallFinished | _Refreshed
 # --- what an attempt says, and the owner's records -----------------------------------------------
 
 
+class _Kind(enum.Enum):
+    """What one attempt of a call got (``_Outcome``)."""
+
+    ANSWERED = "answered"  # ``value`` is the server's answer
+    NOT_OPENED = "not opened"  # its session of its own could not open: nothing was sent
+    FAILED = "failed"  # sent and failed; its session takes further calls
+    BROKEN = "broken"  # sent and failed; its session takes no further call
+    EXPIRED = "expired"  # sent; the server no longer knows the session (``SessionExpired``)
+
+
 @dataclass(frozen=True)
 class _Outcome:
-    """What one attempt of a call says (``_attempt``, ``_attempt_alone``).
+    """What one attempt of a call says (``_attempt``, ``_attempt_alone``): its ``kind``, and the
+    server's answer (``ANSWERED``) or the error (any other kind) as ``value``."""
 
-    ``error`` None: ``result`` is the server's answer. ``sent`` False: its session of its own
-    could not open (``_attempt_alone``). ``broken``: its session takes no further call;
-    ``expired``: because the server no longer knows the session (``SessionExpired``).
-    """
+    kind: _Kind
+    value: object
 
-    result: object = None
-    error: BaseException | None = None
-    sent: bool = True
-    broken: bool = False
-    expired: bool = False
+    @property
+    def breaks(self) -> bool:
+        """Whether its session takes no further call."""
+        return self.kind in (_Kind.BROKEN, _Kind.EXPIRED)
 
 
 @dataclass(eq=False)
@@ -969,6 +977,9 @@ class _CallRecord:
     # or its client was replaced while it opened. A second such opening is not waited for.
     reopened: bool = False
     resent: bool = False  # resent once after the server lost its session (rule 3)
+    # Set by an attempt on a session of its own (``_attempt_alone``) once that session opened:
+    # from then on its call may have run.
+    opened: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class _State(enum.Enum):
@@ -1202,7 +1213,8 @@ class _SessionOwner:
             case _State.IDLE if self._pending and not _reuses_session(self._client):
                 while self._pending:  # each call on a session of its own
                     record = self._pending.popleft()
-                    self._start_attempt(record, _attempt_alone(record.call, self._client))
+                    attempt = _attempt_alone(record.call, self._client, record.opened)
+                    self._start_attempt(record, attempt)
             case _State.IDLE if self._pending:
                 self._conn = conn = _Conn(self._client)
                 self._conns.add(conn)
@@ -1281,17 +1293,16 @@ class _SessionOwner:
             if record.task is None:
                 self._fail(record, MCPCallNotSent(self.server, record.call.name, waiting))
             else:
-                if not _started(record.task):
+                name = record.call.name
+                if not _started(record.task) or (
+                    record.conn is None and not record.opened.is_set()
+                ):  # not begun, or its session of its own still opened: nothing was sent
                     gone = "the session was closed before the call"
-                    _settle(
-                        record.call.future,
-                        error=MCPCallNotSent(self.server, record.call.name, gone),
-                    )
-                elif record.conn is not None:  # else on a session of its own: ``_attempt_alone``
+                    _settle(record.call.future, error=MCPCallNotSent(self.server, name, gone))
+                else:
                     gone = "the session was closed during the call"
                     _settle(
-                        record.call.future,
-                        error=MCPCallOutcomeUnknown(self.server, record.call.name, gone),
+                        record.call.future, error=MCPCallOutcomeUnknown(self.server, name, gone)
                     )
                 record.task.cancel()
         for conn in self._conns:
@@ -1310,43 +1321,39 @@ class _SessionOwner:
         if opening:  # failed while it opened: nothing was sent
             failure = error or ConnectionError("the session closed while it opened")
             for record in list(self._pending):
-                self._not_opened(record, failure, conn.client)
+                self._not_opened(record, failure)
 
     def _finished(self, record: _CallRecord, outcome: _Outcome | None) -> None:
         """The one place a sent call is answered: never sent again, but for rule 3."""
         conn, record.task, record.conn = record.conn, None, None
         if conn is not None:
             conn.calls.discard(record)
-            if conn is not self._conn or (outcome is not None and outcome.broken):
+            if conn is not self._conn or (outcome is not None and outcome.breaks):
                 self._drain(conn)  # it takes no new call, and closes after its last one
         name = record.call.name
         if record.call.future.done():  # answered already: by a close, or its caller gave up
             self._records.pop(record.call, None)
-        elif outcome is None:  # cancelled: by its caller, or by a close that answered it
-            self._fail(record, MCPCallOutcomeUnknown(self.server, name, "it was cancelled"))
-        elif not outcome.sent:
-            assert outcome.error is not None
-            self._not_opened(record, outcome.error, self._client)
-        elif outcome.error is None:
-            self._records.pop(record.call, None)
-            _settle(record.call.future, result=outcome.result)
-        elif outcome.expired and record.call.read_only and not record.resent:
-            # The server lost the session under a read-only call: once more, on a new session.
-            record.resent = True
-            self._pending.appendleft(record)
-        else:
-            self._fail(record, MCPCallOutcomeUnknown(self.server, name, outcome.error))
-
-    def _not_opened(self, record: _CallRecord, error: BaseException, client: Client) -> None:
-        """``record``'s session could not open on ``client``: the call was not sent.
-
-        Opened on a client replaced since, it waits for one on the new client. Refused with HTTP
-        401 on the current one, it waits for one token refresh (one for all waiting calls).
-        """
-        if client is not self._client:
-            if record not in self._pending:
-                self._pending.appendleft(record)
             return
+        match outcome:
+            case None:  # cancelled by its caller
+                self._fail(record, MCPCallOutcomeUnknown(self.server, name, "it was cancelled"))
+            case _Outcome(kind=_Kind.ANSWERED, value=result):
+                self._records.pop(record.call, None)
+                _settle(record.call.future, result=result)
+            case _Outcome(kind=_Kind.NOT_OPENED, value=BaseException() as error):
+                self._not_opened(record, error)
+            case _Outcome(kind=_Kind.EXPIRED) if record.call.read_only and not record.resent:
+                # The server lost the session under a read-only call: once more, on a new one.
+                record.resent = True
+                self._pending.appendleft(record)
+            case _Outcome(value=error):
+                self._fail(record, MCPCallOutcomeUnknown(self.server, name, _error(error)))
+
+    def _not_opened(self, record: _CallRecord, error: BaseException) -> None:
+        """``record``'s session could not open: the call was not sent.
+
+        Refused with HTTP 401, it waits for one token refresh (one for all waiting calls).
+        """
         if not _unauthorized(error):
             self._fail(record, MCPCallNotSent(self.server, record.call.name, error))
             return
@@ -1409,6 +1416,12 @@ class _SessionOwner:
             self._pending.remove(record)
         self._records.pop(record.call, None)
         _settle(record.call.future, error=error)
+
+
+def _error(value: object) -> BaseException:
+    """An outcome's error (every kind but ``ANSWERED`` carries one)."""
+    assert isinstance(value, BaseException)
+    return value
 
 
 def _result[T](task: asyncio.Task[T]) -> T | None:
@@ -1490,32 +1503,32 @@ async def _attempt(conn: _Conn, session: Session, call: _Call) -> _Outcome:
         # session's teardown after ``_close_seconds``, which ends the request too).
         await asyncio.wait({request})
     if not request.cancelled() and request.exception() is None:
-        return _Outcome(result=request.result())
+        return _Outcome(_Kind.ANSWERED, request.result())
     error = None if request.cancelled() else request.exception()
     ended = conn.task.done() or _failed_with(session) is not None or _closed(error)
     if error is not None and not ended:
         # The session's other calls in flight may still finish, even on one it breaks.
-        return _Outcome(error=error, broken=_breaks_session(error))
+        return _Outcome(_Kind.BROKEN if _breaks_session(error) else _Kind.FAILED, error)
     conn.stop.set()  # the session's task learns why it ended (a transport error, a 401)
     await asyncio.wait({conn.task}, timeout=_OWNER_REPORT_SECONDS)
     reason = _failed_with(session) or _left(conn.task)
     cause = reason or error or ConnectionError("the session ended during the call")
-    return _Outcome(error=cause, broken=True, expired=isinstance(reason, SessionExpired))
+    return _Outcome(_Kind.EXPIRED if isinstance(reason, SessionExpired) else _Kind.BROKEN, cause)
 
 
-async def _attempt_alone(call: _Call, client: Client) -> _Outcome:
+async def _attempt_alone(call: _Call, client: Client, opened: asyncio.Event) -> _Outcome:
     """The one attempt of ``call`` on a session of its own (``reuse_session = False``, as SSE).
 
-    Cancelled (by a close), it says whether the call was sent: not while its session opened.
+    Sets ``opened`` once its session opened: a close (``_close``) tells from it whether the call
+    may have run.
     """
-    opened = False
     try:
         async with client.connect_to_server() as session:
-            opened = True
+            opened.set()
             result = await session.call_tool(call.name, call.args)
-    except (Exception, asyncio.CancelledError) as exc:
-        return _Outcome(error=exc, sent=opened)
-    return _Outcome(result=result)
+    except Exception as exc:
+        return _Outcome(_Kind.FAILED if opened.is_set() else _Kind.NOT_OPENED, exc)
+    return _Outcome(_Kind.ANSWERED, result)
 
 
 async def _refreshed(refresh: Refresh | None) -> Client | None:

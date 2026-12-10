@@ -2609,7 +2609,7 @@ def test_a_read_only_call_answered_by_a_close_is_not_queued_again():
     owner._records[call] = record
     call.future.set_exception(MCPCallNotSent("server", "look", "closed"))
     lost = SessionExpired("the MCP server no longer knows the session")
-    owner._finished(record, tool_module._Outcome(error=lost, broken=True, expired=True))
+    owner._finished(record, tool_module._Outcome(tool_module._Kind.EXPIRED, lost))
     assert not owner._pending and not owner._records and not owner._busy()
 
 
@@ -2627,3 +2627,19 @@ async def test_closing_a_call_whose_own_session_still_opens_says_it_was_not_sent
     with pytest.raises(MCPCallNotSent, match="was not sent"):
         await calling
     assert client.opened == 0
+
+
+@pytest.mark.asyncio
+async def test_closing_a_call_sent_on_its_own_session_says_its_outcome_is_unknown():
+    # The attempt no longer swallows its cancellation: the close answers the call from whether
+    # its session of its own had opened.
+    client = _Client()
+    client.reuse_session = False
+    client.script.append("hang")
+    tool = _tool(client)
+    calling = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: client.sessions and client.sessions[-1].calls == 1)
+    await close_tool(tool)
+    with pytest.raises(tool_module.MCPCallOutcomeUnknown, match="closed during the call"):
+        await calling
+    assert client.cancelled == 1 and client.open_now == 0
