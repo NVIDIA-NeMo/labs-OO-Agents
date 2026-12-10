@@ -3,7 +3,7 @@
 """Run any NOOA agent as a NeMo Gym policy harness, inside the task sandbox.
 
 Gym supplies a rollout-prefixed Responses URL, headers and cookies; this module
-runs the agent against it with NOOA's own ``ResponsesClient`` and returns the
+runs the agent against it with NOOA's ``openai-responses`` adapter and returns the
 exact wire evidence Gym needs: every request/response pair as sent, every tool
 execution, the id of the terminal model response, and a stop reason. Nothing
 here imports Gym: the boundary with Gym is the worker process
@@ -15,7 +15,7 @@ The agent is reached by configuration, not by inheritance: Gym names a class
 injects beyond that are the model client and the environment's tools. Tools
 arrive as Gym function schemas and are translated into the NOOA interface by
 :func:`bind_gym_tools`: a Skill of async callables on the agent (``self.task_tools``)
-for CodeAct agents, and ``Tool`` objects on ``agent.extra_tools`` for agents
+for CodeAct agents, and ``TaskTool`` objects on ``agent.extra_tools`` for agents
 that drive a function-calling loop. A harness may replace that translation with
 its own binder.
 """
@@ -51,15 +51,21 @@ from nooa.errors import (
     RetryLimitExceeded,
 )
 from nooa.events import BeforeTurn, Task
+from nooa.llm import (
+    LLM,
+    Capabilities,
+    LLMRequest,
+    LLMResponse,
+    MediaSupport,
+    OutputLimit,
+    Tool,
+    ToolCall,
+)
+from nooa.llm.adapters.openai_responses import OpenAIResponsesAdapter, OpenAIResponsesSettings
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
 from nooa.skill import Skill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import HttpConfig, ResponsesClient, Tool  # TODO(remove-unifiedllm): see below
-
-# TODO(remove-unifiedllm): the gym policy client still subclasses the old ResponsesClient
-# (its httpx hooks, input preparation and reasoning replay); it moves to
-# nooa.llm together with the removal of the old stack.
 
 __all__ = [
     "GymEpisode",
@@ -68,6 +74,7 @@ __all__ = [
     "PolicyCallBudgetExceeded",
     "BenchAgentHarness",
     "ShellAgent",
+    "TaskTool",
     "ToolBinder",
     "ToolLoopStrategy",
     "bind_gym_tools",
@@ -80,7 +87,31 @@ __all__ = [
     "run_gym_episode",
 ]
 
-ToolBinder = Callable[[Any, list[Tool]], None]
+
+@dataclass(frozen=True, slots=True)
+class TaskTool:
+    """A tool the environment gives the agent: what the model is told, and the function to run.
+
+    ``parameters_model`` describes the arguments; without one they are read from the
+    function's signature. :meth:`llm_tool` is the description a model request carries.
+    """
+
+    name: str
+    description: str
+    callable: Callable[..., Any]
+    parameters_model: type[BaseModel] | None = None
+
+    def llm_tool(self) -> Tool:
+        """The tool as a model request names it (no function: the strategy runs the tool)."""
+        return Tool.from_callable(
+            self.callable,
+            name=self.name,
+            description=self.description,
+            parameters_model=self.parameters_model,
+        )
+
+
+ToolBinder = Callable[[Any, list[TaskTool]], None]
 
 
 class PolicyCallBudgetExceeded(RuntimeError):
@@ -252,35 +283,186 @@ class _PolicySlot:
 _current_slot: ContextVar[_PolicySlot | None] = ContextVar("nooa_gym_policy_slot", default=None)
 
 
-class _RecordingClient(ResponsesClient):
-    """NOOA's Responses client plus Gym's per-rollout budget and header, with wire capture."""
+# Every media kind the Responses API takes in a message, and its MIME types; audio and
+# video it does not take.
+_MEDIA_TYPES = {"image": "image/*", "pdf": "application/pdf"}
+_MEDIA_KINDS = frozenset(_MEDIA_TYPES)
+# The reasoning keys a declared `reasoning` object may hold, as openai-responses settings.
+_REASONING_SETTINGS = {
+    "effort": "reasoning_effort",
+    "summary": "reasoning_summary",
+    "context": "reasoning_context",
+    "mode": "reasoning_mode",
+}
+
+
+class _GymResponsesAdapter(OpenAIResponsesAdapter):
+    """The ``openai-responses`` adapter with the request body a Gym model server takes.
+
+    Gym's model servers validate requests strictly and front chat-backed engines, so the body
+    keeps the shape NOOA has always sent them: leading instructions in the top-level
+    ``instructions`` field, the conversation's own messages without an item ``type``, no
+    ``store``/``include`` fields (a Gym server keeps no responses and has no encrypted
+    reasoning), and earlier reasoning items only with ``replay_reasoning``. The settings never
+    hold ``truncation`` or prompt-cache options, so neither is sent.
+    """
+
+    def __init__(self, *args: Any, replay_reasoning: bool, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._replay_reasoning = replay_reasoning
+
+    def _body(self, request: LLMRequest) -> dict[str, Any]:
+        # `store` is on in the settings only so that reasoning items the server sent without
+        # encrypted content can be sent back when asked; the field itself is not sent.
+        body = super()._body(request)
+        body.pop("store", None)
+        body.pop("include", None)
+        # The base adapter always sends a prompt cache key; Gym's servers take no such field.
+        body.pop("prompt_cache_key", None)
+        # Without a key variable the adapter drops the Authorization header from each request;
+        # here it comes from the client's default headers (Gym's own, or a placeholder).
+        if set(body.get("extra_headers") or {}) == {"Authorization"}:
+            del body["extra_headers"]
+        items: list[dict[str, Any]] = body["input"]
+        if not self._replay_reasoning:
+            # The Gym route looks like OpenAI, but its chat-backed servers render earlier
+            # reasoning back into the prompt as <think> text, which the thick nooa_agent never
+            # sends: about 1.5x the input per call and a different model view of its own history.
+            items = [item for item in items if item.get("type") != "reasoning"]
+        role = self.settings.instruction_role
+        instructions: list[str] = []
+        while (
+            items
+            and _plain_message(items[0])
+            and items[0].get("role") == role
+            and isinstance(items[0].get("content"), str)  # a marked cache breakpoint stays
+        ):
+            instructions.append(items.pop(0)["content"])
+        if instructions:
+            body["instructions"] = "\n\n".join(instructions)
+        body["input"] = [
+            {key: value for key, value in item.items() if key != "type"}
+            if _plain_message(item)
+            else item
+            for item in items
+        ]
+        return body
+
+
+def _plain_message(item: dict[str, Any]) -> bool:
+    """A message the adapter wrote (instructions, user input, an assistant text without its item).
+
+    A message item the server returned keeps its ``id`` and is sent back unchanged.
+    """
+    return item.get("type") == "message" and "id" not in item
+
+
+class _RecordingClient(LLM):
+    """The Gym policy model: an ``LLM`` on the openai-responses adapter, with wire capture.
+
+    One client serves the root agent and every child session of a rollout, so the policy
+    call budget is one count across all of them. Per call (``acall``): the benchmark policy
+    check, the budget (admitted calls still in flight count against it; a summarizer's
+    compaction call neither spends nor is refused by it), and the refusal of a reply that was
+    cut off at ``max_output_tokens`` while calling tools. Per HTTP request (httpx event hooks):
+    the ``x-session-id`` header naming the invocation, the policy check of the body about to be
+    dispatched, and the record of the request and its response exactly as sent and received.
+    Retries are the ``LLM`` class's; each attempt is one request and one record.
+    """
 
     def __init__(
         self,
-        *args: Any,
+        model_name: str,
+        *,
+        base_url: str,
         max_policy_calls: int | None,
         records: list[ModelCallRecord],
+        headers: Mapping[str, str] | None = None,
+        cookies: Mapping[str, str] | None = None,
+        timeout: float = 600.0,
         context_window: int | None = None,
         replay_reasoning: bool = False,
         media_inputs: tuple[str, ...] = (),
-        **kwargs: Any,
-    ):
-        # NOOA's media policy: image/audio/video/pdf blocks reach the policy only when listed
-        # here; everything else is replaced by a short note before the request is built.
-        kwargs.setdefault("media_inputs", tuple(media_inputs) or None)
-        # Gym's model server validates requests strictly (no extra body keys) and fronts vLLM,
-        # so NOOA's OpenAI explicit prompt-cache option (`extra_body.prompt_cache_options`)
-        # would be a 400 there. Off unless the harness asks for it explicitly.
-        kwargs.setdefault("cache_breakpoint", None)
-        # ResponsesClient sends `truncation: disabled` by default; Gym's chat-backed model servers
-        # cannot downconvert that field and refuse the request. None drops it from the wire.
-        kwargs.setdefault("truncation", None)
-        super().__init__(*args, **kwargs)
+        sampling: Mapping[str, Any] | None = None,
+        prompt_cache_options: Mapping[str, Any] | None = None,
+    ) -> None:
+        unknown_media = sorted(set(media_inputs) - _MEDIA_KINDS)
+        if unknown_media:
+            raise ValueError(
+                f"media_inputs {unknown_media} are not supported by the Responses API; "
+                f"allowed: {sorted(_MEDIA_KINDS)}"
+            )
+        fields = _sampling_fields(sampling)
+        reasoning = fields.pop("reasoning", None) or {}
+        if not isinstance(reasoning, Mapping):
+            raise ValueError(
+                "sampling field reasoning must be an object, such as {'effort': 'high'}"
+            )
+        unknown = sorted(set(reasoning) - set(_REASONING_SETTINGS))
+        if unknown:
+            raise ValueError(
+                f"unknown reasoning fields {unknown}; allowed: {sorted(_REASONING_SETTINGS)}"
+            )
+        fields.update(
+            {
+                _REASONING_SETTINGS[key]: value
+                for key, value in reasoning.items()
+                if value is not None
+            }
+        )
+        # The key is a placeholder (Gym's model server does not check it); Gym's own
+        # headers win, including its Authorization header if it sends one.
+        default_headers = dict(headers or {})
+        if not any(key.lower() == "authorization" for key in default_headers):
+            default_headers["Authorization"] = "Bearer nemo-gym"
+        settings = OpenAIResponsesSettings(
+            model=model_name,
+            base_url=base_url,
+            api_key_env=None,
+            timeout=timeout,
+            default_headers=default_headers,
+            instruction_role="system",
+            store=True,  # see _GymResponsesAdapter; never sent
+            parallel_tool_calls=False,
+            # Gym's model server validates requests strictly (no extra body keys) and fronts
+            # vLLM, so OpenAI's explicit prompt-cache option would be a 400 there. Off unless
+            # the harness asks for it explicitly.
+            prompt_cache_options=prompt_cache_options,
+            # An output type is asked for as a strict JSON schema, as Gym's servers take it.
+            text_format="json_schema",
+            **fields,
+        )
+        # Media the policy takes reach it; everything else is replaced by a short note in the
+        # request (the LLM class's history rule). Gym's request schema requires `detail` on
+        # input_image, which the adapter always sets ("auto" unless the image names one).
+        any_transport = MediaSupport(inline=True, url=True)
+        capabilities = Capabilities(
+            tools=True,
+            media={_MEDIA_TYPES[kind]: any_transport for kind in media_inputs},
+            context_window=context_window,
+        )
+        # The adapter borrows these clients; this class owns and closes them.
+        self._http = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout),
+            cookies=dict(cookies or {}),
+            event_hooks={"request": [self._on_request], "response": [self._on_response]},
+        )
+        self._http_sync = httpx.Client(timeout=httpx.Timeout(timeout))
+        adapter = _GymResponsesAdapter(
+            settings,
+            capabilities,
+            replay_reasoning=replay_reasoning,
+            http_client=self._http,
+            sync_http_client=self._http_sync,
+        )
+        super().__init__(
+            adapter,
+            model=model_name,
+            max_output_tokens=settings.max_output_tokens,
+            reasoning_level=settings.reasoning_effort,
+        )
         self._max_policy_calls = max_policy_calls
         self._records = records
-        # Client metadata only: passed as config it would leak into the request body.
-        self._context_window_override = context_window
-        self._replay_reasoning = replay_reasoning
         self._pending: dict[int, ModelCallRecord] = {}
         # Admitted calls still waiting for a successful response. Root and child sessions
         # share this client and call it concurrently, so admission must count them.
@@ -290,48 +472,6 @@ class _RecordingClient(ResponsesClient):
         self._required_episode_policy: Any = None
         # Called after every completed model call, so the episode runner can checkpoint.
         self._after_call: Callable[[], None] | None = None
-        self._http.httpx_async.event_hooks = {
-            "request": [self._on_request],
-            "response": [self._on_response],
-        }
-
-    @property
-    def context_window(self) -> int | None:  # NOOA's runtime reads this for context budgeting
-        return self._context_window_override or super().context_window
-
-    def _prepare_input(
-        self, messages, state_scope, model, native_encrypted_reasoning=False, *, media_inputs=None
-    ):
-        # The Gym route looks like OpenAI, so ResponsesClient would replay every prior reasoning
-        # item (summary text, no encrypted state). Gym's chat-backed servers render those back
-        # into the prompt as <think> text, which the thick nooa_agent never sends: about 1.5x the
-        # input per call and a different model view of its own history. Off unless asked for.
-        input_messages, instructions = self._transform_messages(
-            messages, state_scope, native_encrypted_reasoning, media_inputs=media_inputs
-        )
-        if not self._replay_reasoning:
-            input_messages = [
-                m
-                for m in input_messages
-                if not (isinstance(m, dict) and m.get("type") == "reasoning")
-            ]
-        # Gym's request schema requires `detail` on input_image; NOOA only carries one when the
-        # image came with it. "auto" is the Responses API default.
-        for item in input_messages:
-            if not isinstance(item, dict):
-                continue
-            blocks = (
-                item.get("output")
-                if item.get("type") == "function_call_output"
-                else item.get("content")
-            )
-            if isinstance(blocks, list):
-                for block in blocks:
-                    if isinstance(block, dict) and block.get("type") == "input_image":
-                        block.setdefault("detail", "auto")
-        return self._prepare_cache_boundary(
-            input_messages, responses=True, model=model, instructions=instructions
-        )
 
     def bind_episode_policy(self, guard: Any) -> None:
         if self._required_episode_policy is not None:
@@ -390,15 +530,14 @@ class _RecordingClient(ResponsesClient):
             except Exception:  # a checkpoint that cannot be written must not fail the model call
                 logger.warning("The episode checkpoint could not be written", exc_info=True)
 
-    async def acall(
-        self, messages: Any, tools: Any = None, output_model: Any = None, **kwargs: Any
-    ) -> Any:
-        self._check_episode_policy(output_model)  # before budget checks/serialization/inference
+    async def acall(self, request: LLMRequest) -> LLMResponse:
+        # Before the budget check, serialization and inference.
+        self._check_episode_policy(request.output_type)
         if summary_fork_active():
             # A compaction (summary) call is not a policy turn: it neither spends the budget
             # nor is refused by it. It is recorded with purpose "compaction" and sent with the
             # same declared request settings as every other call of this client.
-            return await super().acall(messages, tools, output_model, **kwargs)
+            return await super().acall(request)
         # Admit synchronously, before the first await: a concurrent root or child call
         # must see this one, which gets its status only when its response arrives.
         used = sum(
@@ -415,16 +554,31 @@ class _RecordingClient(ResponsesClient):
         self._slots.add(slot)
         token = _current_slot.set(slot)
         try:
-            response = await super().acall(messages, tools, output_model, **kwargs)
+            response = await super().acall(request)
+        except OutputLimit as cut:
+            partial = cut.partial.output.parts if cut.partial is not None else ()
+            if any(isinstance(part, ToolCall) for part in partial):
+                # Never execute a tool call that was cut off mid-generation.
+                raise OutputTokenLimitExceeded(
+                    "policy response exhausted max_output_tokens before completion"
+                ) from cut
+            raise
         finally:
             _current_slot.reset(token)
             self._slots.discard(slot)
-        if response.finish_reason == "length" and response.tool_calls:
-            # Never execute a tool call that was cut off mid-generation.
-            raise OutputTokenLimitExceeded(
-                "policy response exhausted max_output_tokens before completion"
-            )
         return response
+
+    def call(self, request: LLMRequest) -> LLMResponse:
+        # A blocking call would pass the httpx hooks above: no record, header or budget.
+        raise RuntimeError("the Gym policy model is called with acall only")
+
+    def cookies(self) -> dict[str, str]:
+        """The model server's session cookies, as set so far."""
+        return {c.name: c.value for c in self._http.cookies.jar}
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+        self._http_sync.close()
 
 
 _SCHEMA_TYPES = {
@@ -444,7 +598,7 @@ def resource_tools(
     headers: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
     timeout: float = 300.0,
-) -> list[Tool]:
+) -> list[TaskTool]:
     """Gym Resources tools (OpenAI function schemas, POST ``<base_url>/<name>``) as NOOA tools.
 
     Server failures (5xx) raise and end the rollout; other HTTP errors and invalid
@@ -455,7 +609,7 @@ def resource_tools(
     from pydantic import Field, create_model
 
     cookie_jar = cookies if cookies is not None else {}
-    tools: list[Tool] = []
+    tools: list[TaskTool] = []
     for schema_item in schemas:
         if schema_item.get("type") != "function":
             raise ValueError(
@@ -497,7 +651,7 @@ def resource_tools(
                 return response.text
 
         tools.append(
-            Tool(
+            TaskTool(
                 name=name,
                 description=schema_item.get("description") or name,
                 callable=call,
@@ -507,7 +661,7 @@ def resource_tools(
     return tools
 
 
-def _checkpointed(tool: Tool, checkpoint: Callable[[], None]) -> Tool:
+def _checkpointed(tool: TaskTool, checkpoint: Callable[[], None]) -> TaskTool:
     """``tool``, taking a checkpoint when a call to it ends, whether it returned or raised."""
     inner = tool.callable
 
@@ -525,7 +679,7 @@ def _checkpointed(tool: Tool, checkpoint: Callable[[], None]) -> Tool:
     return replace(tool, callable=call)
 
 
-def _skill_method(tool: Tool) -> Callable[..., Awaitable[Any]]:
+def _skill_method(tool: TaskTool) -> Callable[..., Awaitable[Any]]:
     """An async method with the tool's name, signature and documentation, calling the tool."""
 
     async def call(self: Any, **arguments: Any) -> Any:
@@ -554,7 +708,7 @@ def _skill_method(tool: Tool) -> Callable[..., Awaitable[Any]]:
 
 
 def gym_tools_skill(
-    tools: list[Tool], *, name: str = "TaskTools", attr: str = "task_tools"
+    tools: list[TaskTool], *, name: str = "TaskTools", attr: str = "task_tools"
 ) -> Skill:
     """The environment's tools as one NOOA Skill: one async method per tool, documented.
 
@@ -572,7 +726,7 @@ def _task_tools_doc(names: list[str], attr: str) -> str:
     return f"Tools provided for this task, called as `await self.{attr}.<name>(...)`: {', '.join(names)}."
 
 
-def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -> None:
+def bind_gym_tools(agent: Any, tools: list[TaskTool], *, attr: str = "task_tools") -> None:
     """Default translation of Gym tools into the NOOA interface.
 
     Attaches :func:`gym_tools_skill` as ``agent.<attr>`` so code-writing agents can call the
@@ -819,7 +973,7 @@ def bind_mcp_servers(agent: Any, servers: Mapping[str, Any]) -> None:
                 )
             taken.add(name)
             description = (call.__doc__ or method).strip()
-            extra.append(Tool(name=name, description=description, callable=call))
+            extra.append(TaskTool(name=name, description=description, callable=call))
 
 
 class ToolLoopStrategy(GenerationStrategy):
@@ -834,11 +988,11 @@ class ToolLoopStrategy(GenerationStrategy):
         self.tool_methods = tool_methods
         self.max_iterations = max_iterations
 
-    def _tools(self, agent: Any) -> dict[str, Tool]:
-        tools: dict[str, Tool] = {}
+    def _tools(self, agent: Any) -> dict[str, TaskTool]:
+        tools: dict[str, TaskTool] = {}
         for name in self.tool_methods:
             method = getattr(agent, name)
-            tools[name] = Tool(
+            tools[name] = TaskTool(
                 name=name, description=(method.__doc__ or name).strip(), callable=method
             )
         for tool in getattr(agent, "extra_tools", None) or ():
@@ -847,7 +1001,7 @@ class ToolLoopStrategy(GenerationStrategy):
 
     async def execute(self, runtime: RuntimeServices, call: CurrentCall) -> Any:
         by_name = self._tools(runtime.agent)
-        tools = list(by_name.values())
+        tools = [tool.llm_tool() for tool in by_name.values()]
         generation_id = runtime.get_generation_id() or ""
         parent_generation_id = runtime.get_parent_generation_id()
         # The model has to be told what to do: the method's instructions and its arguments, whole.
@@ -1103,7 +1257,7 @@ class ShellAgent(Agent):
                 self, config=TokenBudgetConfig(max_tokens=summarize_above)
             )
         # Function tools the environment binds for the tool-call loop (see bind_gym_tools).
-        self.extra_tools: list[Tool] = []
+        self.extra_tools: list[TaskTool] = []
 
     async def shell(self, command: str) -> str:
         """Run a shell command in the task workspace and return its combined output."""
@@ -1324,13 +1478,13 @@ def _missing_policy_receipt(path: str | Path | None) -> dict[str, Any]:
 
 
 async def run_gym_episode(
-    agent_factory: Callable[[ResponsesClient], Any],
+    agent_factory: Callable[[LLM], Any],
     invoke: Callable[[Any], Awaitable[Any]],
     *,
     model_url: str,
     model_name: str = "gym-policy",
     max_policy_calls: int | None = None,
-    http_config: HttpConfig | None = None,
+    timeout: float = 600.0,
     extra_headers: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
     resource_cookies: dict[str, str] | None = None,
@@ -1338,7 +1492,7 @@ async def run_gym_episode(
     replay_reasoning: bool = False,
     media_inputs: tuple[str, ...] = (),
     sampling: Mapping[str, Any] | None = None,
-    tools: list[Tool] | None = None,
+    tools: list[TaskTool] | None = None,
     bind_tools: ToolBinder = bind_gym_tools,
     interrupt: Callable[[], str | None] | None = None,
     snapshot: Callable[[Callable[[str], GymEpisode]], None] | None = None,
@@ -1355,6 +1509,7 @@ async def run_gym_episode(
     :func:`resource_tools` update it in place and the episode reports it back.
     ``media_inputs`` lists what the policy accepts (``image``, ``audio``, ``video``, ``pdf``);
     empty is text-only.
+    ``timeout`` is the deadline of one model request, in seconds.
     ``sampling`` holds the request fields sent on every policy call: ``temperature``, ``top_p``,
     ``max_output_tokens`` and ``reasoning`` (for example ``{"effort": "high"}``). A run that
     declares them does not depend on what the endpoint does when a field is absent.
@@ -1375,20 +1530,18 @@ async def run_gym_episode(
     tool_calls: list[ToolCallRecord] = []
     compactions: list[CompactionRecord] = []
     client = _RecordingClient(
-        f"openai/{model_name}",
-        api_base=model_url,
-        api_key="nemo-gym",
-        extra_headers=dict(extra_headers or {}),
-        http_config=http_config or HttpConfig(read_timeout=600, request_timeout=None),
+        model_name,
+        base_url=model_url,
+        headers=extra_headers,
+        cookies=cookies,
+        timeout=timeout,
         max_policy_calls=max_policy_calls,
         records=model_calls,
         context_window=context_window,
         replay_reasoning=replay_reasoning,
         media_inputs=media_inputs,
-        **_sampling_fields(sampling),
+        sampling=sampling,
     )
-    if cookies:
-        client._http.httpx_async.cookies.update(cookies)
     stop_reason, error, return_value = "completed", None, None
     interrupted = "the agent was stopped before it finished"
     agent: Any = None
@@ -1541,8 +1694,7 @@ async def run_gym_episode(
             raise  # an ordinary cancellation: nobody asked for a finished episode
         stop_reason, error = reason, interrupted
     finally:
-        cookies_out = {c.name: c.value for c in client._http.httpx_async.cookies.jar}
         if cookies is not None:
-            cookies.update(cookies_out)
+            cookies.update(client.cookies())
         await client.aclose()
     return render(stop_reason, error=error, return_value=return_value)

@@ -24,6 +24,7 @@ from nooa_bench.gym import (
     OutputTokenLimitExceeded,
     PolicyCallBudgetExceeded,
     ShellAgent,
+    TaskTool,
     ToolCallRecord,
     ToolLoopStrategy,
     _classify,
@@ -39,9 +40,18 @@ from nooa_bench.gym import (
 
 from nooa import Agent, strategy
 from nooa.errors import IterationLimitExceeded, LoopDetectedError, RetryLimitExceeded
-from nooa.llm import Capabilities, MediaSupport, ToolCall
+from nooa.llm import (
+    CacheBoundary,
+    Capabilities,
+    Input,
+    Instructions,
+    LLMRequest,
+    MediaSupport,
+    ToolCall,
+)
 from nooa.llm.testing import fake_llm
-from nooa.llm_types import CacheBoundary, LLMResponse
+from nooa.llm_types import LLMResponse
+from nooa.media import Image
 from nooa.runtime.request_view import request_messages
 
 TRAIN = {"prompt_token_ids": [1, 2], "generation_token_ids": [3], "generation_log_probs": [-0.5]}
@@ -283,7 +293,8 @@ def test_resource_tools_build_schema_and_validate(monkeypatch):
         headers={"x-grant": "1"},
         cookies=cookies,
     )
-    assert tool.get_parameter_schema()["properties"]["by"]["type"] == "integer"
+    schema = tool.llm_tool().parameters_model.model_json_schema()
+    assert schema["properties"]["by"]["type"] == "integer"
     assert asyncio.run(tool.callable(by="three")) == {
         "error": "Invalid arguments for increment: 'three' is not of type 'integer'"
     }
@@ -294,8 +305,6 @@ def test_resource_tools_build_schema_and_validate(monkeypatch):
 
 def _two_tools(calls: list[tuple[str, dict]]):
     from pydantic import BaseModel, Field
-
-    from nooa.unifiedllm import Tool
 
     class ReadArgs(BaseModel):
         path: str = Field(description="File to read")
@@ -310,13 +319,13 @@ def _two_tools(calls: list[tuple[str, dict]]):
         return "pong"
 
     return [
-        Tool(
+        TaskTool(
             name="read_file",
             description="Read a file from the task.",
             callable=read_file,
             parameters_model=ReadArgs,
         ),
-        Tool(name="ping", description="Check the environment.", callable=ping),
+        TaskTool(name="ping", description="Check the environment.", callable=ping),
     ]
 
 
@@ -539,28 +548,26 @@ async def test_no_sampling_field_is_sent_unless_declared_and_unknown_ones_are_re
 
 
 def test_recording_client_keeps_openai_explicit_cache_off():
-    client = _RecordingClient(
-        "gym-policy", max_policy_calls=None, records=[], api_base="http://127.0.0.1:1/v1"
-    )
-    assert client.cache_breakpoint is None
-    history = [
-        {"role": "system", "content": "stable"},
-        CacheBoundary(),
-        {"role": "user", "content": "task"},
-    ]
-    _messages, _instructions, openai_explicit = client._prepare_cache_boundary(
-        history, responses=True
-    )
-    assert openai_explicit is False
+    def body(**options):
+        client = _RecordingClient(
+            "gym-policy",
+            base_url="http://127.0.0.1:1/v1",
+            max_policy_calls=None,
+            records=[],
+            **options,
+        )
+        request = LLMRequest(
+            turns=[Instructions(text="stable"), CacheBoundary(), Input(parts=["task"])]
+        )
+        return json.dumps(client._adapter._body(request))
+
+    # No breakpoint is marked and the option is not sent: the request has the old shape.
+    default = body()
+    assert "prompt_cache" not in default
     # Still an opt-in for providers that support it.
-    explicit = _RecordingClient(
-        "gym-policy",
-        max_policy_calls=None,
-        records=[],
-        api_base="http://127.0.0.1:1/v1",
-        cache_breakpoint="openai",
-    )
-    assert explicit.cache_breakpoint == "openai"
+    explicit = body(prompt_cache_options={"mode": "explicit"})
+    assert '"prompt_cache_breakpoint": {"mode": "explicit"}' in explicit
+    assert '"prompt_cache_options": {"mode": "explicit"}' in explicit
 
 
 async def test_run_gym_episode_policy_budget_is_a_gradable_stop():
@@ -580,6 +587,10 @@ async def test_run_gym_episode_policy_budget_is_a_gradable_stop():
     assert len(log) == 1
 
 
+def _ask(text: str) -> LLMRequest:
+    return LLMRequest(turns=[Input(parts=[text])])
+
+
 async def test_compaction_calls_do_not_spend_the_policy_call_budget(monkeypatch):
     """A summary call is recorded with purpose "compaction" and is not a policy turn: it is sent
     even at the limit, and a policy call after it still has its budget."""
@@ -590,19 +601,18 @@ async def test_compaction_calls_do_not_spend_the_policy_call_budget(monkeypatch)
     try:
         records: list = []
         client = _RecordingClient(
-            "openai/gym-policy",
-            api_base=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
-            api_key="nemo-gym",
+            "gym-policy",
+            base_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             max_policy_calls=1,
             records=records,
         )
         monkeypatch.setattr(gym_module, "summary_fork_active", lambda: True)
-        await client.acall([{"role": "user", "content": "summarise"}])
-        await client.acall([{"role": "user", "content": "summarise again"}])
+        await client.acall(_ask("summarise"))
+        await client.acall(_ask("summarise again"))
         monkeypatch.setattr(gym_module, "summary_fork_active", lambda: False)
-        await client.acall([{"role": "user", "content": "the one policy call"}])
+        await client.acall(_ask("the one policy call"))
         with pytest.raises(PolicyCallBudgetExceeded):
-            await client.acall([{"role": "user", "content": "over the limit"}])
+            await client.acall(_ask("over the limit"))
     finally:
         server.should_exit = True
         await task
@@ -617,15 +627,14 @@ async def test_recording_client_budget_counts_calls_in_flight():
     try:
         records: list = []
         client = _RecordingClient(
-            "openai/gym-policy",
-            api_base=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
-            api_key="nemo-gym",
+            "gym-policy",
+            base_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             max_policy_calls=1,
             records=records,
         )
         outcomes = await asyncio.gather(
-            client.acall([{"role": "user", "content": "root"}]),
-            client.acall([{"role": "user", "content": "child"}]),
+            client.acall(_ask("root")),
+            client.acall(_ask("child")),
             return_exceptions=True,
         )
         refused = [o for o in outcomes if isinstance(o, PolicyCallBudgetExceeded)]
@@ -635,10 +644,121 @@ async def test_recording_client_budget_counts_calls_in_flight():
         assert len(log) == 1 and len(records) == 1 and records[0].status_code == 200
         assert not client._slots and not client._slot_of
         with pytest.raises(PolicyCallBudgetExceeded):
-            await client.acall([{"role": "user", "content": "again"}])
+            await client.acall(_ask("again"))
     finally:
         server.should_exit = True
         await task
+
+
+def _scripted_app(log: list[dict], replies: list[tuple[int, dict]]) -> FastAPI:
+    """Answer each request with the next (status, body) of ``replies``."""
+    app = FastAPI()
+
+    @app.post("/ng-rollout/{rollout_id}/v1/responses")
+    async def responses(rollout_id: str, request: Request):
+        log.append({"headers": dict(request.headers), "body": await request.json()})
+        status, body = replies.pop(0)
+        return JSONResponse(body, status_code=status)
+
+    return app
+
+
+def _shell_call_response(**fields) -> dict:
+    return {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "error": None,
+        "incomplete_details": None,
+        "model": "gym-policy",
+        "output": [
+            {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "shell",
+                "status": "completed",
+                "arguments": json.dumps({"command": "echo hi"}),
+            }
+        ],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        **fields,
+    }
+
+
+async def test_a_tool_call_cut_off_at_the_output_limit_is_not_executed():
+    log: list[dict] = []
+    cut_off = _shell_call_response(
+        status="incomplete", incomplete_details={"reason": "max_output_tokens"}
+    )
+    server, task, port = await _serve(_scripted_app(log, [(200, cut_off)]))
+    commands: list[str] = []
+
+    async def run_command(command: str) -> str:
+        commands.append(command)
+        return "hi"
+
+    try:
+        episode = await run_gym_episode(
+            lambda llm: ShellAgent(llm=llm, run_command=run_command),
+            lambda agent: agent.solve("say hi"),
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            max_policy_calls=5,
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "max_output_tokens_exceeded", episode.error
+    assert commands == [] and episode.tool_calls == [] and len(log) == 1
+
+
+async def test_a_failed_attempt_is_retried_recorded_and_not_counted():
+    """The LLM class retries a server error; each attempt is recorded, only the answer counts."""
+    log: list[dict] = []
+    error = {"error": {"message": "overloaded", "type": "server_error"}}
+    replies = [(500, error), (200, _shell_call_response())]
+    server, task, port = await _serve(_scripted_app(log, replies))
+    records: list = []
+    client = _RecordingClient(
+        "gym-policy",
+        base_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+        max_policy_calls=1,
+        records=records,
+    )
+    try:
+        response = await client.acall(_ask("go"))
+        with pytest.raises(PolicyCallBudgetExceeded):
+            await client.acall(_ask("again"))
+    finally:
+        await client.aclose()
+        server.should_exit = True
+        await task
+    assert any(isinstance(part, ToolCall) for part in response.output.parts)
+    assert [r.status_code for r in records] == [500, 200] and len(log) == 2
+    assert all(entry["headers"]["x-session-id"] == "root" for entry in log)
+
+
+def test_the_policy_model_declares_its_window_and_media():
+    def client(**options):
+        return _RecordingClient(
+            "gym-policy",
+            base_url="http://127.0.0.1:1/v1",
+            max_policy_calls=None,
+            records=[],
+            **options,
+        )
+
+    capabilities = client(context_window=32_000, media_inputs=("image",)).capabilities
+    assert capabilities.context_window == 32_000 and capabilities.tools
+    assert set(capabilities.media) == {"image/*"}
+    text_only = client().capabilities
+    assert text_only.context_window is None and not text_only.media
+    # The Responses API takes no audio or video: refused, not silently dropped.
+    with pytest.raises(ValueError, match="media_inputs"):
+        client(media_inputs=("audio",))
+    with pytest.raises(ValueError, match="unknown reasoning fields"):
+        client(sampling={"reasoning": {"effort": "high", "budget": 3}})
 
 
 def _reasoning_app(log: list[dict]) -> FastAPI:
@@ -773,20 +893,8 @@ class _ImageAgent:
         self.llm = llm
 
     async def solve(self, task: str):
-        return await self.llm.acall(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": task},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="},
-                        },
-                    ],
-                }
-            ]
-        )
+        image = Image(data_url="data:image/png;base64,iVBORw0KGgo=", media_type="image/png")
+        return await self.llm.acall(LLMRequest(turns=[Input(parts=[task, image])]))
 
 
 async def _image_request_content(media_inputs: tuple[str, ...]) -> list[dict]:
@@ -2313,12 +2421,10 @@ async def test_an_in_process_episode_does_not_turn_on_process_wide_exports(tmp_p
 async def test_a_name_shared_by_an_mcp_tool_and_a_task_tool_is_refused(mcp_urls):
     from nooa_bench.gym import bind_gym_tools
 
-    from nooa.unifiedllm import Tool
-
     servers = await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}})
 
-    def clash() -> Tool:
-        return Tool(name="mcp__docs__lookup", description="same name", callable=lambda: "x")
+    def clash() -> TaskTool:
+        return TaskTool(name="mcp__docs__lookup", description="same name", callable=lambda: "x")
 
     # The worker's order: the task's tools first, then the MCP grants.
     agent = _shell_agent()
@@ -2658,8 +2764,6 @@ async def test_an_agent_whose_turn_cannot_start_is_asked_to_discard_what_it_set_
 
 
 async def test_an_agent_whose_tools_cannot_be_bound_is_asked_to_discard_what_it_set_up():
-    from nooa.unifiedllm import Tool
-
     DiscardProbe.discarded.clear()
 
     def failing_binder(agent, tools):
@@ -2669,7 +2773,7 @@ async def test_an_agent_whose_tools_cannot_be_bound_is_asked_to_discard_what_it_
         lambda llm: DiscardProbe(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
         lambda agent: agent.solve("x"),
         model_url="http://127.0.0.1:1/v1",
-        tools=[Tool(name="lookup", description="Look up", callable=lambda: "x")],
+        tools=[TaskTool(name="lookup", description="Look up", callable=lambda: "x")],
         bind_tools=failing_binder,
     )
     assert episode.stop_reason != "completed" and "could not be bound" in (episode.error or "")
