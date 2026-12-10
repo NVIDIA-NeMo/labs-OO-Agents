@@ -128,6 +128,9 @@ _ADAPTERS: dict[str, AdapterSpec] = {
         settings="nooa.llm.adapters.anthropic_messages:AnthropicMessagesSettings",
         endpoint="base_url",
         connections="nooa.llm.adapters.anthropic_messages:connection_options",
+        connect="nooa.llm.connect.plugins.anthropic_messages:AnthropicMessagesConnect",
+        connect_listing="anthropic",
+        connect_label="Anthropic Messages",
     ),
     "litellm-chat": AdapterSpec(
         adapter="nooa.llm.adapters.litellm_chat:LiteLLMChatAdapter",
