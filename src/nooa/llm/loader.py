@@ -64,7 +64,9 @@ and values of the settings the adapter class names in
 built by the adapter table's ``connections`` function; LiteLLM adapters
 pool connections on their own. Hosts call
 ``close_llm_connections`` at shutdown; a load after that builds new
-clients. The cached async clients belong to the event loop that first uses
+clients. Code that loads models for a short task inside a host (such as
+Connect's checks) wraps it in ``scoped_connections``, which closes only the
+clients its own loads built. The cached async clients belong to the event loop that first uses
 them, so a host runs its models on one loop.
 
 Decision models are entries of the same files with a decision adapter
@@ -83,12 +85,14 @@ Loading records nothing in traces; tracing is the runtime's job.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import hashlib
 import json
 import os
 import re
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -129,12 +133,29 @@ _OLD_CONFIG_FILE = "llm_config.yaml"
 ConfigSource = str | os.PathLike[str] | Iterable[str | os.PathLike[str]] | Mapping[str, Any]
 """Where ``load_llm`` reads entries: a file, several files (lowest priority first) or a mapping."""
 
-_RESERVED = ("adapter", "capabilities")
+RESERVED_KEYS: tuple[str, ...] = ("adapter", "capabilities")
+"""The entry keys the loader reads itself; every other key is an adapter setting."""
 
 # Shared adapter options (HTTP clients) by _connection_key; see _shared_options.
 _ConnectionKey = tuple[str, str, tuple[tuple[str, str], ...]]
 _connections: dict[_ConnectionKey, dict[str, Any]] = {}
 _connections_lock = threading.Lock()
+
+
+class _Scope:
+    """The clients one ``scoped_connections`` block built; ``closed`` once the block ended."""
+
+    __slots__ = ("clients", "closed")
+
+    def __init__(self) -> None:
+        self.clients: dict[_ConnectionKey, dict[str, Any]] = {}
+        self.closed = False
+
+
+# Inside scoped_connections: that block's own clients (not shared).
+_scope_connections: contextvars.ContextVar[_Scope | None] = contextvars.ContextVar(
+    "scope_connections", default=None
+)
 
 
 @dataclass(frozen=True)
@@ -212,9 +233,23 @@ _ConfigLoader.add_implicit_resolver(
 )
 
 
+def parse_config_text(text: str) -> Any:
+    """``text`` parsed as model config YAML, the way the loader reads its files.
+
+    Only ``true`` and ``false`` are booleans (``off``/``on`` stay names);
+    raises ``yaml.YAMLError`` for text that is not valid YAML.
+    """
+    return yaml.load(text, Loader=_ConfigLoader)
+
+
+def compose_config_text(text: str) -> yaml.Node | None:
+    """The YAML node tree of ``text``, read as ``parse_config_text`` reads it (anchors kept)."""
+    return yaml.compose(text, Loader=_ConfigLoader)
+
+
 def _read_file(path: Path) -> dict[str, Any]:
     try:
-        data = yaml.load(path.read_text(encoding="utf-8"), Loader=_ConfigLoader)
+        data = parse_config_text(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise ConfigError(f"can't read model config {path}: {exc}") from exc
     except UnicodeError as exc:
@@ -410,7 +445,7 @@ def _parse_entry(
         message = _validation_message(exc, Capabilities)
         raise _fail(alias, f"invalid capabilities: {message}") from exc
 
-    raw = {key: value for key, value in entry.items() if key not in _RESERVED}
+    raw = {key: value for key, value in entry.items() if key not in RESERVED_KEYS}
     try:
         settings = settings_model.model_validate({**raw, **(overrides or {})})
     except ValidationError as exc:
@@ -484,13 +519,22 @@ def _connection_key(entry: _Entry) -> _ConnectionKey:
 
 
 def _shared_options(entry: _Entry) -> dict[str, Any]:
-    """The cached adapter options for ``entry``'s endpoint, built on first use; ``{}`` if none."""
+    """The cached adapter options for ``entry``'s endpoint, built on first use; ``{}`` if none.
+
+    Inside ``scoped_connections`` a client the shared cache lacks is built
+    into that scope's own cache, which the scope closes at its end. A load
+    after the scope ended (in a task it started) uses the shared cache.
+    """
     factory = load_connection_factory(entry.adapter)
     if factory is None:
         return {}
     key = _connection_key(entry)
     with _connections_lock:
+        scope = _scope_connections.get()
+        cache = scope.clients if scope is not None and not scope.closed else None
         options = _connections.get(key)
+        if options is None and cache is not None:
+            options = cache.get(key)
         if options is None:
             try:
                 options = dict(factory())
@@ -498,7 +542,7 @@ def _shared_options(entry: _Entry) -> dict[str, Any]:
                 raise _fail(
                     entry.alias, f"adapter {entry.adapter} could not build its HTTP clients: {exc}"
                 ) from exc
-            _connections[key] = options
+            (cache if cache is not None else _connections)[key] = options
     return options
 
 
@@ -512,6 +556,36 @@ async def close_llm_connections() -> None:
     with _connections_lock:
         cached = list(_connections.values())
         _connections.clear()
+    await _close_options(cached)
+
+
+@contextlib.asynccontextmanager
+async def scoped_connections() -> AsyncIterator[None]:
+    """Close, on exit, only the HTTP clients that loads inside the block built.
+
+    Loads inside the block (and in tasks it starts) reuse the shared
+    clients, which stay open and cached; a client the shared cache lacks
+    is built for the block alone and closed at its end. Loads elsewhere
+    (a host's other tasks) don't see the block and use the shared cache.
+    A load that a task started in the block makes after the block ended
+    uses the shared cache. For a caller that loads models for a short task
+    in a process that may host other models, such as Connect's checks.
+    """
+    scope = _Scope()
+    token = _scope_connections.set(scope)
+    try:
+        yield
+    finally:
+        _scope_connections.reset(token)
+        with _connections_lock:
+            scope.closed = True
+            cached = list(scope.clients.values())
+            scope.clients.clear()
+        await _close_options(cached)
+
+
+async def _close_options(cached: list[dict[str, Any]]) -> None:
+    """Close the clients of each cached options mapping; then raise a cancellation, else the first failure."""
     first: BaseException | None = None
     cancelled: asyncio.CancelledError | None = None
     for options in cached:
