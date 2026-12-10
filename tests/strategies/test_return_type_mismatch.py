@@ -16,8 +16,9 @@ from pydantic import BaseModel
 
 from nooa import Agent, strategy
 from nooa.errors import GenerationError
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -69,15 +70,13 @@ result = {
 return result
 """
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(wrong_return_code.strip()),
-                _resp(wrong_return_code.strip()),
-                _resp(wrong_return_code.strip()),
-            ]
+        scripted_llm = fake_llm(
+            _resp(wrong_return_code.strip()),
+            _resp(wrong_return_code.strip()),
+            _resp(wrong_return_code.strip()),
         )
 
-        class RouterTestAgent(Agent, llm=fake_llm):
+        class RouterTestAgent(Agent, llm=scripted_llm):
             """Wrapper for router tests."""
 
             @strategy(PurePythonStrategy())
@@ -103,15 +102,13 @@ return result
 return [1, 2, 3]  # Should be list[str], not list[int]
 """
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(wrong_element_code.strip()),
-                _resp(wrong_element_code.strip()),
-                _resp(wrong_element_code.strip()),
-            ]
+        scripted_llm = fake_llm(
+            _resp(wrong_element_code.strip()),
+            _resp(wrong_element_code.strip()),
+            _resp(wrong_element_code.strip()),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PurePythonStrategy())
             async def get_names(self) -> list[str]:
                 """Return a list of names."""
@@ -130,13 +127,11 @@ return [1, 2, 3]  # Should be list[str], not list[int]
 return ["Analyzer"]
 """
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(correct_return_code.strip()),
-            ]
+        scripted_llm = fake_llm(
+            _resp(correct_return_code.strip()),
         )
 
-        class RouterTestAgent(Agent, llm=fake_llm):
+        class RouterTestAgent(Agent, llm=scripted_llm):
             """Wrapper for router tests."""
 
             @strategy(PurePythonStrategy())
@@ -177,15 +172,13 @@ class TestNoneReturnTypeMismatch:
         # LLM generates code that returns None instead of str
         wrong_return_code = "return None"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-            ]
+        scripted_llm = fake_llm(
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             """Agent with str return type."""
 
             @strategy(PurePythonStrategy())
@@ -208,15 +201,13 @@ class TestNoneReturnTypeMismatch:
         """
         wrong_return_code = "return None"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-            ]
+        scripted_llm = fake_llm(
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PurePythonStrategy())
             async def get_count(self) -> int:
                 """Return a count."""
@@ -236,15 +227,13 @@ class TestNoneReturnTypeMismatch:
         """
         wrong_return_code = "return None"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-            ]
+        scripted_llm = fake_llm(
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PurePythonStrategy())
             async def get_items(self) -> list[str]:
                 """Return a list of items."""
@@ -264,13 +253,11 @@ class TestNoneReturnTypeMismatch:
         """
         correct_return_code = "return None"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(correct_return_code),
-            ]
+        scripted_llm = fake_llm(
+            _resp(correct_return_code),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PurePythonStrategy())
             async def maybe_name(self) -> str | None:
                 """Return a name or None."""
@@ -296,15 +283,13 @@ class TestNoneReturnTypeMismatch:
 
         wrong_return_code = "return None"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-            ]
+        scripted_llm = fake_llm(
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PurePythonStrategy())
             async def get_user(self) -> UserProfile:
                 """Return a user profile."""
@@ -330,15 +315,13 @@ class TestNoneReturnTypeMismatch:
 
         wrong_return_code = "return None"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-            ]
+        scripted_llm = fake_llm(
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PurePythonStrategy())
             async def get_point(self) -> Point:
                 """Return a point."""
@@ -358,15 +341,13 @@ class TestNoneReturnTypeMismatch:
         """
         wrong_return_code = "return None"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-            ]
+        scripted_llm = fake_llm(
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PurePythonStrategy())
             async def get_counts(self) -> dict[str, int]:
                 """Return counts by name."""
@@ -387,15 +368,13 @@ class TestNoneReturnTypeMismatch:
         """
         wrong_return_code = "return None"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-            ]
+        scripted_llm = fake_llm(
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PurePythonStrategy())
             async def is_valid(self) -> bool:
                 """Return whether something is valid."""
@@ -415,15 +394,13 @@ class TestNoneReturnTypeMismatch:
         """
         wrong_return_code = "return None"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-                _resp(wrong_return_code),
-            ]
+        scripted_llm = fake_llm(
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
+            _resp(wrong_return_code),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PurePythonStrategy())
             async def get_pair(self) -> tuple[int, str]:
                 """Return an id-name pair."""
@@ -448,13 +425,11 @@ class TestNoneReturnTypeMismatch:
 
         correct_return_code = "return None"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(correct_return_code),
-            ]
+        scripted_llm = fake_llm(
+            _resp(correct_return_code),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PurePythonStrategy())
             async def maybe_user(self) -> UserProfile | None:
                 """Return a user profile or None."""

@@ -9,8 +9,8 @@ where helper methods were compiled without asyncio in their globals, causing Nam
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 
 @pytest.mark.asyncio
@@ -33,7 +33,7 @@ result = await process_parallel(self, texts)
 return result
 """
 
-    llm = FakeLLMClient.with_code_responses([code])
+    llm = fake_llm(code)
 
     class ParallelAgent(Agent, llm=llm):
         """Agent that processes items in parallel."""
@@ -76,7 +76,7 @@ result = await get_agent_info(self)
 return result[:50]  # Return first 50 chars
 """
 
-    llm = FakeLLMClient.with_code_responses([code])
+    llm = fake_llm(code)
 
     class IntrospectionAgent(Agent, llm=llm):
         """Agent that uses introspection."""

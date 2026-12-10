@@ -36,8 +36,10 @@ from nooa.context_blocks.models import (
 )
 from nooa.errors import GenerationError
 from nooa.events import ResultStatus
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import CodeActStrategy, return_text_as_result
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -91,7 +93,7 @@ def _tool_call_block(
     return ResolvedBlock(key=key, content="", role=Role.ASSISTANT, event=event)
 
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 # ---------------------------------------------------------------------------
@@ -115,13 +117,11 @@ class TestReturnResultToolCallPath:
 
         # LLM returns a string instead of int — fails validation.
         # max_retries=1, so the first error exhausts the session → GenerationError.
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(call_id="call_bad", result="not_an_int")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(call_id="call_bad", result="not_an_int")]),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         with pytest.raises(GenerationError):
             await agent_instance.get_number()
@@ -154,18 +154,16 @@ class TestReturnResultToolCallPath:
                 """Return an integer."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "",
-                    tool_calls=[
-                        _return_result(call_id="call_bad", result="not_an_int"),
-                        _tool_call("x = 1", call_id="call_after"),
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "",
+                tool_calls=[
+                    _return_result(call_id="call_bad", result="not_an_int"),
+                    _tool_call("x = 1", call_id="call_after"),
+                ],
+            ),
         )
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
         with pytest.raises(GenerationError):
             await agent_instance.get_number()
 
@@ -200,21 +198,19 @@ class TestInlineReturnResultPath:
 
         # LLM calls return_result("not_an_int") from within execute_python code.
         # max_retries=1, so the first validation error exhausts session.
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "",
-                    tool_calls=[
-                        _tool_call(
-                            'return_result("not_an_int")',
-                            call_id="call_inline",
-                        )
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "",
+                tool_calls=[
+                    _tool_call(
+                        'return_result("not_an_int")',
+                        call_id="call_inline",
+                    )
+                ],
+            ),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         with pytest.raises(GenerationError):
             await agent_instance.get_number()
@@ -309,14 +305,12 @@ class TestEndToEndRenderedMessageIntegrity:
                 """Return an integer."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # LLM tries return_result with wrong type
-                _resp("", tool_calls=[_return_result(call_id="call_r1", result="bad")]),
-            ]
+        scripted_llm = fake_llm(
+            # LLM tries return_result with wrong type
+            _resp("", tool_calls=[_return_result(call_id="call_r1", result="bad")]),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         with pytest.raises(GenerationError):
             await agent_instance.get_number()
@@ -340,13 +334,11 @@ class TestEndToEndRenderedMessageIntegrity:
                 """Return an integer."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(call_id="call_r2", result="bad")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(call_id="call_r2", result="bad")]),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         with pytest.raises(GenerationError):
             await agent_instance.get_number()
@@ -397,19 +389,17 @@ class TestMultipleToolCalls:
                 ...
 
         # LLM sends two tool calls: execute_python then return_result with bad value
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "",
-                    tool_calls=[
-                        _tool_call("x = 42", call_id="call_exec"),
-                        _return_result(call_id="call_bad_return", result="not_int"),
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "",
+                tool_calls=[
+                    _tool_call("x = 42", call_id="call_exec"),
+                    _return_result(call_id="call_bad_return", result="not_int"),
+                ],
+            ),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         with pytest.raises(GenerationError):
             await agent_instance.get_number()
@@ -453,16 +443,14 @@ class TestNonGenerationErrorSafety:
                 """Return an integer."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # First: bad result (retries left → error result, continues)
-                _resp("", tool_calls=[_return_result(call_id="call_bad1", result="not_int")]),
-                # Second: valid result
-                _resp("", tool_calls=[_return_result(call_id="call_good", result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            # First: bad result (retries left → error result, continues)
+            _resp("", tool_calls=[_return_result(call_id="call_bad1", result="not_int")]),
+            # Second: valid result
+            _resp("", tool_calls=[_return_result(call_id="call_good", result=42)]),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
         result = await agent_instance.get_number()
         assert result == 42
 
@@ -499,27 +487,25 @@ class TestTranslatedToolCallPath:
                 """Compute something."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # LLM calls "add" directly as a tool (will be translated)
-                LLMResponse(
-                    raw_response=None,
-                    content="",
-                    tool_calls=[
-                        ToolCall(
-                            id="call_translated",
-                            name="add",
-                            arguments=json.dumps({"a": 1, "b": 2}),
-                        )
-                    ],
-                    finish_reason="tool_calls",
-                ),
-                # Then return the result
-                _resp("", tool_calls=[_return_result(call_id="call_ret", result=3)]),
-            ]
+        scripted_llm = fake_llm(
+            # LLM calls "add" directly as a tool (will be translated)
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="call_translated",
+                        name="add",
+                        arguments=json.dumps({"a": 1, "b": 2}),
+                    )
+                ],
+                finish_reason="tool_calls",
+            ),
+            # Then return the result
+            _resp("", tool_calls=[_return_result(call_id="call_ret", result=3)]),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
         result = await agent_instance.compute()
         assert result == 3
 
@@ -546,26 +532,24 @@ class TestTranslatedToolCallPath:
                 """Compute something."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                LLMResponse(
-                    raw_response=None,
-                    content="",
-                    tool_calls=[
-                        ToolCall(
-                            id="call_unknown",
-                            name="totally_unknown_tool",
-                            arguments=json.dumps({"x": 1}),
-                        )
-                    ],
-                    finish_reason="tool_calls",
-                ),
-                # Then return valid result
-                _resp("", tool_calls=[_return_result(call_id="call_ok", result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="call_unknown",
+                        name="totally_unknown_tool",
+                        arguments=json.dumps({"x": 1}),
+                    )
+                ],
+                finish_reason="tool_calls",
+            ),
+            # Then return valid result
+            _resp("", tool_calls=[_return_result(call_id="call_ok", result=42)]),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
         result = await agent_instance.compute()
         assert result == 42
 
@@ -609,14 +593,12 @@ class TestStopToReturnResultPath:
                 """Return an integer."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # LLM returns text with stop (validated as the result)
-                _resp("hello world"),  # finish_reason="stop"
-            ]
+        scripted_llm = fake_llm(
+            # LLM returns text with stop (validated as the result)
+            _resp("hello world"),  # finish_reason="stop"
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         with pytest.raises(GenerationError):
             await agent_instance.get_number()
@@ -642,19 +624,17 @@ class TestStopToReturnResultPath:
                 """Do something."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Empty stop → validate None directly → should succeed for -> None
-                LLMResponse(
-                    raw_response=None,
-                    content="",
-                    tool_calls=[],
-                    finish_reason="stop",
-                ),
-            ]
+        scripted_llm = fake_llm(
+            # Empty stop → validate None directly → should succeed for -> None
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[],
+                finish_reason="stop",
+            ),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
         result = await agent_instance.do_something()
         assert result is None
 

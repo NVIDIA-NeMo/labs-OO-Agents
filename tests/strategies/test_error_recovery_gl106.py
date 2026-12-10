@@ -5,7 +5,7 @@
 Covers retry exhaustion, max_iterations exceeded, and type validation failures
 in CodeActStrategy, PurePythonStrategy, and PredictStrategy.
 
-These tests use carefully scripted FakeLLMClient sequences to exercise branches
+These tests use carefully scripted fake_llm sequences to exercise branches
 that are hard to hit with normal "happy path" tests.
 """
 
@@ -21,10 +21,14 @@ from nooa import Agent, strategy
 from nooa.config import CodeActConfig, PredictConfig
 from nooa.errors import GenerationError
 from nooa.events import Error
+from nooa.llm import BadRequest, ToolCall
+from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.predict import PredictStrategy
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ReasoningReplayError, ToolCall
+from nooa.unifiedllm import FakeLLMClient
 
 # ---------------------------------------------------------------------------
 # Module-level Pydantic models (required for PredictStrategy type resolution)
@@ -75,11 +79,18 @@ def _return_result(result: Any, call_id: str = "call_ret") -> ToolCall:
     return _tool_call("return_result", {"result": result}, call_id=call_id)
 
 
+# A failure that is not a model error. The LLM class turns any such failure
+# into a terminal BadRequest, and strategies do not retry model errors, so
+# the strategies' own API-error budget is only reached through the old
+# client. These fakes stay on it until the old stack (and that budget) goes.
+# TODO(remove-unifiedllm): drop them with the budget.
+
+
 class ErrorAfterNFakeLLM(FakeLLMClient):
     """FakeLLMClient that returns scripted responses then raises a RuntimeError.
 
-    This lets us test the LLM-API-error recovery path in codeact.py (lines 668-699)
-    and the generic exception path in pure_python.py (lines 326-345).
+    This lets us test the LLM-API-error recovery path in codeact.py
+    and the generic exception path in pure_python.py.
     """
 
     def __init__(
@@ -117,18 +128,27 @@ class FlakyFakeLLM(FakeLLMClient):
         return await super().acall(messages, tools, output_model, **kwargs)
 
 
-class ReasoningReplayFailingLLM(FakeLLMClient):
-    """Raise a framework replay error and count attempts."""
+class _ReasoningReplayFailingAdapter(FakeAdapter):
+    """Rejects every request, as a provider rejects malformed replayed reasoning."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.attempts = 0
 
-    async def acall(
-        self, messages: list[dict], tools=None, output_model=None, **kwargs
-    ) -> LLMResponse:
+    def _next(self, request):
         self.attempts += 1
-        raise ReasoningReplayError("malformed retained reasoning state")
+        raise BadRequest("malformed retained reasoning state")
+
+
+class ReasoningReplayFailingLLM(FakeLLM):
+    """Raise a terminal replay rejection and count attempts."""
+
+    def __init__(self):
+        super().__init__(_ReasoningReplayFailingAdapter())
+
+    @property
+    def attempts(self) -> int:
+        return self.fake.attempts
 
 
 @pytest.mark.asyncio
@@ -151,14 +171,14 @@ async def test_reasoning_replay_errors_bypass_strategy_retries(strategy_name: st
     agent = TestAgent(llm=failing_llm)
     after_turns = []
     agent.event_manager.on("AfterTurn", after_turns.append)
-    with pytest.raises(ReasoningReplayError, match="malformed retained reasoning state"):
+    with pytest.raises(BadRequest, match="malformed retained reasoning state"):
         await agent.compute(1)
     assert failing_llm.attempts == 1
     if strategy_name in {"codeact", "pure_python"}:
         assert len(after_turns) == 1
         assert after_turns[-1].is_final is True
         assert after_turns[-1].success is False
-        assert after_turns[-1].exception_type == "ReasoningReplayError"
+        assert after_turns[-1].exception_type == "BadRequest"
 
 
 # ---------------------------------------------------------------------------
@@ -166,7 +186,7 @@ async def test_reasoning_replay_errors_bypass_strategy_retries(strategy_name: st
 # ---------------------------------------------------------------------------
 
 # A shared "dummy" LLM for class-level declarations (the real LLM is set per-test)
-_DUMMY_LLM = FakeLLMClient()
+_DUMMY_LLM = fake_llm()
 
 
 class TestCodeActLLMApiErrorExhaustion:
@@ -188,12 +208,12 @@ class TestCodeActLLMApiErrorExhaustion:
                 """Compute {x}."""
                 ...
 
-        fake_llm = ErrorAfterNFakeLLM(
+        scripted_llm = ErrorAfterNFakeLLM(
             scripted_responses=[],  # All calls raise RuntimeError
             error_message="Simulated LLM API failure",
         )
 
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         with pytest.raises(GenerationError) as exc_info:
             await agent.compute(5)
 
@@ -215,7 +235,7 @@ class TestCodeActLLMApiErrorExhaustion:
                 """Compute {x}."""
                 ...
 
-        fake_llm = FlakyFakeLLM(
+        scripted_llm = FlakyFakeLLM(
             scripted_responses=[
                 _resp(tool_calls=[_exec_python("y = 1", call_id="c1")]),
                 _resp(tool_calls=[_exec_python("y = 2", call_id="c2")]),
@@ -224,9 +244,9 @@ class TestCodeActLLMApiErrorExhaustion:
             failing_calls={0, 2, 4},
         )
 
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         assert await agent.compute(5) == 42
-        assert fake_llm.attempts == 6
+        assert scripted_llm.attempts == 6
 
 
 # ---------------------------------------------------------------------------
@@ -257,14 +277,12 @@ class TestCodeActMaxIterationsExceeded:
 
         # Script 3 execute_python responses (more than max_iterations=2).
         # The loop will hit the "exhausted" guard after 2 iterations and raise.
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(tool_calls=[_exec_python("x = 1", call_id="c1")]),
-                _resp(tool_calls=[_exec_python("x = 2", call_id="c2")]),
-                _resp(tool_calls=[_exec_python("x = 3", call_id="c3")]),  # never reached
-            ]
+        scripted_llm = fake_llm(
+            _resp(tool_calls=[_exec_python("x = 1", call_id="c1")]),
+            _resp(tool_calls=[_exec_python("x = 2", call_id="c2")]),
+            _resp(tool_calls=[_exec_python("x = 3", call_id="c3")]),  # never reached
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         with pytest.raises(GenerationError) as exc_info:
             await agent.never_finishes()
 
@@ -304,21 +322,19 @@ class TestCodeActReturnResultWrongType:
                 """Return x doubled."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Turn 1: valid code execution (iteration=1)
-                _resp(tool_calls=[_exec_python("result = 'not_an_int'", call_id="c1")]),
-                # Turn 2: return_result with wrong type (iteration=2; error_count=1)
-                _resp(tool_calls=[_return_result("not_an_int", call_id="r1")]),
-                # Turn 3: try again — still wrong (iteration=3)
-                _resp(tool_calls=[_exec_python("result = 'also_wrong'", call_id="c2")]),
-                # Turn 4: return_result with another wrong type (iteration=4; error_count=2)
-                _resp(tool_calls=[_return_result("also_wrong", call_id="r2")]),
-                # Turn 5: try int this time — succeeds (iteration=5)
-                _resp(tool_calls=[_return_result(42, call_id="r3")]),
-            ]
+        scripted_llm = fake_llm(
+            # Turn 1: valid code execution (iteration=1)
+            _resp(tool_calls=[_exec_python("result = 'not_an_int'", call_id="c1")]),
+            # Turn 2: return_result with wrong type (iteration=2; error_count=1)
+            _resp(tool_calls=[_return_result("not_an_int", call_id="r1")]),
+            # Turn 3: try again — still wrong (iteration=3)
+            _resp(tool_calls=[_exec_python("result = 'also_wrong'", call_id="c2")]),
+            # Turn 4: return_result with another wrong type (iteration=4; error_count=2)
+            _resp(tool_calls=[_return_result("also_wrong", call_id="r2")]),
+            # Turn 5: try int this time — succeeds (iteration=5)
+            _resp(tool_calls=[_return_result(42, call_id="r3")]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         # Each tool call (including return_result) counts as one iteration. With max_iterations=5
         # and max_retries=5, all 5 turns execute: two wrong return_result calls record errors
         # (error_count=2, still < max_retries=5), and the final return_result(42) succeeds.
@@ -344,16 +360,14 @@ class TestCodeActReturnResultWrongType:
                 ...
 
         # Both attempts use inline return_result with wrong type
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Inline return_result call with wrong type inside execute_python
-                _resp(tool_calls=[_exec_python("return_result('not_an_int')", call_id="c1")]),
-                # Try again, still wrong
-                _resp(tool_calls=[_exec_python("return_result('still_not_int')", call_id="c2")]),
-                # Queue exhausted — empty response → session exhausted
-            ]
+        scripted_llm = fake_llm(
+            # Inline return_result call with wrong type inside execute_python
+            _resp(tool_calls=[_exec_python("return_result('not_an_int')", call_id="c1")]),
+            # Try again, still wrong
+            _resp(tool_calls=[_exec_python("return_result('still_not_int')", call_id="c2")]),
+            # Queue exhausted — empty response → session exhausted
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         # Should either exhaust iterations or retries → GenerationError
         with pytest.raises(GenerationError):
             await agent.compute(21)
@@ -402,20 +416,18 @@ class TestCodeActNamespaceInjection:
 
         # The executed code uses SubTool by name — if _inject_agent_types didn't inject
         # it into exec_globals, this would raise NameError and the test would fail.
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    tool_calls=[
-                        _exec_python(
-                            "answer = 42 if isinstance(self.tool, SubTool) else -1",
-                            call_id="c1",
-                        )
-                    ]
-                ),
-                _resp(tool_calls=[_return_result(42, call_id="r1")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                tool_calls=[
+                    _exec_python(
+                        "answer = 42 if isinstance(self.tool, SubTool) else -1",
+                        call_id="c1",
+                    )
+                ]
+            ),
+            _resp(tool_calls=[_return_result(42, call_id="r1")]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -463,14 +475,12 @@ class TestPurePythonValidationErrorExhaustion:
         # Code returns a SentimentAnalysis with wrong types (confidence as string, not float)
         bad_return_code = 'return SentimentAnalysis(sentiment=123, confidence="not_a_float")'
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(bad_return_code),
-                _resp(bad_return_code),
-                _resp(bad_return_code),  # Extra, shouldn't be reached
-            ]
+        scripted_llm = fake_llm(
+            _resp(bad_return_code),
+            _resp(bad_return_code),
+            _resp(bad_return_code),  # Extra, shouldn't be reached
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         # The REPL raises PydanticValidationError during execution of the bad code.
         # result.error is set, session.record_error() called. After max_retries=2 errors,
         # the outer loop exits and raises GenerationError.
@@ -508,11 +518,11 @@ class TestPurePythonLLMApiError:
                 ...
 
         # All LLM calls raise RuntimeError
-        fake_llm = ErrorAfterNFakeLLM(
+        scripted_llm = ErrorAfterNFakeLLM(
             scripted_responses=[],
             error_message="Simulated network failure",
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         with pytest.raises(GenerationError) as exc_info:
             await agent.analyze("test data")
 
@@ -534,7 +544,7 @@ class TestPurePythonLLMApiError:
                 """Compute {x}."""
                 ...
 
-        fake_llm = FlakyFakeLLM(
+        scripted_llm = FlakyFakeLLM(
             scripted_responses=[
                 _resp("y = 1"),
                 _resp("y = 2"),
@@ -543,9 +553,9 @@ class TestPurePythonLLMApiError:
             failing_calls={0, 2, 4},
         )
 
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         assert await agent.compute(5) == 42
-        assert fake_llm.attempts == 6
+        assert scripted_llm.attempts == 6
 
     @pytest.mark.asyncio
     async def test_xml_format_error_resets_api_error_budget(self):
@@ -561,7 +571,7 @@ class TestPurePythonLLMApiError:
                 """Compute {x}."""
                 ...
 
-        fake_llm = FlakyFakeLLM(
+        scripted_llm = FlakyFakeLLM(
             scripted_responses=[
                 _resp("<tool_code><code>return 1</code></tool_code>"),
                 _resp("return 42"),
@@ -569,9 +579,9 @@ class TestPurePythonLLMApiError:
             failing_calls={0, 2},
         )
 
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         assert await agent.compute(5) == 42
-        assert fake_llm.attempts == 4
+        assert scripted_llm.attempts == 4
 
 
 # ---------------------------------------------------------------------------
@@ -620,14 +630,12 @@ class TestPurePythonCodeValidation:
         # Code calls self.async_helper without await — violates REPL policy
         bad_code = "result = self.async_helper(x)\nreturn result"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(bad_code),
-                _resp(bad_code),
-                _resp(bad_code),  # Should not be reached
-            ]
+        scripted_llm = fake_llm(
+            _resp(bad_code),
+            _resp(bad_code),
+            _resp(bad_code),  # Should not be reached
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         with pytest.raises(GenerationError):
             await agent.compute(21)
 
@@ -656,10 +664,8 @@ class TestPurePythonHelperNamedLikeTheTarget:
 
         # ``x = 1`` rebinds the argument (an ordinary name in PurePython).
         conflicting_code = "x = 1\ndef process(self, x: int) -> int:\n    return x * 3"
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_resp(conflicting_code), _resp("return process(self, x)")]
-        )
-        agent = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_resp(conflicting_code), _resp("return process(self, x)"))
+        agent = TestAgent(llm=scripted_llm)
         assert await agent.process(7) == 3
         assert "process" not in vars(agent)  # the agent's method is not replaced
         errors = [event for event in agent.event_manager.values() if isinstance(event, Error)]
@@ -691,17 +697,15 @@ class TestPredictValidationRetry:
                 """Classify {text} as positive or negative."""
                 ...
 
-        # FakeLLMClient with string responses:
+        # fake_llm with string responses:
         # - First: invalid JSON → JSONDecodeError → retry
         # - Second: valid JSON with "value" field
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("this is not json at all!!!"),  # → JSONDecodeError
-                _resp('{"value": "positive"}'),  # → success
-                _resp('{"value": "fallback"}'),  # Extra, not needed
-            ]
+        scripted_llm = fake_llm(
+            _resp("this is not json at all!!!"),  # → JSONDecodeError
+            _resp('{"value": "positive"}'),  # → success
+            _resp('{"value": "fallback"}'),  # Extra, not needed
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.classify("I love this product!")
         assert result == "positive"
 
@@ -721,14 +725,12 @@ class TestPredictValidationRetry:
                 ...
 
         # All responses are invalid JSON
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("not json"),  # Attempt 1 → JSONDecodeError
-                _resp("also not json"),  # Attempt 2 → JSONDecodeError → GenerationError
-                _resp('{"value": "ok"}'),  # Never reached
-            ]
+        scripted_llm = fake_llm(
+            _resp("not json"),  # Attempt 1 → JSONDecodeError
+            _resp("also not json"),  # Attempt 2 → JSONDecodeError → GenerationError
+            _resp('{"value": "ok"}'),  # Never reached
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         with pytest.raises(GenerationError) as exc_info:
             await agent.classify("test text")
 
@@ -770,16 +772,14 @@ class TestPredictRawResponseNonePath:
                 """Analyze {text} and return sentiment and confidence."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Wrong field names → Pydantic will reject
-                _resp('{"mood": "happy", "score": 0.9}'),
-                # Correct fields → success
-                _resp('{"sentiment": "positive", "confidence": 0.95}'),
-                _resp('{"sentiment": "fallback", "confidence": 0.0}'),  # Extra
-            ]
+        scripted_llm = fake_llm(
+            # Wrong field names → Pydantic will reject
+            _resp('{"mood": "happy", "score": 0.9}'),
+            # Correct fields → success
+            _resp('{"sentiment": "positive", "confidence": 0.95}'),
+            _resp('{"sentiment": "fallback", "confidence": 0.0}'),  # Extra
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.analyze("Great product!")
         assert isinstance(result, SentimentAnalysis)
         assert result.sentiment == "positive"
@@ -800,15 +800,13 @@ class TestPredictRawResponseNonePath:
                 """Get a value for {x}."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Wrong type for required_field
-                _resp('{"required_field": "not_an_int"}'),  # Attempt 1: Pydantic may coerce or fail
-                _resp('{"required_field": "still_not_int"}'),  # Attempt 2
-                _resp('{"required_field": 42}'),  # Attempt 3 (may not be reached)
-            ]
+        scripted_llm = fake_llm(
+            # Wrong type for required_field
+            _resp('{"required_field": "not_an_int"}'),  # Attempt 1: Pydantic may coerce or fail
+            _resp('{"required_field": "still_not_int"}'),  # Attempt 2
+            _resp('{"required_field": 42}'),  # Attempt 3 (may not be reached)
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         # Pydantic v2 cannot coerce "not_an_int" to int — validation fails on attempts 1 and 2.
         # With max_retries=2, error_count reaches 2 after the second failure → GenerationError.
         # The third scripted response (required_field: 42) is never reached.
@@ -840,12 +838,10 @@ class TestPredictModelRebuild:
                 ...
 
         # Return {"value": 5} — the wrapper model uses "value" field
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp('{"value": 5}'),
-            ]
+        scripted_llm = fake_llm(
+            _resp('{"value": 5}'),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.count_words("hello world test")
         assert result == 5
 
@@ -859,12 +855,10 @@ class TestPredictModelRebuild:
                 """Is {text} positive?"""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp('{"value": true}'),
-            ]
+        scripted_llm = fake_llm(
+            _resp('{"value": true}'),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.is_positive("I love this!")
         assert result is True
 
@@ -880,14 +874,12 @@ class TestReturnResultToolCallHint:
                 """Analyse."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(tool_calls=[_return_result({"wrong": 1}, call_id="r1")]),
-                _resp(tool_calls=[_return_result({"required_field": 7}, call_id="r2")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp(tool_calls=[_return_result({"wrong": 1}, call_id="r1")]),
+            _resp(tool_calls=[_return_result({"required_field": 7}, call_id="r2")]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         assert await agent.analyse("x") == StrictIntModel(required_field=7)
-        sent = json.dumps([str(call) for call in fake_llm.calls], default=str)
+        sent = json.dumps([request_messages(r.turns) for r in scripted_llm.requests], default=str)
         assert "In execute_python code, call it as return_result(StrictIntModel(" in sent
         assert "As a direct return_result tool call, pass JSON arguments" in sent

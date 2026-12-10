@@ -8,7 +8,6 @@ which only CodeAct consults: those tests run CodeAct; PurePython always runs in
 a fresh namespace per call.
 """
 
-import json
 from typing import Any
 
 import pytest
@@ -16,10 +15,10 @@ import pytest
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.errors import GenerationError
+from nooa.llm.testing import FakeLLM, fake_llm, tool_reply
 from nooa.runtime.execution_namespace import RUNTIME_NAMES, ExecutionNamespace
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.pure_python import _HTTPX_TIMEOUT_EXCEPTIONS, PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 
 class _ScriptedStrategy(PurePythonStrategy):
@@ -34,31 +33,26 @@ class _ScriptedStrategy(PurePythonStrategy):
 
 
 def _agent(steps, *, max_retries: int = 2):
-    class ScriptedAgent(Agent, llm=FakeLLMClient()):
+    class ScriptedAgent(Agent, llm=fake_llm()):
         @strategy(_ScriptedStrategy(steps, max_retries=max_retries))
         async def go(self, x: int) -> int:
             """Work on {x}."""
             ...
 
-    return ScriptedAgent(llm=FakeLLMClient())
+    return ScriptedAgent(llm=fake_llm())
 
 
-class _StepLLM(FakeLLMClient):
+def _step_llm(steps) -> FakeLLM:
     """Each LLM call runs ``steps[n]()`` and answers with its code as one ``execute_python`` call."""
 
-    def __init__(self, steps):
-        super().__init__()
-        self.steps = list(steps)
+    def reply(step):
+        def answer(request):
+            code = step()
+            return tool_reply("execute_python", {"code": code}, call_id="call_1")
 
-    def _scripted_call(self, messages, tools, output_model, kwargs):
-        code = self.steps.pop(0)()
-        call = ToolCall(id="call_1", name="execute_python", arguments=json.dumps({"code": code}))
-        self._response_queue.append(
-            LLMResponse(
-                raw_response=None, content="", tool_calls=[call], finish_reason="tool_calls"
-            )
-        )
-        return super()._scripted_call(messages, tools, output_model, kwargs)
+        return answer
+
+    return fake_llm(*(reply(step) for step in steps))
 
 
 def _shared() -> ExecutionNamespace:
@@ -67,7 +61,7 @@ def _shared() -> ExecutionNamespace:
 
 
 def _codeact_agent(steps, *, namespace: ExecutionNamespace):
-    class SharedAgent(Agent, llm=FakeLLMClient()):
+    class SharedAgent(Agent, llm=fake_llm()):
         @strategy(CodeActStrategy(config=CodeActConfig(max_retries=1)))
         async def go(self, x: int) -> int:
             """Work on {x}."""
@@ -76,7 +70,7 @@ def _codeact_agent(steps, *, namespace: ExecutionNamespace):
         def execution_namespace_for(self, call):
             return namespace
 
-    return SharedAgent(llm=_StepLLM(steps))
+    return SharedAgent(llm=_step_llm(steps))
 
 
 @pytest.mark.asyncio
@@ -292,7 +286,7 @@ def _nesting_agent(outer_steps, other_steps):
     """PurePython methods whose hook returns one namespace for every call."""
     shared = ExecutionNamespace(reserved=RUNTIME_NAMES)
 
-    class NestingAgent(Agent, llm=FakeLLMClient()):
+    class NestingAgent(Agent, llm=fake_llm()):
         @strategy(_ScriptedStrategy(outer_steps, max_retries=1))
         async def outer(self, w: int) -> str:
             """Outer."""
@@ -306,7 +300,7 @@ def _nesting_agent(outer_steps, other_steps):
         def execution_namespace_for(self, call):
             return shared
 
-    return NestingAgent(llm=FakeLLMClient()), shared
+    return NestingAgent(llm=fake_llm()), shared
 
 
 @pytest.mark.asyncio

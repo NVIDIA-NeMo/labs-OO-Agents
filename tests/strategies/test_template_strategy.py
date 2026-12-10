@@ -156,7 +156,7 @@ class TestTemplateStrategy:
         """An agent method's docstring is expanded (and cut) by the actor; the template adds no cut."""
         from nooa import Agent
         from nooa.config.truncation_config import TruncationConfig
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
         class Renderer(Agent):
             @strategy(TemplateStrategy())
@@ -165,7 +165,7 @@ class TestTemplateStrategy:
                 ...
 
         big = "A" * 30_000 + "B" * 30_000
-        agent = Renderer(llm=FakeLLMClient([]), truncation=TruncationConfig(placeholder_chars=100))
+        agent = Renderer(llm=fake_llm(), truncation=TruncationConfig(placeholder_chars=100))
         out = await agent.render(big)
         assert (
             out

@@ -25,9 +25,8 @@ from nooa.context_blocks.live_context import snapshot_due
 from nooa.context_blocks.renderer import render_context
 from nooa.default_context_view import ManagedContextView
 from nooa.llm.testing import fake_llm
-from nooa.llm_types import AssistantText, LLMResponse
+from nooa.llm_types import AssistantText, CacheBoundary, LLMResponse
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import CacheBoundary
 
 
 class LiveAgent(Agent, llm=fake_llm()):

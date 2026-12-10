@@ -14,8 +14,9 @@ import asyncio
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -29,7 +30,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class LockTestAgent(Agent, llm=_TEST_LLM):
@@ -64,9 +65,9 @@ class LockTestAgent(Agent, llm=_TEST_LLM):
 async def test_multiple_plan_methods_concurrent():
     """Test multiple @strategy methods called concurrently (different methods)."""
 
-    fake_llm = FakeLLMClient(scripted_responses=[_resp("return 'a'"), _resp("return 'b'")])
+    scripted_llm = fake_llm(_resp("return 'a'"), _resp("return 'b'"))
 
-    agent_instance = LockTestAgent(llm=fake_llm)
+    agent_instance = LockTestAgent(llm=scripted_llm)
 
     # Call both methods concurrently
     results = await asyncio.gather(agent_instance.method_a(), agent_instance.method_b())
@@ -74,16 +75,16 @@ async def test_multiple_plan_methods_concurrent():
     # Both should complete
     assert results == ["a", "b"]
     # Both should have generated (serialized generation)
-    assert fake_llm.call_count == 2
+    assert len(scripted_llm.requests) == 2
 
 
 @pytest.mark.asyncio
 async def test_plan_with_body_calls_plan_needing_generation():
     """Test @strategy method with body calling @strategy method needing generation."""
 
-    fake_llm = FakeLLMClient(scripted_responses=[_resp("return 'a'")])
+    scripted_llm = fake_llm(_resp("return 'a'"))
 
-    agent_instance = LockTestAgent(llm=fake_llm)
+    agent_instance = LockTestAgent(llm=scripted_llm)
 
     # Call method with body - it should call method_a which needs generation
     result = await agent_instance.method_with_body()
@@ -91,4 +92,4 @@ async def test_plan_with_body_calls_plan_needing_generation():
     # Should complete successfully
     assert result == "body-a"
     # Method A should have generated
-    assert fake_llm.call_count == 1
+    assert len(scripted_llm.requests) == 1

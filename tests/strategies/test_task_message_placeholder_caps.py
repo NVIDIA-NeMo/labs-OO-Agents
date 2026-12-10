@@ -12,9 +12,9 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.config.truncation_config import DEFAULT_TRUNCATION_CONFIG, TruncationConfig
+from nooa.llm.testing import fake_llm
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 STRATEGIES = [CodeActStrategy, PurePythonStrategy]
 
@@ -37,7 +37,7 @@ async def _task_message(monkeypatch, strategy_cls, limit, first, second, big):
             """Compare START{first}MID{second}BIG{big}END"""
             ...
 
-    agent = Reader(llm=FakeLLMClient([]), truncation=TruncationConfig(placeholder_chars=limit))
+    agent = Reader(llm=fake_llm(), truncation=TruncationConfig(placeholder_chars=limit))
     with pytest.raises(Exception):  # noqa: B017 - no scripted reply: the strategy gives up
         await agent.compare(first, second, big)
     assert captured, "the task message was not built"

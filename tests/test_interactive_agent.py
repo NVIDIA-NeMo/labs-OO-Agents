@@ -22,17 +22,20 @@ from nooa.interactive import (
     Waiting,
     install_summarizer,
 )
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.strategies import CodeActStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 
-class _Host(InteractiveAgent, llm=FakeLLMClient()):
+class _Host(InteractiveAgent, llm=fake_llm()):
     """Minimal InteractiveAgent subclass standing in for a host-driven agent."""
 
 
 @pytest.fixture
 def agent():
-    return _Host(llm=FakeLLMClient())
+    return _Host(llm=fake_llm())
 
 
 def test_declares_only_the_user_channel(agent):
@@ -203,14 +206,14 @@ _NOTIFICATION = {"user_messages": ["hi"]}
     ],
 )
 async def test_handle_accepts_each_turn_result(code, expected):
-    agent = _Host(llm=FakeLLMClient([_cell(code, "c1")]))
+    agent = _Host(llm=fake_llm(_cell(code, "c1")))
     result = await agent.handle(_NOTIFICATION)
     assert type(result) is expected
 
 
 async def test_handle_returns_the_reply_in_done():
     code = 'return_result(Done(message="Here it is.", explanation="answered", evidence=["ran it"]))'
-    agent = _Host(llm=FakeLLMClient([_cell(code, "c1")]))
+    agent = _Host(llm=fake_llm(_cell(code, "c1")))
     result = await agent.handle(_NOTIFICATION)
     assert result == Done(message="Here it is.", explanation="answered", evidence=["ran it"])
     assert result.message == "Here it is."
@@ -218,18 +221,16 @@ async def test_handle_returns_the_reply_in_done():
 
 async def test_handle_returns_the_user_line_in_waiting():
     code = 'return_result(Waiting(message="Tests are running.", explanation="ci", on=["ci"]))'
-    agent = _Host(llm=FakeLLMClient([_cell(code, "c1")]))
+    agent = _Host(llm=fake_llm(_cell(code, "c1")))
     result = await agent.handle(_NOTIFICATION)
     assert result == Waiting(message="Tests are running.", explanation="ci", on=["ci"])
     assert result.message == "Tests are running."
 
 
 async def test_handle_rejects_other_results():
-    llm = FakeLLMClient(
-        [
-            _cell('return_result("just text")', "c1"),
-            _cell('return_result(Done(explanation="finished"))', "c2"),
-        ]
+    llm = fake_llm(
+        _cell('return_result("just text")', "c1"),
+        _cell('return_result(Done(explanation="finished"))', "c2"),
     )
     agent = _Host(llm=llm)
     assert isinstance(await agent.handle(_NOTIFICATION), Done)
@@ -238,11 +239,9 @@ async def test_handle_rejects_other_results():
 
 
 async def test_handle_batch_rejects_need_input_and_names_allowed_types():
-    llm = FakeLLMClient(
-        [
-            _cell('return_result(NeedInput(question="Which branch?"))', "c1"),
-            _cell('return_result(Done(explanation="blocked: branch not given"))', "c2"),
-        ]
+    llm = fake_llm(
+        _cell('return_result(NeedInput(question="Which branch?"))', "c1"),
+        _cell('return_result(Done(explanation="blocked: branch not given"))', "c2"),
     )
     agent = _Host(llm=llm)
     result = await agent.handle_batch(_NOTIFICATION)
@@ -253,7 +252,7 @@ async def test_handle_batch_rejects_need_input_and_names_allowed_types():
     assert "NeedInput" in error  # names what was returned
 
 
-class _NarrowHost(InteractiveAgent, llm=FakeLLMClient()):
+class _NarrowHost(InteractiveAgent, llm=fake_llm()):
     """Host whose turns always finish."""
 
     @hidden
@@ -264,36 +263,36 @@ class _NarrowHost(InteractiveAgent, llm=FakeLLMClient()):
 
 
 async def test_model_sees_the_subclass_handle_docstring_and_annotation():
-    llm = FakeLLMClient([_cell('return_result(Done(explanation="answered"))', "c1")])
+    llm = fake_llm(_cell('return_result(Done(explanation="answered"))', "c1"))
     agent = _NarrowHost(llm=llm)
     assert isinstance(await agent.handle(_NOTIFICATION), Done)
 
-    prompt = "\n".join(str(m.get("content", "")) for m in llm.calls[0].messages)
+    prompt = "\n".join(str(m.get("content", "")) for m in request_messages(llm.requests[0].turns))
     assert "SUBCLASS_HANDLE_DOC" in prompt
     assert "Handle one interactive turn." not in prompt
-    [return_tool] = [t for t in llm.calls[0].tools or [] if t.name == "return_result"]
+    [return_tool] = [t for t in llm.requests[0].tools or [] if t.name == "return_result"]
     assert "Expected return type: Done." in return_tool.description
 
 
 async def test_handle_docs_put_the_reply_in_done_message():
-    llm = FakeLLMClient([_cell('return_result(Done(explanation="finished"))', "c1")])
+    llm = fake_llm(_cell('return_result(Done(explanation="finished"))', "c1"))
     await _Host(llm=llm).handle(_NOTIFICATION)
 
-    prompt = "\n".join(str(m.get("content", "")) for m in llm.calls[0].messages)
+    prompt = "\n".join(str(m.get("content", "")) for m in request_messages(llm.requests[0].turns))
     assert "return_result(Done(message=" in prompt
     assert "exactly one terminal result" in prompt
     assert "return_result(Waiting(message=" in prompt
 
 
 async def test_model_sees_the_base_handle_batch_annotation():
-    llm = FakeLLMClient([_cell('return_result(Done(explanation="finished"))', "c1")])
+    llm = fake_llm(_cell('return_result(Done(explanation="finished"))', "c1"))
     agent = _Host(llm=llm)
     await agent.handle_batch(_NOTIFICATION)
 
-    prompt = "\n".join(str(m.get("content", "")) for m in llm.calls[0].messages)
+    prompt = "\n".join(str(m.get("content", "")) for m in request_messages(llm.requests[0].turns))
     assert "Handle one unattended turn." in prompt
     assert "Waiting(message=..., explanation=..., on=[...])" in prompt
-    [return_tool] = [t for t in llm.calls[0].tools or [] if t.name == "return_result"]
+    [return_tool] = [t for t in llm.requests[0].tools or [] if t.name == "return_result"]
     assert "Expected return type: Done | Waiting." in return_tool.description
 
 
@@ -334,7 +333,7 @@ def test_require_task_result_reads_the_typed_ask_policy():
     from nooa.strategy_validation import InvariantError
 
     question = NeedInput(question="Which branch?")
-    host = _Host(llm=FakeLLMClient())
+    host = _Host(llm=fake_llm())
     assert host.ask_policy is None
     require_task_result(host, question, None)  # no host policy: may ask
     host.ask_policy = SimpleNamespace(may_ask=True)
@@ -350,7 +349,7 @@ def test_ask_policy_is_not_snapshotted():
 
     from nooa.storage.json_snapshot import snapshot_to_json
 
-    host = _Host(llm=FakeLLMClient())
+    host = _Host(llm=fake_llm())
     host.ask_policy = SimpleNamespace(may_ask=False)
     assert "ask_policy" not in snapshot_to_json(host)["attributes"]
 

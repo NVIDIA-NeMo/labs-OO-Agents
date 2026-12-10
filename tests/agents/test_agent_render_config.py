@@ -4,11 +4,11 @@
 
 from nooa.context_blocks.formatter import MarkdownBlockFormatter, XMLBlockFormatter
 from nooa.context_blocks.render_config import RenderConfig
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm, tool_reply
 
 
 def make_llm():
-    return FakeLLMClient.with_tool_call("return_result", {"result": "done"})
+    return fake_llm(tool_reply("return_result", {"result": "done"}))
 
 
 def test_agent_accepts_render_config():

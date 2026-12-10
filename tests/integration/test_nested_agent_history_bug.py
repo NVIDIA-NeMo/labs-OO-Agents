@@ -19,8 +19,11 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
+from nooa.llm import CacheBoundary, LLMRequest, ToolCall
+from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import turn_messages
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm import CacheBoundary, FakeLLMClient, LLMResponse, ToolCall
 
 
 def _resp(content: str = "", tool_calls: list | None = None) -> LLMResponse:
@@ -53,19 +56,26 @@ def _return_result(result, call_id: str = "call_return") -> ToolCall:
 
 
 # Module-level test LLM placeholder
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
-class _RecordingFakeLLM(FakeLLMClient):
+class _RecordingFakeLLM(FakeLLM):
     """Fake client that retains each rendered provider prompt."""
 
     def __init__(self, scripted_responses: list[LLMResponse]):
-        super().__init__(scripted_responses)
-        self.message_history: list[list[dict[str, Any]]] = []
+        super().__init__(FakeAdapter(*scripted_responses, strict=False))
+        self.message_history: list[list[Any]] = []
 
-    async def acall(self, messages, tools=None, output_model=None, **kwargs):
+    async def acall(self, request: LLMRequest) -> Any:
+        # The rendered messages, with the cache boundary kept where it was.
+        messages: list[Any] = []
+        for turn in request.turns:
+            if isinstance(turn, CacheBoundary):
+                messages.append(turn)
+            else:
+                messages.extend(turn_messages(turn))
         self.message_history.append(deepcopy(messages))
-        return await super().acall(messages, tools, output_model, **kwargs)
+        return await super().acall(request)
 
 
 class TestNestedAgentHistoryBug:
@@ -113,7 +123,7 @@ class TestNestedAgentHistoryBug:
         # 1. outer_method turn 1: execute_python calling inner_method, then print result
         # 2. inner_method turn 1: return_result with "inner_done"
         # 3. outer_method turn 2: return_result with combined result (SHOULD FAIL due to bug)
-        fake_llm = _RecordingFakeLLM(
+        scripted_llm = _RecordingFakeLLM(
             scripted_responses=[
                 # outer_method turn 1: call inner_method and capture result
                 _resp(
@@ -141,7 +151,7 @@ class TestNestedAgentHistoryBug:
             ]
         )
 
-        agent = NestedAgent(llm=fake_llm)
+        agent = NestedAgent(llm=scripted_llm)
 
         # This should succeed but currently fails with:
         # "Missing corresponding tool call for tool response message"
@@ -154,8 +164,8 @@ class TestNestedAgentHistoryBug:
         # cell is still active. The next outer generation must retain that
         # exact provider-visible prefix instead of rewriting its tool result
         # from "executing" to "complete" and invalidating the prompt cache.
-        inner_prompt = fake_llm.message_history[1]
-        outer_followup_prompt = fake_llm.message_history[2]
+        inner_prompt = scripted_llm.message_history[1]
+        outer_followup_prompt = scripted_llm.message_history[2]
 
         def from_outer_call(messages):
             index = next(
@@ -194,26 +204,24 @@ class TestNestedAgentHistoryBug:
                 """Simple method that computes and returns."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Turn 1: execute some code
-                _resp(
-                    content="Computing...",
-                    tool_calls=[_execute_python(code="x = 1 + 1\nprint(x)", call_id="call_1")],
-                ),
-                # Turn 2: return result
-                _resp(
-                    content="Done.",
-                    tool_calls=[_return_result("simple_result", call_id="call_2")],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            # Turn 1: execute some code
+            _resp(
+                content="Computing...",
+                tool_calls=[_execute_python(code="x = 1 + 1\nprint(x)", call_id="call_1")],
+            ),
+            # Turn 2: return result
+            _resp(
+                content="Done.",
+                tool_calls=[_return_result("simple_result", call_id="call_2")],
+            ),
         )
 
-        agent = SimpleAgent(llm=fake_llm)
+        agent = SimpleAgent(llm=scripted_llm)
         result = await agent.simple_method()
 
         assert result == "simple_result"
-        assert fake_llm.call_count == 2
+        assert len(scripted_llm.requests) == 2
 
     @pytest.mark.asyncio
     async def test_inner_method_standalone_works(self):
@@ -225,16 +233,14 @@ class TestNestedAgentHistoryBug:
                 """Inner method that returns a result."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    content="Returning.",
-                    tool_calls=[_return_result("inner_standalone", call_id="call_inner")],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                content="Returning.",
+                tool_calls=[_return_result("inner_standalone", call_id="call_inner")],
+            ),
         )
 
-        agent = NestedAgent(llm=fake_llm)
+        agent = NestedAgent(llm=scripted_llm)
         result = await agent.inner_method()
 
         assert result == "inner_standalone"
@@ -260,29 +266,27 @@ class TestHistoryInspection:
 
         # Only script enough for the nested call to happen
         # Then we'll inspect history manually
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # outer: call inner
-                _resp(
-                    tool_calls=[
-                        _execute_python(
-                            code="inner_result = await self.inner_method()",
-                            call_id="call_outer_1",
-                        )
-                    ],
-                ),
-                # inner: return result
-                _resp(
-                    tool_calls=[_return_result("inner_done", call_id="call_inner_1")],
-                ),
-                # outer: would continue, but let's just return
-                _resp(
-                    tool_calls=[_return_result("outer_done", call_id="call_outer_2")],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            # outer: call inner
+            _resp(
+                tool_calls=[
+                    _execute_python(
+                        code="inner_result = await self.inner_method()",
+                        call_id="call_outer_1",
+                    )
+                ],
+            ),
+            # inner: return result
+            _resp(
+                tool_calls=[_return_result("inner_done", call_id="call_inner_1")],
+            ),
+            # outer: would continue, but let's just return
+            _resp(
+                tool_calls=[_return_result("outer_done", call_id="call_outer_2")],
+            ),
         )
 
-        agent = InspectAgent(llm=fake_llm)
+        agent = InspectAgent(llm=scripted_llm)
 
         try:
             result = await agent.outer_method()

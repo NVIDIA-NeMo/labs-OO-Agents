@@ -6,9 +6,9 @@ import pytest
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from nooa import Agent
+from nooa.llm.testing import fake_llm
 from nooa.storage import SQLiteStorageManager
 from nooa.storage.snapshot_vars import SnapshotVars
-from nooa.unifiedllm import FakeLLMClient
 
 
 class _RequiredResult(BaseModel):
@@ -48,7 +48,7 @@ class _WrappedResult(_DefaultedResult):
         return handler(data)
 
 
-class _AliasAgent(Agent, llm=FakeLLMClient()):
+class _AliasAgent(Agent, llm=fake_llm()):
     """Minimal agent exercising the supported persistence entry point."""
 
 

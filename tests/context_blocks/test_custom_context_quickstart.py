@@ -4,14 +4,16 @@
 
 import importlib
 import json
-from copy import deepcopy
 from typing import Any
 
 import pytest
 
 import nooa.agent as agent_module
 import nooa.runtime.method_wrapper as method_wrapper
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 
 example = importlib.import_module("examples.quickstart.17_custom_context")
 
@@ -38,16 +40,6 @@ def _tool_response(name: str, arguments: dict[str, Any], call_id: str) -> LLMRes
     )
 
 
-class RecordingFakeLLM(FakeLLMClient):
-    def __init__(self, scripted_responses):
-        super().__init__(scripted_responses)
-        self.requests: list[list[dict[str, Any]]] = []
-
-    async def acall(self, messages, *args, **kwargs):
-        self.requests.append(deepcopy(messages))
-        return await super().acall(messages, *args, **kwargs)
-
-
 @pytest.mark.asyncio
 async def test_custom_api_and_view_control_the_codeact_loop(monkeypatch):
     async def no_flush():
@@ -56,20 +48,18 @@ async def test_custom_api_and_view_control_the_codeact_loop(monkeypatch):
     monkeypatch.setattr(agent_module, "_auto_tracing_attempted", True)
     monkeypatch.setattr(method_wrapper, "_flush_litellm_journal", no_flush)
     code = "hits = self.research_context.search(question)\nprint(hits)"
-    fake = RecordingFakeLLM(
-        [
-            _tool_response("execute_python", {"code": code}, "search"),
-            _tool_response(
-                "return_result",
-                {
-                    "result": {
-                        "answer": "Q7-MANGO",
-                        "sources": ["aurora-brief"],
-                    }
-                },
-                "answer",
-            ),
-        ]
+    fake = fake_llm(
+        _tool_response("execute_python", {"code": code}, "search"),
+        _tool_response(
+            "return_result",
+            {
+                "result": {
+                    "answer": "Q7-MANGO",
+                    "sources": ["aurora-brief"],
+                }
+            },
+            "answer",
+        ),
     )
     agent = example.ResearchAgent(llm=fake)
     agent.research_context.add("aurora-brief", "Project Aurora's verification code is Q7-MANGO.")
@@ -84,10 +74,11 @@ async def test_custom_api_and_view_control_the_codeact_loop(monkeypatch):
             default=lambda value: value.model_dump(mode="json"),
         )
 
-    first_prompt, second_prompt = map(prompt_json, fake.requests)
+    requests = [request_messages(request.turns) for request in fake.requests]
+    first_prompt, second_prompt = map(prompt_json, requests)
 
     assert result == example.ResearchAnswer(answer="Q7-MANGO", sources=["aurora-brief"])
-    assert fake.call_count == 2
+    assert len(fake.requests) == 2
     assert agent.research_context.selected() == {
         "aurora-brief": "Project Aurora's verification code is Q7-MANGO."
     }
@@ -101,9 +92,9 @@ async def test_custom_api_and_view_control_the_codeact_loop(monkeypatch):
 
     selected_messages = [
         message
-        for message in fake.requests[1]
+        for message in requests[1]
         if "<selected_research>" in str(message.get("content", ""))
     ]
     assert len(selected_messages) == 1
-    without_selected = [message for message in fake.requests[1] if message not in selected_messages]
+    without_selected = [message for message in requests[1] if message not in selected_messages]
     assert "Q7-MANGO" not in prompt_json(without_selected)

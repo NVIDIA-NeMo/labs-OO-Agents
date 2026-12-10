@@ -5,8 +5,9 @@
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -20,7 +21,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class SimpleAgent(Agent, llm=_TEST_LLM):
@@ -59,10 +60,10 @@ async def test_llm_client_created_once_in_init():
 @pytest.mark.asyncio
 async def test_same_client_used_across_multiple_calls():
     """Test that the same client instance is used across multiple method calls."""
-    fake_llm = FakeLLMClient([_resp("pass"), _resp("pass")])
+    scripted_llm = fake_llm(_resp("pass"), _resp("pass"))
 
     # Create agent with injected client
-    agent_instance = SimpleAgent(llm=fake_llm)
+    agent_instance = SimpleAgent(llm=scripted_llm)
 
     # Get initial client reference
     initial_client = agent_instance._llm
@@ -78,27 +79,27 @@ async def test_same_client_used_across_multiple_calls():
     # All should be the same instance
     assert initial_client is client_after_call1, "Client should not change after first call"
     assert initial_client is client_after_call2, "Client should not change after second call"
-    assert initial_client is fake_llm, "Client should be the injected fake client"
+    assert initial_client is scripted_llm, "Client should be the injected fake client"
 
 
 @pytest.mark.asyncio
 async def test_injected_client_overrides_default():
     """Test that injected client overrides default creation."""
-    fake_llm = FakeLLMClient([_resp("pass")])
+    scripted_llm = fake_llm(_resp("pass"))
 
     # Create agent with injected client
-    agent_instance = SimpleAgent(llm=fake_llm)
+    agent_instance = SimpleAgent(llm=scripted_llm)
 
     # Should use injected client, not create default
-    assert agent_instance._llm is fake_llm
+    assert agent_instance._llm is scripted_llm
 
 
 @pytest.mark.asyncio
 async def test_no_client_creation_during_execution():
     """Test that _execute_with_generation doesn't create new clients."""
-    fake_llm = FakeLLMClient([_resp("pass"), _resp("pass"), _resp("pass")])
+    scripted_llm = fake_llm(_resp("pass"), _resp("pass"), _resp("pass"))
 
-    agent_instance = SimpleAgent(llm=fake_llm)
+    agent_instance = SimpleAgent(llm=scripted_llm)
     initial_client = agent_instance._llm
 
     # Track client identity through multiple calls

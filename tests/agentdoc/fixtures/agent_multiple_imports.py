@@ -7,10 +7,10 @@ from asyncio import sleep  # noqa: F401
 from datetime import datetime  # noqa: F401
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
-class AgentMultipleImports(Agent, llm=FakeLLMClient()):
+class AgentMultipleImports(Agent, llm=fake_llm()):
     """Agent with multiple imports."""
 
     pass

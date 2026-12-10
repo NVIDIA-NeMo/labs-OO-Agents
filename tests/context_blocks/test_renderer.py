@@ -27,7 +27,7 @@ from nooa.context_blocks.models import (
 )
 from nooa.context_blocks.renderer import _utf8_safe, render_context
 from nooa.events import LLMResponse
-from nooa.unifiedllm import ToolCall
+from nooa.llm import ToolCall
 
 
 class TestRenderContextBasic:

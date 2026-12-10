@@ -9,9 +9,10 @@ import linecache
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.execution_namespace import RUNTIME_NAMES, ExecutionNamespace
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 @pytest.mark.parametrize(
@@ -22,15 +23,13 @@ from nooa.unifiedllm import FakeLLMClient, LLMResponse
 async def test_strategy_helper_source_across_cells(prefix, body, monkeypatch):
     """Valid helpers persist and call the LLM; missing ellipses still fail."""
     monkeypatch.setattr(linecache, "cache", linecache.cache.copy())
-    fake = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                raw_response=None,
-                content='{"value": "positive"}',
-                tool_calls=[],
-                finish_reason="stop",
-            )
-        ]
+    fake = fake_llm(
+        LLMResponse(
+            raw_response=None,
+            content='{"value": "positive"}',
+            tool_calls=[],
+            finish_reason="stop",
+        ),
     )
     namespace = {"strategy": strategy, "PredictStrategy": PredictStrategy, "fake": fake}
     agent = Agent(llm=fake)
@@ -58,11 +57,11 @@ async def test_strategy_helper_source_across_cells(prefix, body, monkeypatch):
     if body != "...":
         assert isinstance(first.error, TypeError)
         assert "source-verifiable" in str(first.error)
-        assert fake.call_count == 0
+        assert len(fake.requests) == 0
         return
 
     assert first.error is None, str(first.error)
     second = await execute('await classify("hello")', 802)
     assert second.error is None, str(second.error)
     assert second.returned_value == "positive"
-    assert fake.call_count == 1
+    assert len(fake.requests) == 1

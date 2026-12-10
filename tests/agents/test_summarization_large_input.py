@@ -116,11 +116,11 @@ def test_render_range_caps_total_input_to_model_budget():
     from nooa import Agent
     from nooa.agents import SummarizationAgent
     from nooa.events import Message
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import FAKE_CAPABILITIES, fake_llm
 
     # Small, known window so the per-token budget (0.7*window) is easy to exceed.
-    llm = FakeLLMClient()
-    llm._context_window = 2000  # 0.7*2000 = 1400 token budget
+    # 0.7*2000 = 1400 token budget
+    llm = fake_llm(capabilities=FAKE_CAPABILITIES.model_copy(update={"context_window": 2000}))
 
     class A(Agent, llm=llm):
         async def chat(self, m: str) -> str:
@@ -153,10 +153,10 @@ def test_render_range_no_cap_when_window_unknown():
     from nooa import Agent
     from nooa.agents import SummarizationAgent
     from nooa.events import Message
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import FAKE_CAPABILITIES, fake_llm
 
-    llm = FakeLLMClient()
-    llm._context_window = 0  # unknown/disabled
+    # unknown/disabled window
+    llm = fake_llm(capabilities=FAKE_CAPABILITIES.model_copy(update={"context_window": None}))
 
     class A(Agent, llm=llm):
         async def chat(self, m: str) -> str:

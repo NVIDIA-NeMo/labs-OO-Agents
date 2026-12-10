@@ -10,8 +10,9 @@ Focus on:
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -25,7 +26,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 @pytest.mark.asyncio
@@ -75,15 +76,13 @@ async def test_ephemeral_generates_every_call():
             ...
 
     # Create LLM with 3 responses (one for each call) - REPL-style
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp("self.count += amount\nself.generation_count += 1\nreturn self.count"),
-            _resp("self.count += amount\nself.generation_count += 1\nreturn self.count"),
-            _resp("self.count += amount\nself.generation_count += 1\nreturn self.count"),
-        ]
+    scripted_llm = fake_llm(
+        _resp("self.count += amount\nself.generation_count += 1\nreturn self.count"),
+        _resp("self.count += amount\nself.generation_count += 1\nreturn self.count"),
+        _resp("self.count += amount\nself.generation_count += 1\nreturn self.count"),
     )
 
-    counter = CounterAgent(llm=fake_llm)
+    counter = CounterAgent(llm=scripted_llm)
 
     # Call 1
     result1 = await counter.increment(5)
@@ -104,4 +103,6 @@ async def test_ephemeral_generates_every_call():
     assert counter.generation_count == 3, "LLM should be called on third call"
 
     # Verify LLM was called 3 times
-    assert fake_llm.call_count == 3, f"Expected 3 LLM calls, got {fake_llm.call_count}"
+    assert len(scripted_llm.requests) == 3, (
+        f"Expected 3 LLM calls, got {len(scripted_llm.requests)}"
+    )

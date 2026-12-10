@@ -8,10 +8,10 @@ import json  # noqa: F401
 import os  # noqa: F401
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
-class AgentHideCommentBefore(Agent, llm=FakeLLMClient()):
+class AgentHideCommentBefore(Agent, llm=fake_llm()):
     """Agent with comment before import."""
 
     def run(self):

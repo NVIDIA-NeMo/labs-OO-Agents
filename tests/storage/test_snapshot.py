@@ -10,11 +10,11 @@ the class and are never reattached via a snapshot. Tests for the old
 """
 
 from nooa import Agent
+from nooa.llm.testing import fake_llm
 from nooa.storage.snapshot import AgentSnapshot
-from nooa.unifiedllm import FakeLLMClient
 
 
-class _SimpleAgent(Agent, llm=FakeLLMClient()):
+class _SimpleAgent(Agent, llm=fake_llm()):
     value: int = 0
 
 

@@ -5,10 +5,10 @@
 from asyncio import gather, sleep  # noqa: F401
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
-class AgentWithFromAsyncio(Agent, llm=FakeLLMClient()):
+class AgentWithFromAsyncio(Agent, llm=fake_llm()):
     """Agent with from asyncio import."""
 
     async def run(self):

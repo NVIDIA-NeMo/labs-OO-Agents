@@ -20,8 +20,10 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 
 def _resp(content: str = "", tool_calls: list | None = None) -> LLMResponse:
@@ -41,7 +43,7 @@ def _ret(result: Any = None, call_id: str = "cret") -> ToolCall:
     return ToolCall(id=call_id, name="return_result", arguments=json.dumps({"result": result}))
 
 
-class _StateAgent(Agent, llm=FakeLLMClient()):
+class _StateAgent(Agent, llm=fake_llm()):
     def __init__(self, **kwargs: Any):
         super().__init__(**kwargs)
         self.counter = 0
@@ -52,7 +54,7 @@ class _StateAgent(Agent, llm=FakeLLMClient()):
         ...
 
 
-class _ToolAgent(Agent, llm=FakeLLMClient()):
+class _ToolAgent(Agent, llm=fake_llm()):
     def __init__(self, **kwargs: Any):
         super().__init__(**kwargs)
         self.hits = 0
@@ -68,7 +70,7 @@ class _ToolAgent(Agent, llm=FakeLLMClient()):
         ...
 
 
-class _ReplCallAgent(Agent, llm=FakeLLMClient()):
+class _ReplCallAgent(Agent, llm=fake_llm()):
     def __init__(self, **kwargs: Any):
         super().__init__(**kwargs)
         self.saw_execute_python_error = False
@@ -86,11 +88,9 @@ class _ReplCallAgent(Agent, llm=FakeLLMClient()):
 @pytest.mark.asyncio
 async def test_repl_command_modifies_agent_state_during_generation():
     """Cell assignment ``self.counter = …`` lands on the live parent agent."""
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _resp("", [_exec("self.counter = 99\nprint(self.counter)")]),
-            _resp("", [_ret(99)]),
-        ]
+    llm = fake_llm(
+        _resp("", [_exec("self.counter = 99\nprint(self.counter)")]),
+        _resp("", [_ret(99)]),
     )
     agent = _StateAgent(llm=llm)
     assert await agent.work() == 99
@@ -100,11 +100,9 @@ async def test_repl_command_modifies_agent_state_during_generation():
 @pytest.mark.asyncio
 async def test_repl_command_calls_tool_during_generation():
     """Cell call ``self.bump()`` calls the live agent and records side effects."""
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _resp("", [_exec("x = self.bump()\nprint(x)")]),
-            _resp("", [_ret(1)]),
-        ]
+    llm = fake_llm(
+        _resp("", [_exec("x = self.bump()\nprint(x)")]),
+        _resp("", [_ret(1)]),
     )
     agent = _ToolAgent(llm=llm)
     assert await agent.work() == 1
@@ -117,22 +115,20 @@ async def test_generated_code_calling_repl_command_fails():
 
     The strategy recovers from the cell error and continues to ``return_result``.
     """
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                "",
-                [
-                    _exec(
-                        "try:\n"
-                        "    execute_python('print(1)')\n"
-                        "except NameError as e:\n"
-                        "    self.note_error(str(e))\n"
-                        "    raise"
-                    )
-                ],
-            ),
-            _resp("", [_ret(0)]),
-        ]
+    llm = fake_llm(
+        _resp(
+            "",
+            [
+                _exec(
+                    "try:\n"
+                    "    execute_python('print(1)')\n"
+                    "except NameError as e:\n"
+                    "    self.note_error(str(e))\n"
+                    "    raise"
+                )
+            ],
+        ),
+        _resp("", [_ret(0)]),
     )
     agent = _ReplCallAgent(llm=llm)
     assert await agent.work() == 0

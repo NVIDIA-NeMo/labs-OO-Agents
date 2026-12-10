@@ -37,9 +37,11 @@ from nooa.atif import (
     install_atif,
 )
 from nooa.config import CodeActConfig
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.standalone import _atif_exporter_var
 from nooa.strategies import CodeActStrategy, PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 from tests.atif.normative import assert_atif_normative
 
 # ---------------------------------------------------------------------------
@@ -65,7 +67,7 @@ def _ret(result: object, call_id: str) -> ToolCall:
     return ToolCall(id=call_id, name="return_result", arguments=json.dumps({"result": result}))
 
 
-_DEFAULT = FakeLLMClient()
+_DEFAULT = fake_llm()
 
 
 # ---------------------------------------------------------------------------
@@ -148,16 +150,14 @@ async def test_atif_scope_still_cascades_standalone_into_subagent(tmp_path: Path
     the block still attach as ``subagent_trajectories[]``. Existing
     Phase-4 behaviour must not regress.
     """
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                tool_calls=[
-                    _exec("r = await _classify_iso('great')", call_id="call_exec"),
-                    _ret("pos", call_id="call_ret"),
-                ]
-            ),
-            _resp(content='{"value": "pos"}'),
-        ]
+    fake = fake_llm(
+        _resp(
+            tool_calls=[
+                _exec("r = await _classify_iso('great')", call_id="call_exec"),
+                _ret("pos", call_id="call_ret"),
+            ]
+        ),
+        _resp(content='{"value": "pos"}'),
     )
     agent = _ScopedCaller(llm=fake)
     out = tmp_path / "traj.json"
@@ -232,21 +232,17 @@ async def test_enable_atif_two_agents_one_combined_file_per_run(
     # does NOT touch it any more).
     assert _atif_exporter_var.get() is None
 
-    fake_a = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                tool_calls=[
-                    _exec("r = await _classify_a('hi')", call_id="call_a_exec"),
-                    _ret("pos", call_id="call_a_ret"),
-                ]
-            ),
-            _resp(content='{"value": "pos"}'),
-        ]
+    fake_a = fake_llm(
+        _resp(
+            tool_calls=[
+                _exec("r = await _classify_a('hi')", call_id="call_a_exec"),
+                _ret("pos", call_id="call_a_ret"),
+            ]
+        ),
+        _resp(content='{"value": "pos"}'),
     )
-    fake_b = FakeLLMClient(
-        scripted_responses=[
-            _resp(tool_calls=[_ret(0, call_id="call_b_ret")]),
-        ]
+    fake_b = fake_llm(
+        _resp(tool_calls=[_ret(0, call_id="call_b_ret")]),
     )
 
     class _AgentA(Agent, llm=_DEFAULT):
@@ -351,10 +347,8 @@ async def test_enable_atif_contextvar_stays_unset_between_runs(
     # Three sequential runs — between each, the ContextVar must reset
     # to None.
     for trial in range(3):
-        fake = FakeLLMClient(
-            scripted_responses=[
-                _resp(tool_calls=[_ret(trial * 2, call_id=f"call_ret_{trial}")]),
-            ]
+        fake = fake_llm(
+            _resp(tool_calls=[_ret(trial * 2, call_id=f"call_ret_{trial}")]),
         )
         agent = _Probe(llm=fake)
         assert _atif_exporter_var.get() is None, (

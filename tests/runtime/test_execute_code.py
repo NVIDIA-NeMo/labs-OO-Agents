@@ -7,11 +7,11 @@ import asyncio
 import pytest
 
 from nooa import Agent
+from nooa.llm.testing import fake_llm
 from nooa.runtime.hooks import set_hooks
-from nooa.unifiedllm import FakeLLMClient
 
 # Module-level test LLM
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 @pytest.fixture

@@ -19,7 +19,7 @@ The critical invariant: **each layer trusts that earlier layers already bounded
 the data**.  L3 must not re-truncate L2 output.  L4 operates on already-rendered
 content from L3.
 
-Inline tests use FakeLLMClient (no API calls).
+Inline tests use fake_llm (no API calls).
 """
 
 import pytest
@@ -33,21 +33,26 @@ from nooa.context_blocks.formatter import XMLBlockFormatter
 from nooa.context_blocks.renderer import render_context
 from nooa.context_view import Block, apply_context_budget
 from nooa.events import PythonOutput
+from nooa.llm.testing import FAKE_CAPABILITIES, FakeAdapter, FakeLLM
 from nooa.runtime.actor import _current_llm_var
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import FakeLLMClient
 
 # ── Helpers ──────────────────────────────────────────────────────────────
 
 
-class _FakeLLM(FakeLLMClient):
+class _FakeLLM(FakeLLM):
     """FakeLLM with a settable context_window for tests."""
 
-    _cw = 4096
-
-    @property
-    def context_window(self):  # type: ignore[override]
-        return self._cw
+    def __init__(
+        self,
+        context_window: int = 4096,
+        *,
+        model: str = "fake-model",
+        max_output_tokens: int | None = None,
+    ) -> None:
+        capabilities = FAKE_CAPABILITIES.model_copy(update={"context_window": context_window})
+        adapter = FakeAdapter(strict=False, capabilities=capabilities, model=model)
+        super().__init__(adapter, max_output_tokens=max_output_tokens)
 
     def count_tokens(self, text: str) -> int:
         # ~4 chars per token approximation (fast, no external dependency)
@@ -64,10 +69,7 @@ def _mk_agent(
 ) -> Agent:
     """Create a test agent with configurable truncation settings."""
 
-    class _LLM(_FakeLLM):
-        _cw = context_window
-
-    llm = _LLM()
+    llm = _FakeLLM(context_window)
 
     tc_kwargs: dict = {}
     tc_kwargs["capture"] = CaptureConfig(max_stdout=max_stdout, max_stderr=max_stderr)

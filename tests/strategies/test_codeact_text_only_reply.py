@@ -17,12 +17,16 @@ from nooa.config import CodeActConfig
 from nooa.context_blocks import ToolCallEvent
 from nooa.errors import GenerationError
 from nooa.events import PythonOutput, TextOnlyReply
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.event_manager import EventManager
 from nooa.runtime.harness_metrics import HarnessMetrics
+from nooa.runtime.request_view import request_messages
 from nooa.storage import SQLiteStorageManager
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
+from nooa.unifiedllm import FakeLLMClient
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 def _resp(content="", tool_calls=None, finish_reason=None, reasoning=None):
@@ -61,13 +65,11 @@ async def test_default_preserves_text_adds_error_and_retries():
             """Return a dict."""
             ...
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp("I think the answer is ready.", reasoning="I checked the evidence."),
-            _resp(tool_calls=[_ret({"ok": True})]),
-        ]
+    scripted_llm = fake_llm(
+        _resp("I think the answer is ready.", reasoning="I checked the evidence."),
+        _resp(tool_calls=[_ret({"ok": True})]),
     )
-    agent = TestAgent(llm=fake_llm)
+    agent = TestAgent(llm=scripted_llm)
 
     assert await agent.my_task() == {"ok": True}
 
@@ -91,13 +93,18 @@ async def test_default_preserves_text_adds_error_and_retries():
     events = agent.event_manager.values()
     assert events.index(outputs[0]) < events.index(corrections[0])
 
-    # Provider-visible text reasoning is demoted onto the original assistant turn.
+    # The reasoning stays on the original assistant turn. The fake answers in its
+    # own replay scope, so the history rule replays it as reasoning (reasoning of
+    # another scope is left out; the history rule's own tests cover that).
     assert any(
         message.get("role") == "assistant"
-        and message.get("content") == "I checked the evidence.\n\nI think the answer is ready."
-        for message in fake_llm.last_messages
+        and message.get("content") == "I think the answer is ready."
+        and message.get("reasoning_content") == "I checked the evidence."
+        for message in request_messages(scripted_llm.requests[-1].turns)
     )
-    assert not any(message.get("tool_calls") for message in fake_llm.last_messages)
+    assert not any(
+        message.get("tool_calls") for message in request_messages(scripted_llm.requests[-1].turns)
+    )
 
 
 @pytest.mark.asyncio
@@ -108,7 +115,7 @@ async def test_return_text_as_result_is_opt_in():
             """Return a string."""
             ...
 
-    agent = TestAgent(llm=FakeLLMClient(scripted_responses=[_resp("done")]))
+    agent = TestAgent(llm=fake_llm(_resp("done")))
 
     assert await agent.my_task() == "done"
     assert [event.content for event in _events(agent, LLMResponse)] == ["done"]
@@ -132,6 +139,8 @@ async def test_error_finish_reason_never_calls_text_only_handler():
             """Return a string."""
             ...
 
+    # Only the old client reports an "error" finish; nooa.llm raises a ModelError instead.
+    # TODO(remove-unifiedllm): drop this test with the old client.
     agent = TestAgent(
         llm=FakeLLMClient(scripted_responses=[_resp("partial", finish_reason="error")])
     )
@@ -152,6 +161,8 @@ async def test_empty_error_response_remains_durable():
             """Return a string."""
             ...
 
+    # Only the old client reports an "error" finish; nooa.llm raises a ModelError instead.
+    # TODO(remove-unifiedllm): drop this test with the old client.
     agent = TestAgent(llm=FakeLLMClient(scripted_responses=[_resp("", finish_reason="error")]))
 
     with pytest.raises(GenerationError, match="incomplete response"):
@@ -169,8 +180,8 @@ async def test_default_does_not_treat_valid_string_as_result():
             """Return a string."""
             ...
 
-    fake_llm = FakeLLMClient(scripted_responses=[_resp("prose"), _resp(tool_calls=[_ret("done")])])
-    agent = TestAgent(llm=fake_llm)
+    scripted_llm = fake_llm(_resp("prose"), _resp(tool_calls=[_ret("done")]))
+    agent = TestAgent(llm=scripted_llm)
 
     assert await agent.my_task() == "done"
     assert [event.content for event in _text_outputs(agent)] == ["prose"]
@@ -185,15 +196,15 @@ async def test_default_preserves_empty_stop_without_replaying_empty_assistant_me
             """Return a dict."""
             ...
 
-    fake_llm = FakeLLMClient(scripted_responses=[_resp(""), _resp(tool_calls=[_ret({"ok": True})])])
-    agent = TestAgent(llm=fake_llm)
+    scripted_llm = fake_llm(_resp(""), _resp(tool_calls=[_ret({"ok": True})]))
+    agent = TestAgent(llm=scripted_llm)
 
     assert await agent.my_task() == {"ok": True}
     assert [event.content for event in _text_outputs(agent)] == [""]
     assert [event.content for event in _events(agent, TextOnlyReply)] == [""]
     assert not any(
         message.get("role") == "assistant" and not message.get("content")
-        for message in fake_llm.last_messages
+        for message in request_messages(scripted_llm.requests[-1].turns)
     )
 
 
@@ -214,8 +225,8 @@ async def test_callback_can_synthesize_execute_python_without_replacing_output()
             """Return a string."""
             ...
 
-    fake_llm = FakeLLMClient(scripted_responses=[_resp("hello"), _resp(tool_calls=[_ret("done")])])
-    agent = TestAgent(llm=fake_llm)
+    scripted_llm = fake_llm(_resp("hello"), _resp(tool_calls=[_ret("done")]))
+    agent = TestAgent(llm=scripted_llm)
 
     assert await agent.my_task() == "done"
     assert [event.content for event in _text_outputs(agent)] == ["hello"]
@@ -242,7 +253,7 @@ async def test_async_callback_is_supported():
             """Return a string."""
             ...
 
-    agent = TestAgent(llm=FakeLLMClient(scripted_responses=[_resp("done")]))
+    agent = TestAgent(llm=fake_llm(_resp("done")))
     assert await agent.my_task() == "DONE"
 
 
@@ -259,7 +270,7 @@ async def test_callback_can_return_non_string_result(monkeypatch):
 
     metrics = HarnessMetrics()
     monkeypatch.setattr("nooa.strategies.codeact.get_harness_metrics", lambda: metrics)
-    agent = TestAgent(llm=FakeLLMClient(scripted_responses=[_resp("forty-two")]))
+    agent = TestAgent(llm=fake_llm(_resp("forty-two")))
 
     assert await agent.my_task() == 42
     assert metrics.stop_to_return_result_count == 1
@@ -282,9 +293,7 @@ async def test_text_only_backstop_still_aborts():
             """Return a dict."""
             ...
 
-    agent = TestAgent(
-        llm=FakeLLMClient(scripted_responses=[_resp("still chatting") for _ in range(4)])
-    )
+    agent = TestAgent(llm=fake_llm(*[_resp("still chatting") for _ in range(4)]))
     with pytest.raises(GenerationError, match="plain text without a tool call"):
         await agent.my_task()
 
@@ -309,13 +318,11 @@ async def test_text_only_output_survives_sqlite_resume(tmp_path):
 
     db_path = tmp_path / "text-only-recovery.db"
     storage = SQLiteStorageManager(db_path)
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp("I should have used a tool."),
-            _resp(tool_calls=[_ret({"ok": True})]),
-        ]
+    scripted_llm = fake_llm(
+        _resp("I should have used a tool."),
+        _resp(tool_calls=[_ret({"ok": True})]),
     )
-    agent = TestAgent(llm=fake_llm, storage=storage)
+    agent = TestAgent(llm=scripted_llm, storage=storage)
 
     assert await agent.my_task() == {"ok": True}
     storage.close()

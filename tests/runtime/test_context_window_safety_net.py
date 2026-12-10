@@ -22,20 +22,25 @@ import pytest
 
 from nooa import Agent
 from nooa.events import Message
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import FAKE_CAPABILITIES, FakeAdapter, FakeLLM
 
 # These tests inspect live blocks in the assembled request: the dynamic policy.
 pytestmark = pytest.mark.usefixtures("dynamic_live_context")
 
 
-class _FakeLLM(FakeLLMClient):
+class _FakeLLM(FakeLLM):
     """FakeLLM with a settable context_window for tests."""
 
-    _cw = 200_000
-
-    @property
-    def context_window(self):  # type: ignore[override]
-        return self._cw
+    def __init__(
+        self,
+        context_window: int = 4096,
+        *,
+        model: str = "anthropic/claude-3-5-sonnet-20240620",
+        max_output_tokens: int | None = None,
+    ) -> None:
+        capabilities = FAKE_CAPABILITIES.model_copy(update={"context_window": context_window})
+        adapter = FakeAdapter(strict=False, capabilities=capabilities, model=model)
+        super().__init__(adapter, max_output_tokens=max_output_tokens)
 
     def count_tokens(self, text: str) -> int:
         # Lean on litellm's real tokenizer — tests assert against it.
@@ -46,14 +51,8 @@ class _FakeLLM(FakeLLMClient):
 
 
 def _mk_llm(context_window: int) -> _FakeLLM:
-    class _LLM(_FakeLLM):
-        _cw = context_window
-
-    # Pin model so the runtime's model_context_window resolution works.
-    llm = _LLM()
-    # Monkey-patch .model to something litellm recognizes (matches _FakeLLM.count_tokens).
-    llm.model = "anthropic/claude-3-5-sonnet-20240620"  # type: ignore[attr-defined]
-    return llm
+    # A model litellm recognizes (matches _FakeLLM.count_tokens).
+    return _FakeLLM(context_window, model="anthropic/claude-3-5-sonnet-20240620")
 
 
 class TestStructuredPayloadSafetyNet:
@@ -101,7 +100,7 @@ class TestStructuredPayloadSafetyNet:
         assert stats is not None
         # Structured count is well under the window — nothing to prune.
         structured = litellm.token_counter(model=agent._llm.model, messages=messages)
-        assert structured < int(agent._llm.context_window * 0.70)
+        assert structured < int(agent._llm.capabilities.context_window * 0.70)
 
     @pytest.mark.asyncio
     @pytest.mark.asyncio
@@ -112,17 +111,20 @@ class TestStructuredPayloadSafetyNet:
         surfaces the error."""
         import litellm
 
-        class NoWindowLLM(FakeLLMClient):
-            model = "anthropic/claude-3-5-sonnet-20240620"
-
-            @property
-            def context_window(self):  # type: ignore[override]
-                return None  # explicitly missing
-
+        class NoWindowLLM(FakeLLM):
             def count_tokens(self, text: str) -> int:
                 return litellm.token_counter(model=self.model, text=text)
 
-        llm = NoWindowLLM()
+        no_window = FAKE_CAPABILITIES.model_copy(
+            update={"context_window": None}
+        )  # explicitly missing
+        llm = NoWindowLLM(
+            FakeAdapter(
+                strict=False,
+                capabilities=no_window,
+                model="anthropic/claude-3-5-sonnet-20240620",
+            )
+        )
 
         class A(Agent, llm=llm):
             async def respond(self, prompt: str) -> str:
@@ -232,7 +234,7 @@ class TestTokenCounterRegression:
         # Requirement 1: default context budget = half the usable window
         # (window minus the default 4096-token output reserve).
         reserve = agent._truncation.response_reserve_tokens
-        assert stats.max_context_tokens == (agent._llm.context_window - reserve) // 2
+        assert stats.max_context_tokens == (agent._llm.capabilities.context_window - reserve) // 2
         # Requirement 2: the over-budget context block was evicted to enforce
         # the cap (eviction counts tokens internally via the LLM counter).
         assert stats.context_blocks_dropped >= 1
@@ -301,7 +303,7 @@ class TestNonOverflowErrors:
         agent = A()
         agent.event_manager.add(Message(content="hello"))
 
-        async def mock_acall(messages, **kw):
+        async def mock_acall(request, **kw):
             raise RuntimeError("Some other API error")
 
         method = type(agent).respond

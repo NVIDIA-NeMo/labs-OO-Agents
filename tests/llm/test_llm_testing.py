@@ -28,7 +28,14 @@ from nooa.llm import (
     ToolCall,
     ToolResult,
 )
-from nooa.llm.testing import FAKE_CAPABILITIES, FakeAdapter, FakeExhausted, fake_llm
+from nooa.llm.testing import (
+    FAKE_CAPABILITIES,
+    FakeAdapter,
+    FakeExhausted,
+    fake_llm,
+    reasoning_reply,
+    tool_reply,
+)
 from nooa.media import Image
 
 PNG = Image.from_bytes(
@@ -224,3 +231,76 @@ def test_bad_script_item():
     llm = fake_llm(42)  # type: ignore[arg-type]
     with pytest.raises(BadRequest, match="script item"):
         llm.call(ask())
+
+
+async def test_stored_turn_is_answered_as_stored(call):
+    from nooa.llm_types import LLMResponse as StoredTurn
+    from nooa.llm_types import LLMUsage as StoredUsage
+
+    class Answer(BaseModel):
+        value: int
+
+    raw = object()
+    stored = StoredTurn(
+        raw_response=raw,
+        content="not json",
+        parsed=Answer(value=7),
+        usage=StoredUsage(input_tokens=3, output_tokens=1),
+        model_name="stored-model",
+    )
+    llm = fake_llm(stored)
+    got = await call(llm, ask(output_type=Answer))
+    assert got.output.parts == (Text(text="not json"),)
+    assert got.output.replay_scope == "nooa.llm.testing.FakeAdapter|default|fake-model"
+    assert got.parsed == Answer(value=7)
+    assert got.usage == LLMUsage(input_tokens=3, output_tokens=1)
+    assert got.model_name == "stored-model"
+    assert got.raw_response is raw
+
+
+async def test_stored_turn_keeps_tool_calls(call):
+    from nooa.llm_types import LLMResponse as StoredTurn
+
+    stored = StoredTurn(
+        raw_response=None,
+        content="",
+        tool_calls=[ToolCall(id="c1", name="lookup", arguments='{"q": "x"}')],
+        finish_reason="tool_calls",
+    )
+    got = await call(fake_llm(stored), ask(tools=[LOOKUP]))
+    calls = [part for part in got.output.parts if isinstance(part, ToolCall)]
+    assert calls == [ToolCall(id="c1", name="lookup", arguments='{"q": "x"}')]
+    assert got.model_name == "fake-model"
+
+
+async def test_cut_off_stored_turn_raises_output_limit(call):
+    from nooa.llm_types import LLMResponse as StoredTurn
+
+    stored = StoredTurn(raw_response=None, content="half an ans", finish_reason="length")
+    with pytest.raises(OutputLimit) as caught:
+        await call(fake_llm(stored), ask())
+    assert caught.value.partial is not None
+    assert caught.value.partial.output.parts == (Text(text="half an ans"),)
+
+
+async def test_tool_reply_and_reasoning_reply(call):
+    llm = fake_llm(
+        tool_reply("lookup", {"q": "x"}),
+        tool_reply("lookup", '{"q": "y"}', text="checking", call_id="c9"),
+        reasoning_reply("thinking", "answer"),
+    )
+    first = await call(llm, ask(tools=[LOOKUP]))
+    assert first.output.parts == (
+        ToolCall(id="call_fake_123", name="lookup", arguments='{"q": "x"}'),
+    )
+    second = await call(llm, ask(tools=[LOOKUP]))
+    assert second.output.parts == (
+        Text(text="checking"),
+        ToolCall(id="c9", name="lookup", arguments='{"q": "y"}'),
+    )
+    third = await call(llm, ask())
+    assert third.output.parts == (Reasoning(text="thinking"), Text(text="answer"))
+
+
+def test_max_output_tokens_is_reported():
+    assert fake_llm(max_output_tokens=321).max_output_tokens == 321

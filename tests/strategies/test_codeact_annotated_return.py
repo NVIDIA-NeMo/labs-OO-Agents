@@ -9,21 +9,6 @@ from pydantic import Field
 from nooa.config import CodeActConfig
 from nooa.llm import Tool
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm import CompletionClient
-
-
-class FakeLLM(CompletionClient):
-    """Fake LLM that returns canned responses."""
-
-    def __init__(self):
-        super().__init__(model="fake")
-        self.responses = []
-        self.call_count = 0
-
-    async def acall(self, messages, tools=None, output_model=None, **kwargs):
-        response = self.responses[self.call_count]
-        self.call_count += 1
-        return response
 
 
 class TestAnnotatedReturnTypeDescriptions:

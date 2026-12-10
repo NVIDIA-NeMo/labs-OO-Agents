@@ -9,11 +9,11 @@ import pytest
 
 from nooa import Agent, CodeActStrategy, strategy
 from nooa.config.truncation_config import FormatConfig, TruncationConfig
+from nooa.llm.testing import fake_llm
 from nooa.prompts import build_prompt_data
 from nooa.runtime.actor import _current_truncation_config_var
 from nooa.strategies.current_call import CurrentCall
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 
 @pytest.mark.asyncio
@@ -32,7 +32,7 @@ async def test_live_prefill_matches_inspected_truncation(strategy_type, method_l
         else None
     )
 
-    class DemoAgent(Agent, llm=FakeLLMClient()):
+    class DemoAgent(Agent, llm=fake_llm()):
         @strategy(strategy_obj, truncation=method_config)
         async def analyze(self, data: str) -> str:
             """Analyze the data."""

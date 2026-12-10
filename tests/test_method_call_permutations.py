@@ -13,8 +13,9 @@ Design Constraints:
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -28,7 +29,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class MethodCallTestAgent(Agent, llm=_TEST_LLM):
@@ -91,11 +92,9 @@ class MethodCallTestAgent(Agent, llm=_TEST_LLM):
 async def test_plan_generated_calls_sync():
     """Test LLM-generated ellipsis method calling sync method."""
     # LLM generates code that calls sync method
-    fake_llm = FakeLLMClient(
-        scripted_responses=[_resp('result = self.sync_method()\nreturn f"Generated: {result}"')]
-    )
+    scripted_llm = fake_llm(_resp('result = self.sync_method()\nreturn f"Generated: {result}"'))
 
-    agent = MethodCallTestAgent(llm=fake_llm)
+    agent = MethodCallTestAgent(llm=scripted_llm)
     result = await agent.plan_method()
 
     assert "Generated: value=0" in result
@@ -206,17 +205,15 @@ async def test_nested_plan_calls_plan_calls_sync():
 async def test_sync_called_from_generated_code_in_plan():
     """Test that LLM-generated code in ellipsis methods can call sync methods."""
     # LLM-generated code calling a sync method
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                "# Call sync method from generated code\n"
-                "data = self.sync_returns_data()\n"
-                "return f\"Got {data['messages']} messages, value={data['value']}\"\n"
-            )
-        ]
+    scripted_llm = fake_llm(
+        _resp(
+            "# Call sync method from generated code\n"
+            "data = self.sync_returns_data()\n"
+            "return f\"Got {data['messages']} messages, value={data['value']}\"\n"
+        ),
     )
 
-    agent = MethodCallTestAgent(llm=fake_llm)
+    agent = MethodCallTestAgent(llm=scripted_llm)
     agent.value = 99
     agent.messages = ["a", "b"]
 

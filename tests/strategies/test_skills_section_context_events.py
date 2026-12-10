@@ -15,14 +15,14 @@ import pytest
 from nooa import Agent
 from nooa.agentdoc import spec
 from nooa.decorators import strategy
+from nooa.llm.testing import fake_llm
 from nooa.prompts import build_prompt_data
 from nooa.skill import Skill
 from nooa.strategies.codeact_v2 import CodeActV2
 from nooa.strategies.predict import PredictStrategy
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
-_LLM = FakeLLMClient()
+_LLM = fake_llm()
 
 
 # ---------------------------------------------------------------------------

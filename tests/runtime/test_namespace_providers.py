@@ -6,7 +6,7 @@ import pytest
 
 from nooa import Agent
 from nooa.agentdoc.visibility import filter_mro_module_globals
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 # The framework names a default agent's cell saw before the registry (#558 L9).
 FRAMEWORK_NAMES = frozenset(
@@ -21,7 +21,7 @@ FRAMEWORK_NAMES = frozenset(
 )  # fmt: skip
 
 
-class Plain(Agent, llm=FakeLLMClient()):
+class Plain(Agent, llm=fake_llm()):
     pass
 
 

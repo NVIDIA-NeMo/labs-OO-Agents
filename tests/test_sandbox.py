@@ -7,12 +7,12 @@ import json  # noqa: F401 — used by test_sandbox_has_agent_module_imports (vis
 import pytest
 
 from nooa.agent import Agent
+from nooa.llm.testing import fake_llm
 from nooa.runtime.actor import ActorRuntime
 from nooa.runtime.code_validator import ValidationError, validate_code
-from nooa.unifiedllm import FakeLLMClient
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 def test_validator_allows_safe_code():

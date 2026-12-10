@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """End-to-end integration tests for L4 context eviction.
 
-Inline tests use FakeLLMClient (no API calls). Tests marked @pytest.mark.integration
+Inline tests use fake_llm (no API calls). Tests marked @pytest.mark.integration
 require a real LLM and should run in nightly CI only.
 """
 
@@ -16,10 +16,10 @@ from nooa.context_blocks.formatter import OpenAIProviderFormatter, XMLBlockForma
 from nooa.context_blocks.renderer import render_context
 from nooa.context_view import Block, apply_context_budget
 from nooa.events import PythonOutput
+from nooa.llm.testing import FAKE_CAPABILITIES, FakeAdapter, FakeLLM
 from nooa.runtime.actor import _current_llm_var
 from nooa.runtime.harness_metrics import harness_metrics_session
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import FakeLLMClient
 
 # These tests inspect live blocks in the assembled request: the dynamic policy.
 pytestmark = pytest.mark.usefixtures("dynamic_live_context")
@@ -28,14 +28,19 @@ pytestmark = pytest.mark.usefixtures("dynamic_live_context")
 # ── Helpers ──────────────────────────────────────────────────────────────
 
 
-class _FakeLLM(FakeLLMClient):
+class _FakeLLM(FakeLLM):
     """FakeLLM with a settable context_window for tests."""
 
-    _cw = 4096
-
-    @property
-    def context_window(self):  # type: ignore[override]
-        return self._cw
+    def __init__(
+        self,
+        context_window: int = 4096,
+        *,
+        model: str = "fake-model",
+        max_output_tokens: int | None = None,
+    ) -> None:
+        capabilities = FAKE_CAPABILITIES.model_copy(update={"context_window": context_window})
+        adapter = FakeAdapter(strict=False, capabilities=capabilities, model=model)
+        super().__init__(adapter, max_output_tokens=max_output_tokens)
 
     def count_tokens(self, text: str) -> int:
         import litellm
@@ -50,13 +55,11 @@ def _mk_agent(
 ) -> Agent:
     """Create a test agent with configurable window, context budget and reply ceiling."""
 
-    class _LLM(_FakeLLM):
-        _cw = context_window
-
-    llm = _LLM()
-    llm.model = "anthropic/claude-3-5-sonnet-20240620"  # type: ignore[attr-defined]
-    if max_tokens is not None:
-        llm.config["max_tokens"] = max_tokens  # the reply ceiling, fixed when loaded
+    llm = _FakeLLM(
+        context_window,
+        model="anthropic/claude-3-5-sonnet-20240620",
+        max_output_tokens=max_tokens,  # the reply ceiling, fixed when loaded
+    )
 
     if max_context_tokens is not None:
         tc = TruncationConfig(max_context_tokens=max_context_tokens)

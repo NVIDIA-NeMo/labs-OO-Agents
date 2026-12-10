@@ -9,7 +9,8 @@ import pytest
 
 from nooa.agent import Agent
 from nooa.context_blocks import DynamicContext
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
+from nooa.runtime.request_view import request_messages
 
 
 class TestContextManager:
@@ -17,9 +18,9 @@ class TestContextManager:
 
     def test_agent_has_context(self):
         """Agent instances have a _context_manager attribute (ContextManager)."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -27,9 +28,9 @@ class TestContextManager:
 
     def test_set_static_method(self):
         """``set_static()`` places blocks in the cacheable partition."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -43,9 +44,9 @@ class TestContextManager:
 
     def test_set_static_value(self):
         """self.context['key'] = 'value' stores a static string."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -54,9 +55,9 @@ class TestContextManager:
 
     def test_set_dynamic_value(self):
         """self.context.set_dynamic() stores a dynamic block."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -67,9 +68,9 @@ class TestContextManager:
         """self.context['key'] = Context(...) sets block with correct placement."""
         from nooa.context_blocks import Context
 
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -94,9 +95,9 @@ class TestContextManager:
 
     def test_setitem_none_suppresses_block(self):
         """self.context['key'] = None suppresses the block."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -108,9 +109,9 @@ class TestContextManager:
         """Disabled block keys survive save/restore snapshot serialization."""
         from nooa.storage.snapshot import AgentSnapshot
 
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -125,9 +126,9 @@ class TestContextManager:
         """set_dynamic() rejects invalid Python expressions."""
         from nooa.context_blocks.exceptions import BlockSyntaxError
 
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -136,9 +137,9 @@ class TestContextManager:
 
     def test_setitem_accepts_dynamic_context(self):
         """self.context['key'] = DynamicContext(...) stores as dynamic block."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -147,9 +148,9 @@ class TestContextManager:
 
     def test_getitem_returns_original_value(self):
         """self.context['key'] returns the original value."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -159,9 +160,9 @@ class TestContextManager:
 
     def test_set_non_string_value_returns_original(self):
         """Non-string values are recoverable via __getitem__."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -174,9 +175,9 @@ class TestContextManager:
 
     def test_delete_block(self):
         """del self.context['key'] removes the block."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -187,9 +188,9 @@ class TestContextManager:
 
     def test_contains(self):
         """'key' in self.context checks membership."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -199,9 +200,9 @@ class TestContextManager:
 
     def test_iteration(self):
         """Can iterate over context keys."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -213,9 +214,9 @@ class TestContextManager:
 
     def test_key_not_found_raises(self):
         """Accessing missing key raises KeyError."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -226,9 +227,9 @@ class TestContextManager:
         """Reading an expression block returns its declaration, never a value."""
         from nooa import Context
 
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -237,9 +238,9 @@ class TestContextManager:
 
     def test_delete_nonexistent_key_raises_keyerror(self):
         """del context['nonexistent'] raises KeyError."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -252,9 +253,9 @@ class TestBuildMessages:
 
     def test_build_messages_callable(self):
         """_build_messages should be callable on runtime."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -264,9 +265,9 @@ class TestBuildMessages:
     @pytest.mark.asyncio
     async def test_build_messages_produces_system_message(self):
         """_build_messages should produce at least a system message."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             async def test_method(self):
                 """Test task"""
                 ...
@@ -283,9 +284,9 @@ class TestBuildMessages:
         """Rendering evaluates expressions without storing their values."""
         from nooa import Context
 
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             async def test_method(self):
                 """Test task"""
                 ...
@@ -308,9 +309,9 @@ class TestContextManagerGetPop:
 
     def test_get_existing_key(self):
         """get() returns value for existing key."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -319,9 +320,9 @@ class TestContextManagerGetPop:
 
     def test_get_missing_key_returns_default(self):
         """get() returns default for missing key."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -330,9 +331,9 @@ class TestContextManagerGetPop:
 
     def test_pop_existing_key(self):
         """pop() removes and returns value."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -343,9 +344,9 @@ class TestContextManagerGetPop:
 
     def test_pop_missing_key_with_default(self):
         """pop() returns default for missing key."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -353,9 +354,9 @@ class TestContextManagerGetPop:
 
     def test_pop_missing_key_without_default_raises(self):
         """pop() raises KeyError for missing key without default."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -368,9 +369,9 @@ class TestAgentContextParam:
 
     def test_class_level_context_applied(self):
         """Class-level context blocks are applied at instantiation."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm, context={"focus": "security analysis"}):
+        class TestAgent(Agent, llm=scripted_llm, context={"focus": "security analysis"}):
             pass
 
         agent = TestAgent()
@@ -378,9 +379,9 @@ class TestAgentContextParam:
 
     def test_instance_level_context_applied(self):
         """Instance-level context blocks are applied at instantiation."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent(context={"mode": "strict"})
@@ -388,9 +389,9 @@ class TestAgentContextParam:
 
     def test_instance_context_overrides_class_context(self):
         """Instance context overrides class context for same key."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm, context={"mode": "default"}):
+        class TestAgent(Agent, llm=scripted_llm, context={"mode": "default"}):
             pass
 
         agent = TestAgent(context={"mode": "override"})
@@ -398,9 +399,9 @@ class TestAgentContextParam:
 
     def test_class_and_instance_context_merge(self):
         """Class and instance context blocks merge (not replace)."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm, context={"a": "from_class"}):
+        class TestAgent(Agent, llm=scripted_llm, context={"a": "from_class"}):
             pass
 
         agent = TestAgent(context={"b": "from_instance"})
@@ -409,9 +410,9 @@ class TestAgentContextParam:
 
     def test_none_removes_block(self):
         """Setting context value to None removes the block."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm, context={"a": "keep", "b": "remove"}):
+        class TestAgent(Agent, llm=scripted_llm, context={"a": "keep", "b": "remove"}):
             pass
 
         agent = TestAgent(context={"b": None})
@@ -420,10 +421,10 @@ class TestAgentContextParam:
 
     def test_dynamic_in_context(self):
         """DynamicContext values in context are stored for later resolution."""
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
         class TestAgent(
-            Agent, llm=fake_llm, context={"status": DynamicContext("self.get_status()")}
+            Agent, llm=scripted_llm, context={"status": DynamicContext("self.get_status()")}
         ):
             pass
 
@@ -448,27 +449,26 @@ class TestViewCurrentCallFiltering:
 
         from nooa import Block, is_model_visible, strategy
         from nooa.events import Task
+        from nooa.llm import ToolCall
+        from nooa.llm_types import LLMResponse
         from nooa.strategies.codeact import CodeActStrategy
-        from nooa.unifiedllm import LLMResponse, ToolCall
 
         # Script a single LLM response: execute_python with inline return_result
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                LLMResponse(
-                    raw_response=None,
-                    content="",
-                    tool_calls=[
-                        ToolCall(
-                            id="call_1",
-                            name="execute_python",
-                            arguments=json.dumps(
-                                {"code": 'return_result(result="sentiment: positive")'}
-                            ),
-                        )
-                    ],
-                    finish_reason="tool_calls",
-                )
-            ]
+        scripted_llm = fake_llm(
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="call_1",
+                        name="execute_python",
+                        arguments=json.dumps(
+                            {"code": 'return_result(result="sentiment: positive")'}
+                        ),
+                    )
+                ],
+                finish_reason="tool_calls",
+            ),
         )
 
         class CurrentView:
@@ -478,7 +478,7 @@ class TestViewCurrentCallFiltering:
                     if event.call_id == call.id and is_model_visible(event):
                         yield event
 
-        class AnalysisAgent(Agent, llm=fake_llm):
+        class AnalysisAgent(Agent, llm=scripted_llm):
             @strategy(
                 CodeActStrategy(),
                 context_view=CurrentView(),
@@ -495,7 +495,9 @@ class TestViewCurrentCallFiltering:
 
         # Verify the LLM received the task prompt in its messages.
         # last_messages captures what was sent on the final generate() call.
-        user_messages = [m for m in fake_llm.last_messages if m.get("role") == "user"]
+        user_messages = [
+            m for m in request_messages(scripted_llm.requests[-1].turns) if m.get("role") == "user"
+        ]
         assert len(user_messages) >= 1, (
             "LLM must receive at least one user message containing the task prompt. "
         )
@@ -516,9 +518,9 @@ class TestDecoratorEventsIntegration:
         from nooa import strategy
         from nooa.context_blocks import ScopedContext
 
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             async def regular_method(self) -> str:
                 return "regular"
 
@@ -538,7 +540,7 @@ class TestDecoratorEventsIntegration:
         """@strategy(context=...) accepts a plain dict as context overrides."""
         from nooa import strategy
 
-        class TestAgent(Agent, llm=FakeLLMClient()):
+        class TestAgent(Agent, llm=fake_llm()):
             @strategy(context={"focus": "testing"})
             async def good_method(self) -> str: ...
 
@@ -549,9 +551,9 @@ class TestDecoratorEventsIntegration:
         """@strategy(context=None) is valid - no context override."""
         from nooa import strategy
 
-        fake_llm = FakeLLMClient()
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(context=None)
             async def method_with_none_context(self) -> str:
                 return "result"

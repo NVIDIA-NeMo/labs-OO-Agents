@@ -11,9 +11,12 @@ from nooa import Agent, hidden, strategy
 from nooa.config import CodeActConfig
 from nooa.context_blocks import ToolCallEvent
 from nooa.events import Error, PythonOutput
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.codeact_v2 import CodeActV2
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 
 class Notes:
@@ -28,7 +31,7 @@ class Notes:
         return 0
 
 
-class NotesAgent(Agent, llm=FakeLLMClient()):
+class NotesAgent(Agent, llm=fake_llm()):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.notes = Notes()
@@ -126,11 +129,9 @@ def _cell(code: str, call_id: str) -> LLMResponse:
 
 @pytest.mark.asyncio
 async def test_agent_recovers_after_unknown_tool_feedback():
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _call("notes.add", json.dumps({"text": "first"}), "bad"),
-            _cell("return_result(await self.notes.add(text='first'))", "fixed"),
-        ]
+    llm = fake_llm(
+        _call("notes.add", json.dumps({"text": "first"}), "bad"),
+        _cell("return_result(await self.notes.add(text='first'))", "fixed"),
     )
 
     class FeedbackAgent(NotesAgent, llm=llm):
@@ -158,11 +159,9 @@ async def test_agent_recovers_after_unknown_tool_feedback():
 
 @pytest.mark.asyncio
 async def test_misplaced_cell_arguments_name_the_code_parameter():
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _call("python_cell", json.dumps({"command": "ls"}), "bad"),
-            _cell("return_result('ok')", "fixed"),
-        ]
+    llm = fake_llm(
+        _call("python_cell", json.dumps({"command": "ls"}), "bad"),
+        _cell("return_result('ok')", "fixed"),
     )
 
     class FeedbackAgent(Agent, llm=llm):
@@ -185,11 +184,9 @@ async def test_misplaced_cell_arguments_name_the_code_parameter():
 
 @pytest.mark.asyncio
 async def test_invalid_json_arguments_show_expected_shape():
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _call("python_cell", "print(1)", "bad"),
-            _cell("return_result('ok')", "fixed"),
-        ]
+    llm = fake_llm(
+        _call("python_cell", "print(1)", "bad"),
+        _cell("return_result('ok')", "fixed"),
     )
 
     class FeedbackAgent(Agent, llm=llm):
@@ -221,11 +218,9 @@ async def test_rejected_todo_arguments_reach_model_as_tool_feedback(arguments):
     """Valid JSON with an imagined todo schema must not disappear silently."""
     from nooa.tools.todo import TodoManager
 
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _call("todo", json.dumps(arguments), "bad-todo"),
-            _cell("return_result('recovered')", "fixed"),
-        ]
+    llm = fake_llm(
+        _call("todo", json.dumps(arguments), "bad-todo"),
+        _cell("return_result('recovered')", "fixed"),
     )
 
     class FeedbackAgent(Agent, llm=llm):
@@ -243,7 +238,7 @@ async def test_rejected_todo_arguments_reach_model_as_tool_feedback(arguments):
         assert await agent.answer() == "recovered"
         feedback = next(
             message
-            for message in llm.last_messages
+            for message in request_messages(llm.requests[-1].turns)
             if message.get("role") == "tool" and message.get("tool_call_id") == "bad-todo"
         )
         assert "Unknown tool `todo`" in feedback["content"]
@@ -259,10 +254,8 @@ async def test_retry_exhaustion_retains_feedback_for_every_rejected_todo_call():
     """The final rejection must have an error result even at the retry limit."""
     from nooa.errors import GenerationError
 
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _call("todo", json.dumps({"add": "[]"}), f"bad-{index}") for index in range(10)
-        ]
+    llm = fake_llm(
+        *[_call("todo", json.dumps({"add": "[]"}), f"bad-{index}") for index in range(10)]
     )
 
     class FeedbackAgent(Agent, llm=llm):
@@ -285,7 +278,7 @@ async def test_retry_exhaustion_retains_feedback_for_every_rejected_todo_call():
         )
         visible = {
             message["tool_call_id"]
-            for message in llm.last_messages
+            for message in request_messages(llm.requests[-1].turns)
             if message.get("role") == "tool"
         }
         assert visible == {f"bad-{index}" for index in range(9)}
@@ -296,15 +289,13 @@ async def test_retry_exhaustion_retains_feedback_for_every_rejected_todo_call():
 @pytest.mark.asyncio
 async def test_unknown_tool_calls_between_executed_cells_do_not_end_the_run():
     """An executed cell resets the error count: only consecutive errors count."""
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _call("files.read", json.dumps({"path": "a"}), "bad-1"),
-            _cell("x = 1", "cell-1"),
-            _call("files.read", json.dumps({"path": "b"}), "bad-2"),
-            _cell("x += 1", "cell-2"),
-            _call("files.read", json.dumps({"path": "c"}), "bad-3"),
-            _cell("return_result(f'done {x}')", "cell-3"),
-        ]
+    llm = fake_llm(
+        _call("files.read", json.dumps({"path": "a"}), "bad-1"),
+        _cell("x = 1", "cell-1"),
+        _call("files.read", json.dumps({"path": "b"}), "bad-2"),
+        _cell("x += 1", "cell-2"),
+        _call("files.read", json.dumps({"path": "c"}), "bad-3"),
+        _cell("return_result(f'done {x}')", "cell-3"),
     )
 
     class FeedbackAgent(Agent, llm=llm):
@@ -325,13 +316,11 @@ async def test_consecutive_unknown_tool_calls_still_end_the_run():
     """max_retries unknown-tool calls in a row end the run, even after a cell."""
     from nooa.errors import GenerationError
 
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _call("files.read", json.dumps({"path": "a"}), "bad-0"),
-            _cell("x = 1", "cell-1"),
-            *[_call("files.read", json.dumps({"path": "b"}), f"bad-{i}") for i in range(1, 4)],
-            _cell("return_result('too late')", "cell-2"),
-        ]
+    llm = fake_llm(
+        _call("files.read", json.dumps({"path": "a"}), "bad-0"),
+        _cell("x = 1", "cell-1"),
+        *[_call("files.read", json.dumps({"path": "b"}), f"bad-{i}") for i in range(1, 4)],
+        _cell("return_result('too late')", "cell-2"),
     )
 
     class FeedbackAgent(Agent, llm=llm):

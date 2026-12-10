@@ -24,8 +24,10 @@ from nooa.events import (
     SystemPrompt,
     Task,
 )
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies import CodeActStrategy, PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 from tests.atif.normative import assert_atif_normative
 
 # ---------------------------------------------------------------------------
@@ -54,7 +56,7 @@ def _resp(
     )
 
 
-_TEST_LLM_DEFAULT = FakeLLMClient()
+_TEST_LLM_DEFAULT = fake_llm()
 
 
 # ---------------------------------------------------------------------------
@@ -80,20 +82,18 @@ class NestedGenAgent(Agent, llm=_TEST_LLM_DEFAULT):
 async def test_case_b_same_agent_nested_flattens(tmp_path: Path) -> None:
     """Same-agent nested generation produces flattened steps with
     ``extra.parent_generation_id`` linking inner steps to the outer turn."""
-    fake = FakeLLMClient(
-        scripted_responses=[
-            # Outer CodeAct: execute_python that calls self.inner_classify, then return_result.
-            _resp(
-                tool_calls=[
-                    _exec_tool_call(
-                        "result = await self.inner_classify('hello')", call_id="call_exec1"
-                    ),
-                    _ret_tool_call("a", call_id="call_ret1"),
-                ]
-            ),
-            # Inner Predict: classify returns "a".
-            _resp(content='{"value": "a"}'),
-        ]
+    fake = fake_llm(
+        # Outer CodeAct: execute_python that calls self.inner_classify, then return_result.
+        _resp(
+            tool_calls=[
+                _exec_tool_call(
+                    "result = await self.inner_classify('hello')", call_id="call_exec1"
+                ),
+                _ret_tool_call("a", call_id="call_ret1"),
+            ]
+        ),
+        # Inner Predict: classify returns "a".
+        _resp(content='{"value": "a"}'),
     )
     agent = NestedGenAgent(llm=fake)
     out = tmp_path / "traj.json"
@@ -148,18 +148,16 @@ async def test_case_c_standalone_embeds_subagent(tmp_path: Path) -> None:
     """A standalone @strategy function called from inside CodeAct emits a
     subagent_trajectory under root.subagent_trajectories[], referenced by
     a SubagentTrajectoryRef on the enclosing tool_call's observation."""
-    fake = FakeLLMClient(
-        scripted_responses=[
-            # Outer CodeAct: execute_python calls the standalone function, then return_result.
-            _resp(
-                tool_calls=[
-                    _exec_tool_call("result = await _classify_one('great')", call_id="call_exec_c"),
-                    _ret_tool_call("pos", call_id="call_ret_c"),
-                ]
-            ),
-            # Inner standalone Predict.
-            _resp(content='{"value": "pos"}'),
-        ]
+    fake = fake_llm(
+        # Outer CodeAct: execute_python calls the standalone function, then return_result.
+        _resp(
+            tool_calls=[
+                _exec_tool_call("result = await _classify_one('great')", call_id="call_exec_c"),
+                _ret_tool_call("pos", call_id="call_ret_c"),
+            ]
+        ),
+        # Inner standalone Predict.
+        _resp(content='{"value": "pos"}'),
     )
     agent = StandaloneCallerAgent(llm=fake)
     out = tmp_path / "traj.json"
@@ -224,20 +222,18 @@ async def test_case_d2_gather_over_standalones_yields_n_subagents(tmp_path: Path
     """asyncio.gather over N standalone calls produces N subagent
     trajectories under root.subagent_trajectories[]."""
     GATHER_CODE = "results = await asyncio.gather(*(_classify_gather(t) for t in ['x', 'y', 'z']))"
-    fake = FakeLLMClient(
-        scripted_responses=[
-            # CodeAct: execute_python with gather, then return_result.
-            _resp(
-                tool_calls=[
-                    _exec_tool_call(GATHER_CODE, call_id="call_exec_d"),
-                    _ret_tool_call(["pos", "neg", "neu"], call_id="call_ret_d"),
-                ]
-            ),
-            # Three Predict responses for the three gathered calls.
-            _resp(content='{"value": "pos"}'),
-            _resp(content='{"value": "neg"}'),
-            _resp(content='{"value": "neu"}'),
-        ]
+    fake = fake_llm(
+        # CodeAct: execute_python with gather, then return_result.
+        _resp(
+            tool_calls=[
+                _exec_tool_call(GATHER_CODE, call_id="call_exec_d"),
+                _ret_tool_call(["pos", "neg", "neu"], call_id="call_ret_d"),
+            ]
+        ),
+        # Three Predict responses for the three gathered calls.
+        _resp(content='{"value": "pos"}'),
+        _resp(content='{"value": "neg"}'),
+        _resp(content='{"value": "neu"}'),
     )
     agent = GatherCallerAgent(llm=fake)
     out = tmp_path / "traj.json"

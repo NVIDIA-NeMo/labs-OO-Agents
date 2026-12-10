@@ -10,8 +10,8 @@ and can actually use the defined class to produce results.
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 # Code where the LLM defines a helper class and uses it to compute the result.
 _CLASS_AND_USE_SNIPPET = """
@@ -31,7 +31,7 @@ return [t.truncate(doc) for doc in documents]
 async def test_agent_can_define_and_use_class():
     """Agent-generated code may define a class and use it to produce the result."""
 
-    llm = FakeLLMClient.with_code_responses([_CLASS_AND_USE_SNIPPET])
+    llm = fake_llm(_CLASS_AND_USE_SNIPPET)
 
     class TestAgent(Agent, llm=llm):
         @strategy(PurePythonStrategy(max_iterations=5, max_retries=3))
@@ -42,7 +42,7 @@ async def test_agent_can_define_and_use_class():
     a = TestAgent()
     result = await a.summarize_batch(["abcdef", "ghijkl"])
     assert result == ["abcde", "ghijk"]
-    assert llm.call_count == 1
+    assert len(llm.requests) == 1
 
     # No errors should have been recorded
     errors = [e for e in a.event_manager.values() if e.event_type == "Error"]
@@ -53,7 +53,7 @@ async def test_agent_can_define_and_use_class():
 async def test_pure_python_class_definition_no_errors():
     """When LLM returns code with a class definition, no class-related errors are emitted."""
 
-    llm = FakeLLMClient.with_code_responses([_CLASS_AND_USE_SNIPPET])
+    llm = fake_llm(_CLASS_AND_USE_SNIPPET)
 
     class TestAgent(Agent, llm=llm):
         @strategy(PurePythonStrategy(max_iterations=5, max_retries=3))
@@ -101,7 +101,7 @@ async def test_class_defined_in_turn1_survives_to_turn2():
     Turn 1: defines TodoManager, creates an instance, adds one item (no return → continues).
     Turn 2: adds another item, returns the full list.
     """
-    llm = FakeLLMClient.with_code_responses([_TURN1_DEFINE_CLASS, _TURN2_USE_CLASS])
+    llm = fake_llm(_TURN1_DEFINE_CLASS, _TURN2_USE_CLASS)
 
     class TestAgent(Agent, llm=llm):
         @strategy(PurePythonStrategy(max_iterations=5, max_retries=3))
@@ -112,7 +112,7 @@ async def test_class_defined_in_turn1_survives_to_turn2():
     a = TestAgent()
     result = await a.manage_todos()
     assert result == ["buy milk", "buy eggs"]
-    assert llm.call_count == 2
+    assert len(llm.requests) == 2
 
     errors = [e for e in a.event_manager.values() if e.event_type == "Error"]
     assert errors == []

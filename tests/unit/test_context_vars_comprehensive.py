@@ -29,13 +29,13 @@ import contextvars
 import pytest
 
 from nooa import Agent
+from nooa.llm.testing import fake_llm
 from nooa.runtime.context_vars import (
     _agent_call_stack_var,
     _parent_agent_var,
     _pop_agent_call_id,
     _push_agent_call_id,
 )
-from nooa.unifiedllm import FakeLLMClient
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -43,7 +43,7 @@ from nooa.unifiedllm import FakeLLMClient
 
 
 def _make_llm():
-    return FakeLLMClient()
+    return fake_llm()
 
 
 class _SimpleAgent(Agent):

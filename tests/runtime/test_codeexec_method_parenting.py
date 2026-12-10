@@ -14,8 +14,9 @@ import json
 import pytest
 
 from nooa import Agent
+from nooa.llm import ToolCall
+from nooa.llm_types import LLMResponse
 from nooa.runtime.hooks import set_hooks
-from nooa.unifiedllm import LLMResponse, ToolCall
 
 
 class _FakeLLM:

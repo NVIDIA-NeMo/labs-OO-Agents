@@ -7,8 +7,10 @@ import pytest
 import nooa.agent as agent_module
 import nooa.runtime.method_wrapper as method_wrapper
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm, tool_reply
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 from tests.context_blocks.fixtures.external_context_view import ExternalContextView
 
 
@@ -37,7 +39,7 @@ async def test_external_view_completes_predict_and_codeact_calls(monkeypatch):
 
     monkeypatch.setattr(agent_module, "_auto_tracing_attempted", True)
     monkeypatch.setattr(method_wrapper, "_flush_litellm_journal", no_flush)
-    predict_llm = FakeLLMClient(scripted_responses=[_predict_response("predicted")])
+    predict_llm = fake_llm(_predict_response("predicted"))
 
     class PredictAgent(Agent, llm=predict_llm):
         @strategy(PredictStrategy(), context_view=ExternalContextView())
@@ -46,9 +48,11 @@ async def test_external_view_completes_predict_and_codeact_calls(monkeypatch):
     predict_agent = PredictAgent()
     predict_agent.context_manager = PoisonContextManager()
     assert await predict_agent.run() == "predicted"
-    assert "external context for run on fake-model" in str(predict_llm.last_messages)
+    assert "external context for run on fake-model" in str(
+        request_messages(predict_llm.requests[-1].turns)
+    )
 
-    code_llm = FakeLLMClient.with_tool_call("return_result", {"result": "executed"})
+    code_llm = fake_llm(tool_reply("return_result", {"result": "executed"}))
 
     class CodeAgent(Agent, llm=code_llm):
         @strategy(context_view=ExternalContextView())
@@ -57,4 +61,6 @@ async def test_external_view_completes_predict_and_codeact_calls(monkeypatch):
     code_agent = CodeAgent()
     code_agent.context_manager = PoisonContextManager()
     assert await code_agent.run() == "executed"
-    assert "external context for run on fake-model" in str(code_llm.last_messages)
+    assert "external context for run on fake-model" in str(
+        request_messages(code_llm.requests[-1].turns)
+    )

@@ -17,13 +17,15 @@ from nooa.context_blocks import ScopedContext
 from nooa.context_blocks.events import ToolCallEvent, ToolResult
 from nooa.default_context_view import PredictView
 from nooa.events import Message
-from nooa.llm import Input, LLMRequest, Output, Text, Tool
+from nooa.llm import Input, LLMRequest, Output, OutputLimit, Refused, Text, Tool, ToolCall
 from nooa.llm import LLMResponse as CallResponse
 from nooa.llm import LLMUsage as CallUsage
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse, LLMUsage
 from nooa.runtime._legacy_llm import legacy_llm
 from nooa.runtime.middleware import LLMCallContext
+from nooa.runtime.request_view import request_messages
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage, ToolCall
 
 
 class _NoArgs(BaseModel):
@@ -37,7 +39,7 @@ def bare_ctx(agent):
 
 
 def setup(preserve=1):
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     for i in range(4):
         agent.event_manager.add(Message(content=f"STORED FACT {i}"))
     summarizer = TokenBudgetSummarizer.install(
@@ -61,7 +63,7 @@ def carrying_source(agent, ctx, reply="summary"):
         update={
             "event_ids": frozenset(event.id for event in agent.event_manager.values()),
             "request": LLMRequest(turns=ctx.request.turns),
-            "client": legacy_llm(FakeLLMClient([LLMResponse(content=reply)])),
+            "client": legacy_llm(fake_llm(LLMResponse(content=reply))),
         }
     )
 
@@ -133,21 +135,14 @@ class AddsBlock(PredictView):
     ids=["default", "subclass", "hides-source"],
 )
 async def test_real_parent_reuses_request_only_when_it_carries_the_source(view, reuses):
-    class RecordingClient(FakeLLMClient):
-        def __init__(self):
-            super().__init__(
-                [
-                    LLMResponse(content='{"value":"parent"}', usage=LLMUsage(input_tokens=1000)),
-                    LLMResponse(content='{"value":"summary"}'),
-                ]
+    def sent(client):
+        return [
+            json.dumps(
+                request_messages(request.turns),
+                default=lambda value: value.model_dump(mode="json"),
             )
-            self.requests = []
-
-        async def acall(self, messages, **kwargs):
-            self.requests.append(
-                json.dumps(messages, default=lambda value: value.model_dump(mode="json"))
-            )
-            return await super().acall(messages, **kwargs)
+            for request in client.requests
+        ]
 
     class Parent(Agent):
         @strategy(PredictStrategy(), context={"parent_only": "PARENT_DECORATOR_MARKER"})
@@ -155,7 +150,10 @@ async def test_real_parent_reuses_request_only_when_it_carries_the_source(view, 
             """Return parent."""
             ...
 
-    client = RecordingClient()
+    client = fake_llm(
+        LLMResponse(content='{"value":"parent"}', usage=LLMUsage(input_tokens=1000)),
+        LLMResponse(content='{"value":"summary"}'),
+    )
     agent = Parent(llm=client)
     agent.event_manager.add(Message(content="STORED_SOURCE_FACT"))
     summarizer = TokenBudgetSummarizer.install(
@@ -167,7 +165,7 @@ async def test_real_parent_reuses_request_only_when_it_carries_the_source(view, 
             await summarizer._pending_task
         assert summarizer._pending_summary == ('{"value":"summary"}' if reuses else "summary")
         assert len(client.requests) == 2
-        parent, summary = client.requests
+        parent, summary = sent(client)
         for marker in ("PARENT_DECORATOR_MARKER", "PARENT_SCOPED_MARKER"):
             assert marker in parent
             assert (marker in summary) is reuses
@@ -377,7 +375,7 @@ async def test_bad_summary_preserves_history(bad):
 async def test_interleaved_hidden_records_collapse_into_one_summary():
     from nooa.events import DebugTrace
 
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     for turn in range(4):
         agent.event_manager.add(DebugTrace(content=f"session record {turn}"))
         agent.event_manager.add(Message(content=f"turn {turn}"))
@@ -409,7 +407,7 @@ async def test_adjacent_summaries_merge():
 async def test_hidden_records_are_archived_with_their_range_but_not_summarized():
     from nooa.events import DebugTrace
 
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     agent.event_manager.add(DebugTrace(content="PRIVATE DIAGNOSTICS"))
     agent.event_manager.add(Message(content="visible one"))
     agent.event_manager.add(Message(content="visible two"))
@@ -434,19 +432,28 @@ async def test_hidden_records_are_archived_with_their_range_but_not_summarized()
     await agent.aclose()
 
 
-@pytest.mark.parametrize("finish", ["length", "error"])
-async def test_truncated_valid_json_summary_preserves_history(finish):
-    agent, summarizer, ctx = setup()
-    agent.llm.acall = AsyncMock(
-        return_value=LLMResponse(
-            content='{"value":"apparently valid summary"}',
-            finish_reason=finish,
-        )
+def _partial_summary() -> CallResponse:
+    return CallResponse(
+        output=Output(parts=(Text(text='{"value":"apparently valid summary"}'),)),
+        model_name="fake-model",
     )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        lambda: OutputLimit("cut off", partial=_partial_summary()),
+        lambda: Refused("refused", partial=_partial_summary()),
+    ],
+    ids=["output_limit", "refused"],
+)
+async def test_truncated_valid_json_summary_preserves_history(failure):
+    agent, summarizer, ctx = setup()
+    agent.llm.fake.extend([failure()])
     await trigger(agent, ctx)
     await summarizer._pending_task
     assert summarizer._pending_summary is None
-    assert agent.llm.acall.await_count == 1
+    assert len(agent.llm.requests) == 1
     summarizer._apply_pending_summary()
     assert agent.event_manager.keys() == ["1", "2", "3", "4"]
     await agent.aclose()
@@ -454,18 +461,18 @@ async def test_truncated_valid_json_summary_preserves_history(finish):
 
 async def test_dedicated_request_uses_effective_client_and_not_parent_tools():
     agent, summarizer, ctx = setup()
-    effective = FakeLLMClient(scripted_responses=[LLMResponse(content='{"value":"summary"}')])
-    ctx = ctx.model_copy(update={"client": legacy_llm(effective)})
+    effective = fake_llm(LLMResponse(content='{"value":"summary"}'))
+    ctx = ctx.model_copy(update={"client": effective})
     await trigger(agent, ctx)
     await summarizer._pending_task
     assert summarizer._pending_summary == "summary"
-    assert agent.llm.call_count == 0
-    call = effective.calls[0]
-    text = str(call.messages)
+    assert len(agent.llm.requests) == 0
+    request = effective.requests[0]
+    text = str(request_messages(request.turns))
     assert "STORED FACT 0" in text and "STORED FACT 2" in text
     assert "PARENT PROJECTION ONLY" not in text and "STORED FACT 3" not in text
-    assert not call.tools
-    assert call.output_model is not None
+    assert not request.tools
+    assert request.output_type is not None
     await agent.aclose()
 
 
@@ -477,11 +484,9 @@ async def test_custom_view_cannot_hide_compactor_source():
         async def assemble(self, owner, call):
             yield Block(key="projection", content="PARENT PROJECTION ONLY")
 
-    client = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(content='{"value":"parent"}', usage=LLMUsage(input_tokens=1000)),
-            LLMResponse(content='{"value":"summary"}'),
-        ]
+    client = fake_llm(
+        LLMResponse(content='{"value":"parent"}', usage=LLMUsage(input_tokens=1000)),
+        LLMResponse(content='{"value":"summary"}'),
     )
 
     class Parent(Agent, llm=client):
@@ -500,10 +505,10 @@ async def test_custom_view_cannot_hide_compactor_source():
     )
     assert await agent.run() == "parent"
     await summarizer._pending_task
-    parent, summary = client.calls
-    assert "STORED FACT" not in str(parent.messages)
-    assert "STORED FACT 0" in str(summary.messages)
-    assert "PARENT PROJECTION ONLY" not in str(summary.messages)
+    parent, summary = (request_messages(request.turns) for request in client.requests)
+    assert "STORED FACT" not in str(parent)
+    assert "STORED FACT 0" in str(summary)
+    assert "PARENT PROJECTION ONLY" not in str(summary)
     await agent.aclose()
 
 
@@ -533,15 +538,12 @@ async def test_call_filtering_view_keeps_the_summary_of_its_history():
             usage=LLMUsage(input_tokens=tokens),
         )
 
-    client = FakeLLMClient(
-        [
-            python("print('A OUTPUT'); return_result('a')", "a1"),
-            python("print('B STEP ONE')", "b1"),
-            python("print('B STEP TWO')", "b2", tokens=1000),  # over budget
-            LLMResponse(content=json.dumps({"value": "SUMMARY OF A AND B STEP ONE"})),
-            python("return_result('b')", "b3"),
-        ],
-        strict_exhaustion=True,
+    client = fake_llm(
+        python("print('A OUTPUT'); return_result('a')", "a1"),
+        python("print('B STEP ONE')", "b1"),
+        python("print('B STEP TWO')", "b2", tokens=1000),  # over budget
+        LLMResponse(content=json.dumps({"value": "SUMMARY OF A AND B STEP ONE"})),
+        python("return_result('b')", "b3"),
     )
 
     class Solver(Agent, llm=client):
@@ -558,7 +560,7 @@ async def test_call_filtering_view_keeps_the_summary_of_its_history():
         assert await agent.solve("PROBLEM A") == "a"
         assert await agent.solve("PROBLEM B") == "b"
         (summary,) = [e for e in agent.event_manager.values() if isinstance(e, Summary)]
-        call_b = client.calls[-1]
+        call_b = request_messages(client.requests[-1].turns)
         b_ids = {
             e.call_id
             for e in agent.event_manager.values()
@@ -567,8 +569,8 @@ async def test_call_filtering_view_keeps_the_summary_of_its_history():
         assert b_ids and len(summary.source_call_ids) == 2
         assert b_ids <= set(summary.source_call_ids)
         # B's view does not carry A's events, so the summary used stored history.
-        assert "PROBLEM A" in str(client.calls[3].messages)
-        assert "SUMMARY OF A AND B STEP ONE" in str(call_b.messages)
+        assert "PROBLEM A" in str(request_messages(client.requests[3].turns))
+        assert "SUMMARY OF A AND B STEP ONE" in str(call_b)
     finally:
         await agent.aclose()
 
@@ -645,7 +647,7 @@ async def test_snapshot_failure_leaves_parent_and_history_intact():
 
 
 async def test_close_callbacks_are_awaited_once_in_reverse_order(caplog):
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     calls = []
 
     async def first():

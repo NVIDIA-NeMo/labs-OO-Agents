@@ -22,6 +22,7 @@ from typing import Annotated
 
 from nooa.agentdoc import spec
 from nooa.config.truncation_config import FormatConfig, TruncationConfig
+from nooa.runtime.request_view import request_messages
 from nooa.strategies.current_call import CurrentCall
 
 
@@ -182,19 +183,17 @@ async def test_top_level_agent_call_prefill_honors_param_specs():
     import json
 
     from nooa import Agent, strategy
+    from nooa.llm import ToolCall
+    from nooa.llm.testing import fake_llm
+    from nooa.llm_types import LLMResponse
     from nooa.strategies import CodeActV2
-    from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
     code = "return_result('done')"
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                parts=(
-                    ToolCall(id="c1", name="python_cell", arguments=json.dumps({"code": code})),
-                ),
-                finish_reason="tool_calls",
-            )
-        ]
+    llm = fake_llm(
+        LLMResponse(
+            parts=(ToolCall(id="c1", name="python_cell", arguments=json.dumps({"code": code})),),
+            finish_reason="tool_calls",
+        ),
     )
 
     class SpecAgent(Agent, llm=llm):
@@ -211,6 +210,6 @@ async def test_top_level_agent_call_prefill_honors_param_specs():
     finally:
         await agent.aclose()
 
-    rendered = str(llm.calls[0].messages)
+    rendered = str(request_messages(llm.requests[0].turns))
     assert "MIDDLE-OF-CONTENT" in rendered
     assert "MIDDLE-OF-PLAIN" not in rendered

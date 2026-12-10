@@ -16,10 +16,10 @@ from pydantic import BaseModel
 from nooa import Agent, hidden
 from nooa.agentdoc import doc
 from nooa.agentdoc.visibility import filter_module_globals
+from nooa.llm.testing import fake_llm
 from nooa.runtime.actor import ActorRuntime
-from nooa.unifiedllm import FakeLLMClient
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 # ── Module-level types and constants (visible by default in simplified model) ──

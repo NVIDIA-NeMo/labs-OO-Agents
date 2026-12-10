@@ -10,14 +10,14 @@ users forget to call super().__init__() in their custom Agent __init__ methods.
 import pytest
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
 @pytest.mark.asyncio
 async def test_missing_super_init_detection():
     """Test that missing super().__init__() is detected with clear error."""
 
-    test_llm = FakeLLMClient()
+    test_llm = fake_llm()
 
     class BrokenAgent(Agent, llm=test_llm):
         """Agent with __init__ that forgets super().__init__()."""
@@ -48,7 +48,7 @@ async def test_missing_super_init_detection():
 async def test_missing_super_init_with_params():
     """Test detection when __init__ has parameters but no super().__init__()."""
 
-    test_llm = FakeLLMClient()
+    test_llm = fake_llm()
 
     class BrokenAgentWithParams(Agent, llm=test_llm):
         """Agent with parameterized __init__ that forgets super().__init__()."""
@@ -76,7 +76,7 @@ async def test_missing_super_init_with_params():
 async def test_correct_super_init_works():
     """Test that correct super().__init__() usage works as expected."""
 
-    test_llm = FakeLLMClient()
+    test_llm = fake_llm()
 
     class CorrectAgent(Agent, llm=test_llm):
         """Agent with proper __init__ that calls super().__init__()."""
@@ -100,7 +100,7 @@ async def test_correct_super_init_works():
 async def test_no_custom_init_works():
     """Test that agents without custom __init__ work fine."""
 
-    test_llm = FakeLLMClient()
+    test_llm = fake_llm()
 
     class SimpleAgent(Agent, llm=test_llm):
         """Agent with no custom __init__ - uses parent's."""
@@ -120,8 +120,8 @@ async def test_no_custom_init_works():
 async def test_super_init_with_llm_override():
     """Test that super().__init__() with llm parameter override works."""
 
-    test_llm1 = FakeLLMClient()
-    test_llm2 = FakeLLMClient()
+    test_llm1 = fake_llm()
+    test_llm2 = fake_llm()
 
     class AgentWithLLMOverride(Agent, llm=test_llm1):
         """Agent that overrides LLM at instance level."""
@@ -148,7 +148,7 @@ async def test_super_init_with_llm_override():
 async def test_error_message_includes_pattern():
     """Test that error message includes the expected __init__ pattern."""
 
-    test_llm = FakeLLMClient()
+    test_llm = fake_llm()
 
     class BrokenAgent(Agent, llm=test_llm):
         def __init__(self):

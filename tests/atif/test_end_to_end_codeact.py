@@ -18,8 +18,10 @@ import pytest
 from nooa import Agent, strategy
 from nooa.atif import Trajectory, atif_scope, install_atif
 from nooa.config import CodeActConfig
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies import CodeActStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 from tests.atif.normative import assert_atif_normative
 
 # ---------------------------------------------------------------------------
@@ -48,7 +50,7 @@ def _resp(
     )
 
 
-_TEST_LLM_DEFAULT = FakeLLMClient()
+_TEST_LLM_DEFAULT = fake_llm()
 
 
 class CodeActAgent(Agent, llm=_TEST_LLM_DEFAULT):
@@ -70,15 +72,13 @@ async def test_single_codeact_turn_end_to_end(tmp_path: Path) -> None:
     """A single CodeAct turn (execute_python + return_result) writes a
     valid, normatively-correct ATIF trajectory to disk.
     """
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                tool_calls=[
-                    _exec_tool_call("x = 1 + 1", call_id="call_exec1"),
-                    _ret_tool_call(2, call_id="call_ret1"),
-                ]
-            ),
-        ]
+    llm = fake_llm(
+        _resp(
+            tool_calls=[
+                _exec_tool_call("x = 1 + 1", call_id="call_exec1"),
+                _ret_tool_call(2, call_id="call_ret1"),
+            ]
+        ),
     )
     agent = CodeActAgent(llm=llm)
 
@@ -132,10 +132,8 @@ async def test_single_codeact_turn_end_to_end(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_install_atif_returns_callable_uninstall(tmp_path: Path) -> None:
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(tool_calls=[_ret_tool_call(42, call_id="call_ret_x")]),
-        ]
+    llm = fake_llm(
+        _resp(tool_calls=[_ret_tool_call(42, call_id="call_ret_x")]),
     )
     agent = CodeActAgent(llm=llm)
 
@@ -164,9 +162,7 @@ async def test_install_atif_returns_callable_uninstall(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_crash_inside_scope_marks_trajectory(tmp_path: Path) -> None:
     """If the wrapped block raises, the on-disk trajectory carries the crash marker."""
-    llm = FakeLLMClient(
-        scripted_responses=[_resp(tool_calls=[_ret_tool_call(1, call_id="call_ret")])]
-    )
+    llm = fake_llm(_resp(tool_calls=[_ret_tool_call(1, call_id="call_ret")]))
     agent = CodeActAgent(llm=llm)
 
     out = tmp_path / "trajectory.json"
@@ -199,11 +195,9 @@ async def test_observation_paired_end_to_end(tmp_path: Path) -> None:
     (the joinability invariant). The fc_*/call_* bridge is unnecessary;
     LLMResponse + PythonOutput route everything by canonical call_* id.
     """
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(tool_calls=[_exec_tool_call("y = 10", call_id="call_exec")]),
-            _resp(tool_calls=[_ret_tool_call(10, call_id="call_ret")]),
-        ]
+    llm = fake_llm(
+        _resp(tool_calls=[_exec_tool_call("y = 10", call_id="call_exec")]),
+        _resp(tool_calls=[_ret_tool_call(10, call_id="call_ret")]),
     )
     agent = CodeActAgent(llm=llm)
 
@@ -248,7 +242,7 @@ async def test_canonical_call_id_used_when_both_ids_present(tmp_path: Path) -> N
     ``raw_response`` directly.
     """
     # The framework converts to ``ToolCall(id=call_id, ...)`` — so the
-    # tool_call we hand to FakeLLMClient already uses the canonical id.
+    # tool_call we hand to fake_llm already uses the canonical id.
     # We additionally stuff a raw_response with BOTH ids to verify
     # neither the strategy nor the exporter reaches into the raw shape
     # and picks up the fc_* id.
@@ -276,7 +270,7 @@ async def test_canonical_call_id_used_when_both_ids_present(tmp_path: Path) -> N
         finish_reason="tool_calls",
         usage={"prompt_tokens": 5, "completion_tokens": 2},
     )
-    llm = FakeLLMClient(scripted_responses=[response])
+    llm = fake_llm(response)
     agent = CodeActAgent(llm=llm)
 
     out = tmp_path / "trajectory.json"

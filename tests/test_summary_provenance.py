@@ -21,9 +21,9 @@ def test_summary_provenance_survives_nested_collapse():
 
 def test_query_origin_and_relevance():
     from nooa import Agent
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     manager = agent.event_manager
     a = manager.add(Message(content="A", call_id="A"))
     b = manager.add(Message(content="B", call_id="B"))

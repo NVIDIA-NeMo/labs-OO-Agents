@@ -18,11 +18,12 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from nooa import Agent, strategy
-from nooa.llm_types import LLMUsage
+from nooa.llm import ToolCall
+from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm
+from nooa.llm_types import LLMResponse, LLMUsage
 from nooa.runtime.hooks import call_on_llm_call, hooks_scope, set_hooks
 from nooa.strategies.predict import PredictStrategy
 from nooa.tracing._hooks_impl import OpenInferenceHooks
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 SECRET_PROMPT = "PROMPT-TEXT-MUST-NOT-LEAK"
 SECRET_REPLY = "REPLY-TEXT-MUST-NOT-LEAK"
@@ -63,7 +64,7 @@ async def test_a_predict_call_is_one_llm_call_span_under_its_generation(traced):
         reasoning_tokens=11,
         total_tokens=150,
     )
-    agent = Echo(llm=FakeLLMClient([_reply(usage=usage)]))
+    agent = Echo(llm=fake_llm(_reply(usage=usage)))
     assert await agent.answer(SECRET_PROMPT) == SECRET_REPLY
     finished = exporter.get_finished_spans()
     [span] = [s for s in finished if s.name == "llm_call"]
@@ -100,7 +101,7 @@ async def test_a_predict_call_is_one_llm_call_span_under_its_generation(traced):
 
 def _hooks_and_generation(traced, generation_id="gen-1"):
     hooks, exporter = traced
-    agent = Echo(llm=FakeLLMClient([]))
+    agent = Echo(llm=fake_llm())
     context = hooks.before_generation(
         agent=agent,
         method_name="answer",
@@ -217,11 +218,11 @@ def test_a_failed_call_is_an_error_span(traced):
 async def test_a_failing_llm_call_still_emits_its_span(traced):
     _, exporter = traced
 
-    class Boom(FakeLLMClient):
-        async def acall(self, *args, **kwargs):
+    class Boom(FakeLLM):
+        async def acall(self, request):
             raise RuntimeError("provider down")
 
-    agent = Echo(llm=Boom([]))
+    agent = Echo(llm=Boom(FakeAdapter()))
     with pytest.raises(Exception, match="provider down|LLM|failed"):  # noqa: B017
         await agent.answer("q")
     spans = [s for s in exporter.get_finished_spans() if s.name == "llm_call"]
@@ -261,7 +262,7 @@ async def test_hooks_without_on_llm_call_are_skipped_quietly(caplog):
             agent=None, method_name="m", generation_id="", start_time_ns=0, end_time_ns=0
         )
     with hooks_scope(Legacy(), compose=False), hooks_scope(recorder):
-        agent = Echo(llm=FakeLLMClient([_reply()]))
+        agent = Echo(llm=fake_llm(_reply()))
         await agent.answer("q")
     assert not [r for r in caplog.records if "on_llm_call" in r.getMessage()]
     [call] = recorder.calls

@@ -14,9 +14,11 @@ from nooa import Agent, Context, strategy
 from nooa.config import CodeActConfig
 from nooa.context_blocks import AppendedLiveContext, DynamicLiveContext, RenderConfig
 from nooa.context_blocks.events import LiveContextSnapshot, UserEvent
+from nooa.llm import ToolCall
+from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm
 from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.strategies.codeact_v2 import CodeActV2
-from nooa.unifiedllm import FakeLLMClient, ToolCall
 
 
 def cell(code: str, call_id: str) -> LLMResponse:
@@ -47,13 +49,13 @@ def _snapshots(agent):
 async def test_a_snapshot_is_recorded_before_each_due_request_and_renders_in_it():
     requests: list[list] = []
 
-    class Recording(FakeLLMClient):
-        async def acall(self, messages, **kwargs):
-            requests.append(list(messages))
-            return await super().acall(messages, **kwargs)
+    class Recording(FakeLLM):
+        async def acall(self, request):
+            requests.append(request_messages(request.turns))
+            return await super().acall(request)
 
     llm = Recording(
-        scripted_responses=[cell("x = 1", "call_1"), cell("return_result(str(x))", "call_2")]
+        FakeAdapter(cell("x = 1", "call_1"), cell("return_result(str(x))", "call_2"), strict=False)
     )
     agent = _agent(llm, every_n=1)
     agent.context["plan"] = Context(expr="'turn ' + str(len(self.events))")  # changes every turn
@@ -78,9 +80,7 @@ async def test_a_snapshot_is_recorded_before_each_due_request_and_renders_in_it(
 
 async def test_the_cadence_and_change_rule_skip_snapshots():
     """N=5 with a live block that never changes: the first request snapshots, later ones skip."""
-    llm = FakeLLMClient(
-        scripted_responses=[cell("x = 1", "call_1"), cell("return_result(str(x))", "call_2")]
-    )
+    llm = fake_llm(cell("x = 1", "call_1"), cell("return_result(str(x))", "call_2"))
     agent = _agent(llm, every_n=5)
     try:
         assert await agent.count() == "1"
@@ -94,11 +94,9 @@ async def test_a_due_snapshot_is_skipped_when_no_live_block_changed():
     from nooa.llm_types import AssistantText
     from nooa.strategies import PredictStrategy
 
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(parts=(AssistantText(text='{"value": "a"}'),)),
-            LLMResponse(parts=(AssistantText(text='{"value": "b"}'),)),
-        ]
+    llm = fake_llm(
+        LLMResponse(parts=(AssistantText(text='{"value": "a"}'),)),
+        LLMResponse(parts=(AssistantText(text='{"value": "b"}'),)),
     )
 
     class Echo(Agent, llm=llm):
@@ -116,7 +114,7 @@ async def test_a_due_snapshot_is_skipped_when_no_live_block_changed():
         assert len(snapshots) == 1
         # A change to a live block makes the next due request record again.
         agent.context["plan"] = Context("a new plan")
-        llm._response_queue.append(LLMResponse(parts=(AssistantText(text='{"value": "c"}'),)))
+        llm.fake.extend([LLMResponse(parts=(AssistantText(text='{"value": "c"}'),))])
         await agent.say("three")
         assert len(_snapshots(agent)) == 2
     finally:
@@ -126,14 +124,14 @@ async def test_a_due_snapshot_is_skipped_when_no_live_block_changed():
 async def test_an_event_recorded_during_the_call_follows_the_snapshot():
     holder: dict = {}
 
-    class Interleaving(FakeLLMClient):
-        async def acall(self, messages, **kwargs):
-            if len(self.calls) == 1:  # first call pending: a note arrives
+    class Interleaving(FakeLLM):
+        async def acall(self, request):
+            if not self.requests:  # first call pending: a note arrives
                 holder["agent"].event_manager.add(UserEvent(content="recorded during the call"))
-            return await super().acall(messages, **kwargs)
+            return await super().acall(request)
 
     llm = Interleaving(
-        scripted_responses=[cell("x = 1", "call_1"), cell("return_result(str(x))", "call_2")]
+        FakeAdapter(cell("x = 1", "call_1"), cell("return_result(str(x))", "call_2"), strict=False)
     )
     agent = holder["agent"] = _agent(llm, every_n=1)
     try:
@@ -147,19 +145,12 @@ async def test_an_event_recorded_during_the_call_follows_the_snapshot():
 
 
 async def test_a_retry_after_a_context_window_error_does_not_record_another_snapshot():
-    from litellm.exceptions import ContextWindowExceededError
+    from nooa.llm import ContextExceeded
 
-    class Flaky(FakeLLMClient):
-        failed = False
-
-        async def acall(self, messages, **kwargs):
-            if not self.failed:
-                self.failed = True
-                raise ContextWindowExceededError("context window exceeded", "fake", "fake")
-            return await super().acall(messages, **kwargs)
-
-    llm = Flaky(
-        scripted_responses=[cell("x = 1", "call_1"), cell("return_result(str(x))", "call_2")]
+    llm = fake_llm(
+        ContextExceeded("context window exceeded"),
+        cell("x = 1", "call_1"),
+        cell("return_result(str(x))", "call_2"),
     )
     agent = _agent(llm, every_n=5)
 
@@ -178,7 +169,7 @@ async def test_a_retry_after_a_context_window_error_does_not_record_another_snap
 async def test_prompt_preview_records_the_snapshot_the_request_would_record():
     """The view records a due snapshot while it assembles, preview or not; the
     next request then finds it and records nothing new."""
-    llm = FakeLLMClient(scripted_responses=[cell("return_result('1')", "call_1")])
+    llm = fake_llm(cell("return_result('1')", "call_1"))
     agent = _agent(llm, every_n=1)
     try:
         await agent.runtime._build_messages(agent.count)
@@ -189,12 +180,10 @@ async def test_prompt_preview_records_the_snapshot_the_request_would_record():
 
 
 async def test_collapse_over_a_snapshot_archives_it_and_the_next_request_records_one():
-    llm = FakeLLMClient(
-        scripted_responses=[
-            cell("x = 1", "call_1"),
-            cell("return_result(str(x))", "call_2"),
-            cell("return_result('again')", "call_3"),
-        ]
+    llm = fake_llm(
+        cell("x = 1", "call_1"),
+        cell("return_result(str(x))", "call_2"),
+        cell("return_result('again')", "call_3"),
     )
     agent = _agent(llm, every_n=5)
     try:
@@ -210,7 +199,7 @@ async def test_collapse_over_a_snapshot_archives_it_and_the_next_request_records
 
 
 async def test_dynamic_policy_records_no_snapshot_events():
-    llm = FakeLLMClient(scripted_responses=[cell("return_result('1')", "call_1")])
+    llm = fake_llm(cell("return_result('1')", "call_1"))
 
     class Plain(Agent, llm=llm):
         @strategy(CodeActV2(config=CodeActConfig(prefill=None)))

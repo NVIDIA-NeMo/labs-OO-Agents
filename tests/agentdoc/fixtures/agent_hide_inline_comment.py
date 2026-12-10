@@ -6,10 +6,10 @@ import math  # noqa: F401
 import sys  # agentdoc: hide  # noqa: F401
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
-class AgentHideInlineComment(Agent, llm=FakeLLMClient()):
+class AgentHideInlineComment(Agent, llm=fake_llm()):
     """Agent with inline hide comment."""
 
     def run(self):

@@ -7,7 +7,6 @@ Uses a fake LLM to avoid real API calls while testing the full execution path.
 """
 
 import asyncio
-import json
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +14,8 @@ from unittest.mock import patch
 import pytest
 
 from nooa import Agent
+from nooa.llm import LLMRequest, LLMResponse
+from nooa.llm.testing import FakeAdapter, FakeLLM, tool_reply
 from nooa.runtime.hooks import get_hooks, set_hooks
 from nooa.tracing import (
     get_session,
@@ -24,44 +25,33 @@ from nooa.tracing._hooks_impl import (
     OpenInferenceHooks,
     _get_active_spans,
 )
-from nooa.unifiedllm import LLMResponse, ToolCall
 
 
-class FakeLLM:
-    """Fake LLM that returns a proper execute_python tool call.
+class AlwaysReturnAdapter(FakeAdapter):
+    """Fake adapter that answers every request with an execute_python tool call.
 
-    Text-only responses (content=..., tool_calls=None) are converted by
-    CodeActStrategy into synthetic comment calls — they never execute
-    code. To actually terminate the CodeAct loop we must return a real
-    LLMResponse with finish_reason="tool_calls" and an execute_python tool
-    call whose body calls return_result().
+    Text-only responses are converted by CodeActStrategy into synthetic
+    comment calls — they never execute code. To actually terminate the
+    CodeAct loop we must return a real tool call whose body calls
+    return_result().
     """
 
-    def __init__(self):
-        self.call_count = 0
-
-    async def acall(self, messages, tools=None, **kwargs):
+    async def send(self, request: LLMRequest) -> LLMResponse:
         """Return an execute_python tool call that calls return_result()."""
-        self.call_count += 1
+        self.requests.append(request)
 
         # Simulate small delay like real LLM
         await asyncio.sleep(0.01)
 
         # Return a proper tool-call response so CodeAct executes the code
         # and terminates via return_result() on the first iteration.
-        return LLMResponse(
-            raw_response=None,
-            content="",
-            tool_calls=[
-                ToolCall(
-                    id=f"fake_{self.call_count}",
-                    name="execute_python",
-                    arguments=json.dumps(
-                        {"code": 'return_result({"value": 42, "task_id": "test"})'}
-                    ),
-                )
-            ],
-            finish_reason="tool_calls",
+        return self._response(
+            request,
+            tool_reply(
+                "execute_python",
+                {"code": 'return_result({"value": 42, "task_id": "test"})'},
+                call_id=f"fake_{len(self.requests)}",
+            ),
         )
 
 
@@ -77,9 +67,9 @@ class SampleAgent(Agent):
 
 
 @pytest.fixture
-def fake_llm():
+def scripted_llm():
     """Create a fake LLM instance."""
-    return FakeLLM()
+    return FakeLLM(AlwaysReturnAdapter())
 
 
 @pytest.fixture
@@ -185,7 +175,7 @@ async def test_spans_dict_created_per_context():
 
 
 @pytest.mark.asyncio
-async def test_hooks_called_for_all_concurrent_agents(fake_llm, temp_trace_dir, setup_tracing):
+async def test_hooks_called_for_all_concurrent_agents(scripted_llm, temp_trace_dir, setup_tracing):
     """Verify hooks.before_agent_call is invoked for every concurrent agent call."""
     _ = setup_tracing
 
@@ -209,7 +199,7 @@ async def test_hooks_called_for_all_concurrent_agents(fake_llm, temp_trace_dir, 
         """Simulate one eval sample."""
         set_session(f"sample_{i:03d}")
 
-        agent = SampleAgent(llm=fake_llm)
+        agent = SampleAgent(llm=scripted_llm)
         try:
             result = await agent.process(task_id=i)
             return (i, "success", result)
@@ -238,7 +228,7 @@ async def test_hooks_called_for_all_concurrent_agents(fake_llm, temp_trace_dir, 
 
 
 @pytest.mark.asyncio
-async def test_trace_files_created_for_all_samples(fake_llm, temp_trace_dir, setup_tracing):
+async def test_trace_files_created_for_all_samples(scripted_llm, temp_trace_dir, setup_tracing):
     """Verify trace files are created for all concurrent samples."""
     parent_hooks = setup_tracing
 
@@ -250,7 +240,7 @@ async def test_trace_files_created_for_all_samples(fake_llm, temp_trace_dir, set
         set_session(session_id)
         trace_file = temp_trace_dir / f"{session_id}.jsonl"
 
-        agent = SampleAgent(llm=fake_llm)
+        agent = SampleAgent(llm=scripted_llm)
         try:
             await agent.process(task_id=i)
         except Exception:
@@ -278,7 +268,7 @@ async def test_trace_files_created_for_all_samples(fake_llm, temp_trace_dir, set
 
 
 @pytest.mark.asyncio
-async def test_multiple_runs_sequential(fake_llm, temp_trace_dir, setup_tracing):
+async def test_multiple_runs_sequential(scripted_llm, temp_trace_dir, setup_tracing):
     """Test multiple sequential runs (like eval --runs 10).
 
     The original bug appeared in run3+ suggesting state accumulation.
@@ -296,7 +286,7 @@ async def test_multiple_runs_sequential(fake_llm, temp_trace_dir, setup_tracing)
             set_session(session_id)
             trace_file = temp_trace_dir / f"{session_id}.jsonl"
 
-            agent = SampleAgent(llm=fake_llm)
+            agent = SampleAgent(llm=scripted_llm)
             try:
                 await agent.process(task_id=i)
             except Exception:

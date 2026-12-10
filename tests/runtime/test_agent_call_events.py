@@ -20,11 +20,12 @@ import pytest
 from nooa import Agent, strategy
 from nooa.context_blocks.roles import Role
 from nooa.events import AfterAgentCall, BeforeAgentCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.hooks import set_hooks
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
-_DEFAULT = FakeLLMClient()
+_DEFAULT = fake_llm()
 
 
 def _predict_resp(content: str) -> LLMResponse:
@@ -67,7 +68,7 @@ def _capture(agent: Agent) -> list:
 
 @pytest.mark.asyncio
 async def test_events_fire_for_pure_python_generation_and_sync_methods() -> None:
-    fake = FakeLLMClient(scripted_responses=[_predict_resp('{"value": "four"}')])
+    fake = fake_llm(_predict_resp('{"value": "four"}'))
     agent = _Agent(llm=fake)
     events = _capture(agent)
 
@@ -120,7 +121,7 @@ async def test_agent_call_events_are_runtime_events_and_not_recorded() -> None:
     assert BeforeAgentCall._role is Role.RUNTIME_EVENT
     assert AfterAgentCall._role is Role.RUNTIME_EVENT
 
-    fake = FakeLLMClient(scripted_responses=[_predict_resp('{"value": "four"}')])
+    fake = fake_llm(_predict_resp('{"value": "four"}'))
     agent = _Agent(llm=fake)
     await agent.run(2)
 

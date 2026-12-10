@@ -73,7 +73,7 @@ async def test_an_old_client_behind_the_bridge_is_not_counted_again():
 @pytest.mark.asyncio
 async def test_the_cached_summary_fork_is_counted():
     start_task_tokens()
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     for i in range(3):
         agent.event_manager.add(Message(content=f"fact {i}"))
     summarizer = TokenBudgetSummarizer.install(

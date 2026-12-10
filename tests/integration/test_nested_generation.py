@@ -8,8 +8,9 @@ import pytest
 
 from nooa import strategy
 from nooa.agent import Agent
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -23,7 +24,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 @pytest.mark.asyncio
@@ -49,16 +50,14 @@ async def test_nested_generation_simple():
             """Helper task."""
             ...
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            # main_task generation - REPL-style
-            _resp("result = await self.helper_task()\nself.results.append('main')\nreturn result"),
-            # helper_task generation - REPL-style
-            _resp("self.results.append('helper')\nreturn 'done'"),
-        ]
+    scripted_llm = fake_llm(
+        # main_task generation - REPL-style
+        _resp("result = await self.helper_task()\nself.results.append('main')\nreturn result"),
+        # helper_task generation - REPL-style
+        _resp("self.results.append('helper')\nreturn 'done'"),
     )
 
-    agent_instance = TodoAgent(llm=fake_llm)
+    agent_instance = TodoAgent(llm=scripted_llm)
 
     # Call main task - it should call helper task during execution
     result = await agent_instance.main_task()
@@ -67,7 +66,7 @@ async def test_nested_generation_simple():
     assert result == "done"
 
     # Verify both methods generated code
-    assert fake_llm.call_count == 2
+    assert len(scripted_llm.requests) == 2
 
     # Verify execution order (helper runs during main's execution)
     assert agent_instance.results == ["helper", "main"]
@@ -105,22 +104,16 @@ async def test_nested_generation_chain():
             """Level 3 - does actual work."""
             ...
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            # level_1 generation - REPL-style
-            _resp(
-                "self.call_order.append(1)\nresult = await self.level_2()\nreturn f'L1-{result}'"
-            ),
-            # level_2 generation - REPL-style
-            _resp(
-                "self.call_order.append(2)\nresult = await self.level_3()\nreturn f'L2-{result}'"
-            ),
-            # level_3 generation - REPL-style
-            _resp("self.call_order.append(3)\nreturn 'L3'"),
-        ]
+    scripted_llm = fake_llm(
+        # level_1 generation - REPL-style
+        _resp("self.call_order.append(1)\nresult = await self.level_2()\nreturn f'L1-{result}'"),
+        # level_2 generation - REPL-style
+        _resp("self.call_order.append(2)\nresult = await self.level_3()\nreturn f'L2-{result}'"),
+        # level_3 generation - REPL-style
+        _resp("self.call_order.append(3)\nreturn 'L3'"),
     )
 
-    agent_instance = ChainAgent(llm=fake_llm)
+    agent_instance = ChainAgent(llm=scripted_llm)
 
     result = await agent_instance.level_1()
 
@@ -128,7 +121,7 @@ async def test_nested_generation_chain():
     assert result == "L1-L2-L3"
 
     # Verify all three generated
-    assert fake_llm.call_count == 3
+    assert len(scripted_llm.requests) == 3
 
     # Verify execution order (deepest first)
     assert agent_instance.call_order == [1, 2, 3]
@@ -170,18 +163,16 @@ async def test_nested_generation_parallel_calls():
             """Task B."""
             ...
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            # coordinator generation - REPL-style
-            _resp("results = await asyncio.gather(self.task_a(), self.task_b())\nreturn results"),
-            # task_a generation - REPL-style
-            _resp("await asyncio.sleep(0.01)\nself.task_results.append('A')\nreturn 'result_a'"),
-            # task_b generation - REPL-style
-            _resp("await asyncio.sleep(0.01)\nself.task_results.append('B')\nreturn 'result_b'"),
-        ]
+    scripted_llm = fake_llm(
+        # coordinator generation - REPL-style
+        _resp("results = await asyncio.gather(self.task_a(), self.task_b())\nreturn results"),
+        # task_a generation - REPL-style
+        _resp("await asyncio.sleep(0.01)\nself.task_results.append('A')\nreturn 'result_a'"),
+        # task_b generation - REPL-style
+        _resp("await asyncio.sleep(0.01)\nself.task_results.append('B')\nreturn 'result_b'"),
     )
 
-    agent_instance = ParallelAgent(llm=fake_llm)
+    agent_instance = ParallelAgent(llm=scripted_llm)
 
     results = await agent_instance.coordinator()
 
@@ -189,7 +180,7 @@ async def test_nested_generation_parallel_calls():
     assert results == ["result_a", "result_b"]
 
     # Verify all three generated
-    assert fake_llm.call_count == 3
+    assert len(scripted_llm.requests) == 3
 
     # Verify both tasks executed
     assert len(agent_instance.task_results) == 2
@@ -218,22 +209,20 @@ async def test_no_deadlock_on_nested_generation():
             """Inner method using DIRECT strategy."""
             ...
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            # outer generation - REPL-style
-            _resp("result = await self.inner()\nreturn f'outer-{result}'"),
-            # inner generation - REPL-style
-            _resp("return 'inner'"),
-        ]
+    scripted_llm = fake_llm(
+        # outer generation - REPL-style
+        _resp("result = await self.inner()\nreturn f'outer-{result}'"),
+        # inner generation - REPL-style
+        _resp("return 'inner'"),
     )
 
-    agent_instance = DeadlockTestAgent(llm=fake_llm)
+    agent_instance = DeadlockTestAgent(llm=scripted_llm)
 
     # This should complete without deadlock (with timeout as safety)
     result = await asyncio.wait_for(agent_instance.outer(), timeout=5.0)
 
     assert result == "outer-inner"
-    assert fake_llm.call_count == 2
+    assert len(scripted_llm.requests) == 2
 
     print("✓ No deadlock on nested generation (different strategies)")
 

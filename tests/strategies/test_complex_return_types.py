@@ -23,9 +23,9 @@ from pydantic import BaseModel, ConfigDict
 from nooa import Agent
 from nooa.decorators import strategy
 from nooa.errors import GenerationError
+from nooa.llm.testing import fake_llm
 from nooa.strategies import PredictStrategy
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm import FakeLLMClient
 from nooa.unifiedllm.unifiedllm import _resolve_schema_refs, _schema_strict_compatible
 
 np = pytest.importorskip("numpy")
@@ -92,8 +92,8 @@ class TestPredictNonSerializable:
     async def test_model_with_dataframe_field_raises(self):
         # A Pydantic model with a non-serializable field passes _create_response_model
         # (returned as-is) but the runtime schema probe in _execute_inner must reject it
-        # with the clear error — before any LLM call (FakeLLMClient has no scripts).
-        class DFAgent(Agent, llm=FakeLLMClient()):
+        # with the clear error — before any LLM call (fake_llm has no scripts).
+        class DFAgent(Agent, llm=fake_llm()):
             @strategy(PredictStrategy())
             async def build(self) -> Report:
                 """Return a report."""

@@ -26,7 +26,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 from nooa.events import ExecutionResult
-from nooa.llm_types import LLMResponse
+from nooa.llm_types import CacheBoundary, LLMResponse
 from nooa.nemo_relay_middleware import (
     install_nemo_relay,
     nemo_relay_agent_call_middleware,
@@ -40,7 +40,6 @@ from nooa.runtime.middleware import (
     ExecutePythonContext,
     LLMCallContext,
 )
-from nooa.unifiedllm import CacheBoundary
 
 # ---------------------------------------------------------------------------
 # Fixtures

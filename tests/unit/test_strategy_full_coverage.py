@@ -20,19 +20,21 @@ from nooa.config import CodeActConfig
 from nooa.config.strategy_config import PredictConfig
 from nooa.errors import GenerationError
 from nooa.events import ExecutionResult
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import (
     CodeActStrategy,
     _ReturnResultSignal,
 )
 from nooa.strategies.predict import PredictStrategy
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 def _resp(content: str, tool_calls: list | None = None) -> LLMResponse:
@@ -168,10 +170,8 @@ class TestCodeActGenerationIdNone:
                 """Do a task."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_resp("", tool_calls=[_return_result(result=42)])]
-        )
-        agent = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_resp("", tool_calls=[_return_result(result=42)]))
+        agent = TestAgent(llm=scripted_llm)
 
         # Patch get_generation_id on the actual runtime implementation
         with patch.object(ActorRuntime, "get_generation_id", return_value=None):
@@ -204,15 +204,13 @@ class TestCodeActTranslatedToolCallResults:
 
         # LLM tries to call get_value directly (unknown tool name),
         # gets translated to execute_python.
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Unknown tool "get_value" — will be translated to execute_python
-                _resp("", tool_calls=[_unknown_tool("get_value", call_id="tc_1")]),
-                # After translated call returns without TASK_COMPLETE, return result
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            # Unknown tool "get_value" — will be translated to execute_python
+            _resp("", tool_calls=[_unknown_tool("get_value", call_id="tc_1")]),
+            # After translated call returns without TASK_COMPLETE, return result
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.do_task()
         assert result == 42
 
@@ -231,13 +229,11 @@ class TestCodeActTranslatedToolCallResults:
                 """Do a task."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Unknown tool "get_value" — will be translated
-                _resp("", tool_calls=[_unknown_tool("get_value", call_id="tc_1")]),
-            ]
+        scripted_llm = fake_llm(
+            # Unknown tool "get_value" — will be translated
+            _resp("", tool_calls=[_unknown_tool("get_value", call_id="tc_1")]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
 
         # Mock _handle_execute_python to return TASK_COMPLETE
 
@@ -277,16 +273,14 @@ class TestCodeActTranslatedToolCallResults:
 
         # LLM calls the broken method (gets translated to execute_python),
         # execution returns error → line 918-919 → then LLM provides correct result
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "",
-                    tool_calls=[_unknown_tool("broken_method", call_id="tc_1")],
-                ),
-                _resp("", tool_calls=[_return_result(result=99)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "",
+                tool_calls=[_unknown_tool("broken_method", call_id="tc_1")],
+            ),
+            _resp("", tool_calls=[_return_result(result=99)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.do_task()
         assert result == 99
 
@@ -311,12 +305,10 @@ class TestCodeActInlineReturnResultWithError:
                 """Do a task."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("return_result(result=42)")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_tool_call("return_result(result=42)")]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
 
         # Create a mock ExecutionResult that has BOTH signal and error
         mock_result = ExecutionResult(
@@ -348,12 +340,10 @@ class TestCodeActInlineReturnResultWithError:
                 """Do a task."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("return_result(result=42)")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_tool_call("return_result(result=42)")]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
 
         # No stderr, but has error
         mock_result = ExecutionResult(
@@ -391,15 +381,13 @@ class TestCodeActAutoCompletionException:
                 """Do a task."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Code with explicit return — triggers auto-completion validation
-                _resp("", tool_calls=[_tool_call("return 'not_an_int'", call_id="call_1")]),
-                # After validation fails, LLM returns correct result
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            # Code with explicit return — triggers auto-completion validation
+            _resp("", tool_calls=[_tool_call("return 'not_an_int'", call_id="call_1")]),
+            # After validation fails, LLM returns correct result
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
 
         # Patch _try_validate_return_value to raise an unexpected exception
         with patch.object(
@@ -436,21 +424,19 @@ class TestCodeActPydanticValidationErrorFormat:
                 """Do a task returning Result."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Code execution that produces PydanticValidationError
-                _resp(
-                    "",
-                    tool_calls=[_tool_call("x = 1", call_id="call_1")],
-                ),
-                # Follow up with correct result
-                _resp(
-                    "",
-                    tool_calls=[_return_result(result={"score": 85, "label": "good"})],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            # Code execution that produces PydanticValidationError
+            _resp(
+                "",
+                tool_calls=[_tool_call("x = 1", call_id="call_1")],
+            ),
+            # Follow up with correct result
+            _resp(
+                "",
+                tool_calls=[_return_result(result={"score": 85, "label": "good"})],
+            ),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
 
         # Create a PydanticValidationError
         try:
@@ -497,15 +483,13 @@ class TestCodeActPydanticValidationErrorFormat:
                 """Do a task returning Result."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # First: inline return_result with invalid data
-                _resp("", tool_calls=[_tool_call("return_result(result={'score': 'bad'})")]),
-                # Second: correct result via return_result tool
-                _resp("", tool_calls=[_return_result(result={"score": 42})]),
-            ]
+        scripted_llm = fake_llm(
+            # First: inline return_result with invalid data
+            _resp("", tool_calls=[_tool_call("return_result(result={'score': 'bad'})")]),
+            # Second: correct result via return_result tool
+            _resp("", tool_calls=[_return_result(result={"score": 42})]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
 
         # Create a mock result with signal but invalid data (will fail validation)
         mock_result = ExecutionResult(
@@ -550,13 +534,11 @@ class TestCodeActPredictStrategyImportError:
                 """Do a task."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("x = 2 + 2\nprint(x)")]),
-                _resp("", tool_calls=[_return_result(result=4)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_tool_call("x = 2 + 2\nprint(x)")]),
+            _resp("", tool_calls=[_return_result(result=4)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
 
         # Patch the import to raise ImportError
         original_import = (
@@ -646,8 +628,8 @@ class TestPredictMalformedResponseFallback:
             resp = _llm_resp(json.dumps({"value": 42}))
             return resp, "evt_2"
 
-        fake_llm = FakeLLMClient(scripted_responses=[])
-        agent = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm()
+        agent = TestAgent(llm=scripted_llm)
 
         extract_count = [0]
 
@@ -689,8 +671,8 @@ class TestPredictMalformedResponseFallback:
             resp = _llm_resp(json.dumps({"value": 42}))
             return resp, "evt_2"
 
-        fake_llm = FakeLLMClient(scripted_responses=[])
-        agent = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm()
+        agent = TestAgent(llm=scripted_llm)
 
         extract_count = [0]
 
@@ -744,8 +726,8 @@ class TestPredictMalformedResponseFallback:
             resp = _llm_resp(json.dumps({"value": 42}))
             return resp, "evt_2"
 
-        fake_llm = FakeLLMClient(scripted_responses=[])
-        agent = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm()
+        agent = TestAgent(llm=scripted_llm)
 
         extract_count = [0]
 
@@ -803,8 +785,8 @@ class TestPredictLlmResponseNonePath:
             resp = _llm_resp(json.dumps({"value": 42}))
             return resp, "evt_2"
 
-        fake_llm = FakeLLMClient(scripted_responses=[])
-        agent = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm()
+        agent = TestAgent(llm=scripted_llm)
 
         with patch.object(PredictStrategy, "_call_llm_raw", mock_call_llm_raw):
             result = await agent.compute()
@@ -825,8 +807,8 @@ class TestPredictShouldNeverReachHere:
                 """Compute something."""
                 ...
 
-        fake_llm = FakeLLMClient(scripted_responses=[])
-        agent = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm()
+        agent = TestAgent(llm=scripted_llm)
         with pytest.raises(GenerationError, match="failed after 0 attempts"):
             await agent.compute()
 
@@ -921,8 +903,8 @@ class TestPurePythonGenerationIdNone:
                 """Do a task."""
                 ...
 
-        fake_llm = FakeLLMClient(scripted_responses=[_resp("return 42")])
-        agent = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_resp("return 42"))
+        agent = TestAgent(llm=scripted_llm)
 
         with patch.object(ActorRuntime, "get_generation_id", return_value=None):
             with pytest.raises(RuntimeError, match="get_generation_id.*returned None"):
@@ -948,8 +930,8 @@ class TestPurePythonStrategyImportError:
                 """Do a task."""
                 ...
 
-        fake_llm = FakeLLMClient(scripted_responses=[_resp("return 42")])
-        agent = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_resp("return 42"))
+        agent = TestAgent(llm=scripted_llm)
 
         original_import = __import__
 

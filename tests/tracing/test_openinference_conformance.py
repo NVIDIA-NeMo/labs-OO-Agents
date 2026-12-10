@@ -38,8 +38,9 @@ from openinference.semconv.trace import (
 from otlp_test_helpers import read_all_otlp_jsonl_spans
 
 from nooa import Agent
+from nooa.llm import ToolCall
+from nooa.llm_types import LLMResponse
 from nooa.runtime.hooks import set_hooks
-from nooa.unifiedllm import LLMResponse, ToolCall
 
 # Set of all valid OpenInference span-kind string values (tracks upstream).
 VALID_SPAN_KINDS = {v.value for v in OpenInferenceSpanKindValues}

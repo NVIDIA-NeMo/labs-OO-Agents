@@ -7,8 +7,10 @@ from typing import Annotated
 
 from nooa import Agent, spec, strategy
 from nooa.config import CodeActConfig
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies import CodeActV2
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 
 class SetupAgent(Agent):
@@ -42,16 +44,13 @@ async def test_runtime_builder_preserves_setup_identity_parent_docs_and_caller_l
         "return_result({'value': caller_after, 'parent_id': call.parent_id, "
         "'docstring': call.docstring, 'id': call.id})"
     )
-    llm = FakeLLMClient(
-        [
-            LLMResponse(
-                tool_calls=[
-                    ToolCall(id="finish", name="python_cell", arguments=json.dumps({"code": code}))
-                ],
-                finish_reason="tool_calls",
-            )
-        ],
-        strict_exhaustion=True,
+    llm = fake_llm(
+        LLMResponse(
+            tool_calls=[
+                ToolCall(id="finish", name="python_cell", arguments=json.dumps({"code": code}))
+            ],
+            finish_reason="tool_calls",
+        ),
     )
     agent = SetupAgent(llm=llm)
     stack = {"caller_before": 10}
@@ -82,16 +81,13 @@ async def test_top_level_call_uses_wrapper_call_id_and_expanded_docstring():
         "'method_name': call.method_name, 'parent_id': call.parent_id, "
         "'runtime_id': self.runtime._agent_call_id})"
     )
-    llm = FakeLLMClient(
-        [
-            LLMResponse(
-                tool_calls=[
-                    ToolCall(id="finish", name="python_cell", arguments=json.dumps({"code": code}))
-                ],
-                finish_reason="tool_calls",
-            )
-        ],
-        strict_exhaustion=True,
+    llm = fake_llm(
+        LLMResponse(
+            tool_calls=[
+                ToolCall(id="finish", name="python_cell", arguments=json.dumps({"code": code}))
+            ],
+            finish_reason="tool_calls",
+        ),
     )
     agent = TopLevelAgent(llm=llm)
     try:

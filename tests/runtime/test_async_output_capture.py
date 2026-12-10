@@ -18,10 +18,10 @@ import textwrap
 import pytest
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 # Module-level test LLM (no scripted responses needed - we call execute_code directly)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class OutputTestAgent(Agent):
@@ -96,13 +96,13 @@ sys.stderr.flush()
             import warnings
 
             from nooa import Agent
-            from nooa.unifiedllm import FakeLLMClient
+            from nooa.llm.testing import fake_llm
 
             class OutputTestAgent(Agent):
                 pass
 
             async def main():
-                agent = OutputTestAgent(llm=FakeLLMClient())
+                agent = OutputTestAgent(llm=fake_llm())
                 warnings.simplefilter("always")
                 handler = warnings.showwarning
                 result = await agent.runtime.execute_code(

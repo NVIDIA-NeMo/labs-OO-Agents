@@ -18,9 +18,10 @@ from pydantic import BaseModel
 from nooa import Agent
 from nooa.config.strategy_config import PredictConfig
 from nooa.decorators import strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies import PredictStrategy
 from nooa.strategies.predict import PredictStrategy as _PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 @dataclass
@@ -33,7 +34,7 @@ class Topic(BaseModel):
     weight: float
 
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 def _llm_resp(content: str) -> LLMResponse:
@@ -79,10 +80,8 @@ class TestPredictListReturnEndToEnd:
                 """Group {items} into broad clusters."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_llm_resp(json.dumps({"value": [{"theme": "a"}, {"theme": "b"}]}))]
-        )
-        agent = ClusterAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_llm_resp(json.dumps({"value": [{"theme": "a"}, {"theme": "b"}]})))
+        agent = ClusterAgent(llm=scripted_llm)
         result = await agent.propose_clusters(["x", "y"])
         assert result == [Cluster(theme="a"), Cluster(theme="b")]
 
@@ -101,10 +100,8 @@ class TestPredictListReturnEndToEnd:
                 """Group {items} into broad clusters."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_llm_resp(json.dumps([{"theme": "a"}, {"theme": "b"}]))]
-        )
-        agent = ClusterAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_llm_resp(json.dumps([{"theme": "a"}, {"theme": "b"}])))
+        agent = ClusterAgent(llm=scripted_llm)
         result = await agent.propose_clusters(["x", "y"])
         assert result == [Cluster(theme="a"), Cluster(theme="b")]
 
@@ -116,15 +113,13 @@ class TestPredictListReturnEndToEnd:
                 """Extract weighted topics from {text}."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _llm_resp(
-                    json.dumps(
-                        {"value": [{"name": "ai", "weight": 0.9}, {"name": "ml", "weight": 0.5}]}
-                    )
+        scripted_llm = fake_llm(
+            _llm_resp(
+                json.dumps(
+                    {"value": [{"name": "ai", "weight": 0.9}, {"name": "ml", "weight": 0.5}]}
                 )
-            ]
+            ),
         )
-        agent = TopicAgent(llm=fake_llm)
+        agent = TopicAgent(llm=scripted_llm)
         result = await agent.topics("...")
         assert result == [Topic(name="ai", weight=0.9), Topic(name="ml", weight=0.5)]

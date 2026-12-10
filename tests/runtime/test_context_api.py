@@ -6,10 +6,10 @@ import pytest
 
 from nooa import Agent
 from nooa.context_blocks import Context, DynamicContext
+from nooa.llm.testing import fake_llm
 from nooa.runtime.context import ContextApi
-from nooa.unifiedllm import FakeLLMClient
 
-_llm = FakeLLMClient()
+_llm = fake_llm()
 
 
 class _TestAgent(Agent, llm=_llm):

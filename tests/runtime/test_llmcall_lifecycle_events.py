@@ -14,9 +14,9 @@ from nooa import Agent, strategy
 from nooa.context_blocks.models import Role
 from nooa.errors import GenerationError
 from nooa.events import LLMCallEnd, LLMCallStart
+from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm
 from nooa.runtime.event_manager import EventManager
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 
 def test_llmcall_events_are_runtime_events_never_recorded():
@@ -66,7 +66,7 @@ async def test_generate_emits_start_then_end_around_acall():
 result = x
 return result
 """
-    llm = FakeLLMClient.with_code_responses([code])
+    llm = fake_llm(code)
 
     class A(Agent, llm=llm):
         @strategy(PurePythonStrategy())
@@ -102,11 +102,11 @@ async def test_generate_emits_end_with_success_false_when_acall_raises():
     class Boom(RuntimeError):
         pass
 
-    class _RaisingLLM(FakeLLMClient):
+    class _RaisingLLM(FakeLLM):
         async def acall(self, *a, **k):  # type: ignore[override]
             raise Boom("kaboom")
 
-    class A(Agent, llm=_RaisingLLM()):
+    class A(Agent, llm=_RaisingLLM(FakeAdapter())):
         @strategy(PurePythonStrategy())
         async def echo(self, x: int) -> int:
             """Return {x} unchanged."""

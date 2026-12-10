@@ -26,8 +26,11 @@ from pydantic import BaseModel
 
 from nooa import strategy
 from nooa.context_blocks import ScopedContext
+from nooa.llm import ToolCall
+from nooa.llm.testing import FakeLLM, fake_llm
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.strategies import CodeActStrategy, DecideStrategy, PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # ---------------------------------------------------------------------------
 # Module-level symbols — accessible to generated code via exec_globals
@@ -59,24 +62,16 @@ async def _inner_classify(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-class RecordingFakeLLM(FakeLLMClient):
-    """FakeLLMClient that records every call, not just the last."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.all_calls: list[dict[str, Any]] = []
-
-    async def acall(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-        output_model: Any = None,
-        **kwargs: Any,
-    ) -> LLMResponse:
-        self.all_calls.append(
-            {"messages": list(messages), "tools": tools, "output_model": output_model}
-        )
-        return await super().acall(messages, tools, output_model, **kwargs)
+def _all_calls(llm: FakeLLM) -> list[dict[str, Any]]:
+    """Every request the fake was sent, as messages, tools and output model."""
+    return [
+        {
+            "messages": request_messages(request.turns),
+            "tools": list(request.tools) or None,
+            "output_model": request.output_type,
+        }
+        for request in llm.requests
+    ]
 
 
 def _resp(content: str = "", tool_calls: list | None = None) -> LLMResponse:
@@ -117,7 +112,7 @@ class TestStandaloneMetadata:
     """Wrapper attributes set by create_standalone_wrapper()."""
 
     def test_standalone_flag(self) -> None:
-        @strategy(PredictStrategy(), llm=FakeLLMClient())
+        @strategy(PredictStrategy(), llm=fake_llm())
         async def fn(x: str) -> str:
             """Process {x}."""
             ...
@@ -125,7 +120,7 @@ class TestStandaloneMetadata:
         assert fn._standalone is True  # type: ignore[attr-defined]
 
     def test_needs_generation(self) -> None:
-        @strategy(PredictStrategy(), llm=FakeLLMClient())
+        @strategy(PredictStrategy(), llm=fake_llm())
         async def fn(x: str) -> str:
             """Process {x}."""
             ...
@@ -135,7 +130,7 @@ class TestStandaloneMetadata:
     def test_plan_strategy_stored(self) -> None:
         strat = PredictStrategy()
 
-        @strategy(strat, llm=FakeLLMClient())
+        @strategy(strat, llm=fake_llm())
         async def fn(x: str) -> str:
             """Process {x}."""
             ...
@@ -143,7 +138,7 @@ class TestStandaloneMetadata:
         assert fn._plan_strategy is strat  # type: ignore[attr-defined]
 
     def test_plan_llm_stored(self) -> None:
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         @strategy(PredictStrategy(), llm=llm)
         async def fn(x: str) -> str:
@@ -153,7 +148,7 @@ class TestStandaloneMetadata:
         assert fn._plan_llm is llm  # type: ignore[attr-defined]
 
     def test_wraps_preserves_name(self) -> None:
-        @strategy(PredictStrategy(), llm=FakeLLMClient())
+        @strategy(PredictStrategy(), llm=fake_llm())
         async def my_standalone_function(x: str) -> str:
             """Process {x}."""
             ...
@@ -161,7 +156,7 @@ class TestStandaloneMetadata:
         assert my_standalone_function.__name__ == "my_standalone_function"
 
     def test_wraps_preserves_doc(self) -> None:
-        @strategy(PredictStrategy(), llm=FakeLLMClient())
+        @strategy(PredictStrategy(), llm=fake_llm())
         async def fn(x: str) -> str:
             """My custom docstring for {x}."""
             ...
@@ -171,7 +166,7 @@ class TestStandaloneMetadata:
     def test_default_strategy_is_codeact(self) -> None:
         """No explicit strategy → CodeActStrategy (framework default)."""
 
-        @strategy(llm=FakeLLMClient())
+        @strategy(llm=fake_llm())
         async def fn(x: str) -> str:
             """Process {x}."""
             ...
@@ -190,7 +185,7 @@ class TestStandaloneErrors:
         [
             strategy(),
             strategy(PredictStrategy()),
-            strategy(llm=FakeLLMClient()),
+            strategy(llm=fake_llm()),
             strategy(DecideStrategy(), decision_model="test-decisions"),
         ],
         ids=["default-strategy", "explicit-strategy", "explicit-llm", "decision-model"],
@@ -218,7 +213,7 @@ class TestStandaloneErrors:
     @pytest.mark.asyncio
     async def test_exec_with_registered_source_still_generates(self, monkeypatch) -> None:
         """A source-backed dynamic standalone function still reaches its configured LLM."""
-        fake = FakeLLMClient(scripted_responses=[_resp('{"value": "dynamic"}')])
+        fake = fake_llm(_resp('{"value": "dynamic"}'))
         code = '''\
 @strategy(PredictStrategy(), llm=fake)
 async def classify(text: str) -> str:
@@ -238,12 +233,12 @@ async def classify(text: str) -> str:
         exec(compile(code, filename, "exec"), namespace)
 
         assert await namespace["classify"]("input") == "dynamic"
-        assert fake.call_count == 1
+        assert len(fake.requests) == 1
 
     def test_non_async_raises_typeerror(self) -> None:
         with pytest.raises(TypeError, match="must be async"):
 
-            @strategy(PredictStrategy(), llm=FakeLLMClient())
+            @strategy(PredictStrategy(), llm=fake_llm())
             def sync_fn(x: str) -> str:  # type: ignore[arg-type]
                 """Sync {x}."""
                 ...
@@ -262,7 +257,7 @@ async def classify(text: str) -> str:
         with pytest.raises(ValueError, match="Cannot stack multiple @strategy"):
 
             @strategy(PredictStrategy())
-            @strategy(PredictStrategy(), llm=FakeLLMClient())
+            @strategy(PredictStrategy(), llm=fake_llm())
             async def fn(x: str) -> str:
                 """Double-decorated {x}."""
                 ...
@@ -286,9 +281,9 @@ async def classify(text: str) -> str:
 class TestStandalonePredictStrategy:
     @pytest.mark.asyncio
     async def test_str_return(self) -> None:
-        fake_llm = FakeLLMClient(scripted_responses=[_resp('{"value": "positive"}')])
+        scripted_llm = fake_llm(_resp('{"value": "positive"}'))
 
-        @strategy(PredictStrategy(), llm=fake_llm)
+        @strategy(PredictStrategy(), llm=scripted_llm)
         async def classify(text: str) -> str:
             """Classify the sentiment of {text}."""
             ...
@@ -297,11 +292,9 @@ class TestStandalonePredictStrategy:
 
     @pytest.mark.asyncio
     async def test_pydantic_return(self) -> None:
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_resp('{"name": "billing", "confidence": 0.95}')]
-        )
+        scripted_llm = fake_llm(_resp('{"name": "billing", "confidence": 0.95}'))
 
-        @strategy(PredictStrategy(), llm=fake_llm)
+        @strategy(PredictStrategy(), llm=scripted_llm)
         async def categorize(text: str) -> Category:
             """Categorize the support ticket: {text}."""
             ...
@@ -313,9 +306,9 @@ class TestStandalonePredictStrategy:
 
     @pytest.mark.asyncio
     async def test_int_return(self) -> None:
-        fake_llm = FakeLLMClient(scripted_responses=[_resp('{"value": 7}')])
+        scripted_llm = fake_llm(_resp('{"value": 7}'))
 
-        @strategy(PredictStrategy(), llm=fake_llm)
+        @strategy(PredictStrategy(), llm=scripted_llm)
         async def count_words(text: str) -> int:
             """Count the words in {text}."""
             ...
@@ -324,14 +317,12 @@ class TestStandalonePredictStrategy:
 
     @pytest.mark.asyncio
     async def test_sequential_calls_use_independent_responses(self) -> None:
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp('{"value": "alpha"}'),
-                _resp('{"value": "beta"}'),
-            ]
+        scripted_llm = fake_llm(
+            _resp('{"value": "alpha"}'),
+            _resp('{"value": "beta"}'),
         )
 
-        @strategy(PredictStrategy(), llm=fake_llm)
+        @strategy(PredictStrategy(), llm=scripted_llm)
         async def label(x: str) -> str:
             """Label {x}."""
             ...
@@ -340,7 +331,7 @@ class TestStandalonePredictStrategy:
         r2 = await label("second")
         assert r1 == "alpha"
         assert r2 == "beta"
-        assert fake_llm.call_count == 2
+        assert len(scripted_llm.requests) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -351,11 +342,9 @@ class TestStandalonePredictStrategy:
 class TestStandaloneCodeActStrategy:
     @pytest.mark.asyncio
     async def test_single_shot_return(self) -> None:
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_resp(tool_calls=[_exec('return_result(result="done")')])]
-        )
+        scripted_llm = fake_llm(_resp(tool_calls=[_exec('return_result(result="done")')]))
 
-        @strategy(CodeActStrategy(), llm=fake_llm)
+        @strategy(CodeActStrategy(), llm=scripted_llm)
         async def process(data: str) -> str:
             """Process {data}."""
             ...
@@ -365,14 +354,12 @@ class TestStandaloneCodeActStrategy:
     @pytest.mark.asyncio
     async def test_multi_iteration(self) -> None:
         """execute_python → observe output → return_result."""
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(tool_calls=[_exec("x = 3 + 4\nprint(x)")]),
-                _resp(tool_calls=[_ret(7)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp(tool_calls=[_exec("x = 3 + 4\nprint(x)")]),
+            _resp(tool_calls=[_ret(7)]),
         )
 
-        @strategy(CodeActStrategy(), llm=fake_llm)
+        @strategy(CodeActStrategy(), llm=scripted_llm)
         async def compute(expr: str) -> int:
             """Compute {expr} and return the result."""
             ...
@@ -382,32 +369,30 @@ class TestStandaloneCodeActStrategy:
     @pytest.mark.asyncio
     async def test_generated_helper_without_ellipsis_reports_error_and_recovers(self) -> None:
         """CodeAct sees the definition error and can correct it on the next turn."""
-        fake_llm = RecordingFakeLLM(
-            scripted_responses=[
-                _resp(
-                    tool_calls=[
-                        _exec(
-                            "@strategy(PredictStrategy())\n"
-                            "async def classify_one(text: str) -> str:\n"
-                            '    """Classify the supplied text."""'
-                        )
-                    ]
-                ),
-                _resp(tool_calls=[_ret("recovered")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                tool_calls=[
+                    _exec(
+                        "@strategy(PredictStrategy())\n"
+                        "async def classify_one(text: str) -> str:\n"
+                        '    """Classify the supplied text."""'
+                    )
+                ]
+            ),
+            _resp(tool_calls=[_ret("recovered")]),
         )
 
-        @strategy(CodeActStrategy(), llm=fake_llm)
+        @strategy(CodeActStrategy(), llm=scripted_llm)
         async def run_batch(texts: list[str]) -> str:
             """Classify the supplied texts."""
             ...
 
         assert await run_batch(["great", "bad"]) == "recovered"
-        assert fake_llm.call_count == 2
+        assert len(scripted_llm.requests) == 2
 
         recovery_context = "\n".join(
             str(message.get("content", "")) if isinstance(message, dict) else str(message)
-            for message in fake_llm.all_calls[1]["messages"]
+            for message in _all_calls(scripted_llm)[1]["messages"]
         )
         assert "@strategy(...) on standalone function 'classify_one'" in recovery_context
         assert "add '...' as the function body or remove the decorator" in recovery_context
@@ -415,11 +400,9 @@ class TestStandaloneCodeActStrategy:
     @pytest.mark.asyncio
     async def test_default_strategy_executes(self) -> None:
         """@strategy() with no strategy arg uses CodeActStrategy."""
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_resp(tool_calls=[_exec('return_result(result="default_ok")')])]
-        )
+        scripted_llm = fake_llm(_resp(tool_calls=[_exec('return_result(result="default_ok")')]))
 
-        @strategy(llm=fake_llm)
+        @strategy(llm=scripted_llm)
         async def process(data: str) -> str:
             """Process {data}."""
             ...
@@ -429,11 +412,9 @@ class TestStandaloneCodeActStrategy:
     @pytest.mark.asyncio
     async def test_calls_module_level_function(self) -> None:
         """Generated code can call module-level functions via exec_globals."""
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_resp(tool_calls=[_exec("return_result(result=double(5))")])]
-        )
+        scripted_llm = fake_llm(_resp(tool_calls=[_exec("return_result(result=double(5))")]))
 
-        @strategy(CodeActStrategy(), llm=fake_llm)
+        @strategy(CodeActStrategy(), llm=scripted_llm)
         async def compute(n: int) -> int:
             """Double {n} using the helper."""
             ...
@@ -444,11 +425,9 @@ class TestStandaloneCodeActStrategy:
     @pytest.mark.asyncio
     async def test_accesses_module_constant(self) -> None:
         """Generated code can read module-level constants via exec_globals."""
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_resp(tool_calls=[_exec("return_result(result=MODULE_CONSTANT)")])]
-        )
+        scripted_llm = fake_llm(_resp(tool_calls=[_exec("return_result(result=MODULE_CONSTANT)")]))
 
-        @strategy(CodeActStrategy(), llm=fake_llm)
+        @strategy(CodeActStrategy(), llm=scripted_llm)
         async def get_const() -> str:
             """Return the module-level constant."""
             ...
@@ -458,15 +437,11 @@ class TestStandaloneCodeActStrategy:
     @pytest.mark.asyncio
     async def test_pydantic_model_as_return_type(self) -> None:
         """Module-level Pydantic model resolves correctly as CodeAct return type."""
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    tool_calls=[_exec('return_result(result={"name": "tech", "confidence": 0.9})')]
-                )
-            ]
+        scripted_llm = fake_llm(
+            _resp(tool_calls=[_exec('return_result(result={"name": "tech", "confidence": 0.9})')]),
         )
 
-        @strategy(CodeActStrategy(), llm=fake_llm)
+        @strategy(CodeActStrategy(), llm=scripted_llm)
         async def categorize(text: str) -> Category:
             """Categorize {text}."""
             ...
@@ -483,30 +458,28 @@ class TestStandaloneCodeActStrategy:
         from within CodeAct's execute_python, _parent_agent_var is the outer
         standalone's agent stub, so _inner_classify inherits its LLM via cascade.
         """
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # CodeAct turn: call _inner_classify, then return its result
-                _resp(
-                    tool_calls=[
-                        _exec(
-                            'result = await _inner_classify("great service")\n'
-                            "return_result(result=result)"
-                        )
-                    ]
-                ),
-                # PredictStrategy response for _inner_classify
-                _resp('{"value": "positive"}'),
-            ]
+        scripted_llm = fake_llm(
+            # CodeAct turn: call _inner_classify, then return its result
+            _resp(
+                tool_calls=[
+                    _exec(
+                        'result = await _inner_classify("great service")\n'
+                        "return_result(result=result)"
+                    )
+                ]
+            ),
+            # PredictStrategy response for _inner_classify
+            _resp('{"value": "positive"}'),
         )
 
-        @strategy(CodeActStrategy(), llm=fake_llm)
+        @strategy(CodeActStrategy(), llm=scripted_llm)
         async def classify_outer(text: str) -> str:
             """Classify {text} by delegating to _inner_classify."""
             ...
 
         result = await classify_outer("great service")
         assert result == "positive"
-        assert fake_llm.call_count == 2
+        assert len(scripted_llm.requests) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -517,7 +490,7 @@ class TestStandaloneCodeActStrategy:
 class TestStandaloneLLMCascade:
     @pytest.mark.asyncio
     async def test_explicit_llm_used(self) -> None:
-        explicit_llm = FakeLLMClient(scripted_responses=[_resp('{"value": "explicit"}')])
+        explicit_llm = fake_llm(_resp('{"value": "explicit"}'))
 
         @strategy(PredictStrategy(), llm=explicit_llm)
         async def fn(x: str) -> str:
@@ -525,14 +498,14 @@ class TestStandaloneLLMCascade:
             ...
 
         assert await fn("test") == "explicit"
-        assert explicit_llm.call_count == 1
+        assert len(explicit_llm.requests) == 1
 
     @pytest.mark.asyncio
     async def test_parent_agent_llm_inherited(self) -> None:
         """When llm= is absent, LLM is inherited from _parent_agent_var."""
         from nooa.runtime.context_vars import _parent_agent_var
 
-        parent_llm = FakeLLMClient(scripted_responses=[_resp('{"value": "from_parent"}')])
+        parent_llm = fake_llm(_resp('{"value": "from_parent"}'))
 
         class _FakeAgent:
             _llm = parent_llm
@@ -549,15 +522,15 @@ class TestStandaloneLLMCascade:
             _parent_agent_var.reset(token)
 
         assert result == "from_parent"
-        assert parent_llm.call_count == 1
+        assert len(parent_llm.requests) == 1
 
     @pytest.mark.asyncio
     async def test_explicit_llm_overrides_parent(self) -> None:
         """Explicit llm= takes priority over the parent-agent cascade."""
         from nooa.runtime.context_vars import _parent_agent_var
 
-        explicit_llm = FakeLLMClient(scripted_responses=[_resp('{"value": "explicit"}')])
-        parent_llm = FakeLLMClient(scripted_responses=[_resp('{"value": "parent"}')])
+        explicit_llm = fake_llm(_resp('{"value": "explicit"}'))
+        parent_llm = fake_llm(_resp('{"value": "parent"}'))
 
         class _FakeAgent:
             _llm = parent_llm
@@ -574,8 +547,8 @@ class TestStandaloneLLMCascade:
             _parent_agent_var.reset(token)
 
         assert result == "explicit"
-        assert explicit_llm.call_count == 1
-        assert parent_llm.call_count == 0
+        assert len(explicit_llm.requests) == 1
+        assert len(parent_llm.requests) == 0
 
     @pytest.mark.asyncio
     async def test_no_llm_no_parent_raises(self) -> None:
@@ -600,11 +573,9 @@ class TestStandaloneHistoryIsolation:
         CALL1 = "HISTORY_ISO_FIRST_xq7z"
         CALL2 = "HISTORY_ISO_SECOND_m3w9"
 
-        recording_llm = RecordingFakeLLM(
-            scripted_responses=[
-                _resp('{"value": "r1"}'),
-                _resp('{"value": "r2"}'),
-            ]
+        recording_llm = fake_llm(
+            _resp('{"value": "r1"}'),
+            _resp('{"value": "r2"}'),
         )
 
         @strategy(PredictStrategy(), llm=recording_llm)
@@ -615,9 +586,9 @@ class TestStandaloneHistoryIsolation:
         await fn(CALL1)
         await fn(CALL2)
 
-        assert len(recording_llm.all_calls) == 2
+        assert len(_all_calls(recording_llm)) == 2
         # ``default=str``: the rendered request carries a CacheBoundary marker.
-        call2_messages = json.dumps(recording_llm.all_calls[1]["messages"], default=str)
+        call2_messages = json.dumps(_all_calls(recording_llm)[1]["messages"], default=str)
         # If EventManager were shared, CALL1 would appear in call 2's history.
         assert CALL1 not in call2_messages, (
             "First call's task text leaked into second call — EventManager not fresh per call."
@@ -627,12 +598,10 @@ class TestStandaloneHistoryIsolation:
     @pytest.mark.asyncio
     async def test_parallel_calls_each_get_own_result(self) -> None:
         """asyncio.gather: each concurrent call produces an independent result."""
-        recording_llm = RecordingFakeLLM(
-            scripted_responses=[
-                _resp('{"value": "p1"}'),
-                _resp('{"value": "p2"}'),
-                _resp('{"value": "p3"}'),
-            ]
+        recording_llm = fake_llm(
+            _resp('{"value": "p1"}'),
+            _resp('{"value": "p2"}'),
+            _resp('{"value": "p3"}'),
         )
 
         @strategy(PredictStrategy(), llm=recording_llm)
@@ -642,20 +611,18 @@ class TestStandaloneHistoryIsolation:
 
         results = await asyncio.gather(fn("a"), fn("b"), fn("c"))
         assert sorted(results) == ["p1", "p2", "p3"]
-        assert recording_llm.call_count == 3
+        assert len(recording_llm.requests) == 3
 
     @pytest.mark.asyncio
     async def test_repeated_calls_correct_independent_results(self) -> None:
         """Each call gets a fresh agent stub — no state accumulation across calls."""
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp('{"value": "x"}'),
-                _resp('{"value": "y"}'),
-                _resp('{"value": "z"}'),
-            ]
+        scripted_llm = fake_llm(
+            _resp('{"value": "x"}'),
+            _resp('{"value": "y"}'),
+            _resp('{"value": "z"}'),
         )
 
-        @strategy(PredictStrategy(), llm=fake_llm)
+        @strategy(PredictStrategy(), llm=scripted_llm)
         async def fn(text: str) -> str:
             """Process {text}."""
             ...
@@ -675,7 +642,7 @@ class TestStandaloneScopedContext:
     async def test_context_block_in_prompt(self) -> None:
         """ScopedContext(context={...}) adds the key/value to the prompt."""
         MARKER = "CONTEXT_BLOCK_MARKER_u8v2k"
-        recording_llm = RecordingFakeLLM(scripted_responses=[_resp('{"value": "ok"}')])
+        recording_llm = fake_llm(_resp('{"value": "ok"}'))
 
         @strategy(
             PredictStrategy(),
@@ -688,8 +655,8 @@ class TestStandaloneScopedContext:
 
         await fn("some input")
 
-        assert len(recording_llm.all_calls) == 1
-        prompt = _get_prompt_text(recording_llm.all_calls[0])
+        assert len(_all_calls(recording_llm)) == 1
+        prompt = _get_prompt_text(_all_calls(recording_llm)[0])
         assert MARKER in prompt, (
             f"Context marker '{MARKER}' missing from the prompt.\n"
             f"Prompt (first 400 chars): {prompt[:400]}"
@@ -699,11 +666,9 @@ class TestStandaloneScopedContext:
     async def test_context_block_present_on_every_call(self) -> None:
         """Decorator context blocks appear on each independent call."""
         MARKER = "PER_CALL_CONTEXT_n4f7"
-        recording_llm = RecordingFakeLLM(
-            scripted_responses=[
-                _resp('{"value": "r1"}'),
-                _resp('{"value": "r2"}'),
-            ]
+        recording_llm = fake_llm(
+            _resp('{"value": "r1"}'),
+            _resp('{"value": "r2"}'),
         )
 
         @strategy(
@@ -718,8 +683,8 @@ class TestStandaloneScopedContext:
         await fn("first")
         await fn("second")
 
-        assert len(recording_llm.all_calls) == 2
-        for i, call in enumerate(recording_llm.all_calls):
+        assert len(_all_calls(recording_llm)) == 2
+        for i, call in enumerate(_all_calls(recording_llm)):
             prompt = _get_prompt_text(call)
             assert MARKER in prompt, f"Call {i}: context marker missing from the prompt"
 
@@ -727,16 +692,14 @@ class TestStandaloneScopedContext:
     async def test_scoped_context_runs_end_to_end(self) -> None:
         """ScopedContext blocks reach a standalone generation."""
         CTX_MARKER = "COMBINED_CTX_MARKER_z3r1"
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_resp(tool_calls=[_exec('return_result(result="combined")')])]
-        )
+        scripted_llm = fake_llm(_resp(tool_calls=[_exec('return_result(result="combined")')]))
 
         @strategy(
             CodeActStrategy(),
             ScopedContext(
                 context={"hint": CTX_MARKER},
             ),
-            llm=fake_llm,
+            llm=scripted_llm,
         )
         async def fn(text: str) -> str:
             """Process {text}."""
@@ -765,13 +728,11 @@ class TestStandaloneConfigOverrides:
         # _strategy_configs, so a standalone override was silently dropped.
         from nooa.config import CaptureConfig, TruncationConfig
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_resp(tool_calls=[_exec("return_result(_standalone_seen())")])]
-        )
+        scripted_llm = fake_llm(_resp(tool_calls=[_exec("return_result(_standalone_seen())")]))
 
         @strategy(
             CodeActStrategy(),
-            llm=fake_llm,
+            llm=scripted_llm,
             truncation=TruncationConfig(capture=CaptureConfig(max_stdout=333)),
             configs=[_StandaloneLimits(a=44)],
         )

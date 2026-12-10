@@ -34,6 +34,7 @@ from nooa.context_blocks.events import UserEvent
 from nooa.default_context_view import ManagedContextView, PredictView, collect_skill_blocks
 from nooa.events import DebugTrace, LLMResponse, Task
 from nooa.llm.testing import fake_llm
+from nooa.runtime.request_view import request_messages
 from nooa.strategies import CodeActStrategy, PredictStrategy
 from nooa.strategies.current_call import CurrentCall
 
@@ -123,10 +124,10 @@ def test_resolution_call_method_strategy_default():
 
 
 async def test_context_view_named_method_parameter_is_not_consumed():
+    from nooa.llm.testing import fake_llm
     from nooa.strategies import PredictStrategy
-    from nooa.unifiedllm import FakeLLMClient
 
-    client = FakeLLMClient.simple_message('"ordinary input"')
+    client = fake_llm('{"value": "ordinary input"}')
 
     class Example(Agent, llm=client):
         @strategy(PredictStrategy())
@@ -135,14 +136,14 @@ async def test_context_view_named_method_parameter_is_not_consumed():
             ...
 
     assert await Example().run(context_view="ordinary input") == "ordinary input"
-    assert "ordinary input" in str(client.last_messages)
+    assert "ordinary input" in str(request_messages(client.requests[-1].turns))
 
 
 async def test_call_context_view_override_survives_argument_validation():
+    from nooa.llm.testing import fake_llm
     from nooa.strategies import PredictStrategy
-    from nooa.unifiedllm import FakeLLMClient
 
-    client = FakeLLMClient.simple_message('"ok"')
+    client = fake_llm('{"value": "ok"}')
 
     class Example(Agent, llm=client):
         @strategy(PredictStrategy(), context_view=NamedView("method"))
@@ -151,7 +152,7 @@ async def test_call_context_view_override_survives_argument_validation():
             ...
 
     assert await Example().run(context_view=NamedView("call")) == "ok"
-    rendered = str(client.last_messages)
+    rendered = str(request_messages(client.requests[-1].turns))
     assert "<call>" in rendered
     assert "<method>" not in rendered
 
@@ -194,7 +195,7 @@ async def test_custom_agent_view_bypasses_managers_and_skills():
 
 
 async def test_method_view_composes_explicit_boundary_contribution():
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
     class BoundaryView:
         async def assemble(self, owner, call):
@@ -207,7 +208,7 @@ async def test_method_view_composes_explicit_boundary_contribution():
                 yield item
             yield Block(key="request", content="Return ok.", role=Role.USER)
 
-    client = FakeLLMClient.simple_message('"ok"')
+    client = fake_llm('{"value": "ok"}')
 
     class Example(Agent, llm=client):
         @strategy(PredictStrategy(), context_view=ComposedView())
@@ -566,7 +567,7 @@ def test_event_helper_uses_active_history_and_filters_non_model_events():
 
 
 def test_event_helper_preserves_native_only_assistant_replay():
-    from nooa.unifiedllm import AssistantReasoning
+    from nooa.llm import Reasoning
 
     class Example(Agent, llm=fake_llm()):
         pass
@@ -578,7 +579,7 @@ def test_event_helper_preserves_native_only_assistant_replay():
         "summary": [],
     }
     response = LLMResponse(
-        parts=(AssistantReasoning(native=native),),
+        parts=(Reasoning(native=native),),
         replay_scope="responses:openai:test",
     )
     agent = Example()
