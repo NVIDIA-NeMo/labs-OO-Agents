@@ -3,6 +3,7 @@
 """MCP sign-in through the MCP SDK's OAuth provider, with a pasted redirect URL."""
 
 import asyncio
+import concurrent.futures
 import json
 import stat
 import time
@@ -173,6 +174,20 @@ async def test_a_pasted_redirect_without_a_code_is_refused(pasted, message):
     signin = PastedSignIn()
     with pytest.raises(ValueError, match=message):
         signin.complete(pasted)
+
+
+async def test_a_sign_in_stopped_while_the_paste_is_taken_says_it_no_longer_waits():
+    # The flow's thread stopped the sign-in (its timeout, a close) between ``complete``'s check
+    # and its answer: the host got InvalidStateError, not the ValueError the method promises.
+    class _StoppedMeanwhile(concurrent.futures.Future):
+        def done(self):
+            return False  # what the check saw, just before the flow cancelled it
+
+    signin = PastedSignIn()
+    signin._pasted = _StoppedMeanwhile()
+    signin._pasted.cancel()
+    with pytest.raises(ValueError, match="no longer waiting"):
+        signin.complete("http://localhost/callback?code=abc&state=xyz")
 
 
 async def test_waiting_for_the_pasted_redirect_times_out():

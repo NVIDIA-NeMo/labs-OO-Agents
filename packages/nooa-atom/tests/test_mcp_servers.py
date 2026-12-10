@@ -1152,3 +1152,33 @@ async def test_a_forget_reaches_the_own_connections_and_sign_ins_of_every_view_o
     assert servers.state("remote2") == "available"
     for each in (grandchild, child, servers):
         await each.aclose()
+
+
+async def test_a_view_that_fails_while_a_forget_stops_it_leaves_no_view_marked(
+    servers, tmp_path, monkeypatch
+):
+    # A later view's ``discovered`` raised (its .mcp.json broke) after the earlier views were
+    # marked as being forgotten: their marks stayed, and connect and forget_auth refused the URL.
+    url = "https://resource.example/mcp"
+    servers.register("remote", url=url)
+    approve(servers, "remote")
+    _signed_in_view(servers, "remote", url)
+    child = MCPServers(
+        mcp_file=tmp_path / ".mcp.json",
+        approval_path=tmp_path / "approvals.json",
+        project_dir=tmp_path / ".nooa",
+        token_path=tmp_path / "tokens.json",
+    )
+    assert child.share_from(servers) == []
+
+    def broken():
+        raise ValueError("the child's .mcp.json is broken")
+
+    monkeypatch.setattr(child, "discovered", broken)
+    with pytest.raises(ValueError, match="broken"):
+        await servers.forget_auth("remote")
+    assert not servers._forgetting_urls and not servers._forgetting
+    monkeypatch.undo()
+    assert await servers.forget_auth("remote") == ["remote"]  # the URL is not refused
+    await child.aclose()
+    await servers.aclose()

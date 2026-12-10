@@ -483,12 +483,17 @@ class PastedSignIn:
                 "The pasted address has no authorisation code; paste the full address "
                 "the browser was sent to after signing in."
             )
-        if not self._pasted.done():
+        try:
             # RFC 9207: the issuer the authorisation server names in its redirect, if any; the
             # SDK checks it against the issuer it expects.
             self._pasted.set_result(
                 (code, query.get("state", [None])[0], query.get("iss", [None])[0])
             )
+        except concurrent.futures.InvalidStateError:
+            # Stopped (timed out, closed) on its flow's thread since the check above.
+            raise ValueError(
+                "This sign-in is no longer waiting; connect again to start a new one."
+            ) from None
 
 
 class RefreshMetadataAbsent(OAuthFlowError):

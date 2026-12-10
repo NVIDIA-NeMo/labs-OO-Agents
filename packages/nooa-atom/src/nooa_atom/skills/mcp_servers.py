@@ -841,10 +841,12 @@ class MCPServers:
                         f"MCP authentication cannot be forgotten from here: server {alias!r} "
                         "signs in or connects on another event loop; disconnect it there first"
                     )
-        stopping = [
-            (view, view._stop_url(url, {name} if view is self else set())) for view in views
-        ]
+        stopping: list[
+            tuple[MCPServers, tuple[set[str], list[asyncio.Task[Any]], list[Any], list[Any]]]
+        ] = []
         try:
+            for view in views:  # each one stopped is cleared in ``finally``, also if a later fails
+                stopping.append((view, view._stop_url(url, {name} if view is self else set())))
             tasks = [task for _, (_, view_tasks, _, _) in stopping for task in view_tasks]
             # All potentially writing auth flows finish before cache deletion.
             completed = await asyncio.gather(*tasks, return_exceptions=True)
