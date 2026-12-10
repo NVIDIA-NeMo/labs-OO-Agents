@@ -509,6 +509,23 @@ def test_share_from_keeps_a_server_this_view_connected_itself(tmp_path, monkeypa
     assert child.tool("probe") is own and "probe" not in child._borrowed
 
 
+def test_share_from_takes_the_parents_new_tool_once_the_borrowed_one_was_closed(
+    tmp_path, monkeypatch
+):
+    from nooa.mcp import MCPTool, release_tool
+
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    old = MCPTool(object(), "probe")
+    parent._connected["probe"] = old
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    assert child.share_from(parent) == [] and child.tool("probe") is old
+    release_tool(old)  # the parent disconnected it, then connected again
+    new = object()
+    parent._connected["probe"] = new
+    assert child.share_from(parent) == [] and child.tool("probe") is new
+
+
 def _recording(released):
     """A ``_SessionOwner.submit`` that records the owner and answers at once (no thread)."""
     from nooa.mcp import tool as mcp_tool

@@ -948,6 +948,7 @@ class MCPServers:
                 f"MCP servers {', '.join(sorted(parent._connected))} were not shared: "
                 "the parent approved them for another workspace"
             ]
+        self._forget_retired()  # a borrowed tool the parent closed since is no connection here
         for name, tool in parent._connected.items():
             if self._connected.get(name, tool) is not tool:
                 # Checked first: a rejected share keeps this view's tool and its definition.

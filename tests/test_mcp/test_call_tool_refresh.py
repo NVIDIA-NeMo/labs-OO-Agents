@@ -6,7 +6,7 @@ import httpx2
 import pytest
 from mcp.types import CallToolResult, TextContent
 
-from nooa.mcp.tool import MCPTool
+from nooa.mcp.tool import MCPCallNotSent, MCPTool
 
 
 def _http_401() -> httpx2.HTTPStatusError:
@@ -200,7 +200,7 @@ async def test_401_refresh_fails_raises_actionable(monkeypatch):
         return None
 
     monkeypatch.setattr(tool, "_refresh_access_token", fake_refresh)
-    with pytest.raises(RuntimeError, match="re-authenticate|Re-authenticate"):
+    with pytest.raises(MCPCallNotSent, match="was not sent.*401.*Re-authenticate"):
         await tool._call_tool("x", {})
 
 

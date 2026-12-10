@@ -513,7 +513,7 @@ async def test_a_call_that_timed_out_fails_alone_and_the_session_goes_on():
     release = _Gate()
     client.script += [release, "timed-out"]
     sibling = asyncio.ensure_future(tool._call_tool("bump"))
-    await asyncio.sleep(0.01)
+    await _until(lambda: client.sessions[-1].calls == 2)  # the sibling is in flight
     with pytest.raises(
         RuntimeError, match="timed out; it may still be running, and the session goes on"
     ):
@@ -532,7 +532,7 @@ async def test_closing_the_tool_reaches_a_session_that_only_waits_for_its_last_c
     assert await tool._call_tool("bump") == "bump:1"
     client.script += ["hang", "timed-out"]
     sibling = asyncio.ensure_future(tool._call_tool("bump"))
-    await asyncio.sleep(0.01)
+    await _until(lambda: client.sessions[-1].calls == 2)  # the sibling is in flight
     with pytest.raises(RuntimeError, match="timed out"):
         await tool._call_tool("bump")
     await close_tool(tool)
@@ -877,7 +877,7 @@ async def test_a_transport_failure_fails_the_call_in_flight_at_once_with_its_cau
     client.script.append("hang")
     started = time.monotonic()
     call = asyncio.create_task(tool._call_tool("bump"))
-    await asyncio.sleep(0.01)
+    await _until(lambda: client.sessions[-1].calls == 2)  # the call is in flight
     client.break_transport(ConnectionResetError("the server went away"))
     with pytest.raises(RuntimeError, match="the server went away"):
         await call
@@ -901,7 +901,7 @@ async def test_a_401_under_a_held_session_fails_the_call_and_does_not_send_it_ag
     assert await tool._call_tool("bump") == "bump:1"
     client.script.append("hang")
     call = asyncio.create_task(tool._call_tool("bump"))
-    await asyncio.sleep(0.01)
+    await _until(lambda: client.sessions[-1].calls == 2)  # the call is in flight
     client.break_transport(_http_401())  # raised in the session's owner, as the SDK does
     with pytest.raises(RuntimeError, match=r"HTTP 401.*its outcome is unknown"):
         await asyncio.wait_for(call, 5)
@@ -929,7 +929,7 @@ async def test_a_401_with_several_calls_in_flight_sends_none_of_them_again():
     client.script.extend(["hang", "hang"])
     first = asyncio.create_task(tool._call_tool("bump"))
     second = asyncio.create_task(tool._call_tool("bump"))
-    await asyncio.sleep(0.01)
+    await _until(lambda: client.sessions[-1].calls == 3)  # both calls are in flight
     client.break_transport(_http_401())
     for call in (first, second):
         with pytest.raises(RuntimeError, match=r"HTTP 401.*its outcome is unknown"):
@@ -1067,7 +1067,7 @@ async def test_closing_the_tool_fails_a_call_in_flight_at_once():
     tool = _tool(client)
     client.script.append("hang")
     call = asyncio.create_task(tool._call_tool("bump"))
-    await asyncio.sleep(0.01)
+    await _until(lambda: client.sessions and client.sessions[-1].calls == 1)  # in the RPC
     started = time.monotonic()
     await close_tool(tool)
     with pytest.raises(RuntimeError, match="was closed during the call"):

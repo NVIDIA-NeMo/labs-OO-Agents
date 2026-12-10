@@ -8,12 +8,12 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
-import httpx2
 import pytest
 
 pytest.importorskip("mcp")
 
 import anyio  # noqa: E402
+import httpx2  # noqa: E402
 from mcp import ClientSession, types  # noqa: E402
 from mcp.server.lowlevel import Server  # noqa: E402
 from mcp.types import PaginatedRequestParams  # noqa: E402

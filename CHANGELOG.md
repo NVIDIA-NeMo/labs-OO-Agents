@@ -21,9 +21,13 @@ to follow semantic versioning.
   SSE keeps one session too: the SDK's SSE transport reports a refused POST
   (401, 500) to nobody, so that call fails at its timeout, the next one at
   once ("Connection closed"), and the one after opens a new session.
-  Fire and forget: a call is sent once its session is open and never sent
-  again. A failed opening sends nothing (`nooa.mcp.tool.MCPCallNotSent`); a
-  401 while opening refreshes the token once for all waiting calls. Any
+  Fire and forget: the owner sends a call once its session is open and never
+  sends it again. (nooa-atom's OAuth provider may resend the same POST once
+  after the server refused that very POST with 401 and the token refreshed:
+  a refused request did not run.) A failed opening sends nothing
+  (`nooa.mcp.tool.MCPCallNotSent`); a 401 while opening refreshes the token
+  once for all waiting calls, and a second 401 (or a failed refresh) is
+  `MCPCallNotSent` with the re-authentication hint. Any
   failure after sending, a 401 included, is `MCPCallOutcomeUnknown` ("... its
   outcome is unknown, so it was not repeated. Check whether it took effect
   before calling it again."). The one exception: after an HTTP 404 for a

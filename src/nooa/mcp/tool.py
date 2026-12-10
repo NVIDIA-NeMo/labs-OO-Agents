@@ -1574,7 +1574,9 @@ class MCPTool:
     that one broke. The one exception: a call to a tool the server marked read-only whose
     stateful session the server lost (HTTP 404) goes once to a new session. A call's timeout fails
     that call alone: the session goes on.
-    A shallow copy shares the owner and its session; a deep copy gets a fresh one.
+    A shallow copy shares the owner and its session; a deep copy gets a fresh one and a deep copy
+    of the client: a client that cannot be copied (nooa-atom's signed-in ``AuthorizedHTTPClient``,
+    whose sign-in holds a lock) makes ``copy.deepcopy`` raise ``TypeError``.
 
     Example Usage:
     >>> # Custom child class
@@ -1662,10 +1664,13 @@ class MCPTool:
             # ResponseNotRead / an opaque TaskGroup ExceptionGroup.
             details = _describe_exceptions(_flatten_exceptions(exc))
             if _unauthorized(exc):
-                raise RuntimeError(
-                    f"MCP tool {tool_name!r} on {self._server_name!r} failed: 401 "
-                    f"Unauthorized (token expired and auto-refresh did not succeed). "
-                    f"Re-authenticate with `/mcp connect {self._server_name}`." + f" [{details}]"
+                # The owner reports a 401 after sending as outcome unknown: this one refused the
+                # opening (after a refresh, or with none), so the call was not sent.
+                raise MCPCallNotSent(
+                    self._server_name,
+                    tool_name,
+                    "401 Unauthorized: token expired and auto-refresh did not succeed. "
+                    f"Re-authenticate with `/mcp connect {self._server_name}`. [{details}]",
                 ) from exc
             raise RuntimeError(
                 f"MCP tool {tool_name!r} on {self._server_name!r} failed: {details}"
