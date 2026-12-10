@@ -27,7 +27,7 @@ from nooa_atom.skills.mcp_auth import (
 )
 
 from nooa.mcp import client as mcp_client
-from nooa.mcp.tool import MCPTool, _flatten_exceptions, forget_tool
+from nooa.mcp.tool import MCPCallOutcomeUnknown, MCPTool, _flatten_exceptions, forget_tool
 
 
 async def seeded_provider(tmp_path):
@@ -712,18 +712,14 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
             assert refreshes == 0 and calls == 1
             assert asyncio.current_task().cancelling() == 0
             return
-        if invoke == "_invoke":
-            # A 401 on a sent call: the server's refusal, as it is (not sent again).
-            with pytest.raises(httpx2.HTTPStatusError) as caught:
-                await asyncio.wait_for(tool._invoke("echo", {}), 2)
-            assert caught.value.response.status_code == status
-        else:
-            with pytest.raises(RuntimeError) as caught:
-                await asyncio.wait_for(tool._call_tool("echo", {}), 2)
-            assert f"HTTP {status}" in str(caught.value)
-            assert "Re-authenticate" in str(caught.value)  # the refusal's wording
-            assert secret not in str(caught.value)
-            assert refreshes == 0  # a call that failed under its session is not sent again
+        # A 401 on a sent call ends the session; which request it answered cannot be told (the
+        # SDK lists the tools after a call that ran), so its outcome is unknown, never refused.
+        call = tool._invoke if invoke == "_invoke" else tool._call_tool
+        with pytest.raises(MCPCallOutcomeUnknown) as caught:
+            await asyncio.wait_for(call("echo", {}), 2)
+        assert f"HTTP {status}" in str(caught.value)
+        assert secret not in str(caught.value)
+        assert refreshes == 0  # a call that failed under its session is not sent again
         assert calls == 1
         assert asyncio.current_task().cancelling() == 0
         assert not client._sessions
@@ -951,9 +947,9 @@ async def test_calls_on_a_signed_in_session_that_failed_are_not_sent_again(monke
                 break
             await asyncio.sleep(0.01)
         for call in (tool._call_tool("boom", {}), slow):
-            # The 401 ends the session: each call on it gets the server's refusal (which call's
-            # request it answered cannot be told), and none is sent again.
-            with pytest.raises(RuntimeError, match="401 Unauthorized.*Re-authenticate"):
+            # The 401 ends the session: which call's request it answered cannot be told, so each
+            # call on it fails with its outcome unknown (none as refused), and none is sent again.
+            with pytest.raises(RuntimeError, match="401 Unauthorized.*its outcome is unknown"):
                 await asyncio.wait_for(call, 5)
         assert ran == ["slow", "boom"]  # neither was sent again
     finally:

@@ -7,15 +7,14 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import REQUEST_TIMEOUT
 from nooa_atom.skills import mcp_auth, mcp_servers
 
-from nooa.mcp.tool import _breaks_session
-
 
 def test_both_mcp_skill_modules_agree_on_the_error_class():
     assert mcp_servers.MCPError is mcp_auth.MCPError is MCPError
 
 
 async def test_the_sign_in_response_timeout_is_the_sdks_request_timeout():
-    """The timeout nooa-atom enforces itself reads like the SDK's own: the tool retires the session."""
+    """The timeout nooa-atom enforces itself reads like the SDK's own. (The tool retires a session
+    whose call took its whole timeout, ``nooa.mcp.tool._timed_out``, whatever the error says.)"""
 
     class _Budget:
         def expired(self) -> bool:
@@ -39,4 +38,3 @@ async def test_the_sign_in_response_timeout_is_the_sdks_request_timeout():
         await session.send_request(object(), object())
     assert raised.value.error.code == REQUEST_TIMEOUT
     assert "Timed out waiting for an MCP response after 7 seconds" in str(raised.value)
-    assert _breaks_session(raised.value)
