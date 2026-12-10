@@ -21,10 +21,15 @@ from nooa.llm import (
     load_llm,
 )
 from nooa.llm.loader import (
+    RESERVED_KEYS,
     _connection_key,
+    _connections,
     _limiter_key,
     _parse_entry,
+    compose_config_text,
+    parse_config_text,
     read_llm_config,
+    scoped_connections,
 )
 from nooa.llm.registry import register_adapter
 from tests.llm.loader_fakes import (
@@ -798,6 +803,40 @@ async def test_close_closes_every_client_and_empties_the_cache():
     new = built().options
     assert new["http_client"] is not old["http_client"]
     assert isinstance(new["http_client"], FakeClient)
+
+
+async def test_scoped_connections_close_only_the_clients_added_inside():
+    load_entry(entry())
+    host = built().options
+    async with scoped_connections():
+        load_entry(entry(model="m-2"))  # the same endpoint: the host's clients, reused
+        assert built().options["http_client"] is host["http_client"]
+        load_entry(entry(base_url="https://other.example/v1"))
+        added = built().options
+        assert len(_connections) == 2
+    assert added["http_client"].closed == 1 and added["sync_http_client"].closed == 1
+    assert host["http_client"].closed == 0 and host["sync_http_client"].closed == 0
+    assert list(_connections) == [_connection_key(_parse_entry(entry()))]
+
+
+async def test_scoped_connections_close_also_after_an_error():
+    with pytest.raises(RuntimeError, match="boom"):
+        async with scoped_connections():
+            load_entry(entry())
+            added = built().options
+            raise RuntimeError("boom")
+    assert added["http_client"].closed == 1
+    assert not _connections
+
+
+def test_config_text_is_read_as_the_loader_reads_files(tmp_path):
+    text = "models:\n  m:\n    adapter: fake\n    levels: [off, on]\n    flag: true\n"
+    path = tmp_path / "model_config.yaml"
+    path.write_text(text)
+    assert parse_config_text(text)["models"] == read_llm_config(path, include_project=False)
+    assert parse_config_text(text)["models"]["m"]["levels"] == ["off", "on"]  # not booleans
+    assert compose_config_text(text).value[0][0].value == "models"
+    assert RESERVED_KEYS == ("adapter", "capabilities", "reasoning_settings")
 
 
 async def test_close_goes_on_after_a_failing_client():

@@ -77,7 +77,9 @@ clients from a process-wide cache, one set per adapter, endpoint address
 and API key variable (built by the adapter table's ``connections``
 function); LiteLLM adapters pool connections on their own. Hosts call
 ``close_llm_connections`` at shutdown; a load after that builds new
-clients. The cached async clients belong to the event loop that first uses
+clients. Code that loads models for a short task inside a host (such as
+Connect's checks) wraps it in ``scoped_connections``, which closes only the
+clients added inside. The cached async clients belong to the event loop that first uses
 them, so a host runs its models on one loop.
 
 Decision models are entries of the same files with a decision adapter
@@ -98,10 +100,11 @@ Loading records nothing in traces; tracing is the runtime's job.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -142,7 +145,8 @@ _OLD_CONFIG_FILE = "llm_config.yaml"
 ConfigSource = str | os.PathLike[str] | Iterable[str | os.PathLike[str]] | Mapping[str, Any]
 """Where ``load_llm`` reads entries: a file, several files (lowest priority first) or a mapping."""
 
-_RESERVED = ("adapter", "capabilities", "reasoning_settings")
+RESERVED_KEYS: tuple[str, ...] = ("adapter", "capabilities", "reasoning_settings")
+"""The entry keys the loader reads itself; every other key is an adapter setting."""
 _LOAD_SETTINGS = ("max_output_tokens", "reasoning_level")
 
 # Shared adapter options (HTTP clients) by _connection_key; see _shared_options.
@@ -182,9 +186,23 @@ _ConfigLoader.add_implicit_resolver(
 )
 
 
+def parse_config_text(text: str) -> Any:
+    """``text`` parsed as model config YAML, the way the loader reads its files.
+
+    Only ``true`` and ``false`` are booleans (``off``/``on`` stay names);
+    raises ``yaml.YAMLError`` for text that is not valid YAML.
+    """
+    return yaml.load(text, Loader=_ConfigLoader)
+
+
+def compose_config_text(text: str) -> yaml.Node | None:
+    """The YAML node tree of ``text``, read as ``parse_config_text`` reads it (anchors kept)."""
+    return yaml.compose(text, Loader=_ConfigLoader)
+
+
 def _read_file(path: Path) -> dict[str, Any]:
     try:
-        data = yaml.load(path.read_text(encoding="utf-8"), Loader=_ConfigLoader)
+        data = parse_config_text(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise ConfigError(f"can't read model config {path}: {exc}") from exc
     except yaml.YAMLError as exc:
@@ -378,7 +396,7 @@ def _parse_entry(
     except ValidationError as exc:
         raise _fail(alias, f"invalid capabilities: {_validation_message(exc)}") from exc
 
-    raw = {key: value for key, value in entry.items() if key not in _RESERVED}
+    raw = {key: value for key, value in entry.items() if key not in RESERVED_KEYS}
     raw.update(overrides or {})
     try:
         settings = settings_model.model_validate(raw)
@@ -410,7 +428,7 @@ def _load_overrides(
     except ModelError as exc:
         raise _fail(alias, exc.message) from exc
     for key in settings:
-        if key in _RESERVED:
+        if key in RESERVED_KEYS:
             raise _fail(alias, f"{key} can't be set at load; it belongs to the config entry")
         for name in _LOAD_SETTINGS:
             if key == spec.load_setting_field(name):
@@ -460,7 +478,7 @@ def _level_settings(alias: str, entry: Mapping[str, Any]) -> dict[str, dict[str,
                 f"settings, got {type(values).__name__}",
             )
         for key in values:
-            if key in _RESERVED:
+            if key in RESERVED_KEYS:
                 raise _fail(
                     alias,
                     f"reasoning_settings for level {level!r} can't set {key}; "
@@ -657,6 +675,31 @@ async def close_llm_connections() -> None:
     with _connections_lock:
         cached = list(_connections.values())
         _connections.clear()
+    await _close_options(cached)
+
+
+@contextlib.asynccontextmanager
+async def scoped_connections() -> AsyncIterator[None]:
+    """Close, on exit, only the cached HTTP clients that loads inside the block added.
+
+    Clients cached before the block (a host's own models) stay open and
+    stay cached, also when a load inside the block reuses them. For a
+    caller that loads models for a short task in a process that may host
+    other models, such as Connect's checks.
+    """
+    with _connections_lock:
+        before = set(_connections)
+    try:
+        yield
+    finally:
+        with _connections_lock:
+            added = [key for key in _connections if key not in before]
+            cached = [_connections.pop(key) for key in added]
+        await _close_options(cached)
+
+
+async def _close_options(cached: list[dict[str, Any]]) -> None:
+    """Close the clients of each cached options mapping; the first failure is raised at the end."""
     first: BaseException | None = None
     for options in cached:
         for client in options.values():
@@ -737,7 +780,7 @@ def _load_entry(
     )
     _check_load_settings(parsed, reasoning_level=reasoning_level, level_settings=chosen is not None)
     spec = adapter_spec(parsed.adapter)
-    base = {key: value for key, value in entry.items() if key not in _RESERVED}
+    base = {key: value for key, value in entry.items() if key not in RESERVED_KEYS}
     base.update(overrides)
     if chosen is None and reasoning_level is not None and spec.reasoning_level is not None:
         base.pop(spec.reasoning_level, None)

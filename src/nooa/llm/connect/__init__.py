@@ -8,6 +8,9 @@ adapter itself. Each adapter has one Connect plugin (``ConnectPlugin``),
 which the adapter table names (``nooa.llm.registry.load_connect_plugin``);
 LLM adapters and decision adapters have the same plugin interface. Adding a
 provider means adding an adapter and its plugin.
+
+``write_entry`` saves a checked entry into an LLM config file, with the
+plugin's optional preferences as comments.
 """
 
 from nooa.llm.connect._types import (
@@ -19,8 +22,18 @@ from nooa.llm.connect._types import (
     Preference,
     Question,
 )
+from nooa.llm.connect._write import (
+    ALIAS_MISSING,
+    WriteError,
+    alias_target,
+    check_entry,
+    registry_write_lock,
+    render_entry,
+    write_entry,
+)
 
 __all__ = [
+    "ALIAS_MISSING",
     "Check",
     "ConnectPlugin",
     "Endpoint",
@@ -28,4 +41,10 @@ __all__ = [
     "ModelFacts",
     "Preference",
     "Question",
+    "WriteError",
+    "alias_target",
+    "check_entry",
+    "registry_write_lock",
+    "render_entry",
+    "write_entry",
 ]
