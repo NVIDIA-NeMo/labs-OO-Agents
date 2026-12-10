@@ -48,7 +48,16 @@ class ModelFacts:
     """What the endpoint's model listing or catalogue says about one model.
 
     Facts only, no calls: ``None`` or empty means the listing didn't say.
-    ``source`` names where they came from (for example ``"models listing"``).
+    ``source`` names where they came from (for example the listing URL);
+    ``sources`` says it per fact (``context_window``, ``max_output_tokens``,
+    ``media``, ``reasoning_levels``: ``endpoint``, ``endpoint_input_limit``
+    or ``catalogue``). ``model_id`` is the id of the record the facts came
+    from. ``context_window`` is already bounded by ``max_input_tokens``.
+    ``media`` holds the input kinds the listing advertises (``image``,
+    ``pdf``, ``audio``, ``video``): ``None`` when it says nothing, ``()``
+    for text only. ``reasoning`` holds an Anthropic record's thinking and
+    effort flags (``{"thinking": {"supported": True, ...}, ...}``).
+    ``nooa.llm.connect.model_facts`` builds these from listing records.
     """
 
     context_window: int | None = None
@@ -56,6 +65,12 @@ class ModelFacts:
     input_modalities: tuple[str, ...] = ()
     reasoning_levels: tuple[str, ...] = ()
     source: str = ""
+    model_id: str | None = None
+    max_input_tokens: int | None = None
+    media: tuple[str, ...] | None = None
+    supported_parameters: tuple[str, ...] = ()
+    reasoning: Mapping[str, Any] = field(default_factory=dict)
+    sources: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
