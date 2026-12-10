@@ -120,6 +120,8 @@ _ADAPTERS: dict[str, AdapterSpec] = {
         settings="nooa.llm.adapters.openai_responses:OpenAIResponsesSettings",
         endpoint="base_url",
         connections="nooa.llm.adapters.openai_responses:connection_options",
+        connect="nooa.llm.connect.plugins.openai_responses:OpenAIResponsesConnect",
+        connect_label="OpenAI Responses",
     ),
     "anthropic-messages": AdapterSpec(
         adapter="nooa.llm.adapters.anthropic_messages:AnthropicMessagesAdapter",
