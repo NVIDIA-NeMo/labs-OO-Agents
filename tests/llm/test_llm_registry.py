@@ -191,6 +191,8 @@ def test_built_in_rows_load_their_connect_plugin():
         "anthropic-messages",
         "litellm-chat",
         "litellm-responses",
+        "systemone-decisions",
+        "openai-decisions",
     } <= with_plugin
 
 

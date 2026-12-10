@@ -180,6 +180,8 @@ _ADAPTERS: dict[str, AdapterSpec] = {
         endpoint="endpoint",
         connections="nooa.llm.adapters.systemone_decisions:connection_options",
         kind="decision",
+        connect="nooa.llm.connect.plugins.systemone_decisions:SystemOneDecisionsConnect",
+        connect_label="System One decisions",
     ),
     "openai-decisions": AdapterSpec(
         adapter="nooa.llm.adapters.openai_decisions:OpenAIDecisionsAdapter",
@@ -189,6 +191,8 @@ _ADAPTERS: dict[str, AdapterSpec] = {
         endpoint="base_url",
         connections="nooa.llm.adapters.openai_decisions:connection_options",
         kind="decision",
+        connect="nooa.llm.connect.plugins.openai_decisions:OpenAIDecisionsConnect",
+        connect_label="OpenAI decisions",
     ),
 }
 
