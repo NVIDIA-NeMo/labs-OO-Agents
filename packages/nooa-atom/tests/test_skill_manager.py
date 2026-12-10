@@ -265,7 +265,8 @@ async def test_a_server_that_needs_sign_in_sends_the_link_and_reports_back(
     [link_message] = [
         event.content for event in agent.event_manager.values() if isinstance(event, AgentMessage)
     ]
-    assert "copy its address and paste it here" in link_message
+    # No listener catches the return: the text says the paste is needed.
+    assert "copy the address the browser ended on and paste it here" in link_message
     url = agent.skills.mcp.sign_in_url("remote")
     assert url in link_message
     assert "remote (mcp, needs-auth)" in agent.skills.search("remote")
