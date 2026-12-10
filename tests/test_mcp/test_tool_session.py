@@ -254,10 +254,10 @@ async def test_calls_share_one_session_until_the_tool_is_closed():
     # The SDK's contexts must be left by the task that entered them, which is not the caller.
     entered, left = client.tasks[0]
     assert entered is left and entered is not asyncio.current_task()
-    # A closed tool is not dead: the next call opens a new session.
-    assert await tool._call_tool("bump") == "bump:1"
-    assert (client.opened, client.open_now) == (2, 1)
-    await close_tool(tool)
+    # Closed for good: a later call fails at once, opening no session.
+    with pytest.raises(RuntimeError, match=r"was not sent \(the server was disconnected\)"):
+        await tool._call_tool("bump")
+    assert (client.opened, client.open_now) == (1, 0)
 
 
 @pytest.mark.asyncio
@@ -998,7 +998,7 @@ async def test_a_retired_tool_does_not_open_a_session_for_a_reference_somebody_k
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    release_tool(tool, retire=True)  # what the owner does when it disconnects the server
+    release_tool(tool)  # what the owner does when it disconnects the server
     with pytest.raises(RuntimeError, match="was disconnected"):
         await tool._call_tool("bump")
     await asyncio.sleep(0.01)
@@ -1044,7 +1044,7 @@ async def test_closing_the_tool_while_its_session_opens_fails_every_caller_waiti
 async def test_a_copy_of_a_retired_tool_is_retired_too(duplicate):
     client = _Client()
     tool = _tool(client)
-    release_tool(tool, retire=True)
+    release_tool(tool)
     retired = duplicate(tool)
     with pytest.raises(RuntimeError, match="was disconnected"):
         await retired._call_tool("bump")
@@ -1126,8 +1126,9 @@ async def test_releasing_a_tool_closes_its_session_without_waiting():
             break
         await asyncio.sleep(0.01)
     assert client.open_now == 0
-    assert await tool._call_tool("bump") == "bump:1"
-    await close_tool(tool)
+    with pytest.raises(RuntimeError, match=r"was not sent \(the server was disconnected\)"):
+        await tool._call_tool("bump")
+    assert client.opened == 1
 
 
 @pytest.mark.asyncio
@@ -1428,7 +1429,11 @@ async def test_an_http_server_keeps_state_for_the_session(http_server):
     try:
         assert [_number(await tool._call_tool("bump")) for _ in range(3)] == [1, 2, 3]
         await close_tool(tool)
-        assert _number(await tool._call_tool("bump")) == 1  # a new session, counted from one
+        fresh = _http_tool(http_server["url"])  # a new tool: a new session, counted from one
+        try:
+            assert _number(await fresh._call_tool("bump")) == 1
+        finally:
+            await close_tool(fresh)
     finally:
         await close_tool(tool)
 
@@ -2556,8 +2561,10 @@ async def test_a_close_queued_after_a_call_fails_it_not_sent(how):
     client.gate.set()
     await asyncio.sleep(0.01)
     assert client.opened == 0
-    assert await tool._call_tool("bump") == "bump:1"  # the tool is not dead
-    await close_tool(tool)
+    with pytest.raises(
+        RuntimeError, match=r"was not sent \(the server was disconnected\)"
+    ):  # closed for good
+        await tool._call_tool("bump")
 
 
 class _SlowTeardown(_Client):
@@ -3013,10 +3020,7 @@ async def test_closing_the_tool_fails_the_calls_waiting_on_an_openings_refresh()
             await asyncio.wait_for(call, 2)
     finish.set()
     await asyncio.sleep(0.05)
-    assert rebuilt and rebuilt[0].opened == 0
-    # The tool stays usable: the next call opens on the refreshed client.
-    assert await tool._call_tool("bump") == "bump:1"
-    await close_tool(tool)
+    assert not rebuilt or rebuilt[0].opened == 0  # the close stopped the refresh
 
 
 @pytest.mark.asyncio
@@ -3027,7 +3031,7 @@ async def test_a_retired_tool_with_a_session_per_call_does_not_connect_either():
     client = _PerCall()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    release_tool(tool, retire=True)
+    release_tool(tool)
     with pytest.raises(RuntimeError, match="was disconnected"):
         await tool._call_tool("bump")
     assert client.opened == 1

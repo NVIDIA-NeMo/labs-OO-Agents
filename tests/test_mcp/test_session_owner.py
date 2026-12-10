@@ -116,7 +116,7 @@ async def test_a_submit_after_a_retire_fails_at_once():
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    release_tool(tool, retire=True)
+    release_tool(tool)
     # Answered in submit itself, from this thread, before the owner ran anything.
     late = _owner(tool).submit(_Call("bump"))
     assert late.done()
@@ -199,18 +199,16 @@ async def test_the_owners_thread_ends_on_close_and_on_retire():
     assert owner.state == "open"
     first = owner.thread
     assert first is not None and first.is_alive() and first.name == "mcp-server"
-    await close_tool(tool)
-    await _no_owner_thread_left(owner)
-    await _until(lambda: not first.is_alive(), 5)  # the thread ends after its loop closed
-    assert await tool._call_tool("bump") == "bump:1"  # a new thread, a new session
-    second = owner.thread
-    assert second is not None and second is not first
-    release_tool(tool, retire=True)
-    assert owner.retired  # at once; the state follows once the owner took the retire
+    release_tool(tool)
+    assert owner.retired  # at once; the state follows once the owner took the close
     await _until(lambda: owner.state == "retired")
     await _no_owner_thread_left(owner)
-    await _until(lambda: not second.is_alive(), 5)
+    await _until(lambda: not first.is_alive(), 5)  # the thread ends after its loop closed
     assert client.open_now == 0
+    # Closed for good: a later call fails at once and starts no thread.
+    with pytest.raises(RuntimeError, match=r"was not sent \(the server was disconnected\)"):
+        await tool._call_tool("bump")
+    assert owner.thread is None or not owner.thread.is_alive()
 
 
 @pytest.mark.asyncio
@@ -252,6 +250,6 @@ async def test_a_deep_copy_gets_a_fresh_unstarted_owner():
     assert client.opened == 1 and deep._client.opened == copied + 1
     await close_tool(deep)
     await close_tool(tool)
-    release_tool(tool, retire=True)
+    release_tool(tool)
     retired = copy.deepcopy(tool)
     assert _owner(retired).retired and _owner(retired).thread is None

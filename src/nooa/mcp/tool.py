@@ -870,13 +870,10 @@ class _Call:
 
 @dataclass(eq=False)
 class _Close:
-    """Close the sessions: calls in flight fail (outcome unknown), waiting ones "not sent".
+    """Close the tool for good (``close_tool``, ``release_tool``): calls in flight fail (outcome
+    unknown), waiting ones "not sent", every later call is answered at once ("not sent"), and the
+    answer comes once nothing of the owner runs any more."""
 
-    ``retire``: for good (``release_tool(retire=True)``, ``forget_tool``): every later submit is
-    answered at once, and the answer comes once nothing of the owner runs any more.
-    """
-
-    retire: bool = False
     future: concurrent.futures.Future[object] = field(default_factory=_answer, init=False)
 
 
@@ -982,8 +979,7 @@ class _State(enum.Enum):
     OPENING = "opening"  # ``_conn`` opens; calls wait
     REFRESHING = "refreshing"  # an opening was refused with 401: the token refreshes; calls wait
     OPEN = "open"  # calls go to ``_conn``
-    CLOSING = "closing"  # a close waits for the sessions and calls to end
-    RETIRING = "retiring"  # as closing, and for the refresh; then retired
+    RETIRING = "retiring"  # a close waits for the sessions, calls and refresh to end
     RETIRED = "retired"
 
 
@@ -1084,7 +1080,7 @@ class _SessionOwner:
         self._refresh = refresh
         self._inbox: _Inbox[Message | _Event] = _Inbox(f"mcp-{server}", self._take, self._busy)
         self._lock = threading.RLock()  # for ``_shut`` and ``_users``, which any thread uses
-        self._shut = retired  # a retire was submitted: later calls are answered at once
+        self._shut = retired  # a close was submitted: later calls are answered at once
         self._users = 0  # the tool and its shallow copies: the last one dropped closes it
         # The state: only ``_handle`` changes it, on the owner's thread.
         self._state = _State.RETIRED if retired else _State.IDLE
@@ -1108,7 +1104,7 @@ class _SessionOwner:
 
     @property
     def state(self) -> str:
-        """The state's name (``_State``), for reading: ``retired`` once the owner took a retire."""
+        """The state's name (``_State``), for reading: ``retired`` once the owner took a close."""
         return self._state.value
 
     @property
@@ -1132,7 +1128,7 @@ class _SessionOwner:
     def submit(self, message: Message) -> concurrent.futures.Future[object]:
         """Queue ``message``; any thread, any loop. Returns its answer's future.
 
-        After a retire a call fails at once, not sent. A close while the owner is not running
+        After a close a call fails at once, not sent. A close while the owner is not running
         is answered at once: nothing runs.
         """
         with self._lock:
@@ -1141,7 +1137,7 @@ class _SessionOwner:
                 _settle(message.future, error=error)
                 return message.future
             closing = isinstance(message, _Close)
-            self._shut |= closing and message.retire
+            self._shut |= closing
             if not self._inbox.put(message, start=not closing):
                 _settle(message.future)
                 return message.future
@@ -1176,8 +1172,8 @@ class _SessionOwner:
             case _ReplaceClient(client=client):
                 self._replace(client)
                 _settle(item.future)
-            case _Close(retire=retire):
-                self._close(item.future, retire)
+            case _Close():
+                self._close(item.future)
             case _Opened(conn=conn, session=session):
                 if conn is self._conn:  # else replaced or stopped while it opened
                     conn.session = session
@@ -1209,19 +1205,13 @@ class _SessionOwner:
                 self._state = _State.OPENING
             case _State.OPEN if self._pending:
                 self._send_pending()
-            case _State.CLOSING | _State.RETIRING | _State.RETIRED if not (
-                self._conns or any(r.task for r in self._records.values())
+            case _State.RETIRING | _State.RETIRED if not (
+                self._conns or self._refreshing or any(r.task for r in self._records.values())
             ):
-                if self._state is _State.RETIRING and self._refreshing is not None:
-                    return
                 for future in self._closes:
                     _settle(future)
                 self._closes.clear()
-                if self._state is _State.RETIRING:
-                    self._state = _State.RETIRED
-                else:
-                    self._state = _State.REFRESHING if self._refreshing else _State.IDLE
-                    self._advance()
+                self._state = _State.RETIRED
 
     def _send_pending(self) -> None:
         conn = self._conn
@@ -1270,14 +1260,14 @@ class _SessionOwner:
                         record.reopened = True
                 self._drain(self._conn)
 
-    def _close(self, future: concurrent.futures.Future[object], retire: bool) -> None:
-        """No new session; calls in flight fail at once (outcome unknown), waiting ones as not
-        sent; the sessions close (a bounded wait). A retire also stops a token refresh."""
+    def _close(self, future: concurrent.futures.Future[object]) -> None:
+        """For good: calls in flight fail at once (outcome unknown), waiting ones as not sent; a
+        token refresh stops; the sessions close (a bounded wait)."""
         self._closes.append(future)
         waiting = "the session was closed while it " + (
             "waited for a token refresh" if self._refreshing else "opened"
         )
-        if retire and self._refreshing is not None:
+        if self._refreshing is not None:
             self._refreshing.cancel()
         for record in list(self._records.values()):
             if record.task is None:
@@ -1298,8 +1288,7 @@ class _SessionOwner:
             # A server that hangs can hold the teardown: a bounded wait, then it is cancelled.
             asyncio.get_running_loop().call_later(_close_seconds(), conn.task.cancel)
         self._conn = None
-        retire = retire or self._state in (_State.RETIRING, _State.RETIRED)
-        self._state = _State.RETIRING if retire else _State.CLOSING
+        self._state = _State.RETIRING
 
     def _left(self, conn: _Conn, error: BaseException | None) -> None:
         self._conns.discard(conn)
@@ -1525,45 +1514,35 @@ def _owner_of(tool: Any) -> _SessionOwner | None:
 
 
 def tool_retired(tool: Any) -> bool:
-    """Whether the owner of an ``MCPTool``'s server disconnected it (``release_tool(retire=True)``)."""
+    """Whether an ``MCPTool`` was closed (``close_tool``, ``release_tool``): it takes no call."""
     owner = _owner_of(tool)
     return owner is not None and owner.retired
 
 
 async def close_tool(tool: Any) -> None:
-    """Close the session an ``MCPTool`` keeps open, and wait until it is closed.
+    """Close an ``MCPTool`` for good, and wait until nothing of it runs any more.
 
-    A call that is in flight on it fails with ``ConnectionError``; a call still waiting for the
-    session fails, saying it was not sent. The tool stays usable: its next call opens a new
-    session. This is a function, not a method, so that it cannot collide with the name of a tool
-    the server offers.
+    A call in flight fails (its outcome unknown); a call still waiting for the session, and every
+    later call (also through a shallow copy), fails at once as not sent, and opens no session that
+    nobody would close. Once this returns, its sessions are closed and no call or token refresh of
+    it is left, so nothing uses or writes its tokens afterwards: a sign-out deletes the token cache
+    after it. A deep copy made before is a tool of its own. This is a function, not a method, so
+    that it cannot collide with the name of a tool the server offers.
     """
     owner = _owner_of(tool)
     if owner is not None:
         await asyncio.wrap_future(owner.submit(_Close()))
 
 
-def release_tool(tool: Any, *, retire: bool = False) -> None:
-    """Close the session an ``MCPTool`` keeps open without waiting; safe from any thread.
+# The same close: the name the owner of a server's tools uses when it forgets them.
+forget_tool = close_tool
 
-    With ``retire=True`` the tool is finished: a later call through a reference somebody kept
-    raises ``ConnectionError`` at once and opens no session that nobody would close. The owner
-    of a server uses it when it disconnects the server.
-    """
+
+def release_tool(tool: Any) -> None:
+    """``close_tool`` without waiting; safe from any thread."""
     owner = _owner_of(tool)
     if owner is not None:
-        owner.submit(_Close(retire=retire))
-
-
-async def forget_tool(tool: Any) -> None:
-    """Retire an ``MCPTool`` and wait until nothing of it runs any more.
-
-    Once this returns, its sessions are closed and no call or token refresh of it is left, so
-    nothing uses or writes its tokens afterwards: a sign-out deletes the token cache after it.
-    """
-    owner = _owner_of(tool)
-    if owner is not None:
-        await asyncio.wrap_future(owner.submit(_Close(retire=True)))
+        owner.submit(_Close())
 
 
 class MCPTool:

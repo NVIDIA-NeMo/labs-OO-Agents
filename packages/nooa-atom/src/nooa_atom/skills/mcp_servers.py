@@ -1127,7 +1127,7 @@ class MCPServers:
             # This view opened the server: close the session the tool keeps (for a stdio server,
             # the process), for good, so a reference somebody kept cannot open another one.
             # A server shared from a parent stays the parent's to close.
-            release_tool(tool, retire=True)
+            release_tool(tool)
         self._borrowed.discard(name)
         self._connected_requests.pop(name, None)
         attr = attr_name(name)

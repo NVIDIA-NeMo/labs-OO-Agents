@@ -503,7 +503,7 @@ def _recording(released):
 
     def submit(owner, message):
         released.append(owner)
-        if isinstance(message, mcp_tool._Close) and message.retire:
+        if isinstance(message, mcp_tool._Close):
             owner._shut = True
         answered = concurrent.futures.Future()
         answered.set_result(None)
