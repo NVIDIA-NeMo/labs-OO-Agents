@@ -11,9 +11,10 @@ import pytest
 
 from nooa import Agent, DecideStrategy, strategy
 from nooa.decisions.client import BooleanAnswer, DecisionRequest, DecisionResponse
+from nooa.llm.testing import FakeLLM, fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.hooks import set_hooks
 from nooa.strategies import CurrentCall, GenerationStrategy, PredictStrategy, RuntimeServices
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(value: str) -> LLMResponse:
@@ -25,10 +26,8 @@ def _resp(value: str) -> LLMResponse:
     )
 
 
-def _llm(model: str, value: str) -> FakeLLMClient:
-    client = FakeLLMClient(scripted_responses=[_resp(value)])
-    client.model = model
-    return client
+def _llm(model: str, value: str) -> FakeLLM:
+    return fake_llm(_resp(value), model=model)
 
 
 class FakeDecisionModel:
@@ -211,9 +210,9 @@ async def test_call_site_llm_override_wins_and_is_observable(routing_hooks: Rout
 
     assert await agent.summarize("hello", llm=override_llm) == "override"  # pyright: ignore[reportCallIssue]
 
-    assert default_llm.call_count == 0
-    assert decorator_llm.call_count == 0
-    assert override_llm.call_count == 1
+    assert len(default_llm.requests) == 0
+    assert len(decorator_llm.requests) == 0
+    assert len(override_llm.requests) == 1
     assert routing_hooks.generations[-1]["llm.model_name"] == "override-model"
     assert routing_hooks.generations[-1]["llm.selection_source"] == "call_site"
 
@@ -244,8 +243,8 @@ async def test_nested_generation_inherits_routing_metadata(
 
     assert await agent.summarize("hello", llm=override_llm) == "nested"  # pyright: ignore[reportCallIssue]
 
-    assert default_llm.call_count == 0
-    assert override_llm.call_count == 1
+    assert len(default_llm.requests) == 0
+    assert len(override_llm.requests) == 1
     assert [g["strategy"] for g in routing_hooks.generations] == ["NESTED", "PREDICT"]
     for generation in routing_hooks.generations:
         assert generation["llm.model_name"] == "override-model"
@@ -268,8 +267,8 @@ async def test_decorator_llm_selection_is_observable(routing_hooks: RoutingHooks
 
     assert await agent.summarize("hello") == "decorator"
 
-    assert default_llm.call_count == 0
-    assert decorator_llm.call_count == 1
+    assert len(default_llm.requests) == 0
+    assert len(decorator_llm.requests) == 1
     assert routing_hooks.generations[-1]["llm.model_name"] == "decorator-model"
     assert routing_hooks.generations[-1]["llm.selection_source"] == "decorator"
 
@@ -290,7 +289,7 @@ async def test_native_decision_model_selection_is_observable(
 
     assert await RoutingAgent().urgent("production is down") is True
 
-    assert llm.call_count == 0
+    assert len(llm.requests) == 0
     generation = routing_hooks.generations[-1]
     assert generation["decision.mode"] == "native"
     assert generation["decision.model_name"] == "decision-model"
@@ -323,7 +322,7 @@ async def test_method_decision_model_selection_is_observable(
 
     assert await RoutingAgent().urgent("production is down") is True
 
-    assert llm.call_count == 0
+    assert len(llm.requests) == 0
     generation = routing_hooks.generations[-1]
     assert generation["decision.mode"] == "native"
     assert generation["decision.model_name"] == "method-decision-model"
@@ -348,7 +347,7 @@ async def test_call_site_decision_model_selection_is_observable(
 
     assert await RoutingAgent().urgent("production is down", decision_model=call_model) is True
 
-    assert llm.call_count == 0
+    assert len(llm.requests) == 0
     generation = routing_hooks.generations[-1]
     assert generation["decision.model_name"] == "call-decision-model"
     assert generation["decision.selection_source"] == "call_site"
@@ -369,7 +368,7 @@ async def test_agent_default_llm_selection_is_observable(routing_hooks: RoutingH
 
     assert await agent.summarize("hello") == "default"
 
-    assert default_llm.call_count == 1
+    assert len(default_llm.requests) == 1
     assert routing_hooks.generations[-1]["llm.model_name"] == "default-model"
     assert routing_hooks.generations[-1]["llm.selection_source"] == "agent_default"
 
@@ -391,6 +390,6 @@ async def test_user_parameter_named_llm_is_not_consumed_as_framework_override(
 
     assert await agent.summarize(llm="customer-visible-label") == "ok"
 
-    assert default_llm.call_count == 1
+    assert len(default_llm.requests) == 1
     assert routing_hooks.generations[-1]["llm.model_name"] == "default-model"
     assert routing_hooks.generations[-1]["llm.selection_source"] == "agent_default"

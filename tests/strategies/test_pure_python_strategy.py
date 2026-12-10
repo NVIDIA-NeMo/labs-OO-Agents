@@ -11,7 +11,7 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.llm.testing import fake_llm
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
+from nooa.llm_types import LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -25,7 +25,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class TestPurePythonStrategyProperties:
@@ -158,8 +158,8 @@ class TestPurePythonStrategyExecute:
     async def test_execute_uses_max_iterations(self):
         """execute() should respect custom max_iterations config."""
         from nooa.errors import GenerationError
+        from nooa.llm.testing import fake_llm
         from nooa.strategies.pure_python import PurePythonStrategy
-        from nooa.unifiedllm import FakeLLMClient
 
         class TestAgent(Agent, llm=_TEST_LLM):
             @strategy(PurePythonStrategy(max_iterations=2, max_retries=10))
@@ -168,15 +168,13 @@ class TestPurePythonStrategyExecute:
                 ...
 
         # LLM generates code that never returns (exceeds max_iterations)
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("# Iteration 1\nprint('no return')"),
-                _resp("# Iteration 2\nprint('still no return')"),
-                _resp("# Iteration 3 (should not be reached)\nprint('extra')"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("# Iteration 1\nprint('no return')"),
+            _resp("# Iteration 2\nprint('still no return')"),
+            _resp("# Iteration 3 (should not be reached)\nprint('extra')"),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         with pytest.raises(GenerationError) as exc_info:
             await agent_instance.never_completes()
@@ -190,8 +188,8 @@ class TestPurePythonStrategyExecute:
     @pytest.mark.asyncio
     async def test_llm_messages_added_to_history_with_content(self):
         """LLM assistant messages should be added to history."""
+        from nooa.llm.testing import fake_llm
         from nooa.strategies.pure_python import PurePythonStrategy
-        from nooa.unifiedllm import FakeLLMClient
 
         class TestAgent(Agent, llm=_TEST_LLM):
             @strategy(PurePythonStrategy(max_iterations=5))
@@ -200,14 +198,12 @@ class TestPurePythonStrategyExecute:
                 ...
 
         # LLM generates exploratory code, then the actual solution
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp('print("calculating")'),  # First turn: exploratory code
-                _resp("return x + 10"),  # Second turn: actual solution
-            ]
+        scripted_llm = fake_llm(
+            _resp('print("calculating")'),  # First turn: exploratory code
+            _resp("return x + 10"),  # Second turn: actual solution
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
         result = await agent_instance.solve_task(5)
 
         # Verify result is correct
@@ -249,9 +245,9 @@ class TestPurePythonFencedCodeBlocks:
         fenced_code = """```python
 return x * 2
 ```"""
-        fake_llm = FakeLLMClient(scripted_responses=[_resp(fenced_code)])
+        scripted_llm = fake_llm(_resp(fenced_code))
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
         result = await agent_instance.process(21)
 
         assert result == 42
@@ -271,9 +267,9 @@ return x * 2
         fenced_code = """```
 return f"Hello, {name}!"
 ```"""
-        fake_llm = FakeLLMClient(scripted_responses=[_resp(fenced_code)])
+        scripted_llm = fake_llm(_resp(fenced_code))
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
         result = await agent_instance.greet("World")
 
         assert result == "Hello, World!"
@@ -300,9 +296,9 @@ for item in self.items:
     result.append(item * 2)
 return result
 ```"""
-        fake_llm = FakeLLMClient(scripted_responses=[_resp(fenced_code)])
+        scripted_llm = fake_llm(_resp(fenced_code))
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
         result = await agent_instance.process_items()
 
         assert result == [2, 4, 6, 8, 10]
@@ -321,9 +317,9 @@ return result
         fenced_code = """```python
 return x + 1
 ```"""
-        fake_llm = FakeLLMClient(scripted_responses=[_resp(fenced_code)])
+        scripted_llm = fake_llm(_resp(fenced_code))
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
         result = await agent_instance.compute(5)
 
         assert result == 6
@@ -364,15 +360,15 @@ class TestPurePythonMalformedOutputs:
 return x + y
 </tool_code>"""
 
-        fake_llm = FakeLLMClient(scripted_responses=[_resp(wrapped_response)])
+        scripted_llm = fake_llm(_resp(wrapped_response))
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         # Should succeed - XML wrapper is stripped
         result = await agent_instance.simple_add(10, 32)
 
         assert result == 42
-        assert fake_llm.call_count == 1
+        assert len(scripted_llm.requests) == 1
 
     @pytest.mark.asyncio
     async def test_xml_wrapper_with_attributes_is_stripped(self):
@@ -395,15 +391,15 @@ result = a + b
 return result
 </tool_code>"""
 
-        fake_llm = FakeLLMClient(scripted_responses=[_resp(wrapped_response)])
+        scripted_llm = fake_llm(_resp(wrapped_response))
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         # Should succeed - XML wrapper is stripped
         result = await agent_instance.calculate_single(123, 456, "add these numbers")
 
         assert result == 579  # 123 + 456
-        assert fake_llm.call_count == 1
+        assert len(scripted_llm.requests) == 1
 
     @pytest.mark.asyncio
     async def test_nested_xml_tags_cause_clear_error(self):
@@ -424,14 +420,12 @@ return x * 2
 </inner>
 </outer>"""
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(nested_response),
-                _resp(nested_response),  # Still wrong on retry
-            ]
+        scripted_llm = fake_llm(
+            _resp(nested_response),
+            _resp(nested_response),  # Still wrong on retry
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         with pytest.raises(GenerationError):
             await agent_instance.compute(21)
@@ -463,20 +457,18 @@ return f"Hello, {name}!"
 </inner>
 </outer>"""
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(nested_response),
-                _resp('return f"Hello, {name}!"'),  # Fixed response
-            ]
+        scripted_llm = fake_llm(
+            _resp(nested_response),
+            _resp('return f"Hello, {name}!"'),  # Fixed response
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         # Should succeed after retry
         result = await agent_instance.greet("World")
 
         assert result == "Hello, World!"
-        assert fake_llm.call_count == 2
+        assert len(scripted_llm.requests) == 2
 
     @pytest.mark.asyncio
     async def test_xml_in_python_string_is_preserved(self):
@@ -496,9 +488,9 @@ return f"Hello, {name}!"
         # Response is plain Python that returns an XML string
         response = 'return "<config><option>value</option></config>"'
 
-        fake_llm = FakeLLMClient(scripted_responses=[_resp(response)])
+        scripted_llm = fake_llm(_resp(response))
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         result = await agent_instance.get_xml_config()
 
@@ -527,15 +519,15 @@ return result
 ```
 </tool_code>"""
 
-        fake_llm = FakeLLMClient(scripted_responses=[_resp(wrapped_response)])
+        scripted_llm = fake_llm(_resp(wrapped_response))
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         # Should succeed - both XML and markdown wrappers are stripped
         result = await agent_instance.calculate_single(100, 50, "add these numbers")
 
         assert result == 150
-        assert fake_llm.call_count == 1
+        assert len(scripted_llm.requests) == 1
 
     @pytest.mark.asyncio
     async def test_history_retains_provider_turn_after_xml_stripping(self):
@@ -552,9 +544,9 @@ return result
 return x + 1
 </tool_code>"""
 
-        fake_llm = FakeLLMClient(scripted_responses=[_resp(wrapped_response)])
+        scripted_llm = fake_llm(_resp(wrapped_response))
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         result = await agent_instance.compute(5)
 
@@ -661,13 +653,11 @@ class TestPurePythonTurnEvents:
                 ...
 
         # Single turn: return directly
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("return 42"),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         # Capture turn events via event handler
         captured_events = []
@@ -716,15 +706,13 @@ class TestPurePythonTurnEvents:
                 ...
 
         # Always return empty (trigger error path)
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(""),
-                _resp(""),
-                _resp(""),  # Extra for exhaustion
-            ]
+        scripted_llm = fake_llm(
+            _resp(""),
+            _resp(""),
+            _resp(""),  # Extra for exhaustion
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         # Capture turn events via event handler
         captured_events = []
@@ -763,14 +751,12 @@ class TestPurePythonTurnEvents:
                 ...
 
         # Two turns: first sets x, second returns x
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("x = 42"),  # First turn: no return
-                _resp("return x"),  # Second turn: return
-            ]
+        scripted_llm = fake_llm(
+            _resp("x = 42"),  # First turn: no return
+            _resp("return x"),  # Second turn: return
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         # Capture turn events via event handler
         captured_events = []
@@ -804,8 +790,8 @@ class TestPurePythonTurnEvents:
                 """Compute a value."""
                 ...
 
-        fake_llm = FakeLLMClient(scripted_responses=[_resp("return 42")])
-        agent_instance = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_resp("return 42"))
+        agent_instance = TestAgent(llm=scripted_llm)
 
         captured_events = []
 
@@ -838,8 +824,8 @@ class TestPurePythonTurnEvents:
                 """Compute a value."""
                 ...
 
-        fake_llm = FakeLLMClient(scripted_responses=[_resp("return 42")])
-        agent_instance = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_resp("return 42"))
+        agent_instance = TestAgent(llm=scripted_llm)
 
         # Track emitted events
         emitted_count = {"before": 0, "after": 0}
@@ -879,14 +865,12 @@ class TestPurePythonTurnEvents:
                 ...
 
         # Multi-turn execution
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("x = 1"),
-                _resp("y = 2"),
-                _resp("return x + y"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("x = 1"),
+            _resp("y = 2"),
+            _resp("return x + y"),
         )
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         captured_events = []
 

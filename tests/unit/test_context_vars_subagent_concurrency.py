@@ -33,8 +33,9 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.agent import _parent_agent_var
+from nooa.llm.testing import FakeLLM, fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -50,8 +51,8 @@ def _resp(content: str) -> LLMResponse:
     )
 
 
-def _llm(*responses: str) -> FakeLLMClient:
-    return FakeLLMClient([_resp(r) for r in responses])
+def _llm(*responses: str) -> FakeLLM:
+    return fake_llm(*[_resp(r) for r in responses])
 
 
 # ---------------------------------------------------------------------------
@@ -519,7 +520,7 @@ class TestExceptionPathContextCleanup:
                 ...
 
         # The code raises every time → PurePythonStrategy retries → GenerationError
-        llm = FakeLLMClient([_resp("raise RuntimeError('boom')") for _ in range(10)])
+        llm = fake_llm(*[_resp("raise RuntimeError('boom')") for _ in range(10)])
         parent = ExplodingParent(llm=llm)
 
         with pytest.raises(GenerationError):
@@ -647,8 +648,8 @@ class TestScopedBlocksIsolation:
         the parent's strategy context blocks, causing incorrect prompting.
         """
         # Use CodeActStrategy for the outer parent so _scoped_blocks_var is set
+        from nooa.llm import ToolCall
         from nooa.strategies import CodeActStrategy
-        from nooa.unifiedllm import ToolCall
 
         def _tool_call(code: str) -> ToolCall:
             import json
@@ -698,15 +699,13 @@ class TestScopedBlocksIsolation:
 
         # Response ordering matters: inner.compute() is called DURING execute_code,
         # so its PurePythonStrategy LLM call happens between the two CodeAct calls.
-        llm = FakeLLMClient(
-            [
-                # 1. Outer's CodeActStrategy: execute this code block
-                _codeact_resp("inner = self.Inner()\nresult = await inner.compute()"),
-                # 2. Inner's PurePythonStrategy: consumed DURING execute_code of step 1
-                _resp("return 42"),
-                # 3. Outer's CodeActStrategy: return_result (after code block completes)
-                _codeact_return(42),
-            ]
+        llm = fake_llm(
+            # 1. Outer's CodeActStrategy: execute this code block
+            _codeact_resp("inner = self.Inner()\nresult = await inner.compute()"),
+            # 2. Inner's PurePythonStrategy: consumed DURING execute_code of step 1
+            _resp("return 42"),
+            # 3. Outer's CodeActStrategy: return_result (after code block completes)
+            _codeact_return(42),
         )
 
         outer = Outer(llm=llm)
@@ -764,7 +763,7 @@ class TestScopedBlocksIsolation:
         from nooa.context_blocks import ScopedContext
         from nooa.context_blocks.scoped import _scoped_blocks_var
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class Child(Agent, llm=llm):
             async def observe_scope(self):

@@ -16,17 +16,12 @@ from nooa.context_blocks import (
     ToolCallEvent,
 )
 from nooa.events import PythonOutput, Task
+from nooa.llm import CacheBoundary, Output, Reasoning, Text, ToolCall
 from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.codeact_v2 import CodeActV2
-from nooa.unifiedllm import (
-    AssistantReasoning,
-    AssistantText,
-    CacheBoundary,
-    FakeLLMClient,
-    LLMResponse,
-    ToolCall,
-)
 
 
 def _python_cell(code: str, call_id: str = "call_1") -> ToolCall:
@@ -57,15 +52,11 @@ async def test_current_call_id_matches_events(strategy_type, tool_name):
         "return_result({'count': len(events), 'id': call.id, "
         "'tag': getattr(call, 'task_tag', None)})"
     )
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                tool_calls=[
-                    ToolCall(id="cell", name=tool_name, arguments=json.dumps({"code": code}))
-                ],
-                finish_reason="tool_calls",
-            )
-        ]
+    llm = fake_llm(
+        LLMResponse(
+            tool_calls=[ToolCall(id="cell", name=tool_name, arguments=json.dumps({"code": code}))],
+            finish_reason="tool_calls",
+        ),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -107,7 +98,7 @@ async def test_helper_from_an_ended_call_prints_into_the_next_calls_cell(strateg
             finish_reason="tool_calls",
         )
 
-    llm = FakeLLMClient(scripted_responses=[cell(define, "a"), cell(use, "b")])
+    llm = fake_llm(cell(define, "a"), cell(use, "b"))
 
     class TestAgent(Agent, llm=llm):
         @strategy(strategy_type(config=CodeActConfig(prefill=None)))
@@ -165,11 +156,9 @@ def test_cell_state_lists_cell_helpers_with_their_docstring():
 
 @pytest.mark.asyncio
 async def test_opaque_return_validation_hint_names_python_cell():
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _response("return_result(42)"),
-            _response("return_result(json)", "fixed"),
-        ]
+    llm = fake_llm(
+        _response("return_result(42)"),
+        _response("return_result(json)", "fixed"),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -190,11 +179,9 @@ async def test_opaque_return_validation_hint_names_python_cell():
 
 @pytest.mark.asyncio
 async def test_integer_collapse_succeeds_without_warning():
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _response('self.events.collapse("1..2", 3, summary_text="combined recap")'),
-            _response("return_result('done')", "finish"),
-        ]
+    llm = fake_llm(
+        _response('self.events.collapse("1..2", 3, summary_text="combined recap")'),
+        _response("return_result('done')", "finish"),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -209,8 +196,8 @@ async def test_integer_collapse_succeeds_without_warning():
             agent.event_manager.add(Task(prompt=f"earlier work {i}"))
         agent.events.collapse("1", "2", summary_text="earlier recap")
         assert await agent.answer() == "done"
-        assert "Please use strings" not in str(llm.last_messages)
-        assert "Warning: self.events.collapse" not in str(llm.last_messages)
+        assert "Please use strings" not in str(request_messages(llm.requests[-1].turns))
+        assert "Warning: self.events.collapse" not in str(request_messages(llm.requests[-1].turns))
         assert agent.events["1..3"].summary_text == "combined recap"
         assert agent.events["1..3"].children_tags == ["1..2", "3"]
     finally:
@@ -223,23 +210,21 @@ async def test_a_real_return_result_tool_error_gets_the_tool_form_and_no_old_tip
     from nooa.interactive import Done, NeedInput
     from nooa.strategies.codeact import CodeActStrategy
 
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                parts=(ToolCall(id="bad", name="return_result", arguments='{"result": "x"}'),),
-                finish_reason="tool_calls",
-            ),
-            LLMResponse(
-                parts=(
-                    ToolCall(
-                        id="ok",
-                        name="return_result",
-                        arguments=json.dumps({"result": {"explanation": "done"}}),
-                    ),
+    llm = fake_llm(
+        LLMResponse(
+            parts=(ToolCall(id="bad", name="return_result", arguments='{"result": "x"}'),),
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(
+            parts=(
+                ToolCall(
+                    id="ok",
+                    name="return_result",
+                    arguments=json.dumps({"result": {"explanation": "done"}}),
                 ),
-                finish_reason="tool_calls",
             ),
-        ]
+            finish_reason="tool_calls",
+        ),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -280,14 +265,12 @@ async def test_invalid_results_have_their_own_budget_and_say_the_attempt():
             finish_reason="tool_calls",
         )
 
-    llm = FakeLLMClient(
-        scripted_responses=[
-            cell("return_result('not a number')", "r1"),
-            cell("1 / 0", "e1"),
-            cell("return_result('still not')", "r2"),
-            cell("1 / 0", "e2"),
-            cell("return_result(42)", "ok"),
-        ]
+    llm = fake_llm(
+        cell("return_result('not a number')", "r1"),
+        cell("1 / 0", "e1"),
+        cell("return_result('still not')", "r2"),
+        cell("1 / 0", "e2"),
+        cell("return_result(42)", "ok"),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -300,7 +283,7 @@ async def test_invalid_results_have_their_own_budget_and_say_the_attempt():
     try:
         # Before: 2 invalid results + 2 cell errors = 4 errors >= max_retries 3.
         assert await agent.answer() == 42
-        rendered = str(llm.last_messages)
+        rendered = str(request_messages(llm.requests[-1].turns))
     finally:
         await agent.aclose()
     attempt = "The turn goes on: fix the value and call return_result again (retry {} of 2)."
@@ -315,17 +298,15 @@ async def test_provider_return_result_value_is_the_field_when_the_type_has_one()
     class Scored(BaseModel):
         value: int
 
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                parts=(ToolCall(id="a", name="return_result", arguments='{"value": 7}'),),
-                finish_reason="tool_calls",
-            ),
-            LLMResponse(
-                parts=(ToolCall(id="b", name="return_result", arguments='{"value": 8}'),),
-                finish_reason="tool_calls",
-            ),
-        ]
+    llm = fake_llm(
+        LLMResponse(
+            parts=(ToolCall(id="a", name="return_result", arguments='{"value": 7}'),),
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(
+            parts=(ToolCall(id="b", name="return_result", arguments='{"value": 8}'),),
+            finish_reason="tool_calls",
+        ),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -355,17 +336,15 @@ async def test_provider_return_result_with_one_value_finishes_like_the_builtin(k
         real_flush(self)
 
     monkeypatch.setattr(HarnessMetrics, "flush_to_span", flush)
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                parts=(ToolCall(id="bad", name="return_result", arguments=json.dumps({key: "x"})),),
-                finish_reason="tool_calls",
-            ),
-            LLMResponse(
-                parts=(ToolCall(id="ok", name="return_result", arguments=json.dumps({key: 42})),),
-                finish_reason="tool_calls",
-            ),
-        ]
+    llm = fake_llm(
+        LLMResponse(
+            parts=(ToolCall(id="bad", name="return_result", arguments=json.dumps({key: "x"})),),
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(
+            parts=(ToolCall(id="ok", name="return_result", arguments=json.dumps({key: 42})),),
+            finish_reason="tool_calls",
+        ),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -377,12 +356,12 @@ async def test_provider_return_result_with_one_value_finishes_like_the_builtin(k
     agent = TestAgent()
     try:
         assert await agent.answer() == 42
-        rendered = str(llm.last_messages)
+        rendered = str(request_messages(llm.requests[-1].turns))
         # The same validation and retry as the builtin, in the alias wording.
         assert "and that value isn't a valid result:" in rendered
         assert "Invalid result" not in rendered
         assert "Unknown tool" not in rendered
-        assert [tool.name for tool in llm.last_tools] == ["python_cell"]
+        assert [tool.name for tool in llm.requests[-1].tools] == ["python_cell"]
     finally:
         await agent.aclose()
     assert sum(a.get("harness.return_result_tool_alias.count", 0) for a in flushed) == 2
@@ -393,29 +372,27 @@ async def test_aliased_return_result_says_how_it_was_taken_and_shows_the_cell_fo
     """The alias says it was taken as return_result(x); an invalid value gets the cell form."""
     from nooa.interactive import Done, NeedInput
 
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                parts=(
-                    ToolCall(
-                        id="bad",
-                        name="return_result",
-                        arguments=json.dumps({"value": "NeedInput(question='which?')"}),
-                    ),
+    llm = fake_llm(
+        LLMResponse(
+            parts=(
+                ToolCall(
+                    id="bad",
+                    name="return_result",
+                    arguments=json.dumps({"value": "NeedInput(question='which?')"}),
                 ),
-                finish_reason="tool_calls",
             ),
-            LLMResponse(
-                parts=(
-                    ToolCall(
-                        id="ok",
-                        name="return_result",
-                        arguments=json.dumps({"result": {"explanation": "done"}}),
-                    ),
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(
+            parts=(
+                ToolCall(
+                    id="ok",
+                    name="return_result",
+                    arguments=json.dumps({"result": {"explanation": "done"}}),
                 ),
-                finish_reason="tool_calls",
             ),
-        ]
+            finish_reason="tool_calls",
+        ),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -462,14 +439,12 @@ async def test_aliased_return_result_says_how_it_was_taken_and_shows_the_cell_fo
 
 @pytest.mark.asyncio
 async def test_provider_return_result_gets_single_tool_recovery_guidance():
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                parts=(ToolCall(id="bad", name="return_result", arguments='{"a": 4, "b": 2}'),),
-                finish_reason="tool_calls",
-            ),
-            _response("return_result(42)", "fixed"),
-        ]
+    llm = fake_llm(
+        LLMResponse(
+            parts=(ToolCall(id="bad", name="return_result", arguments='{"a": 4, "b": 2}'),),
+            finish_reason="tool_calls",
+        ),
+        _response("return_result(42)", "fixed"),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -481,8 +456,10 @@ async def test_provider_return_result_gets_single_tool_recovery_guidance():
     agent = TestAgent()
     try:
         assert await agent.answer() == 42
-        assert "return_result is a Python builtin, not a provider tool" in str(llm.last_messages)
-        assert [tool.name for tool in llm.last_tools] == ["python_cell"]
+        assert "return_result is a Python builtin, not a provider tool" in str(
+            request_messages(llm.requests[-1].turns)
+        )
+        assert [tool.name for tool in llm.requests[-1].tools] == ["python_cell"]
     finally:
         await agent.aclose()
 
@@ -496,8 +473,8 @@ async def test_provider_return_result_gets_single_tool_recovery_guidance():
     ],
 )
 async def test_inline_completed_value_survives_into_next_invocation(strategy_type, tool_name):
-    llm = FakeLLMClient(
-        scripted_responses=[
+    llm = fake_llm(
+        *[
             LLMResponse(
                 parts=(ToolCall(id=str(i), name=tool_name, arguments=json.dumps({"code": code})),),
                 finish_reason="tool_calls",
@@ -516,7 +493,7 @@ async def test_inline_completed_value_survives_into_next_invocation(strategy_typ
     try:
         assert await agent.answer() == "83810205"
         assert await agent.answer() == "done"
-        assert "83810205" in str(llm.last_messages)
+        assert "83810205" in str(request_messages(llm.requests[-1].turns))
         outputs = [e for e in agent.event_manager.all_events() if isinstance(e, PythonOutput)]
         assert outputs[0].value == "83810205"
     finally:
@@ -530,23 +507,21 @@ async def test_inline_completed_value_survives_into_next_invocation(strategy_typ
 @pytest.mark.parametrize("arguments", ["[]", '"text"', "null", "42"])
 @pytest.mark.asyncio
 async def test_non_object_arguments_allow_model_recovery(arguments, strategy_type, tool_name):
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                parts=(ToolCall(id="bad", name=tool_name, arguments=arguments),),
-                finish_reason="tool_calls",
-            ),
-            LLMResponse(
-                parts=(
-                    ToolCall(
-                        id="fixed",
-                        name=tool_name,
-                        arguments=json.dumps({"code": "return_result(42)"}),
-                    ),
+    llm = fake_llm(
+        LLMResponse(
+            parts=(ToolCall(id="bad", name=tool_name, arguments=arguments),),
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(
+            parts=(
+                ToolCall(
+                    id="fixed",
+                    name=tool_name,
+                    arguments=json.dumps({"code": "return_result(42)"}),
                 ),
-                finish_reason="tool_calls",
             ),
-        ]
+            finish_reason="tool_calls",
+        ),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -558,7 +533,9 @@ async def test_non_object_arguments_allow_model_recovery(arguments, strategy_typ
     agent = TestAgent()
     try:
         assert await agent.answer() == 42
-        assert "tool arguments must be a JSON object" in str(llm.last_messages)
+        assert "tool arguments must be a JSON object" in str(
+            request_messages(llm.requests[-1].turns)
+        )
     finally:
         await agent.aclose()
 
@@ -567,17 +544,11 @@ async def test_non_object_arguments_allow_model_recovery(arguments, strategy_typ
 async def test_text_only_retry_preserves_response_and_uses_python_cell():
     original = LLMResponse(
         parts=(
-            AssistantReasoning(text="reasoning", native={"opaque": "retained"}),
-            AssistantText(text="I will calculate the result."),
+            Reasoning(text="reasoning", native={"opaque": "retained"}),
+            Text(text="I will calculate the result."),
         ),
     )
-
-    class RecordingLLM(FakeLLMClient):
-        async def acall(self, messages, **kwargs):
-            self.request_messages = list(messages)
-            return await super().acall(messages, **kwargs)
-
-    llm = RecordingLLM(scripted_responses=[original, _response("return_result(42)")])
+    llm = fake_llm(original, _response("return_result(42)"))
 
     class TestAgent(Agent, llm=llm):
         @strategy(CodeActV2(config=CodeActConfig(prefill=None)))
@@ -588,25 +559,24 @@ async def test_text_only_retry_preserves_response_and_uses_python_cell():
     # The state block after the boundary is inspected on the retry request.
     agent = TestAgent(render_config=RenderConfig(live_context=DynamicLiveContext()))
     assert await agent.answer() == 42
-    assert agent.event_manager[original.id] is original
-    assert any(message is original for message in llm.request_messages)
+    # The text-only reply is kept as it came (reasoning data included) and sent back.
+    stored = agent.event_manager.filter(type="LLMResponse")
+    assert stored[0].parts == original.parts
+    retry = llm.requests[-1].turns
+    assert any(isinstance(turn, Output) and turn.parts == original.parts for turn in retry)
     assert dict(original.parts[0].native) == {"opaque": "retained"}
     feedback = [
         message["content"]
-        for message in llm.last_messages
+        for message in request_messages(retry)
         if "last reply was plain text" in str(message.get("content", ""))
     ]
     assert len(feedback) == 1
     assert "python_cell" in feedback[0]
     assert "execute_python" not in feedback[0]
     assert "preserved" in feedback[0]
-    boundary = next(
-        i for i, message in enumerate(llm.request_messages) if isinstance(message, CacheBoundary)
-    )
+    boundary = next(i for i, turn in enumerate(retry) if isinstance(turn, CacheBoundary))
     state_indices = [
-        i
-        for i, message in enumerate(llm.request_messages)
-        if "## Python cell state" in str(message.get("content", ""))
+        i for i, turn in enumerate(retry) if "## Python cell state" in str(request_messages([turn]))
     ]
     assert state_indices
     assert all(i > boundary for i in state_indices)
@@ -638,7 +608,7 @@ async def test_python_cell_describes_effective_restrictions_once_and_matches_val
         )
     restrictions = RestrictionsConfig(**options)
     cell_strategy = CodeActV2(config=CodeActConfig(prefill=None, restrictions=restrictions))
-    llm = FakeLLMClient([_response("return_result(42)")])
+    llm = fake_llm(_response("return_result(42)"))
 
     class TestAgent(Agent, llm=llm):
         @strategy(cell_strategy)
@@ -651,11 +621,11 @@ async def test_python_cell_describes_effective_restrictions_once_and_matches_val
         assert await agent.answer() == 42
     finally:
         await agent.aclose()
-    [tool] = llm.calls[0].tools
+    [tool] = llm.requests[0].tools
     assert tool.name == "python_cell"
     description = tool.description
     assert description.count(cell_strategy._restrictions_text()) == 1
-    messages = "\n".join(str(m.get("content", "")) for m in llm.calls[0].messages)
+    messages = "\n".join(str(m.get("content", "")) for m in request_messages(llm.requests[0].turns))
     assert cell_strategy._restrictions_text() not in messages
     for atom_only in ("self.jobs", "self.shell", "Subagent", "Shell"):
         assert atom_only not in description
@@ -715,9 +685,9 @@ def test_restriction_docs_use_captured_config_not_later_global_overrides(monkeyp
 
 @pytest.mark.asyncio
 async def test_explicit_return_completes_with_only_python_cell_tool():
-    fake_llm = FakeLLMClient(scripted_responses=[_response("return 42")])
+    scripted_llm = fake_llm(_response("return 42"))
 
-    class TestAgent(Agent, llm=fake_llm):
+    class TestAgent(Agent, llm=scripted_llm):
         @strategy(CodeActV2(config=CodeActConfig(prefill=None)))
         async def answer(self) -> int:
             """Return an integer."""
@@ -725,17 +695,17 @@ async def test_explicit_return_completes_with_only_python_cell_tool():
 
     agent = TestAgent()
     assert await agent.answer() == 42
-    assert [tool.name for tool in fake_llm.last_tools or []] == ["python_cell"]
+    assert [tool.name for tool in scripted_llm.requests[-1].tools or []] == ["python_cell"]
     system_prompt = "\n".join(
         str(message.get("content", ""))
-        for message in fake_llm.last_messages
+        for message in request_messages(scripted_llm.requests[-1].turns)
         if message.get("role") == "system"
     )
     assert "<strategy_prompt" not in system_prompt
     assert "## Strategy" not in system_prompt
     assert "execute_python" not in system_prompt
     assert "python_cell()" in system_prompt
-    tool = (fake_llm.last_tools or [])[0]
+    tool = (scripted_llm.requests[-1].tools or [])[0]
     assert "current method call's Python session" in tool.description
     normalized_description = " ".join(tool.description.split())
     assert "caller controls whether locals survive" in normalized_description
@@ -774,14 +744,12 @@ async def test_explicit_return_completes_with_only_python_cell_tool():
     "expression, value", [("'working notes'", None), ("42", 42), ("[1, 2]", [1, 2])]
 )
 async def test_trailing_expression_does_not_complete(expression, value):
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _response(expression, "call_1"),
-            _response("return 'done'", "call_2"),
-        ]
+    scripted_llm = fake_llm(
+        _response(expression, "call_1"),
+        _response("return 'done'", "call_2"),
     )
 
-    class TestAgent(Agent, llm=fake_llm):
+    class TestAgent(Agent, llm=scripted_llm):
         @strategy(CodeActV2(config=CodeActConfig(prefill=None)))
         async def answer(self) -> str:
             """Return a string."""
@@ -827,9 +795,9 @@ def test_lite_strategy_is_not_exported():
 
 @pytest.mark.asyncio
 async def test_return_result_is_available_inside_python_cells():
-    fake_llm = FakeLLMClient(scripted_responses=[_response("return_result(41)", "call_1")])
+    scripted_llm = fake_llm(_response("return_result(41)", "call_1"))
 
-    class TestAgent(Agent, llm=fake_llm):
+    class TestAgent(Agent, llm=scripted_llm):
         @strategy(CodeActV2(config=CodeActConfig(prefill=None)))
         async def answer(self) -> int:
             """Return an integer."""
@@ -948,13 +916,13 @@ async def test_imported_capability_is_advertised_and_executes_without_generic_co
         "        ...\n",
         vars(module),
     )
-    llm = FakeLLMClient(scripted_responses=[_response("return_result(root(81))")])
+    llm = fake_llm(_response("return_result(root(81))"))
     agent = module.ImportedAgent(llm=llm)
     try:
         assert await agent.answer() == 9.0
-        assert "from math import sqrt as root" in str(llm.last_messages)
-        assert "<execution_context" not in str(llm.last_messages)
-        assert "<python_cell_context" in str(llm.last_messages)
+        assert "from math import sqrt as root" in str(request_messages(llm.requests[-1].turns))
+        assert "<execution_context" not in str(request_messages(llm.requests[-1].turns))
+        assert "<python_cell_context" in str(request_messages(llm.requests[-1].turns))
     finally:
         await agent.aclose()
 
@@ -979,9 +947,9 @@ async def test_python_cell_owns_the_single_static_execution_context():
 
 @pytest.mark.asyncio
 async def test_python_cell_state_summarizes_initial_state():
-    fake_llm = FakeLLMClient(scripted_responses=[_response("return_result(question)")])
+    scripted_llm = fake_llm(_response("return_result(question)"))
 
-    class TestAgent(Agent, llm=fake_llm):
+    class TestAgent(Agent, llm=scripted_llm):
         @strategy(CodeActV2(config=CodeActConfig(prefill=None)))
         async def answer(self, question: str) -> str:
             """Return the question."""
@@ -992,7 +960,8 @@ async def test_python_cell_state_summarizes_initial_state():
     answer = cast(Any, agent.answer)
     assert await answer("hello", _session_locals=session_locals) == "hello"
     rendered_context = "\n".join(
-        str(message.get("content", "")) for message in fake_llm.last_messages
+        str(message.get("content", ""))
+        for message in request_messages(scripted_llm.requests[-1].turns)
     )
     state_block = rendered_context.split("## Python cell state", 1)[1]
     assert "Previous cell outputs" not in state_block
@@ -1005,14 +974,12 @@ async def test_python_cell_state_summarizes_initial_state():
 
 @pytest.mark.asyncio
 async def test_python_cell_state_lists_user_created_locals():
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _response("working_value = question.upper()", "call_1"),
-            _response("return_result(working_value)", "call_2"),
-        ]
+    scripted_llm = fake_llm(
+        _response("working_value = question.upper()", "call_1"),
+        _response("return_result(working_value)", "call_2"),
     )
 
-    class TestAgent(Agent, llm=fake_llm):
+    class TestAgent(Agent, llm=scripted_llm):
         @strategy(CodeActV2(config=CodeActConfig(prefill=None)))
         async def answer(self, question: str) -> str:
             """Uppercase the question."""
@@ -1022,7 +989,8 @@ async def test_python_cell_state_lists_user_created_locals():
     agent = TestAgent(render_config=RenderConfig(live_context=DynamicLiveContext()))
     assert await agent.answer("hello") == "HELLO"
     rendered_context = "\n".join(
-        str(message.get("content", "")) for message in fake_llm.last_messages
+        str(message.get("content", ""))
+        for message in request_messages(scripted_llm.requests[-1].turns)
     )
     state_block = rendered_context.split("## Python cell state", 1)[1]
     assert (
@@ -1231,13 +1199,11 @@ class _ChainTools:
 async def test_never_awaited_coroutine_warning_becomes_a_one_line_hint():
     """#447: CPython's "coroutine ... was never awaited" + tracemalloc note is
     rewritten to name the call and the fix; the cell output shows only the hint."""
-    llm = FakeLLMClient(
-        scripted_responses=[
-            # An alias hides the call from the static check; the coroutine is
-            # created, never awaited, and collected inside the cell.
-            _response('read = self.tools.read\nread("f.py")\nprint("done")', "alias"),
-            _response("return_result('ok')", "finish"),
-        ]
+    llm = fake_llm(
+        # An alias hides the call from the static check; the coroutine is
+        # created, never awaited, and collected inside the cell.
+        _response('read = self.tools.read\nread("f.py")\nprint("done")', "alias"),
+        _response("return_result('ok')", "finish"),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -1286,17 +1252,15 @@ async def test_aliased_return_result_shows_a_value_field_it_was_given():
     class Answer(BaseModel):
         value: int
 
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                parts=(ToolCall(id="bad", name="return_result", arguments='{"value": "many"}'),),
-                finish_reason="tool_calls",
-            ),
-            LLMResponse(
-                parts=(ToolCall(id="ok", name="return_result", arguments='{"value": 5}'),),
-                finish_reason="tool_calls",
-            ),
-        ]
+    llm = fake_llm(
+        LLMResponse(
+            parts=(ToolCall(id="bad", name="return_result", arguments='{"value": "many"}'),),
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(
+            parts=(ToolCall(id="ok", name="return_result", arguments='{"value": 5}'),),
+            finish_reason="tool_calls",
+        ),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -1331,11 +1295,9 @@ async def test_max_result_retries_zero_fails_on_the_first_invalid_result():
     """0 is a budget, not "unset": the first invalid return_result ends the run."""
     from nooa.errors import GenerationError
 
-    llm = FakeLLMClient(
-        scripted_responses=[
-            _response('return_result("not a number")', "bad"),
-            _response("return_result(42)", "ok"),
-        ]
+    llm = fake_llm(
+        _response('return_result("not a number")', "bad"),
+        _response("return_result(42)", "ok"),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -1361,11 +1323,9 @@ async def test_max_result_retries_counts_retries_after_the_first(invalid, succee
     """max_result_retries=1 is one retry: one invalid value is recoverable, two are not."""
     from nooa.errors import GenerationError
 
-    llm = FakeLLMClient(
-        scripted_responses=[
-            *[_response(f'return_result("bad {i}")', f"bad{i}") for i in range(invalid)],
-            _response("return_result(42)", "ok"),
-        ]
+    llm = fake_llm(
+        *[_response(f'return_result("bad {i}")', f"bad{i}") for i in range(invalid)],
+        _response("return_result(42)", "ok"),
     )
 
     class TestAgent(Agent, llm=llm):
@@ -1378,7 +1338,7 @@ async def test_max_result_retries_counts_retries_after_the_first(invalid, succee
     try:
         if succeeds:
             assert await agent.answer() == 42
-            assert "(retry 1 of 1)" in str(llm.last_messages)
+            assert "(retry 1 of 1)" in str(request_messages(llm.requests[-1].turns))
         else:
             with pytest.raises(GenerationError, match=r"after 2 attempts \(1 retries allowed\)"):
                 await agent.answer()

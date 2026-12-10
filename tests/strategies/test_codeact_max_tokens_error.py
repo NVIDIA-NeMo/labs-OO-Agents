@@ -13,6 +13,10 @@ from nooa import Agent, return_text_as_result, strategy
 from nooa.config import CodeActConfig
 from nooa.errors import GenerationError
 from nooa.events import DebugTrace, Error, Feedback, PythonOutput
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.strategies import codeact as codeact_module
 from nooa.strategies.codeact import (
     CONTINUED_TEXT_NOTE,
@@ -22,9 +26,8 @@ from nooa.strategies.codeact import (
     OUTPUT_TOKENS_EXHAUSTED_MESSAGE,
     CodeActStrategy,
 )
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 def _resp(
@@ -57,15 +60,13 @@ class TestMaxTokensExhaustedError:
                 """A task."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", finish_reason="length"),  # Reasoning ate all tokens
-                _resp("", finish_reason="length"),
-                _resp("", finish_reason="length"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", finish_reason="length"),  # Reasoning ate all tokens
+            _resp("", finish_reason="length"),
+            _resp("", finish_reason="length"),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         with pytest.raises(GenerationError, match="max_tokens"):
             await agent_instance.my_task()
@@ -104,12 +105,10 @@ class TestMaxTokensExhaustedError:
                 ...
 
         agent_instance = TestAgent(
-            llm=FakeLLMClient(
-                scripted_responses=[
-                    _resp("truncated partial", finish_reason="length"),
-                    _resp("truncated partial", finish_reason="length"),
-                    _resp("truncated partial", finish_reason="length"),
-                ]
+            llm=fake_llm(
+                _resp("truncated partial", finish_reason="length"),
+                _resp("truncated partial", finish_reason="length"),
+                _resp("truncated partial", finish_reason="length"),
             )
         )
 
@@ -142,7 +141,7 @@ class TestMaxTokensExhaustedError:
                 {"type": "message", "content": []},
             ]
         )
-        agent_instance = TestAgent(llm=FakeLLMClient(scripted_responses=[response] * 3))
+        agent_instance = TestAgent(llm=fake_llm(*[response] * 3))
 
         with pytest.raises(GenerationError, match="max_tokens"):
             await agent_instance.my_task()
@@ -168,14 +167,12 @@ class TestMaxTokensExhaustedError:
         def _ret(val: str, cid: str = "c2") -> ToolCall:
             return ToolCall(id=cid, name="return_result", arguments=json.dumps({"result": val}))
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", finish_reason="stop"),  # Empty but not length
-                _resp("", tool_calls=[_ret("hello")], finish_reason="tool_calls"),  # Recovery
-            ]
+        scripted_llm = fake_llm(
+            _resp("", finish_reason="stop"),  # Empty but not length
+            _resp("", tool_calls=[_ret("hello")], finish_reason="tool_calls"),  # Recovery
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
         result = await agent_instance.my_task()
         assert result == "hello"
         assert [
@@ -188,7 +185,7 @@ class TestMaxTokensExhaustedError:
             and isinstance(message.get("content"), str)
             and not message["content"].strip()
             and not message.get("tool_calls")
-            for message in fake_llm.last_messages
+            for message in request_messages(scripted_llm.requests[-1].turns)
         )
 
     @pytest.mark.asyncio
@@ -202,13 +199,11 @@ class TestMaxTokensExhaustedError:
                 ...
 
         ret = ToolCall(id="c1", name="return_result", arguments=json.dumps({"result": "ok"}))
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("loop loop loop", finish_reason="length"),
-                _resp("", tool_calls=[ret], finish_reason="tool_calls"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("loop loop loop", finish_reason="length"),
+            _resp("", tool_calls=[ret], finish_reason="tool_calls"),
         )
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
         assert await agent_instance.my_task() == "ok"
         nudges = [
             e
@@ -228,9 +223,7 @@ class TestMaxTokensExhaustedError:
                 """A task."""
                 ...
 
-        agent_instance = TestAgent(
-            llm=FakeLLMClient(scripted_responses=[_resp("", finish_reason="length")])
-        )
+        agent_instance = TestAgent(llm=fake_llm(_resp("", finish_reason="length")))
         with pytest.raises(GenerationError, match="max_tokens"):
             await agent_instance.my_task()
 
@@ -266,13 +259,11 @@ class TestLengthContinuation:
 
     @pytest.mark.asyncio
     async def test_cut_off_text_is_continued_not_joined(self):
-        llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("Part A, ", finish_reason="length"),
-                _resp("part B, ", finish_reason="length"),
-                _resp("part C."),
-                _resp("", tool_calls=[_ret("Part A, part B, part C.")]),
-            ]
+        llm = fake_llm(
+            _resp("Part A, ", finish_reason="length"),
+            _resp("part B, ", finish_reason="length"),
+            _resp("part C."),
+            _resp("", tool_calls=[_ret("Part A, part B, part C.")]),
         )
         agent = _agent_cls(on_text_only=return_text_as_result)(llm=llm)
 
@@ -293,7 +284,9 @@ class TestLengthContinuation:
         assert not any(LENGTH_CONTINUATION_NUDGE in e.content for e in _events(agent, Error))
         assert _events(agent, LLMResponse)[2].metadata["output_continued"] is True
         # The model saw its partial reply, then the continue prompt.
-        seen = [(m.get("role"), str(m.get("content"))) for m in llm.last_messages]
+        seen = [
+            (m.get("role"), str(m.get("content"))) for m in request_messages(llm.requests[-1].turns)
+        ]
         first = seen.index(("assistant", "Part A, "))
         assert seen[first + 1][0] == "user"
         assert "Continue exactly where you left off" in seen[first + 1][1]
@@ -303,31 +296,27 @@ class TestLengthContinuation:
     @pytest.mark.asyncio
     async def test_tail_only_completion_is_not_accepted(self):
         """Severin's #356 case: the tail of a continued reply is not the result."""
-        llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("The account number is ", finish_reason="length"),
-                _resp("1234."),
-                _resp("", tool_calls=[_ret("The account number is 1234.")]),
-            ]
+        llm = fake_llm(
+            _resp("The account number is ", finish_reason="length"),
+            _resp("1234."),
+            _resp("", tool_calls=[_ret("The account number is 1234.")]),
         )
         agent = _agent_cls(on_text_only=return_text_as_result)(llm=llm)
         assert await agent.my_task() == "The account number is 1234."
-        assert llm.call_count == 3
+        assert len(llm.requests) == 3
 
     @pytest.mark.asyncio
     async def test_uncontinued_text_is_still_accepted(self):
-        llm = FakeLLMClient(scripted_responses=[_resp("The answer is 42.")])
+        llm = fake_llm(_resp("The answer is 42."))
         agent = _agent_cls(on_text_only=return_text_as_result)(llm=llm)
         assert await agent.my_task() == "The answer is 42."
 
     @pytest.mark.asyncio
     async def test_cut_off_code_cell_is_not_executed(self):
         cut_code = '{"code": "rows = []\\nfor i in range(1000):\\n    rows.append(i*'
-        llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_call("execute_python", cut_code)], finish_reason="length"),
-                _resp("", tool_calls=[_ret("done")]),
-            ]
+        llm = fake_llm(
+            _resp("", tool_calls=[_call("execute_python", cut_code)], finish_reason="length"),
+            _resp("", tool_calls=[_ret("done")]),
         )
         agent = _agent_cls()(llm=llm)
         assert await agent.my_task() == "done"
@@ -340,11 +329,9 @@ class TestLengthContinuation:
     @pytest.mark.asyncio
     async def test_cut_off_return_result_is_not_continued(self):
         cut = '{"result": "Section 1 ... Section 2 ... Sect'
-        llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_call("return_result", cut)], finish_reason="length"),
-                _resp("brief answer"),
-            ]
+        llm = fake_llm(
+            _resp("", tool_calls=[_call("return_result", cut)], finish_reason="length"),
+            _resp("brief answer"),
         )
         agent = _agent_cls(on_text_only=return_text_as_result)(llm=llm)
         # The partial return_result is neither accepted nor joined with the next reply.
@@ -353,23 +340,21 @@ class TestLengthContinuation:
 
     @pytest.mark.asyncio
     async def test_bound_then_exhausted_message(self):
-        llm = FakeLLMClient(scripted_responses=[_resp("seg ", finish_reason="length")] * 8)
+        llm = fake_llm(*[_resp("seg ", finish_reason="length")] * 8)
         agent = _agent_cls(on_text_only=return_text_as_result)(llm=llm)
         with pytest.raises(GenerationError) as exc_info:
             await agent.my_task()
         # Hosts map this exact message to stop_reason="max_tokens".
         assert str(exc_info.value) == OUTPUT_TOKENS_EXHAUSTED_MESSAGE
-        assert llm.call_count == MAX_LENGTH_RECOVERIES + 1
+        assert len(llm.requests) == MAX_LENGTH_RECOVERIES + 1
 
     @pytest.mark.asyncio
     async def test_default_handler_keeps_continued_text(self):
         """The default correction does not ask for the continued text again in one call."""
-        llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("long prose ", finish_reason="length"),
-                _resp("end."),
-                _resp("", tool_calls=[_ret("ok")]),
-            ]
+        llm = fake_llm(
+            _resp("long prose ", finish_reason="length"),
+            _resp("end."),
+            _resp("", tool_calls=[_ret("ok")]),
         )
         agent = _agent_cls()(llm=llm)
         assert await agent.my_task() == "ok"
@@ -382,12 +367,10 @@ class TestLengthContinuation:
 
     @pytest.mark.asyncio
     async def test_tool_call_after_cut_off_text_clears_the_mark(self):
-        llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("thinking about it ", finish_reason="length"),
-                _resp("", tool_calls=[_call("execute_python", json.dumps({"code": "x = 1"}))]),
-                _resp("final text"),
-            ]
+        llm = fake_llm(
+            _resp("thinking about it ", finish_reason="length"),
+            _resp("", tool_calls=[_call("execute_python", json.dumps({"code": "x = 1"}))]),
+            _resp("final text"),
         )
         agent = _agent_cls(on_text_only=return_text_as_result)(llm=llm)
         assert await agent.my_task() == "final text"
@@ -396,18 +379,14 @@ class TestLengthContinuation:
     async def test_every_cut_off_is_counted_with_model(self, monkeypatch):
         metrics = MagicMock()
         monkeypatch.setattr(codeact_module, "get_harness_metrics", lambda: metrics)
-        llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("a ", finish_reason="length"),
-                _resp(
-                    "", tool_calls=[_call("return_result", '{"result": "x')], finish_reason="length"
-                ),
-                _resp("b"),
-            ]
+        llm = fake_llm(
+            _resp("a ", finish_reason="length"),
+            _resp("", tool_calls=[_call("return_result", '{"result": "x')], finish_reason="length"),
+            _resp("b"),
         )
         agent = _agent_cls(on_text_only=return_text_as_result)(llm=llm)
         await agent.my_task()
         calls = metrics.length_continuation.call_args_list
         assert len(calls) == 2
-        # FakeLLMClient stamps its model name on every response.
+        # fake_llm stamps its model name on every response.
         assert [c.args for c in calls] == [("fake-model",), ("fake-model",)]

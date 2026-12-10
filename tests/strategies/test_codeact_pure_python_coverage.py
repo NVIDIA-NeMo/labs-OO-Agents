@@ -25,6 +25,10 @@ from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.context_blocks import ResultStatus
 from nooa.errors import GenerationError, XMLFormatError
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.strategies.codeact import (
     CodeActSession,
     CodeActStrategy,
@@ -35,13 +39,12 @@ from nooa.strategies.pure_python import (
     GenerationSession,
     PurePythonStrategy,
 )
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # ---------------------------------------------------------------------------
 # Helpers shared across tests
 # ---------------------------------------------------------------------------
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 def _resp(content: str, tool_calls: list | None = None) -> LLMResponse:
@@ -305,15 +308,13 @@ class TestCodeActEmptyCode:
                 """Compute something."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # First: execute_python with empty code
-                _resp("", tool_calls=[_tool_call("", call_id="c1")]),
-                # Second: return result
-                _resp("", tool_calls=[_return_result(result=99)]),
-            ]
+        scripted_llm = fake_llm(
+            # First: execute_python with empty code
+            _resp("", tool_calls=[_tool_call("", call_id="c1")]),
+            # Second: return result
+            _resp("", tool_calls=[_return_result(result=99)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 99
 
@@ -350,13 +351,11 @@ class TestCodeActLLMAPIError:
                 """Compute something."""
                 ...
 
-        # Use FakeLLMClient normally to verify the happy path works
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        # Use fake_llm normally to verify the happy path works
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -373,14 +372,13 @@ class TestCodeActLLMAPIError:
         TestAgent(llm=_TEST_LLM)
 
         # Simulate the strategy raising GenerationError - test by exceeding iterations
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("x = 1")]),
-                _resp("", tool_calls=[_tool_call("x = 2")]),
-                _resp("", tool_calls=[_tool_call("x = 3")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_tool_call("x = 1")]),
+            _resp("", tool_calls=[_tool_call("x = 2")]),
+            _resp("", tool_calls=[_tool_call("x = 3")]),
+            strict=False,
         )
-        agent2 = TestAgent(llm=fake_llm)
+        agent2 = TestAgent(llm=scripted_llm)
         with pytest.raises(GenerationError):
             await agent2.always_fails()
 
@@ -514,13 +512,11 @@ class TestProcessToolCallsBadJSON:
             name="execute_python",
             arguments="INVALID JSON {{{",
         )
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[bad_tool]),
-                _resp("", tool_calls=[_return_result(result=7)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[bad_tool]),
+            _resp("", tool_calls=[_return_result(result=7)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 7
 
@@ -549,13 +545,11 @@ class TestUnknownToolHandling:
                 """Compute something."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_unknown_tool("some_random_tool", "u1")]),
-                _resp("", tool_calls=[_return_result(result=55)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_unknown_tool("some_random_tool", "u1")]),
+            _resp("", tool_calls=[_return_result(result=55)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 55
 
@@ -582,13 +576,11 @@ class TestUnknownToolHandling:
             name="helper",
             arguments=json.dumps({}),
         )
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[helper_call]),
-                _resp("", tool_calls=[_return_result(result=88)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[helper_call]),
+            _resp("", tool_calls=[_return_result(result=88)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 88
 
@@ -611,12 +603,10 @@ class TestInlineReturnResult:
                 """Return 42."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("return_result(42)", call_id="c1")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_tool_call("return_result(42)", call_id="c1")]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -639,12 +629,10 @@ class TestExplicitReturnAutoComplete:
                 """Return 42."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("return 42", call_id="c1")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_tool_call("return 42", call_id="c1")]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -658,15 +646,13 @@ class TestExplicitReturnAutoComplete:
                 """Return an integer."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # First: explicit return of string (wrong type) - should not auto-complete
-                _resp("", tool_calls=[_tool_call("return 'not an int'", call_id="c1")]),
-                # Second: correct type
-                _resp("", tool_calls=[_return_result(result=99)]),
-            ]
+        scripted_llm = fake_llm(
+            # First: explicit return of string (wrong type) - should not auto-complete
+            _resp("", tool_calls=[_tool_call("return 'not an int'", call_id="c1")]),
+            # Second: correct type
+            _resp("", tool_calls=[_return_result(result=99)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 99
 
@@ -690,23 +676,21 @@ class TestReturnResultVariableResolution:
                 ...
 
         # LLM first computes value and stores in variable, then calls return_result("my_var")
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("my_var = 77")]),
-                # return_result with string that is an identifier matching session local
-                _resp(
-                    "",
-                    tool_calls=[
-                        ToolCall(
-                            id="ret1",
-                            name="return_result",
-                            arguments=json.dumps({"result": "my_var"}),
-                        )
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_tool_call("my_var = 77")]),
+            # return_result with string that is an identifier matching session local
+            _resp(
+                "",
+                tool_calls=[
+                    ToolCall(
+                        id="ret1",
+                        name="return_result",
+                        arguments=json.dumps({"result": "my_var"}),
+                    )
+                ],
+            ),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 77
 
@@ -729,21 +713,19 @@ class TestReturnResultNoneType:
                 """Do something with no return."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "",
-                    tool_calls=[
-                        ToolCall(
-                            id="ret1",
-                            name="return_result",
-                            arguments=json.dumps({}),
-                        )
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "",
+                tool_calls=[
+                    ToolCall(
+                        id="ret1",
+                        name="return_result",
+                        arguments=json.dumps({}),
+                    )
+                ],
+            ),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.do_something()
         assert result is None
 
@@ -757,32 +739,30 @@ class TestReturnResultNoneType:
                 """Do something with no return."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "",
-                    tool_calls=[
-                        ToolCall(
-                            id="ret1",
-                            name="return_result",
-                            arguments=json.dumps({"result": "unexpected value"}),
-                        )
-                    ],
-                ),
-                # Correct call
-                _resp(
-                    "",
-                    tool_calls=[
-                        ToolCall(
-                            id="ret2",
-                            name="return_result",
-                            arguments=json.dumps({}),
-                        )
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "",
+                tool_calls=[
+                    ToolCall(
+                        id="ret1",
+                        name="return_result",
+                        arguments=json.dumps({"result": "unexpected value"}),
+                    )
+                ],
+            ),
+            # Correct call
+            _resp(
+                "",
+                tool_calls=[
+                    ToolCall(
+                        id="ret2",
+                        name="return_result",
+                        arguments=json.dumps({}),
+                    )
+                ],
+            ),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.do_something()
         assert result is None
 
@@ -1054,13 +1034,11 @@ class TestCodeActExecuteCodeErrors:
                 ...
 
         # Class definition violates REPL policy
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("class Foo:\n    pass")]),
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_tool_call("class Foo:\n    pass")]),
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -1083,12 +1061,10 @@ class TestBlockSyntaxErrorHandling:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -1134,13 +1110,11 @@ class TestCodeActTextOnlyResponse:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("I will use execute_python to compute the result."),  # text only
-                _resp("", tool_calls=[_return_result(result=42)]),  # correct
-            ]
+        scripted_llm = fake_llm(
+            _resp("I will use execute_python to compute the result."),  # text only
+            _resp("", tool_calls=[_return_result(result=42)]),  # correct
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -1270,12 +1244,10 @@ class TestPurePythonExecuteErrors:
                 ...
 
         # TimeoutError is in the _HTTPX_TIMEOUT_EXCEPTIONS tuple fallback
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("return 42"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -1290,13 +1262,11 @@ class TestPurePythonExecuteErrors:
                 ...
 
         # XML-wrapped code that triggers XMLFormatError, then valid code
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("<tool_code><code>return 42</code></tool_code>"),
-                _resp("return 99"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("<tool_code><code>return 42</code></tool_code>"),
+            _resp("return 99"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 99
 
@@ -1311,13 +1281,11 @@ class TestPurePythonExecuteErrors:
                 ...
 
         # First response triggers XMLFormatError, second succeeds
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("<tool_code><code>return 42</code></tool_code>"),
-                _resp("return 99"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("<tool_code><code>return 42</code></tool_code>"),
+            _resp("return 99"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
 
         result = await agent.compute()
 
@@ -1340,13 +1308,11 @@ class TestPurePythonExecuteErrors:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(""),  # Empty response
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp(""),  # Empty response
+            _resp("return 42"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
         outputs = [
@@ -1367,13 +1333,11 @@ class TestPurePythonExecuteErrors:
                 ...
 
         whitespace = "   \n"
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(whitespace),
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp(whitespace),
+            _resp("return 42"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
 
         assert await agent.compute() == 42
         outputs = [
@@ -1386,7 +1350,7 @@ class TestPurePythonExecuteErrors:
             message.get("role") == "assistant"
             and isinstance(message.get("content"), str)
             and not message["content"].strip()
-            for message in fake_llm.last_messages
+            for message in request_messages(scripted_llm.requests[-1].turns)
         )
 
     @pytest.mark.asyncio
@@ -1408,8 +1372,8 @@ class TestPurePythonExecuteErrors:
                 return "", "empty_evt_id"
             return "return 42", "ok_evt_id"
 
-        fake_llm = FakeLLMClient(scripted_responses=[_resp("return 42")])
-        agent = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_resp("return 42"))
+        agent = TestAgent(llm=scripted_llm)
 
         removed_ids = []
         original_remove = agent.runtime.event_manager.remove
@@ -1438,14 +1402,12 @@ class TestPurePythonExecuteErrors:
                 ...
 
         # LLM always returns XML format error to exhaust error retries
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("<tool_code><code>x</code></tool_code>"),
-                _resp("<tool_code><code>x</code></tool_code>"),
-                _resp("<tool_code><code>x</code></tool_code>"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("<tool_code><code>x</code></tool_code>"),
+            _resp("<tool_code><code>x</code></tool_code>"),
+            _resp("<tool_code><code>x</code></tool_code>"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         with pytest.raises(GenerationError):
             await agent.always_fails()
 
@@ -1459,14 +1421,12 @@ class TestPurePythonExecuteErrors:
                 """Never returns."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("print('no return')"),
-                _resp("print('still no return')"),
-                _resp("print('extra')"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("print('no return')"),
+            _resp("print('still no return')"),
+            _resp("print('extra')"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         with pytest.raises(GenerationError, match="iterations"):
             await agent.never_returns()
 
@@ -1590,13 +1550,11 @@ class TestPurePythonExecuteCodeValidation:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("class Foo:\n    pass"),
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("class Foo:\n    pass"),
+            _resp("return 42"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -1626,13 +1584,11 @@ class TestPurePythonHelperMethodErrors:
                 ...
 
         # A compute function next to a plain statement (which prevents extraction).
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("x = 1\nasync def compute(self):\n    return 99"),
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("x = 1\nasync def compute(self):\n    return 99"),
+            _resp("return 42"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
         assert "compute" not in vars(agent)
@@ -2103,13 +2059,11 @@ class TestPurePythonContinuationFeedback:
                 """Compute something."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("print('thinking...')"),
-                _resp("return 99"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("print('thinking...')"),
+            _resp("return 99"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 99
 
@@ -2136,12 +2090,10 @@ class TestPurePythonPrefillSuccess:
                 """Compute x squared."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("return x * x"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("return x * x"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute(5)
         assert result == 25
 
@@ -2167,15 +2119,13 @@ class TestReturnResultValidationFailure:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # First: invalid result (string instead of MyResult)
-                _resp("", tool_calls=[_return_result(result="invalid")]),
-                # Second: valid result
-                _resp("", tool_calls=[_return_result(result={"value": 42})]),
-            ]
+        scripted_llm = fake_llm(
+            # First: invalid result (string instead of MyResult)
+            _resp("", tool_calls=[_return_result(result="invalid")]),
+            # Second: valid result
+            _resp("", tool_calls=[_return_result(result={"value": 42})]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result.value == 42
 
@@ -2198,23 +2148,21 @@ class TestMultipleToolCalls:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "",
-                    tool_calls=[
-                        _tool_call("x = 10", call_id="c1"),
-                        _tool_call("y = x + 5", call_id="c2"),
-                        ToolCall(
-                            id="ret1",
-                            name="return_result",
-                            arguments=json.dumps({"result": 15}),
-                        ),
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "",
+                tool_calls=[
+                    _tool_call("x = 10", call_id="c1"),
+                    _tool_call("y = x + 5", call_id="c2"),
+                    ToolCall(
+                        id="ret1",
+                        name="return_result",
+                        arguments=json.dumps({"result": 15}),
+                    ),
+                ],
+            ),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 15
 
@@ -2267,12 +2215,10 @@ class TestCodeActPrefillError:
         TestAgent(llm=_TEST_LLM)
 
         # Make the prefill raise an error by patching _run_prefill
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent2 = TestAgent(llm=fake_llm)
+        agent2 = TestAgent(llm=scripted_llm)
         CodeActStrategy()
 
         # Patch _run_prefill to raise an exception
@@ -2439,14 +2385,12 @@ class TestCodeActLoopExhaustion:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("x = 1")]),
-                _resp("", tool_calls=[_tool_call("x = 2")]),
-                _resp("", tool_calls=[_tool_call("x = 3")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_tool_call("x = 1")]),
+            _resp("", tool_calls=[_tool_call("x = 2")]),
+            _resp("", tool_calls=[_tool_call("x = 3")]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         with pytest.raises(GenerationError):
             await agent.compute()
 
@@ -2586,21 +2530,19 @@ class TestReturnResultDirectFields:
                 ...
 
         # LLM passes fields directly without wrapping in "result"
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "",
-                    tool_calls=[
-                        ToolCall(
-                            id="ret1",
-                            name="return_result",
-                            arguments=json.dumps({"x": 10, "y": "hello"}),
-                        )
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "",
+                tool_calls=[
+                    ToolCall(
+                        id="ret1",
+                        name="return_result",
+                        arguments=json.dumps({"x": 10, "y": "hello"}),
+                    )
+                ],
+            ),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         # Direct fields get wrapped as result={"x": 10, "y": "hello"} and validated
         assert result.x == 10
@@ -2627,21 +2569,19 @@ class TestReturnResultDoubleQuoteUnwrap:
 
         # This simulates GPT-4o-mini double-quoting: result = "\"code\\n\""
         double_quoted = '"hello\\nworld"'
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "",
-                    tool_calls=[
-                        ToolCall(
-                            id="ret1",
-                            name="return_result",
-                            arguments=json.dumps({"result": double_quoted}),
-                        )
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "",
+                tool_calls=[
+                    ToolCall(
+                        id="ret1",
+                        name="return_result",
+                        arguments=json.dumps({"result": double_quoted}),
+                    )
+                ],
+            ),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         # Should be unwrapped: "hello\nworld"
         assert result == "hello\nworld"
@@ -2665,14 +2605,12 @@ class TestReturnResultExhaustedRetries:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(result="not_an_int")]),
-                _resp("", tool_calls=[_return_result(result="also_not_int")]),
-                _resp("", tool_calls=[_return_result(result="still_not_int")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(result="not_an_int")]),
+            _resp("", tool_calls=[_return_result(result="also_not_int")]),
+            _resp("", tool_calls=[_return_result(result="still_not_int")]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         with pytest.raises(GenerationError, match="return_result validation failed"):
             await agent.compute()
 
@@ -2796,9 +2734,7 @@ class TestCodeActExecutePrefillStep:
                 prefilled = 42  # noqa: F841 - the pre-ellipsis prefill cell binds it
                 ...
 
-        llm = FakeLLMClient(
-            scripted_responses=[_resp("", tool_calls=[_tool_call("return_result(prefilled + 1)")])]
-        )
+        llm = fake_llm(_resp("", tool_calls=[_tool_call("return_result(prefilled + 1)")]))
         assert await PrefillAgent(llm=llm).compute() == 43
 
     @pytest.mark.asyncio
@@ -2950,13 +2886,11 @@ class TestPurePythonCapturedLocals:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("my_var = 42"),
-                _resp("return my_var"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("my_var = 42"),
+            _resp("return my_var"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -2979,19 +2913,17 @@ class TestPurePythonExecutionError:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "import sys\n"
-                    "print('before failure')\n"
-                    "print('warning', file=sys.stderr)\n"
-                    "text = 'abc'\n"
-                    "text.index('missing')"
-                ),
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "import sys\n"
+                "print('before failure')\n"
+                "print('warning', file=sys.stderr)\n"
+                "text = 'abc'\n"
+                "text.index('missing')"
+            ),
+            _resp("return 42"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -3162,14 +3094,12 @@ class TestPurePythonXMLErrorExhaustsRetries:
                 ...
 
         # Keep returning malformed XML to exhaust retries
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("<broken>"),  # XMLFormatError via _strip_xml_wrapper
-                _resp("<broken>"),  # XMLFormatError again
-                _resp("<broken>"),  # Third attempt
-            ]
+        scripted_llm = fake_llm(
+            _resp("<broken>"),  # XMLFormatError via _strip_xml_wrapper
+            _resp("<broken>"),  # XMLFormatError again
+            _resp("<broken>"),  # Third attempt
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         with pytest.raises(GenerationError):
             await agent.compute()
 
@@ -3192,18 +3122,16 @@ class TestInlineReturnResultValidationError:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Inline return_result with wrong type ("string" instead of int)
-                _resp(
-                    "",
-                    tool_calls=[_tool_call('return_result("not an int")', call_id="c1")],
-                ),
-                # Correct call
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            # Inline return_result with wrong type ("string" instead of int)
+            _resp(
+                "",
+                tool_calls=[_tool_call('return_result("not an int")', call_id="c1")],
+            ),
+            # Correct call
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -3230,12 +3158,10 @@ class TestCodeActPydanticValidationErrorFormat:
                 ...
 
         # First generate return result so the loop completes
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(result={"x": 42})]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(result={"x": 42})]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result.x == 42
 
@@ -3258,15 +3184,13 @@ class TestExplicitReturnValidationException:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # First attempt: explicit return with list (wrong type for int)
-                _resp("", tool_calls=[_tool_call("return [1, 2, 3]", call_id="c1")]),
-                # Correct attempt
-                _resp("", tool_calls=[_return_result(result=99)]),
-            ]
+        scripted_llm = fake_llm(
+            # First attempt: explicit return with list (wrong type for int)
+            _resp("", tool_calls=[_tool_call("return [1, 2, 3]", call_id="c1")]),
+            # Correct attempt
+            _resp("", tool_calls=[_return_result(result=99)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 99
 
@@ -3344,12 +3268,10 @@ class TestPurePythonPrefillExceptionPath:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("return 42"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
 
         # Patch _run_prefill to raise an exception (simulating prefill error)
         async def failing_prefill(*args, **kwargs):
@@ -3380,12 +3302,10 @@ class TestPurePythonWasExtracted:
                 ...
 
         # LLM wraps entire code in function definition - body should be extracted
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("async def compute(self):\n    return 99"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("async def compute(self):\n    return 99"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 99
 
@@ -3409,14 +3329,10 @@ class TestPurePythonHelperInstalled:
                 ...
 
         # helpers are plain callables — LLM calls helper(self, x).
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "async def helper(self, x):\n    return x * 2\nreturn await helper(self, 21)"
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp("async def helper(self, x):\n    return x * 2\nreturn await helper(self, 21)"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -3439,13 +3355,11 @@ class TestPurePythonContinuationFeedbackWithOutput:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("print('thinking about result')"),
-                _resp("return 77"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("print('thinking about result')"),
+            _resp("return 77"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 77
 
@@ -3471,13 +3385,11 @@ class TestCodeActLLMAPIErrorInLoop:
 
         # Test that after an error, the loop continues and succeeds
 
-        # We can't easily inject errors into FakeLLMClient, so use a simple success scenario
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        # We can't easily inject errors into fake_llm, so use a simple success scenario
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -3500,21 +3412,19 @@ class TestCodeActHelperInstalled:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # helpers are plain callables — call my_helper(self, ...).
-                _resp(
-                    "",
-                    tool_calls=[
-                        _tool_call(
-                            "async def my_helper(self, x):\n    return x + 1\nreturn_result(await my_helper(self, 41))",
-                            call_id="c1",
-                        )
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            # helpers are plain callables — call my_helper(self, ...).
+            _resp(
+                "",
+                tool_calls=[
+                    _tool_call(
+                        "async def my_helper(self, x):\n    return x + 1\nreturn_result(await my_helper(self, 41))",
+                        call_id="c1",
+                    )
+                ],
+            ),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -3581,12 +3491,10 @@ class TestCodeActBlockSyntaxError:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -3610,13 +3518,11 @@ class TestPurePythonValidationInExecute:
                 ...
 
         # import statement should fail
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("import os\nreturn 42"),
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("import os\nreturn 42"),
+            _resp("return 42"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -3639,12 +3545,10 @@ class TestPurePythonHelperErrors:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("return 42"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -3749,13 +3653,11 @@ class TestPurePythonContinuationPaths:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("async def my_helper(self):\n    return 42"),
-                _resp("return await my_helper(self)"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("async def my_helper(self):\n    return 42"),
+            _resp("return await my_helper(self)"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -3779,21 +3681,19 @@ class TestReturnResultNoneExplicit:
                 """Do work."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "",
-                    tool_calls=[
-                        ToolCall(
-                            id="ret1",
-                            name="return_result",
-                            arguments=json.dumps({"result": None}),
-                        )
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "",
+                tool_calls=[
+                    ToolCall(
+                        id="ret1",
+                        name="return_result",
+                        arguments=json.dumps({"result": None}),
+                    )
+                ],
+            ),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.do_work()
         assert result is None
 
@@ -3849,17 +3749,15 @@ class TestBuiltinsLocalFunctionBodies:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Call return_result with multiple positional args (error), then correct call
-                _resp(
-                    "",
-                    tool_calls=[_tool_call("return_result(1, 2)", call_id="c1")],
-                ),
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            # Call return_result with multiple positional args (error), then correct call
+            _resp(
+                "",
+                tool_calls=[_tool_call("return_result(1, 2)", call_id="c1")],
+            ),
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -3873,17 +3771,15 @@ class TestBuiltinsLocalFunctionBodies:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Call return_result with both positional and kwargs (error)
-                _resp(
-                    "",
-                    tool_calls=[_tool_call("return_result(1, x=2)", call_id="c1")],
-                ),
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            # Call return_result with both positional and kwargs (error)
+            _resp(
+                "",
+                tool_calls=[_tool_call("return_result(1, x=2)", call_id="c1")],
+            ),
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -3934,12 +3830,10 @@ class TestCodeActResponseNone:
                 ...
 
         # Just verify the normal happy path
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -3962,13 +3856,11 @@ class TestPurePythonImportValidation:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("import json\nreturn 42"),  # import not allowed
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("import json\nreturn 42"),  # import not allowed
+            _resp("return 42"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -3995,12 +3887,10 @@ class TestPurePythonPrefillWithHelpers:
                 """Compute."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("return await helper(self)"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("return await helper(self)"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -4037,12 +3927,10 @@ class TestPurePythonTimeoutError:
                 raise _HTTPX_TIMEOUT_EXCEPTIONS[0]("connection timeout")
             return "return 42", "fake_event_id"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("return 42"),
         )
-        agent2 = TestAgent(llm=fake_llm)
+        agent2 = TestAgent(llm=scripted_llm)
 
         with patch.object(PurePythonStrategy, "_generate_code", patched_generate_code):
             result = await agent2.compute()
@@ -4087,12 +3975,10 @@ class TestPurePythonValidationErrorInGenerate:
                     raise
             return "return 42", "fake_event_id"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("return 42"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
 
         with patch.object(PurePythonStrategy, "_generate_code", patched_generate_code):
             result = await agent.compute()
@@ -4127,12 +4013,10 @@ class TestPurePythonGeneralExceptionInGenerate:
                 raise ConnectionError("API not available")
             return "return 42", "fake_event_id"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("return 42"),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
 
         with patch.object(PurePythonStrategy, "_generate_code", patched_generate_code):
             result = await agent.compute()
@@ -4161,10 +4045,8 @@ class TestPurePythonGeneralExceptionExhaustsRetries:
         async def always_fails_generate(self_strat, runtime, session):
             raise ConnectionError("API always fails")
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_resp("return 42")],
-        )
-        agent = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_resp("return 42"))
+        agent = TestAgent(llm=scripted_llm)
 
         with patch.object(PurePythonStrategy, "_generate_code", always_fails_generate):
             with pytest.raises(GenerationError):
@@ -4199,8 +4081,8 @@ class TestPurePythonCauseChain:
                 raise RuntimeError("LLM call failed") from inner
             return "return 42", "fake_event_id"
 
-        fake_llm = FakeLLMClient(scripted_responses=[_resp("return 42")])
-        agent = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_resp("return 42"))
+        agent = TestAgent(llm=scripted_llm)
 
         with patch.object(PurePythonStrategy, "_generate_code", patched_generate_code):
             result = await agent.compute()
@@ -4267,16 +4149,14 @@ class TestCodeActInlineReturnResultWithError:
                 ...
 
         # Code that calls return_result but also has an error before it
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "",
-                    tool_calls=[_tool_call("x = 1/0\nreturn_result(42)", call_id="c1")],
-                ),
-                _resp("", tool_calls=[_return_result(result=99)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "",
+                tool_calls=[_tool_call("x = 1/0\nreturn_result(42)", call_id="c1")],
+            ),
+            _resp("", tool_calls=[_return_result(result=99)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 99
 
@@ -4933,19 +4813,17 @@ class TestCodeActDistinctExecutionErrorEvents:
                 ...
 
         agent = TestAgent(
-            llm=FakeLLMClient(
-                scripted_responses=[
-                    _resp(
-                        "",
-                        tool_calls=[
-                            _tool_call(
-                                "print('before exit')\nexit_type = SystemExit\nraise exit_type",
-                                call_id="system-exit",
-                            )
-                        ],
-                    ),
-                    _resp("", tool_calls=[_return_result(result=8)]),
-                ]
+            llm=fake_llm(
+                _resp(
+                    "",
+                    tool_calls=[
+                        _tool_call(
+                            "print('before exit')\nexit_type = SystemExit\nraise exit_type",
+                            call_id="system-exit",
+                        )
+                    ],
+                ),
+                _resp("", tool_calls=[_return_result(result=8)]),
             )
         )
 
@@ -4967,11 +4845,9 @@ class TestCodeActDistinctExecutionErrorEvents:
                 return 1
 
         agent = TestAgent(
-            llm=FakeLLMClient(
-                scripted_responses=[
-                    _resp("", tool_calls=[_tool_call("self.helper()", call_id="policy")]),
-                    _resp("", tool_calls=[_return_result(result=9)]),
-                ]
+            llm=fake_llm(
+                _resp("", tool_calls=[_tool_call("self.helper()", call_id="policy")]),
+                _resp("", tool_calls=[_return_result(result=9)]),
             )
         )
 

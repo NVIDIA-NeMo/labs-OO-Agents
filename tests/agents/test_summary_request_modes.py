@@ -23,7 +23,6 @@ from nooa.llm import (
 )
 from nooa.llm.testing import fake_llm
 from nooa.runtime.middleware import LLMCallContext
-from nooa.unifiedllm import FakeLLMClient
 
 
 def all_event_ids(agent):
@@ -45,7 +44,7 @@ def execute_python(code: str) -> str:
 
 @pytest.mark.parametrize("placement", ["before", "after"])
 async def test_summary_middleware_edits_reach_dispatch_without_changing_parent(placement):
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     for i in range(3):
         agent.event_manager.add(Message(content=f"fact {i}"))
     seen = []
@@ -93,7 +92,7 @@ async def test_summary_middleware_edits_reach_dispatch_without_changing_parent(p
 
 @pytest.mark.parametrize("mode", ["default", "omits-source", "rewritten"])
 async def test_summary_request_mode_preserves_prefix_or_uses_state(mode):
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     for i in range(3):
         agent.event_manager.add(Message(content=f"fact {i}"))
     summarizer = TokenBudgetSummarizer.install(
@@ -146,7 +145,7 @@ async def test_summary_request_mode_preserves_prefix_or_uses_state(mode):
 
 
 async def test_cached_summary_never_executes_tools_or_collapses_on_tool_reply():
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     for i in range(3):
         agent.event_manager.add(Message(content=str(i)))
     summarizer = TokenBudgetSummarizer.install(
@@ -275,7 +274,7 @@ def reply(text=None, calls=(), usage=None):
 
 def cached_setup(replies, model=None):
     """An over-budget parent request that carries the source, so the summary reuses it."""
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     for i in range(3):
         agent.event_manager.add(Message(content=str(i)))
     summarizer = TokenBudgetSummarizer.install(
@@ -595,7 +594,7 @@ def test_the_cut_never_splits_a_tool_call_turn(keep):
     from nooa.events import PythonOutput
     from nooa.llm_types import LLMResponse as ResponseEvent
 
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     summarizer = TokenBudgetSummarizer.install(
         agent, config=TokenBudgetConfig(max_tokens=100, preserve_recent=keep)
     )
@@ -664,7 +663,7 @@ async def test_cache_learning_follows_tools_that_middleware_added():
 def test_checkpoint_limits_come_from_the_config():
     from nooa.agents.summarization import _summary_instruction
 
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     summarizer = TokenBudgetSummarizer.install(
         agent,
         config=TokenBudgetConfig(summary_window_fraction=0.5, quote_max_chars=1234),

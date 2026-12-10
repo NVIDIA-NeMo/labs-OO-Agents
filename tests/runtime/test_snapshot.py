@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from nooa import Agent
 from nooa.errors.storage import SerializationError
+from nooa.llm.testing import fake_llm
 from nooa.storage.json_snapshot import (
     snapshot_from_dict,
     snapshot_from_json,
@@ -18,12 +19,11 @@ from nooa.storage.json_snapshot import (
 )
 from nooa.storage.markers import nosnapshot
 from nooa.storage.snapshot import SNAPSHOT_VERSION, AgentSnapshot, StaticContextBlock
-from nooa.unifiedllm import FakeLLMClient
 
-fake_llm = FakeLLMClient()
+scripted_llm = fake_llm()
 
 
-class SimpleAgent(Agent, llm=fake_llm):
+class SimpleAgent(Agent, llm=scripted_llm):
     pass
 
 
@@ -91,7 +91,7 @@ class TestSnapshotRoundtrip:
     def test_nosnapshot_attrs_skipped(self):
         """Fields annotated with nosnapshot are excluded from the snapshot."""
 
-        class AgentWithTransient(Agent, llm=fake_llm):
+        class AgentWithTransient(Agent, llm=scripted_llm):
             cache: Annotated[dict, nosnapshot]
 
         agent = AgentWithTransient()

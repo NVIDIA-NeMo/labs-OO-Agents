@@ -29,11 +29,11 @@ from typing import TypedDict
 import pytest
 
 from nooa import Agent
+from nooa.llm.testing import fake_llm
 from nooa.prompts import build_prompt_data
 from nooa.strategies.codeact import CodeActStrategy, _iter_agent_attrs
-from nooa.unifiedllm import FakeLLMClient
 
-_LLM = FakeLLMClient()
+_LLM = fake_llm()
 
 FRAMEWORK_INTERNALS = {
     "_abc_data",

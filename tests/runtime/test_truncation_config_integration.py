@@ -11,14 +11,14 @@ from nooa.config.truncation_config import (
     MediaCaptureConfig,
     TruncationConfig,
 )
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm, tool_reply
 
 # These tests inspect live blocks in the assembled request: the dynamic policy.
 pytestmark = pytest.mark.usefixtures("dynamic_live_context")
 
 
 # Module-level test LLM
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class TestTruncationConfigResolution:
@@ -259,10 +259,10 @@ class TestTokenBudgetIntegration:
 
         The runtime supplies the view's budget and counter before rendering.
         """
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm, tool_reply
 
         # Return a return_result tool call so CodeActStrategy completes successfully
-        llm = FakeLLMClient.with_tool_call("return_result", {"result": "done"})
+        llm = fake_llm(tool_reply("return_result", {"result": "done"}))
 
         class TestAgent(
             Agent,
@@ -279,9 +279,9 @@ class TestTokenBudgetIntegration:
     @pytest.mark.asyncio
     async def test_max_event_tokens_is_accepted_but_inert(self):
         """Agent with max_event_tokens set should not raise ValueError during generation."""
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm, tool_reply
 
-        llm = FakeLLMClient.with_tool_call("return_result", {"result": "summary"})
+        llm = fake_llm(tool_reply("return_result", {"result": "summary"}))
 
         class TestAgent(
             Agent,
@@ -303,7 +303,8 @@ class TestTokenBudgetIntegration:
         """
         import json
 
-        from nooa.unifiedllm import LLMResponse, ToolCall
+        from nooa.llm import ToolCall
+        from nooa.llm_types import LLMResponse
 
         class NoCountLLM:
             """Minimal fake LLM without count_tokens — returns a return_result."""
@@ -495,7 +496,7 @@ class TestMethodLevelTruncationConfig:
 
         class TestAgent(
             Agent,
-            llm=FakeLLMClient(media_inputs=["image"]),
+            llm=fake_llm(),
             truncation=TruncationConfig(
                 media_capture=MediaCaptureConfig(max_attachments_per_execution=2)
             ),
@@ -546,7 +547,7 @@ for i in range(4):
 
         class TestAgent(
             Agent,
-            llm=FakeLLMClient(media_inputs=["image"]),
+            llm=fake_llm(),
             truncation=TruncationConfig(
                 media_capture=MediaCaptureConfig(max_attachments_per_execution=4)
             ),
@@ -574,7 +575,7 @@ for i in range(4):
         from nooa import strategy
         from nooa.strategies.codeact import CodeActStrategy
 
-        llm = FakeLLMClient.with_tool_call("return_result", {"result": "done"})
+        llm = fake_llm(tool_reply("return_result", {"result": "done"}))
 
         class TestAgent(
             Agent,

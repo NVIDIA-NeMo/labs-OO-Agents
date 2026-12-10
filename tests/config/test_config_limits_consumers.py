@@ -16,10 +16,11 @@ import pytest
 
 from nooa import Agent, CodeActStrategy, strategy
 from nooa.config import CaptureConfig, FormatConfig, TruncationConfig
+from nooa.llm.testing import fake_llm, tool_reply
+from nooa.runtime.request_view import request_messages
 from nooa.strategies.current_call import CurrentCall
 from nooa.strategies.prefill import InspectInputsPrefill
 from nooa.tools._bash_session import BashSession
-from nooa.unifiedllm import FakeLLMClient
 
 SHELL = TruncationConfig(capture=CaptureConfig(max_shell_output=100))
 STATE = TruncationConfig(state_format=FormatConfig(max_string=5, max_length=2, max_depth=2))
@@ -33,8 +34,8 @@ def _probe_agent(method_truncation: TruncationConfig | None, **agent_kwargs: Any
     Both call ``probe(agent)``; ``generated`` runs it from its generated code
     under ``@strategy(truncation=method_truncation)``.
     """
-    llm = FakeLLMClient.with_tool_call(
-        "execute_python", {"code": "return_result(await probe(self))"}, strict_exhaustion=False
+    llm = fake_llm(
+        tool_reply("execute_python", {"code": "return_result(await probe(self))"}), strict=False
     )
     kwargs: dict[str, Any] = {} if method_truncation is None else {"truncation": method_truncation}
 
@@ -127,7 +128,7 @@ async def test_state_block_follows_the_agent_state_format():
 
 
 async def test_state_block_class_level_state_format():
-    class Small(Agent, llm=FakeLLMClient([]), truncation=STATE):
+    class Small(Agent, llm=fake_llm(), truncation=STATE):
         pass
 
     agent = Small()
@@ -192,16 +193,12 @@ class _Doc(Agent):
 
 
 async def _task_prompt(method_name: str, agent_kwargs: dict[str, Any]) -> tuple[str, str]:
-    llm = FakeLLMClient.with_tool_call(
-        "execute_python",
-        {"code": "return_result('done')"},
-        strict_exhaustion=False,
-    )
+    llm = fake_llm(tool_reply("execute_python", {"code": "return_result('done')"}), strict=False)
     agent = _Doc(llm=llm, **agent_kwargs)
     agent.value = "S" * 300
     try:
         await getattr(agent, method_name)("T" * 300)
-        request = str(llm.calls[0].messages)
+        request = str(request_messages(llm.requests[0].turns))
         # The system prompt as sent: the view's <system_prompt> block.
         system = re.search(r"<system_prompt>\\n(.*?)\\n</system_prompt>", request)
         assert system is not None, request[:500]

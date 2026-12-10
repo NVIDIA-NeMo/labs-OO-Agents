@@ -17,7 +17,8 @@ from nooa.agents import MethodSummarizer, SummarizationAgent, TokenBudgetSummari
 from nooa.config.summarizer_config import MethodSummarizerConfig, TokenBudgetConfig
 from nooa.config.truncation_config import FormatConfig, TruncationConfig
 from nooa.events import AfterTurn, Message
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
+from nooa.llm.testing import FAKE_CAPABILITIES, fake_llm
+from nooa.llm_types import LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -36,16 +37,16 @@ def _resp(content: str) -> LLMResponse:
 
 
 @pytest.fixture
-def fake_llm():
+def scripted_llm():
     """Create a fake LLM for testing."""
-    return FakeLLMClient()
+    return fake_llm()
 
 
 @pytest.fixture
-def test_agent(fake_llm):
+def test_agent(scripted_llm):
     """Create a simple test agent for summarizer attachment."""
 
-    class SimpleAgent(Agent, llm=fake_llm):
+    class SimpleAgent(Agent, llm=scripted_llm):
         pass
 
     return SimpleAgent()
@@ -127,12 +128,12 @@ class TestSummarizationAgentBase:
         assert events[0][0] == "1"
         assert events[-1][0] == "3"
 
-    def test_render_range_to_markdown_uses_parent_event_format(self, fake_llm):
+    def test_render_range_to_markdown_uses_parent_event_format(self, scripted_llm):
         """Summarizer source markdown preserves the parent agent's event bounds."""
 
         class BoundedAgent(
             Agent,
-            llm=fake_llm,
+            llm=scripted_llm,
             truncation=TruncationConfig(
                 event_format=FormatConfig(max_string=25, max_length=10, max_depth=5)
             ),
@@ -470,16 +471,16 @@ class TestAgentSummarizerIntegration:
         assert summarizer.target_event_manager is test_agent.event_manager
         assert summarizer._llm is test_agent._llm
 
-    def test_summarizer_inherits_llm_from_agent(self, test_agent, fake_llm):
+    def test_summarizer_inherits_llm_from_agent(self, test_agent, scripted_llm):
         """Summarizer inherits LLM from agent if not explicitly set."""
         summarizer = TokenBudgetSummarizer(test_agent, config=TokenBudgetConfig(max_tokens=50_000))
 
         # Summarizer should inherit agent's LLM
-        assert summarizer._llm is fake_llm
+        assert summarizer._llm is scripted_llm
 
-    def test_summarizer_uses_own_llm(self, test_agent, fake_llm):
+    def test_summarizer_uses_own_llm(self, test_agent, scripted_llm):
         """Summarizer uses its own LLM if explicitly set."""
-        summarizer_llm = FakeLLMClient()
+        summarizer_llm = fake_llm()
 
         summarizer = MethodSummarizer(
             test_agent, llm=summarizer_llm, config=MethodSummarizerConfig()
@@ -487,32 +488,35 @@ class TestAgentSummarizerIntegration:
 
         # Summarizer should keep its own LLM
         assert summarizer._llm is summarizer_llm
-        assert summarizer._llm is not fake_llm
+        assert summarizer._llm is not scripted_llm
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("summarizer_cls", [TokenBudgetSummarizer, MethodSummarizer])
     async def test_summary_follows_parent_model_switches(
-        self, test_agent, fake_llm, summarizer_cls
+        self, test_agent, scripted_llm, summarizer_cls
     ):
         summarizer = summarizer_cls.install(test_agent)
         try:
             for summary, window in [("First summary", 4000), ("Second summary", 8000)]:
-                replacement = FakeLLMClient(scripted_responses=[_resp(f'{{"value": "{summary}"}}')])
-                replacement._context_window = window
+                replacement = fake_llm(
+                    _resp(f'{{"value": "{summary}"}}'),
+                    capabilities=FAKE_CAPABILITIES.model_copy(update={"context_window": window}),
+                )
+                replacement.count_tokens = Mock(return_value=1)  # type: ignore[attr-defined]
                 test_agent.set_llm(replacement)
 
                 assert await summarizer.summarize("History to compact", 100) == summary
-                assert replacement.call_count == 1
-                assert fake_llm.call_count == 0
+                assert len(replacement.requests) == 1
+                assert len(scripted_llm.requests) == 0
                 assert summarizer._input_token_budget() == int(window * 0.7)
-                assert summarizer._input_token_counter().__self__ is replacement
+                assert summarizer._input_token_counter() is replacement.count_tokens
         finally:
             await test_agent.aclose()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("override", ["constructor", "same_as_parent", "setter"])
     async def test_summary_preserves_explicit_model(self, test_agent, override):
-        chosen = FakeLLMClient(scripted_responses=[_resp('{"value": "Explicit summary"}')])
+        chosen = fake_llm(_resp('{"value": "Explicit summary"}'))
         if override == "same_as_parent":
             test_agent.set_llm(chosen)
         if override == "setter":
@@ -520,19 +524,19 @@ class TestAgentSummarizerIntegration:
             summarizer.set_llm(chosen)
         else:
             summarizer = MethodSummarizer.install(test_agent, llm=chosen)
-        replacement = FakeLLMClient()
+        replacement = fake_llm()
         test_agent.set_llm(replacement)
         try:
             assert await summarizer.summarize("History to compact", 100) == "Explicit summary"
-            assert chosen.call_count == 1
-            assert replacement.call_count == 0
+            assert len(chosen.requests) == 1
+            assert len(replacement.requests) == 0
         finally:
             await test_agent.aclose()
 
-    def test_agent_standalone_without_summarizer(self, fake_llm):
+    def test_agent_standalone_without_summarizer(self, scripted_llm):
         """Agent works fine without summarizer - they're decoupled."""
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             pass
 
         agent = TestAgent()
@@ -622,13 +626,15 @@ class TestSummarizationAsyncIntegration:
 
     @pytest.mark.asyncio
     async def test_scheduled_summary_resolves_one_client_for_sizing_and_generation(
-        self, test_agent, fake_llm
+        self, test_agent, scripted_llm
     ):
         """A parent switch before task execution controls both sizing and generation."""
         old_counter = Mock(return_value=1)
-        fake_llm.count_tokens = old_counter
-        replacement = FakeLLMClient(scripted_responses=[_resp('{"value": "Replacement summary"}')])
-        replacement._context_window = 100
+        scripted_llm.count_tokens = old_counter
+        replacement = fake_llm(
+            _resp('{"value": "Replacement summary"}'),
+            capabilities=FAKE_CAPABILITIES.model_copy(update={"context_window": 100}),
+        )
         replacement_counter = Mock(return_value=1)
         replacement.count_tokens = replacement_counter
 
@@ -642,7 +648,7 @@ class TestSummarizationAsyncIntegration:
         await summarizer._pending_task
 
         assert summarizer._pending_summary == "Replacement summary"
-        assert replacement.call_count == 1
+        assert len(replacement.requests) == 1
         assert replacement_counter.call_count > 0
         assert old_counter.call_count == 0
 
