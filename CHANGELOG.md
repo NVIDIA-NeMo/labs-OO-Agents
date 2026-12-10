@@ -6,6 +6,73 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Dependencies (#740): `nooa[mcp]` needs `mcp>=2.3,<2.4` and `httpx2>=2.10`
+  (mcp 1.x is no longer supported); `nooa.mcp` and nooa-atom's sign-in raise
+  `httpx2` errors and the SDK's `MCPError` (was `McpError`).
+- Behaviour change (#740): an `MCPTool` keeps one session instead of one per
+  call, so per-session server state (a browser page, a stdio process) survives
+  between calls. The session, the client and its token refresh belong to the
+  tool's owner. The owner runs on a daemon thread of its own (`mcp-<server>`)
+  and takes every call and close from one inbox, in order, from any event loop
+  or thread. Shallow copies of a tool share it.
+  `await nooa.mcp.close_tool(tool)` (also `forget_tool`) closes the tool for
+  good and waits until nothing of it runs. `nooa.mcp.release_tool(tool)` does
+  the same without waiting (its `retire=` flag is gone: every close retires).
+  SSE keeps one session too: the SDK's SSE transport reports a refused POST
+  (401, 500) to nobody, so that call fails at its timeout, the next one at
+  once ("Connection closed"), and the one after opens a new session.
+  Fire and forget: the owner sends a call once its session is open and never
+  sends it again. (nooa-atom's OAuth provider may resend the same POST once
+  after the server refused that very POST with 401 and the token refreshed:
+  a refused request did not run.) A failed opening sends nothing
+  (`nooa.mcp.tool.MCPCallNotSent`); a 401 while opening refreshes the token
+  once for all waiting calls, and a second 401 (or a failed refresh) is
+  `MCPCallNotSent` with the re-authentication hint. Any
+  failure after sending, a 401 included, is `MCPCallOutcomeUnknown` ("... its
+  outcome is unknown, so it was not repeated. Check whether it took effect
+  before calling it again."). The one exception: after an HTTP 404 for a
+  session the server forgot, a call to a tool the server marked read-only
+  (`readOnlyHint`) is resent once on a new session.
+  The next call opens a new session when the last one broke. That happens on
+  a transport error, on the SDK's own "Connection closed" (code -32000, those
+  exact words), on HTTP 404 to a POST that carried the server's `Mcp-Session-Id`, and on HTTP
+  401 when the client has no `httpx2.Auth`
+  (`nooa.mcp.client.SessionWatch`, one httpx2 response hook). Every other
+  call in flight on a session that ended fails with its outcome unknown. A
+  server's own JSON-RPC error answer keeps the session, and so does a call's
+  timeout: it fails that call alone ("... it may still be running, and the
+  session goes on ...", outcome unknown).
+  Any other HTTP failure is reported by the SDK, in its words. A 429 or a 503
+  to a call reads "Server returned an error response", without the status
+  (previously "refused the request with HTTP 429"). So does an HTTP error to
+  `initialize` (`SessionOpenRefused` and `SessionOpenFailed` are gone; the call
+  is `MCPCallNotSent`). Any other HTTP error to a notification, or to the
+  client's reply to a server's request (all but the 404 and 401 above), is
+  ignored; a call that waits on that reply fails at its timeout. A request
+  that cannot connect ends the transport,
+  and the other calls in flight on it fail with their outcome unknown. The
+  SDK's call timeout is a call's clock; the session's httpx2 client reads for
+  the call timeout + 60 s (an httpx2 read timeout of one POST ends the whole
+  transport), so a slow call costs neither its sibling nor the session unless
+  its POST hangs a full minute past its timeout. The close cancels a DELETE that is still hanging after the
+  close's bound.
+  In nooa-atom, forgetting a sign-in disconnects that URL in every view of
+  the agent tree.
+  Known limits:
+  - HTTP: a server stuck for good loses its session after about the call
+    timeout + 60 s (the read timeout), and the next call opens a new one.
+    stdio: each later call waits its full timeout; the session is kept.
+  - SSE: the SDK sends a session's POSTs one at a time. A legacy server that
+    holds one POST's HTTP answer makes later calls on that session wait until
+    it answers (they then succeed) or about 300 s pass (the SDK's SSE read
+    timeout: they then fail with their outcome unknown, and the next call opens
+    a new session), whichever comes first.
+  - The OAuth provider's lock serializes JSON replies.
+  - When the event stream's GET fails, the server's own messages are lost.
+  - A call sent on a session that had died unnoticed (a killed stdio server)
+    fails with its outcome unknown, though it never reached the server.
+  - At interpreter exit no session is closed: a stdio server ends on stdin
+    EOF, and an HTTP session gets no DELETE (the server expires it).
 - `BashSession.close()` now kills the processes that a cancelled timeout
   escalation still owed a SIGKILL, also with `keep_background_on_close`.
   Before, only the next command killed them, so closing the session left
