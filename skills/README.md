@@ -9,8 +9,8 @@ These are instructions *for coding agents about the framework* — not `nooa.Ski
 | Skill | Use for |
 |---|---|
 | [`nooa-agent-authoring`](nooa-agent-authoring/SKILL.md) | Core authoring: Agent subclasses, generation methods (`...`), docstring prompts, structured output, strategies (CodeAct/Predict), visibility, orchestrators, subagents, prompt debugging |
-| [`nooa-connect`](nooa-connect/SKILL.md) | Complete headless Connect workflow for agents: permission, discovery, model/media checks, JSON reports and saving aliases |
-| [`nooa-model-configuration`](nooa-model-configuration/SKILL.md) | Registry semantics, manual configuration, reply budgets, reasoning levels, caching and reasoning replay; refers to nooa-connect for headless operation |
+| [`nooa-connect`](nooa-connect/SKILL.md) | Running Connect step by step as an agent: permission, finding the adapter, model checks, JSON reports and saving aliases to `model_config.yaml` |
+| [`nooa-model-configuration`](nooa-model-configuration/SKILL.md) | What a `model_config.yaml` entry means (adapter, settings, capabilities, reasoning levels, decision models), which files are read, editing by hand; refers to nooa-connect for setup |
 | [`nooa-media`](nooa-media/SKILL.md) | Typed image/audio/video/PDF inputs, CodeAct show(), route-local media permissions, MIME/URL/size limits, and text-only replay |
 | [`nooa-codeact-advanced`](nooa-codeact-advanced/SKILL.md) | Advanced strategy tuning: prefill (custom/disable/pre-ellipsis), loop guards, truncation tuning, code restrictions, execution internals, PredictConfig |
 | [`nooa-agentdoc`](nooa-agentdoc/SKILL.md) | Making types render beautiful docs for the LLM: `doc()`, `spec()`, `hidden`, `Annotated` descriptions, `pformat`/`pprint` tuning |
