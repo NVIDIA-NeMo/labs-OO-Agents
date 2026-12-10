@@ -1142,12 +1142,66 @@ def _terminal(
         if isinstance(record.request.get("input"), list)
     ]
     history = _with_cell_outputs([*collapsed, *history], seen)
+    history = _with_reasoning(
+        history, [r for r in done if r is not last and r.invocation_id == last.invocation_id]
+    )
     output = list(last.response.get("output") or [])
     # Response output holds typed items only: policy-authored items and tool
     # outputs. Role messages (the task, rendered context) stay in the conversation.
     typed = [item for item in history if isinstance(item, dict) and item.get("type")]
     response_id = last.response.get("id")
     return [*typed, *output], [*history, *output], str(response_id) if response_id else None
+
+
+def _is_tool_call(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and str(item.get("type", "")).endswith("_call")
+        and isinstance(item.get("call_id"), str)
+        and bool(item["call_id"])
+    )
+
+
+def _with_reasoning(history: list[dict], earlier: list[ModelCallRecord]) -> list[dict]:
+    """Put back the reasoning the policy produced before each of its earlier tool calls.
+
+    A request's input carries reasoning only when ``replay_reasoning`` is on, so the stored
+    history of an ordinary run has tool calls with none of the thinking that led to them. Each
+    earlier call's response still holds it: place every reasoning item right before the tool
+    call it preceded in that response, matched on ``call_id``. Reasoning the history already
+    holds (replayed, or carried by an earlier request) is not added twice, and reasoning whose
+    tool call the history no longer holds, or that no tool call followed, is left out.
+    """
+    held = {_item_key(item) for item in history if _is_reasoning(item)}
+    before: dict[str, list[dict]] = {}
+    for record in earlier:
+        pending: list[dict] = []
+        response = record.response
+        output = response.get("output") if isinstance(response, dict) else None
+        for item in output if isinstance(output, list) else []:
+            if _is_reasoning(item):
+                pending.append(item)
+            elif _is_tool_call(item):
+                fresh = [r for r in pending if _item_key(r) not in held]
+                before.setdefault(item["call_id"], []).extend(fresh)
+                pending = []
+    if not before:
+        return history
+    merged: list[dict] = []
+    for item in history:
+        if _is_tool_call(item):
+            merged.extend(before.pop(item["call_id"], []))
+        merged.append(item)
+    return merged
+
+
+def _is_reasoning(item: Any) -> bool:
+    return isinstance(item, dict) and item.get("type") == "reasoning"
+
+
+def _item_key(item: dict) -> str:
+    # A reasoning item's id is stable across a replay; fall back to its whole content.
+    return str(item.get("id") or json.dumps(item, sort_keys=True, default=str))
 
 
 _CELL_OUTPUT = re.compile(r"PythonOutput\(tool_call_id='([^']+)',")
