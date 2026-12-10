@@ -34,7 +34,10 @@ def served(
     bodies: list[dict[str, Any]] = []
 
     def answer(request: Any) -> Any:
-        body = json.loads(request.content or b"{}")
+        try:
+            body = json.loads(request.content or b"{}")
+        except ValueError:  # a multipart request: the handler gets its content type
+            body = {"content_type": request.headers.get("content-type", "")}
         bodies.append(body)
         return handler(body)
 
