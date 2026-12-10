@@ -725,6 +725,7 @@ def test_decision_checks_that_dont_fit_are_invalid(real_decisions):
         text_check("llm request"),
         decision_check("level", reasoning_level="high"),
         decision_check("tools", trial=Capabilities(tools=True)),
+        decision_check("two calls", follow_up=lambda response: Finding("passed")),
         Check(
             "images",
             DecisionRequest(
@@ -743,9 +744,79 @@ def test_decision_checks_that_dont_fit_are_invalid(real_decisions):
         ),
     ]
     results = run(DecisionPlugin(), DECISION_SETTINGS, checks)
-    assert [r.status for r in results] == ["invalid"] * 4
+    assert [r.status for r in results] == ["invalid"] * 5
     assert "needs a DecisionRequest" in results[0].detail
-    assert "has images" in results[3].detail
+    assert "no follow-up" in results[3].detail
+    assert "has images" in results[4].detail
     assert "no reasoning level" in results[1].detail
     assert "does not load" in results[2].detail
     assert not seen
+
+
+# ---- Two-call checks (follow_up) ----
+
+
+def again(response):
+    return LLMRequest(turns=[Input(parts=["Say OK."]), response.output, Input(parts=["Again."])])
+
+
+def test_follow_up_sends_a_second_call_and_judges_it(real_chat):
+    answers, seen, _ = real_chat
+    answers.extend(
+        [
+            httpx.Response(200, json=completion("first")["json"]),
+            httpx.Response(200, json=completion("OK")["json"]),
+        ]
+    )
+    [result] = run(ChatPlugin(), CHAT_SETTINGS, [text_check(judge=judge_ok, follow_up=again)])
+    assert result.status == "passed"
+    assert len(seen) == 2
+    second = json.loads(seen[1].content)
+    assert [m["role"] for m in second["messages"]] == ["user", "assistant", "user"]
+    assert result.tokens == 2 * (19 + 3)
+
+
+def test_follow_up_may_end_the_check(real_chat):
+    answers, seen, _ = real_chat
+    answers.append(httpx.Response(200, json=completion("first")["json"]))
+    stop = lambda response: Finding("failed", detail="nothing to send back")  # noqa: E731
+    [result] = run(ChatPlugin(), CHAT_SETTINGS, [text_check(follow_up=stop)])
+    assert (result.status, result.detail) == ("failed", "nothing to send back")
+    assert len(seen) == 1
+
+
+def test_a_failing_second_call_is_read_by_its_class(real_chat):
+    answers, seen, _ = real_chat
+    answers.extend(
+        [
+            httpx.Response(200, json=completion("first")["json"]),
+            httpx.Response(400, json={"error": {"message": "no"}}),
+        ]
+    )
+    [result] = run(ChatPlugin(), CHAT_SETTINGS, [text_check(follow_up=again)])
+    assert (result.status, result.error) == ("failed", "BadRequest")
+    assert result.tokens > 19 + 3
+
+
+@pytest.mark.parametrize(
+    ("follow_up", "detail"),
+    [
+        (lambda response: 1 / 0, "follow-up failed"),
+        (lambda response: "text", "not an LLMRequest"),
+    ],
+)
+def test_a_broken_follow_up_is_invalid(real_chat, follow_up, detail):
+    answers, seen, _ = real_chat
+    answers.append(httpx.Response(200, json=completion("first")["json"]))
+    [result] = run(ChatPlugin(), CHAT_SETTINGS, [text_check(follow_up=follow_up)])
+    assert result.status == "invalid"
+    assert detail in result.detail
+    assert len(seen) == 1
+
+
+def test_a_reply_cut_at_the_cap_has_no_follow_up(real_chat):
+    answers, seen, _ = real_chat
+    answers.append(httpx.Response(200, json=completion("fir", finish_reason="length")["json"]))
+    [result] = run(ChatPlugin(), CHAT_SETTINGS, [text_check(follow_up=again)])
+    assert result.status == "unclear"
+    assert len(seen) == 1

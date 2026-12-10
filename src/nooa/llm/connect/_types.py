@@ -145,6 +145,12 @@ class Check:
     check named in ``needs`` passed, and is skipped when every check named
     in ``unless`` passed, or when any check named in ``unless_any`` passed
     (a fallback that isn't needed then).
+
+    ``follow_up`` makes an LLM check two calls on the same loaded model:
+    it gets the first reply and returns the second request (for example the
+    conversation so far plus the reply, to see that the reply's reasoning
+    goes back in), or a ``Finding`` that ends the check there. ``judge``
+    then reads the second reply. Not for decision checks.
     """
 
     name: str
@@ -160,6 +166,7 @@ class Check:
     unless: tuple[str, ...] = ()
     unless_any: tuple[str, ...] = ()
     needs: tuple[str, ...] = ()
+    follow_up: Callable[[Any], LLMRequest | Finding] | None = None
 
 
 @dataclass(frozen=True)

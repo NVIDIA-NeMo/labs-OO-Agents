@@ -238,7 +238,8 @@ async def _run_one(
 ) -> CheckResult:
     """Load the candidate, send the check once and judge the reply."""
     start = time.monotonic()
-    call: Any  # the call: an LLM's acall or a decision model's adecide
+    again: Any = None  # the loaded LLM's call, for a follow-up request
+    call: Any  # the first call: an LLM's acall or a decision model's adecide
 
     def result(status: Any, **fields: Any) -> CheckResult:
         return CheckResult(check.name, status, seconds=time.monotonic() - start, **fields)
@@ -253,6 +254,8 @@ async def _run_one(
                 return result(
                     "invalid", detail="decision models have no reasoning level or reply cap"
                 )
+            if check.follow_up is not None:
+                return result("invalid", detail="a decision check has no follow-up call")
             if check.request.attachments and check.trial.media_support("image") is None:
                 return result(
                     "invalid",
@@ -279,21 +282,24 @@ async def _run_one(
                 max_output_tokens=check.reply_cap,
             )
             call = llm.acall(check.request)
+            again = llm.acall
     except ConfigError as exc:
         return result("invalid", detail=f"the candidate does not load: {exc.message}")
 
-    try:
-        reply = await asyncio.wait_for(call, check.timeout_seconds + _GRACE_SECONDS)
-    except (ModelError, TimeoutError) as caught:
-        exc = (
-            caught
-            if isinstance(caught, ModelError)
-            else CallTimeout(f"no reply within {check.timeout_seconds:g} seconds")
-        )
+    async def send(call: Any) -> tuple[Any, CheckResult | None]:
+        """The reply, or the result that ends the check because the call failed."""
+        try:
+            return await asyncio.wait_for(call, check.timeout_seconds + _GRACE_SECONDS), None
+        except (ModelError, TimeoutError) as caught:
+            exc = (
+                caught
+                if isinstance(caught, ModelError)
+                else CallTimeout(f"no reply within {check.timeout_seconds:g} seconds")
+            )
         if isinstance(exc, ConfigError):
-            return result("invalid", detail=f"the check can't be sent: {exc.message}")
+            return None, result("invalid", detail=f"the check can't be sent: {exc.message}")
         finding = plugin.failure(check, exc) or default_failure(check, exc)
-        return result(
+        return None, result(
             finding.status,
             detail=finding.detail,
             finding=finding,
@@ -301,6 +307,10 @@ async def _run_one(
             tokens=check.token_estimate,
             stopped=isinstance(exc, AuthError),
         )
+
+    reply, failed = await send(call)
+    if failed is not None:
+        return failed
 
     if isinstance(reply, LLMResponse):
         usage = None if reply.usage is None else reply.usage.model_dump(mode="json")
@@ -314,6 +324,30 @@ async def _run_one(
         "model_name": model_name,
         "tokens": check.token_estimate if tokens is None else tokens,
     }
+    if check.follow_up is not None and again is not None:
+        try:
+            follow = check.follow_up(reply)
+        except Exception as exc:  # a follow-up that fails is a bug in the plugin
+            return result("invalid", detail=f"the check's follow-up failed: {exc!r}", **reported)
+        if isinstance(follow, Finding):
+            return result(follow.status, detail=follow.detail, finding=follow, **reported)
+        if not isinstance(follow, LLMRequest):
+            return result(
+                "invalid",
+                detail=f"the follow-up returned {type(follow).__name__}, not an LLMRequest",
+                **reported,
+            )
+        reply, failed = await send(again(follow))
+        if failed is not None:
+            return dataclasses.replace(failed, tokens=reported["tokens"] + failed.tokens)
+        second = None if reply.usage is None else reply.usage.model_dump(mode="json")
+        second_tokens = _usage_tokens(second)
+        reported = {
+            "usage": second,
+            "model_name": reply.model_name,
+            "tokens": reported["tokens"]
+            + (check.token_estimate if second_tokens is None else second_tokens),
+        }
     try:
         finding = check.judge(reply)
     except Exception as exc:  # a judge that fails is a bug in the plugin

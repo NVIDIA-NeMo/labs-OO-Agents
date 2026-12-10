@@ -20,7 +20,9 @@ Before any check, ``discover`` reads an endpoint's model listing,
 ``model_facts`` turns them into the ``ModelFacts`` a plugin reads; all of
 them send GETs only. ``PROVIDERS`` holds the presets for well-known
 providers, each naming the adapter to try first. ``media_fixture`` builds
-the small attachments of the media checks.
+the small attachments of the media checks. ``merge_findings`` builds the
+entry from the checks that passed. The built-in adapters' plugins are in
+``nooa.llm.connect.plugins``.
 """
 
 from nooa.llm.connect._fixtures import media_fixture
