@@ -5,22 +5,30 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from typing import Any
 
 import httpx2
 import pytest
 
-from nooa.llm import load_llm
+from nooa.llm import load_llm, registry
 from nooa.llm.adapters.anthropic_messages import AnthropicMessagesSettings
 from nooa.llm.capabilities import Capabilities
-from nooa.llm.connect import ALIAS_MISSING, Endpoint, ModelFacts, merge_findings, write_entry
+from nooa.llm.connect import (
+    ALIAS_MISSING,
+    Endpoint,
+    ModelFacts,
+    find_adapters,
+    merge_findings,
+    write_entry,
+)
 from nooa.llm.connect.plugins.anthropic_messages import (
     AnthropicMessagesConnect,
     api_root,
     budget_levels,
 )
-from nooa.llm.loader import read_llm_config
+from nooa.llm.loader import close_llm_connections, read_llm_config
 from nooa.llm.registry import load_connect_plugin
 from tests.llm.adapters.anthropic_messages_test_helpers import (
     error,
@@ -454,3 +462,35 @@ def test_an_openai_style_v1_base_is_cut_to_the_api_root():
         assert api_root(given) == "https://gateway.example"
     assert api_root("https://api.anthropic.com") == "https://api.anthropic.com"
     assert api_root("https://gateway.example/anthropic") == "https://gateway.example/anthropic"
+
+
+def test_openrouter_requests_go_to_api_v1_messages(monkeypatch):
+    """The OpenRouter preset's /api/v1 address: find and the entry use the /api root."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    asyncio.run(close_llm_connections())
+    urls: list[str] = []
+
+    def answer_any(request: httpx2.Request) -> httpx2.Response:
+        urls.append(str(request.url))
+        if request.url.path != "/api/v1/messages":
+            return httpx2.Response(404, json={"error": {"message": "not found"}})
+        return answer(text("OK"))
+
+    def connections() -> dict[str, Any]:
+        transport = httpx2.MockTransport(answer_any)
+        return {
+            "http_client": httpx2.AsyncClient(transport=transport),
+            "sync_http_client": httpx2.Client(transport=transport),
+        }
+
+    original = registry._ADAPTERS["anthropic-messages"]
+    monkeypatch.setitem(
+        registry._ADAPTERS,
+        "anthropic-messages",
+        dataclasses.replace(original, connections=connections),
+    )
+    found = asyncio.run(find_adapters(OPENROUTER, candidates=["anthropic-messages"], fallback=()))
+    assert found.adapters == ("anthropic-messages",)
+    assert urls == ["https://openrouter.ai/api/v1/messages"]
+    entry = merge_findings(PLUGIN.adapter, found.detections[0].settings, {}, [])
+    assert entry["base_url"] == "https://openrouter.ai/api"
