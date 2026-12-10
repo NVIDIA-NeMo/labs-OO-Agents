@@ -113,6 +113,7 @@ class _Session:
     def __init__(self, client: _Client) -> None:
         self.client = client
         self.closed = False
+        self.gone = False  # its connection closed: the SDK fails every request at once
         self.calls = 0
 
     async def send_request(self, write_failure=None):
@@ -124,6 +125,10 @@ class _Session:
             except (anyio.ClosedResourceError, anyio.BrokenResourceError):
                 raise MCPError(CONNECTION_CLOSED, "Connection closed")  # noqa: B904
 
+    async def send_ping(self):
+        if self.closed or self.gone:
+            raise MCPError(CONNECTION_CLOSED, "Connection closed")
+
     async def call_tool(self, name, args):
         if self.closed:
             await self.send_request(anyio.ClosedResourceError())  # a closed stream: not written
@@ -131,7 +136,15 @@ class _Session:
         number = self.calls
         step = self.client.script.pop(0) if self.client.script else None
         if isinstance(step, anyio.BrokenResourceError):
+            self.gone = True
             await self.send_request(step)  # the stream's other end is gone
+        if step == "timed-out":  # the SDK gave up on the call after its whole timeout
+            self.client.tool_call_timeout = timedelta(seconds=0.05)
+            await asyncio.sleep(0.05)
+            raise MCPError(REQUEST_TIMEOUT, "Request 'tools/call' timed out")
+        if step == "connection-closed":  # the connection ended under the call
+            self.gone = True
+            raise MCPError(CONNECTION_CLOSED, "Connection closed")
         if isinstance(step, BaseException):
             raise step
         if isinstance(step, tuple):  # (gate, error): fail once the gate opens
@@ -360,10 +373,8 @@ async def test_a_client_side_error_keeps_the_session():
 @pytest.mark.parametrize(
     "failure",
     [
-        _answer(REQUEST_TIMEOUT, "Request 'tools/call' timed out"),
-        _answer(REQUEST_TIMEOUT, "Timed out waiting for an MCP response after 60 s"),
-        _answer(CONNECTION_CLOSED, "Connection closed"),
-        _answer(CONNECTION_CLOSED, "SSE stream ended without a response"),
+        "timed-out",
+        "connection-closed",
         # The SDK's parse error and "Server returned an error response" are no longer told from a
         # server's answer by their words: they keep the session (see the test below).
         ConnectionResetError("peer reset the connection"),
@@ -376,9 +387,7 @@ async def test_a_client_side_error_keeps_the_session():
     ],
     ids=[
         "timeout",
-        "timeout-as-nooa-atom-words-it",
         "connection-closed",
-        "sse-reply-ended",
         "connection-error",
         "http-500",
         "transport-error",
@@ -509,7 +518,7 @@ async def test_a_call_that_timed_out_leaves_the_other_calls_in_flight_to_finish(
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
     release = _Gate()
-    client.script += [release, _answer(REQUEST_TIMEOUT, "Request 'tools/call' timed out")]
+    client.script += [release, "timed-out"]
     sibling = asyncio.ensure_future(tool._call_tool("bump"))
     await asyncio.sleep(0.01)
     with pytest.raises(RuntimeError, match="timed out"):
@@ -528,7 +537,7 @@ async def test_closing_the_tool_reaches_a_session_that_only_waits_for_its_last_c
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    client.script += ["hang", _answer(REQUEST_TIMEOUT, "Request 'tools/call' timed out")]
+    client.script += ["hang", "timed-out"]
     sibling = asyncio.ensure_future(tool._call_tool("bump"))
     await asyncio.sleep(0.01)
     with pytest.raises(RuntimeError, match="timed out"):
@@ -966,19 +975,18 @@ async def test_a_401_with_several_calls_in_flight_sends_none_of_them_again():
     ],
 )
 async def test_a_server_answer_that_only_resembles_a_dead_session_keeps_the_session(answer):
-    # -32000 is JSON-RPC's generic "server error", and servers word their errors freely. Only the
-    # SDK's own code together with its own message means the session is gone.
+    # -32000 is JSON-RPC's generic "server error", and servers word their errors freely. A
+    # server's answer keeps the session whatever its code: even the codes the SDK uses for a
+    # closed connection and a timeout (the session still answers a ping; the call did not take
+    # its whole timeout).
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
     client.script.append(answer)
     with pytest.raises(RuntimeError, match="its outcome is unknown"):
         await tool._call_tool("bump")
-    # Without the SDK's words to go by, the codes the SDK uses for a closed connection and a
-    # timeout drop the session (the next call opens a new one); any other keeps it.
-    dropped = answer.error.code in (CONNECTION_CLOSED, REQUEST_TIMEOUT)
-    assert await tool._call_tool("bump") == ("bump:1" if dropped else "bump:3")
-    assert client.opened == (2 if dropped else 1)  # and no second attempt of the failed call
+    assert await tool._call_tool("bump") == "bump:3"
+    assert client.opened == 1  # and no second attempt of the failed call
     await close_tool(tool)
 
 
@@ -1140,7 +1148,7 @@ async def test_replaced_sessions_do_not_accumulate():
     tool = _tool(client)
     for _ in range(30):
         assert await tool._call_tool("bump") == "bump:1"
-        client.script.append(_answer(CONNECTION_CLOSED, "Connection closed"))
+        client.script.append("connection-closed")
         with pytest.raises(RuntimeError):
             await tool._call_tool("bump")
     # The owner does not keep the sessions it replaced.
@@ -2587,7 +2595,7 @@ async def test_close_tool_waits_for_a_session_retired_with_no_call_in_flight():
     client = _SlowTeardown()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    client.script = [_answer(REQUEST_TIMEOUT, "Request 'tools/call' timed out")]
+    client.script = ["timed-out"]
     with pytest.raises(RuntimeError, match="its outcome is unknown"):
         await tool._call_tool("bump")
     assert client.open_now == 1  # retired, still tearing down

@@ -26,7 +26,8 @@ to follow semantic versioning.
   other failure after sending, a 401 included, is
   `MCPCallOutcomeUnknown` ("... its outcome is unknown, so it was not
   repeated. Check whether it took effect before calling it again."), and the
-  next call opens a new session if that one broke. The one exception: an HTTP
+  next call opens a new session if that one broke (a server's own JSON-RPC
+  error answer keeps it, whatever its code). The one exception: an HTTP
   404 under a stateful session for a tool the server marked read-only
   (`readOnlyHint`) is resent once on a new session. An HTTP error to one
   request that leaves the session open (a 429, a 503) fails that call alone

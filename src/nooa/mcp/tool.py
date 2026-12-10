@@ -34,7 +34,7 @@ import anyio
 import httpx2
 import mcp.client.stdio as sdk_stdio
 from mcp.shared.exceptions import MCPError
-from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, PaginatedRequestParams
+from mcp.types import CONNECTION_CLOSED, PaginatedRequestParams
 
 from .client import SessionExpired, create_mcp_client, refused_by_server
 from .oauth import handle_mcp_oauth
@@ -788,8 +788,10 @@ def _refused(exc: BaseException) -> bool:
     return any(refused_by_server(leaf) for leaf in _flatten_exceptions(exc))
 
 
-# Errors after which a session takes no further call: its connection broke, or a call timed out
-# (the server's state for the session, such as a stdio server's process, goes with it).
+# Errors after which a session takes no further call: its connection broke. A server's own JSON-RPC
+# error answer (``MCPError``, whatever its code) keeps the session; a call that took its whole
+# timeout breaks it (``_timed_out``), and a "connection closed" error that a ping confirms
+# (``_still_open``).
 _BREAKING = (
     anyio.ClosedResourceError,
     anyio.BrokenResourceError,
@@ -801,7 +803,8 @@ _BREAKING = (
 
 
 def _connection_closed(exc: BaseException | None) -> bool:
-    """Whether the SDK said the session's connection closed (the session's task says why)."""
+    """Whether the error has the code the SDK gives a closed connection (a server may send it too:
+    ``_still_open`` tells them apart)."""
     return exc is not None and any(
         isinstance(leaf, MCPError) and leaf.error.code == CONNECTION_CLOSED
         for leaf in _flatten_exceptions(exc)
@@ -809,13 +812,25 @@ def _connection_closed(exc: BaseException | None) -> bool:
 
 
 def _breaks_session(exc: BaseException) -> bool:
-    for leaf in _flatten_exceptions(exc):
-        if isinstance(leaf, MCPError):
-            if leaf.error.code in (CONNECTION_CLOSED, REQUEST_TIMEOUT):
-                return True
-        elif isinstance(leaf, _BREAKING):
-            return True
-    return False
+    return any(isinstance(leaf, _BREAKING) for leaf in _flatten_exceptions(exc))
+
+
+def _timed_out(client: Client, seconds: float) -> bool:
+    """Whether a call that failed after ``seconds`` took its whole timeout (the client's
+    ``tool_call_timeout``): the SDK gave up on it. A server's answer comes before that, whatever
+    its code says, so it cannot pass for one."""
+    timeout = getattr(client, "tool_call_timeout", None)
+    return isinstance(timeout, timedelta) and seconds >= timeout.total_seconds()
+
+
+async def _still_open(session: Session) -> bool:
+    """Whether ``session`` still reaches its server: it answers a ping. Once its connection
+    closed, the SDK fails the ping at once."""
+    try:
+        await asyncio.wait_for(session.send_ping(), _OWNER_REPORT_SECONDS)
+    except Exception:
+        return False
+    return True
 
 
 # --- what the owner needs of a client ------------------------------------------------------------
@@ -826,13 +841,16 @@ class Session(Protocol):
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any: ...
 
+    async def send_ping(self) -> Any: ...
+
 
 class Client(Protocol):
     """What a session owner needs of an MCP client (``MCPBaseClient`` and its subclasses).
 
     ``connect_to_server()`` opens one session, entered and left by one task. ``reuse_session``
     (``MCPBaseClient.reuse_session``) says whether calls share one kept session or get one each;
-    a client without the attribute keeps one (``_reuses_session``).
+    a client without the attribute keeps one (``_reuses_session``). ``tool_call_timeout``, if
+    it has one, is how long the SDK waits for a call (``_timed_out``).
     """
 
     def connect_to_server(self) -> AbstractAsyncContextManager[Session]: ...
@@ -1474,9 +1492,13 @@ async def _hold(conn: _Conn, opened: Callable[[Session], None]) -> BaseException
 async def _attempt(conn: _Conn, session: Session, call: _Call) -> _Outcome:
     """The one attempt of ``call`` on ``conn``'s open ``session``: send, await, say what it got.
 
-    A failed call breaks its session when the session ended, its client reported it ended, or
-    the error says so (``_breaks_session``); the session's task then says why it ended.
+    A failed call breaks its session when the session ended, its client reported it ended, its
+    connection closed (``_still_open``), its transport broke (``_breaks_session``) or it took its
+    whole timeout (``_timed_out``); the session's task then says why it ended. A server's own
+    error answer keeps the session.
     """
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     request = asyncio.ensure_future(session.call_tool(call.name, call.args))
     try:  # the race: a transport's error reaches the session's task, not the call
         await asyncio.wait({request, conn.task}, return_when=asyncio.FIRST_COMPLETED)
@@ -1490,9 +1512,14 @@ async def _attempt(conn: _Conn, session: Session, call: _Call) -> _Outcome:
         return _Outcome(result=request.result())
     error = None if request.cancelled() else request.exception()
     ended = conn.task.done() or _failed_with(session) is not None or error is None
-    if not ended and not _connection_closed(error):
+    if not ended and _connection_closed(error):
+        ended = not await _still_open(session)
+    if not ended:
         # A timeout breaks the session too, but its other calls in flight may still finish.
-        return _Outcome(error=error, broken=error is not None and _breaks_session(error))
+        timed_out = _timed_out(conn.client, loop.time() - started)
+        return _Outcome(
+            error=error, broken=error is not None and (_breaks_session(error) or timed_out)
+        )
     conn.stop.set()  # the session's task learns why it ended (a transport error, a 401)
     await asyncio.wait({conn.task}, timeout=_OWNER_REPORT_SECONDS)
     reason = _failed_with(session) or _left(conn.task)
