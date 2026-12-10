@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from nooa_atom.agent.jobs import JobsApi, JobUpdate
 
+import nooa.tools._bash_session as bash_session
 from nooa.runtime.channels import QueueManager
 from nooa.tools.shell_tools import ShellTools
 
@@ -163,6 +164,41 @@ async def test_a_run_started_while_the_shell_stays_busy_says_it_used_the_fallbac
     assert info.note is not None and str(tmp_path) in info.note
     assert "exported" in info.note
     assert item.note == info.note == agent.jobs.get("busy_run").note
+
+
+async def test_a_run_after_a_recovery_that_needs_a_restart_says_it_used_the_fallback(
+    agent, tmp_path, monkeypatch
+):
+    # A recovery cancelled after the command answered needs a restart of bash,
+    # which the snapshot leaves to the next shell command.
+    await agent.shell.run("export JOBS_KEPT_VAR=set")
+    session = agent.shell.session
+    abandoned = asyncio.create_task(session.run("sleep 0.5; echo late", timeout=60))
+    await asyncio.sleep(0.2)
+    abandoned.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await abandoned
+    await asyncio.sleep(1.0)  # the abandoned command has answered
+    bash = session._process.pid
+    drain = bash_session._drain_remaining
+
+    async def stuck_drain(streams, chunk_size):
+        await asyncio.Event().wait()
+        yield 0, b""
+
+    monkeypatch.setattr(bash_session, "_drain_remaining", stuck_drain)
+    with pytest.raises(TimeoutError):  # cancelled in the drain, after the sentinel
+        await asyncio.wait_for(session.run("echo second", timeout=10), timeout=0.5)
+    monkeypatch.setattr(bash_session, "_drain_remaining", drain)
+
+    started = time.monotonic()
+    info = await agent.jobs.run('echo "${JOBS_KEPT_VAR:-unset}"; pwd', name="after_restart")
+    assert time.monotonic() - started < 4.0  # not the 5 s wait for a busy shell
+    item = await _next(agent)
+    assert session._process.pid == bash  # the job start did not reset the shell
+    assert item.done and item.stdout.splitlines() == ["unset", str(tmp_path)]
+    assert info.note is not None and str(tmp_path) in info.note
+    assert item.note == info.note
 
 
 async def test_run_takes_stdin_and_cwd(agent, tmp_path):
