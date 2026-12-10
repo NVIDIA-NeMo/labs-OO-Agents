@@ -6,6 +6,12 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Gym episodes (`nooa_bench.gym`): the stored output items and conversation now keep the
+  policy's reasoning between tool calls. Each earlier call's `reasoning` items are placed
+  right before the tool call that followed them in that response (matched on `call_id`),
+  where before only a run with `replay_reasoning` on carried them. Reasoning the request
+  already holds is not doubled. Reasoning the policy produced before a reply with no tool
+  call is not kept. Readers of traces and training data will see extra `reasoning` items.
 - Gym worker (`nooa_bench.gym_worker`): two changes to what the worker reads and writes.
   - The worker writes the episode so far after every model call, without the
     request bodies, under the stop reason `checkpoint`. A worker that is killed
