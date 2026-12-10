@@ -19,6 +19,9 @@ from pydantic import BaseModel, ValidationError
 from nooa import Agent, strategy
 from nooa.config.strategy_config import PredictConfig
 from nooa.errors import GenerationError
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.base import GenerationStrategy
 from nooa.strategies.codeact_errors import (
     _format_actual_value,
@@ -34,13 +37,12 @@ from nooa.strategies.codeact_errors import (
 )
 from nooa.strategies.current_call import CurrentCall
 from nooa.strategies.predict import PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 def _resp(content: str, tool_calls: list | None = None) -> LLMResponse:
@@ -814,8 +816,8 @@ class TestPredictStrategyStringReturn:
                 """Classify the text."""
                 ...
 
-        fake_llm = FakeLLMClient(scripted_responses=[_llm_resp(json.dumps({"value": "positive"}))])
-        agent = StringAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_llm_resp(json.dumps({"value": "positive"})))
+        agent = StringAgent(llm=scripted_llm)
         result = await agent.classify("hello")
         assert result == "positive"
 
@@ -827,8 +829,8 @@ class TestPredictStrategyStringReturn:
                 """Count something."""
                 ...
 
-        fake_llm = FakeLLMClient(scripted_responses=[_llm_resp(json.dumps({"value": 42}))])
-        agent = IntAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_llm_resp(json.dumps({"value": 42})))
+        agent = IntAgent(llm=scripted_llm)
         result = await agent.count()
         assert result == 42
 
@@ -840,8 +842,8 @@ class TestPredictStrategyStringReturn:
                 """Check something."""
                 ...
 
-        fake_llm = FakeLLMClient(scripted_responses=[_llm_resp(json.dumps({"value": True}))])
-        agent = BoolAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_llm_resp(json.dumps({"value": True})))
+        agent = BoolAgent(llm=scripted_llm)
         result = await agent.check()
         assert result is True
 
@@ -857,8 +859,8 @@ class TestPredictStrategyDictListReturn:
                 """Return info dict."""
                 ...
 
-        fake_llm = FakeLLMClient(scripted_responses=[_llm_resp(json.dumps({"key": "value"}))])
-        agent = DictAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_llm_resp(json.dumps({"key": "value"})))
+        agent = DictAgent(llm=scripted_llm)
         result = await agent.info()
         assert result == {"key": "value"}
 
@@ -877,8 +879,8 @@ class TestPredictStrategyDictListReturn:
                 """Return list."""
                 ...
 
-        fake_llm = FakeLLMClient(scripted_responses=[_llm_resp(json.dumps({"value": [1, 2, 3]}))])
-        agent = ListAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_llm_resp(json.dumps({"value": [1, 2, 3]})))
+        agent = ListAgent(llm=scripted_llm)
         result = await agent.items()
         assert result == [1, 2, 3]
 
@@ -892,10 +894,8 @@ class TestPredictStrategyDictListReturn:
                 """Return list of strings."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_llm_resp(json.dumps({"value": ["alice", "bob"]}))]
-        )
-        agent = ListStrAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_llm_resp(json.dumps({"value": ["alice", "bob"]})))
+        agent = ListStrAgent(llm=scripted_llm)
         result = await agent.names()
         assert result == ["alice", "bob"]
 
@@ -915,10 +915,8 @@ class TestPredictStrategyPydanticReturn:
                 """Analyze text."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[_llm_resp(json.dumps({"name": "test", "score": 0.9}))]
-        )
-        agent = ModelAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_llm_resp(json.dumps({"name": "test", "score": 0.9})))
+        agent = ModelAgent(llm=scripted_llm)
         result = await agent.analyze("some text")
         assert isinstance(result, Result)
         assert result.name == "test"
@@ -932,8 +930,8 @@ class TestPredictStrategyPydanticReturn:
                 """Maybe return string."""
                 ...
 
-        fake_llm = FakeLLMClient(scripted_responses=[_llm_resp(json.dumps({"value": "found"}))])
-        agent = OptAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_llm_resp(json.dumps({"value": "found"})))
+        agent = OptAgent(llm=scripted_llm)
         result = await agent.maybe()
         assert result == "found"
 
@@ -951,15 +949,13 @@ class TestPredictStrategyRetryOnValidationFailure:
                 """Classify as int."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # First attempt: wrong type
-                _llm_resp(json.dumps({"value": "not_an_int"})),
-                # Second attempt: correct
-                _llm_resp(json.dumps({"value": 42})),
-            ]
+        scripted_llm = fake_llm(
+            # First attempt: wrong type
+            _llm_resp(json.dumps({"value": "not_an_int"})),
+            # Second attempt: correct
+            _llm_resp(json.dumps({"value": 42})),
         )
-        agent = RetryAgent(llm=fake_llm)
+        agent = RetryAgent(llm=scripted_llm)
         result = await agent.classify("test")
         assert result == 42
 
@@ -973,13 +969,11 @@ class TestPredictStrategyRetryOnValidationFailure:
                 """Compute an int."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _llm_resp(json.dumps({"value": "wrong"})),
-                _llm_resp(json.dumps({"value": "still_wrong"})),
-            ]
+        scripted_llm = fake_llm(
+            _llm_resp(json.dumps({"value": "wrong"})),
+            _llm_resp(json.dumps({"value": "still_wrong"})),
         )
-        agent = ExhaustAgent(llm=fake_llm)
+        agent = ExhaustAgent(llm=scripted_llm)
         with pytest.raises(GenerationError, match="validation failed after"):
             await agent.compute()
 
@@ -993,15 +987,13 @@ class TestPredictStrategyRetryOnValidationFailure:
                 """Parse something."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Invalid JSON
-                _llm_resp("not json at all"),
-                # Correct
-                _llm_resp(json.dumps({"value": "parsed"})),
-            ]
+        scripted_llm = fake_llm(
+            # Invalid JSON
+            _llm_resp("not json at all"),
+            # Correct
+            _llm_resp(json.dumps({"value": "parsed"})),
         )
-        agent = JsonRetryAgent(llm=fake_llm)
+        agent = JsonRetryAgent(llm=scripted_llm)
         result = await agent.parse()
         assert result == "parsed"
 
@@ -1441,15 +1433,13 @@ class TestPredictStrategyRawExtractionFallback:
                 return None  # Force the None path -> hits lines 218-237
             return original_extract(self_s, resp)
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # First: wrong type (will cause PydanticValidationError after parse)
-                _llm_resp(json.dumps({"value": "not_int"})),
-                # Second: correct
-                _llm_resp(json.dumps({"value": 42})),
-            ]
+        scripted_llm = fake_llm(
+            # First: wrong type (will cause PydanticValidationError after parse)
+            _llm_resp(json.dumps({"value": "not_int"})),
+            # Second: correct
+            _llm_resp(json.dumps({"value": 42})),
         )
-        agent = TestAgent2(llm=fake_llm)
+        agent = TestAgent2(llm=scripted_llm)
         with patch.object(PredictStrategy, "_extract_raw_from_llm_response", mock_extract):
             result = await agent.compute()
         assert result == 42
@@ -1468,14 +1458,12 @@ class TestPredictStrategyFormatErrorMethods:
                 """Parse to string."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Invalid JSON triggers retry
-                _llm_resp("not valid json {{"),
-                _llm_resp(json.dumps({"value": "fixed"})),
-            ]
+        scripted_llm = fake_llm(
+            # Invalid JSON triggers retry
+            _llm_resp("not valid json {{"),
+            _llm_resp(json.dumps({"value": "fixed"})),
         )
-        agent = JAgent(llm=fake_llm)
+        agent = JAgent(llm=scripted_llm)
         result = await agent.parse()
         assert result == "fixed"
 
@@ -1500,13 +1488,11 @@ class TestPredictStrategyFormatErrorMethods:
                 raise TypeError("type mismatch")
             return original_validate(self_s, data, model, orig_type)
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _llm_resp(json.dumps({"value": 42})),
-                _llm_resp(json.dumps({"value": 100})),
-            ]
+        scripted_llm = fake_llm(
+            _llm_resp(json.dumps({"value": 42})),
+            _llm_resp(json.dumps({"value": 100})),
         )
-        agent = TAgent(llm=fake_llm)
+        agent = TAgent(llm=scripted_llm)
         with patch.object(PredictStrategy, "_validate_response", patched_validate):
             result = await agent.compute()
         assert result == 100

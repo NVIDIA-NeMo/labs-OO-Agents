@@ -17,12 +17,12 @@ from __future__ import annotations
 import pytest
 
 from nooa.agent import Agent
+from nooa.llm.testing import fake_llm
 from nooa.runtime.actor import ActorRuntime
 from nooa.runtime.code_validator import byte_col_to_char_index
-from nooa.unifiedllm import FakeLLMClient
 
 
-class _RecorderAgent(Agent, llm=FakeLLMClient()):
+class _RecorderAgent(Agent, llm=fake_llm()):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.calls: list[str] = []

@@ -7,8 +7,8 @@ import textwrap
 import pytest
 
 from nooa import Agent
+from nooa.llm.testing import fake_llm
 from nooa.runtime.execution_namespace import ExecutionNamespace
-from nooa.unifiedllm import FakeLLMClient
 
 
 async def native_namespace(source, initial):
@@ -181,7 +181,7 @@ class C:
         assert await owner.cell("return __first") == "raw first"
 
 
-class PrivateDeleteAgent(Agent, llm=FakeLLMClient()):
+class PrivateDeleteAgent(Agent, llm=fake_llm()):
     pass
 
 

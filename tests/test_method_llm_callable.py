@@ -13,10 +13,9 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.llm import LLM, ConfigError
-from nooa.llm.testing import fake_llm
+from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm
 from nooa.method_llm import resolve_method_llm, validate_method_llm_spec
 from nooa.strategies.predict import PredictStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 # Model aliases load through nooa.llm.loader.load_llm; tests replace it.
 LOAD_LLM = "nooa.llm.loader.load_llm"
@@ -105,11 +104,11 @@ class TestValidation:
     def test_client_subclass_defining_call_is_not_treated_as_resolver(self) -> None:
         """isinstance runs before the callable check, so a client stays a client."""
 
-        class CallableClient(FakeLLMClient):
+        class CallableClient(FakeLLM):
             def __call__(self, agent):  # noqa: ANN001, ANN204
                 raise AssertionError("must not be invoked as a resolver")
 
-        client = CallableClient()
+        client = CallableClient(FakeAdapter())
         assert resolve_method_llm(client, object(), "method") is client
 
     def test_class_object_is_treated_as_factory_not_client(self) -> None:

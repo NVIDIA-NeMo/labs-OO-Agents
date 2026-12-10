@@ -7,10 +7,12 @@ import warnings
 import pytest
 
 from nooa.agent import Agent
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm(strict=False)
 
 
 # ---------------------------------------------------------------------------
@@ -81,7 +83,7 @@ class TestLLMCallMiddlewareViaGenerate:
         """Middleware can add instructions before the LLM sees the request."""
         from nooa.llm import Instructions
 
-        client = FakeLLMClient()
+        client = fake_llm(strict=False)
         agent = _make_agent(client)
 
         async def spy(ctx, nxt):
@@ -107,7 +109,10 @@ class TestLLMCallMiddlewareViaGenerate:
             _current_call_var.reset(tok2)
             _current_llm_var.reset(tok3)
 
-        assert client.last_messages[0] == {"role": "system", "content": "INJECTED"}
+        assert request_messages(client.requests[-1].turns)[0] == {
+            "role": "system",
+            "content": "INJECTED",
+        }
 
     @pytest.mark.asyncio
     async def test_llm_call_middleware_short_circuit(self):
@@ -166,7 +171,7 @@ class TestLLMCallMiddlewareViaGenerate:
             _current_call_var.reset(tok2)
             _current_llm_var.reset(tok3)
 
-        # FakeLLMClient returns empty string when exhausted
+        # fake_llm returns empty string when exhausted
         assert resp.content == ""
 
     @pytest.mark.asyncio
@@ -207,7 +212,7 @@ class TestLLMCallMiddlewareViaGenerate:
     @pytest.mark.asyncio
     async def test_llm_call_middleware_sees_the_output_type(self):
         """output_model becomes the request's output_type."""
-        agent = _make_agent()
+        agent = _make_agent(fake_llm('{"x": 1}'))
         seen = {}
 
         async def spy(ctx, nxt):
@@ -541,7 +546,7 @@ class TestNestedGenerationReentry:
         by the re-entry guard)."""
         import json
 
-        from nooa.unifiedllm import ToolCall
+        from nooa.llm import ToolCall
 
         exec_methods = []
 
@@ -573,13 +578,11 @@ class TestNestedGenerationReentry:
 
         # outer: exec code that calls inner, then return
         # inner: exec code (y = 99), then return
-        llm = FakeLLMClient(
-            scripted_responses=[
-                _resp([_tc("r = await self.inner_method()", "c1")]),
-                _resp([_tc("y = 99", "c2")]),
-                _resp([_rr(99, "cr1")]),
-                _resp([_rr(99, "cr2")]),
-            ]
+        llm = fake_llm(
+            _resp([_tc("r = await self.inner_method()", "c1")]),
+            _resp([_tc("y = 99", "c2")]),
+            _resp([_rr(99, "cr1")]),
+            _resp([_rr(99, "cr2")]),
         )
 
         class Nested(Agent, llm=llm):
@@ -648,8 +651,8 @@ class TestAgentCallMiddleware:
         """agent_call middleware fires when an agent method is called."""
         import json
 
+        from nooa.llm import ToolCall
         from nooa.runtime.middleware import AgentCallContext
-        from nooa.unifiedllm import ToolCall
 
         trail = []
 
@@ -659,19 +662,15 @@ class TestAgentCallMiddleware:
             trail.append(f"post:{ctx.method_name}")
             return ctx
 
-        llm = FakeLLMClient(
-            scripted_responses=[
-                LLMResponse(
-                    raw_response=None,
-                    content="",
-                    tool_calls=[
-                        ToolCall(
-                            id="c1", name="return_result", arguments=json.dumps({"result": "hi"})
-                        )
-                    ],
-                    finish_reason="tool_calls",
-                ),
-            ]
+        llm = fake_llm(
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(id="c1", name="return_result", arguments=json.dumps({"result": "hi"}))
+                ],
+                finish_reason="tool_calls",
+            ),
         )
 
         class A(Agent, llm=llm):
@@ -690,8 +689,8 @@ class TestAgentCallMiddleware:
         """agent_call middleware can see method arguments."""
         import json
 
+        from nooa.llm import ToolCall
         from nooa.runtime.middleware import AgentCallContext
-        from nooa.unifiedllm import ToolCall
 
         captured = {}
 
@@ -701,19 +700,15 @@ class TestAgentCallMiddleware:
             captured["kwargs"] = ctx.kwargs
             return await nxt(ctx)
 
-        llm = FakeLLMClient(
-            scripted_responses=[
-                LLMResponse(
-                    raw_response=None,
-                    content="",
-                    tool_calls=[
-                        ToolCall(
-                            id="c1", name="return_result", arguments=json.dumps({"result": "ok"})
-                        )
-                    ],
-                    finish_reason="tool_calls",
-                ),
-            ]
+        llm = fake_llm(
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(id="c1", name="return_result", arguments=json.dumps({"result": "ok"}))
+                ],
+                finish_reason="tool_calls",
+            ),
         )
 
         class A(Agent, llm=llm):
@@ -734,8 +729,8 @@ class TestAgentCallMiddleware:
         """agent_call middleware can inspect the result on the way out."""
         import json
 
+        from nooa.llm import ToolCall
         from nooa.runtime.middleware import AgentCallContext
-        from nooa.unifiedllm import ToolCall
 
         seen_result = {}
 
@@ -744,21 +739,19 @@ class TestAgentCallMiddleware:
             seen_result["value"] = ctx.result
             return ctx
 
-        llm = FakeLLMClient(
-            scripted_responses=[
-                LLMResponse(
-                    raw_response=None,
-                    content="",
-                    tool_calls=[
-                        ToolCall(
-                            id="c1",
-                            name="return_result",
-                            arguments=json.dumps({"result": "hello"}),
-                        )
-                    ],
-                    finish_reason="tool_calls",
-                ),
-            ]
+        llm = fake_llm(
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="c1",
+                        name="return_result",
+                        arguments=json.dumps({"result": "hello"}),
+                    )
+                ],
+                finish_reason="tool_calls",
+            ),
         )
 
         class A(Agent, llm=llm):
@@ -778,7 +771,7 @@ class TestAgentCallMiddleware:
         """agent_call middleware can short-circuit the entire method."""
         from nooa.runtime.middleware import AgentCallContext
 
-        llm = FakeLLMClient()
+        llm = fake_llm(strict=False)
 
         async def blocker(ctx: AgentCallContext, nxt):
             ctx.result = "blocked by middleware"
@@ -794,14 +787,14 @@ class TestAgentCallMiddleware:
 
         result = await agent.greet()
         assert result == "blocked by middleware"
-        assert llm.call_count == 0  # LLM never called
+        assert len(llm.requests) == 0  # LLM never called
 
     @pytest.mark.asyncio
     async def test_agent_call_short_circuit_without_result_raises(self):
         """Middleware that short-circuits without setting ctx.result raises."""
         from nooa.runtime.middleware import AgentCallContext
 
-        llm = FakeLLMClient()
+        llm = fake_llm(strict=False)
 
         async def bad_blocker(ctx: AgentCallContext, nxt):
             return ctx  # forgot to set ctx.result
@@ -822,7 +815,7 @@ class TestAgentCallMiddleware:
         """agent_call is outermost — llm_call and execute_python fire inside it."""
         import json
 
-        from nooa.unifiedllm import ToolCall
+        from nooa.llm import ToolCall
 
         order = []
 
@@ -840,33 +833,31 @@ class TestAgentCallMiddleware:
             order.append("exec")
             return await nxt(ctx)
 
-        llm = FakeLLMClient(
-            scripted_responses=[
-                LLMResponse(
-                    raw_response=None,
-                    content="",
-                    tool_calls=[
-                        ToolCall(
-                            id="c1",
-                            name="execute_python",
-                            arguments=json.dumps({"code": "x = 1"}),
-                        )
-                    ],
-                    finish_reason="tool_calls",
-                ),
-                LLMResponse(
-                    raw_response=None,
-                    content="",
-                    tool_calls=[
-                        ToolCall(
-                            id="c2",
-                            name="return_result",
-                            arguments=json.dumps({"result": "done"}),
-                        )
-                    ],
-                    finish_reason="tool_calls",
-                ),
-            ]
+        llm = fake_llm(
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="c1",
+                        name="execute_python",
+                        arguments=json.dumps({"code": "x = 1"}),
+                    )
+                ],
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="c2",
+                        name="return_result",
+                        arguments=json.dumps({"result": "done"}),
+                    )
+                ],
+                finish_reason="tool_calls",
+            ),
         )
 
         class A(Agent, llm=llm):

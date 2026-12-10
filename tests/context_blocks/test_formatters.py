@@ -26,7 +26,7 @@ from nooa.context_blocks.models import (
     ToolCallInfo,
 )
 from nooa.events import LLMResponse
-from nooa.unifiedllm import ToolCall
+from nooa.llm import ToolCall
 
 
 def _tool_call_block(

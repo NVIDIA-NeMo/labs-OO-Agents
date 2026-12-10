@@ -20,9 +20,9 @@ from typing import Annotated, Optional, Union
 import pytest
 
 from nooa.agent import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 # ---------------------------------------------------------------------------
@@ -78,7 +78,7 @@ def test_validate_llm_param_ok_for_fake_llm():
     """_validate_llm_param does not raise for a valid LLM client."""
     from nooa.agent import _validate_llm_param
 
-    _validate_llm_param(FakeLLMClient(), "MyAgent")  # should not raise
+    _validate_llm_param(fake_llm(), "MyAgent")  # should not raise
 
 
 def test_validate_llm_param_ok_for_inherit():

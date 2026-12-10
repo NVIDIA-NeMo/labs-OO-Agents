@@ -10,12 +10,12 @@ import pytest
 from nooa import Agent
 from nooa.context_blocks import ResultStatus
 from nooa.events import LLMResponse, PythonOutput, Task
+from nooa.llm.testing import fake_llm
 from nooa.runtime.context_vars import _generation_call_var
 from nooa.runtime.event_manager import EventManager
 from nooa.runtime.events import EventsApi
-from nooa.unifiedllm import FakeLLMClient
 
-_LLM = FakeLLMClient()
+_LLM = fake_llm()
 
 
 class _TestAgent(Agent, llm=_LLM):

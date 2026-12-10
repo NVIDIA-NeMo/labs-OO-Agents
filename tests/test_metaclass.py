@@ -7,12 +7,12 @@ import pytest
 from nooa.agent import Agent
 from nooa.config.strategy_config import ReflexionConfig
 from nooa.decorators import strategy
+from nooa.llm.testing import fake_llm
 from nooa.metaclass import no_trace
 from nooa.strategies import ReflexionStrategy
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm(strict=False)
 
 
 def test_auto_wrap_public_ellipsis():
@@ -112,7 +112,7 @@ def test_llm_instance_override():
     class TestAgent(Agent, llm=_TEST_LLM):
         async def task(self): ...
 
-    custom_llm = FakeLLMClient()
+    custom_llm = fake_llm()
     agent = TestAgent(llm=custom_llm)
     assert agent._llm is custom_llm
 
@@ -360,11 +360,11 @@ async def test_metaclass_wrapper_calls_hooks():
         set_hooks(mock_hooks)
         agent = TestAgent()
 
-        # Call the method - it will fail due to FakeLLMClient, but hooks should be called
+        # Call the method - it will fail due to fake_llm, but hooks should be called
         try:
             await agent.task(42)
         except Exception:
-            pass  # Expected - FakeLLMClient doesn't implement real LLM calls
+            pass  # Expected - fake_llm doesn't implement real LLM calls
 
         # Verify before_agent_call was called with correct arguments
         mock_hooks.before_agent_call.assert_called_once()
@@ -411,11 +411,11 @@ async def test_private_methods_call_hooks():
         set_hooks(mock_hooks)
         agent = TestAgent()
 
-        # Call the private method - it will fail due to FakeLLMClient, but hooks should be called
+        # Call the private method - it will fail due to fake_llm, but hooks should be called
         try:
             await agent._private_helper(42)
         except Exception:
-            pass  # Expected - FakeLLMClient doesn't implement real LLM calls
+            pass  # Expected - fake_llm doesn't implement real LLM calls
 
         # Verify before_agent_call was called with correct arguments
         mock_hooks.before_agent_call.assert_called_once()
@@ -459,11 +459,11 @@ async def test_strategy_decorator_calls_hooks():
         set_hooks(mock_hooks)
         agent = TestAgent()
 
-        # Call the method - it will fail due to FakeLLMClient, but hooks should be called
+        # Call the method - it will fail due to fake_llm, but hooks should be called
         try:
             await agent.task(42)
         except Exception:
-            pass  # Expected - FakeLLMClient doesn't implement real LLM calls
+            pass  # Expected - fake_llm doesn't implement real LLM calls
 
         # Verify before_agent_call was called with correct arguments
         mock_hooks.before_agent_call.assert_called_once()
@@ -773,7 +773,7 @@ async def test_parent_child_relationship_regular_calls_ellipsis():
         try:
             await agent.orchestrator(42)
         except Exception:
-            pass  # Expected - FakeLLMClient doesn't implement real LLM calls
+            pass  # Expected - fake_llm doesn't implement real LLM calls
 
         # Should have at least 2 before_agent_call calls (orchestrator and compute)
         before_calls = [call for call in hook_calls if call[0] == "before"]
@@ -900,8 +900,9 @@ async def test_no_trace_outer_strategy_inner_ordering_also_suppresses_hooks():
     """
     from unittest.mock import MagicMock
 
+    from nooa.llm.testing import fake_llm
+    from nooa.llm_types import LLMResponse
     from nooa.runtime.hooks import InstrumentationHooks, set_hooks
-    from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
     def _resp(content):
         return LLMResponse(
@@ -912,7 +913,7 @@ async def test_no_trace_outer_strategy_inner_ordering_also_suppresses_hooks():
         )
 
     mock_hooks = MagicMock(spec=InstrumentationHooks)
-    fake_llm = FakeLLMClient(scripted_responses=[_resp("return 'hi'")])
+    scripted_llm = fake_llm(_resp("return 'hi'"))
 
     class TestAgent(Agent, llm=_TEST_LLM):
         @no_trace  # outer — applied second
@@ -923,7 +924,7 @@ async def test_no_trace_outer_strategy_inner_ordering_also_suppresses_hooks():
 
     try:
         set_hooks(mock_hooks)
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.untraced_gen()
         assert result == "hi"
         mock_hooks.before_agent_call.assert_not_called()
@@ -937,8 +938,9 @@ async def test_no_trace_decorator_suppresses_hooks_on_generation_method():
     """@no_trace on a generation method (ellipsis body) must suppress before/after_agent_call hooks."""
     from unittest.mock import MagicMock
 
+    from nooa.llm.testing import fake_llm
+    from nooa.llm_types import LLMResponse
     from nooa.runtime.hooks import InstrumentationHooks, set_hooks
-    from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
     def _resp(content):
         return LLMResponse(
@@ -949,7 +951,7 @@ async def test_no_trace_decorator_suppresses_hooks_on_generation_method():
         )
 
     mock_hooks = MagicMock(spec=InstrumentationHooks)
-    fake_llm = FakeLLMClient(scripted_responses=[_resp("return 'hello'")])
+    scripted_llm = fake_llm(_resp("return 'hello'"))
 
     class TestAgent(Agent, llm=_TEST_LLM):
         @strategy(PurePythonStrategy())
@@ -960,7 +962,7 @@ async def test_no_trace_decorator_suppresses_hooks_on_generation_method():
 
     try:
         set_hooks(mock_hooks)
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.untraced_gen()
         assert result == "hello"
         mock_hooks.before_agent_call.assert_not_called()
@@ -974,8 +976,9 @@ async def test_no_trace_on_generation_method_in_enable_tracing_class_suppresses_
     """@no_trace on a generation method in an _enable_tracing class suppresses hooks."""
     from unittest.mock import MagicMock
 
+    from nooa.llm.testing import fake_llm
+    from nooa.llm_types import LLMResponse
     from nooa.runtime.hooks import InstrumentationHooks, set_hooks
-    from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
     def _resp(content):
         return LLMResponse(
@@ -986,11 +989,9 @@ async def test_no_trace_on_generation_method_in_enable_tracing_class_suppresses_
         )
 
     mock_hooks = MagicMock(spec=InstrumentationHooks)
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp("return 'hello'"),  # untraced_gen
-            _resp("return 'world'"),  # traced_gen
-        ]
+    scripted_llm = fake_llm(
+        _resp("return 'hello'"),  # untraced_gen
+        _resp("return 'world'"),  # traced_gen
     )
 
     class TestAgent(Agent, llm=_TEST_LLM):
@@ -1009,7 +1010,7 @@ async def test_no_trace_on_generation_method_in_enable_tracing_class_suppresses_
 
     try:
         set_hooks(mock_hooks)
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.untraced_gen()
         assert result == "hello"
         mock_hooks.before_agent_call.assert_not_called()

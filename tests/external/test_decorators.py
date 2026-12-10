@@ -5,11 +5,11 @@
 from nooa import strategy
 from nooa.agent import Agent
 from nooa.ellipsis_detection import has_ellipsis_body
+from nooa.llm.testing import fake_llm
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 def test_has_ellipsis_body_true():

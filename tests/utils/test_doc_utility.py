@@ -11,10 +11,10 @@ Note: The output format uses Python class syntax per the agentdoc design doc.
 from nooa import Agent
 from nooa.agentdoc import doc
 from nooa.agentdoc.introspect import methods, variables
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 # Test fixtures - simple agent classes for testing
 

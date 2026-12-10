@@ -19,9 +19,9 @@ framework contract so we catch regressions.
 import pytest
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import FakeLLM, fake_llm
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 # ---------------------------------------------------------------------------
@@ -52,7 +52,7 @@ def _make_agent_with_pandas_in_scope():
     mod = types.ModuleType(mod_name)
     mod.pd = pandas
     mod.Agent = Agent
-    mod.FakeLLMClient = FakeLLMClient
+    mod.fake_llm = FakeLLM
     sys.modules[mod_name] = mod
 
     # Define the agent class so its __module__ points at our fake module
@@ -60,7 +60,7 @@ def _make_agent_with_pandas_in_scope():
         "PandasAgent",
         (Agent,),
         {"__module__": mod_name, "__qualname__": "PandasAgent"},
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
     )
     mod.PandasAgent = AgentClass
     return AgentClass()
