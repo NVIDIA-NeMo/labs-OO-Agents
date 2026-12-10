@@ -13,7 +13,7 @@ import yaml
 
 from nooa.unifiedllm import RetryConfig, get_llm_client
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "examples/reasoning_levels/llm_config.yaml"
+CONFIG_PATH = Path(__file__).resolve().parent / "reasoning_levels_llm_config.yaml"
 MODELS = yaml.safe_load(CONFIG_PATH.read_text())["models"]
 
 

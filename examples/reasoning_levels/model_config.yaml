@@ -1,0 +1,47 @@
+# Example entries with reasoning levels. The model ids and the gateway
+# address are placeholders: replace them with your own, or let `nooa connect`
+# write the entry. Each entry lists the model's own level names.
+models:
+  gpt-5:
+    adapter: openai-responses
+    model: gpt-5
+    api_key_env: OPENAI_API_KEY
+    reasoning_summary: auto
+    text_format: json_schema
+    capabilities:
+      tools: true
+      reasoning_levels: [minimal, low, medium, high]
+
+  claude:
+    adapter: anthropic-messages
+    model: claude-sonnet-4-5
+    api_key_env: ANTHROPIC_API_KEY
+    max_tokens: 16000
+    capabilities:
+      tools: true
+      reasoning_levels: [low, medium, high]
+    # Optional preferences (defaults shown):
+    # thinking: {type: adaptive}
+
+  gemini:
+    adapter: openai-chat
+    model: gemini-2.5-pro
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai
+    api_key_env: GEMINI_API_KEY
+    capabilities:
+      tools: true
+      reasoning_levels: [low, medium, high]
+
+  # A self-hosted Qwen3 (vLLM, SGLang) turns thinking on and off in its chat
+  # template instead of taking an effort level.
+  qwen3:
+    adapter: openai-chat
+    model: Qwen/Qwen3-32B
+    base_url: http://localhost:8000/v1
+    api_key_env: null
+    reasoning_settings:
+      off: {extra_body: {chat_template_kwargs: {enable_thinking: false}}}
+      on: {extra_body: {chat_template_kwargs: {enable_thinking: true}}}
+    capabilities:
+      tools: true
+      reasoning_levels: [off, on]

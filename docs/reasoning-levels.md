@@ -38,6 +38,9 @@ apply (for example a `reasoning_effort:` key in the entry), or the server's
 default. A level that is not listed fails at load with a `ConfigError` that
 names the valid ones.
 
+[`examples/reasoning_levels/model_config.yaml`](../examples/reasoning_levels/model_config.yaml)
+has entries for OpenAI, Anthropic, Gemini and a self-hosted Qwen3.
+
 Atom lists the loaded model's levels and loads the model again when you
 pick another one.
 

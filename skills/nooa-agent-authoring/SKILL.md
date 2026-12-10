@@ -18,9 +18,9 @@ The **class docstring** is part of the static system-prompt prefix — it appear
 import asyncio
 from typing import Annotated
 from nooa import Agent
-from nooa.unifiedllm import get_llm_client
+from nooa.llm import load_llm
 
-llm = get_llm_client("my-model")    # alias saved by nooa connect; configure it first
+llm = load_llm("my-model")          # alias saved by nooa connect; configure it first
 
 class Summarizer(Agent, llm=llm):
     """Produce concise, faithful summaries."""          # class docstring → static prefix
@@ -43,17 +43,17 @@ Use `Annotated[type, "description"]` on parameters and return types to give the 
 
 ## LLM clients and cascading
 
-Use an already configured registry alias with `get_llm_client("my-model")`.
-To configure a model, get the user's permission and follow
-[nooa-connect](../nooa-connect/SKILL.md): agents run its headless stages, not the
-interactive wizard. For registry semantics, reply budgets, reasoning-level
-configuration and caching, use
+Load an already configured alias from `model_config.yaml` with
+`load_llm("my-model")` (`from nooa.llm import load_llm`). To configure a model,
+get the user's permission and follow [nooa-connect](../nooa-connect/SKILL.md):
+agents run its stages, not the guided setup. For what an entry means
+(adapter, settings, capabilities, reasoning levels), use
 [nooa-model-configuration](../nooa-model-configuration/SKILL.md).
 On Windows, run nooa inside WSL 2; native Windows stops at `import nooa`
 unless `NOOA_SKIP_PLATFORM_CHECK=1` is set.
 For images, audio, video, PDFs, and CodeAct `show()`, use
-[nooa-media](../nooa-media/SKILL.md). Configure each model's `media_inputs`
-with the formats your provider accepts.
+[nooa-media](../nooa-media/SKILL.md). A model takes the media kinds listed in
+its entry's `capabilities.media`.
 The rest of this section covers how an agent selects and inherits its client.
 
 **Resolution cascade** for which LLM a method uses — first match wins:
