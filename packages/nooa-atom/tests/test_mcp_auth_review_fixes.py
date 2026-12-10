@@ -3,6 +3,7 @@
 """Offline review regressions: transient refreshes and session-owned cancellation."""
 
 import asyncio
+import concurrent.futures
 import json
 import os
 import threading
@@ -972,3 +973,22 @@ async def test_a_signed_in_call_whose_reply_breaks_off_fails_at_once(monkeypatch
         assert ran == ["echo"]  # not sent again
     finally:
         await asyncio.wait_for(client.aclose(), 5)
+
+
+async def test_a_paste_completes_the_flow_that_passed_its_check(monkeypatch):
+    # A new flow replaced ``_pasted`` while the address was parsed: the old flow's code went to
+    # the new flow, which could no longer take its own paste.
+    signin = PastedSignIn()
+    await signin.redirect("https://issuer.example/authorize?flow=a")
+    first = signin._pasted
+    parse = mcp_auth.parse_qs
+
+    def parse_while_a_new_flow_starts(query):
+        signin.cancel()  # the owner stops flow A ...
+        signin._pasted = concurrent.futures.Future()  # ... and flow B starts (``redirect``)
+        return parse(query)
+
+    monkeypatch.setattr(mcp_auth, "parse_qs", parse_while_a_new_flow_starts)
+    with pytest.raises(ValueError, match="no longer waiting"):
+        signin.complete("http://localhost/callback?code=a-code&state=s")
+    assert first.cancelled() and not signin._pasted.done()

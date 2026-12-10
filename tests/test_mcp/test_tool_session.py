@@ -559,6 +559,7 @@ async def test_calls_sent_together_to_a_session_that_died_while_idle_are_not_sen
     unknown = [r for r in results if "its outcome is unknown" in str(r)]
     ran = [r for r in results if not isinstance(r, BaseException)]
     assert unknown and ran in ([], ["bump:1"]), results
+    assert len(unknown) + len(ran) == len(results), results
     assert client.opened == 1 + len(ran)
     assert await tool._call_tool("bump") == f"bump:{1 + len(ran)}"  # the replacement session
     assert client.opened == 2
@@ -2643,3 +2644,83 @@ async def test_closing_a_call_sent_on_its_own_session_says_its_outcome_is_unknow
     with pytest.raises(tool_module.MCPCallOutcomeUnknown, match="closed during the call"):
         await calling
     assert client.cancelled == 1 and client.open_now == 0
+
+
+# --- round 24 (CodeRabbit) ------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_tool_subclass_without_a_hash_is_tracked_by_identity():
+    class _Equal(MCPTool):
+        def __eq__(self, other):
+            return isinstance(other, _Equal)
+
+    assert _Equal.__hash__ is None
+    refused = _RefusedAfterGate()
+    refused.gate = _Gate()
+    refused.gate.set()
+    tool = _Equal(refused, "server", refresh_ctx={"server_url": "https://example/mcp"})
+    shallow = copy.copy(tool)
+    assert len(_owner(tool)._tools) == 2  # equal, still two users
+    rebuilt: list[_Client] = []
+
+    async def refresh():
+        rebuilt.append(_Client())
+        return rebuilt[-1]
+
+    shallow._refresh_access_token = refresh
+    tool._refresh_access_token = refresh
+    assert await asyncio.wait_for(shallow._call_tool("bump"), 5) == "bump:1"
+    assert len(rebuilt) == 1
+    await close_tool(shallow)
+
+
+@pytest.mark.asyncio
+async def test_a_per_call_opening_refused_401_just_before_a_close_does_not_refresh():
+    # The attempt had ended (refused with 401, nothing sent) when the close came: the close
+    # answers the call "not sent", and the attempt's report starts no refresh after it.
+    owner = tool_module._SessionOwner("server", _Client())
+    call = tool_module._Call("bump")
+    record = tool_module._CallRecord(call)
+    outcome = tool_module._Outcome(tool_module._Kind.NOT_OPENED, _http_401())
+
+    async def ended() -> tool_module._Outcome:
+        return outcome
+
+    record.task = asyncio.ensure_future(ended())
+    await record.task
+    owner._records[call] = record
+    closed = concurrent.futures.Future()
+    owner._close(closed)
+    owner._finished(record, outcome)
+    with pytest.raises(MCPCallNotSent, match="closed before the call"):
+        call.future.result(0)
+    assert owner._refreshing is None and owner.state == "retiring" and not owner._records
+
+
+@pytest.mark.asyncio
+async def test_a_close_after_the_caller_cancelled_still_waits_for_the_request_cleanup():
+    # The caller's cancel sent the attempt into the wait for the request's cleanup; the close's
+    # cancel cut that wait short, and close_tool returned while the request still cleaned up.
+    cleaned = threading.Event()
+    entered = threading.Event()
+
+    class _SlowCleanup(_Session):
+        async def call_tool(self, name, args):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(1.0)  # the SDK's courtesy cancellation write
+                cleaned.set()
+
+    client = _Client()
+    client.session_class = _SlowCleanup
+    tool = _tool(client)
+    calling = asyncio.create_task(tool._call_tool("bump"))
+    await _until(entered.is_set)
+    calling.cancel()
+    await asyncio.gather(calling, return_exceptions=True)
+    await asyncio.sleep(0.2)  # the owner took the cancel: the attempt waits for the cleanup
+    await close_tool(tool)
+    assert cleaned.is_set()

@@ -1087,7 +1087,9 @@ class _SessionOwner:
         self.server = server
         # The tool and its shallow copies (``adopt``), weakly: by default a token refresh goes
         # through any of them still alive (``_refresher``).
-        self._tools: weakref.WeakSet[MCPTool] = weakref.WeakSet()
+        # By identity: a subclass may define ``__eq__`` without ``__hash__``, and equal shallow
+        # copies are still users of their own.
+        self._tools: weakref.WeakValueDictionary[int, MCPTool] = weakref.WeakValueDictionary()
         self._refresh = refresh if refresh is not None else _refresher(self._tools)
         self._inbox: _Inbox[Message | _Event] = _Inbox(f"mcp-{server}", self._take, self._busy)
         self._lock = threading.RLock()  # for ``_shut`` and ``_users``, which any thread uses
@@ -1127,7 +1129,7 @@ class _SessionOwner:
         """Count ``tool`` as a user; once every user is dropped, the session is closed."""
         with self._lock:
             self._users += 1
-            self._tools.add(tool)
+            self._tools[id(tool)] = tool
         weakref.finalize(tool, self._dropped)
 
     def _dropped(self) -> None:
@@ -1500,8 +1502,9 @@ async def _attempt(conn: _Conn, session: Session, call: _Call) -> _Outcome:
         request.cancel()  # cancelled or cut off; the session stays open for the next calls
         # Also when a close cancelled this attempt: its cleanup (the SDK tells the server) ends
         # before the attempt does, so the close waits for it (bounded: ``_close`` cancels the
-        # session's teardown after ``_close_seconds``, which ends the request too).
-        await asyncio.wait({request})
+        # session's teardown after ``_close_seconds``, which ends the request too). A second
+        # cancellation (a close after the caller's) does not cut that wait short.
+        await _settled(request)
     if not request.cancelled() and request.exception() is None:
         return _Outcome(_Kind.ANSWERED, request.result())
     error = None if request.cancelled() else request.exception()
@@ -1514,6 +1517,19 @@ async def _attempt(conn: _Conn, session: Session, call: _Call) -> _Outcome:
     reason = _failed_with(session) or _left(conn.task)
     cause = reason or error or ConnectionError("the session ended during the call")
     return _Outcome(_Kind.EXPIRED if isinstance(reason, SessionExpired) else _Kind.BROKEN, cause)
+
+
+async def _settled(task: asyncio.Future[Any]) -> None:
+    """Wait until ``task`` (cancelled already) is done, however often this wait is cancelled;
+    then re-raise that cancellation. Its cleanup is not cut short."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 async def _attempt_alone(call: _Call, client: Client, opened: asyncio.Event) -> _Outcome:
@@ -1810,13 +1826,13 @@ class MCPTool:
             return None
 
 
-def _refresher(tools: weakref.WeakSet[MCPTool]) -> Refresh:
+def _refresher(tools: weakref.WeakValueDictionary[int, MCPTool]) -> Refresh:
     """An owner's ``refresh``: ``_refresh_access_token`` of any of its ``tools`` still alive that
     has a refresh context (a shallow copy that outlived the original too). Weakly: the owner must
     not keep its tools alive, as a dropped tool closes its session."""
 
     async def refresh() -> Client | None:
-        for tool in list(tools):
+        for tool in list(tools.values()):
             if tool._refresh_ctx:
                 return await tool._refresh_access_token()
         return None

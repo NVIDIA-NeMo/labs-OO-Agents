@@ -465,7 +465,10 @@ class PastedSignIn:
 
     def complete(self, pasted: str) -> None:
         """Take the pasted redirect address; ``ValueError`` if it holds no code."""
-        if self._pasted.done():
+        # The future of the flow that passes this check: a new flow may replace ``_pasted`` while
+        # the address is parsed, and must not get this one's code.
+        waiting = self._pasted
+        if waiting.done():
             raise ValueError("This sign-in is no longer waiting; connect again to start a new one.")
         value = pasted.strip()
         quoted = re.search(r"curl\s+['\"]([^'\"]+)['\"]", value)
@@ -486,9 +489,7 @@ class PastedSignIn:
         try:
             # RFC 9207: the issuer the authorisation server names in its redirect, if any; the
             # SDK checks it against the issuer it expects.
-            self._pasted.set_result(
-                (code, query.get("state", [None])[0], query.get("iss", [None])[0])
-            )
+            waiting.set_result((code, query.get("state", [None])[0], query.get("iss", [None])[0]))
         except concurrent.futures.InvalidStateError:
             # Stopped (timed out, closed) on its flow's thread since the check above.
             raise ValueError(
