@@ -1009,7 +1009,7 @@ async def test_a_payload_of_another_version_is_refused(tmp_path):
     from nooa_bench import gym_worker
 
     # 2 is another version; True and 1.0 compare equal to 1 in Python and still do not name it.
-    for version in (2, True, 1.0, "1"):
+    for version in (2, True, 1.0, "1", None):
         with pytest.raises(ValueError, match="payload version 1, but the payload says"):
             await gym_worker.run_payload(
                 {

@@ -325,8 +325,9 @@ async def run_payload(
     in (for example a server that runs inside the task sandbox, or a test).
     """
     version = payload.get("payload_version")
-    # A strict check: `True == 1` and `1.0 == 1` in Python, and neither names version 1.
-    if version is not None and (type(version) is not int or version != PAYLOAD_VERSION):
+    # A strict check: `True == 1` and `1.0 == 1` in Python, and neither names version 1. A payload
+    # may leave the version out; one that states it, even as null, must state this version.
+    if "payload_version" in payload and (type(version) is not int or version != PAYLOAD_VERSION):
         raise ValueError(
             f"this worker reads payload version {PAYLOAD_VERSION}, but the payload says {version!r}: "
             "the NOOA in the sandbox and the Gym agent that wrote the payload do not match"
