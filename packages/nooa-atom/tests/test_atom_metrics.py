@@ -17,13 +17,15 @@ from nooa_atom.session.store import SessionStore
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.interactive import Done
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.harness_metrics import (
     HarnessMetrics,
     get_span_schema,
     harness_metrics_session,
 )
 from nooa.strategies import CodeActV2
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # Gym/HCB analysis reads these names (namespaced harness.atom.* since #558).
 ATOM_KEYS = {
@@ -169,7 +171,7 @@ async def test_an_atom_turns_harness_span_has_the_nine_counters(tmp_path, flushe
 
 async def test_a_plain_core_agents_harness_span_has_none_of_them(flushed):
     call = ToolCall(id="r", name="python_cell", arguments=json.dumps({"code": "return_result(42)"}))
-    llm = FakeLLMClient(scripted_responses=[LLMResponse(parts=(call,), finish_reason="tool_calls")])
+    llm = fake_llm(LLMResponse(parts=(call,), finish_reason="tool_calls"))
 
     class Plain(Agent, llm=llm):
         @strategy(CodeActV2(config=CodeActConfig(prefill=None)))

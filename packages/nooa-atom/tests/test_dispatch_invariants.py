@@ -197,9 +197,9 @@ async def test_model_activation_failure_is_not_retried_implicitly(make_session, 
     old = session._agent.llm
     from nooa_atom.session import session as session_module
 
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    new = FakeLLMClient([])
+    new = fake_llm()
     session._pending_model = ("bad", None, new)
     attempts = []
 

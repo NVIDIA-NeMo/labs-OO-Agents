@@ -121,7 +121,8 @@ async def test_invalid_values_are_retryable_cell_errors(registry, options, model
 async def test_an_invalid_provider_return_result_names_the_fields_doc(registry, options, models):
     import json
 
-    from nooa.unifiedllm import LLMResponse, ToolCall
+    from nooa.llm import ToolCall
+    from nooa.llm_types import LLMResponse
 
     call = ToolCall(id="bad", name="return_result", arguments=json.dumps({"value": "oops"}))
     models.scripts[None] = [
@@ -153,7 +154,8 @@ async def test_an_invalid_provider_return_result_names_the_fields_doc(registry, 
 async def test_one_aliased_provider_call_counts_once(registry, options, models, span_attributes):
     import json
 
-    from nooa.unifiedllm import LLMResponse, ToolCall
+    from nooa.llm import ToolCall
+    from nooa.llm_types import LLMResponse
 
     value = {"kind": "done", "explanation": "aliased"}
     call = ToolCall(id="alias", name="return_result", arguments=json.dumps({"value": value}))
