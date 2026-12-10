@@ -136,11 +136,17 @@ _ADAPTERS: dict[str, AdapterSpec] = {
         adapter="nooa.llm.adapters.litellm_chat:LiteLLMChatAdapter",
         settings="nooa.llm.adapters.litellm_chat:LiteLLMChatSettings",
         endpoint="api_base",
+        connect="nooa.llm.connect.plugins.litellm_chat:LiteLLMChatConnect",
+        connect_search="fallback",
+        connect_label="LiteLLM (chat)",
     ),
     "litellm-responses": AdapterSpec(
         adapter="nooa.llm.adapters.litellm_responses:LiteLLMResponsesAdapter",
         settings="nooa.llm.adapters.litellm_responses:LiteLLMResponsesSettings",
         endpoint="api_base",
+        connect="nooa.llm.connect.plugins.litellm_responses:LiteLLMResponsesConnect",
+        connect_search="fallback",
+        connect_label="LiteLLM (responses)",
     ),
     "systemone-decisions": AdapterSpec(
         adapter="nooa.llm.adapters.systemone_decisions:SystemOneDecisionsAdapter",
