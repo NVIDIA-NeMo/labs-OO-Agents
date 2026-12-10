@@ -41,7 +41,8 @@ import pytest
 
 from nooa import Agent
 from nooa.context_blocks import DynamicLiveContext, RenderConfig
-from nooa.unifiedllm import LLMResponse, ToolCall
+from nooa.llm import ToolCall
+from nooa.llm_types import LLMResponse
 
 
 class SimpleResult(TypedDict):
@@ -219,16 +220,11 @@ async def test_real_llm_repeated_runs():
 
     This test uses actual LLM calls which can be expensive.
     """
-    import os
-
-    from nooa.unifiedllm import CompletionClient
+    from nooa.llm import load_llm
     from tests.capability.agents.router import RouterTestWrapper
 
-    # Use a fast, cheap model
-    llm = CompletionClient(
-        model="azure/gpt-4o-mini",
-        api_key=os.getenv("OPENAI_API_KEY", ""),
-    )
+    # Use a fast, cheap model configured under this alias
+    llm = load_llm("gpt-4o-mini")
 
     results = []
     for run_id in range(1, 21):

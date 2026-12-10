@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 # =============================================================================
 # Task 2: context_budget()
@@ -117,7 +117,7 @@ class TestSummarizationAgentKwargsOverride:
         from nooa.agents.summarization import TokenBudgetSummarizer
         from nooa.config.summarizer_config import TokenBudgetConfig
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -144,7 +144,7 @@ class TestRunSummarizationExceptionHandler:
         from nooa.agents.summarization import TokenBudgetSummarizer
         from nooa.config.summarizer_config import TokenBudgetConfig
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -167,7 +167,7 @@ class TestRunSummarizationExceptionHandler:
         from nooa.agents.summarization import TokenBudgetSummarizer
         from nooa.config.summarizer_config import TokenBudgetConfig
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -192,7 +192,7 @@ class TestApplyPendingSummaryExceptionHandler:
         from nooa.agents.summarization import TokenBudgetSummarizer
         from nooa.config.summarizer_config import TokenBudgetConfig
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -236,7 +236,7 @@ class TestMethodSummarizerComputeRange:
         from nooa.agents.summarization import MethodSummarizer
         from nooa.config.summarizer_config import MethodSummarizerConfig
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -366,7 +366,7 @@ class TestPurePythonTimeoutRetryExhaustion:
         from nooa.errors import GenerationError
         from nooa.strategies.pure_python import PurePythonStrategy
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _TestAgent(Agent, llm=llm):
             @strategy(PurePythonStrategy(max_retries=1, max_iterations=10))
@@ -408,7 +408,7 @@ class TestPurePythonValidationRetryExhaustion:
         class Result(BaseModel):
             value: int
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _TestAgent(Agent, llm=llm):
             @strategy(PurePythonStrategy(max_retries=1, max_iterations=10))
@@ -501,7 +501,7 @@ class TestInstanceValuesExceptionHandling:
     def test_property_raising_attribute_error_is_skipped(self):
         from nooa.agent import Agent
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _AgentWithBadProp(Agent, llm=llm):
             @property
@@ -519,7 +519,7 @@ class TestInstanceValuesExceptionHandling:
     def test_property_raising_type_error_is_skipped(self):
         from nooa.agent import Agent
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _AgentWithBadProp(Agent, llm=llm):
             @property
@@ -538,7 +538,7 @@ class TestInstanceValuesExceptionHandling:
         """The broad except Exception path."""
         from nooa.agent import Agent
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _AgentWithBadProp(Agent, llm=llm):
             @property

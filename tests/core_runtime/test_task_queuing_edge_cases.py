@@ -14,8 +14,9 @@ import asyncio
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -29,7 +30,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class EdgeCaseAgent(Agent, llm=_TEST_LLM):
@@ -65,9 +66,9 @@ class EdgeCaseAgent(Agent, llm=_TEST_LLM):
 async def test_multiple_plan_methods_concurrent_generation():
     """Test multiple @strategy methods called concurrently - generation serialized."""
 
-    fake_llm = FakeLLMClient(scripted_responses=[_resp("return 'a'"), _resp("return 'b'")])
+    scripted_llm = fake_llm(_resp("return 'a'"), _resp("return 'b'"))
 
-    agent_instance = EdgeCaseAgent(llm=fake_llm)
+    agent_instance = EdgeCaseAgent(llm=scripted_llm)
 
     # Call both methods concurrently
     results = await asyncio.gather(agent_instance.method_a(), agent_instance.method_b())
@@ -75,16 +76,16 @@ async def test_multiple_plan_methods_concurrent_generation():
     # Both should complete
     assert results == ["a", "b"]
     # Both should have generated (serialized generation - one at a time)
-    assert fake_llm.call_count == 2
+    assert len(scripted_llm.requests) == 2
 
 
 @pytest.mark.asyncio
 async def test_plan_with_body_calls_plan_needing_generation():
     """Test @strategy method with body calling @strategy method needing generation."""
 
-    fake_llm = FakeLLMClient(scripted_responses=[_resp("return 'a'")])
+    scripted_llm = fake_llm(_resp("return 'a'"))
 
-    agent_instance = EdgeCaseAgent(llm=fake_llm)
+    agent_instance = EdgeCaseAgent(llm=scripted_llm)
 
     # Call method with body - it should call method_a which needs generation
     result = await agent_instance.method_with_body()
@@ -92,7 +93,7 @@ async def test_plan_with_body_calls_plan_needing_generation():
     # Should complete successfully
     assert result == "body-a"
     # Method A should have generated
-    assert fake_llm.call_count == 1
+    assert len(scripted_llm.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -118,22 +119,20 @@ async def test_nested_generation_multi_turn():
             """Inner method."""
             ...
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            # Turn 1: Outer explores (no method defined yet)
-            _resp("# Exploring what inner_method returns\nprint('planning outer')"),
-            # Turn 2: Outer calls inner - REPL-style
-            _resp("inner_result = await self.inner_method()\nreturn f'outer-{inner_result}'"),
-            # Turn 3: Inner method generation (nested call from outer execution) - REPL-style
-            _resp("return 'inner'"),
-        ]
+    scripted_llm = fake_llm(
+        # Turn 1: Outer explores (no method defined yet)
+        _resp("# Exploring what inner_method returns\nprint('planning outer')"),
+        # Turn 2: Outer calls inner - REPL-style
+        _resp("inner_result = await self.inner_method()\nreturn f'outer-{inner_result}'"),
+        # Turn 3: Inner method generation (nested call from outer execution) - REPL-style
+        _resp("return 'inner'"),
     )
 
-    agent_instance = StrategyTestAgent(llm=fake_llm)
+    agent_instance = StrategyTestAgent(llm=scripted_llm)
 
     result = await agent_instance.outer_method()
 
     # Both should generate and execute correctly
     assert result == "outer-inner"
     # LLM calls: 2 for outer (explore + define) + 1 for inner = 3
-    assert fake_llm.call_count == 3
+    assert len(scripted_llm.requests) == 3

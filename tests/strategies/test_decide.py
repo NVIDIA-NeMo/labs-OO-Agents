@@ -29,8 +29,10 @@ from nooa.decisions.client import (
 from nooa.decisions.context_view import DecisionContextView
 from nooa.decisions.provenance import question_digest
 from nooa.events import DebugTrace, DecisionRecord, Error, EventBase, Message
+from nooa.llm import Text
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.middleware import DecisionCallContext
-from nooa.unifiedllm import AssistantText, FakeLLMClient, LLMResponse
 
 
 class FakeDecisionClient:
@@ -53,7 +55,7 @@ class FakeDecisionClient:
 def _chat_response(content: str) -> LLMResponse:
     """Build one deterministic response for a Predict fallback test."""
     return LLMResponse(
-        parts=(AssistantText(text=content),),
+        parts=(Text(text=content),),
         finish_reason="stop",
     )
 
@@ -64,7 +66,7 @@ async def test_decide_strategy_agent_method_end_to_end() -> None:
 
     class TriageAgent(
         Agent,
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         decision_model=client,
     ):
         @strategy(DecideStrategy())
@@ -100,7 +102,7 @@ async def test_decide_strategy_adds_opted_in_context_and_events_to_state() -> No
 
     class TriageAgent(
         Agent,
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         decision_model=client,
     ):
         policy = "Refunds over $500 require manual review."
@@ -150,7 +152,7 @@ async def test_decide_strategy_adds_opted_in_context_and_events_to_state() -> No
 async def test_decision_view_preserves_structured_context_and_excludes_implicit_state() -> None:
     client = FakeDecisionClient()
 
-    class TriageAgent(Agent, llm=FakeLLMClient(), decision_model=client):
+    class TriageAgent(Agent, llm=fake_llm(), decision_model=client):
         account = {"balance": 900, "eligible": True}
 
         @strategy(DecideStrategy(), context={"account": Context(expr="self.account")})
@@ -172,7 +174,7 @@ async def test_decision_view_preserves_structured_context_and_excludes_implicit_
 async def test_call_strategy_override_selects_decision_default_view() -> None:
     client = FakeDecisionClient()
 
-    class TriageAgent(Agent, llm=FakeLLMClient(), decision_model=client):
+    class TriageAgent(Agent, llm=fake_llm(), decision_model=client):
         @strategy(PredictStrategy(), context={"policy": {"limit": 500}})
         async def urgent(self, amount: int) -> bool:
             """Does the amount exceed the policy limit?"""
@@ -192,7 +194,7 @@ async def test_call_strategy_override_selects_decision_default_view() -> None:
 async def test_decision_view_skips_disabled_expressions_before_evaluation() -> None:
     client = FakeDecisionClient()
 
-    class TriageAgent(Agent, llm=FakeLLMClient(), decision_model=client):
+    class TriageAgent(Agent, llm=fake_llm(), decision_model=client):
         def forbidden(self):
             raise AssertionError("disabled expression must not run")
 
@@ -225,7 +227,7 @@ async def test_decision_method_and_call_views_replace_default_context() -> None:
         async def assemble(self, owner, call):
             yield Block(key="selected", content={"view": self.name, "model": call.model})
 
-    class TriageAgent(Agent, llm=FakeLLMClient(), decision_model=client):
+    class TriageAgent(Agent, llm=fake_llm(), decision_model=client):
         @strategy(
             DecideStrategy(),
             context={"ignored": "default context"},
@@ -248,7 +250,7 @@ async def test_decision_method_and_call_views_replace_default_context() -> None:
 async def test_decide_strategy_honors_active_scoped_context() -> None:
     client = FakeDecisionClient()
 
-    class TriageAgent(Agent, llm=FakeLLMClient(), decision_model=client):
+    class TriageAgent(Agent, llm=fake_llm(), decision_model=client):
         @strategy(DecideStrategy(), context={"policy": "default"})
         async def urgent(self, message: str) -> bool:
             """Is this urgent?"""
@@ -268,7 +270,7 @@ async def test_decide_strategy_honors_active_scoped_context() -> None:
 async def test_decide_strategy_expands_method_docstring_from_agent_state() -> None:
     client = FakeDecisionClient()
 
-    class RefundAgent(Agent, llm=FakeLLMClient(), decision_model=client):
+    class RefundAgent(Agent, llm=fake_llm(), decision_model=client):
         region = "EU"
 
         def render_policy(self) -> str:
@@ -330,7 +332,7 @@ async def test_standalone_function_inherits_parent_decision_model() -> None:
         """Is this urgent?"""
         ...
 
-    class TriageAgent(Agent, llm=FakeLLMClient(), decision_model=client):
+    class TriageAgent(Agent, llm=fake_llm(), decision_model=client):
         async def route(self, message: str) -> bool:
             """Call the standalone decision from an agent method."""
             return await urgent(message)
@@ -349,7 +351,7 @@ async def test_standalone_explicit_decision_model_overrides_parent() -> None:
         """Is this urgent?"""
         ...
 
-    class TriageAgent(Agent, llm=FakeLLMClient(), decision_model=parent_client):
+    class TriageAgent(Agent, llm=fake_llm(), decision_model=parent_client):
         async def route(self, message: str) -> bool:
             """Call the standalone decision from an agent method."""
             return await urgent(message)
@@ -388,7 +390,7 @@ async def test_method_decision_model_overrides_agent_default() -> None:
 
     class TriageAgent(
         Agent,
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         decision_model=default_client,
     ):
         @strategy(DecideStrategy(), decision_model=method_client)
@@ -412,7 +414,7 @@ async def test_method_decision_model_overrides_agent_default() -> None:
 async def test_method_decision_model_works_without_agent_default() -> None:
     method_client = FakeDecisionClient()
 
-    class TriageAgent(Agent, llm=FakeLLMClient()):
+    class TriageAgent(Agent, llm=fake_llm()):
         @strategy(DecideStrategy(), decision_model=method_client)
         async def urgent(self, message: str) -> bool:
             """Is this urgent?"""
@@ -433,7 +435,7 @@ async def test_agent_resolves_configured_decision_model_alias(monkeypatch) -> No
 
     monkeypatch.setattr("nooa.unifiedllm.get_decision_model", resolve)
 
-    class TriageAgent(Agent, llm=FakeLLMClient(), decision_model="decisions"):
+    class TriageAgent(Agent, llm=fake_llm(), decision_model="decisions"):
         @strategy(DecideStrategy())
         async def urgent(self, message: str) -> bool:
             """Is this urgent?"""
@@ -455,7 +457,7 @@ async def test_method_decision_alias_is_cached_per_agent(monkeypatch) -> None:
 
     monkeypatch.setattr("nooa.unifiedllm.get_decision_model", resolve)
 
-    class TriageAgent(Agent, llm=FakeLLMClient()):
+    class TriageAgent(Agent, llm=fake_llm()):
         @strategy(DecideStrategy(), decision_model="decisions")
         async def urgent(self, message: str) -> bool:
             """Is this urgent?"""
@@ -470,7 +472,7 @@ async def test_method_decision_alias_is_cached_per_agent(monkeypatch) -> None:
 def test_method_rejects_incompatible_decision_model_at_decoration_time() -> None:
     with pytest.raises(TypeError, match="decision_model for method 'urgent'.*adecide"):
 
-        class TriageAgent(Agent, llm=FakeLLMClient()):
+        class TriageAgent(Agent, llm=fake_llm()):
             @strategy(DecideStrategy(), decision_model=object())  # type: ignore[arg-type]
             async def urgent(self, message: str) -> bool:
                 """Is this urgent?"""
@@ -481,7 +483,7 @@ def test_method_rejects_incompatible_decision_model_at_decoration_time() -> None
 async def test_decision_middleware_mutation_and_durable_record() -> None:
     client = FakeDecisionClient()
 
-    class TriageAgent(Agent, llm=FakeLLMClient(), decision_model=client):
+    class TriageAgent(Agent, llm=fake_llm(), decision_model=client):
         @strategy(DecideStrategy())
         async def urgent(self, message: str) -> bool:
             """Is this urgent?"""
@@ -522,7 +524,7 @@ async def test_decision_middleware_mutation_and_durable_record() -> None:
 async def test_native_question_digest_reflects_middleware_question_changes() -> None:
     client = FakeDecisionClient()
 
-    class TriageAgent(Agent, llm=FakeLLMClient(), decision_model=client):
+    class TriageAgent(Agent, llm=fake_llm(), decision_model=client):
         @strategy(DecideStrategy())
         async def urgent(self, message: str) -> bool:
             """Is this urgent?"""
@@ -552,7 +554,7 @@ async def test_native_question_digest_reflects_middleware_question_changes() -> 
 async def test_decision_middleware_can_short_circuit() -> None:
     client = FakeDecisionClient()
 
-    class TriageAgent(Agent, llm=FakeLLMClient(), decision_model=client):
+    class TriageAgent(Agent, llm=fake_llm(), decision_model=client):
         @strategy(DecideStrategy())
         async def urgent(self, message: str) -> bool:
             """Is this urgent?"""
@@ -580,7 +582,7 @@ async def test_decision_middleware_can_short_circuit() -> None:
 async def test_short_circuit_without_decision_response_is_recorded_as_failure() -> None:
     client = FakeDecisionClient()
 
-    class TriageAgent(Agent, llm=FakeLLMClient(), decision_model=client):
+    class TriageAgent(Agent, llm=fake_llm(), decision_model=client):
         @strategy(DecideStrategy())
         async def urgent(self, message: str) -> bool:
             """Is this urgent?"""
@@ -608,7 +610,7 @@ async def test_decide_strategy_rejects_incompatible_decision_model() -> None:
 
     class TriageAgent(
         Agent,
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         decision_model=ChatOnly(),  # type: ignore[arg-type]
     ):
         @strategy(DecideStrategy())
@@ -634,7 +636,7 @@ async def test_decision_lifecycle_is_balanced_on_cancellation() -> None:
 
     class TriageAgent(
         Agent,
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         decision_model=client,
     ):
         @strategy(DecideStrategy())
@@ -753,12 +755,12 @@ async def test_agent_decision_alias_is_shared_per_class(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_standalone_chat_function_keeps_llm_inside_decision_agent() -> None:
-    @strategy(PredictStrategy(), llm=FakeLLMClient([_chat_response('{"value": "hello"}')]))
+    @strategy(PredictStrategy(), llm=fake_llm(_chat_response('{"value": "hello"}')))
     async def greet(name: str) -> str:
         """Greet the person."""
         ...
 
-    class Router(Agent, llm=FakeLLMClient(), decision_model=FakeDecisionClient()):
+    class Router(Agent, llm=fake_llm(), decision_model=FakeDecisionClient()):
         async def run(self) -> str:
             return await greet("Ada")
 
@@ -792,7 +794,7 @@ async def test_native_decisions_do_not_take_the_generation_lock() -> None:
 @pytest.mark.asyncio
 @pytest.mark.asyncio
 async def test_decide_without_decision_model_raises_before_any_llm_call() -> None:
-    llm = FakeLLMClient([_chat_response('{"value": true}')])
+    llm = fake_llm(_chat_response('{"value": true}'))
 
     class TriageAgent(Agent, llm=llm):
         @strategy(DecideStrategy())
@@ -809,7 +811,7 @@ async def test_decide_without_decision_model_raises_before_any_llm_call() -> Non
     for method in (agent.urgent, agent.detailed):
         with pytest.raises(DecisionModelRequiredError, match="no decision model"):
             await method("Production is down")
-    assert llm.call_count == 0
+    assert len(llm.requests) == 0
     assert agent.event_manager.filter(type="DecisionRecord") == []
 
 
@@ -817,7 +819,7 @@ async def test_decide_without_decision_model_raises_before_any_llm_call() -> Non
 async def test_instance_can_disable_inherited_decision_model() -> None:
     decision_model = FakeDecisionClient()
 
-    class TriageAgent(Agent, llm=FakeLLMClient(), decision_model=decision_model):
+    class TriageAgent(Agent, llm=fake_llm(), decision_model=decision_model):
         @strategy(DecideStrategy())
         async def urgent(self, message: str) -> bool:
             """Does the message require immediate action?"""
@@ -830,7 +832,7 @@ async def test_instance_can_disable_inherited_decision_model() -> None:
 
 @pytest.mark.asyncio
 async def test_standalone_decide_without_decision_model_raises() -> None:
-    @strategy(DecideStrategy(), llm=FakeLLMClient())
+    @strategy(DecideStrategy(), llm=fake_llm())
     async def urgent(message: str) -> bool:
         """Is this urgent?"""
         ...
@@ -933,7 +935,7 @@ async def test_user_parameter_named_decision_model_is_not_an_override() -> None:
 
 @pytest.mark.asyncio
 async def test_call_site_decision_model_rejected_for_chat_strategies() -> None:
-    class Writer(Agent, llm=FakeLLMClient(), decision_model=FakeDecisionClient()):
+    class Writer(Agent, llm=fake_llm(), decision_model=FakeDecisionClient()):
         @strategy(PredictStrategy())
         async def summarize(self, message: str) -> str:
             """Summarize the message."""

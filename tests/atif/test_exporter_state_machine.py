@@ -30,7 +30,7 @@ from nooa.events import (
     SystemPrompt,
     Task,
 )
-from nooa.unifiedllm import ToolCall
+from nooa.llm import ToolCall
 from tests.atif.normative import assert_atif_normative
 
 # Minimal system-prompt content used by synthetic tests. In a real run the

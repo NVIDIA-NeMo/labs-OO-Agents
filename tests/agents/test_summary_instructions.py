@@ -6,7 +6,6 @@ import inspect
 import json
 import re
 
-import httpx
 import pytest
 
 from nooa import Agent
@@ -16,7 +15,9 @@ from nooa.config.summarizer_config import TokenBudgetConfig
 from nooa.events import Message
 from nooa.interactive import SummarizationConfig, apply_model_limits, install_summarizer
 from nooa.llm import (
+    LLM,
     CacheBoundary,
+    Capabilities,
     Input,
     Instructions,
     LLMRequest,
@@ -27,11 +28,18 @@ from nooa.llm import (
     Tool,
     ToolCall,
 )
+from nooa.llm.adapters.anthropic_messages import (
+    AnthropicMessagesAdapter,
+    AnthropicMessagesSettings,
+    ThinkingSettings,
+)
+from nooa.llm.adapters.openai_chat import OpenAIChatAdapter, OpenAIChatSettings
+from nooa.llm.adapters.openai_responses import OpenAIResponsesAdapter, OpenAIResponsesSettings
 from nooa.llm.testing import fake_llm
-from nooa.runtime._legacy_llm import legacy_llm
 from nooa.runtime.middleware import LLMCallContext
-from nooa.unifiedllm import CompletionClient, FakeLLMClient, ResponsesClient
-from nooa.unifiedllm.unifiedllm import _ClientHttp
+from tests.llm.adapters.anthropic_messages_test_helpers import Replay as AnthropicReplay
+from tests.llm.adapters.openai_chat_test_helpers import Replay as ChatReplay
+from tests.llm.adapters.openai_responses_test_helpers import Replay as OpenAIReplay
 
 # The standalone path's task: TokenBudgetSummarizer.summarize's docstring, as Predict sends it.
 BUILT_IN_STANDALONE_TASK = "# Your task\n" + re.sub(
@@ -62,7 +70,7 @@ WORK_CELL = LLMResponse(
 
 
 def install(**config):
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     for i in range(4):
         agent.event_manager.add(Message(content=f"STORED FACT {i}"))
     summarizer = TokenBudgetSummarizer.install(
@@ -246,19 +254,6 @@ def text_of(content):
     return content if isinstance(content, str) else "".join(part["text"] for part in content)
 
 
-def mock_transport(monkeypatch, respond):
-    """Send the real clients' requests to ``respond``; no network."""
-    transport = httpx.MockTransport(respond)
-    monkeypatch.setattr(
-        _ClientHttp, "_httpx_hardening", staticmethod(lambda: {"transport": transport})
-    )
-
-    def no_network(*args, **kwargs):
-        raise AssertionError("Unexpected network")
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", no_network)
-
-
 WIRE_REPLIES = {
     "openai": {
         "id": "resp",
@@ -303,53 +298,74 @@ WIRE_REPLIES = {
 }
 
 
+def wire_llm(family, monkeypatch):
+    """An LLM of ``family`` whose requests go to a replay; no network."""
+    monkeypatch.setenv("NOOA_TEST_KEY", "test")
+    recordings = [{"status": 200, "json": WIRE_REPLIES[family]}] * 2
+    capabilities = Capabilities(tools=True)
+    if family == "openai":
+        replay = OpenAIReplay(recordings)
+        adapter = OpenAIResponsesAdapter(
+            OpenAIResponsesSettings(
+                model="test-model",
+                base_url="https://example.test/v1",
+                api_key_env="NOOA_TEST_KEY",
+                max_output_tokens=8192,
+                prompt_cache_key="parent-shard",
+            ),
+            capabilities,
+            http_client=replay.async_client(),
+            sync_http_client=replay.sync_client(),
+        )
+    elif family == "anthropic":
+        replay = AnthropicReplay(recordings)
+        adapter = AnthropicMessagesAdapter(
+            AnthropicMessagesSettings(
+                model="claude-sonnet-4-5",
+                base_url="https://example.test",
+                api_key_env="NOOA_TEST_KEY",
+                thinking=ThinkingSettings(type="enabled", budget_tokens=1024),
+                max_output_tokens=4096,
+            ),
+            capabilities,
+            http_client=replay.async_client(),
+            sync_http_client=replay.sync_client(),
+        )
+    else:
+        replay = ChatReplay(recordings)
+        adapter = OpenAIChatAdapter(
+            OpenAIChatSettings(
+                model="test-model",
+                base_url="https://example.test/v1",
+                api_key_env="NOOA_TEST_KEY",
+                max_output_tokens=8192,
+            ),
+            capabilities,
+            http_client=replay.async_client(),
+            sync_http_client=replay.sync_client(),
+        )
+    return LLM(adapter, model=adapter.settings.model), replay
+
+
 @pytest.mark.parametrize("family", ["openai", "anthropic", "chat"])
 async def test_reused_request_on_the_wire_keeps_the_parent_prefix(family, monkeypatch):
     """The reused request adds the built-in and the custom instruction, and nothing else."""
-    bodies = []
-
-    def respond(request):
-        bodies.append(json.loads(request.content))
-        return httpx.Response(200, json=WIRE_REPLIES[family])
-
-    mock_transport(monkeypatch, respond)
-    if family == "openai":
-        client = ResponsesClient(
-            "openai/test-model",
-            api_key="test",
-            api_base="https://example.test/v1",
-            cache_breakpoint="openai",
-            max_tokens=8192,
+    llm, replay = wire_llm(family, monkeypatch)
+    agent, summarizer = install(summary_instructions=CUSTOM)
+    turns = PARENT_TURNS
+    if family != "chat":
+        turns = (
+            Instructions(text="fixed rules"),
+            Input(parts=("STORED FACT 0", "STORED FACT 1")),
+            CacheBoundary(),
+            Input(parts=("STORED FACT 2", "STORED FACT 3", "live=1")),
         )
-    elif family == "anthropic":
-        client = CompletionClient(
-            "anthropic/claude-sonnet-4-5",
-            api_key="test",
-            api_base="https://example.test",
-            cache_breakpoint="anthropic",
-            thinking={"type": "enabled", "budget_tokens": 1024},
-            max_tokens=4096,
-        )
-    else:
-        client = CompletionClient(
-            "openai/test-model", api_key="test", api_base="https://example.test/v1", max_tokens=8192
-        )
-    async with client:
-        agent, summarizer = install(summary_instructions=CUSTOM)
-        turns = PARENT_TURNS
-        if family != "chat":
-            turns = (
-                Instructions(text="fixed rules"),
-                Input(parts=("STORED FACT 0", "STORED FACT 1")),
-                CacheBoundary(),
-                Input(parts=("STORED FACT 2", "STORED FACT 3", "live=1")),
-            )
-        llm = legacy_llm(client)
-        await run_summary(
-            agent, llm, cached=True, parent_calls_client=True, request=LLMRequest(turns=turns)
-        )
-        assert summarizer._pending_summary == "summary"
-        await agent.aclose()
+    await run_summary(
+        agent, llm, cached=True, parent_calls_client=True, request=LLMRequest(turns=turns)
+    )
+    assert summarizer._pending_summary == "summary"
+    await agent.aclose()
+    bodies = replay.bodies
     parent, summary = bodies
     key = "input" if family == "openai" else "messages"
     # Every other field, the reply limit, the cache key and the cache marks included, is the parent's.
@@ -369,6 +385,8 @@ async def test_reused_request_on_the_wire_keeps_the_parent_prefix(family, monkey
         part["text"] if family == "anthropic" else text_of(part["content"]) for part in added
     ]
     assert added_texts == [built_in_cached_instruction(summarizer, llm), CUSTOM]
+    if family == "openai":
+        assert summary["prompt_cache_key"] == "parent-shard"
     if family == "anthropic":
         assert "cache_control" in json.dumps(parent[key])
 
@@ -383,13 +401,13 @@ def test_field_defaults_to_unset_and_merges():
 
 
 def test_install_summarizer_passes_the_field_through_model_limit_updates():
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     install_summarizer(SummarizationConfig(summary_instructions=CUSTOM), agent)
     apply_model_limits(agent)
     (summarizer,) = agent._summarizers
     assert summarizer.config.summary_instructions == CUSTOM
 
-    default_agent = Agent(llm=FakeLLMClient())
+    default_agent = Agent(llm=fake_llm())
     install_summarizer(SummarizationConfig(), default_agent)
     (default,) = default_agent._summarizers
     assert default.config.summary_instructions is None

@@ -13,10 +13,12 @@ import pytest
 from nooa import Agent, strategy
 from nooa.agentdoc import spec
 from nooa.config import CodeActConfig
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies import CodeActStrategy
 from nooa.strategies.current_call import CurrentCall, signature_parameter_names
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 
 def _execute_result(expression: str) -> LLMResponse:
@@ -189,7 +191,7 @@ def test_positional_only_keyword_collision_preserves_default_and_metadata(args, 
 )
 async def test_positional_only_collision_is_available_to_generated_code(args, expected) -> None:
     """CodeAct receives the positional value and the same-named captured keyword."""
-    llm = FakeLLMClient(scripted_responses=[_execute_result("value + metadata['value']")])
+    llm = fake_llm(_execute_result("value + metadata['value']"))
 
     class RenderAgent(Agent, llm=llm):
         @strategy(CodeActStrategy(config=CodeActConfig(max_iterations=1)))
@@ -198,7 +200,7 @@ async def test_positional_only_collision_is_available_to_generated_code(args, ex
             ...
 
     assert await RenderAgent().render(*args, value="keyword") == expected
-    assert llm.call_count == 1
+    assert len(llm.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -206,7 +208,7 @@ async def test_agent_default_reaches_docstring_and_call_context() -> None:
     """Agent calls use an omitted default for expansion and strategy inputs."""
     capture = _CaptureCallStrategy()
 
-    class GreetingAgent(Agent, llm=FakeLLMClient()):
+    class GreetingAgent(Agent, llm=fake_llm()):
         @strategy(capture)
         async def greet(self, greeting: str = "hello") -> str:
             """Return {greeting}."""
@@ -224,7 +226,7 @@ async def test_agent_default_preserves_annotated_parameter_overrides() -> None:
     """Default materialization retains main's top-level parameter spec handling."""
     capture = _CaptureCallStrategy()
 
-    class GreetingAgent(Agent, llm=FakeLLMClient()):
+    class GreetingAgent(Agent, llm=fake_llm()):
         @strategy(capture)
         async def greet(self, greeting: Annotated[str, spec(max_string=7)] = "hello") -> str:
             """Return the supplied greeting."""
@@ -262,7 +264,7 @@ async def test_top_level_call_metadata_matches_from_method() -> None:
     """The runtime's top-level call and from_method describe parameters identically."""
     capture = _CaptureCallStrategy()
 
-    class RenderAgent(Agent, llm=FakeLLMClient()):
+    class RenderAgent(Agent, llm=fake_llm()):
         @strategy(capture)
         async def render(self, head: str, /, *parts: str, suffix: str = "", **metadata: str) -> str:
             """Render the parts."""
@@ -279,7 +281,7 @@ async def test_top_level_call_metadata_matches_from_method() -> None:
 @pytest.mark.asyncio
 async def test_agent_default_is_available_to_generated_code() -> None:
     """CodeAct can reference an omitted default without a recovery turn."""
-    llm = FakeLLMClient(scripted_responses=[_execute_result("greeting")])
+    llm = fake_llm(_execute_result("greeting"))
 
     class GreetingAgent(Agent, llm=llm):
         @strategy(CodeActStrategy(config=CodeActConfig(max_iterations=1)))
@@ -288,13 +290,13 @@ async def test_agent_default_is_available_to_generated_code() -> None:
             ...
 
     assert await GreetingAgent().greet() == "hello"
-    assert llm.call_count == 1
+    assert len(llm.requests) == 1
 
 
 @pytest.mark.asyncio
 async def test_variadic_agent_keeps_keyword_only_default_in_generated_code() -> None:
     """CodeAct sees every variadic input and the following keyword-only default."""
-    llm = FakeLLMClient(scripted_responses=[_execute_result("''.join(parts) + suffix")])
+    llm = fake_llm(_execute_result("''.join(parts) + suffix"))
 
     class RenderAgent(Agent, llm=llm):
         @strategy(CodeActStrategy(config=CodeActConfig(max_iterations=1)))
@@ -303,15 +305,13 @@ async def test_variadic_agent_keeps_keyword_only_default_in_generated_code() -> 
             ...
 
     assert await RenderAgent().render("a", "b", "c") == "bc!"
-    assert llm.call_count == 1
+    assert len(llm.requests) == 1
 
 
 @pytest.mark.asyncio
 async def test_variadic_keyword_collision_is_available_to_generated_code() -> None:
     """CodeAct receives both *args and a same-named value captured by **kwargs."""
-    llm = FakeLLMClient(
-        scripted_responses=[_execute_result("parts[0] + metadata['parts'] + source + suffix")]
-    )
+    llm = fake_llm(_execute_result("parts[0] + metadata['parts'] + source + suffix"))
 
     class RenderAgent(Agent, llm=llm):
         @strategy(CodeActStrategy(config=CodeActConfig(max_iterations=1)))
@@ -326,13 +326,13 @@ async def test_variadic_keyword_collision_is_available_to_generated_code() -> No
             ...
 
     assert await RenderAgent().render("a", "b", parts="c", source="d") == "bcd!"
-    assert llm.call_count == 1
+    assert len(llm.requests) == 1
 
 
 @pytest.mark.asyncio
 async def test_standalone_default_is_available_to_generated_code() -> None:
     """Standalone generation functions receive defaults through their adapter."""
-    llm = FakeLLMClient(scripted_responses=[_execute_result("greeting")])
+    llm = fake_llm(_execute_result("greeting"))
 
     @strategy(
         CodeActStrategy(config=CodeActConfig(max_iterations=1)),
@@ -343,13 +343,13 @@ async def test_standalone_default_is_available_to_generated_code() -> None:
         ...
 
     assert await greet() == "hello"
-    assert llm.call_count == 1
+    assert len(llm.requests) == 1
 
 
 @pytest.mark.asyncio
 async def test_standalone_variadic_inputs_are_available_to_generated_code() -> None:
     """Standalone CodeAct receives the complete variadic tuple and later default."""
-    llm = FakeLLMClient(scripted_responses=[_execute_result("''.join(parts) + suffix")])
+    llm = fake_llm(_execute_result("''.join(parts) + suffix"))
 
     @strategy(
         CodeActStrategy(config=CodeActConfig(max_iterations=1)),
@@ -360,4 +360,4 @@ async def test_standalone_variadic_inputs_are_available_to_generated_code() -> N
         ...
 
     assert await render("a", "b", "c") == "bc!"
-    assert llm.call_count == 1
+    assert len(llm.requests) == 1

@@ -7,9 +7,9 @@ import pytest
 from nooa import Agent
 from nooa.context_blocks import ResultStatus
 from nooa.events import PythonOutput, Task
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
-_LLM = FakeLLMClient()
+_LLM = fake_llm()
 
 
 class _TestAgent(Agent, llm=_LLM):

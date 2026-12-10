@@ -273,6 +273,9 @@ testpaths = [
     "tests/trace_explorer",
 ]
 pythonpath = [
+    # The repository root: tests import `tests.*` helpers and `examples.*`. Importing
+    # LiteLLM used to put the working directory on sys.path; nooa.llm loads it lazily.
+    ".",
     "src",
     "packages/nooa-cli/src",
     "packages/nooa-atom/src",

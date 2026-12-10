@@ -16,8 +16,9 @@ builtin was removed from CodeAct.
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -33,7 +34,7 @@ def _resp(content: str) -> LLMResponse:
 def test_reasoning_parameter_is_no_longer_reserved():
     """'reasoning' is an ordinary parameter name now that the builtin is gone."""
 
-    test_llm = FakeLLMClient()
+    test_llm = fake_llm()
 
     class TestAgent(Agent, llm=test_llm):
         """Test agent with reasoning parameter."""
@@ -49,7 +50,7 @@ def test_reasoning_parameter_is_no_longer_reserved():
 def test_message_parameter_is_not_reserved():
     """Test that 'message' is not a reserved parameter name."""
 
-    test_llm = FakeLLMClient()
+    test_llm = fake_llm()
 
     class TestAgent(Agent, llm=test_llm):
         """Test agent - message param is allowed."""
@@ -65,7 +66,7 @@ def test_message_parameter_is_not_reserved():
 def test_burger_order_scenario_with_message_param():
     """Test that 'message' parameter in an implemented method works."""
 
-    test_llm = FakeLLMClient()
+    test_llm = fake_llm()
 
     class OrderAgent(Agent, llm=test_llm):
         """Agent for processing food orders."""
@@ -95,7 +96,7 @@ return result
 """
     corrected_code = 'return f"Processed: {request}"'
 
-    test_llm = FakeLLMClient(scripted_responses=[_resp(legacy_code), _resp(corrected_code)])
+    test_llm = fake_llm(_resp(legacy_code), _resp(corrected_code))
 
     class TestAgent(Agent, llm=test_llm):
         """Test agent whose model emits a legacy reasoning() call."""
@@ -111,7 +112,7 @@ return result
     # back, and turn 2 succeeds.
     result = await agent_instance.process_request("hello world")
     assert result == "Processed: hello world"
-    assert test_llm.call_count == 2
+    assert len(test_llm.requests) == 2
 
     error_events = [
         e
@@ -124,7 +125,7 @@ return result
 def test_multiple_params_none_reserved():
     """Test that neither 'reasoning' nor 'message' triggers a reserved-name error."""
 
-    test_llm = FakeLLMClient()
+    test_llm = fake_llm()
 
     class TestAgentOk(Agent, llm=test_llm):
         async def process(self, text: str, message: str, count: int) -> str:
@@ -145,7 +146,7 @@ def test_multiple_params_none_reserved():
 async def test_implemented_methods_accept_any_parameter_names():
     """Implemented methods accept any parameter names."""
 
-    test_llm = FakeLLMClient()
+    test_llm = fake_llm()
 
     class TestAgent(Agent, llm=test_llm):
         async def process(self, message: str) -> str:

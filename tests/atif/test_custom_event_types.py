@@ -223,8 +223,10 @@ class TestWildcardSubscription:
         from nooa import Agent, strategy
         from nooa.atif import atif_scope
         from nooa.config import CodeActConfig
+        from nooa.llm import ToolCall
+        from nooa.llm.testing import fake_llm
+        from nooa.llm_types import LLMResponse
         from nooa.strategies import CodeActStrategy
-        from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
         def _resp(tool_calls: list[ToolCall] | None = None) -> LLMResponse:
             return LLMResponse(
@@ -235,18 +237,16 @@ class TestWildcardSubscription:
                 usage={"prompt_tokens": 5, "completion_tokens": 1},
             )
 
-        fake = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    tool_calls=[
-                        ToolCall(
-                            id="call_ret",
-                            name="return_result",
-                            arguments=json.dumps({"result": 0}),
-                        )
-                    ]
-                ),
-            ]
+        fake = fake_llm(
+            _resp(
+                tool_calls=[
+                    ToolCall(
+                        id="call_ret",
+                        name="return_result",
+                        arguments=json.dumps({"result": 0}),
+                    )
+                ]
+            ),
         )
 
         class _CustomEmittingAgent(Agent, llm=fake):

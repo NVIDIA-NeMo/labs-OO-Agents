@@ -8,9 +8,9 @@ from nooa import Agent, no_trace, strategy
 from nooa.context_blocks.events import UserEvent
 from nooa.default_context_view import PredictView
 from nooa.events import Task
+from nooa.llm.testing import FakeLLM, fake_llm
 from nooa.llm_types import LLMResponse, ToolCall
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 
 class SpyView(PredictView):
@@ -23,8 +23,8 @@ class SpyView(PredictView):
             yield item
 
 
-def answers(count: int) -> FakeLLMClient:
-    return FakeLLMClient([LLMResponse(content=str(i)) for i in range(count)])
+def answers(count: int) -> FakeLLM:
+    return fake_llm(*[LLMResponse(content=str(i)) for i in range(count)])
 
 
 def task_call_ids(agent: Agent) -> list[str | None]:
@@ -65,7 +65,7 @@ def _cell(code: str, call_id: str) -> LLMResponse:
 
 
 async def test_helper_events_belong_to_the_generation_call():
-    llm = FakeLLMClient([_cell("self.note('from helper')", "c1"), _cell("return_result(1)", "c2")])
+    llm = fake_llm(_cell("self.note('from helper')", "c1"), _cell("return_result(1)", "c2"))
 
     class Example(Agent, llm=llm):
         def note(self, text: str) -> None:
@@ -86,12 +86,10 @@ async def test_helper_events_belong_to_the_generation_call():
 
 async def test_parent_id_is_the_enclosing_generation_call():
     view = SpyView()
-    llm = FakeLLMClient(
-        [
-            _cell("return_result(await self.inner())", "c1"),
-            LLMResponse(content="7"),
-            LLMResponse(content="8"),
-        ]
+    llm = fake_llm(
+        _cell("return_result(await self.inner())", "c1"),
+        LLMResponse(content="7"),
+        LLMResponse(content="8"),
     )
 
     class Example(Agent, llm=llm):

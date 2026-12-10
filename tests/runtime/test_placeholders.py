@@ -14,8 +14,8 @@ import pytest
 from nooa import Agent
 from nooa.config.truncation_config import DEFAULT_TRUNCATION_CONFIG
 from nooa.default_context_view import resolve_agent_system_prompt
+from nooa.llm.testing import fake_llm
 from nooa.placeholders import render_placeholder as _render_placeholder
-from nooa.unifiedllm import FakeLLMClient
 
 LIMIT = DEFAULT_TRUNCATION_CONFIG.placeholder_chars
 assert LIMIT == 50_000
@@ -43,7 +43,7 @@ class _Holder(Agent):
 
 
 def _holder():
-    agent = _Holder(llm=FakeLLMClient([]))
+    agent = _Holder(llm=fake_llm())
     agent.huge = HUGE
     agent.items = list(range(1_000_000))
     agent.pi = 3.14159
@@ -169,7 +169,7 @@ def test_a_converted_spec_placeholder_reads_the_same_in_the_system_prompt():
     class Spec(Agent):
         """{self.value!s:.30000}"""
 
-    agent = Spec(llm=FakeLLMClient([]))
+    agent = Spec(llm=fake_llm())
     agent.value = "A" * 30_000 + "B" * 30_000
     assert resolve_agent_system_prompt(agent) == "A" * 30_000
 
@@ -197,7 +197,7 @@ def test_system_prompt_small_values_are_unchanged():
     class Small(Agent):
         """You are {type(self).__name__} with {len(self.tools)} tools, {self.ratio:.1%} {self.name!r}."""
 
-    agent = Small(llm=FakeLLMClient([]))
+    agent = Small(llm=fake_llm())
     agent.tools = [1, 2, 3]
     agent.ratio = 0.5
     agent.name = "n"
@@ -214,7 +214,7 @@ def _configured(**limits):
     from nooa.config.truncation_config import FormatConfig, TruncationConfig
 
     agent = _Configured(
-        llm=FakeLLMClient([]), truncation=TruncationConfig(prefill_format=FormatConfig(**limits))
+        llm=fake_llm(), truncation=TruncationConfig(prefill_format=FormatConfig(**limits))
     )
     return agent
 
@@ -248,7 +248,7 @@ async def test_placeholder_strings_keep_the_50k_bound_whatever_the_limits():
 def _with_placeholder_chars(limit) -> Any:
     from nooa.config.truncation_config import TruncationConfig
 
-    agent = _Configured(llm=FakeLLMClient([]), truncation=TruncationConfig(placeholder_chars=limit))
+    agent = _Configured(llm=fake_llm(), truncation=TruncationConfig(placeholder_chars=limit))
     agent.value = "A" * 30_000 + "B" * 30_000
     return agent
 

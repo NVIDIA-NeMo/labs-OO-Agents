@@ -5,10 +5,10 @@
 import pytest
 
 from nooa import Agent
+from nooa.llm.testing import fake_llm
 from nooa.runtime.execution_namespace import RUNTIME_NAMES, ExecutionNamespace
-from nooa.unifiedllm import FakeLLMClient
 
-_LLM = FakeLLMClient()
+_LLM = fake_llm()
 
 
 class _CellAgent(Agent, llm=_LLM):

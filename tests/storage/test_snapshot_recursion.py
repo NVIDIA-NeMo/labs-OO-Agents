@@ -13,14 +13,14 @@ from pydantic import BaseModel
 
 from nooa import Agent
 from nooa.errors.storage import SerializationError
+from nooa.llm.testing import fake_llm
 from nooa.storage import SQLiteStorageManager
 from nooa.storage.markers import nosnapshot, snapshotable
 from nooa.storage.serialization import MAX_SNAPSHOT_DEPTH, deserialize, serialize
 from nooa.storage.snapshot import AgentSnapshot
-from nooa.unifiedllm import FakeLLMClient
 
 
-class _SnapshotAgent(Agent, llm=FakeLLMClient()):
+class _SnapshotAgent(Agent, llm=fake_llm()):
     """Agent with independent durable state and an explicit persistence opt-out."""
 
     checkpoint: int = 0

@@ -18,17 +18,28 @@ from nooa.context_blocks.events import ToolCallEvent, ToolResult
 from nooa.default_context_view import PredictView
 from nooa.errors import SummarizationError
 from nooa.events import Message
-from nooa.llm import BadRequest, Input, LLMRequest, Output, Text, Tool
+from nooa.llm import (
+    BadRequest,
+    ContextExceeded,
+    Input,
+    LLMRequest,
+    Output,
+    OutputLimit,
+    Refused,
+    Text,
+    Tool,
+    ToolCall,
+)
 from nooa.llm import LLMResponse as CallResponse
 from nooa.llm import LLMUsage as CallUsage
-from nooa.llm import ToolCall as CallToolCall
 from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse, LLMUsage
 from nooa.runtime._legacy_llm import legacy_llm
 from nooa.runtime.harness_metrics import HarnessMetrics, harness_metrics_session
 from nooa.runtime.middleware import LLMCallContext
+from nooa.runtime.request_view import request_messages
 from nooa.strategies import CodeActStrategy, PredictStrategy
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage, ToolCall
 
 
 class _NoArgs(BaseModel):
@@ -42,7 +53,7 @@ def bare_ctx(agent):
 
 
 def setup(preserve=1):
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     for i in range(4):
         agent.event_manager.add(Message(content=f"STORED FACT {i}"))
     summarizer = TokenBudgetSummarizer.install(
@@ -66,7 +77,7 @@ def carrying_source(agent, ctx, reply="summary"):
         update={
             "event_ids": frozenset(event.id for event in agent.event_manager.values()),
             "request": LLMRequest(turns=ctx.request.turns),
-            "client": legacy_llm(FakeLLMClient([LLMResponse(content=reply)])),
+            "client": legacy_llm(fake_llm(LLMResponse(content=reply))),
         }
     )
 
@@ -138,21 +149,14 @@ class AddsBlock(PredictView):
     ids=["default", "subclass", "hides-source"],
 )
 async def test_real_parent_reuses_request_only_when_it_carries_the_source(view, reuses):
-    class RecordingClient(FakeLLMClient):
-        def __init__(self):
-            super().__init__(
-                [
-                    LLMResponse(content='{"value":"parent"}', usage=LLMUsage(input_tokens=1000)),
-                    LLMResponse(content='{"value":"summary"}'),
-                ]
+    def sent(client):
+        return [
+            json.dumps(
+                request_messages(request.turns),
+                default=lambda value: value.model_dump(mode="json"),
             )
-            self.requests = []
-
-        async def acall(self, messages, **kwargs):
-            self.requests.append(
-                json.dumps(messages, default=lambda value: value.model_dump(mode="json"))
-            )
-            return await super().acall(messages, **kwargs)
+            for request in client.requests
+        ]
 
     class Parent(Agent):
         @strategy(PredictStrategy(), context={"parent_only": "PARENT_DECORATOR_MARKER"})
@@ -160,7 +164,10 @@ async def test_real_parent_reuses_request_only_when_it_carries_the_source(view, 
             """Return parent."""
             ...
 
-    client = RecordingClient()
+    client = fake_llm(
+        LLMResponse(content='{"value":"parent"}', usage=LLMUsage(input_tokens=1000)),
+        LLMResponse(content='{"value":"summary"}'),
+    )
     agent = Parent(llm=client)
     agent.event_manager.add(Message(content="STORED_SOURCE_FACT"))
     summarizer = TokenBudgetSummarizer.install(
@@ -172,7 +179,7 @@ async def test_real_parent_reuses_request_only_when_it_carries_the_source(view, 
             await summarizer._pending_task
         assert summarizer._pending_summary == ('{"value":"summary"}' if reuses else "summary")
         assert len(client.requests) == 2
-        parent, summary = client.requests
+        parent, summary = sent(client)
         for marker in ("PARENT_DECORATOR_MARKER", "PARENT_SCOPED_MARKER"):
             assert marker in parent
             assert (marker in summary) is reuses
@@ -382,7 +389,7 @@ async def test_bad_summary_preserves_history(bad):
 async def test_interleaved_hidden_records_collapse_into_one_summary():
     from nooa.events import DebugTrace
 
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     for turn in range(4):
         agent.event_manager.add(DebugTrace(content=f"session record {turn}"))
         agent.event_manager.add(Message(content=f"turn {turn}"))
@@ -414,7 +421,7 @@ async def test_adjacent_summaries_merge():
 async def test_hidden_records_are_archived_with_their_range_but_not_summarized():
     from nooa.events import DebugTrace
 
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     agent.event_manager.add(DebugTrace(content="PRIVATE DIAGNOSTICS"))
     agent.event_manager.add(Message(content="visible one"))
     agent.event_manager.add(Message(content="visible two"))
@@ -439,19 +446,28 @@ async def test_hidden_records_are_archived_with_their_range_but_not_summarized()
     await agent.aclose()
 
 
-@pytest.mark.parametrize("finish", ["length", "error"])
-async def test_truncated_valid_json_summary_preserves_history(finish):
-    agent, summarizer, ctx = setup()
-    agent.llm.acall = AsyncMock(
-        return_value=LLMResponse(
-            content='{"value":"apparently valid summary"}',
-            finish_reason=finish,
-        )
+def _partial_summary() -> CallResponse:
+    return CallResponse(
+        output=Output(parts=(Text(text='{"value":"apparently valid summary"}'),)),
+        model_name="fake-model",
     )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        lambda: OutputLimit("cut off", partial=_partial_summary()),
+        lambda: Refused("refused", partial=_partial_summary()),
+    ],
+    ids=["output_limit", "refused"],
+)
+async def test_truncated_valid_json_summary_preserves_history(failure):
+    agent, summarizer, ctx = setup()
+    agent.llm.fake.extend([failure()])
     await trigger(agent, ctx)
     await summarizer._pending_task
     assert summarizer._pending_summary is None
-    assert agent.llm.acall.await_count == 1
+    assert len(agent.llm.requests) == 1
     summarizer._apply_pending_summary()
     assert agent.event_manager.keys() == ["1", "2", "3", "4"]
     await agent.aclose()
@@ -459,18 +475,18 @@ async def test_truncated_valid_json_summary_preserves_history(finish):
 
 async def test_dedicated_request_uses_effective_client_and_not_parent_tools():
     agent, summarizer, ctx = setup()
-    effective = FakeLLMClient(scripted_responses=[LLMResponse(content='{"value":"summary"}')])
-    ctx = ctx.model_copy(update={"client": legacy_llm(effective)})
+    effective = fake_llm(LLMResponse(content='{"value":"summary"}'))
+    ctx = ctx.model_copy(update={"client": effective})
     await trigger(agent, ctx)
     await summarizer._pending_task
     assert summarizer._pending_summary == "summary"
-    assert agent.llm.call_count == 0
-    call = effective.calls[0]
-    text = str(call.messages)
+    assert len(agent.llm.requests) == 0
+    request = effective.requests[0]
+    text = str(request_messages(request.turns))
     assert "STORED FACT 0" in text and "STORED FACT 2" in text
     assert "PARENT PROJECTION ONLY" not in text and "STORED FACT 3" not in text
-    assert not call.tools
-    assert call.output_model is not None
+    assert not request.tools
+    assert request.output_type is not None
     await agent.aclose()
 
 
@@ -482,11 +498,9 @@ async def test_custom_view_cannot_hide_compactor_source():
         async def assemble(self, owner, call):
             yield Block(key="projection", content="PARENT PROJECTION ONLY")
 
-    client = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(content='{"value":"parent"}', usage=LLMUsage(input_tokens=1000)),
-            LLMResponse(content='{"value":"summary"}'),
-        ]
+    client = fake_llm(
+        LLMResponse(content='{"value":"parent"}', usage=LLMUsage(input_tokens=1000)),
+        LLMResponse(content='{"value":"summary"}'),
     )
 
     class Parent(Agent, llm=client):
@@ -505,10 +519,10 @@ async def test_custom_view_cannot_hide_compactor_source():
     )
     assert await agent.run() == "parent"
     await summarizer._pending_task
-    parent, summary = client.calls
-    assert "STORED FACT" not in str(parent.messages)
-    assert "STORED FACT 0" in str(summary.messages)
-    assert "PARENT PROJECTION ONLY" not in str(summary.messages)
+    parent, summary = (request_messages(request.turns) for request in client.requests)
+    assert "STORED FACT" not in str(parent)
+    assert "STORED FACT 0" in str(summary)
+    assert "PARENT PROJECTION ONLY" not in str(summary)
     await agent.aclose()
 
 
@@ -538,15 +552,12 @@ async def test_call_filtering_view_keeps_the_summary_of_its_history():
             usage=LLMUsage(input_tokens=tokens),
         )
 
-    client = FakeLLMClient(
-        [
-            python("print('A OUTPUT'); return_result('a')", "a1"),
-            python("print('B STEP ONE')", "b1"),
-            python("print('B STEP TWO')", "b2", tokens=1000),  # over budget
-            LLMResponse(content=json.dumps({"value": "SUMMARY OF A AND B STEP ONE"})),
-            python("return_result('b')", "b3"),
-        ],
-        strict_exhaustion=True,
+    client = fake_llm(
+        python("print('A OUTPUT'); return_result('a')", "a1"),
+        python("print('B STEP ONE')", "b1"),
+        python("print('B STEP TWO')", "b2", tokens=1000),  # over budget
+        LLMResponse(content=json.dumps({"value": "SUMMARY OF A AND B STEP ONE"})),
+        python("return_result('b')", "b3"),
     )
 
     class Solver(Agent, llm=client):
@@ -563,7 +574,7 @@ async def test_call_filtering_view_keeps_the_summary_of_its_history():
         assert await agent.solve("PROBLEM A") == "a"
         assert await agent.solve("PROBLEM B") == "b"
         (summary,) = [e for e in agent.event_manager.values() if isinstance(e, Summary)]
-        call_b = client.calls[-1]
+        call_b = request_messages(client.requests[-1].turns)
         b_ids = {
             e.call_id
             for e in agent.event_manager.values()
@@ -572,8 +583,8 @@ async def test_call_filtering_view_keeps_the_summary_of_its_history():
         assert b_ids and len(summary.source_call_ids) == 2
         assert b_ids <= set(summary.source_call_ids)
         # B's view does not carry A's events, so the summary used stored history.
-        assert "PROBLEM A" in str(client.calls[3].messages)
-        assert "SUMMARY OF A AND B STEP ONE" in str(call_b.messages)
+        assert "PROBLEM A" in str(request_messages(client.requests[3].turns))
+        assert "SUMMARY OF A AND B STEP ONE" in str(call_b)
     finally:
         await agent.aclose()
 
@@ -674,7 +685,7 @@ async def test_snapshot_failure_leaves_parent_and_history_intact():
 
 
 async def test_close_callbacks_are_awaited_once_in_reverse_order(caplog):
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     calls = []
 
     async def first():
@@ -805,7 +816,7 @@ async def test_a_long_failure_detail_keeps_its_root_cause(caplog):
 @pytest.mark.parametrize("on_failure", ["warn", "raise"])
 async def test_a_failed_tools_off_retry_is_one_failure_with_its_own_cause(on_failure):
     """A cached summary retried without tools fails once, with the retry's error."""
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     for i in range(3):
         agent.event_manager.add(Message(content=str(i)))
     summarizer = TokenBudgetSummarizer.install(
@@ -814,9 +825,7 @@ async def test_a_failed_tools_off_retry_is_one_failure_with_its_own_cause(on_fai
     )
     work_cell = Output(
         parts=(
-            CallToolCall(
-                id="c", name="python_cell", arguments=json.dumps({"code": "print(states)"})
-            ),
+            ToolCall(id="c", name="python_cell", arguments=json.dumps({"code": "print(states)"})),
         )
     )
     llm = fake_llm(work_cell, BadRequest("retry rejected"))
@@ -905,14 +914,16 @@ async def test_raise_mode_failure_reaches_its_own_request_when_turns_overlap():
 async def test_only_summarization_errors_skip_the_request_recoveries():
     """Registered and context-window recoveries still see every other error."""
     from nooa.runtime.actor import ActorRuntime
-    from nooa.unifiedllm import AdmissionCallCapError
+
+    class Recoverable(Exception):
+        pass
 
     offered = []
 
     class Recovery:
         def recover(self, exc):
             offered.append(type(exc).__name__)
-            return True if isinstance(exc, AdmissionCallCapError) else None
+            return True if isinstance(exc, Recoverable) else None
 
     class Runtime:
         _request_recoveries = [Recovery()]
@@ -923,7 +934,7 @@ async def test_only_summarization_errors_skip_the_request_recoveries():
     async def rebuild():
         pass
 
-    errors = [AdmissionCallCapError("exhausted")]
+    errors = [Recoverable("exhausted")]
 
     async def call():
         if errors:
@@ -932,14 +943,14 @@ async def test_only_summarization_errors_skip_the_request_recoveries():
 
     run = ActorRuntime._call_with_recovery
     assert await run(Runtime(), call, rebuild) == "ok"
-    assert offered == ["AdmissionCallCapError"]
+    assert offered == ["Recoverable"]
 
     summary_error = SummarizationError("History summary failed")
     summary_error.__cause__ = RuntimeError("context length exceeded")
     errors[:] = [summary_error]
     with pytest.raises(SummarizationError):
         await run(Runtime(), call, rebuild)
-    assert offered == ["AdmissionCallCapError"]
+    assert offered == ["Recoverable"]
 
 
 async def test_raise_mode_ends_the_request_with_a_summarization_error():
@@ -954,16 +965,31 @@ async def test_raise_mode_ends_the_request_with_a_summarization_error():
     await agent.aclose()
 
 
+def _is_summary_request(request):
+    return "Write a context checkpoint" in str(request.turns[-1])
+
+
+def summary_overflow_llm(*replies):
+    """A fake LLM whose summary requests are too long for the window; others get ``replies``."""
+    pending = list(replies)
+
+    def answer(request):
+        if _is_summary_request(request):
+            raise ContextExceeded("context length exceeded: 2048 tokens > 1024 maximum")
+        return pending.pop(0)
+
+    return fake_llm(*[answer] * (2 * len(replies)))
+
+
+def main_requests(llm):
+    """The requests ``llm`` was sent, without the summary requests."""
+    return [request for request in llm.requests if not _is_summary_request(request)]
+
+
 @pytest.mark.parametrize("outer_strategy", ["codeact", "pure_python"])
 async def test_a_failed_summary_in_a_nested_call_reaches_the_outer_caller(outer_strategy):
     """A nested call's SummarizationError is cell feedback, as any terminal error in a cell
     is; the outer call's next over-budget request fails its own summary and ends there."""
-
-    class SummaryOverflowClient(FakeLLMClient):
-        async def acall(self, messages, **kwargs):
-            if "Write a context checkpoint" in str(messages[-1]):
-                raise ValueError("context length exceeded: 2048 tokens > 1024 maximum")
-            return await super().acall(messages, **kwargs)
 
     def python(code, call_id, tokens):
         return LLMResponse(
@@ -980,14 +1006,11 @@ async def test_a_failed_summary_in_a_nested_call_reaches_the_outer_caller(outer_
             return python(code, call_id, tokens)
         return LLMResponse(content=code, usage=LLMUsage(input_tokens=tokens))
 
-    client = SummaryOverflowClient(
-        [
-            outer_reply("r = await self.inner('q')", "c1", tokens=10),  # under budget
-            python("return_result('x')", "c2", tokens=1000),  # inner, over budget
-            outer_reply("return_result('done')", "c3", tokens=1000),  # over budget
-            outer_reply("return_result('never')", "c4", tokens=10),
-        ],
-        strict_exhaustion=True,
+    client = summary_overflow_llm(
+        outer_reply("r = await self.inner('q')", "c1", tokens=10),  # under budget
+        python("return_result('x')", "c2", tokens=1000),  # inner, over budget
+        outer_reply("return_result('done')", "c3", tokens=1000),  # over budget
+        outer_reply("return_result('never')", "c4", tokens=10),
     )
 
     class Solver(Agent, llm=client):
@@ -1009,9 +1032,10 @@ async def test_a_failed_summary_in_a_nested_call_reaches_the_outer_caller(outer_
     try:
         with pytest.raises(SummarizationError, match="context length exceeded"):
             await agent.outer("PROBLEM")
-        assert len(client.calls) == 3  # outer, inner, outer: no request after the failure
+        calls = main_requests(client)
+        assert len(calls) == 3  # outer, inner, outer: no request after the failure
         # The outer's second request carried the nested failure back as cell feedback.
-        assert "SummarizationError" in str(client.calls[2].messages)
+        assert "SummarizationError" in str(calls[2].turns)
     finally:
         await agent.aclose()
 
@@ -1021,12 +1045,6 @@ async def test_codeact_caller_sees_a_failed_summary_only_in_raise_mode(on_failur
     """A summary that hits the context window is not retried or recovered as the parent's error."""
     flushed = []
     monkeypatch.setattr(HarnessMetrics, "flush_to_span", lambda metrics: flushed.append(metrics))
-
-    class SummaryOverflowClient(FakeLLMClient):
-        async def acall(self, messages, **kwargs):
-            if "Write a context checkpoint" in str(messages[-1]):
-                raise ValueError("context length exceeded: 2048 tokens > 1024 maximum")
-            return await super().acall(messages, **kwargs)
 
     def python(code, call_id, tokens):
         return LLMResponse(
@@ -1038,9 +1056,8 @@ async def test_codeact_caller_sees_a_failed_summary_only_in_raise_mode(on_failur
             usage=LLMUsage(input_tokens=tokens),
         )
 
-    client = SummaryOverflowClient(
-        [python("print('STEP')", "c1", tokens=1000), python("return_result('done')", "c2", 10)],
-        strict_exhaustion=True,
+    client = summary_overflow_llm(
+        python("print('STEP')", "c1", tokens=1000), python("return_result('done')", "c2", 10)
     )
 
     class Solver(Agent, llm=client):
@@ -1061,7 +1078,7 @@ async def test_codeact_caller_sees_a_failed_summary_only_in_raise_mode(on_failur
         else:
             with pytest.raises(SummarizationError, match="context length exceeded"):
                 await agent.solve("PROBLEM")
-            assert len(client.calls) == 1  # the parent request was not sent again
+            assert len(main_requests(client)) == 1  # the parent request was not sent again
         assert [e.content for e in agent.event_manager.values() if isinstance(e, Message)] == [
             f"STORED FACT {i}" for i in range(4)
         ]

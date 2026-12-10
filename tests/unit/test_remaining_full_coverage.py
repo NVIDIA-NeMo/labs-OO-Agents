@@ -26,7 +26,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 # =============================================================================
 # agent.py — __type_info__ coverage
@@ -46,7 +46,7 @@ class TestTypeInfoDedupAndFilters:
 
         from nooa.agent import Agent
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Dup(Agent, llm=llm):
             def tool(self) -> int:
@@ -82,7 +82,7 @@ class TestTypeInfoDedupAndFilters:
 
         from nooa.agent import Agent
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _DedupM(Agent, llm=llm):
             @classmethod
@@ -113,7 +113,7 @@ class TestTypeInfoDedupAndFilters:
         """Line 464-465: private classmethod is filtered by the underscore check."""
         from nooa.agent import Agent
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _AgentPM(Agent, llm=llm):
             @classmethod
@@ -133,7 +133,7 @@ class TestTypeInfoDedupAndFilters:
         from nooa.agent import Agent
         from nooa.agentdoc import hidden as _hidden
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _AgentHCM(Agent, llm=llm):
             @classmethod
@@ -157,7 +157,7 @@ class TestTypeInfoDedupAndFilters:
         """
         from nooa.agent import Agent
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _AgentCM(Agent, llm=llm):
             @classmethod
@@ -183,7 +183,7 @@ class TestTypeInfoDedupAndFilters:
         """
         from nooa.agent import Agent
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _QualnameBomb:
             """Object that raises RuntimeError on __qualname__ access."""
@@ -221,7 +221,7 @@ class TestSummarizationNoneGuards:
         from nooa.agents.summarization import TokenBudgetSummarizer
         from nooa.config.summarizer_config import TokenBudgetConfig
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -291,7 +291,7 @@ class TestSummarizationNoneGuards:
         from nooa.agents.summarization import MethodSummarizer
         from nooa.config.summarizer_config import MethodSummarizerConfig
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -315,7 +315,7 @@ class TestSummarizationKwargsOverride:
         from nooa.agent import Agent
         from nooa.agents.summarization import SummarizationAgent
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -337,7 +337,7 @@ class TestSummarizationPendingDoneAndNotAfterTurn:
         from nooa.agents.summarization import TokenBudgetSummarizer
         from nooa.config.summarizer_config import TokenBudgetConfig
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -658,7 +658,7 @@ class TestSnapshotNosnaphotValue:
         from nooa.agent import Agent
         from nooa.storage.snapshot import AgentSnapshot
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _NosnapObj:
             __nosnapshot__ = True
