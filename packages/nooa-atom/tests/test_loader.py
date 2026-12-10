@@ -8,8 +8,8 @@ from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.session.loader import AgentSpecError, load_agent_class
 from nooa_atom.session.options import SessionOptions
 
+from nooa.llm.testing import fake_llm
 from nooa.storage import InMemoryStorageManager
-from nooa.unifiedllm import FakeLLMClient
 
 
 def test_loads_an_interactive_agent_class():
@@ -34,7 +34,7 @@ def test_bad_specs_are_rejected(spec):
 
 def test_the_session_factory_passes_storage_and_llm(tmp_path):
     storage = InMemoryStorageManager()
-    llm = FakeLLMClient()
+    llm = fake_llm()
     options = SessionOptions(workspace=tmp_path, agent_spec="atom_test_agents:EchoAgent", llm=llm)
     agent = create_session_agent(options, storage)
     assert isinstance(agent, EchoAgent)
@@ -46,14 +46,14 @@ _ANNOTATED_AGENT_FILE = """\
 from __future__ import annotations
 
 from nooa.interactive import InteractiveAgent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
 class {helper}:
     pass
 
 
-class {name}(InteractiveAgent, llm=FakeLLMClient()):
+class {name}(InteractiveAgent, llm=fake_llm()):
     helper: {helper} | None = None
 """
 
@@ -157,7 +157,7 @@ async def test_a_saved_experimental_session_loads_as_an_atom_agent(spec, tmp_pat
     code = "self.todo.add('carry the plan over'); self.v.note = 'kept'\n" + (
         "return_result(Done(explanation='saved'))"
     )
-    llm = FakeLLMClient([python_cell(code, "c1")], strict_exhaustion=True)
+    llm = fake_llm(python_cell(code, "c1"))
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
     try:
         session = await registry.create(
@@ -173,7 +173,7 @@ async def test_a_saved_experimental_session_loads_as_an_atom_agent(spec, tmp_pat
     assert info.agent == spec
     registry = SessionRegistry(store, agent_factory=create_session_agent)
     try:
-        session = await registry.load(session_id, llm=FakeLLMClient([]))
+        session = await registry.load(session_id, llm=fake_llm())
         assert type(session._agent) is AtomAgent
         assert session._agent.v.note == "kept"
         assert "carry the plan over" in session._agent.todo.status()

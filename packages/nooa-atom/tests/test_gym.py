@@ -93,9 +93,7 @@ async def test_harness_runs_one_atom_session_to_its_result(tmp_path, monkeypatch
     assert any("hello.txt" in cell for cell in hooks.cells), (
         hooks.cells
     )  # Atom prefills an inspection cell first
-    assert (
-        llm._response_queue == type(llm._response_queue)()
-    )  # exactly the scripted calls were made
+    assert llm.fake.remaining == 0  # exactly the scripted calls were made
 
 
 async def test_harness_refuses_an_unknown_turn_method(tmp_path):

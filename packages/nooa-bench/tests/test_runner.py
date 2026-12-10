@@ -14,8 +14,8 @@ async def test_circular_debug_value_does_not_prevent_success_or_verifier_answer(
     monkeypatch, tmp_path
 ):
     from nooa.events import PythonOutput
+    from nooa.llm.testing import fake_llm
     from nooa.runtime.event_manager import EventManager
-    from nooa.unifiedllm import FakeLLMClient
 
     circular = {}
     circular["self"] = circular
@@ -35,7 +35,7 @@ async def test_circular_debug_value_does_not_prevent_success_or_verifier_answer(
 
     monkeypatch.setattr(runner, "LOGS_DIR", tmp_path)
     monkeypatch.setattr(runner, "_import_agent_class", lambda _: FinishedAgent)
-    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: FakeLLMClient())
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: fake_llm())
     monkeypatch.setattr(runner, "_write_answer", lambda result: answers.append(result["response"]))
     (tmp_path / "trajectory.json").write_text("[]")
     (tmp_path / "behavior.json").write_text('{"task_id": "previous-task"}')
@@ -52,8 +52,8 @@ async def test_enable_atif_adds_atif_alongside_event_trajectory(monkeypatch, tmp
 
     from nooa.atif import Trajectory
     from nooa.events import Task
+    from nooa.llm.testing import fake_llm
     from nooa.runtime.event_manager import EventManager
-    from nooa.unifiedllm import FakeLLMClient
 
     class FinishedAgent:
         def __init__(self, llm):
@@ -68,7 +68,7 @@ async def test_enable_atif_adds_atif_alongside_event_trajectory(monkeypatch, tmp
 
     monkeypatch.setattr(runner, "LOGS_DIR", tmp_path)
     monkeypatch.setattr(runner, "_import_agent_class", lambda _: FinishedAgent)
-    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: FakeLLMClient())
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: fake_llm())
 
     assert await runner._run("task", "model", "bench", None, enable_atif=True) == 0
 
@@ -204,38 +204,29 @@ async def test_runner_executes_delegation_and_preserves_provider_turns(
 ):
     import json
 
-    from nooa.unifiedllm import (
-        AssistantReasoning,
-        CacheBoundary,
-        FakeLLMClient,
-        LLMResponse,
-        ToolCall,
-    )
+    from nooa.llm import CacheBoundary, Input, Output, Reasoning, ToolCall
+    from nooa.llm.testing import FakeAdapter, FakeLLM
+    from nooa.llm_types import LLMResponse
 
-    class RecordingLLM(FakeLLMClient):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            self.requests = []
-            self.close_count = 0
+    # The scope the LLM class gives the fake's outputs: the fake issued the native data.
+    FAKE_SCOPE = "nooa.llm.testing.FakeAdapter|default|fake-model"  # noqa: N806
 
-        async def acall(self, messages, **kwargs):
-            self.requests.append(list(messages))
-            return await super().acall(messages, **kwargs)
+    class RecordingLLM(FakeLLM):
+        close_count = 0
 
-        async def aclose(self):
+        async def aclose(self):  # nothing may close the model itself
             self.close_count += 1
-            await super().aclose()
 
     def response(code, call_id, *, native=False):
         return LLMResponse(
             parts=(
-                AssistantReasoning(
+                Reasoning(
                     text="Inspect and verify.",
                     native={"signature": "fixture-provider-state"} if native else None,
                 ),
                 ToolCall(id=call_id, name="python_cell", arguments=json.dumps({"code": code})),
             ),
-            replay_scope="fixture-issuer" if native else None,
+            replay_scope=FAKE_SCOPE if native else None,
             finish_reason="tool_calls",
         )
 
@@ -246,23 +237,23 @@ async def test_runner_executes_delegation_and_preserves_provider_turns(
         "parent-start",
         native=True,
     )
-    llm = RecordingLLM(
-        scripted_responses=[
-            first,
-            response(
-                f"assert str(self.shell.cwd) == {str(tmp_path)!r}\n"
-                "checked = await self.shell.run('printf verified')\n"
-                "assert checked.returncode == 0 and checked.stdout == 'verified'\n"
-                "return_result(TaskResult(solution_description='Verified workspace', "
-                "evidence=checked.stdout, how_to_verify='true'))",
-                "worker-check",
-            ),
-            response(
-                "assert report.evidence == 'verified'\nreturn_result(report)",
-                "parent-finish",
-            ),
-        ]
+    # The fake speaks for the provider that issued the native reasoning data.
+    adapter = FakeAdapter(
+        first,
+        response(
+            f"assert str(self.shell.cwd) == {str(tmp_path)!r}\n"
+            "checked = await self.shell.run('printf verified')\n"
+            "assert checked.returncode == 0 and checked.stdout == 'verified'\n"
+            "return_result(TaskResult(solution_description='Verified workspace', "
+            "evidence=checked.stdout, how_to_verify='true'))",
+            "worker-check",
+        ),
+        response(
+            "assert report.evidence == 'verified'\nreturn_result(report)",
+            "parent-finish",
+        ),
     )
+    llm = RecordingLLM(adapter)
     monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: llm)
     monkeypatch.setattr(runner, "LOGS_DIR", tmp_path / "logs")
     monkeypatch.setattr(runner, "ANSWER_FILE", tmp_path / "answer.txt")
@@ -276,7 +267,7 @@ async def test_runner_executes_delegation_and_preserves_provider_turns(
         )
         == 0
     )
-    assert llm.call_count == 3
+    assert len(llm.requests) == 3
     assert llm.close_count == 0  # No one closes a model; the runner closes the shared connections.
     assert (tmp_path / "answer.txt").read_text() == "true"
     result = json.loads((tmp_path / "logs/result.json").read_text())
@@ -289,23 +280,29 @@ async def test_runner_executes_delegation_and_preserves_provider_turns(
     assert metrics["rates"]["completion_rate"] == 1.0
 
     # The parent's history retains the immutable provider turn across delegation.
-    messages = llm.requests[-1]
+    turns = llm.requests[-1].turns
     index = next(
-        i for i, m in enumerate(messages) if isinstance(m, LLMResponse) and m.id == first.id
+        i for i, turn in enumerate(turns) if isinstance(turn, Output) and turn.parts == first.parts
     )
-    assert messages[index].parts == first.parts
-    assert messages[index].replay_scope == first.replay_scope
-    paired = next(i for i, m in enumerate(messages) if m.get("tool_call_id") == "parent-start")
-    boundary = next(i for i, m in enumerate(messages) if isinstance(m, CacheBoundary))
+    assert turns[index].replay_scope == first.replay_scope
+    paired = next(
+        i
+        for i, turn in enumerate(turns)
+        if isinstance(turn, Input)
+        and any(getattr(part, "tool_call_id", None) == "parent-start" for part in turn.parts)
+    )
+    boundary = next(i for i, turn in enumerate(turns) if isinstance(turn, CacheBoundary))
     assert index < paired < boundary
-    assert not any(
-        isinstance(message, LLMResponse)
-        and any(isinstance(part, ToolCall) and part.id == "worker-check" for part in message.parts)
-        for message in messages
-    )
-    assert not any(
-        isinstance(message, LLMResponse) and message.id == first.id for message in llm.requests[1]
-    )
+
+    def calls(request, call_id):
+        return any(
+            isinstance(turn, Output)
+            and any(isinstance(part, ToolCall) and part.id == call_id for part in turn.parts)
+            for turn in request.turns
+        )
+
+    assert not calls(llm.requests[-1], "worker-check")
+    assert not calls(llm.requests[1], "parent-start")
     assert "private-sentinel" in str(llm.requests[1])  # Ordinary input, no custom redaction.
     assert "fixture-provider-state" not in (tmp_path / "logs/trajectory.json").read_text()
 
@@ -328,21 +325,21 @@ def test_write_answer_prefers_exact_value(monkeypatch, tmp_path, result, expecte
 async def test_bench_runner_writes_task_result_value(monkeypatch, tmp_path, value_arg, expected):
     import json
 
-    from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
+    from nooa.llm import ToolCall
+    from nooa.llm.testing import fake_llm
+    from nooa.llm_types import LLMResponse
 
     code = (
         "return_result(TaskResult(solution_description='Kept destination', "
         f"evidence='unchanged', how_to_verify='true', report='EXISTS: kept'{value_arg}))"
     )
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                parts=(
-                    ToolCall(id="finish", name="python_cell", arguments=json.dumps({"code": code})),
-                ),
-                finish_reason="tool_calls",
-            )
-        ]
+    llm = fake_llm(
+        LLMResponse(
+            parts=(
+                ToolCall(id="finish", name="python_cell", arguments=json.dumps({"code": code})),
+            ),
+            finish_reason="tool_calls",
+        ),
     )
     monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: llm)
     monkeypatch.setattr(runner, "LOGS_DIR", tmp_path / "logs")

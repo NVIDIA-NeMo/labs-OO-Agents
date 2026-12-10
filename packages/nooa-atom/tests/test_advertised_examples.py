@@ -17,10 +17,10 @@ from nooa_atom.agent.base import AtomAgentBase
 from nooa_atom.skills.manager import SkillManager
 
 from nooa.context_blocks.models import ContextWindowStats
+from nooa.llm.testing import fake_llm
 from nooa.runtime.events import EventsApi
 from nooa.storage.snapshot_vars import SnapshotVars
 from nooa.tools.todo import TodoManager
-from nooa.unifiedllm import FakeLLMClient
 
 _CALL = re.compile(r"((?:await )?self\.[\w.]+(?:\([^()]*\))?)")
 
@@ -65,7 +65,7 @@ async def agent(tmp_path, monkeypatch):
     (skills_dir / "review" / "SKILL.md").write_text(
         "---\nname: review\ndescription: Review a change\n---\nRead the diff.\n"
     )
-    made = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path, skills_dirs=[skills_dir])
+    made = AtomAgentBase(llm=fake_llm(), cwd=tmp_path, skills_dirs=[skills_dir])
     yield made
     await made.aclose()
 

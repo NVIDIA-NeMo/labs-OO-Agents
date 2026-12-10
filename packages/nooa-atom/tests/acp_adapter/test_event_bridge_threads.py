@@ -13,7 +13,7 @@ from nooa_atom.session.items import AgentEventUpdate, CancelledUpdate
 from nooa.context_blocks.events import ResultStatus, ToolCallEvent
 from nooa.events import PythonOutput
 from nooa.interactive import AgentMessage
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 from .test_event_bridge import _FakeSession, _RecordingClient
 
@@ -25,7 +25,7 @@ async def thread_bridge(tmp_path, monkeypatch):
     loop = asyncio.get_running_loop()
     old_debug = loop.get_debug()
     loop.set_debug(True)
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     session = _FakeSession(agent)
     client = _RecordingClient()
     bridge = ACPEventBridge(session, client)  # type: ignore[arg-type]

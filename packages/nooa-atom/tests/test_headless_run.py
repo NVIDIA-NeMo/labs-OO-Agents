@@ -8,7 +8,7 @@ from atom_test_agents import ATOM_SPEC, CellLLM, cell
 from nooa_atom import SessionOptions, SessionStore, TaskResult, run_task
 from nooa_atom.session.store import sessions_root
 
-from nooa.unifiedllm import LLMResponse, LLMUsage
+from nooa.llm_types import LLMResponse, LLMUsage
 
 TIMEOUT = 30
 
