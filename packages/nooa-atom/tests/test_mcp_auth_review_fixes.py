@@ -855,17 +855,6 @@ async def test_refresh_owner_cancel_during_response_body_clears_memory_only(tmp_
             await asyncio.gather(holder, return_exceptions=True)
 
 
-async def test_the_sign_in_client_keeps_a_session_over_streamable_http_only(tmp_path):
-    # Over SSE the SDK reports a refused request to nobody, so a call on a kept session would
-    # wait for its read timeout: there the client asks for a session per call.
-    storage, provider = await seeded_provider(tmp_path)
-    kept = AuthorizedHTTPClient(storage.server_url, provider=provider, signin=PastedSignIn())
-    per_call = AuthorizedHTTPClient(
-        storage.server_url, provider=provider, signin=PastedSignIn(), transport="sse"
-    )
-    assert kept.reuse_session is True and per_call.reuse_session is False
-
-
 def _synthetic_server(monkeypatch, tools, on_call):
     """Answer the sign-in client's streamable-HTTP requests; ``on_call`` answers tools/call."""
     original_client = httpx2.AsyncClient

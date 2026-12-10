@@ -18,8 +18,9 @@ to follow semantic versioning.
   `await nooa.mcp.close_tool(tool)` (also `forget_tool`) closes the tool for
   good and waits until nothing of it runs. `nooa.mcp.release_tool(tool)` does
   the same without waiting (its `retire=` flag is gone: every close retires).
-  `reuse_session = False` on a client (the SSE clients) keeps a session per
-  call.
+  SSE keeps one session too: the SDK's SSE transport reports a refused POST
+  (401, 500) to nobody, so that call fails at its timeout, the next one at
+  once ("Connection closed"), and the one after opens a new session.
   Fire and forget: a call is sent once its session is open and never sent
   again. A failed opening sends nothing (`nooa.mcp.tool.MCPCallNotSent`); a
   401 while opening refreshes the token once for all waiting calls. Any

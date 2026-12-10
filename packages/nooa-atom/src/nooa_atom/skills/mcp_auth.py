@@ -1085,15 +1085,6 @@ class AuthorizedHTTPClient(MCPBaseClient):
         return self._transport
 
     @property
-    def reuse_session(self) -> bool:
-        """Whether a tool may keep one session open for its calls.
-
-        Yes over streamable HTTP; forgetting the sign-in (``aclose``) stops it under the tool.
-        Not over SSE, where the SDK's transport reports a refused request to nobody.
-        """
-        return self._transport == "streamable-http"
-
-    @property
     def server_config(self) -> dict[str, Any]:
         return {"url": self._url, "headers": self._headers, "transport": self._transport}
 

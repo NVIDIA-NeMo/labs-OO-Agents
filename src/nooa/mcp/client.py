@@ -155,10 +155,6 @@ class MCPBaseClient(ABC):
         tool_call_timeout: Timeout for tool calls
     """
 
-    # Whether an MCPTool may keep one session from ``connect_to_server`` open for all its calls.
-    # A client that owns the lifetime of its sessions sets this to False and gets one per call.
-    reuse_session: bool = True
-
     def __init__(
         self,
         tool_call_timeout: timedelta = timedelta(seconds=60),
@@ -204,10 +200,9 @@ class MCPSSEClient(MCPBaseClient):
         headers: Optional custom HTTP headers to include in requests (e.g., for authentication)
     """
 
-    # The SDK's SSE transport does not report a refused request (for example an HTTP 401) to
-    # anyone: it only closes its write stream. A call on a kept session would then wait for its
-    # read timeout, so SSE tools open a session per call.
-    reuse_session = False
+    # The SDK's SSE transport reports a refused POST (an HTTP 401 or 500) to nobody: it only ends
+    # its writer. The call waits for its timeout, the next call fails at once ("Connection
+    # closed"), and the one after opens a new session.
 
     def __init__(
         self,

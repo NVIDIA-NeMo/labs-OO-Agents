@@ -25,8 +25,6 @@ _TURN: contextvars.ContextVar[str] = contextvars.ContextVar("turn", default="non
 class _SignInClient:
     """A client whose opening signs in as the OAuth flow does: a link, then the pasted code."""
 
-    reuse_session = True
-
     def __init__(self, signin: PastedSignIn) -> None:
         self.signin = signin
         self.opened_on: list[str] = []

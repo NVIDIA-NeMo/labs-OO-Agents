@@ -826,9 +826,7 @@ class Session(Protocol):
 class Client(Protocol):
     """What a session owner needs of an MCP client (``MCPBaseClient`` and its subclasses).
 
-    ``connect_to_server()`` opens one session, entered and left by one task. ``reuse_session``
-    (``MCPBaseClient.reuse_session``) says whether calls share one kept session or get one each;
-    a client without the attribute keeps one (``_reuses_session``).
+    ``connect_to_server()`` opens one session, entered and left by one task; calls share it.
     """
 
     def connect_to_server(self) -> AbstractAsyncContextManager[Session]: ...
@@ -837,11 +835,6 @@ class Client(Protocol):
 # Refresh the access token after an opening was refused with HTTP 401: a client that carries the
 # new token (the same client when the token lives in it), or None when the refresh failed.
 Refresh = Callable[[], Awaitable["Client | None"]]
-
-
-def _reuses_session(client: Client) -> bool:
-    # Optional in the protocol: clients written before ``reuse_session`` existed keep a session.
-    return getattr(client, "reuse_session", True) is not False
 
 
 # --- the messages: what callers submit, and what the owner's own tasks report --------------------
@@ -936,7 +929,6 @@ class _Kind(enum.Enum):
     """What one attempt of a call got (``_Outcome``)."""
 
     ANSWERED = "answered"  # ``value`` is the server's answer
-    NOT_OPENED = "not opened"  # its session of its own could not open: nothing was sent
     FAILED = "failed"  # sent and failed; its session takes further calls
     BROKEN = "broken"  # sent and failed; its session takes no further call
     EXPIRED = "expired"  # sent; the server no longer knows the session (``SessionExpired``)
@@ -944,7 +936,7 @@ class _Kind(enum.Enum):
 
 @dataclass(frozen=True)
 class _Outcome:
-    """What one attempt of a call says (``_attempt``, ``_attempt_alone``): its ``kind``, and the
+    """What one attempt of a call says (``_attempt``): its ``kind``, and the
     server's answer (``ANSWERED``) or the error (any other kind) as ``value``."""
 
     kind: _Kind
@@ -978,9 +970,6 @@ class _CallRecord:
     # or its client was replaced while it opened. A second such opening is not waited for.
     reopened: bool = False
     resent: bool = False  # resent once after the server lost its session (rule 3)
-    # Set by an attempt on a session of its own (``_attempt_alone``) once that session opened:
-    # from then on its call may have run.
-    opened: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class _State(enum.Enum):
@@ -1213,11 +1202,6 @@ class _SessionOwner:
     def _advance(self) -> None:
         """Move on from the state the last input left: open, send, or end a close."""
         match self._state:
-            case _State.IDLE if self._pending and not _reuses_session(self._client):
-                while self._pending:  # each call on a session of its own
-                    record = self._pending.popleft()
-                    attempt = _attempt_alone(record.call, self._client, record.opened)
-                    self._start_attempt(record, attempt)
             case _State.IDLE if self._pending:
                 self._conn = conn = _Conn(self._client)
                 self._conns.add(conn)
@@ -1297,9 +1281,7 @@ class _SessionOwner:
                 self._fail(record, MCPCallNotSent(self.server, record.call.name, waiting))
             else:
                 name = record.call.name
-                if not _started(record.task) or (
-                    record.conn is None and not record.opened.is_set()
-                ):  # not begun, or its session of its own still opened: nothing was sent
+                if not _started(record.task):  # not begun: nothing was sent
                     gone = "the session was closed before the call"
                     _settle(record.call.future, error=MCPCallNotSent(self.server, name, gone))
                 else:
@@ -1343,8 +1325,6 @@ class _SessionOwner:
             case _Outcome(kind=_Kind.ANSWERED, value=result):
                 self._records.pop(record.call, None)
                 _settle(record.call.future, result=result)
-            case _Outcome(kind=_Kind.NOT_OPENED, value=BaseException() as error):
-                self._not_opened(record, error)
             case _Outcome(kind=_Kind.EXPIRED) if record.call.read_only and not record.resent:
                 # The server lost the session under a read-only call: once more, on a new one.
                 record.resent = True
@@ -1533,21 +1513,6 @@ async def _settled(task: asyncio.Future[Any]) -> None:
         raise asyncio.CancelledError
 
 
-async def _attempt_alone(call: _Call, client: Client, opened: asyncio.Event) -> _Outcome:
-    """The one attempt of ``call`` on a session of its own (``reuse_session = False``, as SSE).
-
-    Sets ``opened`` once its session opened: a close (``_close``) tells from it whether the call
-    may have run.
-    """
-    try:
-        async with client.connect_to_server() as session:
-            opened.set()
-            result = await session.call_tool(call.name, call.args)
-    except Exception as exc:
-        return _Outcome(_Kind.FAILED if opened.is_set() else _Kind.NOT_OPENED, exc)
-    return _Outcome(_Kind.ANSWERED, result)
-
-
 async def _refreshed(refresh: Refresh | None) -> Client | None:
     """Run ``refresh``; a failed refresh (or none) is None: the calls get the refusal."""
     try:
@@ -1608,8 +1573,7 @@ class MCPTool:
     with ``MCPCallOutcomeUnknown`` (it may have run), and the next call opens a new session if
     that one broke. The one exception: a call to a tool the server marked read-only whose
     stateful session the server lost (HTTP 404) goes once to a new session. A call's timeout fails
-    that call alone: the session goes on. A client sets ``reuse_session = False`` to get a session
-    per call.
+    that call alone: the session goes on.
     A shallow copy shares the owner and its session; a deep copy gets a fresh one.
 
     Example Usage:

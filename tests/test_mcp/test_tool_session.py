@@ -1022,14 +1022,6 @@ async def test_a_retired_tool_does_not_open_a_session_for_a_reference_somebody_k
     assert client.opened == 1
 
 
-def test_the_sse_client_asks_for_a_session_per_call_and_the_others_keep_one():
-    # The SDK's SSE transport reports a refused request to nobody; see MCPSSEClient.
-    from nooa.mcp.client import MCPSSEClient
-
-    assert MCPSSEClient.reuse_session is False
-    assert MCPStdioClient.reuse_session is True and MCPStreamableHTTPClient.reuse_session is True
-
-
 @pytest.mark.parametrize("name", ["_call_tool", "_session_owner"])
 def test_a_server_tool_named_like_a_member_of_the_tool_class_is_refused(name):
     from mcp.types import ListToolsResult, Tool
@@ -1108,15 +1100,6 @@ async def test_a_replaced_client_gets_a_new_session_and_the_old_one_is_closed():
     await asyncio.sleep(0.01)
     assert (old.open_now, new.open_now) == (0, 1)
     await close_tool(tool)
-
-
-@pytest.mark.asyncio
-async def test_a_client_that_owns_its_sessions_gets_one_per_call():
-    client = _Client()
-    client.reuse_session = False
-    tool = _tool(client)
-    assert [await tool._call_tool("bump") for _ in range(3)] == ["bump:1"] * 3
-    assert (client.opened, client.open_now) == (3, 0)
 
 
 @pytest.mark.asyncio
@@ -1938,8 +1921,6 @@ async def test_a_call_whose_session_failed_before_it_was_sent_says_it_was_not_se
 class _Refused401:
     """A client whose every opening the server refuses with HTTP 401."""
 
-    reuse_session = True
-
     @asynccontextmanager
     async def connect_to_server(self):
         raise _http_401()
@@ -2436,20 +2417,6 @@ async def test_closing_the_tool_fails_the_calls_waiting_on_an_openings_refresh()
 
 
 @pytest.mark.asyncio
-async def test_a_retired_tool_with_a_session_per_call_does_not_connect_either():
-    class _PerCall(_Client):
-        reuse_session = False
-
-    client = _PerCall()
-    tool = _tool(client)
-    assert await tool._call_tool("bump") == "bump:1"
-    release_tool(tool)
-    with pytest.raises(RuntimeError, match="was disconnected"):
-        await tool._call_tool("bump")
-    assert client.opened == 1
-
-
-@pytest.mark.asyncio
 async def test_a_tool_can_be_deep_copied_after_a_call_on_a_streamable_http_client(monkeypatch):
     # The client keeps the watches of its open sessions, which hold futures: deepcopy raised
     # TypeError. A copy gets the client's configuration and none of its sessions.
@@ -2605,38 +2572,6 @@ def test_a_read_only_call_answered_by_a_close_is_not_queued_again():
     assert not owner._pending and not owner._records and not owner._busy()
 
 
-@pytest.mark.asyncio
-async def test_closing_a_call_whose_own_session_still_opens_says_it_was_not_sent():
-    # A call on a session of its own (``reuse_session = False``) was reported "outcome unknown"
-    # when a close came while its session opened: nothing had been sent.
-    client = _Client()
-    client.reuse_session = False
-    client.gate = _Gate()
-    tool = _tool(client)
-    calling = asyncio.create_task(tool._call_tool("bump"))
-    await _until(lambda: client.gate._waiters)  # its session opens
-    await close_tool(tool)
-    with pytest.raises(MCPCallNotSent, match="was not sent"):
-        await calling
-    assert client.opened == 0
-
-
-@pytest.mark.asyncio
-async def test_closing_a_call_sent_on_its_own_session_says_its_outcome_is_unknown():
-    # The attempt no longer swallows its cancellation: the close answers the call from whether
-    # its session of its own had opened.
-    client = _Client()
-    client.reuse_session = False
-    client.script.append("hang")
-    tool = _tool(client)
-    calling = asyncio.create_task(tool._call_tool("bump"))
-    await _until(lambda: client.sessions and client.sessions[-1].calls == 1)
-    await close_tool(tool)
-    with pytest.raises(tool_module.MCPCallOutcomeUnknown, match="closed during the call"):
-        await calling
-    assert client.cancelled == 1 and client.open_now == 0
-
-
 # --- round 24 (CodeRabbit) ------------------------------------------------------------------------
 
 
@@ -2664,29 +2599,6 @@ async def test_a_tool_subclass_without_a_hash_is_tracked_by_identity():
     assert await asyncio.wait_for(shallow._call_tool("bump"), 5) == "bump:1"
     assert len(rebuilt) == 1
     await close_tool(shallow)
-
-
-@pytest.mark.asyncio
-async def test_a_per_call_opening_refused_401_just_before_a_close_does_not_refresh():
-    # The attempt had ended (refused with 401, nothing sent) when the close came: the close
-    # answers the call "not sent", and the attempt's report starts no refresh after it.
-    owner = tool_module._SessionOwner("server", _Client())
-    call = tool_module._Call("bump")
-    record = tool_module._CallRecord(call)
-    outcome = tool_module._Outcome(tool_module._Kind.NOT_OPENED, _http_401())
-
-    async def ended() -> tool_module._Outcome:
-        return outcome
-
-    record.task = asyncio.ensure_future(ended())
-    await record.task
-    owner._records[call] = record
-    closed = concurrent.futures.Future()
-    owner._close(closed)
-    owner._finished(record, outcome)
-    with pytest.raises(MCPCallNotSent, match="closed before the call"):
-        call.future.result(0)
-    assert owner._refreshing is None and owner.state == "retiring" and not owner._records
 
 
 @pytest.mark.asyncio
