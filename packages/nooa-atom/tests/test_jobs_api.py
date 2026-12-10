@@ -92,6 +92,7 @@ async def test_run_delivers_a_named_shell_result(agent):
         "values",
         "result",
         "log_path",
+        "note",
     }
     assert item.log_path is None and agent.jobs.get("t").log_path is None
     assert agent.jobs.get("t").state == "done"
@@ -132,6 +133,36 @@ async def test_run_right_after_a_cancelled_shell_call_uses_its_context(agent, tm
     await agent.jobs.run('echo "${JOBS_LATE_VAR:-unset}"; pwd', name="after_cancel")
     item = await _next(agent)
     assert item.stdout.splitlines() == ["set", str(tmp_path / "sub")]
+
+
+async def test_a_run_from_an_idle_shell_has_no_note(agent, tmp_path):
+    (tmp_path / "sub").mkdir()
+    await agent.shell.run("cd sub")
+    info = await agent.jobs.run("pwd", name="idle")
+    item = await _next(agent)
+    assert item.done and item.stdout == f"{tmp_path / 'sub'}\n"
+    assert info.note is None and item.note is None
+
+
+async def test_a_run_started_while_the_shell_stays_busy_says_it_used_the_fallback(
+    agent, tmp_path, monkeypatch
+):
+    session = agent.shell.session
+    snapshot = session.snapshot_cwd_env
+    monkeypatch.setattr(session, "snapshot_cwd_env", lambda timeout: snapshot(timeout=0.2))
+    await agent.shell.run("export JOBS_BUSY_VAR=set")
+    busy = asyncio.create_task(agent.shell.run("sleep 30"))
+    await _until(session.is_busy)
+
+    info = await agent.jobs.run('echo "${JOBS_BUSY_VAR:-unset}"; pwd', name="busy_run")
+    item = await _next(agent)
+    busy.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await busy
+    assert item.done and item.stdout.splitlines() == ["unset", str(tmp_path)]
+    assert info.note is not None and str(tmp_path) in info.note
+    assert "exported" in info.note
+    assert item.note == info.note == agent.jobs.get("busy_run").note
 
 
 async def test_run_takes_stdin_and_cwd(agent, tmp_path):
@@ -523,6 +554,7 @@ async def test_without_a_shell_jobs_use_the_process_environment(tmp_path, monkey
     await jobs.run('echo "$JOBS_TEST_ENV"', name="np")
     item = await asyncio.wait_for(agent.queue_manager.get_channel("jobs").get(), TIMEOUT)
     assert item.stdout == "proc\n"
+    assert item.note is None and jobs.get("np").note is None  # the fallback is expected
     await agent.queue_manager.shutdown()
 
 

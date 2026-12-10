@@ -106,6 +106,10 @@ class JobInfo(BaseModel):
     description: str = ""
     payload: Any = Field(default=None, description="after()/every() payload")
     log_path: str | None = Field(default=None, description="run(log_path=): full output")
+    note: str | None = Field(
+        default=None,
+        description="run: set when the agent shell's directory and exports were not read",
+    )
     started_at: str = Field(description="ISO time")
     finished_at: str | None = None
     throttle: Annotated[Throttle | None, spec(hidden=True)] = Field(
@@ -147,6 +151,10 @@ class JobUpdate(BaseModel):
         default="", description="run: the last 20,000 chars"
     )
     log_path: str | None = Field(default=None, description="run(log_path=): full output")
+    note: str | None = Field(
+        default=None,
+        description="run: set when the agent shell's directory and exports were not read",
+    )
     lines: Annotated[list[str], spec(max_length=20, max_string=500)] = Field(
         default_factory=list, description="New stdout lines (throttled run, tail)"
     )
@@ -229,6 +237,7 @@ class _Job:
         self.description = description
         self.payload: Any = None
         self.log_path: str | None = None  # run with log_path=: the full-output file
+        self.note: str | None = None  # run: why its directory/environment may not be the shell's
         self.id = uuid.uuid4().hex
         self.proc: asyncio.subprocess.Process | None = None  # set while a run command runs
         self.streaming = streaming
@@ -259,6 +268,7 @@ class _Job:
             description=self.description,
             payload=self.payload,
             log_path=self.log_path,
+            note=self.note,
             started_at=self.started_at,
             finished_at=self.finished_at,
             throttle=self.throttle,
@@ -637,23 +647,25 @@ class JobsApi(Skill):
         return str(getattr(shell, "cwd", None) or getattr(self._agent, "cwd", None) or os.getcwd())
 
     @hidden
-    async def _shell_context(self) -> tuple[str, dict[str, str]]:
-        """The agent shell's directory and exported environment.
+    async def _shell_context(self) -> tuple[str, dict[str, str], bool]:
+        """The agent shell's directory and exported environment, and whether they are a fallback.
 
         Reads them from the running agent shell session
         (``BashSession.snapshot_cwd_env``), which waits up to 5 s for a running
         command and first ends a command a cancelled call left behind (which
         can take several more seconds). Falls back to the shell's tracked
         directory and this process's ``os.environ`` when bash has not started,
-        stays busy, needs a restart to recover, or the capture fails.
+        stays busy, needs a restart to recover, or the capture fails. The
+        flag is True when that fallback replaced an agent shell's context;
+        without an agent shell the fallback is expected, and it is False.
         """
         session = getattr(getattr(self._agent, "shell", None), "session", None)
         snapshot = getattr(session, "snapshot_cwd_env", None)
         if snapshot is not None:
             captured = await snapshot(timeout=5.0)
             if captured is not None:
-                return captured
-        return self._shell_dir(), dict(os.environ)
+                return (*captured, False)
+        return self._shell_dir(), dict(os.environ), snapshot is not None
 
     @hidden
     async def _lines(
@@ -912,6 +924,7 @@ class JobsApi(Skill):
                 path=job.path,
                 done=done,
                 error=failure[0] if done and failure else None,
+                note=job.note if done else None,
                 **batched,
                 **(final if done else {}),
             )
@@ -1008,7 +1021,9 @@ class JobsApi(Skill):
         Like ``Shell().run`` (same ``stdin``; ``cwd`` is relative to the
         workspace) but returns once the job starts and has no timeout unless
         given. Starting can take a few seconds while the agent shell finishes
-        a command; ``timeout`` counts only from the start.
+        a command; ``timeout`` counts only from the start. If the shell cannot
+        be read in time, the job runs in its last known directory without its
+        exported variables, and ``note`` on the ``JobInfo`` and done update says so.
         ``cd``/``export`` in ``cmd`` do not outlast it. When
         it ends, a ``JobUpdate`` with ``done=True`` arrives in
         ``notification["jobs"]`` with ``returncode`` (124 on timeout),
@@ -1047,14 +1062,15 @@ class JobsApi(Skill):
         _check_description(description)
         throttle = _throttle(items, seconds)
         self._check_free(name, replace)  # fail before the await, stopping nothing
-        context = await self._shell_context()
+        base, env, fallback = await self._shell_context()
+        context = (base, env)
+        directory = Path(base) if cwd is None else (Path(base) / Path(cwd)).resolve()
         # Again: a child or job may have taken the name during the await, and
         # opening the log below truncates it.
         self._check_free(name, replace)
         log = None
         if log_path is not None:
-            base = Path(context[0]) if cwd is None else (Path(context[0]) / Path(cwd)).resolve()
-            resolved = (base / Path(log_path)).resolve()
+            resolved = (directory / Path(log_path)).resolve()
             resolved.parent.mkdir(parents=True, exist_ok=True)
             # Unbuffered raw bytes, so the file can be read while the job runs.
             log = open(resolved, "wb", buffering=0)  # noqa: SIM115
@@ -1069,6 +1085,11 @@ class JobsApi(Skill):
             raise
         if log is not None:
             job.log_path = log.name
+        if fallback:
+            job.note = (
+                "Could not read the agent shell (not started, busy or failing): "
+                f"this job uses {directory}, without variables exported in the shell."
+            )
         return self._start(job, self._run_job(job, cmd, stdin, timeout, cwd, context, log))
 
     def spawn(
