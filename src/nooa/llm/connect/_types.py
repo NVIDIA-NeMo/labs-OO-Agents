@@ -127,7 +127,9 @@ class Check:
     for the call (LLM adapters only). ``token_estimate`` counts against the
     run's budget until the reply reports its usage. ``timeout_seconds`` is
     the adapter's request timeout for the call. A check runs only if every
-    check named in ``needs`` passed.
+    check named in ``needs`` passed, and is skipped when every check named
+    in ``unless`` passed, or when any check named in ``unless_any`` passed
+    (a fallback that isn't needed then).
     """
 
     name: str
@@ -140,6 +142,8 @@ class Check:
     reply_cap: int | None = None
     token_estimate: int = 1_000
     timeout_seconds: float = 60.0
+    unless: tuple[str, ...] = ()
+    unless_any: tuple[str, ...] = ()
     needs: tuple[str, ...] = ()
 
 
