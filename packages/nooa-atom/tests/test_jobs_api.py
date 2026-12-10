@@ -1306,6 +1306,7 @@ async def test_a_name_taken_by_a_child_during_the_await_keeps_the_old_job_and_cl
 @pytest.mark.skipif(not Path("/proc/self/fd").exists(), reason="needs /proc")
 async def test_a_name_taken_by_a_job_during_the_await_closes_the_log(agent, tmp_path):
     log = tmp_path / "new.log"
+    log.write_text("earlier output\n")
     _gate_shell_context(agent, lambda: agent.jobs.after(30, name="t"))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -1316,5 +1317,6 @@ async def test_a_name_taken_by_a_job_during_the_await_closes_the_log(agent, tmp_
     assert [
         w for w in caught if issubclass(w.category, ResourceWarning)
     ] == []  # closed, not leaked
+    assert log.read_text() == "earlier output\n"  # not truncated
     assert agent.jobs.get("t").kind == "after"
     await agent.jobs.cancel("t")

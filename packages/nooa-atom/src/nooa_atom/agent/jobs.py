@@ -1006,7 +1006,9 @@ class JobsApi(Skill):
         """Run a shell command in the background, in its own bash process.
 
         Like ``Shell().run`` (same ``stdin``; ``cwd`` is relative to the
-        workspace) but returns at once and has no timeout unless given.
+        workspace) but returns once the job starts and has no timeout unless
+        given. Starting can take a few seconds while the agent shell finishes
+        a command; ``timeout`` counts only from the start.
         ``cd``/``export`` in ``cmd`` do not outlast it. When
         it ends, a ``JobUpdate`` with ``done=True`` arrives in
         ``notification["jobs"]`` with ``returncode`` (124 on timeout),
@@ -1046,6 +1048,9 @@ class JobsApi(Skill):
         throttle = _throttle(items, seconds)
         self._check_free(name, replace)  # fail before the await, stopping nothing
         context = await self._shell_context()
+        # Again: a child or job may have taken the name during the await, and
+        # opening the log below truncates it.
+        self._check_free(name, replace)
         log = None
         if log_path is not None:
             base = Path(context[0]) if cwd is None else (Path(context[0]) / Path(cwd)).resolve()
