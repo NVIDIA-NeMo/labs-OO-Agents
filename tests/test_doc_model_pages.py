@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The model setup pages teach what works: their entries load, their code runs, their commands parse.
+"""The model setup pages and skills teach what works.
+
+Their entries load, their code runs, their commands parse.
 
 For each page:
 
@@ -42,8 +44,13 @@ PAGES = [
     "docs/local-models.md",
     "README.md",
     "docs/tour.md",
+    "skills/nooa-connect/SKILL.md",
+    "skills/nooa-model-configuration/SKILL.md",
 ]
-RUN_PYTHON = {page for page in PAGES if page.startswith("docs/") and page != "docs/tour.md"}
+RUN_PYTHON = {
+    *(page for page in PAGES if page.startswith("docs/") and page != "docs/tour.md"),
+    "skills/nooa-model-configuration/SKILL.md",
+}
 """Pages whose ``nooa.llm`` blocks run; on the others they are compiled and import-checked only."""
 _FENCE = re.compile(r"^```(\w+)\n(.*?)^```", re.S | re.M)
 _PREFERENCE = re.compile(r"^(\s*)# (\w+: .*?)(\s+# .*)?$")
@@ -183,4 +190,20 @@ def test_connect_command_lines_parse(page, offline, monkeypatch):
             (offline / args[args.index("--input") + 1]).write_text("{}", encoding="utf-8")
         result = CliRunner().invoke(command, args, catch_exceptions=False)
         assert result.exit_code == 0, f"{page}: {line}\n{result.output}"
-    assert len(ran) == len(lines)
+    assert len(ran) == len([line for line in lines if "--help" not in line])
+
+
+EXAMPLES = ["examples/reasoning_levels/model_config.yaml"]
+
+
+@pytest.mark.parametrize("example", EXAMPLES)
+def test_example_entries_load_at_every_level(example, offline, monkeypatch):
+    path = ROOT / example
+    models = _models(path.read_text(encoding="utf-8"))
+    assert models, f"{example} has no entries"
+    for alias, entry in models.items():
+        for variable in _key_variables(entry):
+            monkeypatch.setenv(variable, "unused")
+        levels = entry.get("capabilities", {}).get("reasoning_levels") or [None]
+        for level in levels:
+            load_llm(alias, config=path, reasoning_level=level)
