@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from nooa_atom.agent.jobs import JobsApi, JobUpdate
 
+import nooa.tools._bash_session as bash_session
 from nooa.runtime.channels import QueueManager
 from nooa.tools.shell_tools import ShellTools
 
@@ -92,6 +93,7 @@ async def test_run_delivers_a_named_shell_result(agent):
         "values",
         "result",
         "log_path",
+        "note",
     }
     assert item.log_path is None and agent.jobs.get("t").log_path is None
     assert agent.jobs.get("t").state == "done"
@@ -132,6 +134,90 @@ async def test_run_right_after_a_cancelled_shell_call_uses_its_context(agent, tm
     await agent.jobs.run('echo "${JOBS_LATE_VAR:-unset}"; pwd', name="after_cancel")
     item = await _next(agent)
     assert item.stdout.splitlines() == ["set", str(tmp_path / "sub")]
+
+
+async def test_a_run_from_an_idle_shell_has_no_note(agent, tmp_path):
+    (tmp_path / "sub").mkdir()
+    await agent.shell.run("cd sub")
+    info = await agent.jobs.run("pwd", name="idle")
+    item = await _next(agent)
+    assert item.done and item.stdout == f"{tmp_path / 'sub'}\n"
+    assert info.note is None and item.note is None
+
+
+async def test_a_run_started_while_the_shell_stays_busy_says_it_used_the_fallback(
+    agent, tmp_path, monkeypatch
+):
+    session = agent.shell.session
+    snapshot = session.snapshot_cwd_env
+    monkeypatch.setattr(session, "snapshot_cwd_env", lambda timeout: snapshot(timeout=0.2))
+    await agent.shell.run("export JOBS_BUSY_VAR=set")
+    busy = asyncio.create_task(agent.shell.run("sleep 30"))
+    await _until(session.is_busy)
+
+    info = await agent.jobs.run('echo "${JOBS_BUSY_VAR:-unset}"; pwd', name="busy_run")
+    item = await _next(agent)
+    busy.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await busy
+    assert item.done and item.stdout.splitlines() == ["unset", str(tmp_path)]
+    assert info.note is not None and str(tmp_path) in info.note
+    assert "exported" in info.note
+    assert item.note == info.note == agent.jobs.get("busy_run").note
+
+
+async def test_a_run_after_a_recovery_that_needs_a_restart_says_it_used_the_fallback(
+    agent, tmp_path, monkeypatch
+):
+    # A recovery cancelled after the command answered needs a restart of bash,
+    # which the snapshot leaves to the next shell command.
+    await agent.shell.run("export JOBS_KEPT_VAR=set")
+    session = agent.shell.session
+    abandoned = asyncio.create_task(session.run("sleep 0.5; echo late", timeout=60))
+    await asyncio.sleep(0.2)
+    abandoned.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await abandoned
+    await asyncio.sleep(1.0)  # the abandoned command has answered
+    bash = session._process.pid
+    drain = bash_session._drain_remaining
+
+    async def stuck_drain(streams, chunk_size):
+        await asyncio.Event().wait()
+        yield 0, b""
+
+    monkeypatch.setattr(bash_session, "_drain_remaining", stuck_drain)
+    with pytest.raises(TimeoutError):  # cancelled in the drain, after the sentinel
+        await asyncio.wait_for(session.run("echo second", timeout=10), timeout=0.5)
+    monkeypatch.setattr(bash_session, "_drain_remaining", drain)
+
+    started = time.monotonic()
+    info = await agent.jobs.run('echo "${JOBS_KEPT_VAR:-unset}"; pwd', name="after_restart")
+    assert time.monotonic() - started < 4.0  # not the 5 s wait for a busy shell
+    item = await _next(agent)
+    assert session._process.pid == bash  # the job start did not reset the shell
+    assert item.done and item.stdout.splitlines() == ["unset", str(tmp_path)]
+    assert info.note is not None and str(tmp_path) in info.note
+    assert item.note == info.note
+
+
+async def test_a_fallback_run_starts_in_the_directory_its_note_names(agent, tmp_path):
+    # cwd= goes through a symlink that changes right after run() returns,
+    # before the background job starts its process.
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "a")
+
+    async def fallback():
+        return str(tmp_path), dict(os.environ), True
+
+    agent.jobs._shell_context = fallback
+    info = await agent.jobs.run("pwd", name="moved", cwd="link")
+    (tmp_path / "link").unlink()
+    (tmp_path / "link").symlink_to(tmp_path / "b")
+    item = await _next(agent)
+    assert item.stdout == f"{tmp_path / 'a'}\n"
+    assert info.note is not None and str(tmp_path / "a") in info.note
 
 
 async def test_run_takes_stdin_and_cwd(agent, tmp_path):
@@ -523,6 +609,7 @@ async def test_without_a_shell_jobs_use_the_process_environment(tmp_path, monkey
     await jobs.run('echo "$JOBS_TEST_ENV"', name="np")
     item = await asyncio.wait_for(agent.queue_manager.get_channel("jobs").get(), TIMEOUT)
     assert item.stdout == "proc\n"
+    assert item.note is None and jobs.get("np").note is None  # the fallback is expected
     await agent.queue_manager.shutdown()
 
 
