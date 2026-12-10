@@ -14,8 +14,27 @@ adapter (``load_decision_model`` for decision adapters) and yields a
 ``CheckResult`` per check; ``save_checks`` keeps the record.
 ``write_entry`` saves a checked entry into an LLM config file, with the
 plugin's optional preferences as comments.
+
+Before any check, ``discover`` reads an endpoint's model listing,
+``server_details`` the facts published about one model, and
+``model_facts`` turns them into the ``ModelFacts`` a plugin reads; all of
+them send GETs only. ``PROVIDERS`` holds the presets for well-known
+providers, each naming the adapter to try first. ``media_fixture`` builds
+the small attachments of the media checks.
 """
 
+from nooa.llm.connect._fixtures import media_fixture
+from nooa.llm.connect._metadata import (
+    PROVIDERS,
+    Discovery,
+    DiscoveryError,
+    catalogue,
+    discover,
+    match_models,
+    model_facts,
+    normalize_endpoint,
+    server_details,
+)
 from nooa.llm.connect._records import CheckResult, check_record, save_checks
 from nooa.llm.connect._runner import default_failure, run_checks
 from nooa.llm.connect._types import (
@@ -39,9 +58,12 @@ from nooa.llm.connect._write import (
 
 __all__ = [
     "ALIAS_MISSING",
+    "PROVIDERS",
     "Check",
     "CheckResult",
     "ConnectPlugin",
+    "Discovery",
+    "DiscoveryError",
     "Endpoint",
     "Finding",
     "ModelFacts",
@@ -49,12 +71,19 @@ __all__ = [
     "Question",
     "WriteError",
     "alias_target",
+    "catalogue",
     "check_entry",
     "check_record",
     "default_failure",
+    "discover",
+    "match_models",
+    "media_fixture",
+    "model_facts",
+    "normalize_endpoint",
     "registry_write_lock",
     "render_entry",
     "run_checks",
     "save_checks",
+    "server_details",
     "write_entry",
 ]
