@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Integration tests for MemoryManager + MemoryToolsMixin on a real Agent.
 
-Uses ``FakeLLMClient`` so no network/LLM is needed — the hooks, store and
+Uses ``fake_llm`` so no network/LLM is needed — the hooks, store and
 consolidation are exercised directly.
 """
 
@@ -22,19 +22,19 @@ from nooa_memory.config import ReflectionPolicy, SpontaneousConfig, WritePolicy
 
 from nooa import Agent
 from nooa.events import Error, Task
+from nooa.llm.testing import fake_llm
 from nooa.runtime.middleware import AgentCallContext
 from nooa.storage import SQLiteStorageManager
-from nooa.unifiedllm import FakeLLMClient
 
 
 @pytest.fixture
-def fake_llm():
-    return FakeLLMClient()
+def scripted_llm():
+    return fake_llm()
 
 
 @pytest.fixture
-def agent(fake_llm):
-    class MemAgent(MemoryToolsMixin, Agent, llm=fake_llm):
+def agent(scripted_llm):
+    class MemAgent(MemoryToolsMixin, Agent, llm=scripted_llm):
         pass
 
     return MemAgent()
@@ -130,8 +130,10 @@ def test_uninstall_removes_agent_memory_reference(agent):
     assert not hasattr(agent, "_memory")
 
 
-def test_pathless_memory_uses_legacy_memory_db_not_agent_storage(tmp_path, fake_llm, monkeypatch):
-    class StoredAgent(MemoryToolsMixin, Agent, llm=fake_llm):
+def test_pathless_memory_uses_legacy_memory_db_not_agent_storage(
+    tmp_path, scripted_llm, monkeypatch
+):
+    class StoredAgent(MemoryToolsMixin, Agent, llm=scripted_llm):
         pass
 
     monkeypatch.chdir(tmp_path)
@@ -155,8 +157,8 @@ def test_associate_unknown_relation_raises(agent):
     assert mgr.store.neighbors(a) == []
 
 
-def test_tools_raise_when_not_installed(fake_llm):
-    class Bare(MemoryToolsMixin, Agent, llm=fake_llm):
+def test_tools_raise_when_not_installed(scripted_llm):
+    class Bare(MemoryToolsMixin, Agent, llm=scripted_llm):
         pass
 
     a = Bare()

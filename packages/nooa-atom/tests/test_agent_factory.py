@@ -13,8 +13,8 @@ from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore
 
 from nooa.interactive import Done
+from nooa.llm.testing import fake_llm
 from nooa.storage import InMemoryStorageManager
-from nooa.unifiedllm import FakeLLMClient
 
 TIMEOUT = 30
 
@@ -71,7 +71,7 @@ async def _close(agent):
 
 
 async def test_the_registry_builds_a_workspace_atom_agent_by_default(workspace, sessions_dir):
-    llm = FakeLLMClient()
+    llm = fake_llm()
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
     try:
         root = await registry.create(
@@ -93,7 +93,7 @@ async def test_the_mcp_and_skills_controls_are_installed_without_a_host(workspac
     """/mcp approve is what MCPApprovalRequired tells the user to run: it must exist."""
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
     try:
-        root = await registry.create(_options(workspace, sessions_dir, llm=FakeLLMClient()))
+        root = await registry.create(_options(workspace, sessions_dir, llm=fake_llm()))
         names = {command.name for command in root.commands()}
         assert {"mcp", "skills"} <= names
         result = await root._agent.slash_commands.invoke("mcp", "status")
@@ -103,7 +103,7 @@ async def test_the_mcp_and_skills_controls_are_installed_without_a_host(workspac
 
 
 async def test_the_factory_installs_the_skills_and_mcp_controls(workspace):
-    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=FakeLLMClient())
+    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=fake_llm())
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
         assert {"mcp", "skills"} <= {c.name for c in agent.slash_commands.commands()}
@@ -131,7 +131,7 @@ async def test_a_mistyped_setting_does_not_abort_session_creation(workspace, ses
     try:
         with caplog.at_level("WARNING"):
             root = await registry.create(
-                _options(workspace, sessions_dir, llm=FakeLLMClient(), agent_spec=PUBLIC_ATOM_SPEC)
+                _options(workspace, sessions_dir, llm=fake_llm(), agent_spec=PUBLIC_ATOM_SPEC)
             )
         assert type(root._agent) is AtomAgent
         assert root._agent.cwd == workspace.resolve()
@@ -146,7 +146,7 @@ async def test_workspace_settings_reach_the_agent(workspace):
     (workspace / ".nooa" / "settings.yaml").write_text(
         "atom:\n  summarization:\n    policy: none\n"
     )
-    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=FakeLLMClient())
+    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=fake_llm())
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
         assert agent.get_summarization_status()["policy"] == "none"
@@ -162,7 +162,7 @@ async def test_a_kwargs_forwarding_subclass_gets_the_real_workspace(workspace):
     """
     (workspace / "forwarding.py").write_text(_FORWARDING_AGENT)
     options = SessionOptions(
-        workspace=workspace, agent_spec="./forwarding.py:ForwardingAgent", llm=FakeLLMClient()
+        workspace=workspace, agent_spec="./forwarding.py:ForwardingAgent", llm=fake_llm()
     )
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
@@ -201,7 +201,7 @@ class OwnCwd(InteractiveAgent):
 async def test_a_narrow_subclass_keeps_the_workspace_wiring_and_is_warned(workspace, caplog):
     (workspace / "narrow.py").write_text(_NARROW_AGENT)
     options = SessionOptions(
-        workspace=workspace, agent_spec="./narrow.py:NarrowAgent", llm=FakeLLMClient()
+        workspace=workspace, agent_spec="./narrow.py:NarrowAgent", llm=fake_llm()
     )
     with caplog.at_level("WARNING", logger="nooa_atom.agent.factory"):
         agent = create_session_agent(options, InMemoryStorageManager())
@@ -226,14 +226,14 @@ async def test_a_narrow_subclass_keeps_the_workspace_wiring_and_is_warned(worksp
 
 def test_an_unrelated_agent_keeps_its_own_cwd_and_summarization(workspace):
     (workspace / "own.py").write_text(_OWN_CWD_AGENT)
-    options = SessionOptions(workspace=workspace, agent_spec="./own.py:OwnCwd", llm=FakeLLMClient())
+    options = SessionOptions(workspace=workspace, agent_spec="./own.py:OwnCwd", llm=fake_llm())
     agent = create_session_agent(options, InMemoryStorageManager())
     assert agent.my_cwd == "/opt/mydata"
 
 
 def test_kwargs_are_not_forced_on_an_unrelated_agent(workspace):
     (workspace / "unrelated.py").write_text(_UNRELATED_AGENT)
-    llm = FakeLLMClient()
+    llm = fake_llm()
     options = SessionOptions(workspace=workspace, agent_spec="./unrelated.py:Unrelated", llm=llm)
     agent = create_session_agent(options, InMemoryStorageManager())
     assert type(agent).__name__ == "Unrelated"
@@ -282,14 +282,14 @@ async def test_stale_memory_context_is_dropped_after_a_reload(workspace, session
     """Keys an older snapshot carries are gone after load (restore is additive)."""
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
     try:
-        root = await registry.create(_options(workspace, sessions_dir, llm=FakeLLMClient()))
+        root = await registry.create(_options(workspace, sessions_dir, llm=fake_llm()))
         session_id = root.id
         root._agent.context["memory_system"] = "stale memory prompt"
         root._agent.context["recalled_memories"] = "stale recall"
         root._checkpoint()
         await root.wait_for_checkpoint()
         await registry.close(session_id)
-        loaded = await registry.load(session_id, llm=FakeLLMClient())
+        loaded = await registry.load(session_id, llm=fake_llm())
         assert "memory_system" not in loaded._agent.context
         assert "recalled_memories" not in loaded._agent.context
     finally:
@@ -325,7 +325,7 @@ async def test_skills_are_configured_before_and_stale_context_dropped_after_a_re
 
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
     try:
-        root = await registry.create(_options(workspace, sessions_dir, llm=FakeLLMClient()))
+        root = await registry.create(_options(workspace, sessions_dir, llm=fake_llm()))
         session_id = root.id
         root._checkpoint()
         await root.wait_for_checkpoint()
@@ -333,7 +333,7 @@ async def test_skills_are_configured_before_and_stale_context_dropped_after_a_re
         monkeypatch.setattr(factory, "configure_session_skills", spy_configure)
         monkeypatch.setattr(SQLiteStorageManager, "restore_snapshot", spy_restore)
         monkeypatch.setattr(atom_options, "drop_stale_memory_context", spy_cleanup)
-        await registry.load(session_id, llm=FakeLLMClient())
+        await registry.load(session_id, llm=fake_llm())
         assert order == ["configure", "restore", "cleanup"]
     finally:
         await registry.close_all()
@@ -353,13 +353,13 @@ async def test_a_restore_that_skips_a_context_block_leaves_a_note(
 
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
     try:
-        root = await registry.create(_options(workspace, sessions_dir, llm=FakeLLMClient()))
+        root = await registry.create(_options(workspace, sessions_dir, llm=fake_llm()))
         session_id = root.id
         root._checkpoint()
         await root.wait_for_checkpoint()
         await registry.close(session_id)
         monkeypatch.setattr(SQLiteStorageManager, "restore_snapshot", partial_restore)
-        await registry.load(session_id, llm=FakeLLMClient())
+        await registry.load(session_id, llm=fake_llm())
         expected = "context:note (DeserializationError: not restorable)"
         [note] = [
             e.content for e in registry.store.load_transcript(session_id) if expected in e.content

@@ -11,6 +11,8 @@ from acp.schema import ImageContentBlock
 from atom_test_agents import ATOM_SPEC, AtomModels, CellLLM, ScriptedModels, reply
 from nooa_atom.acp.protocol import initialize_response
 
+from nooa.llm import Capabilities, MediaSupport
+
 TIMEOUT = 30
 _PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
@@ -42,6 +44,14 @@ async def test_a_prompt_with_an_image_block_is_sent_as_one_message(make_adapter,
     ]
 
 
+def _content_parts(message: dict) -> list[dict]:
+    """A message's content as parts: a text-only message has one string."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return list(content or ())
+
+
 class _AtomWithModel(AtomModels):
     """The real Atom agent, with a scripted model that takes the given media."""
 
@@ -50,7 +60,11 @@ class _AtomWithModel(AtomModels):
         self.media_inputs = media_inputs
 
     def __call__(self, options, storage):
-        llm = CellLLM(list(self.scripts.get(options.name, [])), media_inputs=self.media_inputs)
+        media = {"image/*": MediaSupport(url=True)} if "image" in self.media_inputs else {}
+        llm = CellLLM(
+            list(self.scripts.get(options.name, [])),
+            capabilities=Capabilities(tools=True, media=media),
+        )
         return super().__call__(options.model_copy(update={"llm": llm}), storage)
 
 
@@ -68,18 +82,17 @@ async def test_the_atom_agents_model_gets_the_picture_with_the_text(
     # The first cell prints what arrived and shows the picture, so the model reads the text and
     # gets the picture in the same message. A model that takes no images gets NOOA's note.
     [arrival] = [
-        message
+        _content_parts(message)
         for message in models.llms[None].calls[0].messages
-        if isinstance(message.get("content"), (list, tuple))
-        and any("What is this?" in part.get("text", "") for part in message["content"])
+        if any("What is this?" in part.get("text", "") for part in _content_parts(message))
     ]
-    text = " ".join(part.get("text", "") for part in arrival["content"])
-    kinds = [part.get("type") for part in arrival["content"]]
+    text = " ".join(part.get("text", "") for part in arrival)
+    kinds = [part.get("type") for part in arrival]
     assert "Image(image/png" in text
     if media_inputs:
         assert kinds.count("image_url") == 1
     else:
-        assert "image_url" not in kinds and "image was removed" in text
+        assert "image_url" not in kinds and "image/png not shown" in text
 
 
 async def test_a_prompt_that_is_only_a_picture_is_taken(make_adapter, workspace):

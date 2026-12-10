@@ -11,7 +11,7 @@ from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore
 from nooa_atom.workspace.controls import UsageControl
 
-from nooa.unifiedllm import LLMUsage
+from nooa.llm_types import LLMUsage
 
 TIMEOUT = 20
 

@@ -14,14 +14,14 @@ from nooa_atom.agent.conditions import (
 from nooa_atom.agent.jobs import JobsApi, JobUpdate
 
 from nooa.interactive import Waiting
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 TIMEOUT = 15.0
 
 
 @pytest.fixture
 async def agent(tmp_path):
-    agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgentBase(llm=fake_llm(), cwd=tmp_path)
     yield agent
     await agent.aclose()
 
@@ -148,7 +148,7 @@ def _queues_expr(agent) -> str:
 async def test_the_queues_block_does_not_name_the_queue_manager(tmp_path):
     from nooa.storage.snapshot import AgentSnapshot, DynamicContextBlock
 
-    agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgentBase(llm=fake_llm(), cwd=tmp_path)
     try:
         assert "queue_manager" not in _queues_expr(agent)
         assert agent._queue_status() == agent.queue_manager.status()
@@ -157,7 +157,7 @@ async def test_the_queues_block_does_not_name_the_queue_manager(tmp_path):
         [block] = [block for block in snapshot.context if block.key == "queues"]
         assert isinstance(block, DynamicContextBlock)
         block.expr = "self.queue_manager.status()"
-        restored = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
+        restored = AtomAgentBase(llm=fake_llm(), cwd=tmp_path)
         snapshot.restore(restored)
         assert "queue_manager" not in _queues_expr(restored)
         await restored.aclose()

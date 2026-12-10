@@ -18,8 +18,9 @@ from nooa_atom.workspace.options import AtomOptions
 
 from nooa.events import Notification
 from nooa.interactive import AgentMessage
+from nooa.llm.testing import fake_llm
+from nooa.runtime.request_view import request_messages
 from nooa.skill import Skill
-from nooa.unifiedllm import FakeLLMClient
 
 PROBE = Path(__file__).parent / "acp_adapter" / "fixtures" / "mcp_probe.py"
 _PROXY_VARIABLES = (
@@ -83,7 +84,7 @@ async def agent(installed, tmp_path):
         "---\nname: review\ndescription: Review a change for defects\n---\n"
         "Read the diff, then list defects by severity.\n"
     )
-    made = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path, skills_dirs=[skills_dir])
+    made = AtomAgentBase(llm=fake_llm(), cwd=tmp_path, skills_dirs=[skills_dir])
     servers = MCPServers(
         mcp_file=tmp_path / ".mcp.json",
         approval_path=tmp_path / "approvals.json",
@@ -346,7 +347,7 @@ async def test_an_old_snapshot_with_mcp_state_loads_and_the_agent_is_told(
     options = SessionOptions(
         workspace=workspace,
         agent_spec=ATOM_SPEC,
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         sessions_dir=sessions_dir,
     )
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
@@ -358,7 +359,7 @@ async def test_an_old_snapshot_with_mcp_state_loads_and_the_agent_is_told(
     finally:
         await registry.close_all()
 
-    llm = FakeLLMClient([python_cell("return_result(Done(explanation='x'))", "c1")])
+    llm = fake_llm(python_cell("return_result(Done(explanation='x'))", "c1"))
     fresh = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
     try:
         loaded = await fresh.load(root.id, llm=llm)
@@ -366,7 +367,7 @@ async def test_an_old_snapshot_with_mcp_state_loads_and_the_agent_is_told(
         await asyncio.wait_for(loaded.prompt("hello"), 30)
     finally:
         await fresh.close_all()
-    prompt = str(llm.calls[0].messages)
+    prompt = str(request_messages(llm.requests[0].turns))
     assert "not restored: mcp" in prompt
     assert "self.mcp.status()" not in prompt
 
@@ -473,8 +474,8 @@ def test_share_from_keeps_an_attachable_client_skill_with_its_parent(tmp_path):
         async def ping(self) -> str:
             return "pong"
 
-    parent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
-    child = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
+    parent = AtomAgentBase(llm=fake_llm(), cwd=tmp_path)
+    child = AtomAgentBase(llm=fake_llm(), cwd=tmp_path)
     bound = Bound()
     parent.skills.register("mcp.bound", bound)
     warnings = child.skills.share_from(parent.skills)
@@ -489,8 +490,8 @@ def test_share_from_keeps_a_childs_skill_at_the_same_attribute(tmp_path):
         async def ping(self) -> str:
             return "pong"
 
-    parent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
-    child = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
+    parent = AtomAgentBase(llm=fake_llm(), cwd=tmp_path)
+    child = AtomAgentBase(llm=fake_llm(), cwd=tmp_path)
     parent.skills.register("mcp.greeter", Client())
     own = Greeter()
     child.skills.register("tools.greeter", own)
@@ -513,7 +514,7 @@ async def test_a_duplicate_leaf_entry_point_skill_is_a_name_conflict(monkeypatch
     ]
     monkeypatch.setattr("nooa.skill_registry.entry_points", lambda *, group: points)
     monkeypatch.setenv("HOME", str(tmp_path))
-    made = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
+    made = AtomAgentBase(llm=fake_llm(), cwd=tmp_path)
     try:
         # The second greeter is shown under its key; its attribute is the first one's.
         names = [entry.name for entry in made.skills.entries() if entry.key.endswith("greeter")]

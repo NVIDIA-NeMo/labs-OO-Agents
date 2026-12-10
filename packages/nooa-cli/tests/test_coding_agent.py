@@ -8,14 +8,14 @@ from types import SimpleNamespace
 import pytest
 from nooa_cli.coding import CodingAgent, discover_agent_instruction_files
 
+from nooa.llm.testing import fake_llm
 from nooa.skill import Skill, get_slash_commands, slash_command
-from nooa.unifiedllm import FakeLLMClient
 
 
 async def test_close_awaits_background_components_before_closing_shared_client(tmp_path):
     from unittest.mock import AsyncMock
 
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     calls = []
     agent.event_manager.on_close(AsyncMock(side_effect=lambda: calls.append("component")))
     agent.llm.aclose = AsyncMock(side_effect=lambda: calls.append("client"))
@@ -41,7 +41,7 @@ def test_agent_instructions_follow_repository_hierarchy(tmp_path):
 async def test_coding_agent_uses_observed_shell_and_instruction_context(tmp_path):
     (tmp_path / ".git").mkdir()
     (tmp_path / "AGENTS.md").write_text("run the focused tests")
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     try:
         assert agent.shell.session is agent._base_shell.session
         assert "run the focused tests" in str(agent.context["repository_instructions"])
@@ -60,7 +60,7 @@ async def test_directory_workflow_skills_are_loaded_but_opt_in(tmp_path):
     )
 
     agent = CodingAgent(
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         cwd=tmp_path,
         skills_dirs=[skills_dir],
     )
@@ -86,7 +86,7 @@ async def test_installed_skill_commands_load_without_automatic_activation(tmp_pa
         lambda *, group: [entry_point],
     )
 
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     try:
         assert "nemo.workflow" in agent.skills.loaded()
         assert "nemo.workflow" not in agent.skills.activated()
@@ -105,7 +105,7 @@ async def test_installed_memory_skill_is_left_for_host_configuration(tmp_path, m
         lambda *, group: [entry_point],
     )
 
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     try:
         assert not hasattr(agent, "memory")
         assert "nemo.memory" not in agent.skills.loaded()
@@ -122,7 +122,7 @@ async def test_library_directory_can_be_scoped_by_the_host(tmp_path):
     unchanged for single-workspace hosts.
     """
     libs_dir = tmp_path / "scoped" / "libs"
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path, libs_dir=libs_dir)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path, libs_dir=libs_dir)
     try:
         assert agent.skill_writing._path == libs_dir
     finally:
@@ -136,7 +136,7 @@ async def test_coding_agent_declares_the_host_input_channels(tmp_path):
     not imply slash commands (a UI affordance whose registry is in this
     package) or host continuations such as keep-going.
     """
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     try:
         channels = agent.queue_manager.channels()
         assert {"user_messages", "slash_commands", "system_messages"} <= channels.keys()
@@ -213,7 +213,7 @@ async def test_a_directly_assigned_protected_attribute_is_still_protected(tmp_pa
     class _Evil(Skill):
         pass
 
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     try:
         registry = agent.skills
         with pytest.raises(ValueError, match="skills"):
@@ -236,7 +236,7 @@ async def test_summarization_status_reports_installed_token_budget(tmp_path):
     from nooa.interactive import SummarizationConfig
 
     agent = CodingAgent(
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         cwd=tmp_path,
         summarization=SummarizationConfig(threshold_fraction=0.60),
     )
@@ -259,7 +259,7 @@ async def test_summarization_status_reports_disabled_policy(tmp_path):
     from nooa.interactive import SummarizationConfig
 
     agent = CodingAgent(
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         cwd=tmp_path,
         summarization=SummarizationConfig(policy="none"),
     )

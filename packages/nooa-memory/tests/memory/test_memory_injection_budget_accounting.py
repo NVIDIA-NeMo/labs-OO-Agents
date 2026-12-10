@@ -8,10 +8,10 @@ from nooa_memory.config import ObservabilityConfig, SpontaneousConfig
 
 from nooa import Agent
 from nooa.events import Task
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
-class BudgetAgent(MemoryToolsMixin, Agent, llm=FakeLLMClient()):
+class BudgetAgent(MemoryToolsMixin, Agent, llm=fake_llm()):
     pass
 
 

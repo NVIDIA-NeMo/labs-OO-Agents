@@ -11,18 +11,22 @@ from nooa_cli.coding import CodingAgent
 from nooa.context_blocks.events import ToolCallEvent
 from nooa.events import PythonOutput
 from nooa.interactive import AgentMessage, Done, NeedInput, Waiting
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
+from nooa.llm import LLMRequest
+from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm, tool_reply
+from nooa.llm_types import LLMResponse
 
 
-def _completed_llm(message: str = "Finished **successfully**.") -> FakeLLMClient:
-    return FakeLLMClient.with_tool_call(
-        "execute_python",
-        {
-            "code": (
-                f"self.message({message!r})\n"
-                "return_result(Done(explanation='completed and verified'))"
-            )
-        },
+def _completed_llm(message: str = "Finished **successfully**.") -> FakeLLM:
+    return fake_llm(
+        tool_reply(
+            "execute_python",
+            {
+                "code": (
+                    f"self.message({message!r})\n"
+                    "return_result(Done(explanation='completed and verified'))"
+                )
+            },
+        )
     )
 
 
@@ -43,12 +47,12 @@ async def test_coding_agent_runs_through_nooa_codeact(tmp_path):
     await dispatcher.close()
 
 
-class _BlockingLLM(FakeLLMClient):
+class _BlockingLLM(FakeLLM):
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(FakeAdapter())
         self.started = asyncio.Event()
 
-    async def acall(self, *args, **kwargs) -> LLMResponse:
+    async def acall(self, request: LLMRequest) -> LLMResponse:
         self.started.set()
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
@@ -111,7 +115,7 @@ async def test_dispatcher_cancels_active_nooa_turn(tmp_path):
 
 
 async def test_dispatcher_accepts_another_prompt_after_cancellation(tmp_path):
-    agent = _RestartableAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = _RestartableAgent(llm=fake_llm(), cwd=tmp_path)
     dispatcher = InteractiveSessionDispatcher(agent)
     first = asyncio.create_task(dispatcher.submit("cancel this"))
     await asyncio.wait_for(agent.started.wait(), timeout=1)
@@ -127,7 +131,7 @@ async def test_dispatcher_accepts_another_prompt_after_cancellation(tmp_path):
 
 
 async def test_dispatcher_resumes_after_wait_notification(tmp_path):
-    agent = _WaitingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = _WaitingAgent(llm=fake_llm(), cwd=tmp_path)
     dispatcher = InteractiveSessionDispatcher(agent)
 
     result = await dispatcher.submit("wait for the job")
@@ -139,7 +143,7 @@ async def test_dispatcher_resumes_after_wait_notification(tmp_path):
 
 
 async def test_dispatcher_cancels_background_jobs(tmp_path):
-    agent = _BackgroundAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = _BackgroundAgent(llm=fake_llm(), cwd=tmp_path)
     dispatcher = InteractiveSessionDispatcher(agent)
     prompt_task = asyncio.create_task(dispatcher.submit("start a background job"))
     await asyncio.wait_for(agent.job_started.wait(), timeout=1)
@@ -171,7 +175,7 @@ class _TypedResultAgent(CodingAgent):
 
 
 async def test_dispatcher_accepts_the_typed_turn_results(tmp_path):
-    agent = _TypedResultAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = _TypedResultAgent(llm=fake_llm(), cwd=tmp_path)
     dispatcher = InteractiveSessionDispatcher(agent)
 
     result = await dispatcher.submit("wait for the job")
@@ -187,7 +191,7 @@ def _agent_messages(agent: CodingAgent) -> list[str]:
 
 async def test_dispatcher_shows_the_messages_of_typed_turn_results(tmp_path):
     """Done.message and Waiting.message reach the person as agent messages."""
-    agent = _TypedResultAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = _TypedResultAgent(llm=fake_llm(), cwd=tmp_path)
     dispatcher = InteractiveSessionDispatcher(agent)
 
     await dispatcher.submit("wait for the job")
@@ -202,7 +206,7 @@ class _QuestionAgent(CodingAgent):
 
 
 async def test_dispatcher_shows_a_need_input_question(tmp_path):
-    agent = _QuestionAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = _QuestionAgent(llm=fake_llm(), cwd=tmp_path)
     dispatcher = InteractiveSessionDispatcher(agent)
 
     result = await dispatcher.submit("push it")
@@ -221,7 +225,7 @@ class _ReasonQuestionAgent(CodingAgent):
 
 async def test_dispatcher_shows_a_need_input_reason(tmp_path):
     """The question and its reason reach the person, who answers as text."""
-    agent = _ReasonQuestionAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = _ReasonQuestionAgent(llm=fake_llm(), cwd=tmp_path)
     dispatcher = InteractiveSessionDispatcher(agent)
 
     await dispatcher.submit("release it")

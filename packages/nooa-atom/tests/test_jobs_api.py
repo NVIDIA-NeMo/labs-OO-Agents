@@ -841,10 +841,10 @@ async def test_jobs_running_at_a_snapshot_are_reported_once_after_restore(tmp_pa
     from nooa_atom.agent.jobs import JobsLost
 
     from nooa.interactive import InteractiveAgent
+    from nooa.llm.testing import fake_llm
     from nooa.storage.snapshot import AgentSnapshot
-    from nooa.unifiedllm import FakeLLMClient
 
-    class Host(InteractiveAgent, llm=FakeLLMClient()):
+    class Host(InteractiveAgent, llm=fake_llm()):
         """A minimal interactive agent that installs JobsApi, as AtomAgent does."""
 
         jobs: JobsApi
@@ -860,7 +860,7 @@ async def test_jobs_running_at_a_snapshot_are_reported_once_after_restore(tmp_pa
             super().after_restore()
             self.jobs.after_restore()
 
-    old = Host(llm=FakeLLMClient())
+    old = Host(llm=fake_llm())
     await old.jobs.run("sleep 30", name="tests", description="full run")
     old.jobs.after(0.01, name="quick")
     await asyncio.wait_for(old.queue_manager.get_channel("jobs").get(), TIMEOUT)
@@ -869,7 +869,7 @@ async def test_jobs_running_at_a_snapshot_are_reported_once_after_restore(tmp_pa
     await old.queue_manager.shutdown()  # the old process ends
     assert set(old._jobs_running) == {"tests"}  # a shutdown keeps the record
 
-    new = Host(llm=FakeLLMClient())
+    new = Host(llm=fake_llm())
     snapshot.restore(new)  # runs new.after_restore()
     [event] = new.event_manager.filter(type="JobsLost")
     assert isinstance(event, JobsLost)

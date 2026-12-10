@@ -194,9 +194,9 @@ async def test_the_atom_agent_plans_from_its_todos(tmp_path):
     from nooa_atom.agent.agent import AtomAgent
     from nooa_atom.session.items import PlanEntry
 
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     try:
         first = agent.todo.add("Write the test")
         second = agent.todo.add("Make it pass")
@@ -367,6 +367,6 @@ async def test_the_atom_agent_connects_the_servers_its_workspace_remembers(
 
 
 def _fake_llm():
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    return FakeLLMClient()
+    return fake_llm()

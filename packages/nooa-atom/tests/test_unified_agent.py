@@ -650,11 +650,9 @@ def test_cells_see_only_the_unified_modules_names():
 async def _agent(tmp_path):
     from nooa_atom.agent.agent import AtomAgent
 
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    return AtomAgent(
-        llm=FakeLLMClient([]), cwd=tmp_path, libs_dir=tmp_path / "libs", skills_dirs=[]
-    )
+    return AtomAgent(llm=fake_llm(), cwd=tmp_path, libs_dir=tmp_path / "libs", skills_dirs=[])
 
 
 async def test_status_counts_unread_by_sender_never_by_value(tmp_path):

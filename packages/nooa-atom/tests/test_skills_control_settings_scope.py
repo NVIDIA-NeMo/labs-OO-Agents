@@ -10,7 +10,7 @@ from nooa_atom.agent.slash_commands import SlashCommandRegistry
 from nooa_atom.workspace.controls import SkillsControl
 from nooa_atom.workspace.options import AtomOptions
 
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
 async def test_deactivate_does_not_leak_a_users_personal_active_skill(tmp_path, monkeypatch):
@@ -26,7 +26,7 @@ async def test_deactivate_does_not_leak_a_users_personal_active_skill(tmp_path, 
     )
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(user_dir))
 
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=workspace)
+    agent = AtomAgent(llm=fake_llm(), cwd=workspace)
     try:
         config = AtomOptions(working_dir=str(workspace))
         control = SkillsControl(agent, config, workspace=workspace)
@@ -55,7 +55,7 @@ async def test_add_skills_dir_does_not_leak_a_users_personal_directory(tmp_path,
     )
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(user_dir))
 
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=workspace)
+    agent = AtomAgent(llm=fake_llm(), cwd=workspace)
     try:
         config = AtomOptions(working_dir=str(workspace))
         command_registry = SlashCommandRegistry(agent)
@@ -86,7 +86,7 @@ async def test_activate_works_when_project_settings_mask_an_mcp_server(tmp_path,
     options = AtomOptions.load(workspace)
     assert "forgotten" not in options.mcp_servers
 
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=workspace)
+    agent = AtomAgent(llm=fake_llm(), cwd=workspace)
     try:
         control = SkillsControl(agent, options, workspace=workspace)
         result = await control.invoke("activate nemo.methodwriting")

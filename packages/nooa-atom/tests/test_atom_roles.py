@@ -18,8 +18,8 @@ from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore
 
 from nooa.interactive import Done, NeedInput
+from nooa.llm.testing import fake_llm
 from nooa.storage.json_snapshot import snapshot_from_json, snapshot_to_json
-from nooa.unifiedllm import FakeLLMClient
 
 TIMEOUT = 30
 WORK = (
@@ -42,7 +42,7 @@ def options(workspace, sessions_dir):
 
 def _agent(tmp_path, **kwargs):
     return AtomAgent(
-        llm=FakeLLMClient([]), cwd=tmp_path, libs_dir=tmp_path / "libs", skills_dirs=[], **kwargs
+        llm=fake_llm(), cwd=tmp_path, libs_dir=tmp_path / "libs", skills_dirs=[], **kwargs
     )
 
 

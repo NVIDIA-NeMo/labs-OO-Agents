@@ -21,7 +21,7 @@ from nooa_memory.schema import Memory, MemoryType
 from nooa_memory.store import MemoryStore
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 DIM = 64
 ALL_BACKENDS = ["numpy", "sqlite_vec", "chroma_embedded", "chroma_http"]
@@ -134,7 +134,7 @@ def test_manager_wires_backend_end_to_end(backend):
     """Flipping MemoryConfig.vector.backend changes the store's index, no code change."""
     _require(backend)
 
-    class MemAgent(MemoryToolsMixin, Agent, llm=FakeLLMClient()):
+    class MemAgent(MemoryToolsMixin, Agent, llm=fake_llm()):
         pass
 
     agent = MemAgent()

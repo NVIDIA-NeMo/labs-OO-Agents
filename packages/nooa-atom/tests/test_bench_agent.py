@@ -12,7 +12,7 @@ from nooa_atom.session.store import sessions_root
 from nooa_bench import AGENT_CLASSES, runner
 from nooa_bench.agents import available_agents, load_agent
 
-from nooa.unifiedllm import LLMUsage
+from nooa.llm_types import LLMUsage
 
 RESULT = (
     "return_result(Done(explanation='solved', result=TaskResult("

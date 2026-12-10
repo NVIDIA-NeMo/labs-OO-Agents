@@ -13,6 +13,7 @@ from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore
 
 from nooa.interactive import Done
+from nooa.runtime.request_view import request_messages
 
 
 @pytest.fixture
@@ -83,7 +84,7 @@ async def hold_then_release(workspace, name, models, pending):
     # before the test (not any generated turn) releases the command.
     await asyncio.sleep(1.1)
     assert not pending.done() and not gate.exists()
-    assert all(len(llm.calls) == 1 for llm in models.llms.values())
+    assert all(len(llm.requests) == 1 for llm in models.llms.values())
     gate.touch()
 
 
@@ -133,8 +134,8 @@ async def test_root_child_grandchild_complete_without_output_items_or_extra_turn
         assert root._agent.v.completion_seen is True
         await asyncio.sleep(0.1)
         for llm in models.llms.values():
-            assert len(llm.calls) == 1
-            prompt = str(llm.calls[0].messages)
+            assert len(llm.requests) == 1
+            prompt = str(request_messages(llm.requests[0].turns))
             assert "Completion-only unless launched with ``progress=Throttle(...)``" in prompt
             assert "class Throttle:" in prompt and "set_progress(None)" in prompt
             assert "1s OR 8192 UTF-8 bytes" not in prompt
@@ -274,9 +275,9 @@ async def test_status_block_shows_policies_and_counts_never_output(tmp_path):
     from nooa_atom.agent.work_progress import Throttle
     from nooa_atom.agent.work_shell import Shell
 
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    agent = AtomAgent(cwd=tmp_path, llm=FakeLLMClient())
+    agent = AtomAgent(cwd=tmp_path, llm=fake_llm())
     try:
         build = agent.jobs.launch(
             Shell(tmp_path).run("printf %s $((6*7))xyz; sleep 30"),

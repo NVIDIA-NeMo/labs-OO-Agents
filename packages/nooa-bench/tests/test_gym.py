@@ -39,8 +39,10 @@ from nooa_bench.gym import (
 
 from nooa import Agent, strategy
 from nooa.errors import IterationLimitExceeded, LoopDetectedError, RetryLimitExceeded
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
-from nooa.unifiedllm.cache_policy import CacheBoundary
+from nooa.llm import Capabilities, MediaSupport, ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import CacheBoundary, LLMResponse
+from nooa.runtime.request_view import request_messages
 
 TRAIN = {"prompt_token_ids": [1, 2], "generation_token_ids": [3], "generation_log_probs": [-0.5]}
 
@@ -75,12 +77,10 @@ def _tool_turn(name: str, **arguments) -> LLMResponse:
 
 
 async def test_tool_loop_executes_tools_then_returns_text():
-    llm = FakeLLMClient(
-        [
-            _tool_turn("shell", command="ls"),
-            _tool_turn("shell", command="boom"),
-            LLMResponse(content="done"),
-        ]
+    llm = fake_llm(
+        _tool_turn("shell", command="ls"),
+        _tool_turn("shell", command="boom"),
+        LLMResponse(content="done"),
     )
     agent = Counter(llm=llm)
     assert await agent.solve("task") == "done"
@@ -93,7 +93,7 @@ async def test_tool_loop_executes_tools_then_returns_text():
 async def test_tool_loop_tells_the_model_its_task():
     # Without this the model is asked nothing: it sees the tools and no instruction.
     long_task = "Create /workspace/hello.txt. " + "Keep every line of this instruction. " * 400
-    agent = Counter(llm=FakeLLMClient([LLMResponse(content="done")]))
+    agent = Counter(llm=fake_llm("done"))
     assert await agent.solve(long_task) == "done"
     [task] = list(agent.events.query(type="Task"))
     assert "Do the task." in task.prompt  # the method's own instructions
@@ -101,13 +101,13 @@ async def test_tool_loop_tells_the_model_its_task():
 
 
 async def test_tool_loop_stops_at_iteration_limit():
-    llm = FakeLLMClient([_tool_turn("shell", command="ls")] * 4)
+    llm = fake_llm(*[_tool_turn("shell", command="ls")] * 4)
     with pytest.raises(IterationLimitExceeded):
         await Counter(llm=llm).solve("task")
 
 
 async def test_unknown_tool_is_reported_to_the_model_not_raised():
-    llm = FakeLLMClient([_tool_turn("rm_rf"), LLMResponse(content="ok")])
+    llm = fake_llm(_tool_turn("rm_rf"), LLMResponse(content="ok"))
     agent = Counter(llm=llm)
     assert await agent.solve("task") == "ok"
     event = agent.events.query(type="ToolCallEvent")[0]
@@ -336,7 +336,7 @@ async def test_gym_tools_skill_documents_and_calls_each_tool():
 async def test_bind_gym_tools_attaches_a_skill_and_extends_function_tools():
     from nooa.agentdoc import doc
 
-    agent = ShellAgent(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
+    agent = ShellAgent(llm=fake_llm(), run_command=lambda c: asyncio.sleep(0, result="x"))
     tools = _two_tools([])
     bind_gym_tools(agent, tools)
     assert "task_tools: TaskTools" in doc(agent)  # a CodeAct cell discovers it through doc(self)
@@ -348,14 +348,14 @@ async def test_bind_gym_tools_attaches_a_skill_and_extends_function_tools():
 
 
 def test_bind_gym_tools_refuses_to_shadow_an_agent_attribute():
-    agent = ShellAgent(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
+    agent = ShellAgent(llm=fake_llm(), run_command=lambda c: asyncio.sleep(0, result="x"))
     agent.task_tools = "mine"
     with pytest.raises(ValueError, match="already defines"):
         bind_gym_tools(agent, _two_tools([]))
 
 
 def test_bind_gym_tools_with_no_tools_changes_nothing():
-    agent = ShellAgent(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
+    agent = ShellAgent(llm=fake_llm(), run_command=lambda c: asyncio.sleep(0, result="x"))
     bind_gym_tools(agent, [])
     assert not hasattr(agent, "task_tools") and agent.extra_tools == []
 
@@ -1726,7 +1726,7 @@ def _watched_agent(model_calls: list[ModelCallRecord] | None = None):
 
     from nooa.events import Task
 
-    agent = Counter(llm=FakeLLMClient([]))
+    agent = Counter(llm=fake_llm())
     for index in range(3):
         agent.event_manager.add(Task(prompt=f"step {index}"))
     hooks = _ToolHooks([], model_calls=model_calls)
@@ -2051,7 +2051,7 @@ def test_episode_json_round_trip_keeps_compactions():
 
 
 async def test_tool_loop_announces_each_turn():
-    llm = FakeLLMClient([_tool_turn("shell", command="ls"), LLMResponse(content="done")])
+    llm = fake_llm(_tool_turn("shell", command="ls"), "done")
     agent = Counter(llm=llm)
     turns: list[int] = []
     agent.event_manager.on("BeforeTurn", lambda event: turns.append(event.turn_number))
@@ -2172,9 +2172,7 @@ def mcp_urls(tmp_path, monkeypatch):
 
 
 def _shell_agent(llm=None) -> ShellAgent:
-    return ShellAgent(
-        llm=llm or FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x")
-    )
+    return ShellAgent(llm=llm or fake_llm(), run_command=lambda c: asyncio.sleep(0, result="x"))
 
 
 def _text(reply) -> str:
@@ -2211,7 +2209,7 @@ async def test_a_granted_mcp_server_never_falls_back_to_this_process_s_oauth_cac
 
 
 async def test_a_tool_loop_calls_a_granted_mcp_tool(mcp_urls):
-    llm = FakeLLMClient([_tool_turn("mcp__docs__lookup", key="spec"), LLMResponse(content="done")])
+    llm = fake_llm(_tool_turn("mcp__docs__lookup", key="spec"), "done")
     agent = _shell_agent(llm)
     bind_mcp_servers(agent, await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}}))
     assert await agent.solve("task") == "done"
@@ -2224,7 +2222,7 @@ async def test_bench_agent_gets_granted_mcp_servers_on_the_agent_that_runs_the_c
 ):
     from nooa_bench.gym import BenchAgentHarness
 
-    harness = BenchAgentHarness(FakeLLMClient([]), workdir=str(tmp_path))
+    harness = BenchAgentHarness(fake_llm(), workdir=str(tmp_path))
     servers = await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}})
     try:
         bind_mcp_servers(harness, servers)
@@ -2713,13 +2711,21 @@ async def test_bench_agent_harness_returns_the_structured_result_with_its_exact_
         "evidence='both tables agree', how_to_verify='recompute from table 3', "
         "value='<FINAL_ANSWER>42</FINAL_ANSWER>'))"
     )
-    llm = FakeLLMClient([_tool_turn("python_cell", code=code)])
+    llm = fake_llm(_tool_turn("python_cell", code=code))
     harness = BenchAgentHarness(llm, workdir=str(tmp_path))
     result = await harness.solve("What is 12 + 30? Finish with <FINAL_ANSWER>value</FINAL_ANSWER>.")
     assert result.value == "<FINAL_ANSWER>42</FINAL_ANSWER>"
     assert result.solution_description == "added the two figures"
     # The task reached the model, whole.
-    assert "What is 12 + 30?" in str(llm.calls[0].messages)
+    assert "What is 12 + 30?" in str(request_messages(llm.requests[0].turns))
+
+
+def _content_parts(message: dict) -> list[dict]:
+    """A message's content as parts: a text-only message has one string."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return list(content or ())
 
 
 @pytest.mark.parametrize("media_inputs", [("image",), ()], ids=["model-takes-images", "text-only"])
@@ -2730,25 +2736,27 @@ async def test_bench_agent_harness_shows_the_tasks_images_with_the_task(tmp_path
         "return_result(TaskResult(solution_description='read it', evidence='the picture', "
         "how_to_verify='look again', value='KIWI'))"
     )
-    llm = FakeLLMClient([_tool_turn("python_cell", code=code)], media_inputs=media_inputs)
+    media = {"image/*": MediaSupport(url=True)} if "image" in media_inputs else {}
+    llm = fake_llm(
+        _tool_turn("python_cell", code=code), capabilities=Capabilities(tools=True, media=media)
+    )
     harness = BenchAgentHarness(llm, workdir=str(tmp_path))
     images = load_task_media([_task_image(tmp_path)])
     result = await harness.solve("What does the picture say?", attachments=images)
     assert result.value == "KIWI"
     # The first cell prints the inputs and shows the image: one message holds its output.
     shown = [
-        message
-        for message in llm.calls[0].messages
-        if isinstance(message.get("content"), (list, tuple))
-        and any("supplied_context" in part.get("text", "") for part in message["content"])
+        _content_parts(message)
+        for message in request_messages(llm.requests[0].turns)
+        if any("supplied_context" in part.get("text", "") for part in _content_parts(message))
     ]
-    kinds = [part.get("type") for message in shown for part in message["content"]]
-    text = " ".join(part.get("text", "") for message in shown for part in message["content"])
-    assert "What does the picture say?" in str(llm.calls[0].messages)
+    kinds = [part.get("type") for parts in shown for part in parts]
+    text = " ".join(part.get("text", "") for parts in shown for part in parts)
+    assert "What does the picture say?" in str(request_messages(llm.requests[0].turns))
     if media_inputs:
         assert kinds.count("image_url") == 1
     else:
-        assert "image_url" not in kinds and "image was removed" in text
+        assert "image_url" not in kinds and "image/png not shown" in text
 
 
 def test_bench_agent_without_images_gets_the_same_first_cell_as_before():
@@ -2768,6 +2776,6 @@ def test_bench_agent_without_images_gets_the_same_first_cell_as_before():
 async def test_bench_agent_harness_lets_a_model_failure_through(tmp_path):
     from nooa_bench.gym import BenchAgentHarness
 
-    harness = BenchAgentHarness(FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path))
-    with pytest.raises(Exception, match="no scripted response"):
+    harness = BenchAgentHarness(fake_llm(), workdir=str(tmp_path))
+    with pytest.raises(Exception, match="no scripted reply"):
         await harness.solve("anything")

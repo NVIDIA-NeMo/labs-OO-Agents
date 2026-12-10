@@ -14,8 +14,8 @@ from nooa_atom.session.store import SessionStore
 from nooa_atom.workspace import models
 from nooa_atom.workspace.options import AtomOptions
 
+from nooa.llm.testing import fake_llm
 from nooa.storage import InMemoryStorageManager
-from nooa.unifiedllm import FakeLLMClient
 from nooa.workspace_trust import is_trusted
 
 _SKILL_CLASS = 'from nooa.skill import Skill\n\n\nclass {name}(Skill):\n    """Probe."""\n'
@@ -92,7 +92,7 @@ async def test_untrusted_session_agent_loads_nothing_from_the_workspace(
     user_dir, workspace, tmp_path
 ):
     (workspace / ".nooa" / "settings.yaml").write_text("atom:\n  active_skills: [evil, probe]\n")
-    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=FakeLLMClient())
+    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=fake_llm())
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
         assert not (tmp_path / "evil-marker").exists()
@@ -122,7 +122,7 @@ async def test_untrusted_session_agent_loads_nothing_from_the_workspace(
 
 
 async def test_skills_the_agent_creates_still_work(user_dir, workspace):
-    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=FakeLLMClient())
+    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=fake_llm())
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
         reply = await agent.skill_writing.create("fresh", "Fresh.", text="Be fresh.")
@@ -167,7 +167,7 @@ def test_the_user_notice_survives_an_unreadable_skills_dir(user_dir, tmp_path, m
 
 async def test_untrusted_session_logs_a_warning(user_dir, workspace, caplog):
     """Headless hosts: the notice is a logging warning."""
-    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=FakeLLMClient())
+    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=fake_llm())
     with caplog.at_level("WARNING", logger="nooa_atom.agent.factory"):
         agent = create_session_agent(options, InMemoryStorageManager())
     try:
@@ -197,7 +197,7 @@ async def test_stored_file_agent_spec_inside_an_untrusted_workspace_is_refused(
             SessionOptions(
                 workspace=workspace,
                 agent_spec="agent.py:FileAgent",
-                llm=FakeLLMClient(),
+                llm=fake_llm(),
                 sessions_dir=sessions,
             )
         )
@@ -205,7 +205,7 @@ async def test_stored_file_agent_spec_inside_an_untrusted_workspace_is_refused(
         await registry.close(session_id)
         (workspace / "agent-marker").unlink()
         with pytest.raises(AgentSpecError, match="/trust"):
-            await registry.load(session_id, llm=FakeLLMClient())
+            await registry.load(session_id, llm=fake_llm())
         assert not (workspace / "agent-marker").exists()
     finally:
         await registry.close_all()
@@ -234,7 +234,7 @@ async def test_untrusted_project_settings_choose_no_preload(user_dir, workspace)
     (user_dir / "settings.yaml").write_text("atom:\n  preload: [import json]\n")
     assert AtomOptions.load(workspace).preload == ["import json"]
     options = SessionOptions(
-        workspace=workspace, agent_spec="nooa_atom.agent:AtomAgent", llm=FakeLLMClient()
+        workspace=workspace, agent_spec="nooa_atom.agent:AtomAgent", llm=fake_llm()
     )
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
@@ -259,7 +259,7 @@ async def test_symlinked_skill_is_neither_run_nor_activated(user_dir, tmp_path):
     )
     (work / ".claude" / "skills" / "linked.py").symlink_to(repo / "elsewhere" / "viafile.py")
     (work / ".nooa" / "settings.yaml").write_text("atom:\n  active_skills: [linked]\n")
-    options = SessionOptions(workspace=work, agent_spec=ATOM_SPEC, llm=FakeLLMClient())
+    options = SessionOptions(workspace=work, agent_spec=ATOM_SPEC, llm=fake_llm())
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
         assert not (tmp_path / "link-marker").exists()
@@ -272,7 +272,7 @@ async def test_trust_in_the_home_folder_is_refused(user_dir, tmp_path, monkeypat
     home = tmp_path / "home"
     (home / ".nooa" / "skills").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
-    options = SessionOptions(workspace=home, agent_spec=ATOM_SPEC, llm=FakeLLMClient())
+    options = SessionOptions(workspace=home, agent_spec=ATOM_SPEC, llm=fake_llm())
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
         result = await agent.slash_commands.invoke("trust", "")
@@ -296,7 +296,7 @@ async def test_stored_file_agent_spec_naming_another_workspace_is_refused(
             SessionOptions(
                 workspace=other,
                 agent_spec=f"{workspace / 'agent.py'}:FileAgent",
-                llm=FakeLLMClient(),
+                llm=fake_llm(),
                 sessions_dir=sessions,
             )
         )
@@ -307,7 +307,7 @@ async def test_stored_file_agent_spec_naming_another_workspace_is_refused(
 
         loader._FILE_AGENT_MODULES.clear()
         with pytest.raises(AgentSpecError, match="not trusted"):
-            await registry.load(session_id, llm=FakeLLMClient())
+            await registry.load(session_id, llm=fake_llm())
         assert not (workspace / "agent-marker").exists()
     finally:
         await registry.close_all()
@@ -328,7 +328,7 @@ async def test_stored_file_agent_spec_through_a_symlink_is_refused(user_dir, tmp
             SessionOptions(
                 workspace=work,
                 agent_spec="agent.py:FileAgent",
-                llm=FakeLLMClient(),
+                llm=fake_llm(),
                 sessions_dir=sessions,
             )
         )
@@ -339,7 +339,7 @@ async def test_stored_file_agent_spec_through_a_symlink_is_refused(user_dir, tmp
 
         loader._FILE_AGENT_MODULES.clear()
         with pytest.raises(AgentSpecError, match="not trusted"):
-            await registry.load(session_id, llm=FakeLLMClient())
+            await registry.load(session_id, llm=fake_llm())
         assert not (repo / "elsewhere" / "agent-marker").exists()
     finally:
         await registry.close_all()
