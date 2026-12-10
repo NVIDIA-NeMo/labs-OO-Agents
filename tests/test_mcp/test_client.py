@@ -24,7 +24,6 @@ from nooa.mcp.client import (  # noqa: E402
     MCPSSEClient,
     MCPStdioClient,
     MCPStreamableHTTPClient,
-    _sent,
     create_mcp_client,
 )
 from nooa.mcp.tool import (  # noqa: E402
@@ -478,7 +477,6 @@ async def test_streamable_http_connect_context_manager(
     ):
         mock_http.return_value.__aenter__.return_value = (MagicMock(), MagicMock())
         watch = mock_watch_class.return_value
-        watch.guard = AsyncMock()
         watch.session_id = None
 
         with patch("nooa.mcp.client.ClientSession") as mock_session_class:
@@ -489,7 +487,8 @@ async def test_streamable_http_connect_context_manager(
 
             async with streamable_http_client.connect_to_server() as session:
                 assert session is not None
-                watch.guard.assert_awaited_once()
+                mock_client_session.initialize.assert_awaited_once()
+                watch.attach.assert_called_once_with(mock_client_session)
                 assert streamable_http_client.mcp_session_id is None  # no reply with one yet
                 watch.session_id = "session-123"  # the watch read the server's header
                 assert streamable_http_client.mcp_session_id == "session-123"
@@ -1113,7 +1112,6 @@ async def test_a_closing_session_leaves_the_session_id_of_a_newer_open_one(
 
     def make_watch(*args, **kwargs):
         watch = MagicMock()
-        watch.guard = AsyncMock()
         watch.session_id = f"id-{len(watches)}"
         watches.append(watch)
         return watch
@@ -1135,153 +1133,45 @@ async def test_a_closing_session_leaves_the_session_id_of_a_newer_open_one(
         assert streamable_http_client.mcp_session_id is None
 
 
-async def _opening_with_slow_initialized(monkeypatch, delay: float, status: int):
-    """``guard`` over an opening whose ``notifications/initialized`` is answered after ``delay``."""
-    monkeypatch.setattr(client_module, "CONNECT_TIMEOUT_SECONDS", 0.1)
+async def _seen(watch: client_module.SessionWatch, response: httpx2.Response, **client) -> None:
+    """Show ``watch`` ``response`` through the response hook it adds to a client."""
+    async with watch.watch(httpx2.AsyncClient(**client)) as http:
+        for hook in http.event_hooks["response"]:
+            await hook(response)
 
-    async def respond(request):
-        await asyncio.sleep(delay)
-        return httpx2.Response(status, request=request)
 
-    watch = client_module.SessionWatch(tool_call_seconds=0.5)
-    http = watch.watch(httpx2.AsyncClient(transport=httpx2.MockTransport(respond)))
-
-    posts = []
-
-    async def initialize():
-        # The SDK sends the notification in the background once ``initialize`` has returned.
-        notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        stateful = {"mcp-session-id": "s1"}  # a server that issued a session ID
-        posts.append(
-            asyncio.ensure_future(
-                http.post("https://example.test/mcp", json=notification, headers=stateful)
-            )
-        )
-        return "initialized"
-
-    async with http:
-        try:
-            return await watch.guard(initialize())
-        finally:
-            for post in posts:
-                post.cancel()
-            await asyncio.gather(*posts, return_exceptions=True)
+def _post(headers: dict[str, str] | None = None) -> httpx2.Request:
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "t"}}
+    return httpx2.Request("POST", "https://example.test/mcp", json=call, headers=headers)
 
 
 @pytest.mark.asyncio
-async def test_an_opening_waits_past_the_connect_bound_for_a_slow_initialized_answer(monkeypatch):
-    # A 404 that comes after the connect bound but within the call timeout fails the opening,
-    # so the call goes to a new session instead of after it, onto a session it ended.
-    with pytest.raises(client_module.SessionOpenFailed, match="HTTP 404"):
-        await _opening_with_slow_initialized(monkeypatch, delay=0.3, status=404)
-    # A refusal to a notification keeps the session (logged and ignored).
-    assert await _opening_with_slow_initialized(monkeypatch, 0.3, 400) == "initialized"
+async def test_a_404_to_a_post_with_the_session_id_marks_the_session_expired():
+    watch = client_module.SessionWatch()
+    await _seen(watch, httpx2.Response(404, request=_post()))  # a stateless server's answer
+    assert watch.failure() is None
+    await _seen(watch, httpx2.Response(404, request=_post({"mcp-session-id": "s1"})))
+    assert isinstance(watch.failure(), client_module.SessionExpired)
 
 
 @pytest.mark.asyncio
-async def test_an_initialized_notification_never_answered_fails_the_opening_not_sent(monkeypatch):
-    with pytest.raises(client_module.SessionOpenFailed, match="did not answer"):
-        await _opening_with_slow_initialized(monkeypatch, delay=5, status=202)
+async def test_a_401_ends_the_session_only_without_an_httpx_auth():
+    watch = client_module.SessionWatch()
+    await _seen(watch, httpx2.Response(401, request=_post()), auth=httpx2.BasicAuth("u", "p"))
+    assert watch.failure() is None  # the auth flow's to handle
+    await _seen(watch, httpx2.Response(401, request=_post()))
+    failure = watch.failure()
+    assert isinstance(failure, httpx2.HTTPStatusError)
+    assert failure.response.status_code == 401
 
 
 @pytest.mark.asyncio
-async def test_the_server_to_client_stream_has_no_read_timeout():
-    # The SDK gives the GET stream up after two read timeouts: an idle session would lose it.
-    watch = client_module.SessionWatch(tool_call_seconds=2.0)
-    stream = httpx2.Request(
-        "GET",
-        "https://example.test/mcp",
-        headers={"accept": "text/event-stream"},
-        extensions={"timeout": httpx2.Timeout(2.0, connect=5.0).as_dict()},
-    )
-    watch._set_timeouts(stream)
-    # Its headers have a bound (an OAuth provider holds its lock until they arrive); once they
-    # are in, its body has none (see the round 17 tests in test_tool_session).
-    assert stream.extensions["timeout"]["read"] == client_module.EVENT_STREAM_HEADERS_SECONDS
-    assert stream.extensions["timeout"]["connect"] == 5.0
-    # Any other GET, such as OAuth metadata, keeps its timeouts.
-    metadata = httpx2.Request(
-        "GET",
-        "https://example.test/.well-known/oauth-protected-resource",
-        extensions={"timeout": httpx2.Timeout(2.0).as_dict()},
-    )
-    watch._set_timeouts(metadata)
-    assert metadata.extensions["timeout"]["read"] == 2.0
-
-
-async def _seen(watch: client_module.SessionWatch, response: httpx2.Response) -> httpx2.Response:
-    """What ``watch`` makes of ``response``, as its client's ``send`` shows it the answer."""
-    return await watch._response(response, _sent(response.request))
-
-
-@pytest.mark.asyncio
-async def test_a_server_error_to_a_stdio_initialize_is_passed_on_not_a_failed_opening():
-    # -32000 is also JSON-RPC's generic "server error": only the SDK's whole "Connection closed"
-    # means the connection ended while the session opened (resent); the server's own answer is
-    # passed on as it is, not resent.
-    from mcp.shared.exceptions import MCPError
-    from mcp.types import CONNECTION_CLOSED
-
-    async def opening(message: str) -> None:
-        session = SimpleNamespace(
-            initialize=AsyncMock(side_effect=MCPError(CONNECTION_CLOSED, message))
-        )
-        await client_module._initialize_or_open_failed(session)
-
-    with pytest.raises(MCPError, match="server busy"):
-        await opening("server busy, try later")
-    with pytest.raises(client_module.SessionOpenFailed, match="failed while it opened"):
-        await opening("Connection closed")
-
-
-@pytest.mark.asyncio
-async def test_the_clients_reply_to_a_server_request_waits_briefly_and_a_slow_answer_is_ignored():
-    # The SDK's writer sends the reply inline: a server that held its POST held every other
-    # message of the session for a whole call timeout, then the SDK logged a traceback and the
-    # writer ended. Like a notification, it waits ``NOTIFICATION_TIMEOUT_SECONDS``, and the
-    # session goes on (a call that waits on the server has its own timeout).
-    reply = {"jsonrpc": "2.0", "id": "s1", "result": {}}
-
-    async def respond(request):
-        raise httpx2.ReadTimeout("held", request=request)
-
-    watch = client_module.SessionWatch(tool_call_seconds=30.0)
-    watch.attach(SimpleNamespace())
-    post = httpx2.Request("POST", "https://example.test/mcp", json=reply)
-    watch._set_timeouts(post)
-    assert post.extensions["timeout"]["read"] == client_module.NOTIFICATION_TIMEOUT_SECONDS
-    async with watch.watch(httpx2.AsyncClient(transport=httpx2.MockTransport(respond))) as http:
-        answer = await http.post("https://example.test/mcp", json=reply)
-    assert answer.status_code == 202 and not watch.failed.done()
-
-
-@pytest.mark.asyncio
-async def test_a_request_that_could_not_connect_fails_alone_and_the_session_goes_on():
-    # httpx2 raises ConnectError before a byte of the request left: the SDK would take it as the
-    # transport's end, and fail every call on the session. Once open, the watch answers this
-    # request alone with an error (a call reports its outcome as unknown, ``nooa.mcp.tool``);
-    # while the session opens, the ConnectError is raised as before ("could not open").
-    from mcp.types import ErrorData
-
-    call = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "t"}}
-
-    async def respond(request):
-        raise httpx2.ConnectError("All connection attempts failed", request=request)
-
-    for opened in (False, True):
-        watch = client_module.SessionWatch(tool_call_seconds=2.0)
-        if opened:
-            watch.attach(SimpleNamespace())
-        transport = httpx2.MockTransport(respond)
-        async with watch.watch(httpx2.AsyncClient(transport=transport)) as http:
-            if not opened:
-                with pytest.raises(httpx2.ConnectError):
-                    await http.post("https://example.test/mcp", json=call)
-                continue
-            answer = await http.post("https://example.test/mcp", json=call)
-        error = ErrorData.model_validate(answer.json()["error"])
-        assert answer.json()["id"] == 7 and "could not be reached" in error.message
-        assert not watch.failed.done()
+@pytest.mark.parametrize("status", [400, 429, 500, 503, 504])
+async def test_any_other_http_error_is_the_sdks_to_report(status):
+    # The SDK answers the call ("Server returned an error response"); the session goes on.
+    watch = client_module.SessionWatch()
+    await _seen(watch, httpx2.Response(status, request=_post({"mcp-session-id": "s1"})))
+    assert watch.failure() is None
 
 
 def _granted_server_client() -> MagicMock:

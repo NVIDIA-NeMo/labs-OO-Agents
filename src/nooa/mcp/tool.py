@@ -36,7 +36,7 @@ import mcp.client.stdio as sdk_stdio
 from mcp.shared.exceptions import MCPError
 from mcp.types import CONNECTION_CLOSED, PaginatedRequestParams
 
-from .client import SessionExpired, create_mcp_client, refused_by_server
+from .client import SessionExpired, create_mcp_client
 from .oauth import handle_mcp_oauth
 
 _MAX_MCP_TOOL_DISCOVERY_PAGES = 10_000
@@ -724,8 +724,8 @@ def _close_seconds() -> float:
 #
 # Not sent (``MCPCallNotSent``): the session could not open, or the call was closed before it
 # was sent. Outcome unknown (``MCPCallOutcomeUnknown``): the call was sent and failed; it is never
-# repeated, a 401 under an open session included. The server's refusal (a status of that request
-# alone that says it was not processed, ``_refused``): the server's own words.
+# repeated, a 401 under an open session included. A 401 refused on an opening after the token's
+# refresh: the server's refusal as it is.
 
 
 class MCPCallNotSent(ConnectionError, RuntimeError):
@@ -779,13 +779,6 @@ def _is_401(leaf: BaseException) -> bool:
 def _unauthorized(exc: BaseException | None) -> bool:
     """Whether the server refused with HTTP 401 (somewhere in ``exc``'s groups)."""
     return exc is not None and any(_is_401(leaf) for leaf in _flatten_exceptions(exc))
-
-
-def _refused(exc: BaseException) -> bool:
-    """Whether the server refused this request alone with a status that says it did not run it
-    (``SessionWatch``'s answer). Not a 401 under an open session: it ends the session, and which
-    request it answered (a call, or the SDK's ``tools/list`` after one) cannot be told."""
-    return any(refused_by_server(leaf) for leaf in _flatten_exceptions(exc))
 
 
 # Errors after which a session takes no further call: its connection broke. A server's own JSON-RPC
@@ -1357,8 +1350,6 @@ class _SessionOwner:
             # The server lost the session under a read-only call: once more, on a new session.
             record.resent = True
             self._pending.appendleft(record)
-        elif _refused(outcome.error):
-            self._fail(record, outcome.error)  # the server's refusal, in its own words
         else:
             self._fail(record, MCPCallOutcomeUnknown(self.server, name, outcome.error))
 

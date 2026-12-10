@@ -21,18 +21,31 @@ to follow semantic versioning.
   clients) keeps a session per call. Fire and forget: a call is sent once its
   session is open and never sent again. A failed opening sends nothing
   (`nooa.mcp.tool.MCPCallNotSent`; a 401 while opening refreshes the token once
-  for all waiting calls); a sent request the server refused with a status that
-  says it did not process it (such as 400 or 429) is the server's refusal; any
-  other failure after sending, a 401 included, is
+  for all waiting calls); any failure after sending, a 401 included, is
   `MCPCallOutcomeUnknown` ("... its outcome is unknown, so it was not
   repeated. Check whether it took effect before calling it again."), and the
   next call opens a new session if that one broke (a server's own JSON-RPC
   error answer keeps it, whatever its code). The one exception: an HTTP
   404 under a stateful session for a tool the server marked read-only
   (`readOnlyHint`) is resent once on a new session. An HTTP error to one
-  request that leaves the session open (a 429, a 503) fails that call alone
-  with its status; a 401, or a 404 under a stateful session, ends the session,
-  and every other call in flight on it fails too, with its outcome unknown. In nooa-atom, forgetting a sign-in disconnects that URL in every
+  request (a 429, a 503) fails that call alone, in the SDK's words: "Server
+  returned an error response", without the status; a 401 (with no `httpx2.Auth`
+  on the client), or a 404 to a POST that carried the server's
+  `Mcp-Session-Id`, ends the session (`nooa.mcp.client.SessionWatch`, one
+  httpx2 response hook), and every other call in flight on it fails too, with
+  its outcome unknown. Everything else is the SDK's: a 429 now reads
+  "Server returned an error response" (no "refused the request with HTTP
+  429"), so does a 401/403/503 to `initialize` (`SessionOpenRefused` and
+  `SessionOpenFailed` are gone; the call is `MCPCallNotSent`); an HTTP error
+  to a notification or to the client's reply to a server's request is
+  ignored (a call waiting on that reply fails at its timeout); a
+  notification the server never answers ends the SDK's writer at the read
+  timeout, and the next call fails "Connection closed" and opens a new
+  session; a request that cannot connect, or a JSON reply that outlives the
+  read timeout (the call timeout), ends the transport: the other calls in
+  flight on it fail with their outcome unknown (an SSE reply's sibling goes
+  on); the event stream's GET and the session's DELETE keep the call timeout
+  (the close cancels a DELETE that hangs after its bound). In nooa-atom, forgetting a sign-in disconnects that URL in every
   view of the agent tree. Known limits: one call's timeout ends its session, and
   the server's state with it (a stdio process); the OAuth provider's lock
   serializes JSON replies; an HTTP error to the

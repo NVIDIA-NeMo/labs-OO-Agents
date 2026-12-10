@@ -695,35 +695,16 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
 
     monkeypatch.setattr(tool, "_refresh_access_token", refresh)
     try:
-        if status != 401:
-            # Another HTTP error answers that request alone: the call fails with the status and
-            # the session goes on (nothing is sent again). A 429 means it was not processed; a
-            # 503 may come from a proxy after the server ran the call.
-            call = tool._invoke if invoke == "_invoke" else tool._call_tool
-            expected = (
-                f"refused the request with HTTP {status}"
-                if status == 429
-                else f"answered the request with HTTP {status}.*its outcome is unknown"
-            )
-            with pytest.raises(Exception, match=expected) as caught:
-                await asyncio.wait_for(call("echo", {}), 2)
-            assert ("its outcome is unknown" in str(caught.value)) is (status == 503)
-            assert secret not in str(caught.value)
-            assert refreshes == 0 and calls == 1
-            assert asyncio.current_task().cancelling() == 0
-            return
-        # A 401 on a sent call ends the session; which request it answered cannot be told (the
-        # SDK lists the tools after a call that ran), so its outcome is unknown, never refused.
+        # The SDK answers the call ("Server returned an error response"); with an httpx2.Auth a
+        # 401 is that flow's to handle. The call's outcome is unknown, it is not sent again, and
+        # the session goes on.
         call = tool._invoke if invoke == "_invoke" else tool._call_tool
         with pytest.raises(MCPCallOutcomeUnknown) as caught:
             await asyncio.wait_for(call("echo", {}), 2)
-        assert f"HTTP {status}" in str(caught.value)
+        assert "Server returned an error response" in str(caught.value)
         assert secret not in str(caught.value)
-        assert refreshes == 0  # a call that failed under its session is not sent again
-        assert calls == 1
+        assert refreshes == 0 and calls == 1
         assert asyncio.current_task().cancelling() == 0
-        assert not client._sessions
-        await asyncio.sleep(0)  # Host continuation, not a canceled turn task.
     finally:
         await asyncio.wait_for(client.aclose(), 2)
 
@@ -922,8 +903,10 @@ def _text_reply(payload, text):
     return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
 
 
-async def test_calls_on_a_signed_in_session_that_failed_are_not_sent_again(monkeypatch):
-    # The session fails (a 401) under two calls: none is sent again.
+@pytest.mark.parametrize("status", [401, 500])
+async def test_a_signed_in_call_refused_with_an_http_error_fails_alone(monkeypatch, status):
+    # A 500 to one call ended the session and failed the call in flight beside it. A 401 under
+    # an httpx2.Auth is that flow's to handle: the same.
     release = _ThreadSafeEvent()  # set here, awaited on the owner's thread
     ran: list[str] = []
 
@@ -933,7 +916,7 @@ async def test_calls_on_a_signed_in_session_that_failed_are_not_sent_again(monke
         if name == "slow":
             await release.wait()
             return _text_reply(payload, "done")
-        return httpx2.Response(401, json={"error": "synthetic"})
+        return httpx2.Response(status, json={"error": "synthetic"})
 
     _synthetic_server(monkeypatch, ["slow", "boom"], on_call)
     client = AuthorizedHTTPClient(
@@ -946,47 +929,11 @@ async def test_calls_on_a_signed_in_session_that_failed_are_not_sent_again(monke
             if ran:
                 break
             await asyncio.sleep(0.01)
-        for call in (tool._call_tool("boom", {}), slow):
-            # The 401 ends the session: which call's request it answered cannot be told, so each
-            # call on it fails with its outcome unknown (none as refused), and none is sent again.
-            with pytest.raises(RuntimeError, match="401 Unauthorized.*its outcome is unknown"):
-                await asyncio.wait_for(call, 5)
-        assert ran == ["slow", "boom"]  # neither was sent again
-    finally:
-        release.set()
-        await asyncio.wait_for(client.aclose(), 5)
-
-
-async def test_a_signed_in_call_refused_with_an_http_error_fails_alone(monkeypatch):
-    # A 500 to one call ended the session and failed the call in flight beside it.
-    release = _ThreadSafeEvent()  # set here, awaited on the owner's thread
-    ran: list[str] = []
-
-    async def on_call(payload):
-        name = payload["params"]["name"]
-        ran.append(name)
-        if name == "slow":
-            await release.wait()
-            return _text_reply(payload, "done")
-        return httpx2.Response(500, json={"error": "synthetic"})
-
-    _synthetic_server(monkeypatch, ["slow", "boom"], on_call)
-    client = AuthorizedHTTPClient(
-        "https://resource.example/mcp", provider=httpx2.Auth(), signin=PastedSignIn()
-    )
-    tool = MCPTool(client, "synthetic")
-    try:
-        slow = asyncio.create_task(tool._call_tool("slow", {}))
-        for _ in range(200):
-            if ran:
-                break
-            await asyncio.sleep(0.01)
-        # A 500 may come after the call ran: it says so, and the session goes on.
+        # The call may have run: its outcome is unknown, and the session goes on.
         with pytest.raises(
-            RuntimeError, match="answered the request with HTTP 500.*its outcome is unknown"
-        ) as caught:
+            RuntimeError, match="Server returned an error response.*its outcome is unknown"
+        ):
             await asyncio.wait_for(tool._call_tool("boom", {}), 5)
-        assert "refused" not in str(caught.value)
         release.set()
         assert "done" in str(await asyncio.wait_for(slow, 5))
         assert ran == ["slow", "boom"]  # neither was sent again

@@ -12,11 +12,9 @@ import sys
 import textwrap
 import threading
 import time
-from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx2
 import pytest
 from fake_oauth_mcp import FakeOAuthServer
 from mcp.shared.auth import OAuthToken
@@ -1027,40 +1025,6 @@ async def test_a_cancelled_call_that_later_fails_the_transport_does_not_run_the_
         assert fragile_server["runs"]().count("slow") <= 1  # never twice
     finally:
         await servers.aclose()
-
-
-async def test_the_sign_in_client_waits_longer_for_a_requests_reply_than_the_call_does(
-    monkeypatch,
-):
-    # httpx2's own read timeout must not fire first and end the transport under other calls.
-    from nooa_atom.skills import mcp_auth
-
-    from nooa.mcp.client import post_read_timeout
-
-    reads = []
-
-    def server(request: httpx2.Request) -> httpx2.Response:
-        # The POST of ``initialize`` as it reaches the network, with its effective timeouts.
-        reads.append((json.loads(request.content)["method"], request.extensions["timeout"]["read"]))
-        return httpx2.Response(403)  # refuse the opening: nothing more to see
-
-    class _Watch(mcp_auth.SessionWatch):
-        def watch(self, client):
-            client._transport = httpx2.MockTransport(server)
-            return super().watch(client)
-
-    monkeypatch.setattr(mcp_auth, "SessionWatch", _Watch)
-    client = mcp_auth.AuthorizedHTTPClient(
-        "https://mcp.example/mcp",
-        provider=httpx2.Auth(),
-        signin=mcp_auth.PastedSignIn(),
-        tool_call_timeout=timedelta(seconds=7),
-    )
-    with pytest.raises(BaseException):  # noqa: B017, PT011 - the refused opening
-        async with client._connect_transport():
-            pass
-    assert reads == [("initialize", post_read_timeout(7.0))]
-    assert post_read_timeout(7.0) > 7.0
 
 
 async def test_a_child_forgetting_a_shared_sign_in_disconnects_the_parents_server(

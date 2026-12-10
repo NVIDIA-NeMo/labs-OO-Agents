@@ -1141,10 +1141,10 @@ class AuthorizedHTTPClient(MCPBaseClient):
                 await session.initialize()
                 yield session
             return
-        # Reports what the SDK drops or hides (a 404 to a reply, the status of an HTTP error).
+        # Marks the session dead on a 404 for a session the server forgot (``SessionWatch``).
         async with open_watched_session(
             self._url,
-            SessionWatch(seconds),
+            SessionWatch(),
             lambda read, write: _AuthorizedSession(read, write, self._signin, seconds),
             headers=self._headers,
             seconds=seconds,
