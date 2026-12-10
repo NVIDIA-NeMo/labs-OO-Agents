@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 import pytest
 from pydantic import BaseModel, Field
 
-from nooa.llm import BadRequest, ConfigError, Input, LLMRequest, ToolResult
+from nooa.llm import BadRequest, ConfigError, Input, LLMRequest, Tool, ToolResult
 from nooa.llm.adapters._openai_schema import schema_name, strict_schema
 from nooa.llm.adapters._shared import (
     check_tool_name,
@@ -23,6 +23,7 @@ from nooa.llm.adapters._shared import (
     retry_after,
     should_not_retry,
     strip_fence,
+    tool_schema,
 )
 from nooa.media import Image
 
@@ -105,6 +106,88 @@ def test_schemas_with_keywords_the_walk_does_not_visit_are_not_strict():
     for keyword in ("not", "if", "patternProperties"):
         schema = {"type": "object", "properties": {}, "required": [], keyword: {}}
         assert strict_schema(schema) is None, keyword
+
+
+class _Author(BaseModel):
+    name: str
+
+
+class _Book(BaseModel):
+    """A book."""
+
+    title: str = Field(description="The book's title")
+    authors: list[_Author]
+    editor: _Author | None = None
+    kind: Literal["novel", "essay"] = "novel"
+    meta: dict[str, str] = Field(default={"title": "kept"})
+
+
+def _keywords(node, found):
+    """Every keyword in a schema, not the property names under ``properties``."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            found.add(key)
+            if key in ("properties", "$defs"):
+                for sub in value.values():
+                    _keywords(sub, found)
+            elif key not in ("default", "enum", "const"):
+                _keywords(value, found)
+    elif isinstance(node, list):
+        for sub in node:
+            _keywords(sub, found)
+    return found
+
+
+def test_tool_schema_drops_pydantic_titles():
+    raw = _Book.model_json_schema()
+    assert "title" in _keywords(raw, set())  # Pydantic makes them ...
+    schema = tool_schema(Tool(name="t", description="x", parameters_model=_Book))
+    assert "title" not in _keywords(schema, set())  # ... the tool schema has none
+    # a field named title is a property, not a keyword: it stays
+    assert schema["properties"]["title"] == {"description": "The book's title", "type": "string"}
+    assert schema["required"] == ["title", "authors"]
+    assert schema["description"] == "A book."
+    assert schema["$defs"]["_Author"] == {
+        "properties": {"name": {"type": "string"}},
+        "required": ["name"],
+        "type": "object",
+    }
+    # data is not schema: a default holding a title key stays
+    assert schema["properties"]["meta"]["default"] == {"title": "kept"}
+    assert schema["properties"]["kind"] == {
+        "default": "novel",
+        "enum": ["novel", "essay"],
+        "type": "string",
+    }
+
+    # only the titles go
+    def without_titles(node):
+        if isinstance(node, dict):
+            return {
+                key: without_titles(value) if key not in ("default", "enum") else value
+                for key, value in node.items()
+                if not (key == "title" and isinstance(value, str))
+            }
+        if isinstance(node, list):
+            return [without_titles(sub) for sub in node]
+        return node
+
+    assert json.dumps(schema, sort_keys=True) == json.dumps(without_titles(raw), sort_keys=True)
+    assert _Book.model_json_schema() == raw  # the model's own schema is not changed
+
+
+def test_tool_schema_without_titles_stays_strict():
+    class Lookup(BaseModel):
+        title: str
+        page: int
+
+    schema = tool_schema(Tool(name="t", description="x", parameters_model=Lookup))
+    assert schema == {
+        "properties": {"title": {"type": "string"}, "page": {"type": "integer"}},
+        "required": ["title", "page"],
+        "type": "object",
+    }
+    assert strict_schema(schema) == {**schema, "additionalProperties": False}
 
 
 def test_strip_fence():

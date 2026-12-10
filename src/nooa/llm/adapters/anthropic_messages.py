@@ -140,6 +140,7 @@ from nooa.llm.adapters._shared import (
     retry_after,
     should_not_retry,
     strip_fence,
+    tool_schema,
 )
 from nooa.llm.capabilities import Capabilities, normalized_mime
 from nooa.llm.errors import (
@@ -734,7 +735,7 @@ def _tool_input(arguments: str) -> dict[str, Any]:
 
 def _tool(tool: Tool, strict: bool) -> dict[str, Any]:
     check_tool_name(ADAPTER_NAME, tool.name)
-    schema = _object_schema(tool.parameters_model.model_json_schema())
+    schema = _object_schema(tool_schema(tool))
     strict_schema = _strict_schema(schema) if strict else None
     wire: dict[str, Any] = {
         "name": tool.name,

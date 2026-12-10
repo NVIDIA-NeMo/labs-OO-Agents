@@ -40,6 +40,7 @@ from nooa.llm import (
     ToolResult,
     Transient,
 )
+from nooa.llm.adapters._shared import tool_schema
 from nooa.llm.adapters.anthropic_messages import (
     AnthropicMessagesAdapter,
     AnthropicMessagesSettings,
@@ -696,14 +697,14 @@ def test_tools_are_sent_without_a_tool_choice() -> None:
     assert strict["strict"] is True
     assert strict["input_schema"]["additionalProperties"] is False
     assert "strict" not in open_  # a dict field is an open object
-    assert open_["input_schema"] == Loose.model_json_schema()
+    assert open_["input_schema"] == tool_schema(loose)
     assert "tool_choice" not in body  # the API's default: the model may call any tool
     plain = sent(
         LLMRequest(turns=[Input(parts=["Hi"])], tools=[LOOKUP]),
         structured_outputs=False,
     )
     assert "strict" not in plain["tools"][0]
-    assert plain["tools"][0]["input_schema"] == LookupArgs.model_json_schema()
+    assert plain["tools"][0]["input_schema"] == tool_schema(LOOKUP)
 
 
 class Node(BaseModel):

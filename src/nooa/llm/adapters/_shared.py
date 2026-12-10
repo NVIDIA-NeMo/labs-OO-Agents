@@ -6,7 +6,8 @@ Adapters may call them; no adapter has to. Some carry a rule that comes from
 one provider's API and that the other adapters' APIs follow too; each such
 docstring names the API the rule comes from. What they cover: the API key
 read from its variable (``read_api_key``), tool names (``check_tool_name``,
-OpenAI's function-name rule), the instruction that asks for a JSON answer
+OpenAI's function-name rule), tool parameter schemas without Pydantic's
+titles (``tool_schema``), the instruction that asks for a JSON answer
 (``json_instruction``), answers in a Markdown fence (``strip_fence``), cache
 marks (``keep_last_breakpoints``, with the limit of the adapter's API) and
 what an HTTP error says (``retry_after`` with OpenAI's ``retry-after-ms``,
@@ -26,7 +27,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 from nooa.llm.errors import BadRequest, ConfigError
-from nooa.llm.types import Input, LLMRequest, ToolResult
+from nooa.llm.types import Input, LLMRequest, Tool, ToolResult
 from nooa.media import Media
 
 __all__ = [
@@ -38,6 +39,7 @@ __all__ = [
     "retry_after",
     "should_not_retry",
     "strip_fence",
+    "tool_schema",
 ]
 
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -83,6 +85,62 @@ def keep_last_breakpoints(marks: list[dict[str, Any]], key: str, limit: int) -> 
     """
     for part in marks[: max(0, len(marks) - limit)]:
         part.pop(key, None)
+
+
+def tool_schema(tool: Tool) -> dict[str, Any]:
+    """The JSON schema of ``tool``'s parameters, as every adapter sends it.
+
+    It is the parameters model's ``model_json_schema()`` without the
+    ``title`` keywords Pydantic generates from class and field names: they
+    tell the model nothing the names don't and cost prompt space on every
+    call. Only the keyword goes; a property named ``title`` stays, and so
+    does data such as a ``default`` or ``enum`` value holding a ``title`` key.
+    Output type schemas are not changed.
+    """
+    return _without_titles(tool.parameters_model.model_json_schema())
+
+
+_SUBSCHEMA_MAPS = frozenset(
+    {"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"}
+)
+"""Keywords whose value maps names to schemas."""
+
+_SUBSCHEMA_LISTS = frozenset({"anyOf", "oneOf", "allOf", "prefixItems", "items"})
+"""Keywords whose value is a list of schemas (``items`` in its old tuple form)."""
+
+_SUBSCHEMAS = frozenset(
+    {
+        "items",
+        "additionalProperties",
+        "additionalItems",
+        "contains",
+        "propertyNames",
+        "not",
+        "if",
+        "then",
+        "else",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+)
+"""Keywords whose value is one schema."""
+
+
+def _without_titles(node: Any) -> Any:
+    if not isinstance(node, dict):
+        return node
+    cleaned: dict[str, Any] = {}
+    for key, value in node.items():
+        if key == "title" and isinstance(value, str):
+            continue
+        if key in _SUBSCHEMA_MAPS and isinstance(value, dict):
+            value = {name: _without_titles(sub) for name, sub in value.items()}
+        elif key in _SUBSCHEMA_LISTS and isinstance(value, list):
+            value = [_without_titles(sub) for sub in value]
+        elif key in _SUBSCHEMAS:
+            value = _without_titles(value)
+        cleaned[key] = value
+    return cleaned
 
 
 def json_instruction(schema: Mapping[str, Any]) -> str:

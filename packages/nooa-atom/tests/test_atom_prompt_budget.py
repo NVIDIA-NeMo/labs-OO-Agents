@@ -24,6 +24,7 @@ from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore
 
+from nooa.llm.adapters._shared import tool_schema
 from nooa.llm.testing import fake_llm
 from nooa.runtime.request_view import request_messages
 
@@ -335,7 +336,7 @@ async def test_first_call_prompt_stays_within_budget(spec, method, tmp_path, ses
     sizes = _message_sizes(messages, workspace)
     descriptions = sum(len(tool.description) for tool in tools)
     # What every adapter sends as the parameters.
-    schemas = [tool.parameters_model.model_json_schema() for tool in tools]
+    schemas = [tool_schema(tool) for tool in tools]
     schema_chars = len(json.dumps(schemas, sort_keys=True, separators=(",", ":")))
     payload = [
         {
@@ -364,14 +365,8 @@ async def test_first_call_prompt_stays_within_budget(spec, method, tmp_path, ses
     assert sizes["messages"] <= total_limit
     assert sizes["system"] < BENCH_SYSTEM_LIMIT
     assert descriptions <= TOOL_DESCRIPTION_CHAR_LIMIT
-    if schema_chars > TOOL_SCHEMA_JSON_CHAR_LIMIT or tool_chars > TOOL_PAYLOAD_JSON_CHAR_LIMIT:
-        # The adapters send ``model_json_schema()`` as is, Pydantic titles included;
-        # the old client stripped them. Kept visible until the adapters strip them.
-        pytest.xfail(
-            f"tool schemas over budget: schema={schema_chars} "
-            f"(limit {TOOL_SCHEMA_JSON_CHAR_LIMIT}), json={tool_chars} "
-            f"(limit {TOOL_PAYLOAD_JSON_CHAR_LIMIT})"
-        )
+    assert schema_chars <= TOOL_SCHEMA_JSON_CHAR_LIMIT
+    assert tool_chars <= TOOL_PAYLOAD_JSON_CHAR_LIMIT
 
 
 @pytest.mark.parametrize(("spec", "method"), list(LIMITS))

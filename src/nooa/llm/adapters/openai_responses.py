@@ -116,6 +116,7 @@ from nooa.llm.adapters._shared import (
     check_tool_name,
     json_instruction,
     keep_last_breakpoints,
+    tool_schema,
 )
 from nooa.llm.capabilities import Capabilities, normalized_mime
 from nooa.llm.errors import (
@@ -647,7 +648,7 @@ def _mark_cache_breakpoint(items: list[dict[str, Any]]) -> dict[str, Any] | None
 
 def _tool(tool: Any) -> dict[str, Any]:
     check_tool_name(ADAPTER_NAME, tool.name)
-    schema = tool.parameters_model.model_json_schema()
+    schema = tool_schema(tool)
     strict = strict_schema(schema)
     return {
         "type": "function",

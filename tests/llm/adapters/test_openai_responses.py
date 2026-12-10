@@ -41,6 +41,7 @@ from nooa.llm import (
     ToolResult,
     Transient,
 )
+from nooa.llm.adapters._shared import tool_schema
 from nooa.llm.adapters.openai_responses import (
     OpenAIResponsesAdapter,
     OpenAIResponsesSettings,
@@ -395,7 +396,7 @@ def test_tools_strict_when_the_schema_allows_it() -> None:
     assert strict["strict"] is True
     assert strict["parameters"]["additionalProperties"] is False
     assert open_["strict"] is False
-    assert open_["parameters"] == Loose.model_json_schema()
+    assert open_["parameters"] == _tool_schema(Loose)
     assert "tool_choice" not in replay.bodies[0]  # the API's default: the model may call one
 
 
@@ -1103,6 +1104,19 @@ def _sdk_strict(model: type[BaseModel]) -> dict[str, Any]:
     return to_strict_json_schema(model)
 
 
+def _tool_schema(model: type[BaseModel]) -> dict[str, Any]:
+    """The parameters schema every adapter starts from: without Pydantic's titles."""
+    return tool_schema(Tool(name="t", description="x", parameters_model=model))
+
+
+def _sdk_strict_tool(model: type[BaseModel]) -> dict[str, Any]:
+    """What the openai SDK's converter makes of ``model``'s tool schema, for comparison."""
+    from openai.lib._pydantic import _ensure_strict_json_schema
+
+    schema = _tool_schema(model)
+    return _ensure_strict_json_schema(schema, path=(), root=schema)
+
+
 def _sent_tool(model: type[BaseModel]) -> dict[str, Any]:
     adapter, replay = make()
     tool = Tool(name="t", description="x", parameters_model=model)
@@ -1115,7 +1129,7 @@ def _sent_tool(model: type[BaseModel]) -> dict[str, Any]:
 def test_strict_schema_matches_the_sdk(model: type[BaseModel]) -> None:
     tool = _sent_tool(model)
     assert tool["strict"] is True
-    assert tool["parameters"] == _sdk_strict(model)
+    assert tool["parameters"] == _sdk_strict_tool(model)
 
 
 def test_nested_model_with_a_description_is_expanded() -> None:
@@ -1138,11 +1152,11 @@ def test_recursive_model_stays_strict() -> None:
 
 def test_fields_named_like_schema_keywords() -> None:
     named = _sent_tool(_Named)["parameters"]
-    assert named["properties"]["properties"] == {"title": "Properties", "type": "string"}
-    assert named["properties"]["type"] == {"title": "Type", "type": "string"}
+    assert named["properties"]["properties"] == {"type": "string"}
+    assert named["properties"]["type"] == {"type": "string"}
     # an open object (a dict field) can't be strict: the schema goes as it is
     shape = _sent_tool(_Shape)
-    assert shape["strict"] is False and shape["parameters"] == _Shape.model_json_schema()
+    assert shape["strict"] is False and shape["parameters"] == _tool_schema(_Shape)
 
 
 def test_output_type_schema_uses_the_same_conversion() -> None:
