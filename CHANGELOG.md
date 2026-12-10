@@ -11,6 +11,166 @@ to follow semantic versioning.
   `connect.saved_entry(entry)` the form `write()` saves (normalised, without
   `provenance`); `write()` uses it. `connect.catalogue()` takes `timeout=`
   and `outputs=` (defaults unchanged: 30 seconds, `"text,decisions"`).
+- `BashSession.close()` now kills the processes that a cancelled timeout
+  escalation still owed a SIGKILL, also with `keep_background_on_close`.
+  Before, only the next command killed them, so closing the session left
+  them running. Earlier background jobs are still kept.
+- Gym: the NOOA side of a thin NeMo Gym integration. `python -m
+  nooa_bench.gym_worker in.json out.json` runs one Gym episode with any NOOA
+  agent inside the task sandbox and writes the episode summary; a Gym agent
+  server only starts it and reads the result.
+  - Agents: `nooa_bench.gym:ShellAgent` (one shell tool and a tool-call loop),
+    `nooa_bench.gym:BenchAgentHarness` (BenchAgent; the result's `value` is the
+    exact output a task asked for) and `nooa_atom.gym:AtomHarness` (Atom under
+    its benchmark policy).
+  - Breaking: the environment's tools are named neutrally. The skill that
+    `nooa_bench.gym.bind_gym_tools` puts on an agent is now `agent.task_tools`
+    (class `TaskTools`), not `agent.gym` (class `GymTools`). A prompt or agent
+    code that calls `self.gym.<tool>` must call `self.task_tools.<tool>`; pass
+    `attr="gym"` to keep the old attribute.
+  - The environment's tools reach the agent as a skill (`self.task_tools`) and,
+    for a tool-calling loop, as function tools. `AtomHarness` takes
+    `task_tools_presentation` (`prefix`, `index`, `skill` or `deferred`) to
+    choose how the model learns about them.
+  - MCP servers that Gym grants a rollout (payload `mcp_servers`) are connected
+    by name: `agent.<server>`, and `mcp__<server>__<tool>` for a tool-calling
+    loop. A server name that is not a usable attribute name, or that collides,
+    is refused.
+  - The policy's request settings (payload `sampling`: `temperature`, `top_p`,
+    `max_output_tokens`, `reasoning`) are sent on every model call, summary
+    calls included; an unknown field is refused. Summary (compaction) calls do
+    not spend `max_policy_calls`.
+  - A task's images (payload `task_media`) are passed to the agent's entry
+    point as `attachments` and shown to the model with the task: Atom takes
+    them as one session message with the task text, BenchAgent as its
+    `supplied_context` argument, `ShellAgent` in its first message. An agent
+    whose entry point has no `attachments` parameter is refused for a task
+    with images.
+  - Atom's skill search (`self.skills.search`) also matches a skill's
+    description.
+  - A worker stopped at its time budget writes the episode it has so far with
+    stop reason `timeout_exceeded`, so Gym can grade the sandbox state.
+- `nooa-acp`: a Python card's `Out[n]` value is bounded as a whole, as in
+  `nooa-atom`, so a large list or dict no longer produces a multi-megabyte
+  tool-call update (#685).
+- Snapshot restore's skipped-state report now includes non-restorable static
+  context blocks under `context:<key>`, alongside skipped attributes under their
+  names. Both still warn and allow the remaining state to restore.
+- A provider refusal (`content_filter`, a raw `refusal` finish reason, an
+  OpenAI chat `message.refusal`, or a Responses `refusal` content block) now
+  raises `nooa.errors.ProviderRefusalError`, a `GenerationError` subclass,
+  saying the history has to change before the session can continue, instead
+  of the generic "The model returned an incomplete response." `LLMResponse`
+  keeps the provider's raw stop reason in `provider_finish_reason` and has a
+  `refused` property; `finish_reason` is still `"error"`. A raw `refusal`
+  finish reason used to be read as `"stop"`. A refused reply keeps the
+  refusal text as its content and is not parsed against `output_model`, so
+  `PredictStrategy` raises `ProviderRefusalError` at once instead of retrying
+  the refusal as a validation error.
+- Atom: a picture can be sent to a session with a message. A `nooa.media`
+  object (`Image`, and the other media types) is now a session item: it can be
+  admitted on any channel, is recorded with its type and data, and is loaded
+  back as the same class.
+  - `await session.prompt(text, media=[image])` admits the message on
+    `user_messages` as one item, the tuple `(text, image)`: one record, one
+    receipt and one withdrawal for the whole message. A picture sent without
+    text is the `Image` itself. `session.send_message(...)` does the same and
+    returns the receipt.
+  - The first cell of an Atom agent's turn shows the pictures next to the
+    text. Atom's turn methods use their own input inspection
+    (`nooa_atom.agent.prefill.NotificationPrefill`), which looks only at
+    `notification["user_messages"]`. A turn without pictures gets the same
+    first cell as before, and core NOOA is not changed. A session that hosts
+    another agent class gets the tuple and shows its pictures itself.
+  - Over ACP, nooa-atom advertises `promptCapabilities.image` and sends a
+    prompt's text and image blocks as one such tuple. A prompt may be a
+    picture alone. A steer stays text only.
+  - Previews, transcripts and updates show a medium as `[image image/png]`
+    after the message's text, never its data. A medium over 20 MB is refused before anything is admitted.
+  - A model that takes no images gets NOOA's note in place of the picture.
+- Breaking: context views decide what the model sees. A `ContextView` yields
+  the `Block`s, events and `CacheBoundary` of one request; a method or call
+  selects one with `context_view=`, otherwise the strategy's default
+  (`CodeActView`, `PredictView`, `DecisionContextView`) applies. See
+  `docs/context.md`.
+  - Views own their blocks (system prompt, `self`, events API, state, strategy
+    instructions). `self.context` only adds blocks: a `None` value suppresses
+    user, skill and decorator/scoped blocks, never a view's own; `None` on a
+    view's own block warns.
+    `remove_protected()`, `set_static_protected()`, `set_dynamic_protected()`,
+    `ProtectedBlockError` and `DynamicNotResolvedError` are removed.
+  - View options are constructor arguments, such as `CodeActView(state=False)`;
+    anything else, including a custom system prompt, is a custom view.
+    `Agent._resolve_system_prompt()` and `_events_api_prompt()` are removed.
+  - `EventQuery`, agent `event_query=`, `ScopedContext(events=...)` and manager
+    query overrides are removed: event selection is view code
+    (`history()`), and `self.events.query()` remains for inspection.
+  - Caching is explicit: a view places at most one `CacheBoundary`, and without
+    one NOOA adds no `cache_control` marker. `CachedBlockFormatter` is removed
+    and `cache_control_injection_points` raises `ValueError`.
+  - The renderer no longer evicts: `render_context()` takes no context limit,
+    and `BlockMetadata.truncated` is renamed `evicted` (the view marks it).
+  - A new bare decorator or scoped value is rendered in the volatile suffix;
+    use `Context(..., prefix=True)` to place it in the cached prefix.
+  - `Skill.context_block` is `(key, Context(...))`, evaluated with `self`
+    bound to the skill; the `(key, "expression")` form raises `TypeError`.
+  - A skill that a `SkillRegistry` registers or loads stays hidden, from
+    `doc(self)` and from context, until it is activated.
+  - Errors that escape a view's `assemble()` raise `ContextAssemblyError`
+    and are not retried. `RequestRecovery.before_request()` is replaced by
+    `before_send()`, called after the messages are built.
+- Events carry a typed `call_id` (it was `metadata["call_id"]`), and a
+  `Summary` requires `source_call_ids`. Stored sessions are not migrated:
+  older events keep their call id only in `metadata`, and older summaries
+  load with empty `source_call_ids`, so views that filter by call leave them out.
+- Media (#597): more ways one attachment could fail every later request are
+  fixed. More provider refusals count as media rejections (image size and
+  dimension limits, a 413 about the attachment, Anthropic's `media_type`
+  error, "Could not process image" also as HTTP 500, OpenAI's
+  `input_audio.format` error, "unsupported MIME type", PDF page limits and
+  invalid, corrupt or password-protected PDFs, and a remote image URL that
+  cannot be downloaded, `litellm.ImageFetchError`). Wording that sounds
+  transient (timeouts, connection resets, "unavailable", "overloaded",
+  "temporarily", "try again later") never counts, and a 5xx counts for a
+  PDF only when it says "PDF". The endpoint retry layer and the media
+  recovery share one predicate; a media-worded 5xx is not retried only when
+  the request really sent that kind of media. Plain 5xx, 429, timeouts and
+  network errors are unchanged. Recovery no longer drops every attachment
+  of a kind on its second try: it tries the newest attachment, then bisects
+  to find the bad one(s), also across kinds (a bad image and a bad PDF). It
+  keeps exclusions only when the final request succeeds, tries them only
+  inside its own requests (a concurrent call on the same client is not
+  affected), never sends the same request twice, and sends at most
+  `min(12, 4 * max_retries)` requests, each without endpoint retries. When
+  no rule matches, a non-transient 400/415/422 on a request with media that
+  is not about tools, parameters, the model or a schema is re-sent once
+  unchanged; only if it fails again does one probe go out without media,
+  and if the probe fails too the original error is raised and nothing
+  changes. `Image.from_url` no longer sends an invented `image/jpeg` type
+  (it guesses from the URL or sends none), and a remote SVG, BMP, TIFF or
+  HEIC URL gets the same note as an inline one. On OpenAI-style audio routes
+  (OpenAI, Azure, OpenAI-compatible chat) audio formats are sent as
+  `mp3`/`wav` (`audio/mpeg`, `audio/x-wav`) and other formats get a note;
+  other routes such as Gemini receive the audio unchanged. `Audio.from_url`
+  clips (a URL is not base64 audio) are replaced by a note on every route.
+  Images of unknown type are recognised from their first bytes; the note
+  for one that is still unknown says it is an image. Images inside
+  Anthropic `tool_result` blocks are filtered and recoverable, an unsendable
+  image in replayed native assistant content falls back to the portable
+  replay, and the image-limit recovery counts only images that are sent.
+  `show()` says at once when an attachment cannot be sent. New harness
+  counters: `media.unsendable_replaced`, `media.recovery_probes` (one per
+  recovery request); `media.rejected_retry` now counts only exclusions that
+  were kept. Counters are totals, not the length of their bounded sample
+  lists. A retried recovery request waits the `RetryConfig` backoff and
+  calls `on_retry`; a reply with `finish_reason="error"` never counts as a
+  successful recovery request; when the budget runs out after a recovery
+  request succeeded, that reply is returned and nothing is excluded.
+- API change: `Image.from_url(url)` without `media_type` now leaves
+  `media_type` as `""` when the URL is not a `data:` URL and has no known
+  image file extension (it used to claim `image/jpeg`). Code that reads
+  `.media_type` must accept `""`. `nooa.decisions` accepts an image without
+  a type only for an `http://` or `https://` URL.
 - nooa-atom's `BenchmarkPolicyGuard` is an `InstrumentationHooks`: every hook it
   does not use is the protocol's no-op, so composing it with other hooks no
   longer logs "Hook before_generation failed" (and the like) on each call.
@@ -34,6 +194,23 @@ to follow semantic versioning.
   `adopt_host_trust`; nothing is written to the user's settings. A grant whose
   name the workspace already configures is refused, and granted servers never
   fall back to a cached OAuth token on a 401.
+- A shell call (`ShellTools.run`, `BashSession.run`/`run_stream`) cancelled
+  while its command runs, for example by a cell timeout, no longer breaks the
+  shell. Before, every later command returned empty output, and the first one
+  waited behind the abandoned command until its own timeout. Now the next call
+  stops that command as a timeout does, unless it has finished, drops its
+  output, and runs in the same bash: the directory, variables, functions and
+  earlier background jobs are kept, also with `keep_background_on_close`.
+  While such a command is pending, `BashSession.snapshot_cwd_env()` returns
+  `None` at once.
+- A background job that writes output without pause no longer stalls every
+  later `BashSession` command: the read of a command's remaining output stops
+  after 0.5 s per stream.
+- A `BashSession` call cancelled while it reads a finished command's last
+  output still records the background jobs that command started, so a later
+  command's timeout no longer kills them.
+- `BashSession`'s `[BASH_DEATH]` log and its shell-death telemetry give the
+  last command's length instead of its text, which may carry credentials.
 - nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
   `render_output`'s line (`[... N bytes omitted; full output not kept] Read
   the file for the rest.`) instead of `[... truncated ...]`; the line is not
@@ -93,7 +270,7 @@ to follow semantic versioning.
   `{expr!r}` gives `repr()`, and a format spec (`{self.price:.1f}` gives `1.5`) is
   applied as before. Every placeholder's text is then cut to
   `TruncationConfig.placeholder_chars` (50,000; `None`: whole). See
-  `nooa.runtime.placeholders`.
+  `nooa.placeholders`.
 - `nooa.agentdoc.TruncatingStringIO` and `FileBackedTruncatingStringIO` (and
   their `nooa.runtime` re-exports) are removed: use `nooa.snapshot.TextStream`
   and `render_output`. `LineSplitter` and `bounded_lines` move from
@@ -176,14 +353,16 @@ to follow semantic versioning.
   (exactly every 5 when nothing is archived) instead of being regenerated on
   every request. `RenderConfig(live_context=...)` takes one of
   three policy classes: `AppendedLiveContext(every_n_turns=5)` (`kind: append`,
-  default: right before a due request the runtime records the live context as
+  default: right before a due request the default context view records the live context as
   a `LiveContextSnapshot` event, a prefaced `<context>` envelope that stays in
   the history, so requests are append-only and prefix-stable; a snapshot is due
   when no snapshot is visible or five or more responses follow the last one,
   and is skipped only when no live block changed), `DynamicLiveContext()` (`kind: dynamic`, the
   previous trailing message on every request) or `NoLiveContext()` (`kind:
-  off`, static prefix and history only). `RenderConfig` is the only place the
-  policy lives: a policy object, its dict form or a bare kind name, and
+  off`, static prefix and history only). The default context views apply the
+  policy: `CodeActView(live_context=...)` sets it for one view, otherwise the
+  agent's `RenderConfig(live_context=...)` applies, as a policy object, its
+  dict form or a bare kind name, and
   `Agent(render_config=...)` also accepts the mapping form
   (`{"live_context": "off"}`); Atom reads the `render_config` key under `atom` in
   `settings.yaml` (overridden by `SessionOptions.render_config`, which
@@ -192,10 +371,8 @@ to follow semantic versioning.
   Gym sets
   `init_kwargs.render_config.live_context.kind=off`. In `off` and
   `append` the cache boundary follows the last event. The `dynamic_context` stamp on
-  responses is unchanged (observability only). `RenderConfig(live_context=...)`
-  configures its formatter and refuses an explicit `block_formatter` alongside;
-  `render_config.live_context` reads the formatter's policy back. Without static blocks, fixed text
-  stays in the system message while expression-backed blocks follow the policy.
+  responses is unchanged (observability only). The live blocks are the blocks
+  the view places outside the cached prefix.
 - Dependency security update. Pydantic is now locked at 2.14.3 with
   pydantic-core 2.50.4, and the `pydantic` requirement starts at 2.14.2, the
   first release that fixes CVE-2026-133276, CVE-2026-133421 and
@@ -274,6 +451,17 @@ to follow semantic versioning.
   contents. The viewer frontend uses React 19.3.1. The `exclude-newer` cutoff
   moves to 2026-11-11 for the root project and the cybergym example, which is
   also locked at LiteLLM 1.100.5.
+- `doc()` now documents compiled callables and classes (C extensions and
+  Boost.Python, for example OpenUSD's `pxr`). Before, `doc(UsdGeom.Subset.CreateGeomSubset)`
+  printed only `class function:` and `doc(UsdGeom.Subset)` showed no methods.
+  A builtin function, method descriptor or `Boost.Python.function` now renders
+  as `def name(signature):`, or `def name(...):` when `inspect.signature`
+  fails. If it has no docstring either, a two-line comment says so and points
+  to `doc()` of its class or module, `dir()`, and the signature a wrong-type
+  call reports. The function is never called. A class lists the compiled
+  methods it and its bases define, except bases from `builtins` (so a Python
+  subclass of `dict` still lists only its own methods). The usual visibility
+  rules (private names, `@hidden`) apply.
 - `SandboxConfig.env_allowlist` keeps only the listed environment variables in
   the sandbox worker. The worker is a fork, so it inherited every variable of the
   parent, model API keys included, and a cell could print them. Removing them
@@ -288,6 +476,24 @@ to follow semantic versioning.
   `filesystem=True` (the default) Landlock denies the worker that read, but with
   `filesystem=False` a cell can still read the parent's variables there.
   The default (`None`) keeps the current behaviour, inheriting everything.
+- Security: restoring a stored snapshot can no longer run arbitrary code.
+  Before, an envelope such as `{"__type__": "dataclass", "__class__":
+  "subprocess.Popen", ...}` called the named class (or function) if the
+  snapshot's own `type_allowlist` listed it, so a session store shipped in a
+  cloned repository (`<workspace>/.nooa/sessions`) ran a command when the
+  session was loaded. Now each envelope builds only its own kind (`pydantic`:
+  a `BaseModel` subclass, `dataclass`: a dataclass, `dict_class`: an
+  `@snapshotable` class), and an `@snapshotable` envelope cannot set dunder
+  attributes. Restoring never imports a module: a class is looked up only in
+  modules already in `sys.modules`, because any import (even a submodule of a
+  loaded package, through a namespace package such as `opentelemetry` or a
+  `pkgutil.extend_path` package) could run a file from the current directory.
+  The stored allowlist can only narrow this. A
+  refused attribute or static context block is skipped with a warning, as for
+  any attribute that fails to restore. Compatibility: an attribute or context
+  block whose class lives in a package the process has not imported at restore
+  time (for example a model from a library a cell imported in the earlier
+  process) is now dropped; import the package before restoring to keep it.
 - An inline image in a format models do not accept (anything but PNG, JPEG,
   GIF or WebP, for example SVG from `show(Image.from_file("chart.svg"))`) is now
   replaced by a note before each request, instead of being sent. Every MIME

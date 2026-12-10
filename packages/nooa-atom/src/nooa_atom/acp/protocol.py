@@ -21,6 +21,7 @@ from acp.schema import (
     ClientCapabilities,
     Implementation,
     McpCapabilities,
+    PromptCapabilities,
     SessionCapabilities,
     SessionCloseCapabilities,
     SessionListCapabilities,
@@ -143,6 +144,9 @@ def initialize_response(
             # so. `acp` stays off: it is unstable in the spec and not
             # implemented here.
             mcp_capabilities=McpCapabilities(http=True, sse=True),
+            # An image block of a prompt becomes a picture sent with the message. Whether the
+            # model can look at it is the model's setting; one that cannot gets a note instead.
+            prompt_capabilities=PromptCapabilities(image=True),
             session_capabilities=SessionCapabilities(
                 list=SessionListCapabilities(),
                 close=SessionCloseCapabilities(),

@@ -183,6 +183,16 @@ def _resolve_agent_spec(_ctx: click.Context, _param: click.Parameter, value: str
         "authentication."
     ),
 )
+@click.option(
+    "--keep-prompt-open-on-waiting",
+    is_flag=True,
+    default=False,
+    envvar="NOOA_ATOM_KEEP_PROMPT_OPEN_ON_WAITING",
+    help=(
+        "Keep a session/prompt open when its turn ends Waiting, until a later turn ends "
+        "(or NOOA_ATOM_KEEP_PROMPT_OPEN_ON_WAITING=1). By default it ends with end_turn."
+    ),
+)
 @click.option("--worker-fd", type=int, default=None, hidden=True)
 @click.option("--id-base", type=int, default=None, hidden=True)
 @click.pass_context
@@ -200,6 +210,7 @@ def command(
     no_auth: bool,
     connect: bool,
     sign_in: str | None,
+    keep_prompt_open_on_waiting: bool,
     worker_fd: int | None,
     id_base: int | None,
 ) -> None:
@@ -290,6 +301,7 @@ def command(
         sessions_dir=sessions_dir,
         tee=tee,
         single_process=single_process,
+        end_turn_on_waiting=not keep_prompt_open_on_waiting,
         worker_fd=worker_fd,
         id_base=id_base,
         http=HttpOptions(
@@ -325,6 +337,7 @@ def run(
     worker_fd: int | None = None,
     id_base: int | None = None,
     http: HttpOptions | None = None,
+    end_turn_on_waiting: bool = True,
 ) -> None:
     """Serve ACP until the client leaves, in the role the options select.
 
@@ -348,6 +361,7 @@ def run(
             agent_spec=agent_spec,
             sessions_dir=sessions_dir,
             agent_factory=agent_factory,
+            end_turn_on_waiting=end_turn_on_waiting,
         )
     elif single_process:
         asyncio.run(
@@ -358,6 +372,7 @@ def run(
                 sessions_dir=sessions_dir,
                 tee=tee,
                 agent_factory=agent_factory,
+                end_turn_on_waiting=end_turn_on_waiting,
                 acp_stdin=acp_stdin,
                 acp_stdout=acp_stdout,
             )
@@ -471,6 +486,7 @@ def _run_worker(
     agent_spec: str | None,
     sessions_dir: Path | None,
     agent_factory: Any,
+    end_turn_on_waiting: bool = True,
 ) -> None:
     # --tee and NOOA_ACP_MCP_TRACE are ignored here: the router records the
     # client's side. The server logs each workspace's model configuration
@@ -490,7 +506,11 @@ def _run_worker(
 
     def make_agent() -> AtomACPAgent:
         return AtomACPAgent(
-            new_registry, sessions_dir=sessions_dir, agent_spec=agent_spec, model=model
+            new_registry,
+            sessions_dir=sessions_dir,
+            agent_spec=agent_spec,
+            model=model,
+            end_turn_on_waiting=end_turn_on_waiting,
         )
 
     run_worker(
@@ -523,6 +543,7 @@ async def _serve(
     tee: Path | None,
     agent_factory: Any,
     acp_stdin: int,
+    end_turn_on_waiting: bool = True,
     acp_stdout: int,
 ) -> None:
     from nooa_atom.acp._mcp_trace import MCPHandoffTrace
@@ -552,6 +573,7 @@ async def _serve(
                 sessions_dir=sessions_dir,
                 agent_spec=agent_spec,
                 model=model,
+                end_turn_on_waiting=end_turn_on_waiting,
                 observers=observers,
                 input_fd=acp_stdin,
                 output_fd=acp_stdout,

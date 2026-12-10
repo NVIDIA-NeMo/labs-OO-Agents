@@ -43,14 +43,15 @@ from pydantic import BaseModel, create_model
 from pydantic import ValidationError as PydanticValidationError
 
 from nooa.agentdoc._structured import format_type as _format_type
-from nooa.context_blocks import DynamicContext, EventBase, ResultStatus, ToolCallEvent, ToolResult
+from nooa.context_blocks import EventBase, ResultStatus, ToolCallEvent, ToolResult
 from nooa.context_blocks.events import CODEACT_INLINE_RETURN
-from nooa.context_blocks.exceptions import BlockSyntaxError
+from nooa.context_blocks.exceptions import ContextAssemblyError
 from nooa.decorators import strategy
 from nooa.errors import (
     GenerationError,
     IterationLimitExceeded,
     LoopDetectedError,
+    ProviderRefusalError,
     RetryLimitExceeded,
 )
 from nooa.events import (
@@ -137,6 +138,13 @@ OUTPUT_TOKENS_EXHAUSTED_MESSAGE = (
 )
 """The ``GenerationError`` message when a response stops at its output-token limit."""
 
+PROVIDER_REFUSAL_MESSAGE = (
+    "The model provider refused this request (finish reason {reason!r}). "
+    "Sending the same conversation again will be refused again: change the history "
+    "(for example, undo the last collapse or remove the newest events) before continuing."
+)
+"""The ``ProviderRefusalError`` message when the provider refuses or filters the context."""
+
 MAX_LENGTH_RECOVERIES = 2
 """Cut-off replies per call that get a recovery nudge before the call fails."""
 
@@ -174,6 +182,29 @@ def _raise_if_admission_queue_full(error: Exception | None) -> None:
         error = error.original_error
     if isinstance(error, AdmissionQueueFullError):
         raise error
+
+
+TOOL_FAILURE_TEXT_LIMIT = 2000
+"""Characters of a failed tool call's error text kept in the model's history."""
+
+
+def exception_chain(exc: BaseException, *, limit: int | None = None) -> str:
+    """``exc`` and its causes as ``"Type: message <- Cause: message"``, cut to ``limit`` characters.
+
+    Follows ``__cause__``, else ``__context__``, once per exception, so a
+    wrapper (a postcondition failure, a retry error) shows what went wrong.
+    """
+    parts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        parts.append(f"{type(current).__name__}: {current}")
+        current = current.__cause__ or current.__context__
+    text = " <- ".join(parts)
+    if limit is not None and len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text
 
 
 @dataclass(frozen=True)
@@ -418,6 +449,7 @@ def _response_debug_details(response: LLMResponse) -> str:
     """Summarize an incomplete provider response for internal diagnostics."""
     parts = [
         f"finish_reason={response.finish_reason!r}",
+        f"provider_finish_reason={response.provider_finish_reason!r}",
         f"content={response.content!r}",
         f"tool_calls={response.tool_calls!r}",
     ]
@@ -723,30 +755,11 @@ class CodeActStrategy(CompositeStrategy):
         """Get the active runtime config, including method-level overrides."""
         return runtime.truncation_config
 
-    def get_block_overrides(self) -> dict[str, "str | DynamicContext | None"]:
-        overrides: dict[str, str | DynamicContext | None] = {
-            "strategy_prompt": DynamicContext("strategy.strategy_instructions(runtime)"),
-            "execution_context": DynamicContext("strategy.execution_context(runtime)"),
-        }
-        # Tell the agent about the active sandbox guardrails (only when enabled).
-        if self.config.execution_backend == "sandbox" and self.config.sandbox.context_block:
-            overrides["sandbox"] = DynamicContext("strategy.sandbox_context(runtime)")
-        return overrides
+    @property
+    def default_context_view(self):
+        from nooa.default_context_view import CodeActView
 
-    def get_static_block_keys(self) -> set[str]:
-        """Block keys from get_block_overrides() that should be in the static partition."""
-        # The sandbox constraints are fixed for the session -> static (cacheable) prefix.
-        return {"execution_context", "strategy_prompt", "sandbox"}
-
-    def get_block_order(self) -> list[str] | None:
-        """Place doc(self) after execution_context so the LLM sees instructions first."""
-        return [
-            "system_prompt",
-            "strategy_prompt",
-            "sandbox",
-            "execution_context",
-            "self",
-        ]
+        return CodeActView()
 
     async def sandbox_context(self, runtime: RuntimeServices) -> str:
         """Render the active sandbox constraints as an agent-facing context block."""
@@ -1292,13 +1305,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                     # The call ends here, so keep what its cells changed.
                     write_back_session_locals(call)
                     raise
-                except BlockSyntaxError as e:
-                    # Raised while building the prompt, before any LLM request,
-                    # so it neither counts as nor clears an API error.
-                    self._handle_block_syntax_error(e, session, runtime)
-                    # The model answers the correction, not the cut-off text.
-                    session.length_text_continued = False
-                    continue
+                except ContextAssemblyError:
+                    # Assembly is deterministic local code; retrying repeats the failure.
+                    turn_state.is_final = True
+                    raise
 
                 except Exception as e:
                     # LLM API errors (rate limits, connection errors, timeouts, etc.)
@@ -1310,14 +1320,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                     # for the rest of a long turn.
                     session.record_api_error()
                     error_name = type(e).__name__
-                    cause_parts = []
-                    exc: BaseException | None = e
-                    seen_ids: set[int] = set()
-                    while exc is not None and id(exc) not in seen_ids:
-                        seen_ids.add(id(exc))
-                        cause_parts.append(f"{type(exc).__name__}: {exc}")
-                        exc = exc.__cause__ or exc.__context__
-                    cause_chain = " <- ".join(cause_parts)
+                    cause_chain = exception_chain(e)
                     error_msg = (
                         f"LLM API error (attempt {session.consecutive_api_errors}/{session.max_retries}): "
                         f"{cause_chain}"
@@ -1389,6 +1392,11 @@ Standard Python builtins and agent instance (`self`) are available."""
                         DebugTrace(content=f"Failed response: {_response_debug_details(response)}")
                     )
                     turn_state.is_final = True
+                    if response.refused:
+                        raise ProviderRefusalError(
+                            PROVIDER_REFUSAL_MESSAGE.format(reason=response.provider_finish_reason),
+                            provider_finish_reason=response.provider_finish_reason,
+                        )
                     raise GenerationError("The model returned an incomplete response.")
 
                 # A plain-text reply that finishes cut-off text is marked, so the
@@ -1744,8 +1752,8 @@ Standard Python builtins and agent instance (`self`) are available."""
         if num_tool_calls > 1:
             logger.debug(f"[CODEACT] Processing {num_tool_calls} tool calls sequentially")
 
-        llm_response = runtime.event_manager.get(event_id) if not preserve_llm_response else None
-        llm_response_id = getattr(llm_response, "id", None)
+        llm_response = runtime.event_manager.get(event_id)
+        llm_response_id = llm_response.id if llm_response and not preserve_llm_response else None
 
         # Process each tool call in order, stopping at the first error.
         # If one cell fails, subsequent cells likely depend on its output
@@ -1756,6 +1764,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                 result = await self._process_guarded_tool_call(
                     tool_call, runtime, builtins, session, call, return_type, llm_response_id
                 )
+            except TERMINAL_LLM_ERRORS:
+                raise
             except GenerationError:
                 # An exhausted return_result ends the generation from inside
                 # this call (which records its own error result); the calls
@@ -1764,6 +1774,18 @@ Standard Python builtins and agent instance (`self`) are available."""
                     _ToolCallsResult(), tool_calls, index, runtime, llm_response_id
                 )
                 raise
+            except Exception:
+                # Infrastructure errors must still propagate, but leave a
+                # complete account of this response before doing so.
+                try:
+                    # A reset discards the response and its pending calls together.
+                    if llm_response is not None and runtime.event_manager.get(llm_response.id):
+                        self._skip_remaining_tool_calls(
+                            _ToolCallsResult(), tool_calls, index, runtime, llm_response_id
+                        )
+                except Exception:
+                    logger.exception("Failed to record tool-call failure")
+                raise
             if result is not None:  # failed or finished: the calls after it do not run
                 return self._skip_remaining_tool_calls(
                     result, tool_calls, index, runtime, llm_response_id
@@ -1771,6 +1793,27 @@ Standard Python builtins and agent instance (`self`) are available."""
 
         # All tool calls processed without completion or error-break
         return _ToolCallsResult()
+
+    @staticmethod
+    def _record_tool_call_failure(runtime: RuntimeServices, event_id: str, exc: Exception) -> None:
+        """Record an escaping error without rewriting a visible cell receipt."""
+        manager = runtime.event_manager
+        event = manager.get(event_id)
+        if event is None:
+            return  # History was cleared while the call was running.
+        assert isinstance(event, ToolCallEvent)
+        content = f"Tool call failed: {exception_chain(exc, limit=TOOL_FAILURE_TEXT_LIMIT)}"
+        receipt = event.result
+        manager.update(
+            event_id,
+            result=ToolResult(
+                tool_call_id=event.tool_call_id,
+                content=receipt.content if receipt is not None else content,
+                result_status=ResultStatus.ERROR,
+            ),
+        )
+        if receipt is not None:
+            manager.add(Error(content=content))
 
     async def _process_guarded_tool_call(
         self,
@@ -2046,16 +2089,41 @@ Standard Python builtins and agent instance (`self`) are available."""
             return _ToolCallsResult()
 
         # Add ToolCallEvent to record the tool call (result will be nested later)
-        tool_call_event_id = runtime.event_manager.add(
-            ToolCallEvent(
-                tool_call_id=tool_call.id,
-                name=tool_call.name,
-                arguments=args,
-                llm_response_id=llm_response_id,
-                result=None,  # Will be updated after execution
-            )
+        event = ToolCallEvent(
+            tool_call_id=tool_call.id,
+            name=tool_call.name,
+            arguments=args,
+            llm_response_id=llm_response_id,
+            result=None,
         )
+        tool_call_event_id = runtime.event_manager.add(event)
 
+        try:
+            return await self._execute_recorded_tool_call(
+                tool_call, args, runtime, builtins, session, call, return_type, tool_call_event_id
+            )
+        except TERMINAL_LLM_ERRORS:
+            raise
+        except GenerationError:
+            raise  # The exhausted call already recorded its result.
+        except Exception as exc:
+            try:
+                self._record_tool_call_failure(runtime, event.id, exc)
+            except Exception:
+                logger.exception("Failed to record tool-call failure")
+            raise
+
+    async def _execute_recorded_tool_call(
+        self,
+        tool_call: Any,
+        args: dict[str, Any],
+        runtime: RuntimeServices,
+        builtins: dict[str, Any],
+        session: CodeActSession,
+        call: "CurrentCall",
+        return_type: Any,
+        tool_call_event_id: str,
+    ) -> _ToolCallsResult | None:
         # A provider return_result call without such a tool: the builtin's arguments.
         alias = (
             self._return_result_alias(args, return_type)
@@ -2202,48 +2270,6 @@ Standard Python builtins and agent instance (`self`) are available."""
                 return _ToolCallsResult()
 
         return None
-
-    @staticmethod
-    def _handle_block_syntax_error(
-        e: BlockSyntaxError,
-        session: "CodeActSession",
-        runtime: RuntimeServices,
-    ) -> None:
-        """Handle a BlockSyntaxError raised during generate().
-
-        The LLM created a context block with invalid Python syntax.
-        This is recoverable — remove the bad block, add error feedback
-        so the LLM can fix it, and record an iteration (not an error
-        retry, since retrying with the bad block would just fail again).
-        """
-        get_harness_metrics().block_syntax_error(f"block '{e.key}': {e.original_error}")
-        logger.warning(f"[CODEACT] Block syntax error in block '{e.key}': {e.original_error}")
-
-        # Remove the bad block so subsequent attempts can proceed
-        try:
-            _ctx = getattr(runtime, "context", None)
-            if _ctx is not None:
-                _ctx.remove(e.key)
-                logger.debug(f"[CODEACT] Removed bad block '{e.key}' from context")
-        except Exception as remove_err:
-            logger.debug(f"[CODEACT] Could not remove block '{e.key}': {remove_err}")
-
-        # Add helpful error feedback for the LLM
-        _field = getattr(e, "field", "expr")
-        error_msg = (
-            f"Error: Block '{e.key}' has invalid Python syntax.\n"
-            f"The {_field} parameter must be a valid Python expression.\n"
-            f"  Invalid {_field}: {e.expr[:100]}{'...' if len(e.expr) > 100 else ''}\n"
-            f"  Error: {e.original_error}\n\n"
-            f"To fix this, use context.set() with value= for static content:\n"
-            f'  context.set("{e.key}", value="your content here")\n'
-            f"Or use a valid Python expression:\n"
-            f'  context.set("{e.key}", expr="self.my_variable")'
-        )
-        runtime.event_manager.add(Error(content=error_msg))
-
-        # Record as an iteration (not error) since this is fixable feedback
-        session.record_iteration()
 
     async def _handle_execute_python(
         self,

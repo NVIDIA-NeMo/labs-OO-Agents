@@ -3,8 +3,8 @@
 """Docstring placeholders are bounded and go through nooa.snapshot, in both places that expand them.
 
 ``ActorRuntime.expand_variables`` (method docstrings, Task prompts) and
-``Agent._resolve_system_prompt`` (the class docstring) share
-``nooa.runtime.placeholders.render_placeholder``.
+``resolve_agent_system_prompt`` (the class docstring) share
+``nooa.placeholders.render_placeholder``.
 """
 
 from typing import Any
@@ -13,7 +13,8 @@ import pytest
 
 from nooa import Agent
 from nooa.config.truncation_config import DEFAULT_TRUNCATION_CONFIG
-from nooa.runtime.placeholders import render_placeholder as _render_placeholder
+from nooa.default_context_view import resolve_agent_system_prompt
+from nooa.placeholders import render_placeholder as _render_placeholder
 from nooa.unifiedllm import FakeLLMClient
 
 LIMIT = DEFAULT_TRUNCATION_CONFIG.placeholder_chars
@@ -170,7 +171,7 @@ def test_a_converted_spec_placeholder_reads_the_same_in_the_system_prompt():
 
     agent = Spec(llm=FakeLLMClient([]))
     agent.value = "A" * 30_000 + "B" * 30_000
-    assert agent._resolve_system_prompt() == "A" * 30_000
+    assert resolve_agent_system_prompt(agent) == "A" * 30_000
 
 
 @pytest.mark.asyncio
@@ -181,7 +182,7 @@ async def test_expand_variables_keeps_small_values_byte_identical():
 
 
 def test_system_prompt_bounds_every_placeholder():
-    prompt = _holder()._resolve_system_prompt()
+    prompt = resolve_agent_system_prompt(_holder())
     assert len(prompt) < 4 * BOUND
     huge, rest = prompt.split(" Items ", 1)
     assert len(huge) < BOUND and huge.startswith("Huge aaa")
@@ -200,7 +201,7 @@ def test_system_prompt_small_values_are_unchanged():
     agent.tools = [1, 2, 3]
     agent.ratio = 0.5
     agent.name = "n"
-    assert agent._resolve_system_prompt() == "You are Small with 3 tools, 50.0% 'n'."
+    assert resolve_agent_system_prompt(agent) == "You are Small with 3 tools, 50.0% 'n'."
 
 
 class _Configured(Agent):
@@ -223,7 +224,7 @@ async def test_placeholders_honour_tighter_prefill_limits():
     agent = _configured(max_string=4, max_length=1, max_depth=1)
     agent.value = ["abcdefghij", "second"]
     expected = "list(len=2, [:1]=[str(len=10, [:2]='ab', [-2:]='ij')])"
-    assert agent._resolve_system_prompt() == f"Value {expected}."
+    assert resolve_agent_system_prompt(agent) == f"Value {expected}."
     assert await agent.runtime.expand_variables("{self.value}") == expected
 
 
@@ -231,7 +232,7 @@ async def test_placeholders_honour_looser_prefill_limits():
     agent = _configured(max_string=10_000, max_length=500, max_depth=6)
     agent.value = list(range(300))  # the default prefill keeps 25 items
     whole = str(list(range(300)))
-    assert agent._resolve_system_prompt() == f"Value {whole}."
+    assert resolve_agent_system_prompt(agent) == f"Value {whole}."
     assert await agent.runtime.expand_variables("{self.value}") == whole
 
 
@@ -253,14 +254,14 @@ def _with_placeholder_chars(limit) -> Any:
 
 
 def test_placeholder_chars_bounds_the_system_prompt():
-    prompt = _with_placeholder_chars(1_000)._resolve_system_prompt()
+    prompt = resolve_agent_system_prompt(_with_placeholder_chars(1_000))
     assert len(prompt) < 1_200
     assert prompt.startswith("Value AAA") and prompt.endswith("BBB.")
 
 
 def test_placeholder_chars_none_keeps_the_system_prompt_whole():
     agent = _with_placeholder_chars(None)
-    assert agent._resolve_system_prompt() == f"Value {agent.value}."
+    assert resolve_agent_system_prompt(agent) == f"Value {agent.value}."
 
 
 async def test_placeholder_chars_bounds_task_prompts():

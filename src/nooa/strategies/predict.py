@@ -26,9 +26,9 @@ from pydantic import ValidationError as PydanticValidationError
 from nooa.agentdoc import pformat
 from nooa.agentdoc.visibility import is_hidden_field
 from nooa.config import TruncationConfig, effective
-from nooa.context_blocks import DynamicContext, ResultStatus, ToolCallEvent, ToolResult
+from nooa.context_blocks import ResultStatus, ToolCallEvent, ToolResult
 from nooa.decorators import strategy
-from nooa.errors import GenerationError
+from nooa.errors import GenerationError, ProviderRefusalError
 from nooa.events import AfterTurn, BeforeTurn, Error, Task
 from nooa.runtime.harness_metrics import get_harness_metrics
 from nooa.snapshot import cut, render_output
@@ -88,13 +88,11 @@ class PredictStrategy(GenerationStrategy):
         """Strategy name."""
         return "PREDICT"
 
-    def get_block_overrides(self) -> dict[str, str | DynamicContext | None]:
-        return {
-            "strategy_prompt": DynamicContext("strategy.strategy_instructions(runtime)"),
-            # One structured response, no REPL: the events guidance tells the
-            # model to run print(doc(self.events)), which it cannot do here.
-            "events_api": None,
-        }
+    @property
+    def default_context_view(self):
+        from nooa.default_context_view import PredictView
+
+        return PredictView()
 
     @strategy(TemplateStrategy())
     async def strategy_instructions(self, runtime: RuntimeServices) -> str:
@@ -283,6 +281,14 @@ class PredictStrategy(GenerationStrategy):
             try:
                 # Step 1: Call LLM (this doesn't parse, so it won't throw parse errors)
                 llm_response, _event_id = await self._call_llm_raw(runtime, response_model)
+                if getattr(llm_response, "refused", False) is True:
+                    # Retrying the same prompt is refused again, so fail now
+                    # instead of feeding the refusal back as a parse error.
+                    reason = llm_response.provider_finish_reason
+                    raise ProviderRefusalError(
+                        f"The model provider refused this request (finish reason {reason!r}).",
+                        provider_finish_reason=reason,
+                    )
 
                 # Step 2: Extract raw content BEFORE any parsing (for error reporting)
                 raw_response_content = self._extract_raw_from_llm_response(llm_response)

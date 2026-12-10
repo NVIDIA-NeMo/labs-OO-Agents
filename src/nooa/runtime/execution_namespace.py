@@ -39,6 +39,7 @@ from typing import Any
 from uuid import uuid4
 
 from nooa.runtime import cells
+from nooa.snapshot import cut
 
 _INTERNAL = "_nooa_ns_"
 _SOURCE = _INTERNAL + "source"
@@ -529,6 +530,36 @@ def write_back_session_locals(call: Any) -> None:
     call.namespace_before = {}
 
 
+def helper_summary(value: Any, *, max_chars: int = 100) -> str:
+    """The first docstring line of a ``def`` or ``class`` bound in a cell, else ``""``.
+
+    Reads only the value's real type and, through the built-in descriptors,
+    the function's ``__doc__`` or the class's own ``__dict__``: no
+    ``__class__``, metaclass property or ``__getattr__`` of the value runs.
+    Unreadable metadata gives ``""``. The line is cut with ``nooa.snapshot.cut``.
+    """
+    kind = type(value)
+    try:
+        if kind is types.FunctionType:
+            doc = _FUNCTION_DOC.__get__(value, kind)
+        elif issubclass(kind, type):
+            doc = _CLASS_DICT.__get__(value, kind).get("__doc__")
+        else:
+            return ""
+    except Exception:
+        return ""
+    if not isinstance(doc, str):
+        return ""
+    line = next((part.strip() for part in doc.strip().splitlines() if part.strip()), "")
+    text = cut(line, head=max(max_chars - 1, 0), tail=0)
+    return text.head if text.complete else f"{text.head}…"
+
+
+# The built-in descriptors themselves, so a subclass or metaclass cannot replace them.
+_FUNCTION_DOC = types.FunctionType.__dict__["__doc__"]
+_CLASS_DICT = type.__dict__["__dict__"]
+
+
 class ExecutionNamespace:
     """Experimental per-owner namespace. Values are never snapshot state.
 
@@ -766,7 +797,11 @@ class ExecutionNamespace:
         return changed
 
     def inventory(self) -> dict[str, Any]:
-        """Bounded names/types only, newest binding first; no repr, deep walks or callbacks."""
+        """Bounded names/types, newest binding first; no repr, deep walks or callbacks.
+
+        A ``def`` or ``class`` with a docstring shows as ``"function: <first
+        docstring line>"`` so the model can find its own helpers again.
+        """
         bound_in = self._bound_in
         names = sorted(
             (name for name in self.user_names if name in self.globals),
@@ -776,7 +811,11 @@ class ExecutionNamespace:
         budget = 1800  # leaves room for dict punctuation and omitted count (<2 KB)
         for index, name in enumerate(names[:20]):
             label = name if len(name) <= 80 else name[:70] + f"…#{index}"
-            kind = type.__getattribute__(type(self.globals[name]), "__name__")[:80]
+            value = self.globals[name]
+            kind = type.__getattribute__(type(value), "__name__")[:80]
+            summary = helper_summary(value)
+            if summary:
+                kind = f"{kind}: {summary}"
             cost = len(label) + len(kind) + 8
             if cost > budget:
                 break

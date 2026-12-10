@@ -154,8 +154,8 @@ the volatile suffix.
 ### How the live context reaches the model
 
 The volatile suffix is the *live context*. By default it is **recorded into
-the history at least every 5 turns**: right before a request that is due, the
-runtime records a `LiveContextSnapshot` event (a one-line note saying it is
+the history at least every 5 turns**: when it builds a request that is due, the
+default context view records a `LiveContextSnapshot` event (a one-line note saying it is
 periodic and may be stale, then the `<context>` envelope) and the request
 carries it like any other event. Being history, it stays in every later request
 unchanged, so requests are append-only, provider prompt caching covers the whole
@@ -163,9 +163,11 @@ history, and training can consume the transcript as is. Before this default the
 live context was regenerated as a trailing `<context>` message on every
 request; that behaviour is still available.
 
-`RenderConfig(live_context=...)` builds the renderer with one of three policy
-classes, each carrying only the parameters it reads (`kind` tells them apart in
-settings files and JSON); read it back as `render_config.live_context`:
+The default context views (`CodeActView`, `PredictView`, ...) apply one of three
+policy classes, each carrying only the parameters it reads (`kind` tells them
+apart in settings files and JSON). A view's own option,
+`CodeActView(live_context=...)`, wins; otherwise the agent's
+`RenderConfig(live_context=...)` applies:
 
 | policy | what the model sees | when to use it |
 |---|---|---|
@@ -194,8 +196,7 @@ from nooa.context_blocks import DynamicLiveContext, RenderConfig
 agent = MyAgent(render_config=RenderConfig(live_context=DynamicLiveContext()))
 ```
 
-`RenderConfig` is the only place the policy lives. A policy is written as an
-object, its dict form (`{"kind": "append", "every_n_turns": 3}`) or a bare kind
+A policy is written as an object, its dict form (`{"kind": "append", "every_n_turns": 3}`) or a bare kind
 name (`"dynamic"`, `"off"`; YAML's bare `off` too), and a `RenderConfig` itself
 may be given as a mapping wherever an agent takes one:
 
