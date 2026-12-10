@@ -3250,3 +3250,55 @@ async def test_a_close_waits_for_the_cleanup_of_a_cancelled_call():
     assert cleaned.is_set()
     with pytest.raises(RuntimeError, match="its outcome is unknown"):
         await calling
+
+
+@pytest.mark.asyncio
+async def test_a_shallow_copy_that_outlived_the_original_still_refreshes_the_token():
+    # The owner refreshed through the original alone: once it was collected, the copy's opening
+    # refused with 401 got the refusal instead of a refresh.
+    refused = _RefusedAfterGate()
+    refused.gate = _Gate()
+    refused.gate.set()
+    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+    shallow = copy.copy(tool)
+    rebuilt: list[_Client] = []
+
+    async def refresh():
+        rebuilt.append(_Client())
+        return rebuilt[-1]
+
+    shallow._refresh_access_token = refresh
+    del tool
+    gc.collect()
+    assert await asyncio.wait_for(shallow._call_tool("bump"), 5) == "bump:1"
+    assert len(rebuilt) == 1
+    await close_tool(shallow)
+
+
+def test_a_read_only_call_answered_by_a_close_is_not_queued_again():
+    # Its attempt ended with the session lost just before the close answered it: the retry was
+    # queued for a call already answered, and the record kept the owner's thread alive.
+    owner = tool_module._SessionOwner("server", _Client())
+    call = tool_module._Call("look", read_only=True)
+    record = tool_module._CallRecord(call)
+    owner._records[call] = record
+    call.future.set_exception(MCPCallNotSent("server", "look", "closed"))
+    lost = SessionExpired("the MCP server no longer knows the session")
+    owner._finished(record, tool_module._Outcome(error=lost, broken=True, expired=True))
+    assert not owner._pending and not owner._records and not owner._busy()
+
+
+@pytest.mark.asyncio
+async def test_closing_a_call_whose_own_session_still_opens_says_it_was_not_sent():
+    # A call on a session of its own (``reuse_session = False``) was reported "outcome unknown"
+    # when a close came while its session opened: nothing had been sent.
+    client = _Client()
+    client.reuse_session = False
+    client.gate = _Gate()
+    tool = _tool(client)
+    calling = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: client.gate._waiters)  # its session opens
+    await close_tool(tool)
+    with pytest.raises(MCPCallNotSent, match="was not sent"):
+        await calling
+    assert client.opened == 0

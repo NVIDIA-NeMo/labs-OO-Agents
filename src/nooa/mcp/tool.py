@@ -1097,7 +1097,10 @@ class _SessionOwner:
         self, server: str, client: Client, refresh: Refresh | None = None, *, retired: bool = False
     ) -> None:
         self.server = server
-        self._refresh = refresh
+        # The tool and its shallow copies (``adopt``), weakly: by default a token refresh goes
+        # through any of them still alive (``_refresher``).
+        self._tools: weakref.WeakSet[MCPTool] = weakref.WeakSet()
+        self._refresh = refresh if refresh is not None else _refresher(self._tools)
         self._inbox: _Inbox[Message | _Event] = _Inbox(f"mcp-{server}", self._take, self._busy)
         self._lock = threading.RLock()  # for ``_shut`` and ``_users``, which any thread uses
         self._shut = retired  # a close was submitted: later calls are answered at once
@@ -1132,10 +1135,11 @@ class _SessionOwner:
         """The owner's thread while it runs."""
         return self._inbox.thread
 
-    def adopt(self, tool: object) -> None:
+    def adopt(self, tool: MCPTool) -> None:
         """Count ``tool`` as a user; once every user is dropped, the session is closed."""
         with self._lock:
             self._users += 1
+            self._tools.add(tool)
         weakref.finalize(tool, self._dropped)
 
     def _dropped(self) -> None:
@@ -1300,15 +1304,18 @@ class _SessionOwner:
             if record.task is None:
                 self._fail(record, MCPCallNotSent(self.server, record.call.name, waiting))
             else:
-                if _started(record.task):
-                    gone: ConnectionError = MCPCallOutcomeUnknown(
-                        self.server, record.call.name, "the session was closed during the call"
+                if not _started(record.task):
+                    gone = "the session was closed before the call"
+                    _settle(
+                        record.call.future,
+                        error=MCPCallNotSent(self.server, record.call.name, gone),
                     )
-                else:
-                    gone = MCPCallNotSent(
-                        self.server, record.call.name, "the session was closed before the call"
+                elif record.conn is not None:  # else on a session of its own: ``_attempt_alone``
+                    gone = "the session was closed during the call"
+                    _settle(
+                        record.call.future,
+                        error=MCPCallOutcomeUnknown(self.server, record.call.name, gone),
                     )
-                _settle(record.call.future, error=gone)
                 record.task.cancel()
         for conn in self._conns:
             self._stop(conn)
@@ -1336,7 +1343,9 @@ class _SessionOwner:
             if conn is not self._conn or (outcome is not None and outcome.broken):
                 self._drain(conn)  # it takes no new call, and closes after its last one
         name = record.call.name
-        if outcome is None:  # cancelled: by its caller, or by a close that answered it
+        if record.call.future.done():  # answered already: by a close, or its caller gave up
+            self._records.pop(record.call, None)
+        elif outcome is None:  # cancelled: by its caller, or by a close that answered it
             self._fail(record, MCPCallOutcomeUnknown(self.server, name, "it was cancelled"))
         elif not outcome.sent:
             assert outcome.error is not None
@@ -1528,13 +1537,16 @@ async def _attempt(conn: _Conn, session: Session, call: _Call) -> _Outcome:
 
 
 async def _attempt_alone(call: _Call, client: Client) -> _Outcome:
-    """The one attempt of ``call`` on a session of its own (``reuse_session = False``, as SSE)."""
+    """The one attempt of ``call`` on a session of its own (``reuse_session = False``, as SSE).
+
+    Cancelled (by a close), it says whether the call was sent: not while its session opened.
+    """
     opened = False
     try:
         async with client.connect_to_server() as session:
             opened = True
             result = await session.call_tool(call.name, call.args)
-    except Exception as exc:
+    except (Exception, asyncio.CancelledError) as exc:
         return _Outcome(error=exc, sent=opened)
     return _Outcome(result=result)
 
@@ -1629,7 +1641,7 @@ class MCPTool:
         """
         self._server_name = server_name
         self._refresh_ctx = refresh_ctx or {}
-        self._session_owner = _SessionOwner(server_name, client, _refresher(self))
+        self._session_owner = _SessionOwner(server_name, client)
         self._session_owner.adopt(self)
 
     @property
@@ -1644,7 +1656,7 @@ class MCPTool:
         if owner is None:
             # A subclass that did not run MCPTool.__init__.
             name = getattr(self, "_server_name", type(self).__name__)
-            self._session_owner = owner = _SessionOwner(name, client, _refresher(self))
+            self._session_owner = owner = _SessionOwner(name, client)
             owner.adopt(self)
             return
         owner.submit(_ReplaceClient(client))
@@ -1772,10 +1784,7 @@ class MCPTool:
                 setattr(clone, key, copy.deepcopy(value, memo))
         if owner is not None:
             fresh = _SessionOwner(
-                owner.server,
-                copy.deepcopy(owner.client, memo),
-                _refresher(clone),
-                retired=owner.retired,
+                owner.server, copy.deepcopy(owner.client, memo), retired=owner.retired
             )
             clone._session_owner = fresh
             fresh.adopt(clone)
@@ -1821,17 +1830,16 @@ class MCPTool:
             return None
 
 
-def _refresher(tool: MCPTool) -> Refresh:
-    """The owner's ``refresh`` for ``tool``: its ``_refresh_access_token`` when it has a refresh
-    context, through a weak reference (the owner must not keep its tool alive: a dropped tool
-    closes its session)."""
-    alive = weakref.ref(tool)
+def _refresher(tools: weakref.WeakSet[MCPTool]) -> Refresh:
+    """An owner's ``refresh``: ``_refresh_access_token`` of any of its ``tools`` still alive that
+    has a refresh context (a shallow copy that outlived the original too). Weakly: the owner must
+    not keep its tools alive, as a dropped tool closes its session."""
 
     async def refresh() -> Client | None:
-        current = alive()
-        if current is None or not current._refresh_ctx:
-            return None
-        return await current._refresh_access_token()
+        for tool in list(tools):
+            if tool._refresh_ctx:
+                return await tool._refresh_access_token()
+        return None
 
     return refresh
 
