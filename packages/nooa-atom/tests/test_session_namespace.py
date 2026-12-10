@@ -254,10 +254,11 @@ async def test_the_reflection_loads_its_model_with_a_2048_token_reply_ceiling(tm
 def reflection(**fields):
     import json
 
-    from nooa.unifiedllm import AssistantText, LLMResponse, LLMUsage
+    from nooa.llm import Text
+    from nooa.llm_types import LLMResponse, LLMUsage
 
     return LLMResponse(
-        parts=(AssistantText(text=json.dumps(fields)),),
+        parts=(Text(text=json.dumps(fields)),),
         finish_reason="stop",
         usage=LLMUsage(input_tokens=11, output_tokens=7),
     )

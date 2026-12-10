@@ -8,8 +8,9 @@ from nooa_atom.agent.base import AtomAgentBase
 
 from nooa import strategy
 from nooa.config import CodeActConfig
+from nooa.llm.testing import fake_llm
+from nooa.runtime.request_view import request_messages
 from nooa.strategies import CodeActV2
-from nooa.unifiedllm import FakeLLMClient
 
 
 class PlainInputAgent(AtomAgentBase):
@@ -32,15 +33,12 @@ async def test_notification_prefill_keeps_nested_task_middle(tmp_path, method):
         + ["item"] * 15,
         "system_messages": ["housekeeping"],
     }
-    llm = FakeLLMClient(
-        [
-            python_cell(
-                "return_result(Done(explanation='finished', result=TaskResult("
-                "solution_description='a', evidence='b', how_to_verify='c')))",
-                "done",
-            )
-        ],
-        strict_exhaustion=True,
+    llm = fake_llm(
+        python_cell(
+            "return_result(Done(explanation='finished', result=TaskResult("
+            "solution_description='a', evidence='b', how_to_verify='c')))",
+            "done",
+        ),
     )
     agent = AtomAgentBase(llm=llm, cwd=tmp_path)
     try:
@@ -50,11 +48,11 @@ async def test_notification_prefill_keeps_nested_task_middle(tmp_path, method):
 
     # These are the actual generated code and captured PythonOutput presented
     # after prefill execution, not merely the annotation or a pformat unit test.
-    rendered = "\n".join(str(m) for m in llm.calls[0].messages)
+    rendered = "\n".join(str(m) for m in request_messages(llm.requests[0].turns))
     assert "pprint(notification, max_length=100, max_string=50000, max_depth=10)" in rendered
     output = next(
         str(m["content"])
-        for m in llm.calls[0].messages
+        for m in request_messages(llm.requests[0].turns)
         if m["role"] == "user" and "PythonOutput(" in str(m.get("content", ""))
     )
     assert output.count(text) == 2
@@ -65,14 +63,14 @@ async def test_notification_prefill_keeps_nested_task_middle(tmp_path, method):
 async def test_ordinary_input_prefill_still_truncates(tmp_path):
     marker = "PLAIN_MIDDLE_MUST_BE_TRUNCATED"
     text = "a" * 1500 + marker + "z" * 1500
-    llm = FakeLLMClient([python_cell("return_result(None)", "done")], strict_exhaustion=True)
+    llm = fake_llm(python_cell("return_result(None)", "done"))
     agent = PlainInputAgent(llm=llm, cwd=tmp_path)
     try:
         await agent.inspect_plain({"items": [text]})
     finally:
         await agent.aclose()
 
-    rendered = "\n".join(str(m) for m in llm.calls[0].messages)
+    rendered = "\n".join(str(m) for m in request_messages(llm.requests[0].turns))
     assert "pprint(data, max_length=25, max_string=2000, max_depth=4)" in rendered
     assert marker not in rendered
     assert f"str(len={len(text)}, [:1000]=" in rendered

@@ -17,9 +17,9 @@ from nooa_atom.workspace.options import AtomOptions
 from nooa_atom.workspace.settings import resolve_behavior_settings
 
 from nooa.interactive import Done
+from nooa.llm.testing import fake_llm
 from nooa.runtime.harness_metrics import HarnessMetrics, harness_metrics_session
 from nooa.storage import InMemoryStorageManager
-from nooa.unifiedllm import FakeLLMClient
 
 ATOM = "nooa_atom.agent:AtomAgent"
 
@@ -137,7 +137,7 @@ def test_workspace_settings_and_session_options_carry_preload(workspace):
     options = SessionOptions(workspace=workspace, agent_spec=ATOM, preload={"js": "json"})
     # A child session inherits it.
     assert options.inherit(name="child").preload == {"js": "json"}
-    harness = AtomHarness(FakeLLMClient(), workdir=workspace, preload=["import json"])
+    harness = AtomHarness(fake_llm(), workdir=workspace, preload=["import json"])
     assert harness.options.preload == ["import json"]
 
 
@@ -145,7 +145,7 @@ async def test_root_and_child_sessions_get_the_preload_from_settings(workspace):
     config_dir = workspace / ".nooa"
     config_dir.mkdir()
     (config_dir / "settings.yaml").write_text("atom:\n  preload:\n    - import json as js\n")
-    root_options = SessionOptions(workspace=workspace, agent_spec=ATOM, llm=FakeLLMClient())
+    root_options = SessionOptions(workspace=workspace, agent_spec=ATOM, llm=fake_llm())
     child_options = root_options.inherit(name="child", kept=True)
     for options in (root_options, child_options):
         agent = create_session_agent(options, InMemoryStorageManager())
@@ -156,7 +156,7 @@ async def test_root_and_child_sessions_get_the_preload_from_settings(workspace):
             await agent.aclose()
     # The session's own preload wins over the workspace's.
     session = SessionOptions(
-        workspace=workspace, agent_spec=ATOM, llm=FakeLLMClient(), preload=["import xml"]
+        workspace=workspace, agent_spec=ATOM, llm=fake_llm(), preload=["import xml"]
     )
     agent = create_session_agent(session, InMemoryStorageManager())
     try:

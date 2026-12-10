@@ -31,10 +31,11 @@ from nooa_cli.commands import discover_commands
 from nooa.context_blocks.events import ToolCallEvent
 from nooa.errors import GenerationError
 from nooa.interactive import Done
+from nooa.llm.testing import FakeLLM, fake_llm, tool_reply
+from nooa.runtime.request_view import request_messages
 from nooa.skill import Skill, slash_command
 from nooa.slash_dispatch import SlashCommandResult
 from nooa.strategies.codeact import MAX_ITERATIONS_MESSAGE, OUTPUT_TOKENS_EXHAUSTED_MESSAGE
-from nooa.unifiedllm import FakeLLMClient
 
 
 @pytest.fixture(autouse=True)
@@ -87,14 +88,16 @@ async def close_every_adapter(monkeypatch):
             await adapter.close()
 
 
-def _completed_llm() -> FakeLLMClient:
-    return FakeLLMClient.with_tool_call(
-        "execute_python",
-        {
-            "code": (
-                "self.message('ACP response')\nreturn_result(Done(explanation='request complete'))"
-            )
-        },
+def _completed_llm() -> FakeLLM:
+    return fake_llm(
+        tool_reply(
+            "execute_python",
+            {
+                "code": (
+                    "self.message('ACP response')\nreturn_result(Done(explanation='request complete'))"
+                )
+            },
+        )
     )
 
 
@@ -728,7 +731,9 @@ async def test_adapter_includes_resource_links_in_prompt(tmp_path):
         [resource_link_block("README", "file:///workspace/README.md")],
     )
 
-    assert "Resource README: file:///workspace/README.md" in str(llm.last_messages)
+    assert "Resource README: file:///workspace/README.md" in str(
+        request_messages(llm.requests[-1].turns)
+    )
     await adapter.close()
 
 
@@ -1577,16 +1582,18 @@ async def test_bootstrap_updates_do_not_interleave_into_a_replay(tmp_path):
     await adapter.close()
 
 
-def _remembering_llm() -> FakeLLMClient:
-    return FakeLLMClient.with_tool_call(
-        "execute_python",
-        {
-            "code": (
-                "self.v.remembered = 'kept across a reload'\n"
-                "self.message('noted')\n"
-                "return_result(Done(explanation='noted'))"
-            )
-        },
+def _remembering_llm() -> FakeLLM:
+    return fake_llm(
+        tool_reply(
+            "execute_python",
+            {
+                "code": (
+                    "self.v.remembered = 'kept across a reload'\n"
+                    "self.message('noted')\n"
+                    "return_result(Done(explanation='noted'))"
+                )
+            },
+        )
     )
 
 
