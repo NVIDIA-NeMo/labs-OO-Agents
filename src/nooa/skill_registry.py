@@ -1319,6 +1319,8 @@ class SkillRegistry(Skill):
                 if inspect.isawaitable(result):
                     await result
         except Exception as exc:
+            # The failed instance may have registered channels before raising.
+            _release_channels(self._agent, new_skill)
             await self._restore_old_after_reload_failure(name, old_skill, old_detached)
             return f"Reload failed for {name}: {exc}"
         setattr(self._agent, attr, new_skill)

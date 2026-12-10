@@ -138,7 +138,12 @@ class RobotSkill(Skill):
     def attach(self, agent):
         super().attach(agent)
         self._inbox = self.register_channel("monitors", producer="camera")
-        robot.on_trigger(lambda frame: self._inbox.put(frame))   # any thread may put()
+        inbox = self._inbox
+        self._unsubscribe = robot.on_trigger(lambda frame: inbox.put(frame))   # any thread may put()
+
+    def detach(self):
+        self._unsubscribe()   # removing the channel does not stop the robot's callback
+        super().detach()
 ```
 
 - **Reading.** Items arrive in the next turn's `notification`, under the channel's name: `notification["gitlab_ci"]`. No reader attribute is needed. To let the model read during a turn as well, expose the reader on a public attribute (`self.events = self._inbox.reader`).
@@ -161,8 +166,9 @@ class RobotSkill(Skill):
     ```
   Channels without an owner (`user_messages`, Atom's jobs) render as before.
 - **A producer** is a coroutine or async generator (run in a background task; it starts when the agent's turn loop runs if there is no loop yet), or a **string** naming an outside source that calls `put()` itself. A string starts nothing; it is recorded as a `JobHandle` with no task that counts as running until `handle.close()`. Keep the `JobHandle` that `register_producer` returns to stop one producer (`await handle.cancel()`), as `unwatch` does.
+- **An outside source is the skill's to stop.** Cancelling or closing its `JobHandle`, or removing the channel, only marks it ended; the callback can still call `put()`. Unsubscribe it in `detach()`, as `RobotSkill` does, and give the callback the channel object (`inbox` above) rather than `self._inbox`, so a late call cannot reach a channel rebuilt by a later `attach()`.
 - **Waiting and status.** A running producer's channel and label are valid `Waiting(on=[...])` targets on Atom, and are listed under "Running:". A quiet channel with no running producer is not waitable.
-- **Ownership.** Registering the same name again from the same skill updates its description; another owner raises. The registry removes a skill's channels, and stops their producers, after it detaches the skill. A label already running on the channel is refused. Skill channels are always queue mode.
+- **Ownership.** Registering the same name again from the same skill updates its description; another owner raises. The registry removes a skill's channels, and stops their producers, after it detaches the skill, and also when a reloaded instance fails to attach. Removing a channel drops its unread items, so a reload loses items nobody has read yet. A label already running on the channel is refused. Skill channels are always queue mode.
 - **Resume.** Skills are rebuilt on resume, so their channels come back from `attach()`. Restarting producers (for example, from the watch list kept in `self.v`) is the skill's job; items it `put()` directly and nobody read are not kept.
 
 ### Design notes (v1)

@@ -426,6 +426,24 @@ async def test_reloading_a_skill_lets_the_new_instance_register_the_same_name():
     await agent.aclose()
 
 
+async def test_a_failed_reload_removes_the_channels_of_the_failed_instance():
+    class Broken(RobotSkill):
+        def attach(self, agent):
+            super().attach(agent)
+            self.register_channel("lidar", producer="lidar")
+            raise RuntimeError("boom")
+
+    old = RobotSkill()
+    agent = Host(("tools.robot", old))
+    attr = agent.skills._attr_map["tools.robot"]
+    result = await agent.skills._install_reloaded_instance("tools.robot", attr, Broken())
+    assert result.startswith("Reload failed")
+    assert "lidar" not in agent.queue_manager.channels()
+    assert agent.queue_manager.get_channel("monitors").owner is old
+    assert [h.label for h in agent.queue_manager.running_handles()] == ["camera"]
+    await agent.aclose()
+
+
 async def test_a_skill_moved_to_another_agent_leaves_the_first_one():
     skill = RobotSkill()
     first = Host(("tools.robot", skill))
