@@ -228,11 +228,11 @@ async def test_an_address_with_another_state_goes_to_the_model(
     other = "http://127.0.0.1:5/callback?code=CODE_SENTINEL&state=OTHER"
     submitted = []
 
-    async def submit(item, **kwargs):
-        submitted.append(item)
+    def send_message(text, **kwargs):
+        submitted.append(text)
         raise RuntimeError("stop here")
 
-    session.submit = submit
+    session.send_message = send_message
     with pytest.raises(Exception, match="stop here"):
         await adapter.prompt(session_id, [text_block(other)])
     assert fake_servers.pasted == []

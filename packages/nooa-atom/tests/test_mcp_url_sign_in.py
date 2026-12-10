@@ -8,6 +8,7 @@ import json
 import httpx
 import pytest
 import test_mcp_servers as fixtures
+from mcp.shared.auth import AuthorizationCodeResult
 from nooa_atom.skills import mcp_servers
 from nooa_atom.skills.mcp_auth import (
     DEFAULT_REDIRECT_URI,
@@ -49,7 +50,7 @@ async def test_the_callback_completes_the_sign_in_and_closes():
     )
     assert "Signed in" not in response.text
     assert "the-code" not in response.text
-    assert await waiting == ("the-code", "the-state")
+    assert await waiting == AuthorizationCodeResult(code="the-code", state="the-state")
     assert listener.closed
     with pytest.raises(httpx.ConnectError):
         await _get(f"{redirect}?code=again")
@@ -93,7 +94,7 @@ async def test_a_callback_without_the_sign_in_state_is_not_found_and_changes_not
     # The real redirect still finishes it.
     response = await _get(f"{redirect}?code=the-code&state=the-state")
     assert response.status_code == 200
-    assert await waiting == ("the-code", "the-state")
+    assert await waiting == AuthorizationCodeResult(code="the-code", state="the-state")
 
 
 async def test_other_paths_are_not_found_and_the_listener_keeps_waiting():
@@ -410,12 +411,12 @@ async def test_session_prompt_takes_a_pasted_address_without_admitting_it(monkey
 
     submitted = []
 
-    async def submit(self, item, **kwargs):
-        submitted.append(item)
+    def send_message(self, text, **kwargs):
+        submitted.append(text)
         raise RuntimeError("admitted")
 
     monkeypatch.setattr(Session, "mcp_servers", lambda self: Servers())
-    monkeypatch.setattr(Session, "submit", submit)
+    monkeypatch.setattr(Session, "send_message", send_message)
     session = Session.__new__(Session)
     outcome = await session.prompt("http://localhost/callback?code=SECRET&state=good")
     assert isinstance(outcome, Done)

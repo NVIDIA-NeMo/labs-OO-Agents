@@ -3,21 +3,35 @@
 """MCPServers: saved definitions, approval, connecting, and signing in."""
 
 import asyncio
+import concurrent.futures
+import copy
 import json
+import os
+import socket
+import subprocess
 import sys
+import textwrap
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fake_oauth_mcp import FakeOAuthServer
 from mcp.shared.auth import OAuthToken
-from nooa_atom.skills.mcp_auth import FileTokenStorage
-from nooa_atom.skills.mcp_servers import MCPServers, MCPSignInRequired
+from nooa_atom.skills.mcp_auth import (
+    AuthorizedHTTPClient,
+    FileTokenStorage,
+    PastedSignIn,
+    oauth_provider,
+)
+from nooa_atom.skills.mcp_servers import MCPServers, MCPSignInRequired, _PendingSignIn
 from nooa_atom.workspace.controls import MCPControl
 from nooa_atom.workspace.mcp_approval import MCPApprovalRequired
 from nooa_atom.workspace.options import AtomOptions
 
 from nooa.mcp import MCPManager
+from nooa.mcp.tool import tool_retired
 
 PROBE = Path(__file__).parent / "acp_adapter" / "fixtures" / "mcp_probe.py"
 _PROXY_VARIABLES = (
@@ -237,6 +251,235 @@ async def test_a_stdio_server_connects_and_its_tools_are_methods_on_the_agent(se
     assert not hasattr(servers.agent, "probe")
 
 
+async def test_a_stdio_server_is_one_process_for_all_its_calls_and_ends_at_disconnect(
+    servers, tmp_path
+):
+    journal = tmp_path / "journal.jsonl"
+    servers.register("probe", command=sys.executable, args=[str(PROBE), "--journal", str(journal)])
+    approve(servers, "probe")
+    assert await servers.connect(["probe"]) == ["probe"]
+    kept = servers.agent.probe  # a reference somebody holds on to
+    replies = [json.loads(await servers.agent.probe.probe(nonce=f"n-{n}")) for n in range(3)]
+    # Before, every call started the server again: three processes, and no state between calls.
+    assert len({reply["server_token"] for reply in replies}) == 1
+    pid = replies[0]["pid"]
+    assert await servers.disconnect(["probe"]) == ["probe"]
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        pytest.fail("the server process outlived the disconnect")
+    # A disconnected server stays disconnected, also for a reference that was kept.
+    with pytest.raises(RuntimeError, match="was disconnected"):
+        await kept.probe(nonce="late")
+
+
+async def _gone(pid: int) -> bool:
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+async def _probe_pid(view) -> int:
+    return json.loads(await view.agent.probe.probe(nonce="n"))["pid"]
+
+
+def _probe_views(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    definition = {
+        "probe": {
+            "command": sys.executable,
+            "args": [str(PROBE), "--journal", str(tmp_path / "journal.jsonl")],
+        }
+    }
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", definition)
+    child = _servers_at(tmp_path, tmp_path / ".nooa", definition)
+    approve(parent, "probe")
+    return parent, child
+
+
+async def test_a_child_view_can_connect_a_server_again_after_its_parent_disconnected_it(
+    tmp_path, monkeypatch
+):
+    parent, child = _probe_views(tmp_path, monkeypatch)
+    assert await parent.connect(["probe"]) == ["probe"]
+    assert child.share_from(parent) == []
+    shared = await _probe_pid(child)
+    assert shared == await _probe_pid(parent)  # one process for both views
+    assert await parent.disconnect(["probe"]) == ["probe"]
+    assert await _gone(shared)
+    # Nothing read the child's state in between: connecting must itself notice the retired tool.
+    assert await child.connect(["probe"]) == ["probe"]
+    own = await _probe_pid(child)
+    assert own != shared
+    assert await child.disconnect(["probe"]) == ["probe"]
+    assert await _gone(own)  # the child opened this one, so the child closes it
+
+
+async def test_a_child_view_that_gave_a_shared_server_back_owns_the_one_it_connects_next(
+    tmp_path, monkeypatch
+):
+    parent, child = _probe_views(tmp_path, monkeypatch)
+    assert await parent.connect(["probe"]) == ["probe"]
+    assert child.share_from(parent) == []
+    shared = await _probe_pid(parent)
+    assert await child.disconnect(["probe"]) == ["probe"]
+    assert await _probe_pid(parent) == shared  # the parent's server was left alone
+    assert await child.connect(["probe"]) == ["probe"]
+    own = await _probe_pid(child)
+    assert own != shared
+    kept = child.agent.probe
+    assert await child.disconnect(["probe"]) == ["probe"]
+    assert await _gone(own)  # no longer borrowed: the child's disconnect ends it
+    assert tool_retired(kept)  # for good, not only because nothing refers to it
+    assert await _probe_pid(parent) == shared
+    assert await parent.disconnect(["probe"]) == ["probe"]
+    assert await _gone(shared)
+
+
+_COUNTER_HTTP = """
+import sys
+
+from mcp.server.mcpserver import Context, MCPServer
+
+app = MCPServer("counter", log_level="WARNING")
+counts = {}
+
+
+@app.tool()
+def bump(ctx: Context) -> int:
+    # One counter for each session, so a new session starts again at one.
+    key = (ctx.headers or {}).get("mcp-session-id")
+    counts[key] = counts.get(key, 0) + 1
+    return counts[key]
+
+
+app.run(transport="streamable-http", host="127.0.0.1", port=int(sys.argv[1]))
+"""
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _start_counter(script: Path, port: int) -> subprocess.Popen:
+    process = subprocess.Popen([sys.executable, str(script), str(port)])
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            pytest.fail("the MCP HTTP test server exited during startup")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return process
+        except OSError:
+            time.sleep(0.05)
+    process.kill()
+    pytest.fail("the MCP HTTP test server did not start within 20 seconds")
+
+
+@pytest.fixture
+def counter_server(tmp_path, monkeypatch):
+    for name in _PROXY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    script = tmp_path / "counter_http.py"
+    script.write_text(textwrap.dedent(_COUNTER_HTTP))
+    state = {"port": _free_port(), "script": script}
+    state["process"] = _start_counter(script, state["port"])
+    state["url"] = f"http://127.0.0.1:{state['port']}/mcp"
+
+    def restart() -> None:
+        state["process"].kill()
+        state["process"].wait()
+        state["process"] = _start_counter(script, state["port"])
+
+    state["restart"] = restart
+    yield state
+    state["process"].kill()
+    state["process"].wait()
+
+
+def _count(reply) -> int:
+    if isinstance(reply, dict):
+        reply = reply.get("result", reply)
+    return int(reply)
+
+
+async def test_a_call_to_an_http_server_that_forgot_the_session_fails_and_the_next_one_reconnects(
+    servers, counter_server
+):
+    # A server a user configures goes through the sign-in client. An
+    # agent pauses for minutes between calls, and servers expire idle sessions meanwhile.
+    servers.register("remote", url=counter_server["url"])
+    approve(servers, "remote")
+    assert await servers.connect(["remote"]) == ["remote"]
+    remote = servers.agent.remote
+    assert type(remote._client).__name__ == "AuthorizedHTTPClient"
+    try:
+        assert [_count(await remote.bump()) for _ in range(2)] == [1, 2]  # one session
+        counter_server["restart"]()  # the server no longer knows that session
+        # The server lost the session (HTTP 404): ``bump`` is not marked read-only, so it may
+        # have run; it fails, and is not sent again. The next call opens a new session.
+        with pytest.raises(
+            RuntimeError, match="no longer knows the session.*its outcome is unknown"
+        ):
+            await remote.bump()
+        assert [_count(await remote.bump()) for _ in range(2)] == [1, 2]
+    finally:
+        await servers.aclose()
+
+
+def test_two_event_loops_share_one_session_and_closing_from_one_ends_it(servers, counter_server):
+    class _Loop:
+        def __init__(self):
+            self.loop = asyncio.new_event_loop()
+            self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+            self.thread.start()
+
+        def run(self, coroutine):
+            return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result(30)
+
+        def close(self):
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join(10)
+            self.loop.close()
+
+    async def connect():
+        servers.register("remote", url=counter_server["url"])
+        approve(servers, "remote")
+        assert await servers.connect(["remote"]) == ["remote"]
+        return servers.agent.remote
+
+    async def bump(remote):
+        return _count(await remote.bump())
+
+    first, second = _Loop(), _Loop()
+    try:
+        remote = first.run(connect())
+        client = remote._client
+        # The session belongs to the tool's owner, not to a loop: both loops' calls share it.
+        assert first.run(bump(remote)) == 1 and second.run(bump(remote)) == 2
+        [session] = client._sessions
+        assert session.loop not in (first.loop, second.loop)
+        # Before, this raised "attached to a different loop" and left the sign-in client behind;
+        # then it waited at most 5 s for the other loop's session. The owner closes it now, and
+        # the close waits until it has (``forget_tool``).
+        first.run(servers.aclose())
+        assert session.left.done() and session.task.done()
+        assert client._sessions == set() and servers._oauth_clients == {}
+    finally:
+        first.close()
+        second.close()
+
+
 def test_discovered_reads_the_config_file_again_only_after_it_changes(servers, monkeypatch):
     servers.mcp_file.write_text(json.dumps({"mcpServers": {"tool": {"command": "run-tool"}}}))
     reads = []
@@ -334,6 +577,144 @@ def test_share_from_skips_a_server_this_view_defines_differently(tmp_path, monke
         "MCP server 'probe' was not shared: it is defined differently here"
     ]
     assert "probe" not in other.connected()
+
+
+def test_share_from_keeps_a_server_this_view_connected_itself(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    parent._connected["probe"] = object()
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    own = object()
+    child._connected["probe"] = own
+    assert child.share_from(parent) == [
+        "MCP server 'probe' was not shared: it is connected here already"
+    ]
+    assert child.tool("probe") is own and "probe" not in child._borrowed
+
+
+def test_share_from_takes_the_parents_new_tool_once_the_borrowed_one_was_closed(
+    tmp_path, monkeypatch
+):
+    from nooa.mcp import MCPTool, release_tool
+
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    old = MCPTool(object(), "probe")
+    parent._connected["probe"] = old
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    assert child.share_from(parent) == [] and child.tool("probe") is old
+    release_tool(old)  # the parent disconnected it, then connected again
+    new = object()
+    parent._connected["probe"] = new
+    assert child.share_from(parent) == [] and child.tool("probe") is new
+
+
+def _recording(released):
+    """A ``_SessionOwner.submit`` that records the owner and answers at once (no thread)."""
+    from nooa.mcp import tool as mcp_tool
+
+    def submit(owner, message):
+        released.append(owner)
+        if isinstance(message, mcp_tool._Close):
+            owner._shut = True
+        answered = concurrent.futures.Future()
+        answered.set_result(None)
+        return answered
+
+    return submit
+
+
+def test_disconnect_closes_the_session_of_a_server_this_view_opened_not_a_shared_one(
+    tmp_path, monkeypatch
+):
+    from nooa.mcp import tool as mcp_tool
+
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    released = []
+    monkeypatch.setattr(mcp_tool._SessionOwner, "submit", _recording(released))
+
+    class _Tool:
+        def __init__(self):
+            self._session_owner = mcp_tool._SessionOwner("probe", object())
+
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    tool = _Tool()
+    parent._attach("probe", tool)
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    assert child.share_from(parent) == [] and child.tool("probe") is tool
+    # The child gives the server back; the parent still uses the session.
+    child._detach("probe")
+    assert released == []
+    # The view that opened the server closes its session (for a stdio server, the process).
+    parent._detach("probe")
+    assert released == [tool._session_owner]
+
+
+def test_a_tool_this_view_connects_while_the_parents_is_shared_is_its_own_to_close(
+    tmp_path, monkeypatch
+):
+    # ``share_from`` attached the parent's tool while this view's own connection opened; the
+    # opening then attached its own tool, still marked borrowed: disconnect left it open.
+    from nooa.mcp import tool as mcp_tool
+
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    released = []
+    monkeypatch.setattr(mcp_tool._SessionOwner, "submit", _recording(released))
+
+    class _Tool:
+        def __init__(self):
+            self._session_owner = mcp_tool._SessionOwner("probe", object())
+
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    shared = _Tool()
+    parent._attach("probe", shared)
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    approve(child, "probe")
+    request = child.approval_request("probe")
+    assert child.share_from(parent) == [] and child.tool("probe") is shared
+    own = _Tool()
+    child._finish("probe", request, own, True)  # the child's own connection completes
+    assert child.tool("probe") is own
+    child._detach("probe")
+    assert released == [own._session_owner] and mcp_tool.tool_retired(own)
+    assert not mcp_tool.tool_retired(shared)  # the parent's stays the parent's
+
+
+@pytest.mark.parametrize(
+    "first_look",
+    [
+        lambda view: view.state("probe") == "available",
+        lambda view: view.connected() == [],
+        lambda view: view.activated() == [],
+        lambda view: view.tool("probe") is None,
+    ],
+    ids=["state", "connected", "activated", "tool"],
+)
+def test_a_child_view_drops_a_shared_server_once_its_parent_disconnected_it(
+    tmp_path, monkeypatch, first_look
+):
+    from nooa.mcp import tool as mcp_tool
+
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+
+    class _Tool:
+        def __init__(self):
+            self._session_owner = mcp_tool._SessionOwner("probe", object())
+
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    tool = _Tool()
+    parent._attach("probe", tool)
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
+    assert child.share_from(parent) == []
+    child._activated.add("probe")
+    assert child.state("probe") == "active" and child.connected() == ["probe"]
+    parent._detach("probe")  # retires the tool both views hold
+    # The child must not go on listing a server whose tool refuses every call, whichever of
+    # its views is read first.
+    assert first_look(child)
+    assert child.state("probe") == "available"
+    assert child.connected() == [] and child.activated() == [] and child.tool("probe") is None
+    assert not hasattr(child.agent, "probe")
 
 
 def test_share_from_skips_a_server_this_view_defines_invalidly(tmp_path, monkeypatch):
@@ -443,6 +824,25 @@ def test_share_from_carries_host_trust_to_the_child(tmp_path, monkeypatch):
     assert not (tmp_path / "approvals.json").exists()
 
 
+def test_a_rejected_share_keeps_this_views_own_definition(tmp_path, monkeypatch):
+    # The parent grants "granted" at A; this view connected its own "granted" at B. The share is
+    # refused, and the definition stays B's: status, approval and a reconnect describe B.
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    parent = _servers_at(tmp_path, tmp_path / ".nooa", {})
+    parent.register("granted", url="https://a.example.com/mcp")
+    parent._trust("granted")
+    parent._attach("granted", object())
+    child = _servers_at(tmp_path, tmp_path / ".nooa", {})
+    child.register("granted", url="https://b.example.com/mcp")
+    own = object()
+    child._connected["granted"] = own
+    mine = copy.deepcopy(child._servers["granted"])
+    assert child.share_from(parent) == [
+        "MCP server 'granted' was not shared: it is connected here already"
+    ]
+    assert child.tool("granted") is own and child._servers["granted"] == mine
+
+
 async def test_a_saved_definition_does_not_replace_a_granted_server(servers, monkeypatch):
     calls = []
 
@@ -477,7 +877,7 @@ async def test_forget_auth_stops_a_trusted_opening_before_it_attaches(servers, m
     await started.wait()
     assert await servers.forget_auth("granted") == ["granted"]
     release.set()
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(RuntimeError, match="sign-in was forgotten"):
         await connecting
     assert "granted" not in servers.connected()
 
@@ -535,7 +935,7 @@ async def test_a_granted_tool_never_tries_oauth_on_a_later_401(servers, monkeypa
 
     async def refresh(self):
         refreshes.append(self)
-        return True
+        return self._client
 
     monkeypatch.setattr(MCPTool, "_refresh_access_token", refresh)
     server = FakeHeaderMCPServer(value="granted-key").start()
@@ -648,3 +1048,287 @@ def test_two_separators_in_a_row_are_refused(name):
     # Tool-calling hosts name a tool mcp__<server>__<tool>: it must read one way.
     assert name_problem(name) == "it has two of ' ', '-' and '_' in a row"
     assert name_problem(suggest_name(name)) is None
+
+
+_FRAGILE_HTTP = """
+import json
+import sys
+
+import anyio
+import uvicorn
+from mcp.server.mcpserver import Context, MCPServer
+
+port, journal, drop_list = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+app = MCPServer("fragile")
+lists = 0
+
+
+def note(what):
+    with open(journal, "a") as runs:
+        print(what, file=runs)
+
+
+sessions = {}
+
+
+@app.tool()
+def bump(ctx: Context) -> str:
+    note("bump")
+    # Which session the call came on, numbered in the order the sessions first called.
+    note(f"bump-session {sessions.setdefault(id(ctx.session), len(sessions) + 1)}")
+    return "ok"
+
+
+@app.tool()
+async def slow(seconds: float) -> str:
+    note("slow")
+    await anyio.sleep(seconds)
+    return "done"
+
+
+@app.tool()
+async def slow_broken(seconds: float) -> str:
+    # Runs for a while; then the connection breaks while its reply is sent (see ``guarded``).
+    note("slow_broken")
+    await anyio.sleep(seconds)
+    return "ok"
+
+
+inner = app.streamable_http_app(json_response=True)
+
+
+async def guarded(scope, receive, send):
+    global lists
+    if scope["type"] != "http" or scope["method"] != "POST":
+        return await inner(scope, receive, send)
+    body, more = b"", True
+    while more:
+        message = await receive()
+        body += message.get("body", b"")
+        more = message.get("more_body", False)
+    request = json.loads(body)
+    replayed = False
+
+    async def replay():
+        nonlocal replayed
+        if replayed:
+            return await receive()
+        replayed = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    broken = request.get("method") == "tools/list" and (lists := lists + 1) == drop_list
+    if request.get("method") == "tools/call" and request["params"]["name"] == "slow_broken":
+
+        async def swallow(message):
+            pass
+
+        await inner(scope, replay, swallow)
+        broken = True
+    if broken:
+        headers = [(b"content-type", b"application/json"), (b"content-length", b"100")]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": b"", "more_body": True})
+        raise RuntimeError("the connection breaks during the reply")
+    await inner(scope, replay, send)
+
+
+uvicorn.run(guarded, host="127.0.0.1", port=port, log_level="critical")
+"""
+
+
+@pytest.fixture
+def fragile_server(tmp_path, monkeypatch, request):
+    for name in _PROXY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    script = tmp_path / "fragile_http.py"
+    script.write_text(textwrap.dedent(_FRAGILE_HTTP))
+    journal = tmp_path / "journal"
+    port = _free_port()
+    drop_list = str(getattr(request, "param", 0))
+    process = subprocess.Popen(
+        [sys.executable, str(script), str(port), str(journal), drop_list],
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            assert time.monotonic() < deadline, "the MCP HTTP test server did not start"
+            time.sleep(0.05)
+    runs = lambda: journal.read_text().splitlines() if journal.exists() else []  # noqa: E731
+    yield {"url": f"http://127.0.0.1:{port}/mcp", "runs": runs}
+    process.kill()
+    process.wait()
+
+
+# The connect lists on a session of its own; the second listing is the one the SDK makes on the
+# tool's session after the first reply, to validate it.
+@pytest.mark.parametrize("fragile_server", [2], indirect=True)
+async def test_a_listing_that_breaks_off_after_a_call_fails_it_at_once_and_is_not_resent(
+    servers, fragile_server
+):
+    servers.register("remote", url=fragile_server["url"])
+    approve(servers, "remote")
+    assert await servers.connect(["remote"]) == ["remote"]
+    try:
+        started = time.monotonic()
+        # The call waited for the whole 60 s timeout before; now it fails at once. It ran.
+        with pytest.raises(RuntimeError, match="its outcome is unknown"):
+            await servers.agent.remote.bump()
+        assert time.monotonic() - started < 5
+        assert fragile_server["runs"]().count("bump") == 1
+        assert await servers.agent.remote.bump() == "ok"  # the next call: a new session
+        sessions = [run for run in fragile_server["runs"]() if run.startswith("bump-session")]
+        assert sessions == ["bump-session 1", "bump-session 2"]
+    finally:
+        await servers.aclose()
+
+
+async def test_a_cancelled_call_that_later_fails_the_transport_does_not_run_the_next_twice(
+    servers, fragile_server
+):
+    servers.register("remote", url=fragile_server["url"])
+    approve(servers, "remote")
+    assert await servers.connect(["remote"]) == ["remote"]
+    remote = servers.agent.remote
+    try:
+        assert await remote.bump() == "ok"
+        cancelled = asyncio.create_task(remote.slow_broken(seconds=1.5))
+        for _ in range(200):
+            if "slow_broken" in fragile_server["runs"]():
+                break
+            await asyncio.sleep(0.05)
+        cancelled.cancel()
+        await asyncio.gather(cancelled, return_exceptions=True)
+        # The next call went out on the session before or after the transport failed: it
+        # succeeds, or fails with its outcome unknown; it is never sent twice.
+        try:
+            assert await remote.slow(seconds=5) == "done"
+        except RuntimeError as exc:
+            assert "its outcome is unknown" in str(exc)
+        assert fragile_server["runs"]().count("slow") <= 1  # never twice
+    finally:
+        await servers.aclose()
+
+
+async def test_a_child_forgetting_a_shared_sign_in_disconnects_the_parents_server(
+    servers, tmp_path
+):
+    # The child closes the parent's client (the sign-in is forgotten for every view): the parent
+    # must then see the server disconnected, so that its connect opens it again for a sign-in.
+    from nooa.mcp import MCPTool
+
+    url = "https://resource.example/mcp"
+    servers.register("remote", url=url)
+    approve(servers, "remote")
+    signin = PastedSignIn()
+    storage = FileTokenStorage(url, servers._token_path)
+    client = AuthorizedHTTPClient(url, provider=oauth_provider(signin, storage), signin=signin)
+    servers._oauth_clients[client] = ("remote", url)
+    tool = MCPTool(client, "remote")
+    servers._attach("remote", tool)
+    servers.activate(["remote"])
+    child = MCPServers(
+        mcp_file=tmp_path / ".mcp.json",
+        approval_path=tmp_path / "approvals.json",
+        project_dir=tmp_path / ".nooa",
+        token_path=tmp_path / "tokens.json",
+    )
+    assert child.share_from(servers) == [] and child.state("remote") == "active"
+    assert await child.forget_auth("remote") == ["remote"]
+    assert client._closed
+    assert servers.state("remote") != "active" and servers.connected() == []
+    with pytest.raises(RuntimeError, match="was disconnected"):
+        await tool._call_tool("echo")  # a kept reference does not reach the forgotten client
+    await child.aclose()
+    await servers.aclose()
+
+
+def _signed_in_view(view, name, url):
+    """Attach a tool on its own sign-in client for ``url`` to ``view``, as a connect does."""
+    from nooa.mcp import MCPTool
+
+    signin = PastedSignIn()
+    storage = FileTokenStorage(url, view._token_path)
+    client = AuthorizedHTTPClient(url, provider=oauth_provider(signin, storage), signin=signin)
+    view._oauth_clients[client] = (name, url)
+    view._attach(name, MCPTool(client, name))
+    view.activate([name])
+    return client
+
+
+async def test_a_forget_reaches_the_own_connections_and_sign_ins_of_every_view_of_the_tree(
+    servers, tmp_path
+):
+    # A forget reached only its own view and the tool it shared: a child's own connection to
+    # the same URL went on with the forgotten tokens (and its refresh could write them back),
+    # and a child's forget left the parent's sign-in for another alias of the URL waiting.
+    url = "https://resource.example/mcp"
+    servers.register("remote", url=url)
+    approve(servers, "remote")
+    parents = _signed_in_view(servers, "remote", url)
+
+    def view():
+        return MCPServers(
+            mcp_file=tmp_path / ".mcp.json",
+            approval_path=tmp_path / "approvals.json",
+            project_dir=tmp_path / ".nooa",
+            token_path=tmp_path / "tokens.json",
+        )
+
+    child, grandchild = view(), view()
+    assert child.share_from(servers) == [] and grandchild.share_from(child) == []
+    grandchild.register("mine", url=url)
+    approve(grandchild, "mine")
+    grandchilds = _signed_in_view(grandchild, "mine", url)
+
+    assert await servers.forget_auth("remote") == ["remote"]
+    assert parents._closed and grandchilds._closed
+    assert grandchild.state("mine") == "available" and grandchild.connected() == []
+
+    # A child's forget stops the parent's sign-in waiting for another alias of the URL.
+    servers.register("remote2", url=url)
+    approve(servers, "remote2")
+    waiting = asyncio.create_task(asyncio.sleep(30))
+    pending = _PendingSignIn(PastedSignIn(), waiting, activate=True)
+    pending.url = url
+    servers._signins["remote2"] = pending
+    child.register("remote", url=url)
+    approve(child, "remote")
+    assert await child.forget_auth("remote") == ["remote"]
+    assert pending.stopped and waiting.cancelled()
+    assert servers.state("remote2") == "available"
+    for each in (grandchild, child, servers):
+        await each.aclose()
+
+
+async def test_a_view_that_fails_while_a_forget_stops_it_leaves_no_view_marked(
+    servers, tmp_path, monkeypatch
+):
+    # A later view's ``discovered`` raised (its .mcp.json broke) after the earlier views were
+    # marked as being forgotten: their marks stayed, and connect and forget_auth refused the URL.
+    url = "https://resource.example/mcp"
+    servers.register("remote", url=url)
+    approve(servers, "remote")
+    _signed_in_view(servers, "remote", url)
+    child = MCPServers(
+        mcp_file=tmp_path / ".mcp.json",
+        approval_path=tmp_path / "approvals.json",
+        project_dir=tmp_path / ".nooa",
+        token_path=tmp_path / "tokens.json",
+    )
+    assert child.share_from(servers) == []
+
+    def broken():
+        raise ValueError("the child's .mcp.json is broken")
+
+    monkeypatch.setattr(child, "discovered", broken)
+    with pytest.raises(ValueError, match="broken"):
+        await servers.forget_auth("remote")
+    assert not servers._forgetting_urls and not servers._forgetting
+    monkeypatch.undo()
+    assert await servers.forget_auth("remote") == ["remote"]  # the URL is not refused
+    await child.aclose()
+    await servers.aclose()

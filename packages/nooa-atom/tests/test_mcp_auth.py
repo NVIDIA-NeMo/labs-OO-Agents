@@ -3,14 +3,16 @@
 """MCP sign-in through the MCP SDK's OAuth provider, with a pasted redirect URL."""
 
 import asyncio
+import concurrent.futures
 import json
 import stat
 import time
 from datetime import timedelta
 
-import httpx
+import httpx2
 import pytest
 from fake_oauth_mcp import FakeOAuthServer
+from mcp.client.auth import utils as oauth_utils
 from mcp.client.auth.exceptions import OAuthFlowError
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from nooa_atom.skills.mcp_auth import (
@@ -84,6 +86,38 @@ async def test_signing_in_with_the_pasted_redirect_url_stores_the_tokens(server,
     assert stat.S_IMODE(tokens.stat().st_mode) == 0o600
 
 
+async def test_a_tool_keeps_one_session_on_the_sign_in_client_until_the_sign_in_is_forgotten(
+    server, tmp_path
+):
+    from nooa.mcp import MCPTool, forget_tool
+
+    tokens = tmp_path / "tokens.json"
+    await _sign_in(server, tokens)
+    client = _client(server, PastedSignIn(), tokens)
+    tool = MCPTool(client, "fake")
+    assert "t0" in str(await tool._call_tool("echo", {"text": "t0"}))
+    [session] = client._sessions
+    for n in (1, 2):
+        assert f"t{n}" in str(await tool._call_tool("echo", {"text": f"t{n}"}))
+        # The same session served each call; before, each call opened and closed its own.
+        assert client._sessions == {session} and not session.left.done()
+    # An access token that expires under the kept session is refreshed, as it always was.
+    server.expire_all_tokens()
+    assert "after" in str(await tool._call_tool("echo", {"text": "after"}))
+    assert server.grants == ["authorization_code", "refresh_token"]
+    # Forgetting the sign-in ends the session under the tool: its owner stops first (as
+    # ``MCPServers.forget_auth`` has it do), then the client is closed; neither reopens.
+    await forget_tool(tool)
+    assert not client._sessions and session.left.done() and session.task.done()
+    await client.aclose()
+    with pytest.raises(RuntimeError, match="disconnected"):
+        await tool._call_tool("echo", {"text": "late"})
+    with pytest.raises(RuntimeError, match="forgotten"):
+        async with client.connect_to_server():
+            pass
+    assert not client._sessions
+
+
 async def test_stored_tokens_are_used_without_a_new_sign_in(server, tmp_path):
     tokens = tmp_path / "tokens.json"
     await _sign_in(server, tokens)
@@ -124,7 +158,8 @@ async def test_a_configured_client_id_is_used_without_registering(server, tmp_pa
 async def test_the_pasted_redirect_gives_the_code_and_state(pasted):
     signin = PastedSignIn()
     signin.complete(pasted)
-    assert await signin.callback() == ("abc", "xyz")
+    result = await signin.callback()
+    assert (result.code, result.state, result.iss) == ("abc", "xyz", None)
 
 
 @pytest.mark.parametrize(
@@ -139,6 +174,20 @@ async def test_a_pasted_redirect_without_a_code_is_refused(pasted, message):
     signin = PastedSignIn()
     with pytest.raises(ValueError, match=message):
         signin.complete(pasted)
+
+
+async def test_a_sign_in_stopped_while_the_paste_is_taken_says_it_no_longer_waits():
+    # The flow's thread stopped the sign-in (its timeout, a close) between ``complete``'s check
+    # and its answer: the host got InvalidStateError, not the ValueError the method promises.
+    class _StoppedMeanwhile(concurrent.futures.Future):
+        def done(self):
+            return False  # what the check saw, just before the flow cancelled it
+
+    signin = PastedSignIn()
+    signin._pasted = _StoppedMeanwhile()
+    signin._pasted.cancel()
+    with pytest.raises(ValueError, match="no longer waiting"):
+        signin.complete("http://localhost/callback?code=abc&state=xyz")
 
 
 async def test_waiting_for_the_pasted_redirect_times_out():
@@ -177,7 +226,7 @@ async def test_loaded_token_keeps_absolute_expiry(server, tmp_path):
     data[server.url]["expires_at"] = expires_at
     tokens.write_text(json.dumps(data))
     provider = oauth_provider(PastedSignIn(), FileTokenStorage(server.url, tokens))
-    async with httpx.AsyncClient(auth=provider, trust_env=False) as client:
+    async with httpx2.AsyncClient(auth=provider, trust_env=False) as client:
         await client.post(server.url, json={})
     actual_expiry = provider.context.token_expiry_time
     assert actual_expiry == expires_at
@@ -245,7 +294,7 @@ async def test_revoked_refresh_at_alternate_issuer_preserves_human_wait_budget(
             "authorization_code",
         ]
         assert ("POST", "/token") not in resource.requests
-        assert storage.get_issuer() == f"{issuer.base}/"
+        assert oauth_utils.issuers_match(storage.get_issuer(), issuer.base)
         assert storage.get_token_expiry() > time.time()
         assert not provider.context.lock.locked()
         assert signin._budgets == {}
@@ -292,7 +341,7 @@ async def test_legacy_cache_gets_issuer_binding_after_refresh(alternate_server, 
     signin = PastedSignIn(timeout=0.2)
     assert await asyncio.wait_for(_tool_names(_client(resource, signin, tokens)), 5) == ["echo"]
     saved_issuer = FileTokenStorage(resource.url, tokens).get_issuer()
-    assert saved_issuer == f"{issuer.base}/"
+    assert oauth_utils.issuers_match(saved_issuer, issuer.base)
 
 
 @pytest.mark.parametrize("failure", ["resource", "issuer", "bound_issuer"])
@@ -326,14 +375,14 @@ async def test_discovery_rejects_unsafe_refresh_without_sending_credentials(tmp_
         assert "authorization" not in request.headers
         assert request.method == "GET"  # No token/client credentials may be posted.
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "resource": "https://unrelated.example/mcp" if failure == "resource" else url,
                     "authorization_servers": [issuer],
                 },
             )
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={
                 "issuer": "https://unrelated.example/tenant" if failure == "issuer" else issuer,
@@ -344,7 +393,7 @@ async def test_discovery_rejects_unsafe_refresh_without_sending_credentials(tmp_
 
     signin = PastedSignIn()
     provider = oauth_provider(signin, storage)
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as client:
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as client:
         with pytest.raises(OAuthFlowError):
             await client.get(url)
     assert signin.url is None
@@ -379,14 +428,14 @@ async def test_runtime_expiry_refresh_uses_sdk_client_auth_and_discovered_endpoi
     def respond(request):
         methods.append(request.method)
         if str(request.url) == url:
-            return httpx.Response(200)
+            return httpx2.Response(200)
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(200, json={"resource": url, "authorization_servers": [issuer]})
+            return httpx2.Response(200, json={"resource": url, "authorization_servers": [issuer]})
         if str(request.url) == token_endpoint:
             assert request.headers.get("authorization", "").startswith("Basic ")
             assert b"client_secret=" not in request.content
             assert b"resource=https%3A%2F%2Fresource.example%2Fmcp" in request.content
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "access_token": "fresh-access",
@@ -395,7 +444,7 @@ async def test_runtime_expiry_refresh_uses_sdk_client_auth_and_discovered_endpoi
                     "expires_in": 3600,
                 },
             )
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={
                 "issuer": issuer,
@@ -406,7 +455,7 @@ async def test_runtime_expiry_refresh_uses_sdk_client_auth_and_discovered_endpoi
 
     signin = PastedSignIn()
     provider = oauth_provider(signin, storage)
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as client:
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as client:
         await client.get(url)
         provider.context.token_expiry_time = (
             time.time() - 1
@@ -438,14 +487,14 @@ async def test_manual_auth_does_not_reuse_credentials_at_changed_issuer(tmp_path
     def respond(request):
         if request.method == "POST":
             posts.append(str(request.url))
-            return httpx.Response(400)
+            return httpx2.Response(400)
         if str(request.url) == url:
-            return httpx.Response(401)
+            return httpx2.Response(401)
         if missing_metadata:
-            return httpx.Response(404)
+            return httpx2.Response(404)
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(200, json={"resource": url, "authorization_servers": [issuer]})
-        return httpx.Response(
+            return httpx2.Response(200, json={"resource": url, "authorization_servers": [issuer]})
+        return httpx2.Response(
             200,
             json={
                 "issuer": issuer,
@@ -456,7 +505,7 @@ async def test_manual_auth_does_not_reuse_credentials_at_changed_issuer(tmp_path
 
     signin = PastedSignIn()
     provider = oauth_provider(signin, storage)
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as client:
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as client:
         with pytest.raises(OAuthFlowError):
             await client.get(url)
     assert signin.url is None
@@ -482,14 +531,14 @@ async def test_cancelled_discovery_releases_lock_and_concurrent_requests_refresh
 
     async def respond(request):
         if str(request.url) == url:
-            return httpx.Response(200)
+            return httpx2.Response(200)
         if "oauth-protected-resource" in request.url.path:
             entered.set()
             await resume.wait()
-            return httpx.Response(200, json={"resource": url, "authorization_servers": [issuer]})
+            return httpx2.Response(200, json={"resource": url, "authorization_servers": [issuer]})
         if request.method == "POST":
             refreshes.append(str(request.url))
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "access_token": "fresh-access",
@@ -498,7 +547,7 @@ async def test_cancelled_discovery_releases_lock_and_concurrent_requests_refresh
                     "expires_in": 3600,
                 },
             )
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={
                 "issuer": issuer,
@@ -509,7 +558,7 @@ async def test_cancelled_discovery_releases_lock_and_concurrent_requests_refresh
 
     signin = PastedSignIn()
     provider = oauth_provider(signin, storage)
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as client:
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as client:
         task = asyncio.create_task(client.get(url))
         await asyncio.wait_for(entered.wait(), 2)
         task.cancel()
@@ -536,8 +585,7 @@ async def test_native_sdk_issuer_binding_blocks_cross_issuer_refresh(tmp_path, e
             token_endpoint_auth_method="client_secret_post",
         )
     )
-    # Write a native SDK 1.30 cache verbatim, including when testing SDK 1.28's
-    # older client-info model (which would otherwise silently drop this field).
+    # Write the issuer into the cached client info verbatim, as the SDK's own cache holds it.
     saved_client = storage._entry()["client_info"]
     storage._update(client_info={**saved_client, "issuer": "https://old-issuer.example/tenant"})
     await storage.set_tokens(
@@ -557,7 +605,7 @@ async def test_native_sdk_issuer_binding_blocks_cross_issuer_refresh(tmp_path, e
         if request.method == "POST":
             # Capture only endpoint/method; never retain raw credential payloads.
             posts.append(str(request.url))
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "access_token": "fresh-access",
@@ -567,10 +615,10 @@ async def test_native_sdk_issuer_binding_blocks_cross_issuer_refresh(tmp_path, e
                 },
             )
         if str(request.url) == url:
-            return httpx.Response(200 if posts else 401)
+            return httpx2.Response(200 if posts else 401)
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(200, json={"resource": url, "authorization_servers": [issuer]})
-        return httpx.Response(
+            return httpx2.Response(200, json={"resource": url, "authorization_servers": [issuer]})
+        return httpx2.Response(
             200,
             json={
                 "issuer": issuer,
@@ -581,7 +629,7 @@ async def test_native_sdk_issuer_binding_blocks_cross_issuer_refresh(tmp_path, e
 
     signin = PastedSignIn()
     provider = oauth_provider(signin, storage)
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as client:
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as client:
         with pytest.raises(OAuthFlowError):
             await client.get(url)
     assert posts == []
@@ -696,8 +744,6 @@ async def test_replacing_client_registration_preserves_native_refresh_issuer(tmp
 
 
 async def test_cancelled_native_sdk_step_up_preserves_refresh_binding_on_restart(tmp_path):
-    if "issuer" not in OAuthClientInformationFull.model_fields:
-        pytest.skip("SDK 1.30 supports metadata-discovering scope step-up")
     url = "https://resource.example/mcp"
     issuer = "https://new-issuer.example/tenant"
     storage = FileTokenStorage(url, tmp_path / "tokens.json")
@@ -723,16 +769,16 @@ async def test_cancelled_native_sdk_step_up_preserves_refresh_binding_on_restart
     def respond(request):
         if str(request.url) == url:
             if step_up:
-                return httpx.Response(
+                return httpx2.Response(
                     403, headers={"WWW-Authenticate": 'Bearer error="insufficient_scope"'}
                 )
-            return httpx.Response(200)
+            return httpx2.Response(200)
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(200, json={"resource": url, "authorization_servers": [issuer]})
+            return httpx2.Response(200, json={"resource": url, "authorization_servers": [issuer]})
         if request.method == "POST":
             posts.append(str(request.url))
             if request.url.path.endswith("/register"):
-                return httpx.Response(
+                return httpx2.Response(
                     201,
                     json={
                         "client_id": "new-client",
@@ -740,7 +786,7 @@ async def test_cancelled_native_sdk_step_up_preserves_refresh_binding_on_restart
                         "token_endpoint_auth_method": "none",
                     },
                 )
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "access_token": "fresh-access",
@@ -749,7 +795,7 @@ async def test_cancelled_native_sdk_step_up_preserves_refresh_binding_on_restart
                     "expires_in": 3600,
                 },
             )
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={
                 "issuer": issuer,
@@ -761,7 +807,7 @@ async def test_cancelled_native_sdk_step_up_preserves_refresh_binding_on_restart
 
     original = storage.path.read_text()
     provider = oauth_provider(PastedSignIn(timeout=0.05), storage)
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as client:
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as client:
         # Fail before the SDK can discard native binding or register at a new
         # issuer. A scope step-up is not permission for automatic migration.
         with pytest.raises(OAuthFlowError):
@@ -772,7 +818,9 @@ async def test_cancelled_native_sdk_step_up_preserves_refresh_binding_on_restart
     step_up = False
     storage._update(expires_at=0)
     restarted = oauth_provider(PastedSignIn(timeout=0.05), storage)
-    async with httpx.AsyncClient(auth=restarted, transport=httpx.MockTransport(respond)) as client:
+    async with httpx2.AsyncClient(
+        auth=restarted, transport=httpx2.MockTransport(respond)
+    ) as client:
         with pytest.raises(OAuthFlowError):
             await client.get(url)
     assert posts == []
