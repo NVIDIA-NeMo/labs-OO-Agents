@@ -61,9 +61,9 @@ async def test_a_close_submitted_after_a_call_comes_after_it():
         call.result(0)
     # The close found the call taken: sent, it may have run; still on its way, it was not sent.
     if client.sessions[0].calls == 2:
-        assert "closed during the call; the call may have run" in str(raised.value)
+        assert "closed during the call); its outcome is unknown" in str(raised.value)
     else:
-        assert "closed before the call was sent; the call was not sent" in str(raised.value)
+        assert "was not sent (the session was closed before the call)" in str(raised.value)
     assert client.open_now == 0
     await _no_owner_thread_left(owner)
 
@@ -76,7 +76,9 @@ async def test_a_close_while_a_call_waits_for_the_opening_fails_it_not_sent():
     call = asyncio.ensure_future(tool._call_tool("bump"))
     await _until(lambda: _owner(tool).state == "opening")
     await close_tool(tool)
-    with pytest.raises(RuntimeError, match="closed while it opened; the call was not sent"):
+    with pytest.raises(
+        RuntimeError, match=r"was not sent \(the session was closed while it opened\)"
+    ):
         await asyncio.wait_for(call, 2)
     client.gate.set()
     assert client.opened == 0
@@ -101,7 +103,7 @@ async def test_a_forget_while_the_session_opens_leaves_no_token_write_behind():
     call = asyncio.ensure_future(tool._call_tool("bump"))
     await asyncio.wait_for(started.wait(), 5)
     await asyncio.wait_for(forget_tool(tool), 5)
-    with pytest.raises(RuntimeError, match="closed while it waited for a token refresh.*not sent"):
+    with pytest.raises(RuntimeError, match="not sent.*closed while it waited for a token refresh"):
         await asyncio.wait_for(call, 2)
     finish.set()
     await asyncio.sleep(0.05)

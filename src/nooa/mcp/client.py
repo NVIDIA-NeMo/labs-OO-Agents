@@ -6,7 +6,6 @@ import asyncio
 import copy
 import json
 import logging
-import secrets
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -57,10 +56,6 @@ TERMINATE_TIMEOUT_SECONDS = 2.0
 # them inline, so a slow answer holds up every other message of the session, such as a sibling
 # call's ``notifications/cancelled``.
 NOTIFICATION_TIMEOUT_SECONDS = 1.0
-
-# Marks the error answer ``SessionWatch`` gives the SDK for a request that never left (no
-# connection to the server): random per process, so no server can send it.
-_NOT_SENT_MARK = secrets.token_hex(16)
 
 
 @dataclass(frozen=True)
@@ -150,25 +145,26 @@ def _bounded_words(text: str) -> str:
 _NOT_PROCESSED = frozenset({400, 403, 405, 406, 408, 413, 414, 415, 429, 431})
 
 
-def not_sent_by_watch(exc: BaseException) -> bool:
-    """Whether ``exc`` is the error ``SessionWatch`` answered a request with that never left."""
-    error = getattr(exc, "error", None)
-    data = getattr(error, "data", None)
-    return isinstance(data, dict) and data.get("nooa_not_sent") == _NOT_SENT_MARK
+def refused_by_server(exc: BaseException) -> bool:
+    """Whether ``exc`` is ``SessionWatch``'s answer to a request the server refused with a status
+    that says it did not process it (``_NOT_PROCESSED``, ``_refusal_answer``)."""
+    data = getattr(getattr(exc, "error", None), "data", None)
+    return isinstance(data, dict) and data.get("http_status") in _NOT_PROCESSED
 
 
-def _not_sent_answer(
+def _unreachable_answer(
     request: httpx2.Request, request_id: Any, exc: BaseException
 ) -> httpx2.Response:
-    """The SDK's answer to a request that could not connect: not a byte of it left."""
+    """The SDK's answer to a request of an open session that could not connect.
+
+    In place of the transport error, which would end the session's writer and every call on it.
+    """
     answer = {
         "jsonrpc": "2.0",
         "id": request_id,
         "error": {
             "code": INTERNAL_ERROR,
-            "message": f"the MCP server could not be reached ({_describe_failure(exc)}); "
-            "the request was not sent",
-            "data": {"nooa_not_sent": _NOT_SENT_MARK},
+            "message": f"the MCP server could not be reached ({_describe_failure(exc)})",
         },
     }
     return httpx2.Response(
@@ -214,11 +210,16 @@ def _refusal_answer(
     )
 
 
+class SessionExpired(ConnectionError):
+    """The server no longer knows a stateful session: it answered a POST that carried its
+    ``Mcp-Session-Id`` with HTTP 404 (``SessionWatch``)."""
+
+
 class SessionOpenFailed(ConnectionError):
     """The session failed while it opened, before any tool call was sent on it.
 
     Raised when the client saw the session end (see ``SessionWatch``) during ``initialize``.
-    No call was sent, so one may be sent on a new session.
+    No call was sent on it (``nooa.mcp.tool.MCPCallNotSent``).
     """
 
 
@@ -244,16 +245,14 @@ async def _initialize_or_open_failed(session: ClientSession) -> None:
             # connection that ended. Passed on as it is, not resent.
             raise
         raise SessionOpenFailed(
-            f"the MCP session failed while it opened: {_describe_failure(exc)}; "
-            "the call was not sent"
+            f"the MCP session failed while it opened: {_describe_failure(exc)}"
         ) from exc
 
 
 class SessionOpenRefused(httpx2.HTTPStatusError):
     """The server refused the opening of a session (not with a 401): no call was sent on it.
 
-    A failed call reports it as "the MCP session could not open (HTTP <status>: <body>); the
-    call was not sent" (``nooa.mcp.tool``).
+    A failed call reports it as not sent (``nooa.mcp.tool.MCPCallNotSent``).
 
     Not resent: the server answered, and would most likely refuse a new opening the same way.
     """
@@ -392,7 +391,7 @@ class SessionWatch:
                     raise SessionOpenFailed(
                         "the MCP session failed while it opened: the server did not answer "
                         f"notifications/initialized within {self._initialized_seconds:g} seconds "
-                        "of initialize; the call was not sent"
+                        "of initialize"
                     )
             if not self.failed.done():
                 return result
@@ -403,8 +402,7 @@ class SessionWatch:
         if failure is self._refused:
             raise failure  # an HTTP 401 while the session opened
         raise SessionOpenFailed(
-            f"the MCP session failed while it opened: {type(failure).__name__}: {failure}; "
-            "the call was not sent"
+            f"the MCP session failed while it opened: {type(failure).__name__}: {failure}"
         ) from failure
 
     def watch(self, client: httpx2.AsyncClient) -> httpx2.AsyncClient:
@@ -442,10 +440,9 @@ class SessionWatch:
                     )
                     return httpx2.Response(httpx2.codes.ACCEPTED, request=request)
                 elif self._open and sent.is_request and isinstance(exc, httpx2.ConnectError):
-                    # No connection to the server: not a byte of the request left. Its answer
-                    # says so (``not_sent_by_watch``); a call sent nothing, and goes to a new
-                    # session (``nooa.mcp.tool``).
-                    return _not_sent_answer(request, sent.id, exc)
+                    # No connection to the server: this request alone fails (``nooa.mcp.tool``
+                    # reports a sent call's failure as "outcome unknown"); the session goes on.
+                    return _unreachable_answer(request, sent.id, exc)
                 raise
             finally:
                 if initialized:
@@ -545,7 +542,7 @@ class SessionWatch:
                     response  # the server's answer to this request alone, which the SDK passes on
                 )
             self.fail(
-                ConnectionError(
+                SessionExpired(
                     "the MCP server no longer knows the session: it answered a message the client "
                     "sent with HTTP 404"
                     + ("; a call in flight may have run" if self._open else " while it opened")

@@ -24,6 +24,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import httpx2
@@ -50,13 +51,14 @@ from nooa.mcp.client import (
     NOTIFICATION_TIMEOUT_SECONDS,
     MCPStdioClient,
     MCPStreamableHTTPClient,
+    SessionExpired,
     SessionOpenFailed,
     SessionOpenRefused,
     SessionWatch,
     _sent,
     post_read_timeout,
 )
-from nooa.mcp.tool import MCPTool, _classify, _describe_exception, _Failure
+from nooa.mcp.tool import MCPCallNotSent, MCPTool, _breaks_session, _describe_exception, _refused
 
 # --- a fake client with the SDK's failure behaviour ---------------------------------------------
 #
@@ -360,8 +362,8 @@ async def test_a_client_side_error_keeps_the_session():
         _answer(REQUEST_TIMEOUT, "Timed out waiting for an MCP response after 60 s"),
         _answer(CONNECTION_CLOSED, "Connection closed"),
         _answer(CONNECTION_CLOSED, "SSE stream ended without a response"),
-        _answer(PARSE_ERROR, "Failed to parse JSON response: 1 validation error"),
-        _answer(INTERNAL_ERROR, "Server returned an error response"),
+        # The SDK's parse error and "Server returned an error response" are no longer told from a
+        # server's answer by their words: they keep the session (see the test below).
         ConnectionResetError("peer reset the connection"),
         httpx2.HTTPStatusError(
             "500",
@@ -375,8 +377,6 @@ async def test_a_client_side_error_keeps_the_session():
         "timeout-as-nooa-atom-words-it",
         "connection-closed",
         "sse-reply-ended",
-        "reply-not-parsed",
-        "http-error-status",
         "connection-error",
         "http-500",
         "transport-error",
@@ -389,44 +389,109 @@ async def test_a_session_that_stopped_answering_is_replaced_and_the_call_is_not_
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
     client.script.append(failure)
-    with pytest.raises(RuntimeError, match="ended during the call.*the call may have run") as error:
+    with pytest.raises(
+        RuntimeError, match="failed .*its outcome is unknown, so it was not repeated"
+    ) as error:
         await tool._call_tool("bump")
-    assert isinstance(error.value.__cause__, ConnectionError)
+    assert error.value.__cause__ is not None
     assert client.sessions[0].calls == 2  # not sent a second time
     assert await tool._call_tool("bump") == "bump:1"  # a new session
     assert (client.opened, client.open_now) == (2, 1)
     await close_tool(tool)
 
 
-@pytest.mark.asyncio
-async def test_a_session_the_server_no_longer_knows_is_replaced_and_the_call_is_not_repeated():
-    # A streamable-HTTP server that restarted answers 404, which the SDK reports as this error.
-    # A server could also send the same answer itself after running the tool, so the call is
-    # never sent again on this evidence; the next call uses a new session.
+class _LosesSessions(_Session):
+    """Its client's watch reports the session lost (``SessionExpired``, an HTTP 404 to a request
+    that carried the session's id) under the first ``client.lose`` calls."""
+
+    async def call_tool(self, name, args):
+        if self.client.lose:
+            self.client.lose -= 1
+            self.calls += 1
+            self.nooa_failed.set_result(
+                SessionExpired("the MCP server no longer knows the session")
+            )
+            raise _answer(INVALID_REQUEST, "Session terminated")
+        return await super().call_tool(name, args)
+
+
+def _losing_tool(lose: int, read_only: set[str]) -> tuple[_Client, MCPTool]:
     client = _Client()
+    client.watched, client.lose, client.session_class = True, lose, _LosesSessions
     tool = _tool(client)
-    assert await tool._call_tool("bump") == "bump:1"
-    client.script.append(_answer(INVALID_REQUEST, "Session terminated"))
-    with pytest.raises(RuntimeError, match="Session terminated"):
-        await tool._call_tool("bump")
-    assert client.sessions[0].calls == 2 and client.opened == 1  # not sent a second time
-    assert await tool._call_tool("bump") == "bump:1"
-    assert (client.opened, client.open_now) == (2, 1)
+    tool._tool_read_only = frozenset(read_only)  # what tools/list said (``readOnlyHint``)
+    return client, tool
+
+
+@pytest.mark.asyncio
+async def test_a_read_only_call_whose_session_the_server_lost_is_resent_once_on_a_new_session():
+    # Rule 3 (b): HTTP 404 under a stateful session, and the server marked the tool read-only.
+    client, tool = _losing_tool(1, {"bump"})
+    assert await asyncio.wait_for(tool._call_tool("bump"), 5) == "bump:1"
+    assert client.opened == 2 and [s.calls for s in client.sessions] == [1, 1]
     await close_tool(tool)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", [INVALID_REQUEST, 32600, CONNECTION_CLOSED])
-async def test_the_words_session_terminated_under_another_code_are_a_server_answer(code):
-    # Only the SDK's own code together with its own words mean an HTTP 404.
+async def test_a_read_only_call_whose_session_the_server_lost_twice_fails_outcome_unknown():
+    client, tool = _losing_tool(2, {"bump"})
+    with pytest.raises(RuntimeError, match="no longer knows the session.*its outcome is unknown"):
+        await asyncio.wait_for(tool._call_tool("bump"), 5)
+    assert client.opened == 2 and [s.calls for s in client.sessions] == [1, 1]  # resent once
+    assert await asyncio.wait_for(tool._call_tool("bump"), 5) == "bump:1"  # a new session
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_only", [{"other"}, set()], ids=["not-read-only", "no-annotations"])
+async def test_a_call_not_marked_read_only_whose_session_the_server_lost_is_not_resent(read_only):
+    # Rule 3 (c): a 404 under a tool the server did not mark read-only: it may have run.
+    client, tool = _losing_tool(1, read_only)
+    with pytest.raises(RuntimeError) as raised:
+        await asyncio.wait_for(tool._call_tool("bump"), 5)
+    assert str(raised.value) == (
+        "MCP server 'server': the call to 'bump' failed (SessionExpired: the MCP server no longer "
+        "knows the session); its outcome is unknown, so it was not repeated. Check whether it "
+        "took effect before calling it again."
+    )
+    assert client.opened == 1
+    assert await asyncio.wait_for(tool._call_tool("bump"), 5) == "bump:1"
+    assert client.opened == 2
+    await close_tool(tool)
+
+
+def test_the_tool_list_read_only_hint_marks_a_tool_read_only():
+    from mcp.types import Tool, ToolAnnotations
+
+    from nooa.mcp.tool import _create_tool_instance
+
+    tools = [
+        Tool(
+            name="look",
+            inputSchema={"type": "object"},
+            annotations=ToolAnnotations(readOnlyHint=True),
+        ),
+        Tool(
+            name="poke",
+            inputSchema={"type": "object"},
+            annotations=ToolAnnotations(readOnlyHint=False),
+        ),
+        Tool(name="bare", inputSchema={"type": "object"}),
+    ]
+    tool = _create_tool_instance("server", _Client(), SimpleNamespace(tools=tools))
+    assert tool._tool_read_only == frozenset({"look"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [INVALID_REQUEST, 32600, INTERNAL_ERROR])
+async def test_the_words_session_terminated_alone_are_a_server_answer(code):
+    # Only the client's watch (an HTTP 404 to a request with the session's id) says the server
+    # lost the session; the SDK's words alone keep it, whatever the code.
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    if code == INVALID_REQUEST:
-        client.script.append(_answer(code, "Session terminated by the tool"))
-    else:
-        client.script.append(_answer(code, "Session terminated"))
-    with pytest.raises(RuntimeError, match="Session terminated"):
+    client.script.append(_answer(code, "Session terminated"))
+    with pytest.raises(RuntimeError, match="Session terminated.*its outcome is unknown"):
         await tool._call_tool("bump")
     assert client.sessions[0].calls == 2
     assert await tool._call_tool("bump") == "bump:3"  # the session was kept
@@ -473,24 +538,32 @@ async def test_closing_the_tool_reaches_a_session_that_only_waits_for_its_last_c
 
 
 @pytest.mark.asyncio
-async def test_calls_sent_together_to_a_session_that_died_while_idle_all_reach_a_new_one():
-    # A write to a closed stream is never sent, however many calls are in flight.
+async def test_calls_sent_together_to_a_session_that_died_while_idle_are_not_sent_again():
+    # Fire and forget: a call handed to a session is not sent again, even when the session had
+    # died while idle (a write to a closed stream). The next call opens a new session.
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
     client.sessions[0].closed = True
-    results = await asyncio.gather(tool._call_tool("bump"), tool._call_tool("bump"))
-    assert sorted(results) == ["bump:1", "bump:2"]
+    results = await asyncio.gather(
+        tool._call_tool("bump"), tool._call_tool("bump"), return_exceptions=True
+    )
+    assert all("its outcome is unknown" in str(result) for result in results), results
+    assert client.opened == 1
+    assert await tool._call_tool("bump") == "bump:1"
     assert client.opened == 2
     await close_tool(tool)
 
 
 @pytest.mark.asyncio
-async def test_a_write_that_broke_is_sent_again_like_one_to_a_closed_stream():
+async def test_a_write_that_broke_is_not_sent_again_and_the_next_call_opens_a_new_session():
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
     client.script.append(anyio.BrokenResourceError())  # the stream's other end is gone
+    with pytest.raises(RuntimeError, match="its outcome is unknown"):
+        await tool._call_tool("bump")
+    assert client.opened == 1
     assert await tool._call_tool("bump") == "bump:1"
     assert client.opened == 2
     await close_tool(tool)
@@ -520,14 +593,14 @@ async def test_a_write_that_breaks_after_the_call_was_sent_is_not_sent_again():
     client.session_class = _ListingSession
     client.runs, client.closed_at = 0, {"tools/list"}
     tool = _tool(client)
-    with pytest.raises(RuntimeError, match="may have run"):
+    with pytest.raises(RuntimeError, match="its outcome is unknown"):
         await tool._call_tool("bump")
     assert (client.runs, client.opened) == (1, 1)  # it ran once and was not sent again
-    # A write of the call's own request that finds the stream closed proves it unsent.
+    # A write of the call's own request that finds the stream closed: not sent again either.
     client.closed_at = {"tools/call"}
-    with pytest.raises(RuntimeError, match="failed 4 times before .*; the call was not sent"):
-        await tool._call_tool("bump")  # each new session refuses it too, up to the opening cap
-    assert (client.runs, client.opened) == (1, 5)
+    with pytest.raises(RuntimeError, match="its outcome is unknown"):
+        await tool._call_tool("bump")  # on a new session: the first one broke
+    assert (client.runs, client.opened) == (1, 2)
     client.closed_at = set()
     assert await tool._call_tool("bump") == "bump:ok"
     await close_tool(tool)
@@ -667,7 +740,7 @@ async def test_a_call_whose_session_is_replaced_each_time_says_it_was_not_sent()
 
     first = _ReplacedAsItOpens()
     tool = _tool(first)
-    with pytest.raises(RuntimeError, match="replaced 4 times.*the call was not sent"):
+    with pytest.raises(RuntimeError, match="was not sent.*client was replaced twice"):
         await asyncio.wait_for(tool._call_tool("bump"), 2)
     assert not any(session.calls for client in [first, *clients] for session in client.sessions)
     await close_tool(tool)
@@ -765,11 +838,21 @@ async def test_a_caller_that_is_cancelled_gives_up_its_request_on_the_session():
 
 
 @pytest.mark.asyncio
-async def test_a_session_that_died_while_idle_is_replaced_within_the_call():
+async def test_a_sent_call_whose_session_died_is_not_resent_and_the_next_call_opens_a_new_one():
+    # Rule (a): the session died (the server process went away; nothing had noticed yet). The
+    # call handed to it is not resent: its outcome is unknown. The next call opens a new session.
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    client.sessions[0].closed = True  # the server process went away; nothing has noticed yet
+    client.sessions[0].closed = True
+    with pytest.raises(RuntimeError) as raised:
+        await tool._call_tool("bump")
+    assert str(raised.value) == (
+        "MCP server 'server': the call to 'bump' failed (MCPError: Connection closed); its "
+        "outcome is unknown, so it was not repeated. Check whether it took effect before calling "
+        "it again."
+    )
+    assert client.opened == 1
     assert await tool._call_tool("bump") == "bump:1"
     assert client.opened == 2
     await close_tool(tool)
@@ -809,7 +892,7 @@ async def test_a_401_under_a_held_session_fails_the_call_and_does_not_send_it_ag
     call = asyncio.create_task(tool._call_tool("bump"))
     await asyncio.sleep(0.01)
     client.break_transport(_http_401())  # raised in the session's owner, as the SDK does
-    with pytest.raises(RuntimeError, match="HTTP 401.*the call may have run"):
+    with pytest.raises(RuntimeError, match="HTTP 401"):
         await asyncio.wait_for(call, 5)
     assert refreshed == [] and client.sessions[0].calls == 2 and client.opened == 1
     assert await tool._call_tool("bump") == "bump:1"  # the next call: a new session
@@ -837,7 +920,7 @@ async def test_a_401_with_several_calls_in_flight_sends_none_of_them_again():
     await asyncio.sleep(0.01)
     client.break_transport(_http_401())
     for call in (first, second):
-        with pytest.raises(RuntimeError, match="the call may have run"):
+        with pytest.raises(RuntimeError, match="401 Unauthorized"):
             await asyncio.wait_for(call, 5)
     assert refreshed == []
     assert client.sessions[0].calls == 3 and client.opened == 1  # nothing was sent twice
@@ -886,10 +969,13 @@ async def test_a_server_answer_that_only_resembles_a_dead_session_keeps_the_sess
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
     client.script.append(answer)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="its outcome is unknown"):
         await tool._call_tool("bump")
-    assert await tool._call_tool("bump") == "bump:3"  # the same session, and no second attempt
-    assert client.opened == 1
+    # Without the SDK's words to go by, the codes the SDK uses for a closed connection and a
+    # timeout drop the session (the next call opens a new one); any other keeps it.
+    dropped = answer.error.code in (CONNECTION_CLOSED, REQUEST_TIMEOUT)
+    assert await tool._call_tool("bump") == ("bump:1" if dropped else "bump:3")
+    assert client.opened == (2 if dropped else 1)  # and no second attempt of the failed call
     await close_tool(tool)
 
 
@@ -1288,7 +1374,10 @@ async def test_a_stdio_server_that_was_killed_is_replaced_on_the_next_call(stdio
         server = _number(await stdio_tool._call_tool("pid"))
         os.kill(server, signal.SIGKILL)
         assert await _wait_gone(server)
-        # The next call does not fail: nothing was sent to the dead process.
+        # Fire and forget: the call handed to the dead process fails, its outcome unknown; the
+        # next call opens a new session (a new process).
+        with pytest.raises(RuntimeError, match="its outcome is unknown"):
+            await stdio_tool._call_tool("bump")
         assert _number(await stdio_tool._call_tool("bump")) == 1
         assert _number(await stdio_tool._call_tool("pid")) != server
     finally:
@@ -1358,7 +1447,7 @@ async def test_a_call_to_an_http_server_that_restarted_fails_and_the_next_reconn
         # and is not sent again; the next call opens a new session.
         started = time.monotonic()
         with pytest.raises(
-            RuntimeError, match="(Session terminated|no longer knows the session).*may have run"
+            RuntimeError, match="no longer knows the session.*its outcome is unknown"
         ):
             await tool._call_tool("bump")
         assert time.monotonic() - started < 15
@@ -1385,7 +1474,7 @@ async def test_an_http_401_in_the_middle_of_a_session_fails_and_the_next_opening
         assert _number(await tool._call_tool("bump")) == 1
         http_server["flag"].write_text("")  # the token has expired
         started = time.monotonic()
-        with pytest.raises(RuntimeError, match="401.*may have run"):
+        with pytest.raises(RuntimeError, match="401 Unauthorized"):
             await tool._call_tool("bump")
         assert time.monotonic() - started < 15  # not the tool-call timeout
         assert refreshed == []  # not sent again under the session
@@ -1413,7 +1502,7 @@ async def test_calls_sent_together_to_an_http_server_that_restarted_all_fail_onc
         results = await asyncio.gather(
             *(tool._call_tool("bump") for _ in range(3)), return_exceptions=True
         )
-        assert all("may have run" in str(result) for result in results), results
+        assert all("its outcome is unknown" in str(result) for result in results), results
         assert _number(await tool._call_tool("bump")) == 1
     finally:
         await close_tool(tool)
@@ -1606,7 +1695,7 @@ async def test_a_reply_that_breaks_off_fails_the_call_at_once_and_it_is_not_sent
         started = time.monotonic()
         with pytest.raises(
             RuntimeError,
-            match="(SSE stream ended without a response|Connection closed|RemoteProtocolError).*may have run",
+            match="(SSE stream ended without a response|Connection closed|RemoteProtocolError).*its outcome is unknown",
         ):
             await tool._call_tool("broken_reply")
         assert time.monotonic() - started < 5
@@ -1628,7 +1717,7 @@ async def test_a_server_that_dies_during_a_call_fails_it_at_once(fragile_server)
         started = time.monotonic()
         with pytest.raises(
             RuntimeError,
-            match="(SSE stream ended without a response|Connection closed|RemoteProtocolError).*may have run",
+            match="(SSE stream ended without a response|Connection closed|RemoteProtocolError).*its outcome is unknown",
         ):
             await call
         assert time.monotonic() - started < 5
@@ -1644,7 +1733,9 @@ async def test_a_404_to_the_clients_reply_fails_the_call_at_once_and_it_is_not_s
     try:
         assert await tool._call_tool("bump") == "ok"
         started = time.monotonic()
-        with pytest.raises(RuntimeError, match="no longer knows the session.*may have run"):
+        with pytest.raises(
+            RuntimeError, match="no longer knows the session.*its outcome is unknown"
+        ):
             await tool._call_tool("ask_roots")
         assert time.monotonic() - started < 5
         assert await tool._call_tool("bump") == "ok"  # on a new session
@@ -1844,9 +1935,11 @@ async def test_an_opening_refused_with_an_http_error_says_the_call_was_not_sent(
     with pytest.raises(SessionOpenRefused) as raised:
         await watch.guard(refused())
     assert raised.value.response.status_code == 503
-    assert _describe_exception(raised.value) == (
-        "the MCP session could not open (HTTP 503 Service Unavailable: upstream down); "
-        "the call was not sent"
+    assert _describe_exception(raised.value) == "HTTP 503 Service Unavailable: upstream down"
+    not_sent = MCPCallNotSent("server", "bump", raised.value)
+    assert str(not_sent) == (
+        "MCP server 'server': the call to 'bump' was not sent "
+        "(HTTP 503 Service Unavailable: upstream down)."
     )
 
 
@@ -2123,7 +2216,7 @@ async def test_a_refused_request_fails_its_call_alone_through_the_sdk():
         await asyncio.sleep(0.1)
         with pytest.raises(MCPError, match="refused the request with HTTP 429") as raised:
             await session.call_tool("busy", {})
-        assert _classify(raised.value) is _Failure.HEALTHY
+        assert _refused(raised.value) and not _breaks_session(raised.value)
         release.set()
         assert (await asyncio.wait_for(slow, 5)).content[0].text == "slow"
         assert not watch.failed.done()
@@ -2215,104 +2308,54 @@ class _FailsBeforeEachCall(_Client):
 
 
 @pytest.mark.asyncio
-async def test_a_call_whose_every_session_failed_before_it_was_sent_says_it_was_not_sent():
+async def test_a_call_whose_session_failed_before_it_was_sent_says_it_was_not_sent():
+    # Fire and forget: the opening failed (its client reported the session ended before the
+    # call went out), so the call was not sent, and is not sent on another session either.
     client = _FailsBeforeEachCall()
     client.watched = True
     tool = _tool(client)
-    with pytest.raises(
-        RuntimeError, match="failed 4 times before the call could be sent"
-    ) as raised:
+    with pytest.raises(RuntimeError, match="the call to 'bump' was not sent") as raised:
         await asyncio.wait_for(tool._call_tool("bump"), 5)
-    assert "broke at once" in str(raised.value) and "the call was not sent" in str(raised.value)
+    assert "broke at once" in str(raised.value)
     assert sum(session.calls for session in client.sessions) == 0
-    assert client.opened == 4
+    assert client.opened == 1
     await close_tool(tool)
 
 
 @pytest.mark.asyncio
-async def test_a_session_that_fails_before_the_calls_request_leaves_does_not_send_it():
-    # The failure arrives after the call took the session, before its request was sent.
-    from nooa.mcp.tool import _patch_send
-
-    class _Sending(_Session):
-        async def send_request(self, *args, **kwargs):
-            self.calls += 1
-            return "sent"
-
-        async def call_tool(self, name, args):
-            if self.client.sessions.index(self) == 0:
-                self.nooa_failed.set_result(ConnectionError("gone meanwhile"))
-            await self.send_request()
-
-            class _Result:
-                content = [type("Text", (), {"text": f"{name}:{self.calls}"})()]
-
-            return _Result()
-
-    class _Counted(_Client):
-        @asynccontextmanager
-        async def connect_to_server(self):
-            async with super().connect_to_server() as session:
-                _patch_send(session)  # as _Holder does
-                yield session
-
-    client = _Counted()
-    client.watched = True
-    client.session_class = _Sending
-    tool = _tool(client)
-    assert await asyncio.wait_for(tool._call_tool("bump"), 5) == "bump:1"
-    assert client.sessions[0].calls == 0 and client.sessions[1].calls == 1
-    await close_tool(tool)
-
-
-@pytest.mark.asyncio
-async def test_a_call_whose_request_could_not_connect_goes_to_a_new_session():
-    # The watch answers a request that could not connect (server down, ``ConnectError``) as not
-    # sent: the call opens again (within the cap), not "may have run". A later request of the
-    # call (the SDK's listing after the reply) with the same answer ends the session instead.
+async def test_a_call_whose_request_could_not_connect_is_not_sent_again():
+    # The watch answers a request of an open session that could not connect (server down,
+    # ``ConnectError``) with an error: once the call was handed to the session, its outcome is
+    # unknown, and it is not sent again. The session goes on: the next call is sent on it.
     from mcp.types import ErrorData
 
     from nooa.mcp import client as client_module
-    from nooa.mcp.tool import _patch_send
 
     def unreachable() -> MCPError:
-        answer = client_module._not_sent_answer(
+        answer = client_module._unreachable_answer(
             httpx2.Request("POST", "https://example/mcp"),
             1,
             httpx2.ConnectError("All connection attempts failed"),
         )
         return MCPError.from_error_data(ErrorData.model_validate(answer.json()["error"]))
 
-    class _Sending(_Session):
-        async def send_request(self, *args, **kwargs):
-            if self.client.sessions.index(self) == 0:
-                raise unreachable()
-            self.calls += 1
-            return "sent"
-
+    class _Unreachable(_Session):
         async def call_tool(self, name, args):
-            await self.send_request()
+            if self.calls == 0:
+                self.calls += 1
+                raise unreachable()
+            return await super().call_tool(name, args)
 
-            class _Result:
-                content = [type("Text", (), {"text": f"{name}:{self.calls}"})()]
-
-            return _Result()
-
-    class _Counted(_Client):
-        @asynccontextmanager
-        async def connect_to_server(self):
-            async with super().connect_to_server() as session:
-                _patch_send(session)  # as _Holder does
-                yield session
-
-    client = _Counted()
+    client = _Client()
     client.watched = True
-    client.session_class = _Sending
+    client.session_class = _Unreachable
     tool = _tool(client)
-    assert await asyncio.wait_for(tool._call_tool("bump"), 5) == "bump:1"
-    assert client.sessions[0].calls == 0 and client.sessions[1].calls == 1
+    with pytest.raises(RuntimeError, match="its outcome is unknown, so it was not repeated"):
+        await asyncio.wait_for(tool._call_tool("bump"), 5)
+    assert client.opened == 1
+    assert await asyncio.wait_for(tool._call_tool("bump"), 5) == "bump:2"
+    assert client.opened == 1
     await close_tool(tool)
-    assert _classify(unreachable()) is _Failure.MAY_HAVE_RUN  # not the call's own request
 
 
 class _Refused401:
@@ -2384,25 +2427,29 @@ async def test_a_session_outlives_the_loop_of_the_call_that_opened_it():
 
 
 @pytest.mark.asyncio
-async def test_a_call_whose_session_failed_while_it_opened_is_sent_once_on_a_new_session():
-    # The client saw the opening fail (``SessionOpenFailed``): the call was not sent yet.
+async def test_a_call_whose_session_failed_while_it_opened_fails_not_sent():
+    # The client saw the opening fail (``SessionOpenFailed``): the call was not sent, and is not
+    # sent on another opening (no budget of resends). The next call opens again.
     client = _Client()
     client.open_breaks = 1
     tool = _tool(client)
+    with pytest.raises(RuntimeError, match="was not sent.*failed while it opened"):
+        await asyncio.wait_for(tool._call_tool("bump"), 5)
+    assert client.opened == 1 and not client.sessions
     assert await asyncio.wait_for(tool._call_tool("bump"), 5) == "bump:1"
-    assert client.opened == 2 and len(client.sessions) == 1  # sent once, on the second session
+    assert client.opened == 2 and len(client.sessions) == 1
     await close_tool(tool)
 
 
 @pytest.mark.asyncio
 async def test_an_opening_that_breaks_off_each_time_fails_the_call_and_sends_nothing():
-    # A failed opening sent nothing: the call goes again, within the one budget of resends.
+    # A failed opening sent nothing: the call fails "not sent"; it is not opened again for it.
     client = _Client()
-    client.open_breaks = 4
+    client.open_breaks = 1
     tool = _tool(client)
-    with pytest.raises(RuntimeError, match="failed 4 times.*failed while it opened.*broke off"):
+    with pytest.raises(RuntimeError, match="was not sent.*failed while it opened.*broke off"):
         await asyncio.wait_for(tool._call_tool("bump"), 5)
-    assert client.opened == 4 and not client.sessions
+    assert client.opened == 1 and not client.sessions
     assert await tool._call_tool("bump") == "bump:1"  # the next call tries again
     await close_tool(tool)
 
@@ -2433,7 +2480,7 @@ async def test_a_real_listing_that_breaks_off_after_a_call_fails_it_at_once(frag
     tool = _http_tool(fragile_server["url"])
     try:
         started = time.monotonic()
-        with pytest.raises(RuntimeError, match="may have run"):
+        with pytest.raises(RuntimeError, match="its outcome is unknown"):
             await tool._call_tool("bump")
         assert time.monotonic() - started < 5
         assert _runs(fragile_server).count("bump") == 1
@@ -2473,7 +2520,7 @@ async def test_a_real_cancelled_call_that_later_fails_the_transport_makes_the_ne
         await _until(lambda: "slow_broken" in _runs(fragile_server), 10)
         cancelled.cancel()
         await asyncio.gather(cancelled, return_exceptions=True)
-        with pytest.raises(RuntimeError, match="may have run"):
+        with pytest.raises(RuntimeError, match="its outcome is unknown"):
             await tool._call_tool("slow", {"seconds": 5})
         # Not sent again. (mcp 2.x tells the server the first call was cancelled, so its broken
         # reply may end the transport before "slow" reaches the server.)
@@ -2500,7 +2547,9 @@ async def test_a_close_queued_after_a_call_fails_it_not_sent(how):
         await asyncio.sleep(0)  # the call is queued
         release_tool(tool)
         closing = None
-    with pytest.raises(RuntimeError, match="closed while it opened; the call was not sent"):
+    with pytest.raises(
+        RuntimeError, match=r"was not sent \(the session was closed while it opened\)"
+    ):
         await asyncio.wait_for(call, 2)
     if closing is not None:
         await closing
@@ -2529,7 +2578,7 @@ async def test_close_tool_waits_for_a_session_retired_with_no_call_in_flight():
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
     client.script = [_answer(REQUEST_TIMEOUT, "Request 'tools/call' timed out")]
-    with pytest.raises(RuntimeError, match="may have run"):
+    with pytest.raises(RuntimeError, match="its outcome is unknown"):
         await tool._call_tool("bump")
     assert client.open_now == 1  # retired, still tearing down
     await close_tool(tool)
@@ -2760,13 +2809,13 @@ async def test_a_stdio_server_that_dies_while_the_session_opens_fails_the_openin
     tool = MCPTool(client, "counter")
     try:
         calls = [tool._call_tool("bump") for _ in range(3)]
-        if deaths == 1:
-            assert [_number(result) for result in await asyncio.gather(*calls)] == [1, 1, 1]
-            assert flag.read_text().split() == ["bump"] * 3
-        else:
-            for result in await asyncio.gather(*calls, return_exceptions=True):
-                assert isinstance(result, RuntimeError), result
-                assert "SessionOpenFailed" in str(result) and "not sent" in str(result)
+        # A failed opening sent nothing: the calls fail "not sent" (no new opening for them).
+        for result in await asyncio.gather(*calls, return_exceptions=True):
+            assert isinstance(result, RuntimeError), result
+            assert "SessionOpenFailed" in str(result) and "was not sent" in str(result)
+        if deaths == 1:  # the next call opens a new session
+            assert _number(await tool._call_tool("bump")) == 1
+            assert flag.read_text().split() == ["bump"]
     finally:
         await close_tool(tool)
 
@@ -2960,7 +3009,7 @@ async def test_closing_the_tool_fails_the_calls_waiting_on_an_openings_refresh()
     await asyncio.sleep(0.05)
     await asyncio.wait_for(close_tool(tool), 2)
     for call in (first, late):
-        with pytest.raises(RuntimeError, match="closed while.*not sent"):
+        with pytest.raises(RuntimeError, match="not sent.*closed while"):
             await asyncio.wait_for(call, 2)
     finish.set()
     await asyncio.sleep(0.05)
@@ -3100,7 +3149,7 @@ async def test_a_transport_failure_is_logged_without_the_text_of_the_error(caplo
         calling = asyncio.create_task(tool._call_tool("bump"))
         await _until(lambda: client.sessions[-1].calls == 2)
         client.break_transport(failure)
-        with pytest.raises(RuntimeError, match="may have run"):
+        with pytest.raises(RuntimeError, match="its outcome is unknown"):
             await calling
     logged = [record for record in caplog.records if "ended by its transport" in record.message]
     assert logged and "HTTPStatusError (HTTP 503)" in logged[0].message

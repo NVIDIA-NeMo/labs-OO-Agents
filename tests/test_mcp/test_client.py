@@ -1172,7 +1172,7 @@ async def _opening_with_slow_initialized(monkeypatch, delay: float, status: int)
 async def test_an_opening_waits_past_the_connect_bound_for_a_slow_initialized_answer(monkeypatch):
     # A 404 that comes after the connect bound but within the call timeout fails the opening,
     # so the call goes to a new session instead of after it, onto a session it ended.
-    with pytest.raises(client_module.SessionOpenFailed, match="HTTP 404.*not sent"):
+    with pytest.raises(client_module.SessionOpenFailed, match="HTTP 404"):
         await _opening_with_slow_initialized(monkeypatch, delay=0.3, status=404)
     # A refusal to a notification keeps the session (logged and ignored).
     assert await _opening_with_slow_initialized(monkeypatch, 0.3, 400) == "initialized"
@@ -1180,7 +1180,7 @@ async def test_an_opening_waits_past_the_connect_bound_for_a_slow_initialized_an
 
 @pytest.mark.asyncio
 async def test_an_initialized_notification_never_answered_fails_the_opening_not_sent(monkeypatch):
-    with pytest.raises(client_module.SessionOpenFailed, match="did not answer.*not sent"):
+    with pytest.raises(client_module.SessionOpenFailed, match="did not answer"):
         await _opening_with_slow_initialized(monkeypatch, delay=5, status=202)
 
 
@@ -1230,7 +1230,7 @@ async def test_a_server_error_to_a_stdio_initialize_is_passed_on_not_a_failed_op
 
     with pytest.raises(MCPError, match="server busy"):
         await opening("server busy, try later")
-    with pytest.raises(client_module.SessionOpenFailed, match="not sent"):
+    with pytest.raises(client_module.SessionOpenFailed, match="failed while it opened"):
         await opening("Connection closed")
 
 
@@ -1256,12 +1256,11 @@ async def test_the_clients_reply_to_a_server_request_waits_briefly_and_a_slow_an
 
 
 @pytest.mark.asyncio
-async def test_a_request_that_could_not_connect_is_answered_as_not_sent():
-    # httpx2 raises ConnectError before a byte of the request left: the SDK reported it as the
-    # transport's end, and a call as "may have run". Once open, the watch answers the request
-    # with an error that says it was not sent (``not_sent_by_watch``); while the session opens,
-    # the ConnectError is raised as before.
-    from mcp.shared.exceptions import MCPError
+async def test_a_request_that_could_not_connect_fails_alone_and_the_session_goes_on():
+    # httpx2 raises ConnectError before a byte of the request left: the SDK would take it as the
+    # transport's end, and fail every call on the session. Once open, the watch answers this
+    # request alone with an error (a call reports its outcome as unknown, ``nooa.mcp.tool``);
+    # while the session opens, the ConnectError is raised as before ("could not open").
     from mcp.types import ErrorData
 
     call = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "t"}}
@@ -1281,12 +1280,8 @@ async def test_a_request_that_could_not_connect_is_answered_as_not_sent():
                 continue
             answer = await http.post("https://example.test/mcp", json=call)
         error = ErrorData.model_validate(answer.json()["error"])
-        assert answer.json()["id"] == 7 and "not sent" in error.message
-        assert client_module.not_sent_by_watch(MCPError.from_error_data(error))
+        assert answer.json()["id"] == 7 and "could not be reached" in error.message
         assert not watch.failed.done()
-    # A server cannot send the mark: it is random per process.
-    forged = ErrorData(code=-32603, message="x", data={"nooa_not_sent": "guess"})
-    assert not client_module.not_sent_by_watch(MCPError.from_error_data(forged))
 
 
 def _granted_server_client() -> MagicMock:
