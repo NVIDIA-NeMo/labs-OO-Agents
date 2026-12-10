@@ -6,6 +6,17 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Gym worker (`nooa_bench.gym_worker`): two changes to what the worker reads and writes.
+  - The worker writes the episode so far after every model call, without the
+    request bodies, under the stop reason `checkpoint`. A worker that is killed
+    without warning (SIGKILL, or the kernel ending it for memory) still leaves
+    the work so far in its result file. A `checkpoint` result is not a finished
+    episode. A worker that ends by its own code without a final result removes
+    it, so SIGINT, an internal cancellation or a crash leave no result, as
+    before. `run_gym_episode` takes `checkpoint=` for callers of their own.
+  - The payload may name its `payload_version` (now 1). The worker refuses a
+    version it does not read, so a Gym agent and a NOOA that do not match fail
+    at once and say why, and the result's `runtime` names the version written.
 - Dependencies (#740): `nooa[mcp]` needs `mcp>=2.3,<2.4` and `httpx2>=2.10`
   (mcp 1.x is no longer supported); `nooa.mcp` and nooa-atom's sign-in raise
   `httpx2` errors and the SDK's `MCPError` (was `McpError`).

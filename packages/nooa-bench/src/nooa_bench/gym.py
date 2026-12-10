@@ -23,6 +23,7 @@ its own binder.
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import json
 import keyword
@@ -244,6 +245,8 @@ class _RecordingClient(ResponsesClient):
         self._slot_of: dict[int, _PolicySlot] = {}
         self._episode_policy_guard: Any = None
         self._required_episode_policy: Any = None
+        # Called after every completed model call, so the episode runner can checkpoint.
+        self._after_call: Callable[[], None] | None = None
         self._http.httpx_async.event_hooks = {
             "request": [self._on_request],
             "response": [self._on_response],
@@ -338,6 +341,11 @@ class _RecordingClient(ResponsesClient):
             record.response = response.json()
         except ValueError:
             record.response = {"_raw": response.text}
+        if self._after_call is not None:
+            try:
+                self._after_call()
+            except Exception:  # a checkpoint that cannot be written must not fail the model call
+                logger.warning("The episode checkpoint could not be written", exc_info=True)
 
     async def acall(
         self, messages: Any, tools: Any = None, output_model: Any = None, **kwargs: Any
@@ -454,6 +462,24 @@ def resource_tools(
             )
         )
     return tools
+
+
+def _checkpointed(tool: Tool, checkpoint: Callable[[], None]) -> Tool:
+    """``tool``, taking a checkpoint when a call to it ends, whether it returned or raised."""
+    inner = tool.callable
+
+    @functools.wraps(inner)
+    async def call(*args: Any, **arguments: Any) -> Any:
+        try:
+            result = inner(*args, **arguments)
+            return await result if inspect.isawaitable(result) else result
+        finally:
+            try:
+                checkpoint()
+            except Exception:  # a checkpoint that cannot be written must not fail the tool call
+                logger.warning("The episode checkpoint could not be written", exc_info=True)
+
+    return replace(tool, callable=call)
 
 
 def _skill_method(tool: Tool) -> Callable[..., Awaitable[Any]]:
@@ -1212,6 +1238,7 @@ async def run_gym_episode(
     bind_tools: ToolBinder = bind_gym_tools,
     interrupt: Callable[[], str | None] | None = None,
     snapshot: Callable[[Callable[[str], GymEpisode]], None] | None = None,
+    checkpoint: Callable[[GymEpisode], None] | None = None,
     policy_required: bool = False,
     policy_path: str | Path | None = None,
 ) -> GymEpisode:
@@ -1235,6 +1262,10 @@ async def run_gym_episode(
     far under a given stop reason. A caller that must checkpoint on a deadline (the worker,
     inside the supervisor's TERM grace) renders and writes it synchronously, before the
     cancelled agent's own cleanup gets to run.
+    ``checkpoint`` is called after every completed model call with the episode so far, under
+    the stop reason ``checkpoint``. A caller that writes it down (the worker) leaves the work
+    so far behind even if the process is killed without warning. Such an episode is not a
+    finished one: whoever reads it decides what the end of the process means.
     """
     model_calls: list[ModelCallRecord] = []
     tool_calls: list[ToolCallRecord] = []
@@ -1260,7 +1291,9 @@ async def run_gym_episode(
     required = policy_required
     gap_receipt: dict[str, Any] | None = None
 
-    def render(stop: str, *, error: str | None = None, return_value: Any = None) -> GymEpisode:
+    def render(
+        stop: str, *, error: str | None = None, return_value: Any = None, verdict: bool = True
+    ) -> GymEpisode:
         output_items, conversation, terminal_response_id = _terminal(model_calls)
         # A finished run's last tool calls ran, but no later request carried their outputs.
         answered = {
@@ -1297,7 +1330,13 @@ async def run_gym_episode(
             compactions=compactions,
         )
         nonlocal gap_receipt
-        if required or client._required_episode_policy is not None:
+        policy = required or client._required_episode_policy is not None
+        if policy and not verdict:
+            # A checkpoint in the middle of the run: the policy's receipt is not read, written or
+            # judged for it, so a checkpoint can never change the rollout's verdict. The episode
+            # only says that a policy applies and that it carries no verdict.
+            episode.runtime.update(benchmark_policy_required="true")
+        elif policy:
             guard = client._required_episode_policy
             if guard is None:
                 if gap_receipt is None:
@@ -1342,6 +1381,18 @@ async def run_gym_episode(
 
     if snapshot is not None:
         snapshot(lambda stop: render(stop, error=interrupted))
+    if checkpoint is not None:
+        client._after_call = lambda: checkpoint(
+            render(
+                "checkpoint",
+                error="the worker ended before it wrote a final result",
+                verdict=False,
+            )
+        )
+        # Also after every task tool call: a tool can change the Resources server's cookies,
+        # and a worker killed during the next model request must leave those behind, or the
+        # verifier would not reach the session the tools acted on.
+        tools = [_checkpointed(tool, client._after_call) for tool in tools or ()]
     try:
         agent = agent_factory(client)
         try:
