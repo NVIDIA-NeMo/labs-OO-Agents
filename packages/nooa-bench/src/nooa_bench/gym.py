@@ -23,6 +23,7 @@ its own binder.
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import json
 import keyword
@@ -461,6 +462,24 @@ def resource_tools(
             )
         )
     return tools
+
+
+def _checkpointed(tool: Tool, checkpoint: Callable[[], None]) -> Tool:
+    """``tool``, taking a checkpoint when a call to it ends, whether it returned or raised."""
+    inner = tool.callable
+
+    @functools.wraps(inner)
+    async def call(*args: Any, **arguments: Any) -> Any:
+        try:
+            result = inner(*args, **arguments)
+            return await result if inspect.isawaitable(result) else result
+        finally:
+            try:
+                checkpoint()
+            except Exception:  # a checkpoint that cannot be written must not fail the tool call
+                logger.warning("The episode checkpoint could not be written", exc_info=True)
+
+    return replace(tool, callable=call)
 
 
 def _skill_method(tool: Tool) -> Callable[..., Awaitable[Any]]:
@@ -1370,6 +1389,10 @@ async def run_gym_episode(
                 verdict=False,
             )
         )
+        # Also after every task tool call: a tool can change the Resources server's cookies,
+        # and a worker killed during the next model request must leave those behind, or the
+        # verifier would not reach the session the tools acted on.
+        tools = [_checkpointed(tool, client._after_call) for tool in tools or ()]
     try:
         agent = agent_factory(client)
         try:

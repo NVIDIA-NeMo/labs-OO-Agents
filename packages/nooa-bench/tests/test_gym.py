@@ -932,6 +932,51 @@ async def test_an_interrupted_episode_propagates_the_cancellation_by_default():
         await task
 
 
+async def test_the_episode_is_checkpointed_after_every_task_tool_call():
+    """A tool can change the Resources server's cookies. The checkpoint taken when the call ends
+    holds them, so a worker killed during the next model request still leaves them behind."""
+    from nooa.unifiedllm import Tool
+
+    cookies = {"sid": "start"}
+
+    async def login() -> str:
+        cookies["sid"] = "after-login"
+        return "ok"
+
+    async def broken() -> str:
+        cookies["sid"] = "after-broken"
+        raise RuntimeError("tool failed")
+
+    bound: list[Tool] = []
+    seen: list[dict[str, str]] = []
+
+    async def turn(agent):
+        assert await bound[0].callable() == "ok"
+        with pytest.raises(RuntimeError, match="tool failed"):
+            await bound[1].callable()
+        return "done"
+
+    def failing_checkpoint(item) -> None:
+        seen.append(dict(item.resource_cookies))
+        raise OSError("disk full")  # a failed save never fails the tool call
+
+    episode = await run_gym_episode(
+        lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+        turn,
+        model_url="http://127.0.0.1:1/v1",
+        resource_cookies=cookies,
+        tools=[
+            Tool(name="login", description="Log in.", callable=login),
+            Tool(name="broken", description="Fail.", callable=broken),
+        ],
+        bind_tools=lambda agent, tools: bound.extend(tools),
+        checkpoint=failing_checkpoint,
+    )
+    assert episode.stop_reason == "completed", episode.error
+    assert seen == [{"sid": "after-login"}, {"sid": "after-broken"}]
+    assert [tool.name for tool in bound] == ["login", "broken"]
+
+
 async def test_the_episode_is_checkpointed_after_every_model_call():
     log: list[dict] = []
     server, task, port = await _serve(_responses_app(log))
