@@ -15,8 +15,6 @@ from nooa_atom.skills.mcp_auth import PastedSignIn, SignInTimeoutError, _Authori
 from nooa_atom.skills.mcp_servers import MCPSignInRequired, _PendingSignIn
 from test_mcp_servers import approve
 
-from nooa.mcp import client as mcp_client
-
 servers = fixtures.servers
 oauth_server = fixtures.oauth_server
 
@@ -234,59 +232,6 @@ async def test_cancelling_connect_before_url_registration_drains_discovery(serve
     assert signin._pasted.cancelled()
     assert servers._connecting == set()
     assert servers._signins == {}
-
-
-async def test_httpx_network_timeout_is_not_paused_with_human_wait(monkeypatch):
-    from contextlib import asynccontextmanager
-
-    from nooa_atom.skills.mcp_auth import AuthorizedHTTPClient
-
-    started = asyncio.Event()
-    release = asyncio.Event()
-
-    async def stalled(reader, writer):
-        try:
-            await reader.read(1)
-            started.set()
-            await release.wait()
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-    server = await asyncio.start_server(stalled, "127.0.0.1", 0)
-    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/mcp"
-    signin = PastedSignIn(timeout=1)
-
-    @asynccontextmanager
-    async def transport(url, *, http_client):
-        # Test the real HTTPX client the production transport receives, while
-        # an unrelated human callback is holding the response budget paused.
-        async with signin.response_budget(0.05) as budget:
-            assert budget.when() is None
-            await http_client.get(url)
-        yield  # unreachable: the stalled socket must hit HTTPX read timeout
-
-    monkeypatch.setattr(mcp_client, "streamable_http_client", transport)
-    callback = asyncio.create_task(signin.callback())
-    await asyncio.sleep(0)
-    client = AuthorizedHTTPClient(
-        url,
-        provider=httpx2.Auth(),
-        signin=signin,
-        tool_call_timeout=timedelta(seconds=0.05),
-    )
-    try:
-        with pytest.raises(httpx2.ReadTimeout):
-            async with client.connect_to_server():
-                pass
-        assert started.is_set()
-        assert not callback.done()
-    finally:
-        release.set()
-        server.close()
-        await server.wait_closed()
-        callback.cancel()
-        await asyncio.gather(callback, return_exceptions=True)
 
 
 async def test_external_pending_task_cancellation_is_reported(servers, oauth_server):

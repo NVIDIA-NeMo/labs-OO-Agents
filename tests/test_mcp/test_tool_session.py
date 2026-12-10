@@ -368,7 +368,6 @@ async def test_a_client_side_error_keeps_the_session():
 @pytest.mark.parametrize(
     "failure",
     [
-        "timed-out",
         "connection-closed",
         # The SDK's parse error and "Server returned an error response" are no longer told from a
         # server's answer by their words: they keep the session (see the test below).
@@ -381,7 +380,6 @@ async def test_a_client_side_error_keeps_the_session():
         httpx2.ReadError("the connection broke"),
     ],
     ids=[
-        "timeout",
         "connection-closed",
         "connection-error",
         "http-500",
@@ -506,9 +504,9 @@ async def test_the_words_session_terminated_alone_are_a_server_answer(code):
 
 
 @pytest.mark.asyncio
-async def test_a_call_that_timed_out_leaves_the_other_calls_in_flight_to_finish():
-    # One slow call must not fail its siblings. The session takes no new call and closes after
-    # the calls that were in flight.
+async def test_a_call_that_timed_out_fails_alone_and_the_session_goes_on():
+    # A timeout fails that call only: its sibling in flight finishes, and the next call goes to
+    # the same session.
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
@@ -516,14 +514,14 @@ async def test_a_call_that_timed_out_leaves_the_other_calls_in_flight_to_finish(
     client.script += [release, "timed-out"]
     sibling = asyncio.ensure_future(tool._call_tool("bump"))
     await asyncio.sleep(0.01)
-    with pytest.raises(RuntimeError, match="timed out"):
+    with pytest.raises(
+        RuntimeError, match="timed out; it may still be running, and the session goes on"
+    ):
         await tool._call_tool("bump")
-    assert client.open_now == 1 and not sibling.done()  # still open for the sibling
-    assert await tool._call_tool("bump") == "bump:1"  # a new call uses a new session
+    assert await tool._call_tool("bump") == "bump:4"  # the same session
     release.set()
     assert await sibling == "bump:2"
-    await _until(lambda: client.open_now == 1)  # the first session closed after its last call
-    assert client.opened == 2
+    assert (client.opened, client.open_now) == (1, 1)
     await close_tool(tool)
 
 
@@ -984,19 +982,13 @@ async def test_a_server_answer_that_only_resembles_a_dead_session_keeps_the_sess
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "answer",
-    [_answer(CONNECTION_CLOSED, "Connection closed"), _answer(REQUEST_TIMEOUT, "anything")],
-    ids=["connection-closed", "timeout-code"],
-)
-async def test_an_error_the_sdk_gives_up_with_ends_the_session(answer):
-    # The SDK's writer ended ("Connection closed": every later call failed at once) or the call
-    # took its whole timeout: the next call opens a new session. A server that sends the same
-    # answer itself only costs a new session.
+async def test_the_sdks_connection_closed_ends_the_session():
+    # The SDK's writer ended ("Connection closed": every later call failed at once): the next
+    # call opens a new session. A server that sends the same answer itself only costs a new one.
     client = _Client()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
-    client.script.append(answer)
+    client.script.append(_answer(CONNECTION_CLOSED, "Connection closed"))
     with pytest.raises(RuntimeError, match="its outcome is unknown"):
         await tool._call_tool("bump")
     assert await tool._call_tool("bump") == "bump:1"
@@ -2057,28 +2049,26 @@ async def test_a_real_listing_that_breaks_off_after_a_call_fails_it_at_once(frag
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fragile_server", ["sse", "json"], indirect=True)
-async def test_a_real_call_that_times_out_ends_its_session_and_the_next_call_opens_one(
-    fragile_server,
-):
-    # httpx2's read timeout of the timed-out call's JSON POST ends the SDK's transport: a sibling
-    # in flight on it fails (outcome unknown, not sent again); the next call opens a new session.
-    tool = MCPTool(
-        MCPStreamableHTTPClient(url=fragile_server["url"], tool_call_timeout=timedelta(seconds=2)),
-        "fragile",
+async def test_a_real_call_that_times_out_fails_alone_and_the_session_goes_on(fragile_server):
+    # The SDK's timeout is the call's only clock (httpx2 has no read timeout): the timed-out
+    # call's POST stays open, the sibling finishes, and later calls use the same session, also
+    # after the call timeout passed again.
+    client = MCPStreamableHTTPClient(
+        url=fragile_server["url"], tool_call_timeout=timedelta(seconds=2)
     )
+    tool = MCPTool(client, "fragile")
     try:
         assert await tool._call_tool("bump") == "ok"
+        session_id = client.mcp_session_id
         late = asyncio.create_task(tool._call_tool("slow", {"seconds": 30}))
         await asyncio.sleep(1)
         sibling = asyncio.create_task(tool._call_tool("slow", {"seconds": 1.5}))
-        with pytest.raises(RuntimeError, match="timed out"):
+        with pytest.raises(RuntimeError, match="timed out; it may still be running"):
             await late
-        if fragile_server["mode"] == "json":
-            with pytest.raises(RuntimeError, match="its outcome is unknown"):
-                await sibling
-        else:  # the SDK reads an SSE reply's error itself: the transport goes on
-            assert await sibling == "done"
+        assert await sibling == "done"
+        await asyncio.sleep(2.5)
         assert await tool._call_tool("bump") == "ok"
+        assert client.mcp_session_id == session_id is not None
         assert _runs(fragile_server).count("slow") == 2
     finally:
         await close_tool(tool)
@@ -2724,3 +2714,48 @@ async def test_a_close_after_the_caller_cancelled_still_waits_for_the_request_cl
     await asyncio.sleep(0.2)  # the owner took the cancel: the attempt waits for the cleanup
     await close_tool(tool)
     assert cleaned.is_set()
+
+
+_STDIO_SLOW = """
+import os
+import anyio
+from mcp.server.mcpserver import MCPServer
+
+app = MCPServer("slow-stdio")
+
+
+@app.tool()
+async def slow(seconds: float) -> str:
+    await anyio.sleep(seconds)
+    return "done"
+
+
+@app.tool()
+def pid() -> int:
+    return os.getpid()
+
+
+app.run()
+"""
+
+
+@pytest.mark.asyncio
+async def test_a_stdio_call_that_times_out_fails_alone_and_the_process_goes_on(tmp_path):
+    # The server's process is the session's state: a timeout must not end it.
+    script = tmp_path / "slow_stdio.py"
+    script.write_text(_STDIO_SLOW)
+    client = MCPStdioClient(
+        command=sys.executable, args=[str(script)], tool_call_timeout=timedelta(seconds=1)
+    )
+    tool = MCPTool(client, "slow-stdio")
+    try:
+        first = await tool._call_tool("pid")
+        late = asyncio.create_task(tool._call_tool("slow", {"seconds": 30}))
+        await asyncio.sleep(0.5)
+        sibling = asyncio.create_task(tool._call_tool("slow", {"seconds": 0.8}))
+        with pytest.raises(RuntimeError, match="timed out; it may still be running"):
+            await late
+        assert await sibling == "done"
+        assert await tool._call_tool("pid") == first  # the same process, so the same session
+    finally:
+        await close_tool(tool)

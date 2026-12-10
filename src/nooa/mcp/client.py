@@ -105,21 +105,21 @@ async def open_watched_session(
     make_session: Callable[[Any, Any], ClientSession],
     *,
     headers: dict[str, str] | None,
-    seconds: float,
     auth: httpx2.Auth | None = None,
 ) -> AsyncGenerator[ClientSession, None]:
     """Open a streamable-HTTP session that ``watch`` watches; yield the SDK's session once open.
 
     ``make_session(read, write)`` makes the SDK's session over the transport's streams. Its
-    httpx2 client waits ``seconds`` (a tool call's timeout) for a read and
-    ``CONNECT_TIMEOUT_SECONDS`` to connect. An opening the watch saw refused with HTTP 401 raises
+    httpx2 client waits ``CONNECT_TIMEOUT_SECONDS`` to connect and has no read timeout: the SDK's
+    request timeout is the only clock a call has (an httpx2 timeout of one POST would end the whole
+    transport, the session's other calls with it). An opening the watch saw refused with HTTP 401 raises
     that ``httpx2.HTTPStatusError`` (the SDK reports it as "Server returned an error response"),
     so that the token can be refreshed.
     """
     http_client = watch.watch(
         httpx2.AsyncClient(
             headers=headers or None,
-            timeout=httpx2.Timeout(seconds, connect=CONNECT_TIMEOUT_SECONDS),
+            timeout=httpx2.Timeout(None, connect=CONNECT_TIMEOUT_SECONDS),
             auth=auth,
         )
     )
@@ -433,7 +433,6 @@ class MCPStreamableHTTPClient(MCPBaseClient):
                 watch,
                 lambda read, write: ClientSession(read, write, read_timeout_seconds=seconds),
                 headers=self._headers,
-                seconds=seconds,
             ) as session:
                 yield session
         finally:

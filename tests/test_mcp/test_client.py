@@ -390,11 +390,11 @@ async def test_streamable_http_applies_tool_call_timeout(
     streamable_http_client: MCPStreamableHTTPClient,
     mock_client_session: AsyncMock,
 ):
-    """streamable-http gives httpx2 and the session the caller's tool_call_timeout.
+    """streamable-http gives the session the caller's tool_call_timeout: its only clock.
 
-    The transport has no timeout arguments of its own and uses whatever client it is
-    handed, so an httpx2 client built without one caps every tool call at httpx2's 5s
-    default no matter what tool_call_timeout says.
+    The transport uses whatever httpx2 client it is handed; httpx2's own 5s default (or any read
+    timeout) would end the whole transport when one call's POST waits longer, so the client has
+    no read, write or pool timeout.
     """
     with (
         patch("nooa.mcp.client.httpx2.AsyncClient") as mock_async_client,
@@ -408,8 +408,7 @@ async def test_streamable_http_applies_tool_call_timeout(
             pass
 
     timeout = mock_async_client.call_args.kwargs["timeout"]
-    assert timeout.read == 90
-    assert timeout.write == 90
+    assert timeout.read is timeout.write is timeout.pool is None
     # Opening the connection is not a tool call and keeps its own short budget.
     assert timeout.connect == 5.0
     assert mock_session_class.call_args.kwargs["read_timeout_seconds"] == 90

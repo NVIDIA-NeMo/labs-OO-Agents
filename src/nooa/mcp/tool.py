@@ -743,6 +743,8 @@ class MCPCallOutcomeUnknown(ConnectionError, RuntimeError):
 
     def __init__(self, server: str, tool: str, cause: str | BaseException) -> None:
         details = cause if isinstance(cause, str) else _describe_exceptions([cause])
+        if isinstance(cause, MCPError) and cause.error.code == REQUEST_TIMEOUT:
+            details += "; it may still be running, and the session goes on"
         super().__init__(
             f"MCP server {server!r}: the call to {tool!r} failed ({details}); its outcome is "
             "unknown, so it was not repeated. Check whether it took effect before calling it again."
@@ -782,7 +784,8 @@ def _unauthorized(exc: BaseException | None) -> bool:
 
 
 # Errors after which a session takes no further call: its transport broke. A server's own JSON-RPC
-# error answer (``MCPError``) keeps the session, but for the SDK's own two (``_breaks_session``).
+# error answer (``MCPError``) and a call's timeout keep the session, but for the SDK's own
+# "Connection closed" (``_closed``).
 _BREAKING = (
     anyio.ClosedResourceError,
     anyio.BrokenResourceError,
@@ -793,10 +796,9 @@ _BREAKING = (
 )
 
 
-# The errors the SDK raises itself when it gives up: its writer ended ("Connection closed": every
-# later call fails at once with it; the session's task says why), or the call took its whole
-# timeout (a server stuck on it may answer no later call either). A server's own -32000 ("server
-# error") with other words keeps the session.
+# The error the SDK raises itself when its writer ended ("Connection closed": every later call
+# fails at once with it; the session's task says why). A server's own -32000 ("server error") with
+# other words keeps the session.
 def _closed(exc: BaseException | None) -> bool:
     return exc is not None and any(
         isinstance(leaf, MCPError)
@@ -806,11 +808,7 @@ def _closed(exc: BaseException | None) -> bool:
 
 
 def _breaks_session(exc: BaseException) -> bool:
-    return _closed(exc) or any(
-        isinstance(leaf, _BREAKING)
-        or (isinstance(leaf, MCPError) and leaf.error.code == REQUEST_TIMEOUT)
-        for leaf in _flatten_exceptions(exc)
-    )
+    return _closed(exc) or any(isinstance(leaf, _BREAKING) for leaf in _flatten_exceptions(exc))
 
 
 # --- what the owner needs of a client ------------------------------------------------------------
@@ -1492,8 +1490,8 @@ async def _attempt(conn: _Conn, session: Session, call: _Call) -> _Outcome:
     """The one attempt of ``call`` on ``conn``'s open ``session``: send, await, say what it got.
 
     A failed call breaks its session when the session ended, its client reported it ended, or
-    its error says the transport broke or the SDK gave up on it (``_breaks_session``); the
-    session's task then says why it ended. A server's own error answer keeps the session.
+    its error says the transport broke (``_breaks_session``); the session's task then says why it
+    ended. A server's own error answer and a timeout keep the session.
     """
     request = asyncio.ensure_future(session.call_tool(call.name, call.args))
     try:  # the race: a transport's error reaches the session's task, not the call
@@ -1606,10 +1604,9 @@ class MCPTool:
     session could not open fails with ``MCPCallNotSent``; one that failed after it was sent fails
     with ``MCPCallOutcomeUnknown`` (it may have run), and the next call opens a new session if
     that one broke. The one exception: a call to a tool the server marked read-only whose
-    stateful session the server lost (HTTP 404) goes once to a new session. One call's timeout
-    ends its session too, once the other calls in flight on it are done: the server's state for
-    the session (a stdio server's process) goes with it. A client sets ``reuse_session = False``
-    to get a session per call.
+    stateful session the server lost (HTTP 404) goes once to a new session. A call's timeout fails
+    that call alone: the session goes on. A client sets ``reuse_session = False`` to get a session
+    per call.
     A shallow copy shares the owner and its session; a deep copy gets a fresh one.
 
     Example Usage:

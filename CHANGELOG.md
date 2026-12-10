@@ -30,12 +30,13 @@ to follow semantic versioning.
   (`readOnlyHint`) is resent once on a new session.
   The next call opens a new session when the last one broke. That happens on
   a transport error, on the SDK's own "Connection closed" (code -32000, those
-  exact words) or a timeout (code -32001, even when the server sends it), on
-  HTTP 404 to a POST that carried the server's `Mcp-Session-Id`, and on HTTP
+  exact words), on HTTP 404 to a POST that carried the server's `Mcp-Session-Id`, and on HTTP
   401 when the client has no `httpx2.Auth`
   (`nooa.mcp.client.SessionWatch`, one httpx2 response hook). Every other
   call in flight on a session that ended fails with its outcome unknown. A
-  server's own JSON-RPC error answer keeps the session.
+  server's own JSON-RPC error answer keeps the session, and so does a call's
+  timeout: it fails that call alone ("... it may still be running, and the
+  session goes on ...", outcome unknown).
   Any other HTTP failure is reported by the SDK, in its words. A 429 or a 503
   to a call reads "Server returned an error response", without the status
   (previously "refused the request with HTTP 429"). So does an HTTP error to
@@ -44,17 +45,17 @@ to follow semantic versioning.
   reply to a server's request, is ignored; a call that waits on that reply
   fails at its timeout. A notification the server never answers ends the
   SDK's writer at the read timeout; the next call fails "Connection closed"
-  and opens a new session. A request that cannot connect, or a JSON reply
-  slower than the read timeout (the call's timeout), ends the transport, and
-  the other calls in flight on it fail with their outcome unknown (beside an
-  SSE reply they go on). The event stream's GET and the session's DELETE use
-  the call timeout; the close cancels a DELETE that is still hanging after the
+  and opens a new session. A request that cannot connect ends the transport,
+  and the other calls in flight on it fail with their outcome unknown. The
+  session's httpx2 client has only a connect timeout: the SDK's call timeout
+  is a call's one clock (an httpx2 read timeout of one POST ended the whole
+  transport). The close cancels a DELETE that is still hanging after the
   close's bound.
   In nooa-atom, forgetting a sign-in disconnects that URL in every view of
   the agent tree.
   Known limits:
-  - One call's timeout ends its session, and the server's state with it (a
-    stdio process).
+  - A server stuck for good makes every later call wait its full timeout; the
+    session is not replaced (as in Codex).
   - The OAuth provider's lock serializes JSON replies.
   - When the event stream's GET fails, the server's own messages are lost.
   - A call sent on a session that had died unnoticed (a killed stdio server)

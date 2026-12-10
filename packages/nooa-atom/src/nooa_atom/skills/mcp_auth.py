@@ -448,7 +448,7 @@ class PastedSignIn:
     async def response_budget(self, seconds: float) -> AsyncGenerator[asyncio.Timeout, None]:
         """An MCP response deadline, paused only while awaiting human input.
 
-        HTTPX still enforces network I/O deadlines. The SDK's own response
+        HTTPX enforces only the connect deadline. The SDK's own response
         deadline cannot be paused, so the authorized session uses this one.
         """
         async with asyncio.timeout(None if self._waiting else seconds) as budget:
@@ -1148,7 +1148,6 @@ class AuthorizedHTTPClient(MCPBaseClient):
             SessionWatch(),
             lambda read, write: _AuthorizedSession(read, write, self._signin, seconds),
             headers=self._headers,
-            seconds=seconds,
             auth=self._provider,
         ) as session:
             yield session
