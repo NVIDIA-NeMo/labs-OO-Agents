@@ -21,10 +21,15 @@ from nooa.llm import (
     load_llm,
 )
 from nooa.llm.loader import (
+    RESERVED_KEYS,
     _connection_key,
+    _connections,
     _limiter_key,
     _parse_entry,
+    compose_config_text,
+    parse_config_text,
     read_llm_config,
+    scoped_connections,
 )
 from nooa.llm.registry import register_adapter
 from tests.llm.loader_fakes import (
@@ -675,6 +680,79 @@ async def test_close_closes_every_client_and_empties_the_cache():
     new = built().options
     assert new["http_client"] is not old["http_client"]
     assert isinstance(new["http_client"], FakeClient)
+
+
+async def test_scoped_connections_close_only_the_clients_added_inside():
+    load_entry(entry())
+    host = built().options
+    async with scoped_connections():
+        load_entry(entry(model="m-2"))  # the same endpoint: the host's clients, reused
+        assert built().options["http_client"] is host["http_client"]
+        load_entry(entry(base_url="https://other.example/v1"))
+        added = built().options
+        assert len(_connections) == 1  # built for the block alone, not shared
+    assert added["http_client"].closed == 1 and added["sync_http_client"].closed == 1
+    assert host["http_client"].closed == 0 and host["sync_http_client"].closed == 0
+    assert list(_connections) == [_connection_key(_parse_entry(entry()))]
+
+
+async def test_a_host_load_while_a_scope_is_open_keeps_its_clients():
+    scope_open = asyncio.Event()
+
+    async def host_load():
+        await scope_open.wait()
+        load_entry(entry(base_url="https://host.example/v1"))
+        return built().options
+
+    host = asyncio.create_task(host_load())  # the host's own task, outside the block
+    async with scoped_connections():
+        scope_open.set()
+        host_options = await host
+        load_entry(entry(base_url="https://other.example/v1"))
+        added = built().options
+    assert added["http_client"].closed == 1
+    assert host_options["http_client"].closed == 0
+    host_key = _connection_key(_parse_entry(entry(base_url="https://host.example/v1")))
+    assert _connections[host_key]["http_client"] is host_options["http_client"]
+
+
+async def test_a_load_after_the_scope_ended_uses_the_shared_cache():
+    scope_ended = asyncio.Event()
+
+    async def late_load():  # started in the block, loads after it ended
+        await scope_ended.wait()
+        load_entry(entry(base_url="https://late.example/v1"))
+        return built().options
+
+    async with scoped_connections():
+        late = asyncio.create_task(late_load())
+    scope_ended.set()
+    late_options = await late
+    late_key = _connection_key(_parse_entry(entry(base_url="https://late.example/v1")))
+    # In the shared cache, so close_llm_connections closes it.
+    assert _connections[late_key]["http_client"] is late_options["http_client"]
+    await close_llm_connections()
+    assert late_options["http_client"].closed == 1
+
+
+async def test_scoped_connections_close_also_after_an_error():
+    with pytest.raises(RuntimeError, match="boom"):
+        async with scoped_connections():
+            load_entry(entry())
+            added = built().options
+            raise RuntimeError("boom")
+    assert added["http_client"].closed == 1
+    assert not _connections
+
+
+def test_config_text_is_read_as_the_loader_reads_files(tmp_path):
+    text = "models:\n  m:\n    adapter: fake\n    levels: [off, on]\n    flag: true\n"
+    path = tmp_path / "model_config.yaml"
+    path.write_text(text)
+    assert parse_config_text(text)["models"] == read_llm_config(path, trust_project_config=False)
+    assert parse_config_text(text)["models"]["m"]["levels"] == ["off", "on"]  # not booleans
+    assert compose_config_text(text).value[0][0].value == "models"
+    assert RESERVED_KEYS == ("adapter", "capabilities")
 
 
 async def test_close_goes_on_after_a_failing_client():
