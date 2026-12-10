@@ -32,6 +32,7 @@ from nooa.interactive import Done, NeedInput, Waiting
 from nooa.runtime.context_vars import capture_overflow
 from nooa.runtime.execution_namespace import ExecutionNamespace
 from nooa.strategies import CodeActV2, PredictStrategy  # noqa: F401
+from nooa_atom.agent.prefill import NotificationPrefill as _NotificationPrefill
 from nooa_atom.agent.work_manager import Job, JobEvent, Throttle, WorkManager
 from nooa_atom.agent.work_shell import CommandResult, Shell
 from nooa_atom.agent.work_subagent import Question, Subagent, note_running_job
@@ -1095,6 +1096,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
     @strategy(
         AtomCodeAct(
             config=CodeActConfig(
+                prefill=_NotificationPrefill(),
                 cell_timeout=1800.0,
                 max_result_retries=_MAX_RESULT_RETRIES,
                 postconditions=[require_role],
