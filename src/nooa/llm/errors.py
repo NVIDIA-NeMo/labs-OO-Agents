@@ -9,7 +9,8 @@ category: it says what happened.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from nooa.llm.types import LLMResponse
@@ -20,6 +21,7 @@ __all__ = [
     "CallTimeout",
     "ConfigError",
     "ContextExceeded",
+    "DecisionRefused",
     "MediaLimit",
     "MediaRejected",
     "ModelError",
@@ -142,6 +144,35 @@ class BadRequest(ModelError):
     """The provider rejected the request, or the call failed in an unexpected way."""
 
 
+class DecisionRefused(Refused):
+    """A decision model refused to answer one or more questions; not retried.
+
+    ``questions`` names the refused questions, in request order. ``raw`` is
+    the response body as the service sent it (read-only), with the answers
+    to the other questions: opaque like ``LLMResponse.raw_response``, for
+    logs and debugging; its shape is the service's and may change.
+    A ``Refused`` because sending the same request again gets the same
+    refusal; ``reason`` and ``partial`` are always ``None``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        questions: tuple[str, ...] = (),
+        raw: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.questions = tuple(questions)
+        self.raw = raw
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (
+            _rebuild_refused,
+            (type(self), self.message, self.questions, self.raw),
+        )
+
+
 class AuthError(ModelError):
     """Missing, wrong or unauthorized credentials."""
 
@@ -163,3 +194,7 @@ def _state(error: OutputLimit | Refused) -> dict[str, object]:
 
 def _rebuild_with(cls, message, state) -> ModelError:
     return cls(message, **state)
+
+
+def _rebuild_refused(cls, message, questions, raw) -> ModelError:
+    return cls(message, questions=questions, raw=raw)
