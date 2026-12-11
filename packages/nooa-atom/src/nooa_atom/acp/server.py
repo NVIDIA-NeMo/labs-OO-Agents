@@ -62,6 +62,7 @@ from acp.schema import (
 
 from nooa.errors import GenerationError
 from nooa.mcp import MCPManager, MCPTool
+from nooa.media import Image
 from nooa.slash_dispatch import CoercionError
 from nooa.storage.sqlite import SessionAlreadyActiveError
 from nooa.strategies.codeact import MAX_ITERATIONS_MESSAGE, OUTPUT_TOKENS_EXHAUSTED_MESSAGE
@@ -98,6 +99,7 @@ from nooa_atom.session.session import (
     Session,
     SessionClosedError,
     TurnFailedError,
+    item_to_json,
 )
 from nooa_atom.session.store import (
     InvalidSessionIdError,
@@ -306,6 +308,10 @@ class AtomACPAgent:
         # Receipts of prompts still waiting for their turn, by session: Stop
         # answers them "cancelled" and withdraws the ones not yet consumed.
         self._prompts: dict[str, list[Receipt]] = {}
+        # Receipts of prompts, and of messages Pool handed over, that a Stop could not withdraw
+        # (the record was not written). They outlive their prompt request, so a later Stop can
+        # still take the message back.
+        self._unwithdrawn: dict[str, list[Receipt]] = {}
         # How many session/prompt requests of each session are waiting in
         # ``_finish``, and the messages Pool handed over with
         # ``_poolside/session_steer`` meanwhile (receipt, text), in order:
@@ -690,8 +696,13 @@ class AtomACPAgent:
         if not isinstance(session_id, str) or not isinstance(message_id, str):
             raise RequestError.invalid_params({"reason": "sessionId and messageId are strings"})
         session, _bridge = self._followed(session_id)
-        receipt = self._injects.get(session_id, {}).pop(message_id, None)
-        return {"revoked": receipt is not None and session.withdraw(receipt)}
+        # The receipt is dropped only once the withdrawal is done: if its record cannot be
+        # written the call fails, and the same message id can be revoked again.
+        injects = self._injects.get(session_id, {})
+        receipt = injects.get(message_id)
+        revoked = receipt is not None and session.withdraw(receipt)
+        injects.pop(message_id, None)
+        return {"revoked": revoked}
 
     async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
         del method, params
@@ -739,7 +750,7 @@ class AtomACPAgent:
         """
         del kwargs
         session, bridge = self._followed(session_id)
-        text = self._prompt_text(prompt)
+        text, media = self._prompt_parts(prompt)
         try:
             slash = _slash_invocation(text)
             if slash is not None:
@@ -749,8 +760,16 @@ class AtomACPAgent:
             if not await self._ask_trust(session, bridge):
                 await bridge.flush()
                 return PromptResponse(stop_reason="cancelled")
-            await self._request_title(session, text)
-            receipt = await session.submit(text, source=SOURCE)
+            # Refused before anything is admitted, the title request included.
+            try:
+                for medium in media:
+                    item_to_json(medium)
+            except ValueError as exc:
+                raise RequestError.invalid_params({"reason": str(exc)}) from None
+            if text.strip():
+                await self._request_title(session, text)
+            # A prompt with pictures is one user_messages item: the tuple (text, *pictures).
+            receipt = session.send_message(text, media=media, source=SOURCE)
             if self._pool_client:
                 bridge.publish(pool_input_event(receipt.item_id, dialects=self._pool_dialects))
             self._prompts.setdefault(session_id, []).append(receipt)
@@ -1168,16 +1187,43 @@ class AtomACPAgent:
         # A prompt request must be answered: a prompt whose message no turn
         # took is withdrawn and returns "cancelled"; the one the running turn
         # took returns "cancelled" with it. Injected messages stay queued.
-        for receipt in self._prompts.pop(session_id, []):
-            session.withdraw(receipt)
+        # A withdrawal whose record could not be written leaves its prompt queued. Its receipt
+        # is kept apart from the open prompts, because the prompt request may end (the session
+        # cancels it) while its message is still queued. Another Stop tries again; the receipt
+        # goes once the message is withdrawn or a turn has taken it.
+        tracked = self._prompts.get(session_id, [])
+        failed = self._unwithdrawn.pop(session_id, [])
+        still_failed: list[Receipt] = []
+        for receipt in [*failed, *(r for r in tracked if r not in failed)]:
+            try:
+                session.withdraw(receipt)
+            except Exception:
+                logger.warning(
+                    "Stop could not withdraw a queued prompt; it stays queued", exc_info=True
+                )
+                still_failed.append(receipt)
+                continue
+            with suppress(ValueError):
+                tracked.remove(receipt)
+        if still_failed:
+            self._unwithdrawn[session_id] = still_failed
+        if not tracked:
+            self._prompts.pop(session_id, None)
         # Messages Pool handed over during the prompt go with it: the ones
         # no turn took are withdrawn, so they do not run with no prompt
         # open, and listed, so none is lost silently.
-        stopped = [
-            text
-            for receipt, text in self._followers.pop(session_id, [])
-            if session.withdraw(receipt)
-        ]
+        # A follower whose withdrawal could not be recorded stays queued. Its receipt joins the
+        # ones another Stop tries again, and this Stop still cancels the running turn.
+        stopped: list[str] = []
+        for receipt, text in self._followers.pop(session_id, []):
+            try:
+                if session.withdraw(receipt):
+                    stopped.append(text)
+            except Exception:
+                logger.warning(
+                    "Stop could not withdraw a queued message; it stays queued", exc_info=True
+                )
+                self._unwithdrawn.setdefault(session_id, []).append(receipt)
         if stopped:
             listed = "\n".join(f"- {text}" for text in stopped)
             self._bridges[session_id].publish(
@@ -1532,22 +1578,39 @@ class AtomACPAgent:
                 bridge.publish(pool_input_event(entry.item_id, dialects=bridge.pool_dialects))
 
     @staticmethod
-    def _prompt_text(prompt: list[Any]) -> str:
+    def _prompt_parts(prompt: list[Any], *, images: bool = True) -> tuple[str, list[Image]]:
+        """A prompt's text and its pictures, in order. A prompt needs at least one of the two."""
         parts: list[str] = []
+        media: list[Image] = []
         for block in prompt:
             block_type = getattr(block, "type", None)
             if block_type == "text":
                 parts.append(block.text)
             elif block_type == "resource_link":
                 parts.append(f"Resource {block.name}: {block.uri}")
+            elif block_type == "image" and images:
+                data = getattr(block, "data", None)
+                media_type = getattr(block, "mime_type", None) or getattr(block, "mimeType", None)
+                if not isinstance(data, str) or not data or not isinstance(media_type, str):
+                    raise RequestError.invalid_params(
+                        {"reason": "An image block needs base64 data and a mimeType"}
+                    )
+                media.append(
+                    Image(data_url=f"data:{media_type};base64,{data}", media_type=media_type)
+                )
             else:
                 raise RequestError.invalid_params(
                     {"reason": f"Unsupported prompt content type: {block_type!r}"}
                 )
         text = "\n\n".join(parts)
-        if not text.strip():
+        if not text.strip() and not media:
             raise RequestError.invalid_params({"reason": "Prompt text must not be empty"})
-        return text
+        return text, media
+
+    @classmethod
+    def _prompt_text(cls, prompt: list[Any]) -> str:
+        """The text of a prompt that may not carry pictures (a steer or an injected message)."""
+        return cls._prompt_parts(prompt, images=False)[0]
 
 
 def _trace_as(session: Session) -> None:

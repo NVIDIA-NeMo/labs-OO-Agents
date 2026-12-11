@@ -8,12 +8,12 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
-import httpx
 import pytest
 
 pytest.importorskip("mcp")
 
 import anyio  # noqa: E402
+import httpx2  # noqa: E402
 from mcp import ClientSession, types  # noqa: E402
 from mcp.server.lowlevel import Server  # noqa: E402
 from mcp.types import PaginatedRequestParams  # noqa: E402
@@ -27,20 +27,14 @@ def _remote_tool(name: str) -> SimpleNamespace:
     return SimpleNamespace(
         name=name,
         description=f"Tool {name}",
-        inputSchema={"type": "object", "properties": {}},
+        input_schema={"type": "object", "properties": {}},
     )
 
 
-def _page(
-    *tool_names: str,
-    next_cursor: str | None = None,
-    snake_case: bool = False,
-) -> SimpleNamespace:
-    """Build an MCP list-tools page using either supported cursor field name."""
-    cursor_field = "next_cursor" if snake_case else "nextCursor"
+def _page(*tool_names: str, next_cursor: str | None = None) -> SimpleNamespace:
+    """Build an MCP list-tools page."""
     return SimpleNamespace(
-        tools=[_remote_tool(name) for name in tool_names],
-        **{cursor_field: next_cursor},
+        tools=[_remote_tool(name) for name in tool_names], next_cursor=next_cursor
     )
 
 
@@ -60,7 +54,7 @@ async def test_list_all_tools_follows_cursors_and_keeps_empty_pages():
     """Discovery must continue when an intermediate page contains no tools."""
     session = AsyncMock()
     session.list_tools.side_effect = [
-        _page("page_one", next_cursor="cursor-2", snake_case=True),
+        _page("page_one", next_cursor="cursor-2"),
         _page(next_cursor="cursor-3"),
         _page("page_three"),
     ]
@@ -114,23 +108,13 @@ async def test_list_all_tools_with_real_sdk_session_and_paginated_server():
             tools=[types.Tool(name="last_page", inputSchema={"type": "object"})]
         )
 
-    if hasattr(Server, "list_tools"):
-        server = Server("paginated-tools-test")
+    async def list_tools(
+        _context: object, params: types.PaginatedRequestParams | None
+    ) -> types.ListToolsResult:
+        """The SDK server's list_tools callback."""
+        return await list_page(params)
 
-        @server.list_tools()
-        async def list_tools(request: types.ListToolsRequest) -> types.ListToolsResult:
-            """Adapt the SDK 1 server request object to the shared paginated fixture."""
-            return await list_page(request.params)
-
-    else:
-
-        async def list_tools_v2(
-            _context: object, params: types.PaginatedRequestParams | None
-        ) -> types.ListToolsResult:
-            """Use the SDK 2 server callback registration without changing the wire test."""
-            return await list_page(params)
-
-        server = Server("paginated-tools-test", on_list_tools=list_tools_v2)
+    server = Server("paginated-tools-test", on_list_tools=list_tools)
 
     client_write, server_read = anyio.create_memory_object_stream(10)
     server_write, client_read = anyio.create_memory_object_stream(10)
@@ -313,9 +297,9 @@ async def test_sync_factory_preserves_timeout_inside_running_loop():
 
 def test_oauth_retry_generates_methods_from_every_page():
     """A successful OAuth retry must use the same complete discovery path."""
-    request = httpx.Request("POST", "https://mcp.example.test/mcp")
-    response = httpx.Response(401, request=request)
-    unauthorized = httpx.HTTPStatusError("unauthorized", request=request, response=response)
+    request = httpx2.Request("POST", "https://mcp.example.test/mcp")
+    response = httpx2.Response(401, request=request)
+    unauthorized = httpx2.HTTPStatusError("unauthorized", request=request, response=response)
 
     @asynccontextmanager
     async def fail_to_connect():
@@ -354,9 +338,9 @@ def test_oauth_retry_generates_methods_from_every_page():
 
 def test_oauth_flow_uses_the_shared_discovery_deadline():
     """OAuth must not reset or escape the overall discovery timeout."""
-    request = httpx.Request("POST", "https://mcp.example.test/mcp")
-    response = httpx.Response(401, request=request)
-    unauthorized = httpx.HTTPStatusError("unauthorized", request=request, response=response)
+    request = httpx2.Request("POST", "https://mcp.example.test/mcp")
+    response = httpx2.Response(401, request=request)
+    unauthorized = httpx2.HTTPStatusError("unauthorized", request=request, response=response)
 
     @asynccontextmanager
     async def fail_to_connect():
