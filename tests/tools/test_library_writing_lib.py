@@ -268,6 +268,75 @@ def test_library_manager_reload_all(tmp_path: Path):
     assert sys.modules["lm_all_b"].add(0, 0) == 20
 
 
+def _skill_source(version: int, *, fail: bool = False) -> str:
+    """A library whose Skill records attach/detach on the agent's ``events`` list."""
+    raise_line = "        raise RuntimeError('broken attach')\n" if fail else ""
+    return (
+        # Vary the size too: a same-size rewrite within a second reuses the stale .pyc.
+        f"# {'v' * version}\n"
+        "from nooa.skill import Skill\n\n"
+        "class Lib(Skill):\n"
+        f'    """Library v{version}."""\n\n'
+        "    def attach(self, agent):\n"
+        "        super().attach(agent)\n"
+        f"        agent.events.append(('attach', {version}))\n"
+        f"{raise_line}\n"
+        "    def detach(self):\n"
+        f"        self._agent.events.append(('detach', {version}))\n"
+        "        super().detach()\n"
+    )
+
+
+class _FakeQueueManager:
+    """Records which skills had their channels removed."""
+
+    def __init__(self) -> None:
+        self.removed: list[object] = []
+
+    def remove_owned(self, owner: object) -> None:
+        self.removed.append(owner)
+
+
+def _install_versioned(tmp_path: Path, lib_name: str) -> tuple[_FakeAgent, LibraryManager, Path]:
+    lib_dir = _make_lib_dir(tmp_path, lib_name, _skill_source(1))
+    agent = _make_agent()
+    agent.events = []
+    agent.queue_manager = _FakeQueueManager()
+    mgr = LibraryManager.install(agent, libs_dir=tmp_path)
+    return agent, mgr, lib_dir
+
+
+def test_library_manager_reload_detaches_the_previous_instance(tmp_path: Path):
+    """A reload retires the old instance: detach() runs and its channels are removed."""
+    agent, mgr, lib_dir = _install_versioned(tmp_path, "lm_detach")
+    old = agent.lm_detach
+
+    (lib_dir / "lm_detach.py").write_text(_skill_source(2))
+    mgr.reload()
+
+    assert agent.lm_detach is not old
+    assert agent.events == [("attach", 1), ("detach", 1), ("attach", 2)]
+    assert agent.queue_manager.removed == [old]
+    assert old._agent is None
+
+
+def test_library_manager_failed_reload_restores_the_previous_instance(tmp_path: Path):
+    """If the new attach() raises, its channels go and the old instance is attached again."""
+    agent, mgr, lib_dir = _install_versioned(tmp_path, "lm_restore")
+    old = agent.lm_restore
+
+    (lib_dir / "lm_restore.py").write_text(_skill_source(2, fail=True))
+    with pytest.raises(RuntimeError, match="broken attach"):
+        mgr._reload("lm_restore")
+
+    assert agent.lm_restore is old
+    assert old._agent is agent
+    assert agent.events == [("attach", 1), ("detach", 1), ("attach", 2), ("attach", 1)]
+    failed = agent.queue_manager.removed[1]
+    assert agent.queue_manager.removed == [old, failed]
+    assert failed is not old
+
+
 # ---------------------------------------------------------------------------
 # SkillWriting.create
 # ---------------------------------------------------------------------------

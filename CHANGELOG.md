@@ -6,6 +6,11 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `LibraryManager` (#764): reloading a library now retires the previous instance, as
+  `SkillRegistry` does. Its `detach()` runs and the channels it owns are removed before the
+  new instance attaches, so tasks, callbacks and channels from the old version stop. If the
+  new instance's `attach()` raises, its channels are removed, the previous instance is
+  attached again, and the error is raised.
 - Gym episodes (`nooa_bench.gym`): the stored output items and conversation now keep the
   policy's reasoning between tool calls. Each earlier call's `reasoning` items are placed
   right before the tool call that followed them in that response (matched on `call_id`),

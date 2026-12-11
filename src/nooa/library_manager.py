@@ -3,6 +3,7 @@
 """LibraryManager — scan, load, and hot-reload persistent agent libraries."""
 
 import importlib
+import inspect
 import logging
 import sys
 from pathlib import Path
@@ -12,6 +13,17 @@ if TYPE_CHECKING:
     from nooa.skill import Skill
 
 logger = logging.getLogger(__name__)
+
+
+def _release_channels(agent: Any, skill: Any) -> None:
+    """Remove the channels *skill* registered on *agent*, if the agent has skill channels."""
+    remove_owned = getattr(getattr(agent, "queue_manager", None), "remove_owned", None)
+    if not callable(remove_owned):
+        return
+    try:
+        remove_owned(skill)
+    except Exception:
+        logger.warning("Failed to remove the channels of skill %r", skill, exc_info=True)
 
 
 class LibraryManager:
@@ -86,7 +98,10 @@ class LibraryManager:
         3. Fall back to ``Skill(module, name=lib_name)`` if none found.
 
         The Skill (or fallback wrapper) is set as ``agent.<lib_name>``
-        so the agent accesses it via ``self.<lib_name>``.
+        so the agent accesses it via ``self.<lib_name>``. On a reload, the
+        previous instance is detached first and its channels are removed, as
+        ``SkillRegistry`` does; if the new instance's ``attach()`` fails, the
+        previous one is attached again.
         """
         from nooa.skill import Skill
         from nooa.skill_registry import skill_from_module
@@ -103,8 +118,20 @@ class LibraryManager:
             logger.info("Library %s: no Skill export, using Skill(module) fallback", lib_name)
 
         attached._source_dir = lib_dir
+        previous = getattr(self._agent, lib_name, None)
+        if not (isinstance(previous, Skill) and previous._agent is self._agent):
+            previous = None
+        if previous is not None:
+            self._retire(lib_name, previous)
         setattr(self._agent, lib_name, attached)
-        attached.attach(self._agent)
+        try:
+            attached.attach(self._agent)
+        except Exception:
+            # The failed instance may have registered channels before raising.
+            _release_channels(self._agent, attached)
+            if previous is not None:
+                self._restore(lib_name, previous)
+            raise
         # Hot-reload slash commands: if the host's CommandRegistry is reachable,
         # re-discover @slash_command methods so new commands are immediately available.
         registry = getattr(self._agent, "_command_registry", None)
@@ -114,6 +141,30 @@ class LibraryManager:
             except Exception:
                 pass
         return attached
+
+    def _retire(self, lib_name: str, previous: "Skill") -> None:
+        """Detach the instance a reload replaces and remove the channels it owns."""
+        from nooa.skill_registry import _finish_detach
+
+        try:
+            result = previous.detach()
+            if inspect.isawaitable(result):
+                _finish_detach(result)
+        except Exception:
+            logger.warning(
+                "Library %s: detaching the previous instance failed", lib_name, exc_info=True
+            )
+        _release_channels(self._agent, previous)
+
+    def _restore(self, lib_name: str, previous: "Skill") -> None:
+        """Best-effort: put back the instance a failed reload replaced."""
+        setattr(self._agent, lib_name, previous)
+        try:
+            previous.attach(self._agent)
+        except Exception:
+            logger.warning(
+                "Library %s: attaching the previous instance again failed", lib_name, exc_info=True
+            )
 
     def reload(self) -> None:
         """Reload all installed libraries from disk."""
