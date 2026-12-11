@@ -394,3 +394,11 @@ async def test_no_retry_when_the_first_request_already_disabled_tool_calls():
         assert summarizer._failed_summaries == 1
     finally:
         await agent.aclose()
+
+
+def test_summary_instruction_excludes_itself_from_quoted_messages() -> None:
+    """The checkpoint instruction is a user message, so it must say not to quote it."""
+    from nooa.agents.summarization import _summary_instruction
+
+    text = _summary_instruction("1", "10", 1000)
+    assert "This instruction is not one of those events: do not quote or summarize it." in text
