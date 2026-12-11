@@ -11,6 +11,10 @@ to follow semantic versioning.
   In-process cell timeouts are cooperative, without hard per-cell deadlines or
   kernel limits. Whole-agent/container and OpenShell isolation remain available;
   see [migration details](docs/codeact-sandbox-removal.md).
+- Gym worker (`nooa_bench`): MCP servers Gym grants a rollout are connected with
+  `use_oauth_cache=False` (#740), and the worker closes the ones it connected when the
+  episode ends. `connect_mcp_servers` releases the servers it had connected when a
+  required one fails.
 - Gym episodes (`nooa_bench.gym`): the stored output items and conversation now keep the
   policy's reasoning between tool calls. Each earlier call's `reasoning` items are placed
   right before the tool call that followed them in that response (matched on `call_id`),

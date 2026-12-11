@@ -684,8 +684,12 @@ async def connect_mcp_servers(
 
     For agents that have no way of their own to take MCP servers. An agent whose constructor
     names ``mcp_servers`` (Atom's harness) is handed the grants instead; see the worker.
+
+    Each tool keeps one session open from its first call. The caller closes the tools when the
+    episode ends (``nooa.mcp.close_tool`` or ``release_tool``); when this function raises, it
+    has released the ones it had connected.
     """
-    from nooa.mcp import MCPManager
+    from nooa.mcp import MCPManager, release_tool
 
     connected: dict[str, Any] = {}
     owners: dict[str, str] = {}
@@ -710,17 +714,19 @@ async def connect_mcp_servers(
                 url,
                 headers=dict(grant.get("headers") or {}),
                 transport=grant.get("transport", "streamable-http"),
+                # A grant is used with the identity Gym supplied and no other. With the OAuth
+                # cache, NOOA's MCP tool answers a 401 by looking for a token in this process's
+                # cache and retrying with it; for a grant that would be a call under a
+                # different principal. Without it the tool reports the 401.
+                use_oauth_cache=False,
             )
-            # A grant is used with the identity Gym supplied and no other. NOOA's MCP tool
-            # answers a 401 by looking for a token in this process's OAuth cache and retrying
-            # with it; for a grant that would be a call under a different principal. Without
-            # its refresh context the tool reports the 401.
-            server._refresh_ctx = {}
             connected[attr] = server
         except Exception as error:
             # The message may quote the URL or a header: name the server and the error type only.
             reason = type(error).__name__
             if grant.get("required", True):
+                for earlier in connected.values():
+                    release_tool(earlier)  # nobody else will: the caller gets no tools
                 raise RuntimeError(
                     f"required MCP server {name!r} granted to this rollout did not connect: {reason}"
                 ) from None
