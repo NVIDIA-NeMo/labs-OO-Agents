@@ -1776,6 +1776,71 @@ def test_a_summarizers_collapse_names_its_helper_call_once():
     ]
 
 
+def _cell_reply(code: str, *, response_id: str, tool: str = "python_cell", key: str = "code"):
+    """A summary request the model answered through a tool call, as the capture records it."""
+    call = {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": tool,
+        "arguments": json.dumps({key: code}),
+    }
+    return ModelCallRecord(
+        invocation_id="root",
+        request={"input": []},
+        response={"id": response_id, "output": [{"type": "reasoning", "summary": []}, call]},
+        status_code=200,
+        purpose="compaction",
+    )
+
+
+# What a model wrote in a summary turn: the text assigned to a name, then returned in a record.
+_CELL_SUMMARY = """1. Task and user words, verbatim, newest first
+
+User, event 7: "Implement the PR requirements in /app. Don't edit tests."
+2. Done so far: edited `src/user/email.js`; `npx eslint` passed."""
+_SUMMARY_CELL = (
+    f'checkpoint = """{_CELL_SUMMARY}"""\n'
+    "return_result(Done(message=checkpoint, explanation='Checkpoint recorded', "
+    "result=TaskResult(solution_description='Memory summary only', report='')))"
+)
+
+
+def test_a_summary_read_from_a_code_cell_names_its_helper_call():
+    """A summarizer may take the text from a cell that returns a string literal. The applied
+    summary still names the call it came from, so that call is not left over as a failed one."""
+    calls = [
+        # A look-up in a summary turn: refused by the summarizer, and never a summary's source.
+        _cell_reply("print(self.events['7'])", response_id="resp_lookup"),
+        _cell_reply(_SUMMARY_CELL, response_id="resp_cell"),
+        _cell_reply(
+            "the text of a direct answer",
+            response_id="resp_direct",
+            tool="return_result",
+            key="result",
+        ),
+    ]
+    agent, hooks = _watched_agent(calls)
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[0], _CELL_SUMMARY)
+    agent.event_manager.collapse(tags[1], tags[1], "the text of a direct answer")
+    assert [(c.trigger, c.helper_response_id) for c in hooks.compactions] == [
+        ("automatic", "resp_cell"),
+        ("automatic", "resp_direct"),
+    ]
+
+
+def test_arguments_that_are_not_json_or_not_python_never_break_the_link():
+    broken = _cell_reply("x", response_id="resp_broken")
+    broken.response["output"][1]["arguments"] = "{not json"
+    unparsable = _cell_reply('summary = """never closed', response_id="resp_unparsable")
+    agent, hooks = _watched_agent(
+        [broken, unparsable, _summary_reply("a summary", response_id="resp_text")]
+    )
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[0], "a summary")
+    assert [c.helper_response_id for c in hooks.compactions] == ["resp_text"]
+
+
 def test_an_agent_is_watched_once_and_released_on_close():
     agent, hooks = _watched_agent()
     hooks._watch(agent)  # a second call from before_agent_call must not double-subscribe

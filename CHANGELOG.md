@@ -6,6 +6,10 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Gym episodes (`nooa_bench.gym`): an applied history summary names the model call it came
+  from also when the summarizer read the text from a tool call (a `return_result` call or
+  a code cell that returns a string literal). Before, such a summary was recorded with no
+  source and its call was left over, so Gym reported it as a failed compaction.
 - Removed the legacy CodeAct OS sandbox backend and `nooa.runtime.sandbox`.
   Legacy backend/config and ARC per-cell isolation requests now fail explicitly.
   In-process cell timeouts are cooperative, without hard per-cell deadlines or

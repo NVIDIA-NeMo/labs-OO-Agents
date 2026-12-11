@@ -22,6 +22,7 @@ its own binder.
 
 from __future__ import annotations
 
+import ast as _ast
 import asyncio
 import functools
 import inspect
@@ -195,6 +196,44 @@ def _response_text(response: dict[str, Any] | None) -> str:
                 str(c.get("text", "")) for c in item.get("content") or [] if isinstance(c, dict)
             ]
     return "".join(parts)
+
+
+def _answer_strings(response: dict[str, Any] | None) -> list[str]:
+    """Every text a reply could carry an answer in: its message text, and the strings in its tool calls.
+
+    A model may answer a summary request through a tool call: a ``return_result`` call, or a code
+    cell that returns a string literal. The arguments' own strings are listed, and for an
+    argument that is Python source, its string literals. Nothing is run.
+    """
+    found = [_response_text(response)]
+
+    def collect(value: Any) -> None:
+        if isinstance(value, str):
+            found.append(value)
+            try:
+                tree = _ast.parse(value)
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                return
+            found.extend(
+                node.value
+                for node in _ast.walk(tree)
+                if isinstance(node, _ast.Constant) and isinstance(node.value, str)
+            )
+        elif isinstance(value, dict):
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    for item in (response or {}).get("output") or []:
+        if not (isinstance(item, dict) and item.get("type") == "function_call"):
+            continue
+        try:
+            collect(json.loads(item.get("arguments") or "null"))
+        except (ValueError, RecursionError):
+            continue
+    return found
 
 
 class _PolicySlot:
@@ -949,7 +988,8 @@ class _ToolHooks:
                     and call.invocation_id == invocation_id
                     and response_id
                     and str(response_id) not in linked
-                    and text in _response_text(call.response)
+                    # In its message text, or in a tool call the summarizer read the text from.
+                    and any(text in answer for answer in _answer_strings(call.response))
                 ):
                     helper = str(response_id)
                     break
