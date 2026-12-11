@@ -159,6 +159,15 @@ to follow semantic versioning.
   refusal text as its content and is not parsed against `output_model`, so
   `PredictStrategy` raises `ProviderRefusalError` at once instead of retrying
   the refusal as a validation error.
+- Behaviour change (v0.0.13, #558): in-process CodeAct task parameter names
+  cannot be rebound or deleted in cells (including augmented assignments,
+  loop/import targets and explicit `global` writes in helpers). Use the
+  pre-loaded value directly or store results under a new name. In-place mutation
+  of parameter objects and helper-local shadowing are allowed; PurePython arguments remain
+  ordinary, reassignable Python names. The guard now reports an actionable
+  task-parameter error, and both CodeAct variants explain the in-process rule
+  up front. The sandbox worker does not enforce this parameter-name guard
+  (#684).
 - Atom: a picture can be sent to a session with a message. A `nooa.media`
   object (`Image`, and the other media types) is now a session item: it can be
   admitted on any channel, is recorded with its type and data, and is loaded

@@ -207,10 +207,12 @@ class CodeActV2(CodeActStrategy):
         tool = super()._build_execute_python_tool()
         tool.description = f"""Execute one cell in the current method call's Python session.
 
-Parameters are pre-loaded as locals. Names defined in one cell remain available in
-later cells of this call; reuse them instead of recreating unchanged values. The
-caller controls whether locals survive after the method returns, so follow the agent's
-application-specific state guidance. {self._always_available_text()} Use
+Parameters are pre-loaded. In-process cells reject reassignment of parameter names;
+sandbox cells do not enforce this restriction. Store results under new names.
+Names defined in one cell remain available in later cells of this call; reuse them
+instead of recreating unchanged values. The caller controls whether locals survive
+after the method returns, so follow the agent's application-specific state guidance.
+{self._always_available_text()} Use
 `await` directly. This is your only provider tool: call it on every turn because
 plain-text replies do not execute work or finish the task.
 
