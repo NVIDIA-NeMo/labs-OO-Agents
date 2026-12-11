@@ -7,32 +7,86 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-- `nooa-atom`: the agent of an untrusted folder is told why the folder's
-  skills are missing. Its skills status gets one line ("This folder isn't
-  trusted, so its skills are off (N directories, .nooa/skills). Only the user
-  can turn them on: ask them to type /trust."; for the home folder or a root:
-  ask the user to open a project folder), and a skill name not found by
-  `self.skills.activate`, `remember_skill` or `/skills` ends with a sentence
-  that it may be in a skill directory that is off. The agent still cannot
-  trust the folder. Trusting a folder now reaches the other Atom sessions
-  running in it: an untrusted session compares the trust files at each turn
-  start and, once the folder is trusted, loads its skills like `/trust` and
-  tells its agent once ("This folder is now trusted; its skills are
-  loaded."). Trusted sessions do no extra work.
-  Over ACP, the trust question now goes out when a root session starts,
-  right after the `session/new` or `session/load` response, instead of at the
-  first prompt; the first prompt waits for a question still open and asks
-  only if it failed or was stopped. It reads like Claude Code's and Codex's:
-  "Trust this folder? <path>", what trusting loads (skills and model
-  settings, which can run code), when to trust, and that the answer is saved;
-  the choices are "Yes, trust this folder" and "No". A client that cannot
-  show forms gets one chat line per session instead of the old notice ("This
-  folder isn't trusted, so its skills are off. Type /trust to turn them
-  on."); the home folder and filesystem roots get no form, only one line
-  ending "Open a project folder instead; ...".
-  `NOOA_ATOM_TRUST_PROMPT=0` (or `false`, `no`) or `nooa atom
-  --no-trust-prompt` turns the question and the line off; the agent's own
-  skills-status line is unchanged.
+- `nooa-atom`: **MCP server names that worked before are refused** (#708):
+  a name with two separators in a row (`a__b`, `a--b`, `a  b`, `a -b`)
+  cannot be connected any more, since a tool-calling host
+  names its tools `mcp__<server>__<tool>`, which must read one way. Rename
+  such servers in `.mcp.json` or the `atom.mcp_servers` settings (and approve
+  them again: the approval is bound to the definition).
+- `nooa-atom`: MCP sign-in in remote sessions and without a listener. Over
+  SSH or in a sandbox without a browser route (`nooa.mcp.oauth.remote_session`,
+  the checks the OAuth browser fallback already used) NOOA opens no loopback
+  listener: the sign-in goes as the form (paste path). Without a listener the
+  paste text and the URL dialog say the paste is needed ("After you sign in,
+  copy the address the browser ended on and paste it here.") rather than
+  only if the page doesn't load. `/mcp approve NAME` over ACP shows the
+  question ("Approve and connect …?") and "Review the source config before
+  you approve." in the permission card; Stop while the form's link is sent
+  cancels the sign-in; closing a session during the approval question returns
+  `cancelled`; an approval whose server was removed from the config says that
+  nothing connected.
+
+- `nooa-atom`: MCP sign-in review fixes. The `set_url_sign_in` handler gets a
+  third argument, `paste` (no live loopback listener: the form says to paste
+  the address). A URL sign-in dialog is withdrawn (`$/cancel_request`, then
+  `elicitation/complete`) when its sign-in ends first, so the prompt no
+  longer waits for the client and a late dismissal stops nothing. A pasted
+  address of a sign-in the listener already took, or one that connected, is
+  still taken, never admitted. A new client registration drops the old
+  client's stored tokens. A closing session refuses pasted sign-ins and
+  answers to its questions; `CommandResult.failed` says a confirmed action
+  failed (its ACP card closes as failed). A pasted sign-in address sent with
+  attachments says they were not sent on.
+
+- `nooa-atom`: MCP sign-in as one form dialog. When the client advertises
+  `elicitation.form` (and is not Pool), an MCP server's sign-in in a root
+  session is one `elicitation/create` with `mode: "form"`: the message has
+  the Markdown sign-in link and the paste hint, and the form one optional
+  string field `address` ("Sign-in address") for the address the browser
+  ended on. A pasted address finishes the sign-in without the model; an
+  empty or wrong one says so and shows the form again (three forms at
+  most, then the paste text). Declining cancels the sign-in. When the
+  loopback listener (or a pasted prompt) finishes it first, the form is
+  withdrawn with `$/cancel_request` and the outcome is posted; a late answer
+  is ignored. Which dialog: T3 Code gets the form whenever it advertises
+  `elicitation.form`, also with `elicitation.url`. Another non-Pool client
+  advertising both gets the URL elicitation when a loopback listener is
+  open for the sign-in (if the browser's return does not reach it, the
+  address can still be pasted as a prompt), else (no listener: the address
+  must be pasted) the form. A form-only client gets the form; a URL-only
+  client, and Pool when it advertises `elicitation.url`, get the URL
+  elicitation; a client with neither, and Pool without `elicitation.url`,
+  get the pasted sign-in text.
+
+- `nooa-atom`: MCP sign-in through ACP URL elicitation. When the client
+  advertises `elicitation.url`, an MCP server's OAuth sign-in in a root
+  session is sent as `elicitation/create` with `mode: "url"` (its message
+  ends "If the page doesn't load after you sign in, copy its address and
+  paste it here."); a one-off
+  listener on `127.0.0.1:<ephemeral port>/callback` catches the redirect
+  (`mcp_auth.LoopbackCallback`), NOOA sends `elicitation/complete` and
+  reports the outcome; declining cancels the sign-in. Servers with
+  `oauth_client_id` or `oauth_redirect_uri`, clients without the capability
+  and a listener that cannot bind keep the pasted sign-in and its text. In a
+  detected remote session (`nooa.mcp.oauth.remote_session()`: one of
+  `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY` is set, or `SANDBOX_VM_ID` is set
+  with `SBX_NO_DISPLAY` 1/true/yes/on) no listener is opened: the person
+  copies the address the browser ended on and pastes it (in the form or as
+  a prompt). Other sandboxes open the listener as usual. New
+  `MCPServers.set_url_sign_in`, `wait_sign_in`, `cancel_sign_in`,
+  `MCPSignInRequired.via_url` and `Session.mcp_servers()`.
+- `nooa-atom`: a pasted MCP sign-in address finishes the sign-in. A prompt
+  that is only a URL with a `code` and the `state` of a waiting sign-in's
+  link (URL or pasted mode) completes it before it is admitted
+  (`Session.take_pasted_sign_in`, used by `Session.prompt` and the ACP
+  prompt and Pool steer paths): it never reaches the model, the session
+  record or the logs, and the reply is the outcome. A URL-mode sign-in
+  finished this way still gets `elicitation/complete` and its listener
+  closed. Other URLs are ordinary messages. The paste instructions now say
+  "Open this link and sign in. If the page doesn't load after you sign in,
+  copy its address and paste it here." (`/mcp auth NAME ADDRESS` still
+  works). New `PastedSignIn.state`, `MCPServers.pasted_sign_in`,
+  `pasted_sign_in_name` and `finished_by_paste`.
 - `nooa-atom`: an ACP Python card's `Out[n]` value is bounded as a whole, not
   only per string. A large list, dict or nested value used to fill a
   multi-megabyte `ToolCallProgress` update, which a WebSocket client with the
