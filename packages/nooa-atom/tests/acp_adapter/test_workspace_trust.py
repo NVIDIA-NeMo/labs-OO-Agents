@@ -377,3 +377,29 @@ async def test_a_session_closed_during_bootstrap_shows_no_trust_form(
     await asyncio.wait_for(finished.wait(), timeout=10)
     assert not _forms(client)
     assert LINE not in client.texts(AgentMessageChunk, session_id)
+
+
+async def test_a_prompt_after_stop_does_not_inherit_the_start_questions_cancel(
+    make_adapter, workspace, client, untrusted, monkeypatch
+):
+    """Stop ends the startup question, then a prompt arrives while it settles: ask again, don't cancel."""
+    from nooa_atom.acp.server import AtomACPAgent
+
+    adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC, capabilities=FORMS)
+    client.elicitation_answers = [_answer(NO)]
+    gate = asyncio.Event()
+
+    async def stopped_start(self, session, bridge, bootstrap):
+        await gate.wait()
+        return False  # the startup question as Stop ended it
+
+    monkeypatch.setattr(AtomACPAgent, "_trust_at_start", stopped_start)
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    await adapter.cancel(session_id)
+    task = asyncio.create_task(adapter.prompt(session_id, [text_block("hello")]))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    gate.set()
+    response = await asyncio.wait_for(task, timeout=10)
+    assert response.stop_reason == "end_turn"
+    assert len(_forms(client)) == 1

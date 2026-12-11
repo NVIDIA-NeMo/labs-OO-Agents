@@ -918,7 +918,7 @@ class AtomACPAgent:
             # session start may come before that question's form exists, so
             # cancel() finds nothing to stop; the epoch records it.
             epoch = self._ask_epochs.get(session_id, 0)
-            trusted_on = await self._ask_trust(session, bridge)
+            trusted_on = await self._ask_trust(session, bridge, epoch)
             if not trusted_on or self._ask_epochs.get(session_id, 0) != epoch:
                 await bridge.flush()
                 return PromptResponse(stop_reason="cancelled")
@@ -1115,7 +1115,7 @@ class AtomACPAgent:
         value = content.get(key) if isinstance(content, dict) else None
         return value if value in choices else None
 
-    async def _ask_trust(self, session: Session, bridge: ACPEventBridge) -> bool:
+    async def _ask_trust(self, session: Session, bridge: ACPEventBridge, epoch: int) -> bool:
         """At a session's first prompt, settle the trust question asked at session start.
 
         The question (``_trust_question``) goes out right after session/new
@@ -1125,7 +1125,9 @@ class AtomACPAgent:
         the prompt came, it is asked here, once per root session, under the
         same conditions (``_trust_form_due``). Returns False when Stop ended
         the question or ``/trust`` while the prompt waited: the prompt is
-        then cancelled.
+        then cancelled. ``epoch`` is the session's Stop count when the prompt
+        came: a startup question stopped before that still settling is not
+        this prompt's Stop, so the prompt asks again instead.
         """
         if session.parent_id is not None:
             return True
@@ -1144,7 +1146,7 @@ class AtomACPAgent:
                 outcome = None
             except Exception:
                 outcome = None
-            if outcome is False and running:
+            if outcome is False and running and self._ask_epochs.get(session.id, 0) != epoch:
                 return False
             if outcome is True or session.id in self._trust_asked:
                 return True
