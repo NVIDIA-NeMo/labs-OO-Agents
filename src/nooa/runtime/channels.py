@@ -1091,14 +1091,16 @@ class QueueManager:
         if any(ch._claiming for ch in self._channels.values()):
             raise RuntimeError("registry mutation during batch recording")
         ch = self._channels.pop(name)  # KeyError if not found
-        ch.flush()
-        self._signal_notify()
-        # Cancel handles targeting this channel. task.cancel() is sync
-        # (it requests cancellation); the task will finish on its own.
-        # Drop them from the registry first: a taskless handle runs its
-        # done callbacks inline, and a callback may register new handles.
+        # Detach this channel's handles before any outside code runs: flush()
+        # publishes ChannelItemsDiscarded inline, and a taskless handle runs
+        # its done callbacks inline; either may register a replacement under
+        # the same name, which must keep its producers.
         cancelled = [h for h in self._handles if h.name == name]
         self._handles = [h for h in self._handles if h.name != name]
+        ch.flush()
+        self._signal_notify()
+        # task.cancel() is sync (it requests cancellation); the task will
+        # finish on its own.
         for h in cancelled:
             h.cancel_nowait()
 

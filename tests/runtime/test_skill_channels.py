@@ -494,6 +494,22 @@ def test_removing_an_owners_channels_spares_a_name_another_owner_took_meanwhile(
     assert [h.label for h in qm.running_handles()] == ["lidar"]  # the new producer is tracked
 
 
+def test_a_replacement_registered_while_discarding_items_keeps_its_producer():
+    class Events:
+        def add(self, event, record=False):
+            if type(event).__name__ == "ChannelItemsDiscarded" and "a" not in qm.channels():
+                qm.queue("a")
+                qm.add_source("a", label="lidar")
+
+    qm = QueueManager(event_manager=Events())
+    qm.queue("a")
+    camera = qm.add_source("a", label="camera")
+    qm.get_channel("a").put("frame")
+    qm.remove_channel("a")  # discarding "frame" publishes the event inline
+    assert camera.state == "cancelled"
+    assert [h.label for h in qm.running_handles()] == ["lidar"]
+
+
 async def test_a_skill_moved_to_another_agent_leaves_the_first_one():
     skill = RobotSkill()
     first = Host(("tools.robot", skill))
