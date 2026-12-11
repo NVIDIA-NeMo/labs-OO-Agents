@@ -617,15 +617,13 @@ class Session:
             session_id=self.id, channel="steer", item_id=event.item_id, delivered="steered"
         )
 
-    def _flush_steers(self, _event: Any) -> None:
+    def _flush_steers(self, event: Any) -> None:
         """``BeforeTurn`` handler: hand buffered steers to the coming model call."""
-        from nooa.agents.summarization import summary_fork_active
-
         if not self._pending_steers or not self._agent.turns.running:
             return
-        if summary_fork_active():
-            # A checkpoint's nested turns are archived afterwards: keep steers
-            # for the agent's next own turn.
+        if getattr(event, "method_name", None) != turn_method_of(self._agent, "handle"):
+            # Only the agent's own turn takes steers: a nested call's turns
+            # (a summary checkpoint, for one) may be archived afterwards.
             return
         while self._pending_steers:
             item_id, text, source = self._pending_steers[0]

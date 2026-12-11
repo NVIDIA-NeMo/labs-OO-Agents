@@ -368,7 +368,7 @@ async def test_steer_during_a_turn_reaches_the_next_model_call(make_session):
 
 
 async def test_a_steer_waits_while_a_checkpoint_runs(make_session):
-    from nooa.agents.summarization import _in_summary_fork
+    from nooa.events import BeforeTurn
 
     started, block = agents.fresh_events()
     session, llm = make_session(cell(agents.BLOCKING_CELL), done("steered"))
@@ -377,11 +377,14 @@ async def test_a_steer_waits_while_a_checkpoint_runs(make_session):
     await session.steer("STEER-focus-on-tests")
 
     # A checkpoint's nested turns are archived afterwards; a steer must not land there.
-    token = _in_summary_fork.set(True)
-    try:
-        session._flush_steers(None)
-    finally:
-        _in_summary_fork.reset(token)
+    nested = BeforeTurn(
+        method_name="write_checkpoint",
+        strategy="CodeActV2",
+        generation_id="nested",
+        parent_generation_id="parent",
+        turn_number=1,
+    )
+    session._flush_steers(nested)
     assert len(session._pending_steers) == 1
     assert not [e for e in session._agent.event_manager.values() if isinstance(e, Notification)]
 
