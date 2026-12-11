@@ -208,6 +208,15 @@ def _release_channels(agent: Any, skill: Any) -> None:
         logger.warning("Failed to remove the channels of skill %r", skill, exc_info=True)
 
 
+def _attach_or_release(agent: Any, skill: Any) -> None:
+    """Attach *skill*; if ``attach()`` raises, remove the channels it registered first."""
+    try:
+        skill.attach(agent)
+    except BaseException:
+        _release_channels(agent, skill)
+        raise
+
+
 def _is_python_skill_file(entry: Path) -> bool:
     """True if *entry* is a candidate Python skill file."""
     return entry.is_file() and entry.suffix == ".py" and not entry.name.startswith("_")
@@ -626,7 +635,7 @@ class SkillRegistry(Skill):
                     self._note_name_conflict(name)
                     continue
                 setattr(self._agent, attr_name, skill)
-                skill.attach(self._agent)
+                _attach_or_release(self._agent, skill)
                 self._loaded.add(name)
                 self._attr_map[name] = attr_name
                 self._load_order.append(name)
@@ -759,7 +768,7 @@ class SkillRegistry(Skill):
                     skill.detach()
                 _release_channels(existing_agent, skill)
             if existing_agent is not self._agent:
-                skill.attach(self._agent)
+                _attach_or_release(self._agent, skill)
         newly_loaded = name not in self._loaded
         self._loaded.add(name)
         self._name_conflicts.pop(name, None)

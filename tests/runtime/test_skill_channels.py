@@ -444,6 +444,52 @@ async def test_a_failed_reload_removes_the_channels_of_the_failed_instance():
     await agent.aclose()
 
 
+class _BrokenRobot(RobotSkill):
+    def attach(self, agent):
+        super().attach(agent)
+        raise RuntimeError("boom")
+
+
+async def test_a_failed_first_registration_removes_its_channels():
+    agent = Host()
+    with pytest.raises(RuntimeError, match="boom"):
+        agent.skills.register("tools.robot", _BrokenRobot())
+    assert "monitors" not in agent.queue_manager.channels()
+    assert agent.queue_manager.running_handles() == []
+    await agent.aclose()
+
+
+async def test_a_discovered_skill_that_fails_to_attach_leaves_no_channel():
+    from types import SimpleNamespace
+
+    from nooa.skill_registry import _SkillEntry
+
+    agent = Host()
+    point = SimpleNamespace(load=lambda: _BrokenRobot)
+    agent.skills._discovered["tools.robot"] = _SkillEntry(
+        name="tools.robot", entry_point=point, category="tools"
+    )
+    agent.skills.load(["tools.robot"])  # logs the failure and goes on
+    assert "monitors" not in agent.queue_manager.channels()
+    assert agent.queue_manager.running_handles() == []
+    await agent.aclose()
+
+
+def test_removing_an_owners_channels_spares_a_name_another_owner_took_meanwhile():
+    qm = QueueManager()
+    first, second = object(), object()
+    qm.queue("a", owner=first)
+    qm.queue("b", owner=first)
+
+    def hand_b_over(_handle):
+        qm.remove_channel("b")
+        qm.queue("b", owner=second)
+
+    qm.add_source("a", label="camera").add_done_callback(hand_b_over)
+    assert qm.remove_owned(first) == ["a"]
+    assert qm.channels()["b"].owner is second
+
+
 async def test_a_skill_moved_to_another_agent_leaves_the_first_one():
     skill = RobotSkill()
     first = Host(("tools.robot", skill))

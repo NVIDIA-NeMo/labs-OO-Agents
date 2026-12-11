@@ -1113,10 +1113,14 @@ class QueueManager:
         Returns the removed names. ``SkillRegistry`` calls this after it
         detaches a skill, so a skill's channels and producers go with it.
         """
-        names = [ch.name for ch in self.owned(owner)]
-        for name in names:
-            self.remove_channel(name)
-        return names
+        removed: list[str] = []
+        for ch in self.owned(owner):
+            # Cancelling a producer runs its callbacks, which may have replaced
+            # a later channel on this list; remove only the channel listed here.
+            if self._channels.get(ch.name) is ch:
+                self.remove_channel(ch.name)
+                removed.append(ch.name)
+        return removed
 
     # ---- composite status block -----------------------------------------
 
