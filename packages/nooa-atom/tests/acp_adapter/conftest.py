@@ -43,6 +43,10 @@ class FakeClient:
             await self.elicitation_gate.wait()
         return self.elicitation_answers.pop(0)
 
+    async def complete_elicitation(self, elicitation_id: str, **kwargs: Any) -> None:
+        self.log.append(("elicitation_complete", elicitation_id))
+        self.changed.set()
+
     async def request_permission(
         self, session_id: str, tool_call: Any, options: list[Any], **kwargs: Any
     ) -> Any:

@@ -479,10 +479,18 @@ async def test_worker_entry_and_startup_environment_names_only(tmp_path, wire, m
     assert "otlp_endpoint" not in episode.runtime and not wire[1]
 
 
-@pytest.mark.parametrize("updates", [{"tool_binding": "unsupported:bind"}, {"tools": [{}]}])
-async def test_atom_worker_rejects_unbound_gym_tools_before_inference(tmp_path, wire, updates):
+@pytest.mark.parametrize(
+    ("updates", "message"),
+    [
+        ({"tool_binding": "unsupported:bind"}, "requires tool_binding=null"),
+        ({"tools": [{}]}, "without tool_access"),
+    ],
+)
+async def test_atom_worker_rejects_unbound_gym_tools_before_inference(
+    tmp_path, wire, updates, message
+):
     _, inputs, output = payload(tmp_path, **updates)
-    with pytest.raises(ValueError, match="requires no Gym tools"):
+    with pytest.raises(ValueError, match=message):
         await main(inputs, output)
     assert not wire[1] and not output.exists()
 
@@ -677,3 +685,422 @@ async def test_worker_rejects_removed_namespace_selector_before_model_call(
     episode, receipt = read(output)
     assert episode.stop_reason == "error" and receipt["verdict"] == "fail"
     assert receipt["phase"] == "final" and not receipt["sessions"] and not wire[1]
+
+
+async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path, wire):
+    from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import run_gym_episode
+    from pydantic import BaseModel, Field
+
+    from nooa.unifiedllm import Tool
+
+    class MessageArgs(BaseModel):
+        text: str = Field(description="What to say to the user")
+
+    sent: list[str] = []
+
+    async def message_user(**arguments):
+        sent.append(arguments["text"])
+        return "the user says: Tuesday"
+
+    scripts, calls, _ = wire
+    scripts.extend(["print(await self.task_tools.message_user(text='which day?'))", DONE])
+    receipt_path = tmp_path / "output.json.atom-policy.json"
+    episode = await run_gym_episode(
+        lambda llm: AtomHarness(
+            llm,
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(receipt_path),
+        ),
+        lambda agent: agent.solve("ask the user which day it is"),
+        model_url="http://policy.invalid/v1",
+        tools=[
+            Tool(
+                name="message_user",
+                description="Send a message to the user and return the reply.",
+                callable=message_user,
+                parameters_model=MessageArgs,
+            )
+        ],
+        policy_required=True,
+        policy_path=receipt_path,
+    )
+    assert episode.stop_reason == "completed", episode.error
+    assert sent == ["which day?"]
+    # The model is told what the environment provides and how to call it.
+    first = json.dumps(calls[0][0])
+    assert "self.task_tools" in first and "message_user" in first
+    assert "Send a message to the user and return the reply." in first
+    # Apart from the skill's import path, nothing the model reads names the benchmark framework.
+    prompt = json.dumps(calls[0][0]["input"]).lower()
+    assert "gym" not in prompt.replace("nooa_bench.gym", "")
+    # The reply reached the model: the second request shows the cell's printed output.
+    assert "the user says: Tuesday" in json.dumps(calls[1][0])
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["verdict"] == "pass"
+    assert "message_user" in json.dumps(receipt)
+
+
+@pytest.mark.parametrize("presentation", ["prefix", "index", "skill", "deferred"])
+async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_the_prompt(
+    tmp_path, wire, monkeypatch, presentation
+):
+    from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import run_gym_episode
+
+    from nooa.unifiedllm import Tool
+
+    monkeypatch.chdir(tmp_path)
+
+    async def message_user(**arguments):
+        return "the user says: Tuesday"
+
+    scripts, calls, _ = wire
+    scripts.extend(
+        [
+            "print(self.skills.doc('task_tools'))\n"
+            "print(await self.task_tools.message_user(text='which day?'))",
+            DONE,
+        ]
+    )
+    episode = await run_gym_episode(
+        lambda llm: AtomHarness(
+            llm,
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(tmp_path / "output.json.atom-policy.json"),
+            task_tools_presentation=presentation,
+        ),
+        lambda agent: agent.solve("ask the user which day it is"),
+        model_url="http://policy.invalid/v1",
+        tools=[
+            Tool(
+                name="message_user",
+                description="Send a message to the user and return the reply.",
+                callable=message_user,
+            )
+        ],
+        policy_required=True,
+        policy_path=tmp_path / "output.json.atom-policy.json",
+    )
+    assert episode.stop_reason == "completed", episode.error
+    first, second = (json.dumps(body) for body, _ in calls)
+    # This root does not delegate, so it is told nothing about workers.
+    assert "Only you have the task's tools" not in first
+    # Except when deferred, the skill is active under a name the model can find.
+    assert ("task_tools, todo" in first) is (presentation != "deferred")
+    # Only the prefix presentation spells the API out before the model asks.
+    described = "Send a message to the user and return the reply." in first
+    assert described is (presentation == "prefix")
+    # The index names the skill, its tools and the lookup; deferred names only the search.
+    index_line = (
+        "`task_tools`: Tools provided for this task, called as "
+        "`await self.task_tools.<name>(...)`: message_user."
+    )
+    assert (index_line in first) is (presentation == "index")
+    assert ("self.skills.doc('task_tools')" in first) is (presentation == "index")
+    assert ("tools that are not listed here" in first) is (presentation == "deferred")
+    if presentation == "deferred":
+        assert "message_user" not in json.dumps(calls[0][0]["input"])
+    # Looking the skill up prints its API, and the tool works.
+    state = "available" if presentation == "deferred" else "active"
+    assert f"task_tools (code, {state})" in second and "async def message_user" in second
+    assert "the user says: Tuesday" in second
+
+
+async def test_an_orchestrating_root_is_told_that_the_tasks_tools_are_its_alone(
+    tmp_path, wire, monkeypatch
+):
+    """A worker the root delegates to has no ``self.task_tools``: the root has to know."""
+    from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import run_gym_episode
+
+    from nooa.unifiedllm import Tool
+
+    monkeypatch.chdir(tmp_path)
+
+    async def message_user(**arguments):
+        return "ok"
+
+    scripts, calls, _ = wire
+    scripts.append(DONE)
+    await run_gym_episode(
+        lambda llm: AtomHarness(
+            llm,
+            turn_method="handle_orchestrate",
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(tmp_path / "output.json.atom-policy.json"),
+        ),
+        lambda agent: agent.solve("ask the user which day it is"),
+        model_url="http://policy.invalid/v1",
+        tools=[Tool(name="message_user", description="Ask the user.", callable=message_user)],
+        policy_required=True,
+        policy_path=tmp_path / "output.json.atom-policy.json",
+    )
+    first = json.dumps(calls[0][0])
+    assert "Only you have the task's tools (`self.task_tools`)" in first
+
+
+async def test_a_delegated_worker_is_told_that_it_does_not_have_the_tasks_tools(
+    tmp_path, wire, monkeypatch
+):
+    from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import run_gym_episode
+
+    from nooa.unifiedllm import Tool
+
+    monkeypatch.chdir(tmp_path)
+
+    async def message_user(**arguments):
+        return "ok"
+
+    scripts, calls, _ = wire
+    scripts.extend(
+        ["await self.jobs.launch(Subagent('child').run('work'), name='kid')\n" + DONE, DONE]
+    )
+    episode = await run_gym_episode(
+        lambda llm: AtomHarness(
+            llm,
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(tmp_path / "output.json.atom-policy.json"),
+        ),
+        lambda agent: agent.solve("delegate the work"),
+        model_url="http://policy.invalid/v1",
+        tools=[Tool(name="message_user", description="Ask the user.", callable=message_user)],
+        policy_required=True,
+        policy_path=tmp_path / "output.json.atom-policy.json",
+    )
+    assert episode.stop_reason == "completed", episode.error
+    notice = "You do not have the task's tools (`self.task_tools`)"
+    bodies = [json.dumps(body) for body, _ in calls]
+    assert len(bodies) == 2
+    # The root has the tools and no such notice; the worker it delegated to is told.
+    assert notice not in bodies[0] and "task_tools" in bodies[0]
+    assert notice in bodies[1]
+
+
+async def test_a_checkpoint_never_touches_the_policy_receipt(tmp_path, wire, monkeypatch):
+    """Checkpoints are optional saves in the middle of a run. They must not read, write or judge the
+    policy's receipt: a failed save there would otherwise turn a passing rollout into a failed one."""
+    import inspect
+
+    from nooa_atom.benchmark_policy import BenchmarkPolicyGuard
+    from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import run_gym_episode
+
+    monkeypatch.chdir(tmp_path)
+    during_checkpoint: list[str] = []
+    original = BenchmarkPolicyGuard.write
+
+    def counted(self, *args, **kwargs):
+        # The checkpoint is taken by a lambda in `run_gym_episode` that closes over `checkpoint`.
+        if any("checkpoint" in frame.frame.f_code.co_freevars for frame in inspect.stack()):
+            during_checkpoint.append("write")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(BenchmarkPolicyGuard, "write", counted)
+    seen: list[dict] = []
+
+    def checkpoint(episode):
+        seen.append(dict(episode.runtime) | {"stop": episode.stop_reason})
+        raise OSError("disk full")  # a failed save: logged, and nothing else
+
+    scripts, calls, _ = wire
+    scripts.extend(["print('working')", DONE])
+    path = tmp_path / "output.json.atom-policy.json"
+    episode = await run_gym_episode(
+        lambda llm: AtomHarness(
+            llm,
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(path),
+        ),
+        lambda agent: agent.solve("print a line, then finish"),
+        model_url="http://policy.invalid/v1",
+        policy_required=True,
+        policy_path=path,
+        checkpoint=checkpoint,
+    )
+    assert episode.stop_reason == "completed", episode.error
+    assert episode.runtime["benchmark_policy_verdict"] == "pass"
+    assert len(seen) == len(calls) == 2
+    # A checkpoint says a policy applies and carries no verdict of its own.
+    assert all(item["stop"] == "checkpoint" for item in seen)
+    assert all(item["benchmark_policy_required"] == "true" for item in seen)
+    assert all("benchmark_policy_verdict" not in item for item in seen)
+    assert during_checkpoint == []
+
+
+async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
+    tmp_path, wire, monkeypatch
+):
+    from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import run_gym_episode
+
+    from nooa.unifiedllm import Tool
+
+    monkeypatch.chdir(tmp_path)
+
+    async def tool(**arguments):
+        return "ok"
+
+    queries = ["tools", "message", "reply", "shell command"]
+    scripts, calls, _ = wire
+    scripts.extend(
+        [f"for q in {queries!r}:\n    print('Q:' + q + '=' + self.skills.search(q) + ':END')", DONE]
+    )
+    episode = await run_gym_episode(
+        lambda llm: AtomHarness(
+            llm,
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(tmp_path / "output.json.atom-policy.json"),
+            task_tools_presentation="skill",
+        ),
+        lambda agent: agent.solve("find the tools"),
+        model_url="http://policy.invalid/v1",
+        tools=[
+            Tool(
+                name="message_user",
+                description="Send a message to the user and return the reply.",
+                callable=tool,
+            ),
+            Tool(name="bash", description="Run a shell command in the workspace.", callable=tool),
+        ],
+        policy_required=True,
+        policy_path=tmp_path / "output.json.atom-policy.json",
+    )
+    assert episode.stop_reason == "completed", episode.error
+    output = json.dumps(calls[1][0]).split("stdout=", 1)[1]
+    found = dict(part.split(":END")[0].split("=", 1) for part in output.split("Q:")[1:])
+    # The skill's own line names its tools.
+    skill_line = (
+        "task_tools (code, active): Tools provided for this task, called as "
+        "`await self.task_tools.<name>(...)`: message_user, bash."
+    )
+    assert skill_line in found["tools"]
+    # A word of a tool's name finds the tool and how to call it.
+    assert "task_tools has message_user (method: self.task_tools.message_user)" in found["message"]
+    # A word that is only in a tool's description finds it too, and shows the description.
+    assert (
+        "task_tools has message_user (method: self.task_tools.message_user): "
+        "Send a message to the user and return the reply." in found["reply"]
+    )
+    by_description = "task_tools has bash (method: self.task_tools.bash): Run a shell command"
+    assert by_description in found["shell command"]
+
+
+def test_a_harness_whose_turn_never_starts_leaves_no_directory_behind(tmp_path):
+    from nooa_atom.gym import AtomHarness
+
+    harness = AtomHarness(object(), workdir=str(tmp_path))
+    owned = harness._owned_root
+    assert owned is not None and owned.exists()
+    harness.discard()
+    assert not owned.exists()
+    # A directory the caller supplied is the caller's.
+    supplied = tmp_path / "sessions"
+    supplied.mkdir()
+    AtomHarness(object(), workdir=str(tmp_path), sessions_dir=str(supplied)).discard()
+    assert supplied.exists()
+
+
+async def test_a_failed_receipt_update_for_task_images_leaves_no_directory_behind(tmp_path):
+    from types import SimpleNamespace
+
+    from nooa_atom.gym import AtomHarness
+
+    harness = AtomHarness(object(), workdir=str(tmp_path))
+    owned = harness._owned_root
+    assert owned is not None and owned.exists()
+
+    def failing(**inputs):
+        raise OSError("receipt could not be written")
+
+    # Stands in for the policy guard of a guarded run: only its receipt update is reached.
+    harness.benchmark_guard = SimpleNamespace(record_inputs=failing)
+    with pytest.raises(OSError):
+        await harness.solve("describe it", attachments=[object()])
+    assert not owned.exists()
+
+
+def test_an_unknown_presentation_is_refused():
+    from nooa_atom.gym import AtomHarness
+
+    with pytest.raises(ValueError, match="one of: prefix, index, skill, deferred"):
+        AtomHarness(object(), task_tools_presentation="banner")
+
+
+_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d49444154789c6360f8cfc0f01f00050001ff8d4d9d0000000049454e44ae426082"
+)
+
+
+@pytest.mark.parametrize("media_inputs", [("image",), ()], ids=["model-takes-images", "text-only"])
+async def test_atom_is_shown_the_tasks_images_with_the_task(
+    tmp_path, wire, monkeypatch, media_inputs
+):
+    from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import load_task_media, run_gym_episode
+
+    monkeypatch.chdir(tmp_path)
+    picture = tmp_path / "issue.png"
+    picture.write_bytes(_PNG)
+    images = load_task_media([{"path": str(picture), "media_type": "image/png"}])
+    scripts, calls, _ = wire
+    scripts.append(DONE)
+    episode = await run_gym_episode(
+        lambda llm: AtomHarness(
+            llm,
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(tmp_path / "output.json.atom-policy.json"),
+        ),
+        lambda agent: agent.solve("Describe the attached screenshot.", attachments=images),
+        model_url="http://policy.invalid/v1",
+        media_inputs=media_inputs,
+        policy_required=True,
+        policy_path=tmp_path / "output.json.atom-policy.json",
+    )
+    assert episode.stop_reason == "completed", episode.error
+    first = calls[0][0]
+    text = json.dumps(first["input"])
+    parts = [
+        part
+        for item in first["input"]
+        if isinstance(item.get("content"), list)
+        for part in item["content"]
+        if part.get("type") == "input_image"
+    ]
+    # The task and its image arrive as one message: the first cell prints the text and shows
+    # the image.
+    assert "Describe the attached screenshot." in text and "Image(image/png" in text
+    if media_inputs:
+        assert len(parts) == 1 and parts[0]["image_url"].startswith("data:image/png;base64,")
+    else:
+        assert parts == []  # a text-only model is told an image was left out, never sent it

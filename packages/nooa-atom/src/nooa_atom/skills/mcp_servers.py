@@ -21,6 +21,18 @@ HTTP servers that need OAuth sign in through the MCP SDK's provider
 until the person pastes the address the browser ended on
 (``/mcp auth <name> <address>``, which calls ``complete_sign_in``). Tokens
 are stored per user, so later connections need no sign-in.
+
+A host whose client opens links on this machine (ACP URL elicitation)
+installs ``set_url_sign_in(handler)``. Every sign-in is then told to
+``handler(name, url, paste)`` (the client shows the link; ``paste``: as
+``MCPSignInRequired.paste``) and
+``MCPSignInRequired.via_url`` is set so callers show a short line instead of
+the paste instructions. A server without a configured ``oauth_client_id`` or
+``oauth_redirect_uri`` signs in through a one-off loopback listener
+(``mcp_auth.LoopbackCallback``, redirect ``http://127.0.0.1:<port>/callback``)
+that catches the browser's return; for the others, or if the listener cannot
+bind, ``MCPSignInRequired.paste`` is set and the pasted address finishes it.
+``wait_sign_in`` waits for a sign-in and ``cancel_sign_in`` stops it.
 """
 
 from __future__ import annotations
@@ -33,23 +45,30 @@ import json
 import keyword
 import logging
 import os
+import re
 import textwrap
+import weakref
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import parse_qs, urlsplit
 
-import httpx
+import httpx2
+from mcp.shared.exceptions import MCPError
 
 from nooa.agentdoc import spec
-from nooa.mcp import MCPManager
+from nooa.mcp import MCPManager, forget_tool, release_tool
+from nooa.mcp.tool import tool_retired
 from nooa_atom.skills.mcp_auth import (
     DEFAULT_REDIRECT_URI,
     AuthorizedHTTPClient,
     FileTokenStorage,
+    LoopbackCallback,
     PastedSignIn,
     SignInTimeoutError,
     oauth_provider,
+    same_state,
 )
 from nooa_atom.workspace.mcp_approval import (
     MCPApprovalRequest,
@@ -61,16 +80,9 @@ from nooa_atom.workspace.mcp_approval import (
     resolve_approved_environment,
 )
 
-try:  # mcp < 2 spells it McpError; mcp >= 2 renamed it
-    from mcp.shared.exceptions import McpError
-except ImportError:  # pragma: no cover - depends on the installed mcp
-    from mcp.shared.exceptions import MCPError as McpError
-
 logger = logging.getLogger(__name__)
 
 _ALLOWED_CONNECT_KWARGS = {"tool_call_timeout"}
-# How long /mcp auth waits for the token exchange and tool listing to finish.
-_FINISH_SIGN_IN_SECONDS = 60.0
 
 State = Literal["available", "active", "connected", "needs-auth", "failed"]
 
@@ -89,28 +101,110 @@ def attr_name(name: str) -> str:
     return name.replace("-", "_").replace(" ", "_")
 
 
+ALLOWED_NAME_TEXT = (
+    "letters, digits, spaces, '-' and '_', not starting with a digit or '_', "
+    "one separator at a time"
+)
+
+
+def name_problem(name: str) -> str | None:
+    """Why ``name`` cannot become ``self.<attr>``, in plain words (``None``: it can)."""
+    attr = attr_name(name)
+    if (
+        attr.isidentifier()
+        and not keyword.iskeyword(attr)
+        and not attr.startswith("_")
+        and "__" not in attr
+    ):
+        return None
+    bad = sorted({ch for ch in name if not (ch.isalnum() or ch in " -_")})
+    if bad:
+        return "it contains " + ", ".join(repr(ch) for ch in bad)
+    if not name or name[0].isdigit() or attr.startswith("_"):
+        return "it starts with a digit or '_'"
+    if "__" in attr:
+        # Tool-calling hosts name a tool mcp__<server>__<tool>: it must read one way.
+        return "it has two of ' ', '-' and '_' in a row"
+    return "it is a reserved word"
+
+
+def suggest_name(name: str) -> str:
+    """A usable server name close to ``name``: other characters become spaces."""
+    safe = re.sub(r"[^0-9A-Za-z _-]+", " ", name)
+    # One separator at a time: "a  b", "a--b" and "a _b" all mean self.a__b.
+    safe = re.sub(r"[ _-]{2,}", lambda run: " " if " " in run.group() else run.group()[0], safe)
+    safe = safe.strip(" -_")
+    if not safe:
+        return "mcp-server"
+    if safe[0].isdigit():
+        safe = "mcp " + safe
+    if keyword.iskeyword(attr_name(safe)):
+        safe += " server"
+    return safe
+
+
+def name_problem_text(name: str) -> str | None:
+    """The person-facing note for an unusable server name, with a suggested one."""
+    problem = name_problem(name)
+    if problem is None:
+        return None
+    return (
+        f"MCP server name {_safe_display(name)!r} can't be used: {problem}. "
+        f"Allowed: {ALLOWED_NAME_TEXT}. Rename it, for example to {suggest_name(name)!r}."
+    )
+
+
 def tool_names(tool: Any) -> list[str]:
     """The tool methods of a connected server's tool object."""
     return sorted(getattr(type(tool), "_tool_method_names", ()) or ())
 
 
 class MCPSignInRequired(RuntimeError):
-    """A server needs the person to sign in; ``url`` is the sign-in link."""
+    """A server needs the person to sign in; ``url`` is the sign-in link.
 
-    def __init__(self, name: str, url: str) -> None:
+    ``via_url``: the host's client was handed the link (URL elicitation).
+    ``paste``: no loopback listener catches the redirect (a server with a
+    fixed client id or redirect address), so the person pastes the address.
+    """
+
+    def __init__(self, name: str, url: str, *, via_url: bool = False, paste: bool = False) -> None:
         self.name = name
         self.url = url
-        super().__init__(
-            f"MCP server {name!r} needs a sign-in. Open this link, sign in, then copy the "
-            f"address the browser ends on (the page may fail to load) and run:\n"
-            f"  /mcp auth {name} <address>\n\nSign-in link:\n{url}"
-        )
+        self.via_url = via_url
+        self.paste = paste
+        if via_url:
+            # The client shows the link (and, for a form, the address box) itself.
+            text = f"MCP server {name!r} needs a sign-in."
+        else:
+            text = paste_sign_in_text(name, url, paste)
+        super().__init__(text)
+
+
+# The line every sign-in prompt ends with: a pasted address finishes the sign-in.
+PASTE_HINT = "If the page doesn't load after you sign in, copy its address and paste it here."
+# The same without a listener (``MCPSignInRequired.paste``): only the paste finishes it.
+PASTE_REQUIRED_HINT = "After you sign in, copy the address the browser ended on and paste it here."
+
+
+def paste_hint(paste: bool) -> str:
+    """The paste line of a sign-in prompt; ``paste``: nothing catches the browser's return."""
+    return PASTE_REQUIRED_HINT if paste else PASTE_HINT
+
+
+def paste_sign_in_text(name: str, url: str, paste: bool = False) -> str:
+    """The instructions for a sign-in the person finishes by pasting the address.
+
+    The pasted address alone finishes it (``MCPServers.pasted_sign_in``);
+    ``/mcp auth NAME ADDRESS`` still works too.
+    """
+    return (
+        f"MCP server {name!r} needs a sign-in. Open this link and sign in. {paste_hint(paste)}"
+        f"\n\nSign-in link:\n{url}"
+    )
 
 
 def _redacted_failure(exc: BaseException) -> str:
     """``exc`` as exception types and HTTP status codes only, never its text."""
-    import httpx
-
     parts: list[str] = []
     pending: list[BaseException] = [exc]
     seen: set[int] = set()
@@ -122,7 +216,7 @@ def _redacted_failure(exc: BaseException) -> str:
         if isinstance(current, BaseExceptionGroup):
             pending.extend(current.exceptions)
             continue
-        if isinstance(current, httpx.HTTPStatusError):
+        if isinstance(current, httpx2.HTTPStatusError):
             parts.append(f"HTTP {current.response.status_code}")
         else:
             parts.append(type(current).__name__)
@@ -132,11 +226,30 @@ def _redacted_failure(exc: BaseException) -> str:
     return ", ".join(dict.fromkeys(parts)) or type(exc).__name__
 
 
+def pasted_callback(text: str) -> tuple[str, str] | None:
+    """``(code, state)`` when ``text`` is only a redirect address carrying both, else ``None``."""
+    value = text.strip()
+    if not value or any(ch.isspace() for ch in value):
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    query = parse_qs(parts.query)
+    code = query.get("code", [""])[0]
+    state = query.get("state", [""])[0]
+    if not code or not state:
+        return None
+    return code, state
+
+
 def _connection_error(
     request: MCPApprovalRequest, error: BaseException, environment: dict[str, str]
 ) -> str:
     """Show transport/auth leaf types/codes, never their potentially secret messages."""
-    if not isinstance(error, BaseExceptionGroup | httpx.HTTPError | McpError | SignInTimeoutError):
+    if not isinstance(error, BaseExceptionGroup | httpx2.HTTPError | MCPError | SignInTimeoutError):
         return redact_approved_environment(request, error, environment)
     leaves: list[str] = []
 
@@ -156,6 +269,14 @@ def _connection_error(
 
     visit(error)
     return "Connection failed: " + ", ".join(dict.fromkeys(leaves))
+
+
+def _forgotten_while_connecting(name: str) -> RuntimeError:
+    """What ``connect`` raises when ``forget_auth`` stopped its connection meanwhile."""
+    return RuntimeError(
+        f"MCP server {name!r} did not connect: its sign-in was forgotten (forget_auth) while it "
+        "connected; connect again for a fresh sign-in"
+    )
 
 
 class _PendingSignIn:
@@ -203,6 +324,8 @@ class MCPServers:
         self._token_path = token_path
         self._discovered_cache: tuple[tuple[Any, ...], list[str]] | None = None
         self._connected: dict[str, Any] = {}
+        # Connected servers this view was given by its parent and must not close.
+        self._borrowed: set[str] = set()
         # The approved definition each connected tool was opened with.
         self._connected_requests: dict[str, MCPApprovalRequest] = {}
         self._activated: set[str] = set()
@@ -214,17 +337,40 @@ class MCPServers:
         # Ownership outlives attachment/settings changes: stale alias tools may
         # still have active requests and must be drained by actual cache URL.
         self._oauth_clients: dict[AuthorizedHTTPClient, tuple[str, str]] = {}
+        # The views of this one's tree (``share_from``), itself included, shared by all of them.
+        self._views: weakref.WeakSet[MCPServers] = weakref.WeakSet([self])
         self._errors: dict[str, str] = {}
         # Host trust for this object only: server name -> the fingerprint of the
         # one definition the host approved (``_trust``). Never saved anywhere.
         self._trusted: dict[str, str] = {}
         # Granted names whose saved same-named entry was already reported as ignored.
         self._grant_overrides_warned: set[str] = set()
+        # Told (name, link, paste) of a sign-in its client opens (set_url_sign_in).
+        self._url_sign_in: Callable[[str, str, bool], None] | None = None
+        # Servers whose sign-in a pasted address finished (pasted_sign_in).
+        self._pasted_names: set[str] = set()
+        # Unusable server names already told about (refresh_settings).
+        self._told_name_problems: set[str] = set()
 
     def bind(self, agent: Any, notify: Callable[[str], None] | None = None) -> None:
         """Set the agent that gets ``self.<server>``, and where notices for it go."""
         self.agent = agent
         self._notify = notify
+
+    def set_url_sign_in(self, handler: Callable[[str, str, bool], None] | None) -> None:
+        """Hand sign-ins to the host's client: ``handler(name, url, paste)`` (``None``: paste).
+
+        ``paste``: no live loopback listener catches the browser's return, so
+        the person pastes the address it ended on.
+
+        Every sign-in uses it; ``handler`` is called before ``connect`` raises
+        ``MCPSignInRequired(via_url=True)``. Only servers without
+        ``oauth_client_id`` and ``oauth_redirect_uri`` get the loopback
+        listener; for the others the pasted address finishes the sign-in.
+        The host follows the sign-in with ``wait_sign_in`` and stops it with
+        ``cancel_sign_in``.
+        """
+        self._url_sign_in = handler
 
     def config_path(self) -> Path:
         """The workspace settings.yaml where servers are saved."""
@@ -296,7 +442,22 @@ class MCPServers:
         # soon as the saved settings contain it.
         self._registered_server_names.difference_update(fresh)
         self._settings_server_names = set(fresh)
+        for name in sorted(fresh):
+            text = name_problem_text(name)
+            told = self._told_name_problems
+            if text is not None and name not in told and self._notify is not None:
+                told.add(name)
+                self._tell(text)
         return sorted(fresh)
+
+    def name_problems(self) -> dict[str, str]:
+        """Each configured server whose name can't be used, with the note why."""
+        problems: dict[str, str] = {}
+        for name in self.discovered():
+            text = name_problem_text(name)
+            if text is not None:
+                problems[name] = text
+        return problems
 
     def adopt(self, name: str, definition: dict[str, Any]) -> None:
         """Use ``definition`` for ``name`` as saved, without treating it as a change."""
@@ -435,16 +596,30 @@ class MCPServers:
     # State
     # ------------------------------------------------------------------
 
+    def _forget_retired(self) -> None:
+        """Detach servers whose tool another view sharing it has finished.
+
+        A shared server is one tool object in the parent and in its child views. When the
+        parent disconnects it, or a child forgets its sign-in (``forget_auth``), the tool
+        refuses every call, so no view may list it as connected, and ``connect`` must be able
+        to open it again (with a fresh sign-in after a forget).
+        """
+        for name in [n for n, tool in self._connected.items() if tool_retired(tool)]:
+            self._detach(name)
+
     def connected(self) -> list[str]:
         """Connected server names (active or not). Takes no arguments: connected()."""
+        self._forget_retired()
         return sorted(self._connected)
 
     def activated(self) -> list[str]:
         """Active server names."""
+        self._forget_retired()
         return sorted(self._activated)
 
     def state(self, name: str) -> State:
         """State of the server ``name``, e.g. state("github") -> "active"."""
+        self._forget_retired()
         if name in self._activated:
             return "active"
         if name in self._connected:
@@ -470,6 +645,7 @@ class MCPServers:
         The same object is ``self.<server>`` on the agent; call its tools with
         ``await self.<server>.<tool>(...)``.
         """
+        self._forget_retired()
         return self._connected.get(name)
 
     def tool_names(self, name: str) -> list[str]:
@@ -507,6 +683,7 @@ class MCPServers:
         and ``MCPSignInRequired`` when the person must sign in; that
         connection then waits for ``complete_sign_in``.
         """
+        self._forget_retired()
         unexpected = sorted(set(kwargs) - _ALLOWED_CONNECT_KWARGS)
         if unexpected:
             raise TypeError(
@@ -571,13 +748,27 @@ class MCPServers:
         if pending.stopped:
             # A completed discovery may still be waiting for _open to resume.
             # Forgetting must prevent that already-finished tool from attaching.
-            raise asyncio.CancelledError
+            raise _forgotten_while_connecting(name)
         if not opening.done():
             self._signins[name] = pending
+            # A paste marker belongs to one sign-in: a new one starts unmarked.
+            self._pasted_names.discard(name)
             opening.add_done_callback(
                 lambda task: self._signed_in(name, request, environment, task)
             )
-            raise MCPSignInRequired(name, signin.url or "")
+            url = signin.url or ""
+            handler = self._url_sign_in
+            # The client shows the link either way; without a listener (a fixed
+            # client id or redirect address) the pasted address finishes it.
+            paste = signin.listener is None or signin.listener.closed
+            via_url = handler is not None
+            if via_url:
+                try:
+                    handler(name, url, paste)
+                except Exception:
+                    logger.warning("The host could not take the sign-in of %r", name, exc_info=True)
+                    via_url = False
+            raise MCPSignInRequired(name, url, via_url=via_url, paste=paste)
         try:
             return opening.result()
         except Exception as exc:
@@ -615,10 +806,14 @@ class MCPServers:
         except asyncio.CancelledError:
             opening.cancel()
             await asyncio.gather(opening, return_exceptions=True)
+            current = asyncio.current_task()
+            if pending.stopped and current is not None and not current.cancelling():
+                # forget_auth stopped the opening, not a cancellation of this task.
+                raise _forgotten_while_connecting(name) from None
             raise
         except Exception as exc:
             if pending.stopped:
-                raise asyncio.CancelledError from None
+                raise _forgotten_while_connecting(name) from None
             # A granted server's headers are literal credentials, and a failure's text
             # can quote them (an HTTP error body): keep only types and status codes.
             message = _redacted_failure(exc)
@@ -628,7 +823,7 @@ class MCPServers:
             self._opening.pop(name, None)
         if pending.stopped:
             # forget_auth ran while it opened: the server stays disconnected.
-            raise asyncio.CancelledError
+            raise _forgotten_while_connecting(name)
         # Headers only: a 401 on a tool call must not fall back to an OAuth token
         # cached for the same URL, nor refresh and write one.
         if hasattr(tool, "_refresh_ctx"):
@@ -660,9 +855,12 @@ class MCPServers:
             client_id=config.get("oauth_client_id"),
             redirect_uri=config.get("oauth_redirect_uri") or DEFAULT_REDIRECT_URI,
         )
+        provider = oauth_provider(signin, storage, scope=config.get("oauth_scope"))
+        if not config.get("oauth_client_id") and not config.get("oauth_redirect_uri"):
+            provider.before_sign_in = lambda: self._choose_redirect(name, signin, provider)
         client = AuthorizedHTTPClient(
             url,
-            provider=oauth_provider(signin, storage, scope=config.get("oauth_scope")),
+            provider=provider,
             signin=signin,
             headers=headers,
             transport=transport,
@@ -686,6 +884,33 @@ class MCPServers:
             await client.aclose()
             self._oauth_clients.pop(client, None)
             raise
+
+    async def _choose_redirect(self, name: str, signin: PastedSignIn, provider: Any) -> None:
+        """Pick a starting sign-in's redirect address: the loopback listener or the default.
+
+        URL mode needs the host's handler, the connection still opening
+        (a later sign-in of a connected client has nobody to show it to) and
+        a listener that binds; only a handler pair's first sign-in tries it.
+        Not in a remote session (SSH, a sandbox): the browser could not reach
+        the listener, so the person pastes the address (``paste``), the form.
+        """
+        from nooa.mcp.oauth import remote_session
+
+        redirect = DEFAULT_REDIRECT_URI
+        opening = self._opening.get(name)
+        if (
+            self._url_sign_in is not None
+            and not remote_session()
+            and not signin.url_mode_tried
+            and opening is not None
+            and opening.signin is signin
+        ):
+            signin.url_mode_tried = True
+            try:
+                redirect = await LoopbackCallback(signin, name).start()
+            except OSError:
+                logger.warning("No loopback listener for the sign-in of %r; paste it", name)
+        provider.use_redirect_uri(redirect)
 
     def _signed_in(
         self,
@@ -740,6 +965,9 @@ class MCPServers:
                 "Review and approve the current configuration before connecting again."
             )
         self._attach(name, tool)
+        # This view's own tool, also when ``share_from`` attached the parent's meanwhile (while
+        # this connection opened): this view closes it at disconnect.
+        self._borrowed.discard(name)
         self._connected_requests[name] = request
         if activate:
             self._activated.add(name)
@@ -756,15 +984,90 @@ class MCPServers:
                 f"No sign-in is waiting for MCP server {name!r}; connect it first "
                 f"(/mcp approve {name})."
             )
-        pending.signin.complete(pasted)
-        try:
-            await asyncio.wait_for(asyncio.shield(pending.task), _FINISH_SIGN_IN_SECONDS)
-        except Exception:
-            pass
+        if not pending.signin.answered:  # else the listener took it: wait for its outcome
+            pending.signin.complete(pasted)
+        # Only an accepted (or already taken) address: a refused one raised above and
+        # must not hide a later outcome.
+        self._pasted_names.add(name)
+        # Until it ends (its steps have their own deadlines); wait, not shield: a
+        # cancelled caller leaves the connection running.
+        await asyncio.wait({pending.task})
+        await asyncio.sleep(0)  # let the task's completion callback run first
+        return self._sign_in_outcome(name)
+
+    def _sign_in_outcome(self, name: str) -> str:
         if name in self._connected:
             tools = ", ".join(self.tool_names(name)) or "none"
             return f"Signed in; MCP server {name!r} is connected (tools: {tools})."
         raise RuntimeError(self._errors.get(name) or f"MCP server {name!r} did not connect")
+
+    def pasted_sign_in_name(self, text: str) -> str | None:
+        """The server whose sign-in ``text`` (a bare redirect address) belongs to.
+
+        ``text`` must be only a URL with a ``code`` and a ``state`` equal to
+        the link ``state`` of a waiting sign-in, one whose address the
+        listener already took, or one that connected; anything else gives ``None``.
+        """
+        callback = pasted_callback(text)
+        if callback is None:
+            return None
+        _code, state = callback
+        for name, pending in self._signins.items():
+            if same_state(pending.signin.state, state):
+                return name
+        # A finished sign-in's address (its code already used) is still a credential.
+        for client, (name, _url) in self._oauth_clients.items():
+            if same_state(client._signin.state, state):
+                return name
+        return None
+
+    async def pasted_sign_in(self, text: str) -> str | None:
+        """Finish a waiting sign-in with a pasted redirect address; return the outcome text.
+
+        ``None`` (nothing done) unless ``pasted_sign_in_name`` matches ``text``.
+        The outcome is the connected line or why the sign-in failed; the
+        address itself is never logged or returned.
+        """
+        name = self.pasted_sign_in_name(text)
+        if name is None:
+            return None
+        try:
+            if name not in self._signins:  # it finished already
+                return self._sign_in_outcome(name)
+            return await self.complete_sign_in(name, text.strip())
+        except (ValueError, RuntimeError) as exc:
+            return f"MCP server {name!r} did not connect after the sign-in: {exc}"
+
+    def finished_by_paste(self, name: str) -> bool:
+        """Whether the last sign-in of ``name`` was finished by a pasted address (read once)."""
+        if name in self._pasted_names:
+            self._pasted_names.discard(name)
+            return True
+        return False
+
+    async def wait_sign_in(self, name: str) -> str:
+        """Wait until the sign-in of ``name`` ends; return the connected line.
+
+        Raises ``RuntimeError`` with the reason when it did not connect
+        (failed, timed out or cancelled). Returns at once when no sign-in waits.
+        """
+        pending = self._signins.get(name)
+        if pending is not None:
+            # wait, not shield: a cancelled sign-in must not cancel this waiter.
+            await asyncio.wait({pending.task})
+            await asyncio.sleep(0)  # let the task's completion callback run first
+        return self._sign_in_outcome(name)
+
+    async def cancel_sign_in(self, name: str) -> bool:
+        """Stop the waiting sign-in of ``name``; False when none waits."""
+        pending = self._signins.pop(name, None)
+        if pending is None:
+            return False
+        self._errors[name] = "Sign-in cancelled."  # before a wait_sign_in waiter wakes
+        pending.signin.cancel()
+        pending.task.cancel()
+        await asyncio.gather(pending.task, return_exceptions=True)
+        return True
 
     def _auth_cache_url(self, name: str) -> str:
         """Exact configured HTTP URL; resolve placeholders only under existing approval."""
@@ -786,10 +1089,72 @@ class MCPServers:
         fresh manual sign-in (reconfigure the client ID intentionally if needed).
         Unknown names and stdio servers raise ``ValueError``; HTTP servers with
         no OAuth cache simply disconnect and retain their configured headers.
+
+        The tokens are the user's, not this view's: every view of the tree this one belongs to
+        (``share_from``: parent, children, grandchildren) that keeps the same token file stops
+        its sign-ins of the URL and closes its clients of it, before the cache is deleted, so
+        none of them uses or writes the forgotten tokens afterwards. Returns this view's aliases.
         """
         self.refresh_settings()
         url = self._auth_cache_url(name)
-        aliases = {name}
+        views = [self] + [
+            view
+            for view in list(self._views)
+            if view is not self and view._token_path == self._token_path
+        ]
+        if any(url in view._forgetting_urls for view in views):
+            raise RuntimeError("MCP authentication is already being forgotten")
+        here = asyncio.get_running_loop()
+        for view in views:
+            for alias, pending in {**view._opening, **view._signins}.items():
+                if pending.url == url and pending.task.get_loop() is not here:
+                    # Its task cannot be stopped from this loop: refuse before stopping anything.
+                    raise RuntimeError(
+                        f"MCP authentication cannot be forgotten from here: server {alias!r} "
+                        "signs in or connects on another event loop; disconnect it there first"
+                    )
+        stopping: list[
+            tuple[MCPServers, tuple[set[str], list[asyncio.Task[Any]], list[Any], list[Any]]]
+        ] = []
+        try:
+            for view in views:  # each one stopped is cleared in ``finally``, also if a later fails
+                stopping.append((view, view._stop_url(url, {name} if view is self else set())))
+            tasks = [task for _, (_, view_tasks, _, _) in stopping for task in view_tasks]
+            # All potentially writing auth flows finish before cache deletion.
+            completed = await asyncio.gather(*tasks, return_exceptions=True)
+            clients = [client for _, (_, _, view_clients, _) in stopping for client in view_clients]
+            tools = [tool for _, (_, _, _, view_tools) in stopping for tool in view_tools]
+            for tool in completed:
+                client = getattr(tool, "_client", None)
+                if client is not None and hasattr(client, "aclose"):
+                    tools.append(tool)
+                    if client not in clients:
+                        clients.append(client)
+            # Each tool's session owner stops first: once it answered, none of its sessions,
+            # calls or token refreshes runs any more, so nothing uses or writes the tokens.
+            await asyncio.gather(
+                *(forget_tool(tool) for tool in {id(t): t for t in tools}.values())
+            )
+            for client in clients:
+                await client.aclose()
+                for view in views:
+                    view._oauth_clients.pop(client, None)
+            FileTokenStorage(url, self._token_path).forget_auth()
+        finally:
+            for view, (affected, _, _, _) in stopping:
+                view._forgetting.difference_update(affected)
+                view._forgetting_urls.discard(url)
+        return sorted(stopping[0][1][0])
+
+    def _stop_url(
+        self, url: str, aliases: set[str]
+    ) -> tuple[set[str], list[asyncio.Task[Any]], list[AuthorizedHTTPClient], list[Any]]:
+        """For ``forget_auth``: stop this view's sign-ins of ``url`` and detach its servers.
+
+        Marks them being forgotten; returns the names it affected, the sign-in tasks to wait
+        for, the clients to close and the tools to forget (``forget_tool``).
+        """
+        aliases = set(aliases)
         for alias in self.discovered():
             try:
                 if self._auth_cache_url(alias) == url:
@@ -803,46 +1168,36 @@ class MCPServers:
         for alias, pending in {**self._opening, **self._signins}.items():
             if pending.url == url:
                 affected.add(alias)
-        if url in self._forgetting_urls:
-            raise RuntimeError("MCP authentication is already being forgotten")
         self._forgetting.update(affected)
         self._forgetting_urls.add(url)
-        try:
-            tasks = []
-            for alias in sorted(affected):
-                pending = self._signins.get(alias) or self._opening.get(alias)
-                if pending is not None and (
-                    pending.url == url or (pending.url is None and alias in aliases)
-                ):
-                    self._signins.pop(alias, None)
-                    pending.stopped = True
-                    pending.signin.cancel()
-                    pending.task.cancel()
-                    tasks.append(pending.task)
-                tool = self._connected.get(alias)
-                client = getattr(tool, "_client", None)
-                owned = self._oauth_clients.get(client)
-                # An old alias may now be attached to a different URL. Preserve
-                # that new connection while draining its historical provider.
-                if owned is None or owned[1] == url:
-                    if client is not None and hasattr(client, "aclose") and client not in clients:
-                        clients.append(client)
-                    self._detach(alias)
-                    self._errors.pop(alias, None)
-            # All potentially writing auth flows finish before cache deletion.
-            completed = await asyncio.gather(*tasks, return_exceptions=True)
-            for tool in completed:
-                client = getattr(tool, "_client", None)
-                if client is not None and hasattr(client, "aclose") and client not in clients:
+        tasks = []
+        tools = []
+        for alias in sorted(affected):
+            pending = self._signins.get(alias) or self._opening.get(alias)
+            if pending is not None and (
+                pending.url == url or (pending.url is None and alias in aliases)
+            ):
+                self._signins.pop(alias, None)
+                pending.stopped = True
+                pending.signin.cancel()
+                pending.task.cancel()
+                tasks.append(pending.task)
+            tool = self._connected.get(alias)
+            client = getattr(tool, "_client", None)
+            owned = self._oauth_clients.get(client)
+            # An old alias may now be attached to a different URL. Preserve
+            # that new connection while draining its historical provider.
+            if owned is None or owned[1] == url:
+                closing = client is not None and hasattr(client, "aclose")
+                if closing and client not in clients:
                     clients.append(client)
-            for client in clients:
-                await client.aclose()
-                self._oauth_clients.pop(client, None)
-            FileTokenStorage(url, self._token_path).forget_auth()
-        finally:
-            self._forgetting.difference_update(affected)
-            self._forgetting_urls.discard(url)
-        return sorted(affected)
+                if closing:
+                    # The sign-in is forgotten for every view: finish the tool, also a borrowed
+                    # one, so that the parent sees the server disconnected and can connect again.
+                    tools.append(tool)
+                self._detach(alias)
+                self._errors.pop(alias, None)
+        return affected, tasks, clients, tools
 
     def share_from(self, parent: MCPServers) -> list[str]:
         """Attach the servers ``parent`` connected (a parent session's); return warnings.
@@ -855,12 +1210,22 @@ class MCPServers:
         server is not shared when this view defines it differently.
         """
         warnings = []
+        # One tree of views: a forget in any of them reaches them all (``forget_auth``).
+        if self._views is not parent._views:
+            parent._views.update(self._views)
+            for view in list(self._views):
+                view._views = parent._views
         if parent._connected and self._approval_scope() != parent._approval_scope():
             return [
                 f"MCP servers {', '.join(sorted(parent._connected))} were not shared: "
                 "the parent approved them for another workspace"
             ]
+        self._forget_retired()  # a borrowed tool the parent closed since is no connection here
         for name, tool in parent._connected.items():
+            if self._connected.get(name, tool) is not tool:
+                # Checked first: a rejected share keeps this view's tool and its definition.
+                warnings.append(f"MCP server {name!r} was not shared: it is connected here already")
+                continue
             granted = name in parent._trusted and name in parent._registered_server_names
             if granted:
                 # A host grant takes precedence over a same-named saved entry here too,
@@ -877,6 +1242,7 @@ class MCPServers:
             except ValueError as exc:
                 warnings.append(f"MCP server {name!r} was not shared: {exc}")
                 continue
+            self._borrowed.add(name)
             if name in parent._connected_requests:
                 self._connected_requests[name] = parent._connected_requests[name]
             if name in parent._trusted:
@@ -904,14 +1270,20 @@ class MCPServers:
         names = set(self._connected) | set(self._signins)
         matched = sorted(self._match(patterns, names))
         tasks = []
+        owned = []
         for name in matched:
             pending = self._signins.pop(name, None)
             if pending is not None:
                 pending.signin.cancel()
                 pending.task.cancel()
                 tasks.append(pending.task)
+            if name in self._connected and name not in self._borrowed:
+                owned.append(self._connected[name])
             self._detach(name)
         await asyncio.gather(*tasks, return_exceptions=True)
+        # The sessions this view opened are closed (for a stdio server, the process has ended)
+        # once this returns.
+        await asyncio.gather(*(forget_tool(tool) for tool in owned))
         return matched
 
     def _definition_mismatch(self, parent: MCPServers, name: str) -> str | None:
@@ -1013,8 +1385,9 @@ class MCPServers:
     def _validate_attach_name(self, name: str) -> None:
         """Refuse unusable names and collisions before any transport starts."""
         attr = attr_name(name)
-        if not attr.isidentifier() or keyword.iskeyword(attr) or attr.startswith("_"):
-            raise ValueError(f"MCP server name {name!r} does not map to a safe agent attribute")
+        problem = name_problem_text(name)
+        if problem is not None:
+            raise ValueError(problem)
         for connected_name in self._connected:
             if connected_name != name and attr_name(connected_name) == attr:
                 raise ValueError(
@@ -1029,7 +1402,13 @@ class MCPServers:
 
     def _detach(self, name: str) -> None:
         self._activated.discard(name)
-        self._connected.pop(name, None)
+        tool = self._connected.pop(name, None)
+        if tool is not None and name not in self._borrowed:
+            # This view opened the server: close the session the tool keeps (for a stdio server,
+            # the process), for good, so a reference somebody kept cannot open another one.
+            # A server shared from a parent stays the parent's to close.
+            release_tool(tool)
+        self._borrowed.discard(name)
         self._connected_requests.pop(name, None)
         attr = attr_name(name)
         if self.agent is not None and attr in vars(self.agent):

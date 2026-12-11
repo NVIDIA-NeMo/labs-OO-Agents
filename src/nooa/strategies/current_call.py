@@ -236,8 +236,8 @@ class CurrentCall:
     var_positional_param_name: str | None = None
     var_keyword_param_name: str | None = None
     # The owned namespace this call's cells run in (in-process CodeAct and
-    # PurePython, from ``enter_call_namespace``; None for the sandbox backend and
-    # strategies without one); never copied into snapshot/user state.
+    # PurePython, from ``enter_call_namespace``; None for strategies without one);
+    # never copied into snapshot/user state.
     execution_namespace: ExecutionNamespace | None = None
     # An in-process namespace an enclosing running call has already entered
     # (e.g. a nested generation working in its parent's live REPL). CodeAct then

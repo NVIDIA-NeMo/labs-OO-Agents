@@ -6,6 +6,180 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Gym episodes (`nooa_bench.gym`): an applied history summary names the model call it came
+  from also when the summarizer read the text from a tool call (a `return_result` call or
+  a code cell that returns a string literal). Before, such a summary was recorded with no
+  source and its call was left over, so Gym reported it as a failed compaction.
+- Removed the legacy CodeAct OS sandbox backend and `nooa.runtime.sandbox`.
+  Legacy backend/config and ARC per-cell isolation requests now fail explicitly.
+  In-process cell timeouts are cooperative, without hard per-cell deadlines or
+  kernel limits. Whole-agent/container and OpenShell isolation remain available;
+  see [migration details](docs/codeact-sandbox-removal.md).
+- Gym worker (`nooa_bench`): MCP servers Gym grants a rollout are connected with
+  `use_oauth_cache=False` (#740), and the worker closes the ones it connected when the
+  episode ends. `connect_mcp_servers` releases the servers it had connected when a
+  required one fails.
+- Gym episodes (`nooa_bench.gym`): the stored output items and conversation now keep the
+  policy's reasoning between tool calls. Each earlier call's `reasoning` items are placed
+  right before the tool call that followed them in that response (matched on `call_id`),
+  where before only a run with `replay_reasoning` on carried them. Reasoning the request
+  already holds is not doubled. Reasoning the policy produced before a reply with no tool
+  call is not kept. Readers of traces and training data will see extra `reasoning` items.
+- Gym worker (`nooa_bench.gym_worker`): two changes to what the worker reads and writes.
+  - The worker writes the episode so far after every model call, without the
+    request bodies, under the stop reason `checkpoint`. A worker that is killed
+    without warning (SIGKILL, or the kernel ending it for memory) still leaves
+    the work so far in its result file. A `checkpoint` result is not a finished
+    episode. A worker that ends by its own code without a final result removes
+    it, so SIGINT, an internal cancellation or a crash leave no result, as
+    before. `run_gym_episode` takes `checkpoint=` for callers of their own.
+  - The payload may name its `payload_version` (now 1). The worker refuses a
+    version it does not read, so a Gym agent and a NOOA that do not match fail
+    at once and say why, and the result's `runtime` names the version written.
+- Dependencies (#740): `nooa[mcp]` needs `mcp>=2.3,<2.4` and `httpx2>=2.10`
+  (mcp 1.x is no longer supported); `nooa.mcp` and nooa-atom's sign-in raise
+  `httpx2` errors and the SDK's `MCPError` (was `McpError`).
+- Behaviour change (#740): an `MCPTool` keeps one session instead of one per
+  call, so per-session server state (a browser page, a stdio process) survives
+  between calls. The session, the client and its token refresh belong to the
+  tool's owner. The owner runs on a daemon thread of its own (`mcp-<server>`)
+  and takes every call and close from one inbox, in order, from any event loop
+  or thread. Shallow copies of a tool share it.
+  `await nooa.mcp.close_tool(tool)` (also `forget_tool`) closes the tool for
+  good and waits until nothing of it runs. `nooa.mcp.release_tool(tool)` does
+  the same without waiting (its `retire=` flag is gone: every close retires).
+  SSE keeps one session too: the SDK's SSE transport reports a refused POST
+  (401, 500) to nobody, so that call fails at its timeout, the next one at
+  once ("Connection closed"), and the one after opens a new session.
+  Fire and forget: the owner sends a call once its session is open and never
+  sends it again. (nooa-atom's OAuth provider may resend the same POST once
+  after the server refused that very POST with 401 and the token refreshed:
+  a refused request did not run.) A failed opening sends nothing
+  (`nooa.mcp.tool.MCPCallNotSent`); a 401 while opening refreshes the token
+  once for all waiting calls, and a second 401 (or a failed refresh) is
+  `MCPCallNotSent` with the re-authentication hint. Any
+  failure after sending, a 401 included, is `MCPCallOutcomeUnknown` ("... its
+  outcome is unknown, so it was not repeated. Check whether it took effect
+  before calling it again."). The one exception: after an HTTP 404 for a
+  session the server forgot, a call to a tool the server marked read-only
+  (`readOnlyHint`) is resent once on a new session.
+  The next call opens a new session when the last one broke. That happens on
+  a transport error, on the SDK's own "Connection closed" (code -32000, those
+  exact words), on HTTP 404 to a POST that carried the server's `Mcp-Session-Id`, and on HTTP
+  401 when the client has no `httpx2.Auth`
+  (`nooa.mcp.client.SessionWatch`, one httpx2 response hook). Every other
+  call in flight on a session that ended fails with its outcome unknown. A
+  server's own JSON-RPC error answer keeps the session, and so does a call's
+  timeout: it fails that call alone ("... it may still be running, and the
+  session goes on ...", outcome unknown).
+  Any other HTTP failure is reported by the SDK, in its words. A 429 or a 503
+  to a call reads "Server returned an error response", without the status
+  (previously "refused the request with HTTP 429"). So does an HTTP error to
+  `initialize` (`SessionOpenRefused` and `SessionOpenFailed` are gone; the call
+  is `MCPCallNotSent`). Any other HTTP error to a notification, or to the
+  client's reply to a server's request (all but the 404 and 401 above), is
+  ignored; a call that waits on that reply fails at its timeout. A request
+  that cannot connect ends the transport,
+  and the other calls in flight on it fail with their outcome unknown. The
+  SDK's call timeout is a call's clock; the session's httpx2 client reads for
+  the call timeout + 60 s (an httpx2 read timeout of one POST ends the whole
+  transport), so a slow call costs neither its sibling nor the session unless
+  its POST hangs a full minute past its timeout. The close cancels a DELETE that is still hanging after the
+  close's bound.
+  In nooa-atom, forgetting a sign-in disconnects that URL in every view of
+  the agent tree.
+  Known limits:
+  - HTTP: a server stuck for good loses its session after about the call
+    timeout + 60 s (the read timeout), and the next call opens a new one.
+    stdio: each later call waits its full timeout; the session is kept.
+  - SSE: the SDK sends a session's POSTs one at a time. A legacy server that
+    holds one POST's HTTP answer makes later calls on that session wait until
+    it answers (they then succeed) or about 300 s pass (the SDK's SSE read
+    timeout: they then fail with their outcome unknown, and the next call opens
+    a new session), whichever comes first.
+  - The OAuth provider's lock serializes JSON replies.
+  - When the event stream's GET fails, the server's own messages are lost.
+  - A call sent on a session that had died unnoticed (a killed stdio server)
+    fails with its outcome unknown, though it never reached the server.
+  - At interpreter exit no session is closed: a stdio server ends on stdin
+    EOF, and an HTTP session gets no DELETE (the server expires it).
+- `BashSession.close()` now kills the processes that a cancelled timeout
+  escalation still owed a SIGKILL, also with `keep_background_on_close`.
+  Before, only the next command killed them, so closing the session left
+  them running. Earlier background jobs are still kept.
+- Gym: the NOOA side of a thin NeMo Gym integration. `python -m
+  nooa_bench.gym_worker in.json out.json` runs one Gym episode with any NOOA
+  agent inside the task sandbox and writes the episode summary; a Gym agent
+  server only starts it and reads the result.
+  - Agents: `nooa_bench.gym:ShellAgent` (one shell tool and a tool-call loop),
+    `nooa_bench.gym:BenchAgentHarness` (BenchAgent; the result's `value` is the
+    exact output a task asked for) and `nooa_atom.gym:AtomHarness` (Atom under
+    its benchmark policy).
+  - Breaking: the environment's tools are named neutrally. The skill that
+    `nooa_bench.gym.bind_gym_tools` puts on an agent is now `agent.task_tools`
+    (class `TaskTools`), not `agent.gym` (class `GymTools`). A prompt or agent
+    code that calls `self.gym.<tool>` must call `self.task_tools.<tool>`; pass
+    `attr="gym"` to keep the old attribute.
+  - The environment's tools reach the agent as a skill (`self.task_tools`) and,
+    for a tool-calling loop, as function tools. `AtomHarness` takes
+    `task_tools_presentation` (`prefix`, `index`, `skill` or `deferred`) to
+    choose how the model learns about them.
+  - MCP servers that Gym grants a rollout (payload `mcp_servers`) are connected
+    by name: `agent.<server>`, and `mcp__<server>__<tool>` for a tool-calling
+    loop. A server name that is not a usable attribute name, or that collides,
+    is refused.
+  - The policy's request settings (payload `sampling`: `temperature`, `top_p`,
+    `max_output_tokens`, `reasoning`) are sent on every model call, summary
+    calls included; an unknown field is refused. Summary (compaction) calls do
+    not spend `max_policy_calls`.
+  - A task's images (payload `task_media`) are passed to the agent's entry
+    point as `attachments` and shown to the model with the task: Atom takes
+    them as one session message with the task text, BenchAgent as its
+    `supplied_context` argument, `ShellAgent` in its first message. An agent
+    whose entry point has no `attachments` parameter is refused for a task
+    with images.
+  - Atom's skill search (`self.skills.search`) also matches a skill's
+    description.
+  - A worker stopped at its time budget writes the episode it has so far with
+    stop reason `timeout_exceeded`, so Gym can grade the sandbox state.
+- `nooa-acp`: a Python card's `Out[n]` value is bounded as a whole, as in
+  `nooa-atom`, so a large list or dict no longer produces a multi-megabyte
+  tool-call update (#685).
+- Snapshot restore's skipped-state report now includes non-restorable static
+  context blocks under `context:<key>`, alongside skipped attributes under their
+  names. Both still warn and allow the remaining state to restore.
+- A provider refusal (`content_filter`, a raw `refusal` finish reason, an
+  OpenAI chat `message.refusal`, or a Responses `refusal` content block) now
+  raises `nooa.errors.ProviderRefusalError`, a `GenerationError` subclass,
+  saying the history has to change before the session can continue, instead
+  of the generic "The model returned an incomplete response." `LLMResponse`
+  keeps the provider's raw stop reason in `provider_finish_reason` and has a
+  `refused` property; `finish_reason` is still `"error"`. A raw `refusal`
+  finish reason used to be read as `"stop"`. A refused reply keeps the
+  refusal text as its content and is not parsed against `output_model`, so
+  `PredictStrategy` raises `ProviderRefusalError` at once instead of retrying
+  the refusal as a validation error.
+- Atom: a picture can be sent to a session with a message. A `nooa.media`
+  object (`Image`, and the other media types) is now a session item: it can be
+  admitted on any channel, is recorded with its type and data, and is loaded
+  back as the same class.
+  - `await session.prompt(text, media=[image])` admits the message on
+    `user_messages` as one item, the tuple `(text, image)`: one record, one
+    receipt and one withdrawal for the whole message. A picture sent without
+    text is the `Image` itself. `session.send_message(...)` does the same and
+    returns the receipt.
+  - The first cell of an Atom agent's turn shows the pictures next to the
+    text. Atom's turn methods use their own input inspection
+    (`nooa_atom.agent.prefill.NotificationPrefill`), which looks only at
+    `notification["user_messages"]`. A turn without pictures gets the same
+    first cell as before, and core NOOA is not changed. A session that hosts
+    another agent class gets the tuple and shows its pictures itself.
+  - Over ACP, nooa-atom advertises `promptCapabilities.image` and sends a
+    prompt's text and image blocks as one such tuple. A prompt may be a
+    picture alone. A steer stays text only.
+  - Previews, transcripts and updates show a medium as `[image image/png]`
+    after the message's text, never its data. A medium over 20 MB is refused before anything is admitted.
+  - A model that takes no images gets NOOA's note in place of the picture.
 - Breaking: context views decide what the model sees. A `ContextView` yields
   the `Block`s, events and `CacheBoundary` of one request; a method or call
   selects one with `context_view=`, otherwise the strategy's default
@@ -112,6 +286,35 @@ to follow semantic versioning.
   `adopt_host_trust`; nothing is written to the user's settings. A grant whose
   name the workspace already configures is refused, and granted servers never
   fall back to a cached OAuth token on a 401.
+- nooa-atom's `/mcp approve NAME` approves in one step: it shows the
+  server's review and asks the person Approve/Cancel. Yes approves exactly
+  the reviewed configuration (a config changed meanwhile is refused with
+  the usual mismatch message) and connects, like `/mcp approve NAME CODE`,
+  which still works. Over ACP the question is a `session/request_permission`
+  (Approve = `allow_once`, Cancel = `reject_once`) with the review as the
+  tool call's content; a client that fails the request gets today's review
+  with the `/mcp approve NAME CODE` line. A command's question reaches hosts
+  as `CommandResult.confirm` (`CommandConfirm`) and is answered with
+  `Session.answer_command(id, yes)`; controls build it with `ControlConfirm`.
+  The agent never sees it.
+
+- A shell call (`ShellTools.run`, `BashSession.run`/`run_stream`) cancelled
+  while its command runs, for example by a cell timeout, no longer breaks the
+  shell. Before, every later command returned empty output, and the first one
+  waited behind the abandoned command until its own timeout. Now the next call
+  stops that command as a timeout does, unless it has finished, drops its
+  output, and runs in the same bash: the directory, variables, functions and
+  earlier background jobs are kept, also with `keep_background_on_close`.
+  While such a command is pending, `BashSession.snapshot_cwd_env()` returns
+  `None` at once.
+- A background job that writes output without pause no longer stalls every
+  later `BashSession` command: the read of a command's remaining output stops
+  after 0.5 s per stream.
+- A `BashSession` call cancelled while it reads a finished command's last
+  output still records the background jobs that command started, so a later
+  command's timeout no longer kills them.
+- `BashSession`'s `[BASH_DEATH]` log and its shell-death telemetry give the
+  last command's length instead of its text, which may carry credentials.
 - nooa-atom's `repository_instructions` block cuts a long `AGENTS.md` with
   `render_output`'s line (`[... N bytes omitted; full output not kept] Read
   the file for the rest.`) instead of `[... truncated ...]`; the line is not
@@ -249,6 +452,15 @@ to follow semantic versioning.
   `usage.prompt_tokens_details.cached_tokens` and reasoning tokens at
   `usage.completion_tokens_details.reasoning_tokens`, and a zero `cost_usd`
   is left out.
+- The NeMo Relay middleware ends a failed code cell's tool call as an error,
+  so its OpenTelemetry `execute_tool` span has status `ERROR`, `error.type`
+  `internal_error` and an `exception` event with the error's class. The
+  status description holds only the error message. Failed cells used to end
+  `OK` with no error. Breaking for Relay tool execution intercepts and the
+  ATIF exporter. The failed call now raises, so an intercept that retries on
+  errors runs the cell again. Relay records no result for the call, so a
+  failed cell's stdout is no longer in the span, and the ATIF trajectory has
+  no observation for it.
 - **Behaviour change:** the live `<context>` (state, todo status, context usage,
   `set_dynamic` blocks) is now **appended to the history at least every 5 turns**
   (exactly every 5 when nothing is archived) instead of being regenerated on
@@ -352,6 +564,17 @@ to follow semantic versioning.
   contents. The viewer frontend uses React 19.3.1. The `exclude-newer` cutoff
   moves to 2026-11-11 for the root project and the cybergym example, which is
   also locked at LiteLLM 1.100.5.
+- `doc()` now documents compiled callables and classes (C extensions and
+  Boost.Python, for example OpenUSD's `pxr`). Before, `doc(UsdGeom.Subset.CreateGeomSubset)`
+  printed only `class function:` and `doc(UsdGeom.Subset)` showed no methods.
+  A builtin function, method descriptor or `Boost.Python.function` now renders
+  as `def name(signature):`, or `def name(...):` when `inspect.signature`
+  fails. If it has no docstring either, a two-line comment says so and points
+  to `doc()` of its class or module, `dir()`, and the signature a wrong-type
+  call reports. The function is never called. A class lists the compiled
+  methods it and its bases define, except bases from `builtins` (so a Python
+  subclass of `dict` still lists only its own methods). The usual visibility
+  rules (private names, `@hidden`) apply.
 - `SandboxConfig.env_allowlist` keeps only the listed environment variables in
   the sandbox worker. The worker is a fork, so it inherited every variable of the
   parent, model API keys included, and a cell could print them. Removing them
@@ -366,6 +589,24 @@ to follow semantic versioning.
   `filesystem=True` (the default) Landlock denies the worker that read, but with
   `filesystem=False` a cell can still read the parent's variables there.
   The default (`None`) keeps the current behaviour, inheriting everything.
+- Security: restoring a stored snapshot can no longer run arbitrary code.
+  Before, an envelope such as `{"__type__": "dataclass", "__class__":
+  "subprocess.Popen", ...}` called the named class (or function) if the
+  snapshot's own `type_allowlist` listed it, so a session store shipped in a
+  cloned repository (`<workspace>/.nooa/sessions`) ran a command when the
+  session was loaded. Now each envelope builds only its own kind (`pydantic`:
+  a `BaseModel` subclass, `dataclass`: a dataclass, `dict_class`: an
+  `@snapshotable` class), and an `@snapshotable` envelope cannot set dunder
+  attributes. Restoring never imports a module: a class is looked up only in
+  modules already in `sys.modules`, because any import (even a submodule of a
+  loaded package, through a namespace package such as `opentelemetry` or a
+  `pkgutil.extend_path` package) could run a file from the current directory.
+  The stored allowlist can only narrow this. A
+  refused attribute or static context block is skipped with a warning, as for
+  any attribute that fails to restore. Compatibility: an attribute or context
+  block whose class lives in a package the process has not imported at restore
+  time (for example a model from a library a cell imported in the earlier
+  process) is now dropped; import the package before restoring to keep it.
 - An inline image in a format models do not accept (anything but PNG, JPEG,
   GIF or WebP, for example SVG from `show(Image.from_file("chart.svg"))`) is now
   replaced by a note before each request, instead of being sent. Every MIME
