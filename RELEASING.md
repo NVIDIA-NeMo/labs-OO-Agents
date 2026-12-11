@@ -4,6 +4,21 @@
 commit. The version comes from the Git tag: on `v0.0.10` the distributions are
 `0.0.10`; between tags they are development versions.
 
+## Changelog before a release
+
+Pull requests do not edit `CHANGELOG.md`; each one's Conventional Commits title
+is its entry. Before a release, write the new section from the titles merged
+since the last tag, on a `release/vX.Y.Z` branch (the only kind of branch
+allowed to edit `CHANGELOG.md`):
+
+```bash
+git switch -c release/v0.0.14 origin/main
+uv run python scripts/conventional_changelog.py notes --since v0.0.13
+# paste the output under a new "## [0.0.14]" heading in CHANGELOG.md, edit as needed, commit
+```
+
+Open that as a pull request and merge it; release the resulting `main` commit.
+
 ## Normal release path
 
 Releases are gated by a manually started pipeline on protected `main` in the
@@ -21,8 +36,7 @@ the gate; GitLab YAML only provisions and invokes it.
 
 The strict gate performs:
 
-1. Ruff lint and formatting, SPDX checks, unit tests, and explicit OS sandbox
-   containment tests.
+1. Ruff lint and formatting, SPDX checks, unit tests.
 2. Builds all six wheels and source distributions under a temporary local tag,
    verifies their versions, and smoke-tests imports and `nooa --version` in a
    clean environment. In a separate core-only environment, installs the built

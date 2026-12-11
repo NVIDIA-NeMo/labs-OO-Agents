@@ -66,7 +66,14 @@ standard pull-request flow.
 without a `Signed-off-by` line on each commit cannot be merged.
 
 **4.** **Open a pull request** against the default branch. Describe the motivation and
-what you changed.
+what you changed. Title it in [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
+form, `<type>(<scope>): <description>`: `type` is one of `feat`, `fix`, `perf`,
+`refactor`, `docs`, `test`, `build`, `ci`, `chore`, `style` or `revert`; the optional
+scope names the package or area (`nooa-atom`, `unifiedllm`, ...); add `!` before the
+colon for a breaking change (e.g. `feat(atom)!: ...`) and explain the migration in the
+description. The title becomes the changelog entry, so write it for users. Do not edit
+`CHANGELOG.md`: it is written from the titles at release, and a PR that edits it makes
+every other open PR conflict. CI checks both.
 
 **5.** **Automated checks run on your PR**: DCO sign-off verification, license/notice
 checks, linting, and the test suite. Please get these green.
