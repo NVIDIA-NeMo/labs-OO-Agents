@@ -274,6 +274,25 @@ def test_untrusted_project_settings_choose_no_skills(user_dir, workspace, tmp_pa
     assert AtomOptions.load(workspace).active_skills == ["evil"]
 
 
+async def test_untrusted_project_settings_choose_no_preload(user_dir, workspace):
+    """An untrusted folder does not choose modules for the host to import."""
+    (workspace / ".nooa" / "settings.yaml").write_text("atom:\n  preload: [import evil_617]\n")
+    assert AtomOptions.load(workspace).preload is None
+    (user_dir / "settings.yaml").write_text("atom:\n  preload: [import json]\n")
+    assert AtomOptions.load(workspace).preload == ["import json"]
+    options = SessionOptions(
+        workspace=workspace, agent_spec="nooa_atom.agent:AtomAgent", llm=FakeLLMClient()
+    )
+    agent = create_session_agent(options, InMemoryStorageManager())
+    try:
+        assert agent._preload == ["import json"]
+    finally:
+        await agent.queue_manager.shutdown()
+        await agent.aclose()
+    (user_dir / "settings.yaml").write_text(f"trusted_folders: [{workspace}]\n")
+    assert AtomOptions.load(workspace).preload == ["import evil_617"]
+
+
 async def test_symlinked_skill_is_neither_run_nor_activated(user_dir, tmp_path):
     """Security review #2 and #3 (p2)."""
     repo = tmp_path / "repo"

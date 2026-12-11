@@ -29,8 +29,8 @@ from tempfile import mkdtemp
 from typing import Any
 from urllib.parse import urlsplit
 
-from nooa import Agent
-from nooa.agentdoc import hidden
+from nooa import Agent, Context
+from nooa.agentdoc import doc, hidden
 from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
@@ -216,6 +216,10 @@ async def _trace_root_under_harness(session: Any) -> None:
     trace_under_caller(session)
 
 
+# How Atom is told about the task's tools, from most to least in the prompt.
+TASK_TOOLS_PRESENTATIONS = ("prefix", "index", "skill", "deferred")
+
+
 class AtomHarness(Agent):
     """One Atom session per Gym rollout; the task agent is Atom's own session agent.
 
@@ -224,6 +228,8 @@ class AtomHarness(Agent):
     """
 
     benchmark_policy_required = True
+    # The environment's tools reach Atom's session agent as a skill, and the receipt names them.
+    benchmark_policy_gym_tools = True
 
     def __init__(
         self,
@@ -241,8 +247,10 @@ class AtomHarness(Agent):
         session_name: str | None = None,
         reflection: bool | None = None,
         render_config: RenderConfig | Mapping[str, Any] | None = None,
+        preload: list[str] | dict[str, str] | None = None,
         mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
         trust_workspace: bool | None = None,
+        task_tools_presentation: str = "prefix",
         **extra: Any,
     ) -> None:
         if turn_method not in TURN_METHODS:
@@ -299,11 +307,21 @@ class AtomHarness(Agent):
                 self.benchmark_guard.finish(None, "construction_error")
                 raise
         self._used = False
+        self._gym_skill: tuple[Any, str] | None = None
+        # How the task's tools are shown to the model: "prefix" spells their API out in the
+        # prompt; "skill" only names the skill, and the model looks the API up when it needs it.
+        if task_tools_presentation not in TASK_TOOLS_PRESENTATIONS:
+            raise ValueError(
+                "task_tools_presentation must be one of: " + ", ".join(TASK_TOOLS_PRESENTATIONS)
+            )
+        self.task_tools_presentation = task_tools_presentation
         # The benchmark chose the workspace, so its own skills and settings are part of the
         # task: trust it for the rollout (in memory, this rollout's context; nothing is saved).
         self.trust_workspace = True if trust_workspace is None else trust_workspace
         # MCP servers Gym grants this rollout: name -> (definition, required).
         self._mcp_grants = mcp_grants
+        # The media the task carries, set by solve().
+        self._attachments: list[Any] = []
         self.turn_method = turn_method
         self.workspace = Path(workdir or Path.cwd()).resolve()
         # Session records (<id>.db) live under sessions_dir. A directory the harness created for
@@ -325,15 +343,95 @@ class AtomHarness(Agent):
             reflection=reflection,
             # The agent's RenderConfig, e.g. {"live_context": {"kind": "off"}}.
             render_config=render_config,
+            # Libraries every cell sees, e.g. ["from pxr import Usd, UsdGeom"].
+            preload=preload,
             experimental_reflection_min_turns=experimental_reflection_min_turns,
             experimental_reflection_min_seconds=experimental_reflection_min_seconds,
             **config,
         )
 
     @hidden
+    def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
+        """Take the environment's tools (one skill, a method per tool) for the root session's agent.
+
+        Called by the Gym worker before ``solve``. Under a benchmark policy the receipt records
+        the tool names, because they change what the rollout can do.
+        """
+        self._gym_skill = (skill, attr)
+        if self.benchmark_guard is not None:
+            names = sorted(name for name in vars(type(skill)) if not name.startswith("_"))
+            self.benchmark_guard.record_inputs(gym_tools=names)
+
+    @hidden
+    def discard(self) -> None:
+        """Remove the session directory this harness created, if no turn was ever started.
+
+        ``solve`` removes it when it ends. A caller that built the harness and then cannot
+        start the turn (a refused task image, a required MCP server that does not connect)
+        calls this, so nothing is left behind. A directory the caller supplied is not touched.
+        """
+        if not self._used and self._owned_root is not None:
+            shutil.rmtree(self._owned_root, ignore_errors=True)
+
+    @hidden
+    def _note_task_tools_scope(self, session: Any) -> None:
+        """Tell a delegated worker that it does not have the task's tools.
+
+        They are bound on the root only: a child session shares MCP servers with its parent
+        and nothing else. Without this a worker that calls ``self.task_tools`` fails with an
+        attribute error and no word on why.
+        """
+        if self._gym_skill is None or not getattr(session, "parent_id", None):
+            return
+        _, attr = self._gym_skill
+        session._agent.context["task_tools_scope"] = Context(
+            f"You do not have the task's tools (`self.{attr}`): only the agent that gave you "
+            "this work has them. If the work needs one of them, say so in your result.",
+            prefix=True,
+        )
+
+    @hidden
     async def _prepare_root(self, session: Any) -> None:
-        """The root's ``prepare`` step: trace under the harness, then connect granted MCP servers."""
+        """The root's ``prepare`` step: trace under the harness, attach tools, connect MCP grants."""
         await _trace_root_under_harness(session)
+        if self._gym_skill is not None:
+            skill, attr = self._gym_skill
+            agent = session._agent
+            if hasattr(agent, attr):
+                raise ValueError(
+                    f"cannot bind the task's tools as self.{attr}: Atom already defines it"
+                )
+            # Atom's own way to add a skill. Registered, it is self.<attr> and skill search
+            # finds it; active, it is also named in the <skills> block.
+            presentation = self.task_tools_presentation
+            if presentation == "deferred":
+                agent.skills.registry.register(attr, skill)
+            else:
+                agent.skills.registry.activate({attr: skill})
+            note = {
+                # The whole API in the cached prefix: usable without a lookup.
+                "prefix": "Tools provided for this task. Call them from a cell, for "
+                f"example `await self.{attr}.<name>(...)`.\n\n{doc(skill)}",
+                # One line: what the skill is and how to read its API.
+                "index": f"`{attr}`: {(type(skill).__doc__ or '').strip()} Before the first call, "
+                f"read the API with `print(self.skills.doc({attr!r}))`.",
+                # Only named among the active skills.
+                "skill": None,
+                # Not named at all: the agent has to search for what it needs.
+                "deferred": "This task provides tools that are not listed here. Find them with "
+                "`self.skills.search('<what you need to do>')`.",
+            }[presentation]
+            if note is not None:
+                agent.context["task_tools"] = Context(note, prefix=True)
+            if self.turn_method == "handle_orchestrate":
+                # The task's tools are bound on the root only. A worker the root delegates to
+                # runs in a session of its own, which shares MCP servers and nothing else, so
+                # the root is told to make these calls itself.
+                agent.context["task_tools_scope"] = Context(
+                    f"Only you have the task's tools (`self.{attr}`). A worker you delegate to "
+                    "does not: call them yourself and hand the worker what it needs.",
+                    prefix=True,
+                )
         await _connect_mcp_grants(session, self._mcp_grants)
 
     @hidden
@@ -344,8 +442,11 @@ class AtomHarness(Agent):
         return self.benchmark_guard.final_receipt()
 
     @hidden
-    async def solve(self, task: str) -> TaskResult:
+    async def solve(self, task: str, attachments: list[Any] | None = None) -> TaskResult:
         """Run the task in one Atom session and return its ``TaskResult``.
+
+        ``attachments`` are the media the task itself carries (``nooa.media`` objects, such as
+        the images of an issue). The model is shown them before it reads the task.
 
         With ``trust_workspace`` (the default, with or without a benchmark policy;
         the policy receipt records it) the workspace is trusted while the session runs
@@ -363,6 +464,16 @@ class AtomHarness(Agent):
                     "Not trusting the workspace %s: it is the home folder or a filesystem root",
                     self.workspace,
                 )
+        self._attachments = list(attachments or ())
+        if self._attachments and self.benchmark_guard is not None:
+            # They change what the rollout is given, so the receipt names how many.
+            try:
+                self.benchmark_guard.record_inputs(task_attachments=len(self._attachments))
+            except BaseException:
+                # No session was started: take down the directory this harness created. The
+                # receipt and a caller-supplied directory are left as they are.
+                self.discard()
+                raise
         with trusted:
             return await self._solve(task)
 
@@ -378,6 +489,8 @@ class AtomHarness(Agent):
         # Each session loop starts in a fresh Context: carry the workspace trust into it.
         outer_trust = host_trusted_folders()
 
+        harness = self
+
         class HookedRegistry(SessionRegistry):
             def _publish(self, session, reservation):
                 # Closed sessions leave registry.sessions; preserve publication
@@ -390,6 +503,7 @@ class AtomHarness(Agent):
             async def _build(self, options, handle, *, restore=False):
                 guard.expect(handle, options)
                 session = await super()._build(options, handle, restore=restore)
+                harness._note_task_tools_scope(session)
                 try:
                     guard.install(session)
                     guard.check_session(session, require_ready=False)
@@ -424,7 +538,8 @@ class AtomHarness(Agent):
             ):
                 guard.refuse("client_policy_guard_missing")
             root = await registry.create(self.options, prepare=self._prepare_root)
-            outcome = await root.prompt(task)
+            # The task's images go with its text, as one message (session.prompt).
+            outcome = await root.prompt(task, media=self._attachments or None)
             await self._settle_children(registry, root)
         except BaseException as exc:
             error = exc
@@ -457,8 +572,14 @@ class AtomHarness(Agent):
             finally:
                 guard.detach()
         # Keep f497's owned-directory cleanup after verified session teardown.
-        # Failed policy/cleanup evidence is retained rather than deleted.
-        if self._owned_root is not None and receipt["verdict"] == "pass":
+        # Failed policy/cleanup evidence is retained rather than deleted. So are the records of
+        # a rollout in which the guard refused a call for a closing session: the refusal is not
+        # in the receipt, so the records are the only account of it, however the rollout ends.
+        if (
+            self._owned_root is not None
+            and receipt["verdict"] == "pass"
+            and guard.closing_refusals == 0
+        ):
             shutil.rmtree(self._owned_root, ignore_errors=True)
         # Keep cancellation semantics; its final receipt still carries failures.
         if isinstance(error, asyncio.CancelledError):
@@ -487,9 +608,12 @@ class AtomHarness(Agent):
         # Each session loop starts in a fresh Context: carry the workspace trust into it.
         outer_trust = host_trusted_folders()
 
+        harness = self
+
         class HookedRegistry(SessionRegistry):
             async def _build(self, options, handle, *, restore=False):
                 session = await super()._build(options, handle, restore=restore)
+                harness._note_task_tools_scope(session)
 
                 # Atom starts each session loop in a fresh Context; carry the
                 # harness hooks (tool records, invocation ids) into it.
@@ -510,7 +634,8 @@ class AtomHarness(Agent):
         )
         try:
             root = await registry.create(self.options, prepare=self._prepare_root)
-            outcome = await root.prompt(task)
+            # The task's images go with its text, as one message (session.prompt).
+            outcome = await root.prompt(task, media=self._attachments or None)
             await self._settle_children(registry, root)
         finally:
             # Own teardown to completion even if the caller cancels again.

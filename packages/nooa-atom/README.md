@@ -270,6 +270,7 @@ the core `TruncationConfig` fields are in
 | `instructions_file_chars` | 100,000 | one repository instruction file (`AGENTS.md`) |
 | `instructions_total_chars` | 200,000 | the whole `repository_instructions` block |
 | `deadline_command_chars` | 80 | the Shell command quoted in a cell deadline's note when it stops that command |
+| `acp_value_chars` | 10,000 | a cell's `Out[n]` value on an ACP Python tool card, as a whole (kept characters; a cut value adds one omission line) |
 
 ## Todo lookup and cell inspection
 
@@ -386,6 +387,28 @@ the window even on timeout, error or no-op. The already-delivered result is unch
 Reflection may summarize only captured completed evidence, preserve archival
 originals, update its own notes block, and conservatively propose obsolete primitive
 bindings for deletion. It is not an automatic background expiry service.
+
+## Preloading libraries into python_cell
+
+A host can give `python_cell` extra libraries without an `AtomAgent` subclass.
+The names are bound in each root and child session's `python_cell` and listed in
+the "Already in scope" block like the module's own imports. Other generated
+methods a subclass adds with its own strategy do not get them:
+
+```python
+AtomAgent(preload=["import numpy as np", "from pxr import Usd, UsdGeom"])
+AtomAgent(preload={"np": "numpy", "Usd": "pxr.Usd"})  # cell name: dotted path
+```
+
+Hosts that build sessions from settings pass the same value as `atom.preload`
+in `settings.yaml`, `SessionOptions(preload=...)` (children inherit it, and it
+wins over the workspace setting) or `AtomHarness(preload=...)` for Gym. An
+untrusted workspace's own settings file cannot set it; user settings still can. Only plain
+`import` and `from ... import` statements are accepted. The imports run before the
+first cell. An entry that fails to import is skipped with a warning and counted in
+`harness.atom.preload_failure.count`; the session still starts. Blocked modules
+(`subprocess` by default) stay blocked. A cell may rebind a preloaded name, and the
+block then stops listing it.
 
 ## Reflection
 

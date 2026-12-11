@@ -997,7 +997,7 @@ class SQLiteStorageManager:
                 )
         return snapshot_id
 
-    def restore_snapshot(self, snapshot_id: str, agent: Agent) -> None:
+    def restore_snapshot(self, snapshot_id: str, agent: Agent) -> dict[str, str]:
         from nooa.errors.storage import SnapshotNotFoundError
 
         with self._db_lock:
@@ -1008,7 +1008,7 @@ class SQLiteStorageManager:
                 raise SnapshotNotFoundError(f"Snapshot '{snapshot_id}' not found")
             data = json.loads(row[0])
         snapshot = snapshot_from_dict(data)
-        snapshot.restore(agent)
+        return snapshot.restore(agent)
 
     def get_latest_snapshot_id(self) -> str | None:
         """Return the snapshot_id of the most recently saved snapshot, or None."""

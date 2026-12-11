@@ -65,6 +65,30 @@ Generated code can call `show()` without an import. Hand-written helpers use
 Outside execution, `show()` prints a not-captured notice. If you replace or
 disable CodeAct's input inspection, show the media arguments yourself.
 
+## Media sent to a nooa-atom session
+
+A person or a host sends a picture to an Atom session together with a message:
+
+```python
+outcome = await session.prompt("Fix what the screenshot shows.", media=[Image.from_file("bug.png")])
+```
+
+The message is admitted on `user_messages` as one item: the tuple of its text and its pictures. The turn's
+input is `{"user_messages": [("Fix what the screenshot shows.", Image(...))]}`; its first cell prints that and
+shows the picture, so the model reads the text with the picture. A picture sent without text is the `Image`
+itself. An editor that speaks ACP sends a prompt's text and image blocks the same way. Any code that can admit
+an item may send such a tuple itself: `await session.submit((text, image))`. `submit` queues the object it is given, as it does
+for every item; `prompt` and `send_message` queue a copy, so use those if the sender may still change the picture.
+
+The Atom agents show the pictures of `notification["user_messages"]` in their first cell
+(`nooa_atom.agent.prefill.NotificationPrefill`); they do not search other inputs for media. A session that
+hosts another agent class gets the same tuple, and that agent calls `show()` on the picture itself or sets
+the same prefill on its turn method.
+
+The message is recorded in the session with each picture's type and data and is loaded back as the same
+tuple, so one that was admitted but not yet handled survives a restart. Transcripts and previews show it as
+`Fix what the screenshot shows. [image image/png]`.
+
 ## Create media values
 
 All four types support `from_file(path)`, `from_bytes(data, *, media_type)`,

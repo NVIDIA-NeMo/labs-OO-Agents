@@ -32,7 +32,7 @@ from threading import Thread
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
-import httpx
+import httpx2
 
 logger = logging.getLogger(__name__)
 
@@ -354,9 +354,9 @@ class OAuthHandler:
             if not dynamic_client:
                 break
             try:
-                async with httpx.AsyncClient(follow_redirects=False) as client:
+                async with httpx2.AsyncClient(follow_redirects=False) as client:
                     response = await client.get(auth_url, timeout=10.0)
-            except httpx.RequestError as exc:
+            except httpx2.RequestError as exc:
                 logger.warning(
                     "Could not probe the OAuth authorization endpoint; continuing: %s", exc
                 )
@@ -406,7 +406,7 @@ class OAuthHandler:
         if self.config.client_id or not self.config.registration_endpoint:
             return
 
-        async with httpx.AsyncClient() as client:
+        async with httpx2.AsyncClient() as client:
             response = await client.post(
                 self.config.registration_endpoint,
                 json={"redirect_uris": [redirect_uri]},
@@ -677,7 +677,7 @@ class OAuthHandler:
         if not self._code_verifier:
             raise RuntimeError("Code verifier not set. Call authorize() first.")
 
-        async with httpx.AsyncClient() as client:
+        async with httpx2.AsyncClient() as client:
             # Use the redirect_uri that was actually sent to the authorization
             # server (may differ from config due to dynamic port selection).
             redirect_uri_used = self._actual_redirect_uri or self.config.redirect_uri
@@ -712,7 +712,7 @@ class OAuthHandler:
                     client_id=self.config.client_id,
                     client_secret=self.config.client_secret,
                 )
-            except httpx.HTTPStatusError as e:
+            except httpx2.HTTPStatusError as e:
                 error_json = None
                 try:
                     if e.response:
@@ -756,11 +756,11 @@ class OAuthHandler:
         if self.config.resource:
             data["resource"] = self.config.resource
 
-        async with httpx.AsyncClient() as client:
+        async with httpx2.AsyncClient() as client:
             response = await client.post(self.config.token_endpoint, data=data, timeout=30.0)
             try:
                 response.raise_for_status()
-            except httpx.HTTPStatusError as e:
+            except httpx2.HTTPStatusError as e:
                 detail = e.response.text if e.response is not None else str(e)
                 raise RuntimeError(
                     f"client_credentials token request failed "
@@ -804,7 +804,7 @@ class OAuthHandler:
             raise
 
 
-async def _discover_authorization_servers(client: httpx.AsyncClient, server_url: str) -> list[str]:
+async def _discover_authorization_servers(client: httpx2.AsyncClient, server_url: str) -> list[str]:
     """Discover OAuth authorization servers for an MCP resource.
 
     Follows the RFC 9728 protected-resource-metadata flow:
@@ -859,7 +859,7 @@ async def _discover_authorization_servers(client: httpx.AsyncClient, server_url:
 
 
 async def _fetch_protected_resource_metadata(
-    client: httpx.AsyncClient, server_url: str
+    client: httpx2.AsyncClient, server_url: str
 ) -> dict[str, Any]:
     """Fetch RFC 9728 protected-resource metadata for ``server_url`` if available."""
     metadata_urls: list[str] = []
@@ -892,7 +892,7 @@ async def _fetch_protected_resource_metadata(
     return {}
 
 
-async def _resource_metadata_pointer(client: httpx.AsyncClient, server_url: str) -> str | None:
+async def _resource_metadata_pointer(client: httpx2.AsyncClient, server_url: str) -> str | None:
     """Read the RFC 9728 ``resource_metadata`` URL from a 401 challenge.
 
     MCP servers behind an OAuth gateway answer an unauthenticated request with
@@ -929,7 +929,7 @@ async def _resource_metadata_pointer(client: httpx.AsyncClient, server_url: str)
 
 
 async def _fetch_authorization_server_metadata(
-    client: httpx.AsyncClient, auth_server: str
+    client: httpx2.AsyncClient, auth_server: str
 ) -> dict[str, Any]:
     """Fetch RFC 8414 authorization-server metadata for ``auth_server``."""
     for suffix in (
@@ -1022,7 +1022,7 @@ async def _refresh_access_token(
     if resource:
         data["resource"] = resource
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx2.AsyncClient() as client:
             response = await client.post(token_endpoint, data=data, timeout=10.0)
             response.raise_for_status()
             td = response.json()
@@ -1088,7 +1088,7 @@ async def handle_mcp_oauth(
     grant_types: list[str] = []
     resource: str | None = None
 
-    async with httpx.AsyncClient(follow_redirects=True) as client:
+    async with httpx2.AsyncClient(follow_redirects=True) as client:
         resource_metadata = await _fetch_protected_resource_metadata(client, server_url)
         advertised_resource = resource_metadata.get("resource")
         if isinstance(advertised_resource, str) and advertised_resource:
