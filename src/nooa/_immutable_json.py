@@ -59,10 +59,13 @@ def freeze(value):
 
 
 def json_containers(value):
-    """Allocate wire/persistence containers, borrowing immutable scalar leaves."""
+    """Allocate wire/persistence containers, borrowing immutable scalar leaves.
+
+    Mappings become new dicts, tuples and lists new lists, at every level.
+    """
     if isinstance(value, Mapping):
         return {key: json_containers(item) for key, item in value.items()}
-    if isinstance(value, tuple):
+    if isinstance(value, (tuple, list)):
         return [json_containers(item) for item in value]
     return value
 

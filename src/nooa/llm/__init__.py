@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Provider-independent LLM interface: request and response types and errors.
+"""Provider-independent LLM interface: the ``LLM`` class, adapters, types and errors.
 
 It replaces ``nooa.unifiedllm`` and ``nooa.llm_types``.
 """
 
+from nooa.llm.adapter import Adapter
+from nooa.llm.capabilities import Capabilities, MediaOutputKind, MediaSupport
 from nooa.llm.errors import (
     AuthError,
     BadRequest,
@@ -19,6 +21,8 @@ from nooa.llm.errors import (
     Refused,
     Transient,
 )
+from nooa.llm.limiter import ConcurrencyLimiter, Limiter
+from nooa.llm.llm import LLM, RetrySettings
 from nooa.llm.types import (
     CacheBoundary,
     Content,
@@ -38,10 +42,14 @@ from nooa.llm.types import (
 )
 
 __all__ = [
+    "LLM",
+    "Adapter",
     "AuthError",
     "BadRequest",
     "CacheBoundary",
     "CallTimeout",
+    "Capabilities",
+    "ConcurrencyLimiter",
     "ConfigError",
     "Content",
     "ContextExceeded",
@@ -50,8 +58,11 @@ __all__ = [
     "LLMRequest",
     "LLMResponse",
     "LLMUsage",
+    "Limiter",
     "MediaLimit",
+    "MediaOutputKind",
     "MediaRejected",
+    "MediaSupport",
     "ModelError",
     "Output",
     "OutputLimit",
@@ -59,6 +70,7 @@ __all__ = [
     "RateLimited",
     "Reasoning",
     "Refused",
+    "RetrySettings",
     "Text",
     "Tool",
     "ToolCall",
