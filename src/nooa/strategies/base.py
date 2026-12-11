@@ -380,6 +380,28 @@ class GenerationStrategy(ABC, metaclass=AgentMeta):
             )
 
 
+def strategy_config(strategy: "Any", config_type: "type[Any]") -> "Any":
+    """The ``config_type`` in force for ``strategy``: its ``config`` property.
+
+    ``nooa.config.effective(config_type, override=strategy._config)``: the
+    strategy's own ``config=`` merged over the method level
+    (``@strategy(configs=[...])``), the agent instance's and class's
+    ``configs=[...]`` and the model's defaults. The last result is kept on the
+    strategy while those inputs are the same objects, so reading a field in a
+    loop does not merge again.
+    """
+    from nooa.config.effective import _effective, effective
+
+    own = strategy._config
+    base = _effective(config_type, None)
+    cached = getattr(strategy, "_config_cache", None)
+    if cached is not None and cached[0] is base and cached[1] is own:
+        return cached[2]
+    resolved = effective(config_type, override=own)
+    strategy._config_cache = (base, own, resolved)
+    return resolved
+
+
 def build_sampling_kwargs(config: "Any") -> dict[str, "Any"]:
     """Build sampling kwargs for LLM calls, excluding None values.
 

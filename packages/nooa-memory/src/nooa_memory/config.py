@@ -198,5 +198,20 @@ class MemoryConfig(BaseModel, frozen=True):
     observability: ObservabilityConfig = ObservabilityConfig()
 
     def merge_with(self, **overrides: object) -> MemoryConfig:
-        """Return a validated copy with top-level fields overridden."""
+        """Deprecated: a validated copy with top-level fields replaced whole.
+
+        Use ``nooa.config.merge_config(config, MemoryConfig(field=value))``,
+        the rule of every config model (a sub-config override there changes
+        only the fields it names), or ``nooa.config.effective(MemoryConfig,
+        agent)`` for the config in force. Kept unchanged for one release.
+        """
+        import warnings
+
+        warnings.warn(
+            "MemoryConfig.merge_with() is deprecated; use "
+            "nooa.config.merge_config(config, MemoryConfig(field=value)). "
+            "It will be removed in the next release.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return type(self).model_validate({**self.model_dump(), **overrides})

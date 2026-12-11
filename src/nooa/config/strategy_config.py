@@ -169,13 +169,10 @@ class CodeActConfig(BaseModel):
     prefill: Any = Field(default_factory=_default_prefill)
 
     def merge_with(self, other: "CodeActConfig") -> "CodeActConfig":
-        if not other.model_fields_set:
-            raise ValueError(
-                "merge_with() received a config with no model_fields_set. "
-                "Was it constructed from model_dump() or model_validate()? "
-                "Config objects must be freshly constructed: CodeActConfig(field=value)."
-            )
-        return self.model_copy(update={k: getattr(other, k) for k in other.model_fields_set})
+        """Deprecated: ``nooa.config.merge_config(self, other)``, the rule of every config model."""
+        from nooa.config.effective import deprecated_merge_with
+
+        return deprecated_merge_with(self, other)
 
 
 class PredictConfig(BaseModel):
@@ -210,13 +207,10 @@ class PredictConfig(BaseModel):
     output_serialization: Literal["event", "tool_call"] = "event"
 
     def merge_with(self, other: "PredictConfig") -> "PredictConfig":
-        if not other.model_fields_set:
-            raise ValueError(
-                "merge_with() received a config with no model_fields_set. "
-                "Was it constructed from model_dump() or model_validate()? "
-                "Config objects must be freshly constructed: PredictConfig(field=value)."
-            )
-        return self.model_copy(update={k: getattr(other, k) for k in other.model_fields_set})
+        """Deprecated: ``nooa.config.merge_config(self, other)``, the rule of every config model."""
+        from nooa.config.effective import deprecated_merge_with
+
+        return deprecated_merge_with(self, other)
 
 
 class ReflexionConfig(BaseModel):
@@ -234,10 +228,7 @@ class ReflexionConfig(BaseModel):
     top_p: float | None = None
 
     def merge_with(self, other: "ReflexionConfig") -> "ReflexionConfig":
-        if not other.model_fields_set:
-            raise ValueError(
-                "merge_with() received a config with no model_fields_set. "
-                "Was it constructed from model_dump() or model_validate()? "
-                "Config objects must be freshly constructed: ReflexionConfig(field=value)."
-            )
-        return self.model_copy(update={k: getattr(other, k) for k in other.model_fields_set})
+        """Deprecated: ``nooa.config.merge_config(self, other)``, the rule of every config model."""
+        from nooa.config.effective import deprecated_merge_with
+
+        return deprecated_merge_with(self, other)

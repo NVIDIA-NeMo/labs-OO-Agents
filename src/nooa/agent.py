@@ -124,6 +124,7 @@ class Agent(metaclass=AgentMeta):
     # them via MRO so _iter_agent_attrs skips them.
     _abc_impl: Annotated[Any, hidden]
     _enable_tracing: Annotated[bool, hidden]
+    # The ExecutionConfig in force (a property over nooa.config.effective).
     _execution_config: Annotated["ExecutionConfig", hidden]
     _agent_llm: Annotated["UnifiedLLM | _InheritSentinel", hidden]
     _agent_decision_model: Annotated[
@@ -164,7 +165,9 @@ class Agent(metaclass=AgentMeta):
                 from the class or parent agent. Pass ``None`` to disable an
                 inherited decision model.
             truncation: Optional truncation configuration for stdout/stderr/pprint limits.
-            execution: ExecutionConfig for framework-level execution guards.
+            execution: ExecutionConfig for framework-level execution guards: the
+                class-level ``ExecutionConfig`` entry of ``configs=`` (inherited by
+                subclasses; read with ``nooa.config.effective(ExecutionConfig)``).
             context: Class-level context block overrides.
                 - str: Static content
                 - DynamicContext("expr"): DynamicContext expression, re-evaluated each turn
@@ -188,16 +191,16 @@ class Agent(metaclass=AgentMeta):
             cls._agent_truncation = truncation  # type: ignore[attr-defined]
         if context is not None:
             cls._agent_context_blocks = context  # type: ignore[attr-defined]
-        if configs is not None:
+        if configs is not None or execution is not None:
             from nooa.config.effective import config_overrides
 
             # Only this class's own overrides; _resolve_configs merges them
-            # along the MRO, base classes first.
-            cls._agent_configs = config_overrides(configs, f"class {cls.__name__}")  # type: ignore[attr-defined]
-
-        from nooa.config.execution_config import ExecutionConfig as _EC
-
-        cls._execution_config = execution or _EC()  # type: ignore[attr-defined]
+            # along the MRO, base classes first. ``execution=`` is the
+            # ExecutionConfig entry of configs= (naming both is an error).
+            class_configs = list(configs or [])
+            if execution is not None:
+                class_configs.append(execution)
+            cls._agent_configs = config_overrides(class_configs, f"class {cls.__name__}")  # type: ignore[attr-defined]
 
     def __init__(
         self,
@@ -442,6 +445,7 @@ class Agent(metaclass=AgentMeta):
             Resolved TruncationConfig after merging all levels
         """
         # Import at runtime to avoid circular dependency
+        from nooa.config.effective import merge_config
         from nooa.config.truncation_config import DEFAULT_TRUNCATION_CONFIG
 
         # Start with default config
@@ -452,13 +456,10 @@ class Agent(metaclass=AgentMeta):
         for klass in reversed(type(self).__mro__):
             class_truncation = klass.__dict__.get("_agent_truncation")
             if class_truncation is not None:
-                config = config.merge_with(class_truncation)
+                config = merge_config(config, class_truncation)
 
         # Merge instance-level config if present
-        if instance_truncation is not None:
-            config = config.merge_with(instance_truncation)
-
-        return config
+        return merge_config(config, instance_truncation)
 
     @no_trace
     @hidden
@@ -488,6 +489,20 @@ class Agent(metaclass=AgentMeta):
     def context_stats(self) -> "ContextWindowStats | None":
         """Most recent context window utilization stats, or None before first generation."""
         return self.runtime._last_context_stats
+
+    @property
+    @hidden
+    def _execution_config(self) -> "ExecutionConfig":
+        """The ExecutionConfig in force for this agent (``nooa.config.effective``).
+
+        Method level (``@strategy(configs=[ExecutionConfig(...)])`` of this
+        agent's running method) > instance ``configs=`` > class ``execution=``
+        / ``configs=`` (inherited, merged along the MRO) > defaults.
+        """
+        from nooa.config.effective import effective
+        from nooa.config.execution_config import ExecutionConfig
+
+        return effective(ExecutionConfig, self)
 
     @property
     @hidden

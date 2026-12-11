@@ -27,6 +27,7 @@ from functools import cached_property
 from typing import Any
 
 from nooa.agent import Agent
+from nooa.config import effective
 from nooa_memory.config import MemoryConfig
 from nooa_memory.descriptors import to_numeric, to_status
 from nooa_memory.embeddings import Embedder, get_embedder
@@ -137,7 +138,10 @@ class MemoryManager:
         reconciler: Callable[[list[Memory]], tuple[Memory | None, list[str]]] | None = None,
     ) -> None:
         self.agent = agent
-        self.config = config or MemoryConfig()
+        # install(config=...) over the agent's own MemoryConfig (method >
+        # instance > class configs=[MemoryConfig(...)]) over the defaults.
+        # Resolved once: the engines below are built from it.
+        self.config = effective(MemoryConfig, agent, override=config)
         # Writer identity for shared stores: explicit config wins (interactive
         # hosts pass their stable per-agent key; "" writes to the shared
         # namespace); the honest library default is the agent's class name.

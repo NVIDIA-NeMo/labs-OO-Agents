@@ -11,8 +11,8 @@ The authoring basics are in `nooa-agent-authoring`. This skill covers the deep c
 ## Config plumbing rules (read first)
 
 - Configuration fields go through **`config=`**: `CodeActStrategy(config=CodeActConfig(...))`, `PredictStrategy(PredictConfig(...))`. Flat config kwargs (`CodeActStrategy(max_iterations=10)`, `CodeActStrategy(prefill=...)`) do not exist. Strategy-level extension points such as `CodeActStrategy(on_text_only=...)` and `CodeActStrategy(error_formatter=...)` are separate keyword arguments.
-- All config objects are frozen Pydantic models with `merge_with(other)`: only fields explicitly set on `other` override. **Configs must be freshly constructed** — anything round-tripped through `model_dump()`/`model_validate()` has an empty `model_fields_set` and `merge_with` raises.
-- Truncation layers: framework default → `Agent` class kwarg `truncation=` → instance kwarg → `@strategy(..., truncation=...)` per method. `TruncationConfig.merge_with` deep-merges sub-configs field-by-field; the strategy configs merge flat.
+- All config objects are frozen Pydantic models merged by `nooa.config.merge_config(base, override)`: only fields explicitly set on `override` override, and sub-configs merge field-by-field. **Configs must be freshly constructed** — anything round-tripped through `model_dump()`/`model_validate()` has an empty `model_fields_set` and the merge raises. (`merge_with()` is a deprecated wrapper.)
+- Truncation layers: framework default → `Agent` class kwarg `truncation=` → instance kwarg → `@strategy(..., truncation=...)` per method. Every other config model (`CodeActConfig`, `PredictConfig`, `ExecutionConfig`, summarizer configs, package limits) layers the same way through `configs=[...]` at class, instance and `@strategy(configs=[...])` level; a strategy's own `config=` is merged over all of them. Read the one in force with `nooa.config.effective(Model)` (or `strategy.config`).
 
 ## Prefill
 
@@ -181,7 +181,7 @@ CodeActConfig(restrictions=RestrictionsConfig(
 - Always blocked regardless of config: `exec`/`eval`/`compile`/`__import__`/`input`/`breakpoint`/`globals`/`locals`/`vars`, `from x import *`, dangerous dunder access (`__class__`, `__globals__`, ...), process-exit calls, self-recursion into the currently-executing method, and infinite `while True` without break.
 - Process-global default: `set_restricted_imports(frozenset({...}))` / `get_restricted_imports()` (from `nooa.runtime.restrictions`) — applies to every subsequently-constructed `RestrictionsConfig` that doesn't set the field explicitly. Generated code cannot call these (they're in the forbidden-builtins list).
 - Violations are **not fatal**: the validator error comes back as the cell's error output with a fix hint, and the model retries (within the `max_retries` budget).
-- Agent-in-agent recursion depth is a separate class-level guard: `class MyAgent(Agent, execution=ExecutionConfig(max_nesting_depth=5))` (default 10; class kwarg only).
+- Agent-in-agent recursion depth is a separate class-level guard: `class MyAgent(Agent, execution=ExecutionConfig(max_nesting_depth=5))` (default 10; inherited by subclasses; also `configs=[ExecutionConfig(...)]` at instance or method level).
 
 ## Overriding the strategy prompt
 

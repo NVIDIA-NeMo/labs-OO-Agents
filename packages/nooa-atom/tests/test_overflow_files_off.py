@@ -14,6 +14,7 @@ from nooa_atom.agent import work_shell
 from nooa_atom.agent.agent import AtomAgent
 from nooa_atom.agent.work_shell import Shell, ShellOwner, shell_owner
 
+from nooa.config.effective import merge_config
 from nooa.config.truncation_config import TruncationConfig
 from nooa.interactive import Done
 
@@ -114,7 +115,7 @@ async def test_a_method_level_switch_off_is_read_at_capture_time(tmp_path, monke
     token = shell_owner.set(owner)
     try:
         async with Shell(cwd=tmp_path) as sh:
-            method = agent._truncation.merge_with(TruncationConfig(overflow_files=False))
+            method = merge_config(agent._truncation, TruncationConfig(overflow_files=False))
             override = _current_truncation_config_var.set(method)
             try:
                 off = await sh.run(_BIG)

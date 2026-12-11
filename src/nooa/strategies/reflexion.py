@@ -27,6 +27,7 @@ from nooa.strategies.base import (
     GenerationStrategy,
     RuntimeServices,
     build_sampling_kwargs,
+    strategy_config,
 )
 from nooa.strategies.template import TemplateStrategy
 
@@ -99,13 +100,28 @@ class ReflexionStrategy(GenerationStrategy):
                   Defaults to PurePythonStrategy().
             config: ReflexionConfig with iteration limits and sampling params.
         """
-        from nooa.config.strategy_config import ReflexionConfig as _RC
-
         # Lazy import to avoid circular dependency
         from nooa.strategies.pure_python import PurePythonStrategy
 
         self.base = base if base is not None else PurePythonStrategy()
-        self.config = config or _RC()
+        # Only the fields this strategy sets; ``config`` reads the one in force.
+        self._config = config
+
+    @property
+    def config(self) -> "ReflexionConfig":
+        """The ReflexionConfig in force: this strategy's ``config=`` over the method's, agent's and defaults.
+
+        Method level (``@strategy(configs=[ReflexionConfig(...)])``) > agent instance >
+        agent class (``configs=[ReflexionConfig(...)]``) > defaults; the ``config=`` given
+        here is merged over all of them (``nooa.config.effective``).
+        """
+        from nooa.config.strategy_config import ReflexionConfig as _T
+
+        return strategy_config(self, _T)
+
+    @config.setter
+    def config(self, value: "ReflexionConfig | None") -> None:
+        self._config = value
 
     def _build_sampling_kwargs(self) -> dict[str, Any]:
         """Build sampling kwargs for llm calls, excluding None values."""

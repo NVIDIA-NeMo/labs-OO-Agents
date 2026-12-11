@@ -22,12 +22,15 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
+from pydantic import BaseModel
+
 from nooa.agentdoc.introspect import methods, variables
 from nooa.config.effective import (
     _current_config_owner_var,
     _current_configs_var,
     _current_truncation_config_var,
     layer_configs,
+    merge_config,
 )
 from nooa.context_blocks import ContextAssemblyError, render_context
 from nooa.context_blocks.scoped import _scoped_blocks_var
@@ -2736,12 +2739,17 @@ class ActorRuntime:
 
         # Resolve truncation config: method-level @strategy(truncation=...) > agent-level
         method_truncation = getattr(base_method, "_strategy_truncation", None)
-        resolved_truncation = self.agent._truncation.merge_with(method_truncation)
-        # The same for other config models: @strategy(configs=...) > the agent's configs=.
+        resolved_truncation = merge_config(self.agent._truncation, method_truncation)
+        # The same for other config models: the strategy's own config= (most
+        # specific) > @strategy(configs=...) > the agent's configs=, so
+        # effective(CodeActConfig) inside the call is what strategy.config reads.
         resolved_configs = layer_configs(
             getattr(self.agent, "_configs", None) or {},
             getattr(base_method, "_strategy_configs", None) or {},
         )
+        own_config = getattr(strategy, "_config", None)
+        if isinstance(own_config, BaseModel) and own_config.model_fields_set:
+            resolved_configs = layer_configs(resolved_configs, {type(own_config): own_config})
 
         # Mark that we're in a generation session
         # This allows nested ellipsis method calls to execute inline without deadlocking
