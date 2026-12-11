@@ -350,3 +350,30 @@ async def test_a_stop_before_the_start_question_opens_cancels_the_prompt(
     response = await asyncio.wait_for(task, timeout=10)
     assert response.stop_reason == "cancelled"
     assert len(_forms(client)) == 1
+
+
+async def test_a_session_closed_during_bootstrap_shows_no_trust_form(
+    make_adapter, workspace, client, untrusted, monkeypatch
+):
+    """The startup question must not open a form for a session that closed while it waited."""
+    from nooa_atom.acp.server import AtomACPAgent
+
+    adapter = await make_adapter(_models(), agent_spec=ATOM_SPEC, capabilities=FORMS)
+    gate = asyncio.Event()
+    finished = asyncio.Event()
+    original = AtomACPAgent._trust_at_start
+
+    async def late_start(self, session, bridge, bootstrap):
+        await gate.wait()
+        try:
+            return await original(self, session, bridge, bootstrap)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(AtomACPAgent, "_trust_at_start", late_start)
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    await adapter.close_session(session_id)
+    gate.set()
+    await asyncio.wait_for(finished.wait(), timeout=10)
+    assert not _forms(client)
+    assert LINE not in client.texts(AgentMessageChunk, session_id)

@@ -1070,6 +1070,8 @@ class AtomACPAgent:
         (``_trust_line``). Returns as ``_trust_question``; None when not asked.
         """
         await asyncio.wait([bootstrap])
+        if self._bridges.get(session.id) is not bridge:
+            return None  # the session closed (or got a new bridge) during bootstrap
         if session.id in self._trust_asked:
             return None
         if not self._trust_offer_due(session):
