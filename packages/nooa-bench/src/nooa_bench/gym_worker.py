@@ -17,19 +17,46 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
 * ``tools`` and ``tool_access``: Gym function-tool schemas and the HTTP grant for them.
   ``tool_binding`` names a ``module:callable(agent, tools)`` that replaces the default
   translation (:func:`nooa_bench.gym.bind_gym_tools`).
+* ``mcp_servers``: the MCP servers Gym grants the rollout, ``name -> {url, transport, headers,
+  required}``. An agent whose constructor names ``mcp_servers`` receives them and connects them
+  its own way (Atom: ``self.<server>``). Any other agent gets each connected server as
+  ``agent.<server>`` and, for a tool-calling loop, its tools as ``mcp__<server>__<tool>``.
+* ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
+  files this process can read. They are passed to the turn method as ``attachments`` and shown
+  to the model with the task; an agent whose turn method has no such parameter is refused.
 * ``artifacts_dir`` with ``atif`` / ``trace_jsonl`` flags: NOOA's own trajectory export and
   OTLP span files are written there for Gym to collect after the episode. ``otlp_endpoint``
   additionally ships the same spans live to a collector (NOOA's native OTLP tracing).
+* ``omit_requests``: write the result without each model call's request body. Requests repeat
+  the conversation, so a result that keeps them grows with the square of the rollout's length.
+* ``payload_version``: the version of this format the caller writes. A payload that names a
+  version this worker does not read is refused, so a Gym agent and a NOOA that do not match
+  fail at once and say why. A payload without it is read as the current version. The result's
+  ``runtime`` names the version the worker wrote.
 * ``model_url``, ``model_name``, ``max_policy_calls``, ``headers``, ``cookies``,
-  ``context_window``, ``replay_reasoning``, ``media_inputs``: the model seam.
+  ``context_window``, ``replay_reasoning``, ``media_inputs``, ``sampling``: the model seam.
+  ``sampling`` holds the request fields sent on every policy call (``temperature``, ``top_p``,
+  ``max_output_tokens``, ``reasoning``).
 
 When the sandbox supervisor stops the worker at the agent's time budget it sends
 SIGTERM and waits a short grace period before SIGKILL. The worker uses that window
 to stop the agent and write the episode it has so far with stop reason
 ``timeout_exceeded``, so Gym grades the sandbox state instead of failing the rollout.
 The checkpoint is written the moment the run is interrupted, before any cleanup, and
-only SIGTERM earns it: SIGINT, an internal cancellation or a crash leave no result and
-stay failures. Gym cross-checks the stop reason against the supervisor's receipt.
+only SIGTERM earns it: SIGINT or an internal cancellation leave no ``timeout_exceeded``
+result and stay failures. Gym cross-checks the stop reason against the supervisor's receipt.
+
+The worker also writes the episode so far after every model call, without the request
+bodies, under the stop reason ``checkpoint``. A worker that is killed without warning
+(SIGKILL after the grace period, or the kernel ending it for memory) therefore still leaves
+the work so far behind. A ``checkpoint`` result is not a finished episode: Gym reads how
+the process ended from its supervisor and decides what the result means. The final write
+replaces it, and a worker that ends by its own code without a final result removes it, so
+SIGINT, an internal cancellation or a crash still leave no result.
+
+A harness under a benchmark policy (Atom) has no verdict until its turn ends, so its
+``checkpoint`` result, and a stop that lands before its turn starts, are reported as an
+error: an incomplete receipt is never read as a pass.
 """
 
 from __future__ import annotations
@@ -43,11 +70,21 @@ import shlex
 import signal
 import socket
 import sys
-from collections.abc import Callable
+import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from nooa_bench.gym import bind_gym_tools, resource_tools, run_gym_episode
+from nooa_bench.gym import (
+    GymEpisode,
+    accepts_attachments,
+    bind_gym_tools,
+    bind_mcp_servers,
+    connect_mcp_servers,
+    load_task_media,
+    resource_tools,
+    run_gym_episode,
+)
 
 
 def _kill_process_group(process: asyncio.subprocess.Process) -> None:
@@ -251,17 +288,80 @@ def _enable_artifacts(payload: dict[str, Any]) -> dict[str, str]:
     return enabled
 
 
-async def main(input_path: Path, output_path: Path) -> None:
-    payload = json.loads(input_path.read_text(encoding="utf-8"))
+# The version of the payload and of the result this worker reads and writes. It goes up when a
+# key changes its meaning or a required key is added, never for a new optional key.
+PAYLOAD_VERSION = 1
+
+
+async def run_payload(
+    payload: dict[str, Any],
+    output_path: Path,
+    *,
+    run_command: Callable[[str], Awaitable[str]] | None = None,
+    handle_sigterm: bool = True,
+    exports: bool = False,
+    allow_local_shell: bool = False,
+) -> GymEpisode:
+    """Run one episode from a payload, write the result to ``output_path``, and return it.
+
+    ``output_path`` and, for a harness under a benchmark policy, ``output_path`` with
+    ``.atom-policy.json`` appended belong to this episode. A caller that runs several episodes
+    gives each a directory of its own, so no episode's file can take another's name.
+
+    ``main`` calls this inside the task sandbox. A Gym agent server that runs NOOA in its own
+    process calls it too, with ``run_command`` set to its shell into the task sandbox and
+    ``handle_sigterm=False`` (the server's own signal handling stays in place). Both paths
+    therefore construct the agent, bind tools and enforce the benchmark policy the same way.
+    NOOA's own exports (``artifacts_dir``, ``otlp_endpoint``) are process-wide settings, so
+    they are turned on only with ``exports=True``, which says that this process runs this one
+    episode and nothing else. ``main`` passes it. Any other caller's episode skips them and
+    says so in the episode's ``runtime``.
+
+    ``run_command`` reaches only an agent whose constructor names it (``ShellAgent``). An agent
+    with a shell of its own (Atom, ``BenchAgentHarness``) would run commands in this process,
+    with this process's files and environment, and never use the caller's shell. A caller that
+    supplies ``run_command`` for such an agent is therefore refused, unless it passes
+    ``allow_local_shell=True`` to say that this process is itself the place the task may act
+    in (for example a server that runs inside the task sandbox, or a test).
+    """
+    version = payload.get("payload_version")
+    # A strict check: `True == 1` and `1.0 == 1` in Python, and neither names version 1. A payload
+    # may leave the version out; one that states it, even as null, must state this version.
+    if "payload_version" in payload and (type(version) is not int or version != PAYLOAD_VERSION):
+        raise ValueError(
+            f"this worker reads payload version {PAYLOAD_VERSION}, but the payload says {version!r}: "
+            "the NOOA in the sandbox and the Gym agent that wrote the payload do not match"
+        )
     trace_env = ",".join(sorted(name for name in os.environ if name.startswith(("OTLP_", "OTEL_"))))
     agent_cls = _import(payload["agent"])
     turn_method = payload.get("turn_method") or "solve"
     workdir = payload.get("workdir") or str(Path.cwd())
     shell_timeout = float(payload.get("shell_timeout_seconds") or 180)
-    artifacts = _enable_artifacts(payload)
+    # NOOA's exports (ATIF, tracing) are set for the whole process. They are turned on only when
+    # the caller says this process is the episode (``main``). A process that runs several
+    # episodes would otherwise have one episode write under another's directory.
+    if exports:
+        artifacts = _enable_artifacts(payload)
+    elif payload.get("artifacts_dir") or payload.get("otlp_endpoint"):
+        artifacts = {"artifacts_skipped": "in-process episode: NOOA's exports are process-wide"}
+    else:
+        artifacts = {}
 
-    async def run_command(command: str) -> str:
-        return await _local_shell(command, cwd=workdir, timeout=shell_timeout)
+    if (
+        run_command is not None
+        and not allow_local_shell
+        and "run_command" not in inspect.signature(agent_cls).parameters
+    ):
+        raise ValueError(
+            f"{payload['agent']} does not take run_command: it runs shell commands with a shell "
+            "of its own, in this process, not through the caller's shell into the task sandbox. "
+            "Run it with the worker inside the sandbox, or pass allow_local_shell=True if this "
+            "process is where the task may act"
+        )
+    if run_command is None:
+
+        async def run_command(command: str) -> str:
+            return await _local_shell(command, cwd=workdir, timeout=shell_timeout)
 
     # Gym Resources tools, granted over direct HTTP for this episode only.
     resource_cookies: dict[str, str] = dict((payload.get("tool_access") or {}).get("cookies") or {})
@@ -275,12 +375,32 @@ async def main(input_path: Path, output_path: Path) -> None:
             cookies=resource_cookies,
         )
     supplied = payload.get("agent_kwargs") or {}
+    # MCP servers granted to the rollout, known to the agent by the server's own name.
+    mcp_grants = payload.get("mcp_servers") or {}
+    # The grants this worker connects itself. Nothing is connected here: a grant's headers
+    # are sent only once every refusal below has had its say, and inside the running episode.
+    worker_grants: dict[str, Any] = {}
+    if mcp_grants:
+        if "mcp_servers" in supplied:
+            raise ValueError("mcp_servers is given by Gym's grants, not by agent_kwargs")
+        if "mcp_servers" in inspect.signature(agent_cls).parameters:
+            supplied = {**supplied, "mcp_servers": mcp_grants}  # the agent's own way
+        else:
+            worker_grants = dict(mcp_grants)
     policy_required = (
         getattr(agent_cls, "benchmark_policy_required", False) is True
         or "benchmark_policy" in supplied
     )
-    if policy_required and (payload.get("tools") or payload.get("tool_binding") is not None):
-        raise ValueError("Atom benchmark requires no Gym tools and tool_binding=null")
+    if policy_required and worker_grants:
+        raise ValueError("this benchmark-policy harness does not take MCP servers")
+    if policy_required and payload.get("tool_binding") is not None:
+        raise ValueError("a benchmark-policy harness requires tool_binding=null")
+    if policy_required and payload.get("tools"):
+        # Under a policy no offered tool may be dropped silently: bind them all or refuse.
+        if getattr(agent_cls, "benchmark_policy_gym_tools", False) is not True:
+            raise ValueError("this benchmark-policy harness does not take Gym tools")
+        if not payload.get("tool_access"):
+            raise ValueError("Gym tools were offered without tool_access, so they cannot be bound")
     if "benchmark_policy_path" in supplied:
         raise ValueError("benchmark_policy_path is worker-owned, not an agent_kwargs override")
     policy_path = (
@@ -302,13 +422,14 @@ async def main(input_path: Path, output_path: Path) -> None:
     run = asyncio.current_task()
     assert run is not None
 
-    def write(episode) -> None:
+    def write(episode, *, lean: bool = False) -> None:
         policy_failed = (
             policy_required and episode.runtime.get("benchmark_policy_verdict") != "pass"
         )
         if policy_failed:
             episode.stop_reason, episode.return_value = "error", None
-            episode.error = "benchmark policy verdict missing, failed, or incomplete"
+            codes = episode.runtime.get("benchmark_policy_violations") or "none recorded"
+            episode.error = f"benchmark policy verdict missing, failed, or incomplete ({codes})"
         if stop["signal"] and episode.stop_reason != "timeout_exceeded" and not policy_failed:
             # The run wound down after the stop as something else (the agent swallowed the
             # cancellation, or its teardown raised). The stop still classifies the episode; what
@@ -323,44 +444,142 @@ async def main(input_path: Path, output_path: Path) -> None:
             version=sys.version.split()[0],
             hostname=socket.gethostname(),
             trace_env=trace_env,
+            payload_version=str(PAYLOAD_VERSION),
             **artifacts,
             **({"stop_signal": stop["signal"]} if stop["signal"] else {}),
         )
-        tmp = output_path.with_suffix(".tmp")
-        tmp.write_text(episode.to_json(), encoding="utf-8")
-        tmp.replace(output_path)
+        # A name of its own in the same directory, so the rename is atomic and no other
+        # episode's file can be the staging file of this one.
+        tmp = output_path.with_name(f".{output_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        keep_requests = not lean and not payload.get("omit_requests", False)
+        try:
+            tmp.write_text(episode.to_json(requests=keep_requests), encoding="utf-8")
+            tmp.replace(output_path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def on_sigterm() -> None:
         stop["signal"] = "SIGTERM"
-        _checkpoint_then_cancel(
-            lambda: write(render[0]("timeout_exceeded")) if render else None, run.cancel
+
+        # The checkpoint is written inside the supervisor's short grace period, so it leaves
+        # out the request bodies, which repeat the conversation and any images in it. The final
+        # write refreshes it in full when the run winds down in time.
+        def deadline_save() -> None:
+            nonlocal deadline_saved
+            if render:
+                write(render[0]("timeout_exceeded"), lean=True)
+                deadline_saved = True
+
+        _checkpoint_then_cancel(deadline_save, run.cancel)
+
+    # The task's own media (images), placed by Gym where this process can read them. A run that
+    # declares a model without image input would get a note in place of each image, which is a
+    # different task: it is refused here, before anything runs.
+    task_media = list(payload.get("task_media") or ())
+    if task_media and "image" not in (payload.get("media_inputs") or ()):
+        raise ValueError(
+            f"the task carries {len(task_media)} image(s), but the run's media_inputs does not "
+            "list 'image'; running it without them would be a different task"
         )
 
+    async def invoke(agent: Any) -> Any:
+        method = getattr(agent, turn_method)
+        try:
+            if task_media and not accepts_attachments(method):
+                raise ValueError(
+                    f"the task carries {len(task_media)} image(s), but "
+                    f"{payload['agent']}.{turn_method} takes no `attachments`; running it without "
+                    "them would be a different task"
+                )
+            # Read here, inside the running episode and off the event loop: the stop handler is
+            # installed and can run during the read, so a stop that lands while a large image
+            # is read still leaves a `timeout_exceeded` result.
+            attachments = await asyncio.to_thread(load_task_media, task_media)
+            if worker_grants:
+                # Connected here, inside the running episode: the stop handler is installed and
+                # the episode can be rendered, so a stop that lands during a slow discovery
+                # still leaves a `timeout_exceeded` result. The task's own tools are bound by
+                # now, so a name shared between the two grants is refused.
+                bind_mcp_servers(agent, await connect_mcp_servers(worker_grants))
+        except BaseException:
+            # The turn never starts, so the agent's own end-of-turn cleanup never runs. A
+            # harness that set something up at construction (Atom's session directory) is
+            # asked to take it down.
+            discard = getattr(agent, "discard", None)
+            if callable(discard):
+                discard()
+            raise
+        if not attachments:
+            return await method(payload["task"])
+        return await method(payload["task"], attachments=attachments)
+
+    def build(llm: Any) -> Any:
+        return agent_cls(llm=llm, **kwargs)
+
+    checkpointed = False
+    deadline_saved = False  # the stop's own result reached the file
+
+    def checkpoint(episode) -> None:
+        nonlocal checkpointed
+        if stop["signal"]:
+            # The stop already wrote the deadline result, with the policy's verdict. A call that
+            # ends while the run winds down must not replace it with a save that carries none.
+            return
+        write(episode, lean=True)
+        checkpointed = True
+
     loop = asyncio.get_running_loop()
-    loop.add_signal_handler(signal.SIGTERM, on_sigterm)
+    if handle_sigterm:
+        loop.add_signal_handler(signal.SIGTERM, on_sigterm)
     try:
         episode = await run_gym_episode(
-            lambda llm: agent_cls(llm=llm, **kwargs),
-            lambda agent: getattr(agent, turn_method)(payload["task"]),
+            build,
+            invoke,
             model_url=payload["model_url"],
             model_name=payload.get("model_name", "gym-policy"),
             max_policy_calls=payload.get("max_policy_calls"),
             extra_headers=payload.get("headers") or {},
-            cookies=payload.get("cookies") or {},
+            # A copy: the episode writes the model server's cookies back into its mapping, and
+            # a caller that reuses one payload for several episodes must not carry them over.
+            cookies=dict(payload.get("cookies") or {}),
             resource_cookies=resource_cookies,
             context_window=payload.get("context_window"),
             replay_reasoning=bool(payload.get("replay_reasoning", False)),
             media_inputs=tuple(payload.get("media_inputs") or ()),
+            sampling=payload.get("sampling"),
             tools=tools,
             bind_tools=bind_tools,
             interrupt=lambda: "timeout_exceeded" if stop["signal"] else None,
             snapshot=render.append,
+            # After every model call, without the request bodies: a worker that is killed
+            # without warning still leaves the work so far in the result file.
+            checkpoint=checkpoint,
             policy_required=policy_required,
             policy_path=policy_path,
         )
+    except BaseException:
+        # The run ends here without a final result (SIGINT, an internal cancellation, a failure
+        # of this function). That stays "no result", as before there were checkpoints: only a
+        # process that could not run this code leaves one behind. A stop by SIGTERM keeps its
+        # `timeout_exceeded` result, when that one was written; an older checkpoint is not it.
+        if checkpointed and not deadline_saved:
+            output_path.unlink(missing_ok=True)
+        raise
     finally:
-        loop.remove_signal_handler(signal.SIGTERM)
-    write(episode)
+        if handle_sigterm:
+            loop.remove_signal_handler(signal.SIGTERM)
+    try:
+        write(episode)
+    except BaseException:
+        if checkpointed and not deadline_saved:
+            output_path.unlink(missing_ok=True)
+        raise
+    return episode
+
+
+async def main(input_path: Path, output_path: Path) -> None:
+    # This process is one episode: its exports cannot reach another's.
+    await run_payload(json.loads(input_path.read_text(encoding="utf-8")), output_path, exports=True)
 
 
 if __name__ == "__main__":

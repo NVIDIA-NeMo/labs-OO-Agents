@@ -19,6 +19,7 @@ from threading import RLock
 from nooa._platform import require_posix
 from nooa.runtime.event_manager import EventManager
 from nooa.storage import read_lock_owner
+from nooa.storage.git_ignore import ignore_in_git
 from nooa.storage.sqlite import (
     SessionAlreadyActiveError,
     SQLiteStorageManager,
@@ -604,6 +605,7 @@ class SessionStore:
         # older hosts wrote) names no directory once the process has moved.
         workspace = _normalise_workspace(workspace)
         self.root.mkdir(parents=True, exist_ok=True)
+        ignore_in_git(self.root)
         path = self.path_for(session_id)
         if path.exists():
             raise FileExistsError(f"Session {session_id!r} already exists")
@@ -659,6 +661,7 @@ class SessionStore:
         info = self._read_info(path)
         if info is None:
             raise SessionNotFoundError(f"Session {session_id!r} was not found or is invalid")
+        ignore_in_git(self.root)
         foreign = self.foreign_owner(session_id)
         if foreign is not None:
             pid, host = foreign

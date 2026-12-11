@@ -1285,3 +1285,21 @@ async def test_records_are_kept_when_a_rollout_with_a_handled_refusal_succeeds(t
         import shutil
 
         shutil.rmtree(owned, ignore_errors=True)
+
+
+async def test_a_task_with_images_runs_under_the_policy_and_the_receipt_counts_them(tmp_path):
+    from nooa.media import Image
+
+    png = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+        "0000000d49444154789c6360f8cfc0f01f00050001ff8d4d9d0000000049454e44ae426082"
+    )
+    h, client = harness(tmp_path, [cell(DONE)])
+    with hooks_scope(_ToolHooks([])):
+        result = await h.solve(
+            "describe it", attachments=[Image.from_bytes(png, media_type="image/png")]
+        )
+    assert result.report == "accepted"
+    receipt = h.benchmark_policy_receipt()
+    assert receipt["verdict"] == "pass" and receipt["violations"] == []
+    assert receipt["inputs"]["task_attachments"] == 1
