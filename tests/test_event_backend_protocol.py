@@ -31,6 +31,7 @@ from nooa.context_blocks.events import (
 from nooa.context_blocks.models import Role
 from nooa.events import LLMResponse, Task
 from nooa.runtime.event_backend import InMemoryBackend
+from nooa.runtime.event_manager import EventManager
 from nooa.storage.sqlite import SQLiteEventBackend
 
 # ---------------------------------------------------------------------------
@@ -264,6 +265,39 @@ def test_insert_active_tag_at_end(backend):
     backend.remove_active_tag("3")
     backend.insert_active_tag("3", 2)  # index 2 = end of ["1", "2"]
     assert backend.active_tags() == ["1", "2", "3"]
+
+
+def test_insert_active_tag_index_is_list_index_after_removals(backend):
+    """The index counts current active tags, not stored positions (#673).
+
+    Removing tags leaves gaps in a backend that stores positions; the index
+    must still mean "before the tag now at this list index".
+    """
+    for tag in ["1", "2", "3", "4", "5", "6"]:
+        backend.store(tag, UserEvent(content=tag))
+    backend.remove_active_tag("2")
+    backend.remove_active_tag("3")
+    backend.insert_active_tag("2..3", 1)
+    assert backend.active_tags() == ["1", "2..3", "4", "5", "6"]
+
+    backend.remove_active_tag("5")
+    backend.insert_active_tag("x", 3)  # before "6", the tag now at index 3
+    assert backend.active_tags() == ["1", "2..3", "4", "x", "6"]
+
+    backend.insert_active_tag("end", 5)  # index == len appends
+    assert backend.active_tags() == ["1", "2..3", "4", "x", "6", "end"]
+
+
+def test_collapse_twice_keeps_summaries_in_place(backend):
+    """A second collapse puts its Summary where its range was (#673)."""
+    em = EventManager(backend)
+    for i in range(20):
+        em.add(UserEvent(content=f"msg {i}"))
+    em.collapse("3", "6", summary_text="first")
+    em.collapse("12", "15", summary_text="second")
+    expected = ["1", "2", "3..6", "7", "8", "9", "10", "11", "12..15"]
+    expected += [str(i) for i in range(16, 21)]
+    assert backend.active_tags() == expected
 
 
 # ---------------------------------------------------------------------------
