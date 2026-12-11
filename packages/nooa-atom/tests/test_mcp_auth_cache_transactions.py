@@ -12,7 +12,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import httpx
+import httpx2
 import pytest
 from mcp.client.auth.exceptions import OAuthFlowError
 from mcp.shared.auth import OAuthClientInformationFull, OAuthMetadata, OAuthToken
@@ -111,13 +111,13 @@ async def test_stale_failed_refresh_preserves_and_reuses_rotated_winner(tmp_path
     def respond(request):
         nonlocal refreshes
         if str(request.url) == url:
-            return httpx.Response(200)
+            return httpx2.Response(200)
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(200, json={"resource": url, "authorization_servers": [issuer]})
+            return httpx2.Response(200, json={"resource": url, "authorization_servers": [issuer]})
         if request.method == "POST":
             refreshes += 1
             if refreshes == 1:
-                return httpx.Response(
+                return httpx2.Response(
                     200,
                     json={
                         "access_token": "synthetic-new",
@@ -149,8 +149,8 @@ async def test_stale_failed_refresh_preserves_and_reuses_rotated_winner(tmp_path
             elif winner == "unbound":
                 changes["issuer"] = None
             storage._update(**changes)
-            return httpx.Response(400, json={"error": "invalid_grant"})
-        return httpx.Response(
+            return httpx2.Response(400, json={"error": "invalid_grant"})
+        return httpx2.Response(
             200,
             json={
                 "issuer": issuer,
@@ -160,8 +160,8 @@ async def test_stale_failed_refresh_preserves_and_reuses_rotated_winner(tmp_path
         )
 
     for provider in providers:
-        async with httpx.AsyncClient(
-            auth=provider, transport=httpx.MockTransport(respond)
+        async with httpx2.AsyncClient(
+            auth=provider, transport=httpx2.MockTransport(respond)
         ) as client:
             assert (await client.get(url)).status_code == 200
     saved = storage._entry()
@@ -353,12 +353,12 @@ async def test_pending_human_signin_holds_no_cache_transaction_lock(tmp_path):
 
     def respond(request):
         if str(request.url) == url:
-            return httpx.Response(401)
+            return httpx2.Response(401)
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(200, json={"resource": url, "authorization_servers": [issuer]})
+            return httpx2.Response(200, json={"resource": url, "authorization_servers": [issuer]})
         if request.method == "POST":
-            return httpx.Response(400, json={"error": "invalid_grant"})
-        return httpx.Response(
+            return httpx2.Response(400, json={"error": "invalid_grant"})
+        return httpx2.Response(
             200,
             json={
                 "issuer": issuer,
@@ -367,7 +367,7 @@ async def test_pending_human_signin_holds_no_cache_transaction_lock(tmp_path):
             },
         )
 
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as client:
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as client:
         task = asyncio.create_task(client.get(url))
         try:
             await asyncio.wait_for(signin.url_ready.wait(), 3)
@@ -462,7 +462,7 @@ async def test_refresh_winner_requires_valid_persisted_actual_client_binding(
         )
     winner = a._entry()
     result = await providers[1]._handle_refresh_response(
-        httpx.Response(400, json={"error": "invalid_grant"})
+        httpx2.Response(400, json={"error": "invalid_grant"})
     )
     assert result is accepted
     assert a._entry() == winner
@@ -524,15 +524,15 @@ async def test_refresh_checks_actual_snapshot_not_concurrent_issuer_cache(
     def respond(request):
         nonlocal foreign_token_posts
         if str(request.url) == url:
-            return httpx.Response(401)
+            return httpx2.Response(401)
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(
+            return httpx2.Response(
                 200, json={"resource": url, "authorization_servers": [new_issuer]}
             )
         if request.method == "POST":
             foreign_token_posts += 1
-            return httpx.Response(400, json={"error": "invalid_grant"})
-        return httpx.Response(
+            return httpx2.Response(400, json={"error": "invalid_grant"})
+        return httpx2.Response(
             200,
             json={
                 "issuer": new_issuer,
@@ -541,7 +541,7 @@ async def test_refresh_checks_actual_snapshot_not_concurrent_issuer_cache(
             },
         )
 
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as client:
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as client:
         # Bound the vulnerable implementation's human wait while reporting
         # only counts/types, never a request containing synthetic credentials.
         with pytest.raises((OAuthFlowError, TimeoutError)) as error:
