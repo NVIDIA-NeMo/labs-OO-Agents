@@ -58,56 +58,97 @@ _MAX_FORK_PAUSE = 32
 
 @hidden
 def _literal_final_text(code: str) -> str | None:
-    """Return the string of ``return_result(Done(message="..."))`` or ``return_result("...")``.
+    """Return the text of a cell that only states a final answer; the code is never run.
 
-    The code is parsed, never executed. It must be that one statement, and the
-    text must be a string literal; anything else (other statements, names,
-    calls, f-strings) returns None.
+    Accepted: plain assignments of a string literal to a name (each name bound
+    once), then one ``return_result(...)`` statement. Its argument is built only
+    from string literals, those names, and calls of capitalized names (record
+    constructors such as ``Done(...)``) whose arguments are of the same kind. The
+    text is the answer itself when it is a string; else its ``message`` (or sole
+    positional) argument when that is a nonempty string; else the one assigned
+    name the answer uses. Anything else (other statements, attributes,
+    f-strings, lower-case calls, ``**``, unbound names, several candidate names)
+    returns None.
     """
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError, MemoryError, RecursionError):
         # Code too deeply nested to parse is not a literal answer either.
         return None
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr):
-        return None
-    call = tree.body[0].value
-
-    def sole_value(
-        node: ast.AST, name: str, keyword: str, *, literal_extras: bool = False
-    ) -> ast.AST | None:
-        # One positional argument or the one expected keyword. Other keywords
-        # are refused, except string-literal ones when ``literal_extras`` is set
-        # (``Done(message=..., explanation="...")``); duplicates and ``**`` too.
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
-            return None
-        if node.func.id != name:
-            return None
-        names = [k.arg for k in node.keywords]
-        if None in names or len(set(names)) != len(names):
-            return None
-        keywords = {k.arg: k.value for k in node.keywords}
-        extras = [value for arg, value in keywords.items() if arg != keyword]
-        if extras and not (
-            literal_extras
-            and all(isinstance(v, ast.Constant) and isinstance(v.value, str) for v in extras)
+    *assignments, final = tree.body or [None]
+    bound: dict[str, str] = {}
+    for statement in assignments:
+        if not (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name)
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+            and statement.targets[0].id not in bound
         ):
             return None
-        if len(node.args) == 1 and keyword not in keywords:
-            return node.args[0]
-        if not node.args:
-            return keywords.get(keyword)
+        bound[statement.targets[0].id] = statement.value.value
+    if not (isinstance(final, ast.Expr) and isinstance(final.value, ast.Call)):
+        return None
+    used: set[str] = set()
+
+    def arguments(call: ast.Call) -> dict[str, ast.AST] | None:
+        # Keyword arguments by name, a sole positional one under "" ; None for
+        # ``*``/``**``, duplicates, or more than one positional.
+        names = [k.arg for k in call.keywords]
+        if None in names or len(set(names)) != len(names) or len(call.args) > 1:
+            return None
+        if any(isinstance(a, ast.Starred) for a in call.args):
+            return None
+        found: dict[str, ast.AST] = {str(k.arg): k.value for k in call.keywords}
+        if call.args:
+            found[""] = call.args[0]
+        return found
+
+    def is_data(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, str)
+        if isinstance(node, ast.Name):
+            used.add(node.id)
+            return node.id in bound
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            found = arguments(node)
+            return (
+                node.func.id[:1].isupper()
+                and found is not None
+                and all(is_data(value) for value in found.values())
+            )
+        return False
+
+    def text(node: ast.AST | None) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name):
+            return bound.get(node.id)
         return None
 
-    value = sole_value(call, "return_result", "value")
-    if value is None:
+    call = final.value
+    if not (isinstance(call.func, ast.Name) and call.func.id == "return_result"):
         return None
-    message = sole_value(value, "Done", "message", literal_extras=True)
-    if message is not None:
-        value = message
-    if isinstance(value, ast.Constant) and isinstance(value.value, str):
-        return value.value
-    return None
+    found = arguments(call)
+    if found is None or len(found) != 1 or not set(found) <= {"", "value"}:
+        return None
+    (answer,) = found.values()
+    try:
+        if not is_data(answer):
+            return None
+    except RecursionError:
+        return None
+    if not isinstance(answer, ast.Call):
+        return text(answer)
+    fields = arguments(answer) or {}
+    message = text(fields.get("message", fields.get("")))
+    if message and message.strip():
+        return message
+    names = {name for name in used if bound.get(name, "").strip()}
+    if len(names) == 1:
+        return bound[names.pop()]
+    return message
 
 
 @hidden
@@ -115,8 +156,9 @@ def _final_text_from_tool_calls(tool_calls: Any) -> Any:
     """Read a summary delivered as CodeAct's final answer, as data only.
 
     Accepts one ``return_result`` tool call (CodeAct) or one ``python_cell`` /
-    ``execute_python`` call whose code is only a literal ``return_result``
-    (CodeAct v2, where ``return_result`` exists only inside the cell). Returns
+    ``execute_python`` call whose code only states a ``return_result`` answer
+    (CodeAct v2, where ``return_result`` exists only inside the cell; see
+    ``_literal_final_text``). Returns
     None for any other reply; nothing is ever executed.
     """
     if len(tool_calls) != 1:

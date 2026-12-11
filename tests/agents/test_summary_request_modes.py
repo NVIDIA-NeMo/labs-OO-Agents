@@ -185,12 +185,46 @@ def python_cell(code):
         ('return_result(Done(message="s", message="t"))', None),
         ("self.v.x = 1", None),
         ("return_result(", None),
+        # Assign-then-return: the text is message, else the one name the answer uses.
+        ("s = 'long'\nreturn_result(Done(message=s, explanation='e'))", "long"),
+        ("s = 'long'\nreturn_result(Done(explanation='e', result=TaskResult(report=s)))", "long"),
+        ("s = 'long'\nreturn_result(Done(message='', result=TaskResult(report=s)))", "long"),
+        ("s = 'long'\nreturn_result(s)", "long"),
+        ("s = 'long'\nreturn_result(Done(message='m', result=TaskResult(report=s)))", "m"),
+        ("s = 'a'\nt = 'b'\nreturn_result(Done(result=TaskResult(report=s, evidence=t)))", None),
+        ("s = 'a'\ns = 'b'\nreturn_result(Done(message=s))", None),
+        ("s = f'{x}'\nreturn_result(Done(message=s))", None),
+        ("s = read()\nreturn_result(Done(message=s))", None),
+        ("s: str = 'a'\nreturn_result(Done(message=s))", None),
+        ("s = 'a'\nreturn_result(Done(message=s, result=make(report=s)))", None),
+        ("s = 'a'\nreturn_result(Done(message=s, result=x.TaskResult(report=s)))", None),
+        ("s = 'a'\nreturn_result(Done(message=s, result=TaskResult(*parts)))", None),
+        ("s = 'a'\nreturn_result(Done(result=TaskResult(report=t)))", None),
+        ("s = 'a'\nreturn_result(Done(message=s))\nprint(s)", None),
     ],
 )
 def test_codeact_v2_final_answer_is_parsed_never_executed(code, expected):
     from nooa.agents.summarization import _final_text_from_tool_calls
 
     assert _final_text_from_tool_calls([python_cell(code)]) == expected
+
+
+def test_recorded_assign_then_return_cells_give_the_assigned_summary():
+    """GPT-6-luna's summary answers from a SWE-bench Pro run (records 46, 106, 108)."""
+    import ast
+    import json
+    from pathlib import Path
+
+    from nooa.agents.summarization import _final_text_from_tool_calls
+
+    cells = json.loads(
+        (Path(__file__).parent / "data" / "codeact_v2_summary_cells.json").read_text()
+    )
+    assert [cell["record"] for cell in cells] == [46, 106, 108]
+    for cell in cells:
+        summary = ast.literal_eval(ast.parse(cell["code"]).body[0].value)
+        assert len(summary) > 1000
+        assert _final_text_from_tool_calls([python_cell(cell["code"])]) == summary
 
 
 def test_only_code_tools_and_single_calls_carry_a_final_answer():
