@@ -34,7 +34,7 @@ class RuntimeServices(Protocol):
 
     Methods:
         generate(): Build messages from context + events, call LLM.
-        execute_code(): Execute validated Python code in sandbox.
+        execute_code(): Execute validated Python code in process.
 
     Note:
         Nested ellipsis method calls work implicitly - generated code can call
@@ -94,7 +94,6 @@ class RuntimeServices(Protocol):
         tool_call_id: str | None = None,
         execution_count: int = 1,
         restrictions: "RestrictionsConfig | None" = None,
-        sandbox_executor: Any = None,
         execution_namespace: "ExecutionNamespace | None" = None,
         framework_bindings: dict[str, Any] | None = None,
     ) -> Any:
@@ -108,12 +107,12 @@ class RuntimeServices(Protocol):
             wrap_in_function: Return the value of a final expression (REPL
                 style). A cell always runs as an async body (top-level
                 ``await`` and ``return`` work either way).
-            timeout: Max seconds before aborting execution (None = no limit).
+            timeout: Cooperative timeout in seconds (None = no limit).
+                Cannot terminate synchronous blocking code.
             tool_call_id: LLM's tool call ID for trace correlation (OpenAI format).
             execution_count: Execution number for Jupyter-style "Cell In[N]" filename.
             restrictions: Code execution restrictions (blocked modules/calls).
                 None uses defaults from RestrictionsConfig().
-            sandbox_executor: Optional guarded worker used instead of in-process execution.
             execution_namespace: The in-process namespace the cell runs in (its
                 globals persist across cells); None runs it in a fresh one.
             framework_bindings: Dynamic framework names (e.g. strategy classes)
