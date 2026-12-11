@@ -142,3 +142,20 @@ def test_the_titles_since_the_last_tag_render():
         pytest.skip("no tags in this clone")
     commits = cc.first_parent_commits(tags[0], root=REPO)
     cc.render(cc.entry_for_commit(s, b) for s, b in commits)
+
+
+def test_changed_paths_shows_a_renamed_changelog_and_unquoted_paths(tmp_path):
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _git(tmp_path, "config", "user.email", "t@example.com")
+    _git(tmp_path, "config", "user.name", "T")
+    (tmp_path / "CHANGELOG.md").write_text("# Changelog\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "chore: start")
+    _git(tmp_path, "switch", "-q", "-c", "topic")
+    _git(tmp_path, "mv", "CHANGELOG.md", "HISTORY.md")
+    (tmp_path / "données").mkdir()
+    (tmp_path / "données" / "CHANGELOG.md").write_text("x\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "chore: move it")
+    changed = cc.changed_paths("main", root=tmp_path)
+    assert cc.edited_changelogs(changed) == ["CHANGELOG.md", "données/CHANGELOG.md"]

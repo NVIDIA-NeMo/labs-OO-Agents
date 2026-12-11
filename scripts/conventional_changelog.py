@@ -177,15 +177,19 @@ def edited_changelogs(changed: Iterable[str], head_ref: str = "") -> list[str]:
 
 
 def changed_paths(base: str, root: Path = REPO) -> list[str]:
-    """Paths changed on ``HEAD`` since it left ``base``."""
+    """Paths changed on ``HEAD`` since it left ``base``, verbatim.
+
+    ``--no-renames`` lists both sides of a rename, so renaming ``CHANGELOG.md``
+    away still shows as a change to it; ``-z`` keeps paths unquoted.
+    """
     out = subprocess.run(
-        ["git", "diff", "--name-only", f"{base}...HEAD"],
+        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD"],
         cwd=root,
         check=True,
         capture_output=True,
         text=True,
     ).stdout
-    return [line for line in out.splitlines() if line]
+    return [path for path in out.split("\0") if path]
 
 
 def main(argv: list[str] | None = None) -> int:
