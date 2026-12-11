@@ -3374,7 +3374,11 @@ Standard Python builtins and agent instance (`self`) are available."""
         prefill = self.config.prefill
         if prefill is not None:
             truncation_config = self._get_truncation_config(runtime)
-            inspect_code = prefill.get_code(call, config=truncation_config)
+            from nooa.strategies.prefill import with_agent
+
+            inspect_code = prefill.get_code(
+                with_agent(call, runtime.agent), config=truncation_config
+            )
 
             if inspect_code:
                 from nooa.strategies.prefill import warn_on_prefill_truncation

@@ -540,6 +540,20 @@ class InteractiveAgent(Agent, llm=_DEFAULT_LLM):
             read_hints={"user_messages": "await self.user_messages.get()"}
         )
 
+    @hidden
+    @no_trace
+    def _channel_guide(self, notification: Any) -> str | None:
+        """Guide lines for the skill-owned channels in ``notification``, or None.
+
+        A turn's first cell can print this after the notification: by then the
+        items have left their channels, so the ``queues`` block no longer
+        describes them. Atom's ``NotificationPrefill`` does; see
+        ``QueueManager.guide``.
+        """
+        if not isinstance(notification, dict):
+            return None
+        return self.queue_manager.guide(k for k in notification if isinstance(k, str))
+
     @property
     def v(self) -> SnapshotVars:
         """Durable facts: write ``self.v.key = value``, read ``self.v.key``, delete ``del self.v.key`` (or ``self.v["key"]``). Store serializable values.
