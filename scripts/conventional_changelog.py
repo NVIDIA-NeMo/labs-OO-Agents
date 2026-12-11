@@ -20,10 +20,10 @@ Commands::
     uv run python scripts/conventional_changelog.py notes --since v0.0.13 [--until HEAD]
 
 ``notes`` reads only the commits made on ``main`` itself (``git log
---first-parent``): one merge commit per pull request, not the commits inside
-it. A merge commit's title is the pull request title; older merge commits are
-titled "Merge pull request #N from ..." and carry the title on their first body
-line, which is used instead.
+--first-parent``): one squash commit per pull request, titled with the pull
+request title and its number, "<title> (#N)". Older pull requests were merged
+with merge commits titled "Merge pull request #N from ..."; those carry the
+title on their first body line, which is used instead.
 """
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ def parse(title: str, body: str = "", pr: int | None = None) -> Entry:
 
 
 def entry_for_commit(subject: str, body: str) -> Entry:
-    """The ``Entry`` of one first-parent commit on main (merge commits use the PR title)."""
+    """The ``Entry`` of one first-parent commit on main (a squash commit, or an old merge commit)."""
     merge = MERGE_RE.match(subject.strip())
     if merge:
         lines = [line for line in body.splitlines() if line.strip()]
