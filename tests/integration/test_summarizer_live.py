@@ -24,7 +24,7 @@ from nooa.context_blocks.events import UserEvent
 from nooa.events import Summary
 from nooa.strategies import CodeActStrategy
 from nooa.strategies.codeact import return_text_as_result
-from nooa.unifiedllm import HttpConfig, RetryConfig, registry
+from nooa.unifiedllm import CacheBoundary, HttpConfig, RetryConfig, registry
 
 pytestmark = [
     pytest.mark.integration,
@@ -47,6 +47,20 @@ class SummaryParent(Agent):
     async def reply(self, request: str) -> str:
         """Answer the request from the stored notes. No research or Python is needed."""
         ...
+
+
+def without_boundaries(messages):
+    """The request's messages without cache-boundary markers."""
+    return [message for message in messages if not isinstance(message, CacheBoundary)]
+
+
+def wire_params(params):
+    """The request settings as sent: tools by name, description and parameter schema."""
+    tools = [
+        (tool.name, tool.description, tool.get_parameter_schema())
+        for tool in params.get("tools") or ()
+    ]
+    return {**params, "tools": tools}
 
 
 async def exercise_summarization(client, family, monkeypatch):
@@ -80,8 +94,14 @@ async def exercise_summarization(client, family, monkeypatch):
             parent_messages = list(messages)
             parent_params = dict(params)
         if call_count == 2:
-            assert messages[:-1] == parent_messages, "Summary changed the parent prefix"
-            assert params == parent_params, "Summary changed cache-relevant settings"
+            # The summary is a nested call that appends its Task: the same messages
+            # plus one, with the cache-boundary marker moved to the new end.
+            assert without_boundaries(messages)[:-1] == without_boundaries(parent_messages), (
+                "Summary changed the parent prefix"
+            )
+            assert wire_params(params) == wire_params(parent_params), (
+                "Summary changed cache-relevant settings"
+            )
             started.set()
             await release.wait()
         before = [(tag, e.id) for tag, e in parent.event_manager.items()]
@@ -150,7 +170,12 @@ async def exercise_summarization(client, family, monkeypatch):
         answer = await parent.reply(
             "What are the launch ticket, date and owner? Preserve their exact identifiers."
         )
-        summaries = [e for e in parent.event_manager.values() if isinstance(e, Summary)]
+        # The checkpoint call's own archived events leave a marker Summary too.
+        summaries = [
+            e
+            for e in parent.event_manager.values()
+            if isinstance(e, Summary) and not e.metadata.get("checkpoint_call")
+        ]
         assert len(summaries) == 1, "Next agent turn did not apply exactly one summary"
         summary = summaries[0]
         assert summary.summary_text == text

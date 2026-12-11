@@ -18,7 +18,7 @@ from nooa.default_context_view import PredictView
 from nooa.events import Message
 from nooa.runtime.middleware import LLMCallContext
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage, ToolCall
+from nooa.unifiedllm import CacheBoundary, FakeLLMClient, LLMResponse, LLMUsage, ToolCall
 
 
 def setup(preserve=1):
@@ -77,17 +77,34 @@ async def test_under_budget_does_not_prepare_summary_source(monkeypatch):
 
 
 async def test_cached_summary_does_not_prepare_standalone_prompt(monkeypatch):
-    agent, summarizer, ctx = setup()
-    ctx = carrying_source(agent, ctx)
+    class Parent(Agent):
+        @strategy(PredictStrategy())
+        async def run(self) -> str:
+            """Return parent."""
+            ...
+
+    agent = Parent(
+        llm=FakeLLMClient(
+            [
+                LLMResponse(content='{"value":"parent"}', usage=LLMUsage(input_tokens=1000)),
+                LLMResponse(content='{"value":"summary"}'),
+            ]
+        )
+    )
+    agent.event_manager.add(Message(content="STORED FACT"))
+    summarizer = TokenBudgetSummarizer.install(
+        agent, config=TokenBudgetConfig(max_tokens=100, preserve_recent=1)
+    )
 
     def unexpected(*args, **kwargs):
         pytest.fail("Standalone prompt preparation ran for a cached summary")
 
     monkeypatch.setattr(summarizer, "_render_range_to_markdown", unexpected)
-    monkeypatch.setattr(ctx.client, "count_tokens", unexpected)
-    await trigger(agent, ctx)
-    assert summarizer._pending_summary == "summary"
-    await agent.aclose()
+    try:
+        assert await agent.run() == "parent"
+        assert summarizer._pending_summary == "summary"
+    finally:
+        await agent.aclose()
 
 
 class HidesMessages(PredictView):
@@ -144,14 +161,25 @@ async def test_real_parent_reuses_request_only_when_it_carries_the_source(view, 
         with ScopedContext(context={"system_prompt": "PARENT_SCOPED_MARKER"}):
             assert await agent.run(context_view=view()) == "parent"
             await summarizer._pending_task
-        assert summarizer._pending_summary == ('{"value":"summary"}' if reuses else "summary")
+        # Either way the reply is parsed as the method's ``str`` result.
+        assert summarizer._pending_summary == "summary"
         assert len(client.requests) == 2
         parent, summary = client.requests
         for marker in ("PARENT_DECORATOR_MARKER", "PARENT_SCOPED_MARKER"):
             assert marker in parent
             assert (marker in summary) is reuses
         if reuses:
-            assert json.loads(summary)[:-1] == json.loads(parent)
+            # A nested call of the parent's strategy: its Task is appended, and
+            # the cache-boundary marker moves to the new end.
+            boundary = json.dumps(CacheBoundary(), default=lambda value: value.model_dump())
+            parent_items = [m for m in json.loads(parent) if m != json.loads(boundary)]
+            summary_items = [m for m in json.loads(summary) if m != json.loads(boundary)]
+            # A trailing view block re-renders after the Task, so only the
+            # messages before it are a shared prefix.
+            shared = len(parent_items) - (1 if view is AddsBlock else 0)
+            assert summary_items[:shared] == parent_items[:shared]
+            assert len(summary_items) == len(parent_items) + 1
+            assert "context checkpoint" in str(summary_items[shared])
         assert "STORED_SOURCE_FACT" in summary
     finally:
         await agent.aclose()

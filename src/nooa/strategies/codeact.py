@@ -1131,9 +1131,17 @@ Standard Python builtins and agent instance (`self`) are available."""
         # The sandbox backend keeps its worker's namespace.
         inprocess = self.config.execution_backend == "inprocess"
         call.execution_namespace = None
+        shared = call.parent_namespace if inprocess else None
+        if shared is not None:
+            # Already entered by the enclosing call: entering again would raise.
+            call.namespace_before = shared.snapshot()
         try:
             with (
-                enter_call_namespace(runtime.agent, call) if inprocess else contextlib.nullcontext()
+                contextlib.nullcontext(shared)
+                if shared is not None
+                else enter_call_namespace(runtime.agent, call)
+                if inprocess
+                else contextlib.nullcontext()
             ) as namespace:
                 call.execution_namespace = namespace
                 return await self._run_generation(runtime, call, session_holder)
