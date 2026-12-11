@@ -6,7 +6,7 @@ import asyncio
 import threading
 from urllib.parse import parse_qs, urlparse
 
-import httpx
+import httpx2
 import pytest
 
 from nooa.mcp import oauth
@@ -99,8 +99,8 @@ async def test_loopback_setup_cancellation_and_timeout_release_resources(
 
 
 def _client(handler):
-    transport = httpx.MockTransport(handler)
-    return httpx.AsyncClient(transport=transport, follow_redirects=True)
+    transport = httpx2.MockTransport(handler)
+    return httpx2.AsyncClient(transport=transport, follow_redirects=True)
 
 
 @pytest.mark.asyncio
@@ -114,10 +114,10 @@ async def test_discovery_follows_www_authenticate_resource_metadata():
     metadata_url = "https://maas.prd.example.com/.well-known/oauth-protected-resource/maas/jira/mcp"
     auth_server = "https://maas.prd.example.com/maas/auth/jira-callback"
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         url = str(request.url)
         if request.method == "POST" and url == server_url:
-            return httpx.Response(
+            return httpx2.Response(
                 401,
                 headers={
                     "www-authenticate": (
@@ -126,9 +126,9 @@ async def test_discovery_follows_www_authenticate_resource_metadata():
                 },
             )
         if url == metadata_url:
-            return httpx.Response(200, json={"authorization_servers": [auth_server]})
+            return httpx2.Response(200, json={"authorization_servers": [auth_server]})
         # Server-URL-relative well-known probes 404 (MaaS shape).
-        return httpx.Response(404)
+        return httpx2.Response(404)
 
     async with _client(handler) as client:
         servers = await oauth._discover_authorization_servers(client, server_url)
@@ -142,13 +142,13 @@ async def test_discovery_falls_back_to_well_known_paths():
     server_url = "https://example.com/mcp"
     auth_server = "https://example.com/auth"
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         url = str(request.url)
         if request.method == "POST" and url == server_url:
-            return httpx.Response(401)  # no WWW-Authenticate header
+            return httpx2.Response(401)  # no WWW-Authenticate header
         if url == "https://example.com/.well-known/oauth-protected-resource/mcp":
-            return httpx.Response(200, json={"authorization_servers": [auth_server]})
-        return httpx.Response(404)
+            return httpx2.Response(200, json={"authorization_servers": [auth_server]})
+        return httpx2.Response(404)
 
     async with _client(handler) as client:
         servers = await oauth._discover_authorization_servers(client, server_url)
@@ -158,8 +158,8 @@ async def test_discovery_falls_back_to_well_known_paths():
 
 @pytest.mark.asyncio
 async def test_discovery_returns_empty_when_nothing_found():
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(404)
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(404)
 
     async with _client(handler) as client:
         servers = await oauth._discover_authorization_servers(client, "https://x.example/mcp")
@@ -176,10 +176,10 @@ async def test_fetch_authorization_server_metadata():
         "registration_endpoint": f"{auth_server}/register",
     }
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         if str(request.url) == f"{auth_server}/.well-known/oauth-authorization-server":
-            return httpx.Response(200, json=meta)
-        return httpx.Response(404)
+            return httpx2.Response(200, json=meta)
+        return httpx2.Response(404)
 
     async with _client(handler) as client:
         result = await oauth._fetch_authorization_server_metadata(client, auth_server)
@@ -192,8 +192,8 @@ async def test_resource_metadata_pointer_parses_header():
     server_url = "https://x.example/mcp"
     pointer = "https://x.example/.well-known/oauth-protected-resource/mcp"
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
             401, headers={"www-authenticate": f'Bearer resource_metadata="{pointer}"'}
         )
 
@@ -208,8 +208,8 @@ async def test_resource_metadata_pointer_ignored_on_non_401():
     """A 200 response carrying a stray WWW-Authenticate header is not trusted."""
     pointer = "https://x.example/.well-known/oauth-protected-resource/mcp"
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
             200, headers={"www-authenticate": f'Bearer resource_metadata="{pointer}"'}
         )
 
@@ -224,18 +224,18 @@ async def test_dynamic_registration_uses_already_bound_callback_uri(monkeypatch)
     """Dynamic registration receives the exact callback URI owned by HTTPServer."""
     registered: list[str] = []
 
-    original_async_client = httpx.AsyncClient
+    original_async_client = httpx2.AsyncClient
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         data = dict(request.read() and __import__("json").loads(request.content))
         registered.extend(data["redirect_uris"])
-        return httpx.Response(201, json={"client_id": "client-id", "client_secret": "secret"})
+        return httpx2.Response(201, json={"client_id": "client-id", "client_secret": "secret"})
 
     monkeypatch.setattr(
-        oauth.httpx,
+        oauth.httpx2,
         "AsyncClient",
         lambda *args, **kwargs: original_async_client(
-            transport=httpx.MockTransport(handler), follow_redirects=True
+            transport=httpx2.MockTransport(handler), follow_redirects=True
         ),
     )
 
@@ -409,15 +409,15 @@ async def test_handle_mcp_oauth_refreshes_expired_token(monkeypatch, tmp_path):
 async def test_refresh_access_token_includes_protected_resource(monkeypatch):
     captured: dict[str, str] = {}
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured.update(dict(httpx.QueryParams(request.content.decode())))
-        return httpx.Response(200, json={"access_token": "new-token"})
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured.update(dict(httpx2.QueryParams(request.content.decode())))
+        return httpx2.Response(200, json={"access_token": "new-token"})
 
-    original = httpx.AsyncClient
+    original = httpx2.AsyncClient
     monkeypatch.setattr(
-        oauth.httpx,
+        oauth.httpx2,
         "AsyncClient",
-        lambda *args, **kwargs: original(transport=httpx.MockTransport(handler)),
+        lambda *args, **kwargs: original(transport=httpx2.MockTransport(handler)),
     )
 
     token = await oauth._refresh_access_token(
@@ -437,7 +437,7 @@ async def test_refresh_access_token_includes_protected_resource(monkeypatch):
 async def test_manual_authorize_retries_delayed_dynamic_registration(monkeypatch):
     registrations: list[str] = []
     authorization_checks: list[str] = []
-    original = httpx.AsyncClient
+    original = httpx2.AsyncClient
 
     async def fake_register(self, redirect_uri):
         client_id = f"client-{len(registrations) + 1}"
@@ -445,21 +445,21 @@ async def test_manual_authorize_retries_delayed_dynamic_registration(monkeypatch
         self.config.client_id = client_id
         self.config.client_secret = f"secret-{client_id}"
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         client_id = request.url.params["client_id"]
         authorization_checks.append(client_id)
         if client_id in {"client-1", "client-2"}:
-            return httpx.Response(400, text="redirect URI not registered for client")
-        return httpx.Response(200)
+            return httpx2.Response(400, text="redirect URI not registered for client")
+        return httpx2.Response(200)
 
     async def code_prompt(auth_url: str) -> str:
         return "authorization-code"
 
     monkeypatch.setattr(oauth.OAuthHandler, "_register_dynamic_client", fake_register)
     monkeypatch.setattr(
-        oauth.httpx,
+        oauth.httpx2,
         "AsyncClient",
-        lambda *args, **kwargs: original(transport=httpx.MockTransport(handler)),
+        lambda *args, **kwargs: original(transport=httpx2.MockTransport(handler)),
     )
     config = oauth.OAuthConfig(
         authorization_endpoint="https://maas.example/authorize",
@@ -482,15 +482,15 @@ async def test_manual_authorize_retries_delayed_dynamic_registration(monkeypatch
 async def test_manual_authorize_continues_when_registration_probe_fails(monkeypatch):
     registrations: list[str] = []
     prompted_urls: list[str] = []
-    original = httpx.AsyncClient
+    original = httpx2.AsyncClient
 
     async def fake_register(self, redirect_uri):
         registrations.append(redirect_uri)
         self.config.client_id = "client-1"
         self.config.client_secret = "secret-client-1"
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("authorization endpoint unavailable", request=request)
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("authorization endpoint unavailable", request=request)
 
     async def code_prompt(auth_url: str) -> str:
         prompted_urls.append(auth_url)
@@ -498,9 +498,9 @@ async def test_manual_authorize_continues_when_registration_probe_fails(monkeypa
 
     monkeypatch.setattr(oauth.OAuthHandler, "_register_dynamic_client", fake_register)
     monkeypatch.setattr(
-        oauth.httpx,
+        oauth.httpx2,
         "AsyncClient",
-        lambda *args, **kwargs: original(transport=httpx.MockTransport(handler)),
+        lambda *args, **kwargs: original(transport=httpx2.MockTransport(handler)),
     )
     config = oauth.OAuthConfig(
         authorization_endpoint="https://maas.example/authorize",
@@ -523,7 +523,7 @@ async def test_manual_authorize_continues_when_registration_probe_fails(monkeypa
 @pytest.mark.asyncio
 async def test_manual_authorize_fails_after_registration_retry_limit(monkeypatch):
     registrations: list[str] = []
-    original = httpx.AsyncClient
+    original = httpx2.AsyncClient
 
     async def fake_register(self, redirect_uri):
         client_id = f"client-{len(registrations) + 1}"
@@ -531,17 +531,17 @@ async def test_manual_authorize_fails_after_registration_retry_limit(monkeypatch
         self.config.client_id = client_id
         self.config.client_secret = f"secret-{client_id}"
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(400, text="redirect URI not registered for client")
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(400, text="redirect URI not registered for client")
 
     async def code_prompt(auth_url: str) -> str:
         raise AssertionError("the prompt must not open for an invalid registration")
 
     monkeypatch.setattr(oauth.OAuthHandler, "_register_dynamic_client", fake_register)
     monkeypatch.setattr(
-        oauth.httpx,
+        oauth.httpx2,
         "AsyncClient",
-        lambda *args, **kwargs: original(transport=httpx.MockTransport(handler)),
+        lambda *args, **kwargs: original(transport=httpx2.MockTransport(handler)),
     )
     config = oauth.OAuthConfig(
         authorization_endpoint="https://maas.example/authorize",
@@ -580,22 +580,22 @@ def test_authorization_url_includes_protected_resource_indicator():
 async def test_manual_authorize_uses_oob_and_code_prompt(monkeypatch):
     """Manual mode registers the OOB redirect and reads the code via the prompt."""
     registered: list[str] = []
-    original_async_client = httpx.AsyncClient
+    original_async_client = httpx2.AsyncClient
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         import json as _json
 
         if request.method == "GET":
-            return httpx.Response(200)
+            return httpx2.Response(200)
         body = _json.loads(request.content)
         registered.extend(body["redirect_uris"])
-        return httpx.Response(201, json={"client_id": "oob-client"})
+        return httpx2.Response(201, json={"client_id": "oob-client"})
 
     monkeypatch.setattr(
-        oauth.httpx,
+        oauth.httpx2,
         "AsyncClient",
         lambda *a, **k: original_async_client(
-            transport=httpx.MockTransport(handler), follow_redirects=True
+            transport=httpx2.MockTransport(handler), follow_redirects=True
         ),
     )
 
@@ -771,7 +771,7 @@ async def test_loopback_missing_code_reports_invalid_response(query):
 
     async def browser_open(url):
         params = parse_qs(urlparse(url).query)
-        async with httpx.AsyncClient(trust_env=False) as client:
+        async with httpx2.AsyncClient(trust_env=False) as client:
             response = await client.get(
                 f"{params['redirect_uri'][0]}?state={params['state'][0]}{query}"
             )
@@ -1194,15 +1194,15 @@ async def test_client_credentials_token_success(monkeypatch):
     """client_credentials_token posts the grant and returns the access token."""
     captured = {}
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured["data"] = dict(httpx.QueryParams(request.content.decode()))
-        return httpx.Response(200, json={"access_token": "cc-token", "expires_in": 3600})
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured["data"] = dict(httpx2.QueryParams(request.content.decode()))
+        return httpx2.Response(200, json={"access_token": "cc-token", "expires_in": 3600})
 
-    original = httpx.AsyncClient
+    original = httpx2.AsyncClient
     monkeypatch.setattr(
-        oauth.httpx,
+        oauth.httpx2,
         "AsyncClient",
-        lambda *a, **k: original(transport=httpx.MockTransport(handler)),
+        lambda *a, **k: original(transport=httpx2.MockTransport(handler)),
     )
 
     config = oauth.OAuthConfig(
@@ -1241,14 +1241,14 @@ async def test_client_credentials_token_requires_secret():
 async def test_client_credentials_token_missing_access_token(monkeypatch):
     """A 200 body without access_token raises a descriptive error, not KeyError."""
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"token_type": "Bearer"})
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"token_type": "Bearer"})
 
-    original = httpx.AsyncClient
+    original = httpx2.AsyncClient
     monkeypatch.setattr(
-        oauth.httpx,
+        oauth.httpx2,
         "AsyncClient",
-        lambda *a, **k: original(transport=httpx.MockTransport(handler)),
+        lambda *a, **k: original(transport=httpx2.MockTransport(handler)),
     )
 
     config = oauth.OAuthConfig(
