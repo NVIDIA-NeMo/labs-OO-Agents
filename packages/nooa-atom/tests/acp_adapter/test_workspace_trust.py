@@ -393,11 +393,19 @@ async def test_a_prompt_after_stop_does_not_inherit_the_start_questions_cancel(
         await gate.wait()
         return False  # the startup question as Stop ended it
 
+    waiting = asyncio.Event()
+    original_ask = AtomACPAgent._ask_trust
+
+    async def ask_trust(self, session, bridge, epoch):
+        waiting.set()  # the prompt reads the startup task as still running
+        return await original_ask(self, session, bridge, epoch)
+
     monkeypatch.setattr(AtomACPAgent, "_trust_at_start", stopped_start)
+    monkeypatch.setattr(AtomACPAgent, "_ask_trust", ask_trust)
     session_id = (await adapter.new_session(str(workspace))).session_id
     await adapter.cancel(session_id)
     task = asyncio.create_task(adapter.prompt(session_id, [text_block("hello")]))
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(waiting.wait(), timeout=10)
     assert not task.done()
     gate.set()
     response = await asyncio.wait_for(task, timeout=10)
