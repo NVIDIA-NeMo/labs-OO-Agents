@@ -6,13 +6,15 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
-- CodeAct `max_retries` now counts only consecutive harness errors (unknown
-  tools, invalid tool arguments, empty code, empty or cut-off replies): a code
-  cell the harness runs resets the count. Previously the count added up over
-  the whole call, so a model that made an unknown-tool call a few times in a
-  long run, far apart and with correct work in between, had its run ended.
-  `max_retries` consecutive errors still end the run. Invalid `return_result`
-  values keep their own budget (`max_result_retries`), which does not reset.
+- Removed the legacy CodeAct OS sandbox backend and `nooa.runtime.sandbox`.
+  Legacy backend/config and ARC per-cell isolation requests now fail explicitly.
+  In-process cell timeouts are cooperative, without hard per-cell deadlines or
+  kernel limits. Whole-agent/container and OpenShell isolation remain available;
+  see [migration details](docs/codeact-sandbox-removal.md).
+- Gym worker (`nooa_bench`): MCP servers Gym grants a rollout are connected with
+  `use_oauth_cache=False` (#740), and the worker closes the ones it connected when the
+  episode ends. `connect_mcp_servers` releases the servers it had connected when a
+  required one fails.
 - Gym episodes (`nooa_bench.gym`): the stored output items and conversation now keep the
   policy's reasoning between tool calls. Each earlier call's `reasoning` items are placed
   right before the tool call that followed them in that response (matched on `call_id`),
@@ -280,6 +282,18 @@ to follow semantic versioning.
   `adopt_host_trust`; nothing is written to the user's settings. A grant whose
   name the workspace already configures is refused, and granted servers never
   fall back to a cached OAuth token on a 401.
+- nooa-atom's `/mcp approve NAME` approves in one step: it shows the
+  server's review and asks the person Approve/Cancel. Yes approves exactly
+  the reviewed configuration (a config changed meanwhile is refused with
+  the usual mismatch message) and connects, like `/mcp approve NAME CODE`,
+  which still works. Over ACP the question is a `session/request_permission`
+  (Approve = `allow_once`, Cancel = `reject_once`) with the review as the
+  tool call's content; a client that fails the request gets today's review
+  with the `/mcp approve NAME CODE` line. A command's question reaches hosts
+  as `CommandResult.confirm` (`CommandConfirm`) and is answered with
+  `Session.answer_command(id, yes)`; controls build it with `ControlConfirm`.
+  The agent never sees it.
+
 - A shell call (`ShellTools.run`, `BashSession.run`/`run_stream`) cancelled
   while its command runs, for example by a cell timeout, no longer breaks the
   shell. Before, every later command returned empty output, and the first one

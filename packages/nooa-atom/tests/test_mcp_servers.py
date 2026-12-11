@@ -95,6 +95,89 @@ async def test_controls_see_saved_servers_and_keep_registered_ones(servers, tmp_
     assert servers.approval_request("probe").confirmation in str(review)
 
 
+def _fake_stdio(monkeypatch):
+    calls = []
+
+    async def create(name, *, command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(MCPManager, "create_stdio_server", create)
+    return calls
+
+
+async def test_approve_asks_yes_no_and_yes_approves_and_connects(servers, tmp_path, monkeypatch):
+    calls = _fake_stdio(monkeypatch)
+    save(servers, "probe-command")
+    control = _control(servers, tmp_path)
+    review = await control.run(["approve", "probe"])
+    request = servers.approval_request("probe")
+    confirm = review.confirm
+    assert review.success and confirm is not None
+    # A host that cannot ask shows today's two-step text, code line included.
+    assert str(review) == request.review_text()
+    assert request.approval_command in str(review)
+    assert request.approval_command not in confirm.review
+    assert f"sha256:{request.fingerprint}" in confirm.review
+    assert confirm.title == "Approve MCP server 'probe'?"
+    assert not servers.is_approved("probe")
+    answered = await confirm.answer(True)
+    assert answered.success
+    assert str(answered) == "Approved and connected to probe."
+    assert servers.is_approved("probe")
+    assert calls == ["probe-command"]
+
+
+async def test_approve_no_changes_nothing(servers, tmp_path, monkeypatch):
+    calls = _fake_stdio(monkeypatch)
+    save(servers, "probe-command")
+    review = await _control(servers, tmp_path).run(["approve", "probe"])
+    answered = await review.confirm.answer(False)
+    assert answered.success and str(answered) == "Not approved."
+    assert not servers.is_approved("probe")
+    assert calls == []
+
+
+async def test_yes_refuses_a_config_that_changed_after_the_review(servers, tmp_path, monkeypatch):
+    calls = _fake_stdio(monkeypatch)
+    save(servers, "old-command")
+    review = await _control(servers, tmp_path).run(["approve", "probe"])
+    save(servers, "new-command")
+    answered = await review.confirm.answer(True)
+    assert not answered.success
+    assert "Approval code does not match the current MCP configuration" in str(answered)
+    assert not servers.is_approved("probe")
+    assert calls == []
+
+
+async def test_yes_reports_a_needed_sign_in_like_the_code_form(servers, tmp_path, monkeypatch):
+    save(servers, "probe-command")
+
+    async def connect(patterns, **kwargs):
+        raise MCPSignInRequired("probe", "https://example.invalid/sign-in")
+
+    review = await _control(servers, tmp_path).run(["approve", "probe"])
+    monkeypatch.setattr(servers, "connect", connect)
+    answered = await review.confirm.answer(True)
+    assert answered.success and servers.is_approved("probe")
+    assert str(answered).startswith("Approved probe.\n")
+    assert "https://example.invalid/sign-in" in str(answered)
+
+
+async def test_the_code_form_still_approves_in_one_command(servers, tmp_path, monkeypatch):
+    calls = _fake_stdio(monkeypatch)
+    save(servers, "probe-command")
+    servers.refresh_settings()
+    code = servers.approval_request("probe").confirmation
+    control = _control(servers, tmp_path)
+    wrong = await control.run(["approve", "probe", "0" * len(code)])
+    assert not wrong.success and "does not match" in str(wrong)
+    answered = await control.run(["approve", "probe", code])
+    assert answered.success and answered.confirm is None
+    assert str(answered) == "Approved and connected to probe."
+    assert calls == ["probe-command"]
+
+
 async def test_the_status_control_shows_server_endpoints(servers, tmp_path):
     servers.register("remote", url="https://mcp.example.com/mcp")
     status = await _control(servers, tmp_path).run(["status"])
@@ -427,7 +510,8 @@ async def test_a_server_that_needs_sign_in_connects_after_the_pasted_address(ser
         await servers.connect(["remote"])
     url = raised.value.url
     assert url.startswith(f"{oauth_server.base}/authorize?")
-    assert "/mcp auth remote" in str(raised.value)
+    # No listener catches the return: the text says the paste is needed.
+    assert "copy the address the browser ended on and paste it here" in str(raised.value)
     assert servers.state("remote") == "needs-auth"
     assert servers.sign_in_url("remote") == url
 
@@ -912,6 +996,59 @@ def test_a_child_keeps_the_grant_over_an_mcp_json_written_after_the_root_connect
     assert child.tool("granted") is tool and child.state("granted") == "active"
     assert child.is_approved("granted")
     assert child.approval_request("granted").config["url"] == "https://mcp.example.com/mcp"
+
+
+def test_loading_settings_tells_once_about_an_unusable_name(servers):
+    (servers.project_dir / "settings.yaml").write_text(
+        json.dumps({"atom": {"mcp_servers": {"MaaS NVBugs (web)": {"url": "https://x/mcp"}}}})
+    )
+    servers.refresh_settings()
+    servers.refresh_settings()
+    [note] = servers.notes
+    assert note.startswith("MCP server name 'MaaS NVBugs (web)' can't be used: ")
+    assert note.endswith("Rename it, for example to 'MaaS NVBugs web'.")
+    assert servers.name_problems() == {"MaaS NVBugs (web)": note}
+
+
+@pytest.mark.parametrize(
+    ("name", "suggested"),
+    [
+        ("MaaS NVBugs (web)", "MaaS NVBugs web"),
+        ("_private", "private"),
+        ("1password", "mcp 1password"),
+        ("class", "class server"),
+        ("!!!", "mcp-server"),
+        ("a__b", "a_b"),
+        ("MaaS  NVBugs", "MaaS NVBugs"),
+        ("glean--direct", "glean-direct"),
+    ],
+)
+def test_an_unusable_name_gets_a_usable_suggestion(name, suggested):
+    from nooa_atom.skills.mcp_servers import name_problem, suggest_name
+
+    assert name_problem(name) is not None
+    assert suggest_name(name) == suggested
+    assert name_problem(suggested) is None
+
+
+def test_an_unknown_name_names_the_closest_configured_server(servers):
+    save(servers, "probe-command")
+    servers.refresh_settings()
+    with pytest.raises(ValueError, match=r"^No MCP server named 'PROBE'\. Did you mean 'probe'\?$"):
+        servers.approval_request("PROBE")
+    with pytest.raises(
+        ValueError, match=r"^No MCP server named 'zzz'\. Configured servers: 'probe'\.$"
+    ):
+        servers.approval_request("zzz")
+
+
+@pytest.mark.parametrize("name", ["a__b", "MaaS  NVBugs", "glean--direct", "a _b"])
+def test_two_separators_in_a_row_are_refused(name):
+    from nooa_atom.skills.mcp_servers import name_problem, suggest_name
+
+    # Tool-calling hosts name a tool mcp__<server>__<tool>: it must read one way.
+    assert name_problem(name) == "it has two of ' ', '-' and '_' in a row"
+    assert name_problem(suggest_name(name)) is None
 
 
 _FRAGILE_HTTP = """
