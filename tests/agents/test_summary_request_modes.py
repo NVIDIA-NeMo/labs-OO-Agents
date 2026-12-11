@@ -318,3 +318,38 @@ async def test_codeact_runs_a_call_in_an_already_entered_parent_namespace():
         assert seen["namespace"] is shared
     finally:
         await agent.aclose()
+
+
+@pytest.mark.parametrize("keep", [1, 2, 3, 4])
+async def test_checkpoints_in_a_row_never_split_a_tool_call_turn(keep):
+    """Each cut keeps a response with its cell output, so every checkpoint applies."""
+    from nooa.events import Summary
+
+    agent, summarizer, llm = nested_setup(
+        [
+            cell("a=1", "p1"),
+            cell("print('x')", "p2", tokens=100),
+            cell("return_result('ck1')", "n1"),
+            cell("b=2", "p3"),
+            cell("print('y')", "p4"),
+            cell("print('z')", "p5", tokens=100),
+            cell("return_result('ck2')", "n2"),
+            cell("c=3", "p6"),
+            cell("print('w')", "p7"),
+            cell("print('v')", "p8", tokens=100),
+            cell("return_result('ck3')", "n3"),
+        ]
+        + [cell("return_result('done')", f"d{i}") for i in range(10)]
+    )
+    summarizer.config = summarizer.config.model_copy(update={"preserve_recent": keep})
+    try:
+        await agent.handle("go")
+        texts = [
+            event.summary_text
+            for event in agent.event_manager.values()
+            if isinstance(event, Summary)
+            and not event.summary_text.startswith("Context checkpoint")
+        ]
+        assert texts == ["ck3"]
+    finally:
+        await agent.aclose()

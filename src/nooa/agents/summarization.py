@@ -762,10 +762,46 @@ class TokenBudgetSummarizer(SummarizationAgent):
     def _select_source(
         self, pairs: Sequence[tuple[str, "EventBase"]]
     ) -> tuple[tuple[str, str], ...]:
-        """Select every event older than the preserved recent ones."""
+        """Select every event older than the preserved recent ones.
+
+        The cut never splits a tool-call turn: a response whose tool calls or
+        outputs fall after the cut stays with them in the kept part. A split
+        turn is dropped from replay, so the next request would no longer carry
+        every event to summarize and the cached checkpoint could not run.
+        """
+        from nooa.context_blocks.events import ToolCallEvent
+        from nooa.events import PythonOutput
+        from nooa.llm_types import LLMResponse
+
         keep = self.config.preserve_recent
-        selected = pairs[:-keep] if keep else pairs
-        return tuple((tag, event.id) for tag, event in selected)
+        cut = max(len(pairs) - keep, 0) if keep else len(pairs)
+        while 0 < cut < len(pairs):
+            response_at = {
+                event.id: index
+                for index, (_, event) in enumerate(pairs[:cut])
+                if isinstance(event, LLMResponse)
+            }
+            call_turn = {
+                event.tool_call_id: event.llm_response_id
+                for _, event in pairs
+                if isinstance(event, ToolCallEvent) and event.llm_response_id is not None
+            }
+            split = [
+                response_at[turn]
+                for _, event in pairs[cut:]
+                for turn in (
+                    event.llm_response_id
+                    if isinstance(event, ToolCallEvent)
+                    else call_turn.get(event.tool_call_id)
+                    if isinstance(event, PythonOutput)
+                    else None,
+                )
+                if turn in response_at
+            ]
+            if not split:
+                break
+            cut = min(split)
+        return tuple((tag, event.id) for tag, event in pairs[:cut])
 
     @hidden
     @no_trace
