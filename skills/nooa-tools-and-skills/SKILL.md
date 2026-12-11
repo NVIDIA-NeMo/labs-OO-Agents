@@ -111,7 +111,17 @@ class ConfluenceAgent(Agent, llm=llm):
 MCP tools appear alongside regular methods — the LLM calls them like any other attribute. Servers are configured in `.mcp.json` (VS Code/Claude Code format). Transports: stdio, SSE, streamable-http; OAuth supported (`nooa.mcp.OAuthConfig`).
 
 Each returned `MCPTool` owns a client/connection. Treat it as stateful and keep
-it per agent instance, just like `ShellTools`.
+it per agent instance, just like `ShellTools`. Over stdio and streamable HTTP
+it keeps one session with its server open from its first call, whichever event
+loop or thread the calls come from (the session belongs to the tool's owner,
+which runs on a thread of its own), so the server's per-session state (a
+browser page, a stdio process) lasts across calls. Over SSE it opens a new session for each call: no server-session
+state carries over from one call to the next. Close it with
+`await nooa.mcp.close_tool(tool)` (for good); a tool that is dropped closes its session too.
+Calls are fire and forget: a call is never sent twice. One whose session could not open
+fails "was not sent"; one that failed after it was sent fails "its outcome is unknown, so it
+was not repeated": check whether it took effect before calling it again. Only a tool the
+server marks read-only (`readOnlyHint`) is resent, once, when the server lost its session (HTTP 404).
 
 Agent documentation parses `__init__` and infers direct constructor assignments
 such as `self.shell = ShellTools(...)` or `self.frontend = TextSkill(...)`.

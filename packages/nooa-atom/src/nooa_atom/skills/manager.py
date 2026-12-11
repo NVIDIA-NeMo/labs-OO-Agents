@@ -100,7 +100,7 @@ class SkillManager(Skill):
     """Find, activate and inspect code/text skills and MCP servers.
 
     ``search(query)`` finds skills of every kind by name and description,
-    and the tool names of connected MCP servers and loaded code skills.
+    and the tools of connected MCP servers and loaded code skills.
     ``await activate([...])`` turns skills on: a code skill is loaded and its
     object is ``self.<name>``; an MCP server is connected and its tools are
     methods of ``self.<server>``; a text skill's instructions arrive on the
@@ -132,9 +132,9 @@ class SkillManager(Skill):
         """Find skills whose name or description contains any word of ``query``.
 
         One line per match: name, kind, state and a one-line description.
-        Names that match come first. Then tool names that match, as
-        ``<skill> has <tool>``: the tools of connected MCP servers and the
-        public methods of loaded code skills. Searching loads nothing.
+        Names that match come first. Then tools whose name or description
+        matches, as ``<skill> has <tool>``: the tools of connected MCP servers
+        and the public methods of loaded code skills. Searching loads nothing.
         """
         words = [word for word in query.lower().split() if word]
         scored = []
@@ -145,11 +145,16 @@ class SkillManager(Skill):
             hits = sum(word in text for word in words)
             if hits:
                 scored.append((-sum(word in name for word in words), -hits, entry.name, entry))
-            for tool in self._tool_names(entry):
+            for tool, summary in self._tool_summaries(entry).items():
                 # Short words ("a", "in") would match most tool names.
-                tool_hits = sum(len(word) >= 3 and word in tool.lower() for word in words)
+                long_words = [word for word in words if len(word) >= 3]
+                name_hits = sum(word in tool.lower() for word in long_words)
+                tool_hits = sum(word in f"{tool} {summary}".lower() for word in long_words)
                 if tool_hits:
-                    tools.append((-tool_hits, entry.name, tool, entry))
+                    # A tool found only through its description shows that description.
+                    tools.append(
+                        (-tool_hits, entry.name, tool, entry, "" if name_hits else summary)
+                    )
         if not scored and not tools:
             return f"No skills match {query!r}."
         scored.sort(key=lambda item: item[:3])
@@ -158,13 +163,13 @@ class SkillManager(Skill):
             lines.append(f"... {len(scored) - limit} more; narrow the query or raise limit")
         tools.sort(key=lambda item: item[:3])
         shown = min(limit, _TOOL_MATCHES_SHOWN)
-        for _, _, tool, entry in tools[:shown]:
+        for _, _, tool, entry, summary in tools[:shown]:
             if entry.kind == "mcp":
                 call = f"MCP tool: {call_form(_call_attr(entry.name, entry.key), tool)}"
             else:
                 # The registry attaches a code skill as its leaf, whatever name it is shown under.
                 call = f"method: self.{attr_name(_leaf(entry.key))}.{tool}"
-            lines.append(f"{entry.name} has {tool} ({call})")
+            lines.append(f"{entry.name} has {tool} ({call})" + (f": {summary}" if summary else ""))
         if len(tools) > shown:
             lines.append(f"... {len(tools) - shown} more tools; narrow the query")
         return "\n".join(lines)
@@ -638,6 +643,19 @@ class SkillManager(Skill):
         else:
             return []
         return _server_tools(tool) if tool is not None else []
+
+    def _tool_summaries(self, entry: SkillEntry) -> dict[str, str]:
+        """Each known tool's name and the first line of its description, whole."""
+        if entry.kind == "mcp":
+            target = self._mcp_tool(entry)
+        elif entry.kind != "text" and entry.key in self.registry.loaded():
+            target = self.registry[entry.key]
+        else:
+            return {}
+        return {
+            name: _first_line(getattr(getattr(type(target), name, None), "__doc__", None))
+            for name in self._tool_names(entry)
+        }
 
     def _mcp_tool(self, entry: SkillEntry) -> Any:
         """The tool object of a connected MCP server (configured or client), else None."""
