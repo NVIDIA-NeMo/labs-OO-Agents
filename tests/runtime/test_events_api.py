@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for EventsApi — Skill wrapper for event queries."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from nooa import Agent
 from nooa.context_blocks import ResultStatus
 from nooa.events import PythonOutput, Task
+from nooa.runtime import events as events_module
 from nooa.unifiedllm import FakeLLMClient
 
 _LLM = FakeLLMClient()
@@ -236,6 +239,199 @@ def test_query_filters_execution_status_and_limit():
 
     assert len(failures) == 1
     assert failures[0].execution_count == 3
+
+
+def test_python_output_excerpt_returns_labeled_stdout():
+    agent = _TestAgent()
+    tag = agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="cell-1",
+            execution_count=1,
+            execution_status=ResultStatus.COMPLETE,
+            stdout="Revenue: $42",
+        )
+    )
+
+    excerpt = agent.events.python_output_excerpt(tag)
+
+    assert excerpt.startswith(f'PythonOutput tag="{tag}" (execution_status=complete)')
+    assert "stdout (bounded excerpt):\nRevenue: $42" in excerpt
+
+
+def test_python_output_excerpt_uses_configured_event_string_limit(monkeypatch):
+    agent = _TestAgent()
+    tag = agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="cell-1",
+            execution_count=1,
+            execution_status=ResultStatus.COMPLETE,
+            stdout="0123456789abcdef",
+        )
+    )
+    owners = []
+
+    def configured(_config, owner=None):
+        owners.append(owner)
+        return SimpleNamespace(event_format=SimpleNamespace(max_string=8))
+
+    monkeypatch.setattr(events_module, "effective", configured)
+
+    excerpt = agent.events.python_output_excerpt(tag)
+
+    assert "stdout (bounded excerpt):\n" in excerpt
+    assert (
+        f'0123\n[... 8 chars omitted; saved text: self.events["{tag}"].stdout]\ncdef'
+    ) in excerpt
+    assert "456789ab" not in excerpt
+    assert owners == [agent]
+
+
+def test_python_output_excerpt_preserves_full_stdout_when_limit_is_unbounded(monkeypatch):
+    agent = _TestAgent()
+    stdout = "complete output at full configured length"
+    tag = agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="cell-1",
+            execution_count=1,
+            execution_status=ResultStatus.COMPLETE,
+            stdout=stdout,
+        )
+    )
+    monkeypatch.setattr(
+        events_module,
+        "effective",
+        lambda _config, owner=None: SimpleNamespace(event_format=SimpleNamespace(max_string=None)),
+    )
+
+    excerpt = agent.events.python_output_excerpt(tag)
+
+    assert excerpt.endswith(f"stdout (bounded excerpt):\n{stdout}")
+
+
+def test_python_output_excerpt_supports_nonweakref_owner_with_its_own_limits():
+    from nooa.config import FormatConfig, TruncationConfig
+    from nooa.runtime.event_manager import EventManager
+
+    owner = SimpleNamespace(
+        event_manager=EventManager(),
+        _truncation=TruncationConfig(event_format=FormatConfig(max_string=4)),
+    )
+    api = events_module.EventsApi(owner)
+    tag = owner.event_manager.add(
+        PythonOutput(
+            tool_call_id="cell",
+            execution_count=1,
+            execution_status=ResultStatus.COMPLETE,
+            stdout="0123456789",
+        )
+    )
+
+    assert api.python_output_excerpt(tag).endswith(
+        f'01\n[... 6 chars omitted; saved text: self.events["{tag}"].stdout]\n89'
+    )
+    assert owner.event_manager.get(tag).stdout == "0123456789"
+
+
+def test_python_output_excerpt_can_read_archived_tag():
+    agent = _TestAgent()
+    output_tag = agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="cell-1",
+            execution_count=1,
+            execution_status=ResultStatus.COMPLETE,
+            stdout="archived evidence",
+        )
+    )
+    task_tag = agent.event_manager.add(Task(prompt="later work"))
+    agent.events.collapse(output_tag, task_tag, summary_text="short recap")
+
+    excerpt = agent.events.python_output_excerpt(output_tag)
+
+    assert f'tag="{output_tag}"' in excerpt
+    assert "archived evidence" in excerpt
+
+
+def test_python_output_excerpt_rejects_missing_wrong_type_and_non_tag():
+    agent = _TestAgent()
+    task_tag = agent.event_manager.add(Task(prompt="not output"))
+
+    with pytest.raises(KeyError, match="9999"):
+        agent.events.python_output_excerpt("9999")
+    with pytest.raises(TypeError, match="not PythonOutput"):
+        agent.events.python_output_excerpt(task_tag)
+    with pytest.raises(ValueError, match="Invalid tag"):
+        agent.events.python_output_excerpt("not-a-tag")
+    with pytest.raises(ValueError, match="one numeric event tag"):
+        agent.events.python_output_excerpt("1..3")
+
+
+def test_python_output_excerpt_uses_tag_lookup_without_observing_returned_event(monkeypatch):
+    agent = _TestAgent()
+    tag = agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="cell-1",
+            execution_count=1,
+            execution_status=ResultStatus.COMPLETE,
+            stdout="archived stdout",
+        )
+    )
+    next_tag = agent.event_manager.add(Task(prompt="later event"))
+    agent.events.collapse(tag, next_tag, summary_text="short recap")
+    observations = []
+    monkeypatch.setattr(events_module, "observe_context", lambda *a, **kw: observations.append(kw))
+    monkeypatch.setattr(
+        agent.event_manager._backend,
+        "get_by_id",
+        lambda _event_id: pytest.fail("excerpt lookup must not fall back to UUID"),
+    )
+
+    excerpt = agent.events.python_output_excerpt(tag)
+    with pytest.raises(TypeError, match="not PythonOutput"):
+        agent.events.python_output_excerpt(next_tag)
+
+    assert "archived stdout" in excerpt
+    assert observations == []
+
+
+def test_python_output_excerpt_does_not_treat_numeric_tag_as_uuid_fallback(monkeypatch):
+    agent = _TestAgent()
+    event = PythonOutput(
+        tool_call_id="cell-1",
+        execution_count=1,
+        execution_status=ResultStatus.COMPLETE,
+        stdout="different event",
+    )
+    monkeypatch.setattr(agent.event_manager._backend, "get_by_id", lambda _key: event)
+
+    with pytest.raises(KeyError, match="999"):
+        agent.events.python_output_excerpt("999")
+
+
+def test_rejected_summary_rewrite_is_reported_as_error(monkeypatch):
+    import importlib
+
+    manager_module = importlib.import_module("nooa.runtime.event_manager")
+    agent = _TestAgent()
+    first = agent.event_manager.add(Task(prompt="first"))
+    second = agent.event_manager.add(Task(prompt="second"))
+    tag = agent.events.collapse(first, second, summary_text="original")
+    observations = []
+    monkeypatch.setattr(
+        agent.event_manager._backend,
+        "update",
+        lambda *_a, **_kw: False,
+    )
+    monkeypatch.setattr(
+        manager_module,
+        "observe_context",
+        lambda _manager, operation, **kwargs: observations.append((operation, kwargs)),
+    )
+
+    with pytest.raises(KeyError, match="no longer exists"):
+        agent.events.collapse(first, second, summary_text="replacement")
+
+    assert observations == [("collapse", {"status": "error"})]
+    assert agent.event_manager._backend.get(tag).summary_text == "original"
 
 
 def _agent_with_tasks(count: int = 4):

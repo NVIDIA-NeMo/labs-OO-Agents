@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
+from nooa.tracing._file_locks import file_locks
 from nooa.tracing._otlp_serialize import build_resource_spans
 
 if TYPE_CHECKING:
@@ -32,15 +33,21 @@ log = logging.getLogger(__name__)
 JOURNAL_ENVELOPE_KEY = "nooaJournal"
 JOURNAL_FORMAT = "nooa.message_journal"
 JOURNAL_VERSION = 1
+_SHUTDOWN_TIMEOUT_SECONDS = 30.0
 
 
 class JournalFileWriter:
     """Thread-safe writer shared by the span exporter and LiteLLM callback."""
 
     def __init__(self, trace_dir: str | Path) -> None:
+        """Keep session metadata separate from per-target write serialization."""
         self.trace_dir = Path(trace_dir)
         self.trace_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._idle = threading.Condition(self._lock)
+        self._closed = False
+        self._active_appends = 0
+        self._file_locks = file_locks
         self._initialized_files: set[Path] = set()
         self._default_session: str | None = None
 
@@ -52,12 +59,43 @@ class JournalFileWriter:
                 session_id = self._default_session
         return self.trace_dir / f"{session_id}.nooa.jsonl"
 
-    def append(self, session_id: str | None, record: dict[str, Any]) -> None:
+    @property
+    def is_shutdown(self) -> bool:
+        """Whether write admission is terminal, even if its drain timed out."""
+        with self._idle:
+            return self._closed
+
+    def close(self) -> None:
+        """Revoke captured callback references and account for admitted writes."""
+        with self._idle:
+            self._closed = True
+            if not self._idle.wait_for(
+                lambda: self._active_appends == 0, _SHUTDOWN_TIMEOUT_SECONDS
+            ):
+                raise TimeoutError("Timed out draining retired journal writes")
+
+    def append(self, session_id: str | None, record: dict[str, Any]) -> bool:
+        """Append one complete record without serializing unrelated session files."""
+        with self._idle:
+            if self._closed:
+                return False
+            self._active_appends += 1
+        try:
+            self._append(session_id, record)
+        finally:
+            with self._idle:
+                self._active_appends -= 1
+                self._idle.notify_all()
+        return True
+
+    def _append(self, session_id: str | None, record: dict[str, Any]) -> None:
         path = self.path_for_session(session_id)
         line = json.dumps(record, separators=(",", ":"), ensure_ascii=False, default=str)
-        with self._lock:
+        with self._file_locks.for_path(path):
             path.parent.mkdir(parents=True, exist_ok=True)
-            if path not in self._initialized_files:
+            with self._lock:
+                initialized = path in self._initialized_files
+            if not initialized:
                 if not path.exists() or path.stat().st_size == 0:
                     manifest = {
                         JOURNAL_ENVELOPE_KEY: {
@@ -69,7 +107,8 @@ class JournalFileWriter:
                     }
                     with open(path, "a", encoding="utf-8") as fh:
                         fh.write(json.dumps(manifest, separators=(",", ":")) + "\n")
-                self._initialized_files.add(path)
+                with self._lock:
+                    self._initialized_files.add(path)
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
 
@@ -132,6 +171,10 @@ class JournalFileExporter(SpanExporter):
             litellm.callbacks.append(callback)
             return callback
 
+    @property
+    def is_shutdown(self) -> bool:
+        return self._writer.is_shutdown
+
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         try:
             by_session: dict[str | None, list[ReadableSpan]] = {}
@@ -148,7 +191,8 @@ class JournalFileExporter(SpanExporter):
                     exclude_attr_prefixes=self._LLM_MESSAGE_PREFIXES,
                     exclude_attr_prefixes_llm_only=self._LLM_VALUE_KEYS,
                 )
-                self._writer.append(session_id, {"resourceSpans": resource_spans})
+                if not self._writer.append(session_id, {"resourceSpans": resource_spans}):
+                    return SpanExportResult.FAILURE
         except Exception as exc:
             log.warning("Error exporting journal file spans: %s", exc, exc_info=True)
             return SpanExportResult.FAILURE
@@ -159,10 +203,13 @@ class JournalFileExporter(SpanExporter):
 
         from nooa.tracing._litellm_journal import _INSTALL_LOCK
 
-        with _INSTALL_LOCK:
-            self._callback.remove_writer(self._writer)
-            if not self._callback.has_writers():
-                litellm.callbacks = [c for c in litellm.callbacks if c is not self._callback]
+        try:
+            self._writer.close()
+        finally:
+            with _INSTALL_LOCK:
+                self._callback.remove_writer(self._writer)
+                if not self._callback.has_writers():
+                    litellm.callbacks = [c for c in litellm.callbacks if c is not self._callback]
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
         return True

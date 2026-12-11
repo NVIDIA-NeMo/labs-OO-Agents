@@ -68,7 +68,7 @@ def _shown(part: str | bytes) -> str:
     return decode(part) if isinstance(part, bytes) else part
 
 
-def _output_text(text: Text, note: str | None = None) -> str:
+def _output_text(text: Text, note: str | None = None, retained_at: str | None = None) -> str:
     """``text`` in the output notation: its content when complete, else head, notice line, tail.
 
     The notice says how many units were left out and where the whole
@@ -80,7 +80,9 @@ def _output_text(text: Text, note: str | None = None) -> str:
         return head + tail
     omitted = f"[... {text.omitted:,} {text.unit} omitted; "
     full = text.full
-    if full is None:
+    if full is None and retained_at:
+        line = omitted + f"saved text: {retained_at}]"
+    elif full is None:
         line = omitted + "full output not kept]" + (f" {note}" if note else "")
     elif full.cut:
         line = omitted + f"{full.path} holds the first {full.kept:,} of {full.total:,} bytes]"
@@ -603,13 +605,14 @@ _STANDARD_HOOKS: dict[str, TextHook] = {
 class _OutputNotation(PythonRenderer):
     """``render_output``'s walk: ``Text`` in the output notation, no hooks; ``note`` as ``render_output``'s."""
 
-    def __init__(self, note: str | None = None) -> None:
+    def __init__(self, note: str | None = None, retained_at: str | None = None) -> None:
         super().__init__({})
         self._note = note
+        self._retained_at = retained_at
 
     def _text(self, text: Text) -> str:
         """A ``Text`` node in the output notation (``_output_text``), not as a literal."""
-        return _output_text(text, self._note)
+        return _output_text(text, self._note, self._retained_at)
 
 
 class _RenderPython:
@@ -711,7 +714,9 @@ render_python = _RenderPython()
 """The process-wide ``render_python`` function with its hook registry (see ``_RenderPython``)."""
 
 
-def render_output(snapshot: Snapshot, *, note: str | None = None) -> str:
+def render_output(
+    snapshot: Snapshot, *, note: str | None = None, retained_at: str | None = None
+) -> str:
     """``snapshot`` as the model sees command output: ``HEAD``, one notice line, ``TAIL``.
 
     A complete ``Text`` is its content. A cut ``Text`` is its head, a line
@@ -727,6 +732,14 @@ def render_output(snapshot: Snapshot, *, note: str | None = None) -> str:
     space: ``[... 1,234 chars omitted; full output not kept] NOTE``. Not
     shown when the text is complete or a file keeps it; ``None`` or ``""``:
     no note.
+
+    ``retained_at``: an expression or location where the input text remains
+    available, when it is retained outside an overflow file. A cut text without
+    a file then says ``[... N chars omitted; saved text: LOCATION]`` instead of
+    claiming the saved text was discarded. This describes the saved text, which
+    may already contain a capture-omission marker; it does not promise the
+    original output is complete. A real overflow file takes precedence. The
+    location is displayed as supplied and does not read or retain a live value.
 
     Bytes are decoded as UTF-8 with replacement. Other nodes use
     ``render_python``'s generic notation without hooks, with nested ``Text``
@@ -745,7 +758,7 @@ def render_output(snapshot: Snapshot, *, note: str | None = None) -> str:
     ab
     [... 8 chars omitted; full output not kept] Print less.
     """
-    return _OutputNotation(note).render(snapshot)
+    return _OutputNotation(note, retained_at).render(snapshot)
 
 
 # --- JSON notation (trace previews) ---------------------------------------------------

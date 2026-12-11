@@ -696,11 +696,13 @@ class FileMessageJournalCallback(MessageJournalCallback):
         self._call_inputs: dict[str, tuple[list[dict], str | None]] = {}
         self._lock = threading.Lock()
         self._writers: dict[Any, int] = {writer: 1}
+        self._writer_locks: dict[Any, threading.Lock] = {writer: threading.Lock()}
         self._sent_hashes: dict[Any, dict[str, set[str]]] = {writer: {}}
 
     def add_writer(self, writer: Any) -> None:
         with self._lock:
             self._writers[writer] = self._writers.get(writer, 0) + 1
+            self._writer_locks.setdefault(writer, threading.Lock())
             self._sent_hashes.setdefault(writer, {})
 
     def remove_writer(self, writer: Any) -> None:
@@ -708,6 +710,7 @@ class FileMessageJournalCallback(MessageJournalCallback):
             refcount = self._writers.get(writer, 0) - 1
             if refcount <= 0:
                 self._writers.pop(writer, None)
+                self._writer_locks.pop(writer, None)
                 self._sent_hashes.pop(writer, None)
             else:
                 self._writers[writer] = refcount
@@ -720,8 +723,16 @@ class FileMessageJournalCallback(MessageJournalCallback):
         if not blocks:
             return
         with self._lock:
-            for writer in self._writers:
-                sent = self._sent_hashes.setdefault(writer, {}).setdefault(session_id, set())
+            writers = [
+                (writer, self._writer_locks[writer], self._sent_hashes[writer])
+                for writer in self._writers
+            ]
+        for writer, write_lock, sessions in writers:
+            # Registry removal must not wait behind a blocked file append.
+            # Captured writers enforce their own shutdown admission check;
+            # this separate lock only serializes block deduplication.
+            with write_lock:
+                sent = sessions.setdefault(session_id, set())
                 new_entries = [
                     {"hash": h, "content": content}
                     for h, content in blocks.items()
