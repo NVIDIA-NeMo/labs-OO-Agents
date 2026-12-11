@@ -4,6 +4,21 @@
 commit. The version comes from the Git tag: on `v0.0.10` the distributions are
 `0.0.10`; between tags they are development versions.
 
+## Changelog before a release
+
+Pull requests add their entries as files in `changelog.d/` and
+`packages/nooa-atom/changelog.d/` (see `changelog.d/README.md`). Before a
+release, move them into the changelogs on a `release/vX.Y.Z` branch, which is
+the only kind of branch allowed to edit `CHANGELOG.md`:
+
+```bash
+git switch -c release/v0.0.10 origin/main
+uv run python scripts/changelog_fragments.py collect
+# add the version heading under [Unreleased] if you want one, then commit
+```
+
+Open that as a pull request and merge it; release the resulting `main` commit.
+
 ## Normal release path
 
 Releases are gated by a manually started pipeline on protected `main` in the

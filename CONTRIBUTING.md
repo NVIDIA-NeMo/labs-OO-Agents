@@ -61,6 +61,9 @@ standard pull-request flow.
 **1.** **Fork** this repository and create a topic branch for your change.
 
 **2.** **Make your change** with tests where applicable. Keep the change focused.
+Describe user-visible changes in a new file `changelog.d/<your-branch>.md`
+(`packages/nooa-atom/changelog.d/` for `nooa-atom`), not in `CHANGELOG.md`: see
+[`changelog.d/README.md`](changelog.d/README.md).
 
 **3.** **Sign off every commit** with `git commit -s` (see the DCO section above) — PRs
 without a `Signed-off-by` line on each commit cannot be merged.

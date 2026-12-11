@@ -27,6 +27,22 @@ jobs:
       - name: SPDX license headers
         run: uv run python scripts/check_license_headers.py
 
+  changelog:
+    # Pull requests add changelog.d/ files instead of editing CHANGELOG.md, so
+    # that merging one does not make every other open pull request conflict.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: No direct CHANGELOG.md edits
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: python3 scripts/changelog_fragments.py check --base "origin/$BASE_REF" --head-ref "$HEAD_REF"
+
   test:
     runs-on: ubuntu-latest
     steps:
