@@ -1,3 +1,9 @@
+<!--
+Title: Conventional Commits, e.g. `fix(nooa-atom): keep the session`, `feat: ...`,
+or `feat!: ...` for a breaking change. The title becomes the changelog entry,
+so write it for users. Do not edit CHANGELOG.md (see CONTRIBUTING.md).
+-->
+
 ## What does this PR do?
 
 <!-- A clear, concise description of the change. -->
