@@ -484,10 +484,14 @@ def test_removing_an_owners_channels_spares_a_name_another_owner_took_meanwhile(
     def hand_b_over(_handle):
         qm.remove_channel("b")
         qm.queue("b", owner=second)
+        qm.add_source("b", label="lidar")
 
-    qm.add_source("a", label="camera").add_done_callback(hand_b_over)
+    camera = qm.add_source("a", label="camera")
+    camera.add_done_callback(hand_b_over)
     assert qm.remove_owned(first) == ["a"]
     assert qm.channels()["b"].owner is second
+    assert camera.state == "cancelled"
+    assert [h.label for h in qm.running_handles()] == ["lidar"]  # the new producer is tracked
 
 
 async def test_a_skill_moved_to_another_agent_leaves_the_first_one():

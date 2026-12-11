@@ -1095,13 +1095,12 @@ class QueueManager:
         self._signal_notify()
         # Cancel handles targeting this channel. task.cancel() is sync
         # (it requests cancellation); the task will finish on its own.
-        remaining: list[JobHandle] = []
-        for h in self._handles:
-            if h.name == name:
-                h.cancel_nowait()
-            else:
-                remaining.append(h)
-        self._handles = remaining
+        # Drop them from the registry first: a taskless handle runs its
+        # done callbacks inline, and a callback may register new handles.
+        cancelled = [h for h in self._handles if h.name == name]
+        self._handles = [h for h in self._handles if h.name != name]
+        for h in cancelled:
+            h.cancel_nowait()
 
     def owned(self, owner: Any) -> list[Channel[Any]]:
         """The channels registered with ``owner`` (see ``queue(owner=...)``), in order."""
