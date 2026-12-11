@@ -6,14 +6,6 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
-- `LibraryManager` (#764): reloading a library now retires the previous instance, as
-  `SkillRegistry` does. Its `detach()` runs and the channels it owns are removed before the
-  new instance attaches, so tasks, callbacks and channels from the old version stop. If the
-  new instance's `attach()` raises, its channels are removed, the previous instance is
-  attached again, and the error is raised. The new `await manager.areload()` awaits an async
-  `detach()`; `SkillWriting.reload()` uses it. The synchronous `reload()` runs an async
-  `detach()` to completion when no event loop is running, and raises `RuntimeError` inside a
-  running loop instead of replacing the library before the old instance has detached.
 - Removed the legacy CodeAct OS sandbox backend and `nooa.runtime.sandbox`.
   Legacy backend/config and ARC per-cell isolation requests now fail explicitly.
   In-process cell timeouts are cooperative, without hard per-cell deadlines or
