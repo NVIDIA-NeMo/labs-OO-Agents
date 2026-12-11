@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
 import re
 import signal
 import uuid
@@ -119,10 +120,26 @@ _VERBOSITY_HELP = (
     "silent: no activity; concise: one-line notices; verbose: full activity (default)."
 )
 _TRUST_QUESTION = (
-    "Do you trust this folder? Trusting it turns on its skills (.nooa/skills, "
-    ".claude/skills ...) and its model settings."
+    "Trust this folder? {folder}\n"
+    "Atom will load its skills (.nooa/skills, .claude/skills) and model settings, which can "
+    "run code. Trust it only if it is your code, your team's, or a project you know. "
+    "Your answer is saved."
 )
+_TRUST_YES = "Yes, trust this folder"
+_TRUST_NO = "No"
 _TRUST_HELP = "Yes: trust it now and remember it (like /trust). No: ask again next session."
+# For clients that cannot show the trust form; {subject} is what is off.
+_TRUST_LINE = "This folder isn't trusted, so its {subject} are off. Type /trust to turn them on."
+# The home folder and filesystem roots can't be trusted: say so, and what to do instead.
+_TRUST_HOME_LINE = "This folder isn't trusted, so its {subject} are off. {refusal}"
+
+TRUST_PROMPT_ENV = "NOOA_ATOM_TRUST_PROMPT"
+"""Set to ``0``, ``false`` or ``no`` to turn off the trust question and its chat line."""
+
+
+def trust_prompt_enabled() -> bool:
+    """Whether the adapter asks to trust an untrusted folder (``NOOA_ATOM_TRUST_PROMPT``)."""
+    return os.environ.get(TRUST_PROMPT_ENV, "").strip().lower() not in ("0", "false", "no")
 
 
 logger = logging.getLogger(__name__)
@@ -401,8 +418,13 @@ class AtomACPAgent:
         self._bridges: dict[str, ACPEventBridge] = {}
         self._background: set[asyncio.Task[None]] = set()
         self._title_checked: set[str] = set()
-        # Sessions already asked whether to trust their workspace (_ask_trust).
+        # Sessions already asked whether to trust their workspace (_ask_trust):
+        # answered at session start, or asked at the first prompt.
         self._trust_asked: set[str] = set()
+        # The trust question sent at session start, by session (_trust_at_start).
+        self._trust_pending: dict[str, asyncio.Task[bool | None]] = {}
+        # Sessions shown the trust chat line (_trust_line).
+        self._trust_noticed: set[str] = set()
         # Receipts of prompts still waiting for their turn, by session: Stop
         # answers them "cancelled" and withdraws the ones not yet consumed.
         self._prompts: dict[str, list[Receipt]] = {}
@@ -892,7 +914,12 @@ class AtomACPAgent:
                 handled = await self._run_command(session, bridge, *slash)
                 if handled is not None:
                     return handled
-            if not await self._ask_trust(session, bridge):
+            # A Stop while the prompt waits for the trust question started at
+            # session start may come before that question's form exists, so
+            # cancel() finds nothing to stop; the epoch records it.
+            epoch = self._ask_epochs.get(session_id, 0)
+            trusted_on = await self._ask_trust(session, bridge, epoch)
+            if not trusted_on or self._ask_epochs.get(session_id, 0) != epoch:
                 await bridge.flush()
                 return PromptResponse(stop_reason="cancelled")
             # Refused before anything is admitted, the title request included.
@@ -1088,38 +1115,89 @@ class AtomACPAgent:
         value = content.get(key) if isinstance(content, dict) else None
         return value if value in choices else None
 
-    async def _ask_trust(self, session: Session, bridge: ACPEventBridge) -> bool:
-        """At a session's first prompt in an untrusted workspace, ask whether to trust it.
+    async def _ask_trust(self, session: Session, bridge: ACPEventBridge, epoch: int) -> bool:
+        """At a session's first prompt, settle the trust question asked at session start.
 
-        Asked once per root session, only when the workspace's skills or
-        model settings are off, the folder can be trusted (not the home
-        folder or a filesystem root) and the client can show a form. Yes runs
-        ``/trust``; No (or dismissing the form) keeps the session untrusted.
-        Returns False when Stop ended the form: the prompt is then cancelled.
+        The question (``_trust_question``) goes out right after session/new
+        or session/load (``_trust_at_start``). If it was answered there, the
+        prompt goes on. If it is still open, the prompt waits for that same
+        question (it is not asked twice); if it failed or was stopped before
+        the prompt came, it is asked here, once per root session, under the
+        same conditions (``_trust_form_due``). Returns False when Stop ended
+        the question or ``/trust`` while the prompt waited: the prompt is
+        then cancelled. ``epoch`` is the session's Stop count when the prompt
+        came: a startup question stopped before that still settling is not
+        this prompt's Stop, so the prompt asks again instead.
         """
+        if session.parent_id is not None:
+            return True
+        pending = self._trust_pending.get(session.id)
+        # A startup task still running ``/trust`` after a Yes has already
+        # marked the session asked; the prompt waits for it all the same.
+        if pending is None and session.id in self._trust_asked:
+            return True
+        if pending is not None:
+            running = not pending.done()
+            try:
+                outcome = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                if not pending.cancelled():
+                    raise
+                outcome = None
+            except Exception:
+                outcome = None
+            if outcome is False and running and self._ask_epochs.get(session.id, 0) != epoch:
+                return False
+            if outcome is True or session.id in self._trust_asked:
+                return True
+        self._trust_pending.pop(session.id, None)
+        self._trust_asked.add(session.id)
+        if not self._trust_form_due(session):
+            return True
+        return await self._trust_question(session, bridge) is not False
+
+    def _trust_form_due(self, session: Session) -> bool:
+        """Whether to ask ``session`` to trust its folder with a form.
+
+        A root session, the question is on (``trust_prompt_enabled``), the
+        workspace's skills or model settings are off, the folder can be
+        trusted (not the home folder or a filesystem root) and the client can
+        show a form.
+        """
+        return self._trust_offer_due(session) and (self._pool_forms or self._client_shows_forms())
+
+    def _trust_offer_due(self, session: Session) -> bool:
         from nooa.workspace_trust import can_trust
 
-        if session.id in self._trust_asked or session.parent_id is not None:
-            return True
-        self._trust_asked.add(session.id)
-        if (
-            session.workspace_untrusted_notice() is None
-            or not can_trust(session.options.workspace)
-            or not (self._pool_forms or self._client_shows_forms())
-        ):
-            return True
+        return (
+            session.parent_id is None
+            and trust_prompt_enabled()
+            and session.workspace_untrusted_notice() is not None
+            and can_trust(session.options.workspace)
+        )
+
+    async def _trust_question(self, session: Session, bridge: ACPEventBridge) -> bool | None:
+        """Ask whether to trust the workspace; Yes runs ``/trust`` and shows its text.
+
+        True: answered (Yes, No, or the form dismissed: the session stays
+        untrusted). False: Stop ended the form or ``/trust`` (the trust
+        stays). None: the client failed the form, or the answer was not a choice.
+        """
         epoch = self._ask_epochs.get(session.id, 0)
         answer = await self._ask_choice(
             session,
-            _TRUST_QUESTION,
+            _TRUST_QUESTION.format(folder=session.options.workspace),
             "trust",
             "Trust this folder",
             _TRUST_HELP,
-            ("Yes", "No"),
+            (_TRUST_YES, _TRUST_NO),
         )
         if answer is _CANCELLED or not self._client_answer_is_current(session, bridge, epoch):
             return False
-        if answer != "Yes":
+        if answer is None:
+            return None
+        self._trust_asked.add(session.id)
+        if answer != _TRUST_YES:
             return True
         try:
             result = await session.invoke_command("trust", "")
@@ -1131,6 +1209,66 @@ class AtomACPAgent:
         await bridge.flush()
         # Stop during /trust or the flush still cancels the prompt; the trust stays.
         return self._client_answer_is_current(session, bridge, epoch)
+
+    async def _trust_at_start(
+        self, session: Session, bridge: ACPEventBridge, bootstrap: asyncio.Task[None]
+    ) -> bool | None:
+        """The trust question at session start, after the bootstrap updates went out.
+
+        Runs as a task scheduled by session/new and session/load, so the
+        request reaches the client only after their response. Clients that
+        cannot show forms, or that fail the form, get one chat line instead
+        (``_trust_line``). Returns as ``_trust_question``; None when not asked.
+        """
+        await asyncio.wait([bootstrap])
+        if self._bridges.get(session.id) is not bridge:
+            return None  # the session closed (or got a new bridge) during bootstrap
+        if session.id in self._trust_asked:
+            return None
+        if not self._trust_offer_due(session):
+            if self._trust_home_line_due(session) and self._bridges.get(session.id) is bridge:
+                self._trust_line(session, bridge)
+                await bridge.flush()
+            return None
+        outcome = None
+        if self._pool_forms or self._client_shows_forms():
+            outcome = await self._trust_question(session, bridge)
+        if outcome is None and self._bridges.get(session.id) is bridge:
+            self._trust_line(session, bridge)
+            await bridge.flush()
+        return outcome
+
+    def _trust_home_line_due(self, session: Session) -> bool:
+        """Whether ``session`` runs in a folder that can't be trusted (home, a root) with things off."""
+        from nooa.workspace_trust import can_trust
+
+        return (
+            session.parent_id is None
+            and trust_prompt_enabled()
+            and session.workspace_untrusted_notice() is not None
+            and not can_trust(session.options.workspace)
+        )
+
+    def _trust_line(self, session: Session, bridge: ACPEventBridge) -> None:
+        """Tell the user, once per session, that the folder's skills are off and how to turn them on.
+
+        In the home folder or a filesystem root, which can't be trusted, the
+        line says to open a project folder instead.
+        """
+        from nooa.workspace_trust import HOME_REFUSAL, can_trust
+        from nooa_atom.workspace.settings import untrusted_workspace_subject
+
+        if session.id in self._trust_noticed:
+            return
+        subject = untrusted_workspace_subject(session.options.workspace)
+        if subject is None:
+            return
+        self._trust_noticed.add(session.id)
+        if can_trust(session.options.workspace):
+            text = _TRUST_LINE.format(subject=subject)
+        else:
+            text = _TRUST_HOME_LINE.format(subject=subject, refusal=HOME_REFUSAL)
+        bridge.publish_best_effort(update_agent_message(text_block(text)))
 
     def _client_shows_forms(self) -> bool:
         """Whether the client advertised standard ACP form elicitation."""
@@ -2000,9 +2138,6 @@ class AtomACPAgent:
         async def publish() -> None:
             await asyncio.sleep(0)
             bridge.publish_best_effort(_available_commands_update(session.commands()))
-            notice = session.workspace_untrusted_notice()
-            if notice:
-                bridge.publish_best_effort(update_agent_message(text_block(notice)))
             if warnings:
                 details = "\n".join(f"- {warning}" for warning in warnings)
                 bridge.publish_best_effort(
@@ -2015,7 +2150,17 @@ class AtomACPAgent:
                 )
             await bridge.flush()
 
-        self._spawn(publish(), name="nooa-acp-bootstrap")
+        bootstrap = self._spawn(publish(), name="nooa-acp-bootstrap")
+        # The trust question (or its chat line) follows; the first prompt
+        # finds it in _trust_pending (_ask_trust).
+        if (
+            session.parent_id is None
+            and session.id not in self._trust_asked
+            and session.id not in self._trust_pending
+        ):
+            self._trust_pending[session.id] = self._spawn(
+                self._trust_at_start(session, bridge, bootstrap), name="nooa-acp-trust"
+            )
 
     def _spawn(self, coroutine: Any, *, name: str) -> asyncio.Task[Any]:
         task = asyncio.ensure_future(coroutine)

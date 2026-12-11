@@ -186,7 +186,10 @@ class SkillManager(Skill):
         for pattern in names:
             matched = self._resolve(pattern)
             if not matched:
-                lines.append(f"{pattern}: no such skill; try self.skills.search({pattern!r})")
+                lines.append(
+                    f"{pattern}: no such skill; try self.skills.search({pattern!r})"
+                    + self.missing_hint()
+                )
             for entry in matched:
                 lines.append(await self._activate(entry))
         return "\n".join(lines)
@@ -631,7 +634,9 @@ class SkillManager(Skill):
     def _one(self, name: str) -> SkillEntry:
         entry = self.entry(name)
         if entry is None:
-            raise KeyError(f"No skill called {name!r}; try self.skills.search({name!r})")
+            raise KeyError(
+                f"No skill called {name!r}; try self.skills.search({name!r})" + self.missing_hint()
+            )
         return entry
 
     def _tool_names(self, entry: SkillEntry) -> list[str]:
@@ -706,6 +711,12 @@ class SkillManager(Skill):
             return f"{name}: failed: {exc}"
         tools = ", ".join(self.mcp.tool_names(name)) or "none"
         return f"{name}: active; its tools are methods of self.{attr_name(name)}: {tools}"
+
+    @hidden
+    def missing_hint(self) -> str:
+        """The sentence a "skill not found" message ends with, "" unless the folder's skills are off."""
+        hint = getattr(self._owner, "_missing_skill_hint", None)
+        return hint() if callable(hint) else ""
 
     def _notice(self, text: str) -> None:
         """Tell the agent something it reads with its next model call."""

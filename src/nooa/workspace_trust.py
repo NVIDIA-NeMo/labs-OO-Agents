@@ -21,7 +21,7 @@ workspace a benchmark set up) can also trust it for the current context with
 Interactive hosts (the coding agent behind ``nooa-acp`` and Atom) load
 nothing from the skill directories of an untrusted workspace (``.nooa/skills``,
 ``.claude/skills`` and similar directories, and the ones its own settings
-name), and tell the user, not the agent (``untrusted_notice``). Plain agents
+name), and tell the user (``untrusted_notice``); Atom tells its agent too. Plain agents
 and the skill registry used directly are not affected.
 """
 
@@ -71,6 +71,24 @@ def _trust_files() -> Iterator[Path]:
     for entry in os.environ.get(SETTINGS_ENV_VAR, "").split(","):
         if entry.strip():
             yield Path(entry.strip()).expanduser()
+
+
+def trust_files_stamp() -> tuple[tuple[str, int, int, int] | tuple[str], ...]:
+    """A cheap fingerprint of the files that may trust a folder (path, inode, size, mtime).
+
+    It changes when one of them is written, created or removed, or when
+    ``NEMO_OO_SETTINGS`` names other files; a host that holds an untrusted
+    folder compares it before calling ``is_trusted`` again.
+    """
+    stamp: list[tuple[str, int, int, int] | tuple[str]] = []
+    for path in _trust_files():
+        try:
+            info = path.stat()
+        except OSError:
+            stamp.append((str(path),))
+            continue
+        stamp.append((str(path), info.st_ino, info.st_size, info.st_mtime_ns))
+    return tuple(stamp)
 
 
 def _read_mapping(path: Path) -> dict[str, Any]:
