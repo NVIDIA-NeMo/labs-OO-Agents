@@ -112,31 +112,28 @@ from pydantic import (
 )
 
 from nooa._immutable_json import json_containers
+from nooa.llm.adapters._openai_common import (
+    CODE_FAILURES,
+    DEFAULT_BASE_URL,
+    PromptCacheOptions,
+    client_options,
+    connection_options,
+    failure,
+    parse_answer,
+)
 from nooa.llm.adapters._openai_schema import schema_name, strict_schema
 from nooa.llm.adapters._shared import (
     check_tool_name,
-    has_media,
     json_instruction,
     keep_last_breakpoints,
-    read_api_key,
-    retry_after,
-    should_not_retry,
-    strip_fence,
 )
 from nooa.llm.capabilities import Capabilities, normalized_mime
 from nooa.llm.errors import (
-    AuthError,
     BadRequest,
-    CallTimeout,
     ConfigError,
-    ContextExceeded,
-    MediaLimit,
-    MediaRejected,
     ModelError,
     OutputLimit,
-    RateLimited,
     Refused,
-    Transient,
 )
 from nooa.llm.types import (
     CacheBoundary,
@@ -159,7 +156,6 @@ from nooa.media_inputs import INPUT_AUDIO_FORMATS, audio_format_name
 __all__ = ["AudioOutput", "OpenAIChatAdapter", "OpenAIChatSettings", "connection_options"]
 
 ADAPTER_NAME = "openai-chat"
-_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 _PDF = "application/pdf"
 _MAX_CACHE_BREAKPOINTS = 4
 """The most explicit ``prompt_cache_breakpoint`` marks the API takes per request."""
@@ -182,20 +178,6 @@ class AudioOutput(BaseModel):
     format: Literal["wav", "aac", "mp3", "flac", "opus", "pcm16"] = "wav"
 
 
-class PromptCacheOptions(BaseModel):
-    """The request's ``prompt_cache_options``.
-
-    ``mode`` ``explicit`` turns OpenAI's own (implicit) breakpoint off; the
-    adapter then marks the end of the prompt before each ``CacheBoundary``.
-    Fields left ``None`` are not sent.
-    """
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    mode: Literal["implicit", "explicit"] | None = None
-    ttl: Literal["30m"] | None = None
-
-
 class OpenAIChatSettings(BaseModel):
     """The ``openai-chat`` config schema: the settings of one entry, in OpenAI's terms.
 
@@ -207,7 +189,7 @@ class OpenAIChatSettings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     model: str = Field(min_length=1, description="Model name the server knows")
-    base_url: str = Field(default=_DEFAULT_BASE_URL, min_length=1)
+    base_url: str = Field(default=DEFAULT_BASE_URL, min_length=1)
     api_key_env: str | None = Field(
         default="OPENAI_API_KEY",
         description="Environment variable holding the API key; None for servers without keys",
@@ -270,18 +252,6 @@ class OpenAIChatSettings(BaseModel):
         return self.modalities is not None and "audio" in self.modalities
 
 
-def connection_options() -> dict[str, Any]:
-    """A new pair of the SDK's default HTTP clients, as adapter options.
-
-    Adapters given the pair share its connection pool and never close it;
-    whoever builds the pair closes it.
-    """
-    return {
-        "http_client": openai.DefaultAsyncHttpxClient(),
-        "sync_http_client": openai.DefaultHttpxClient(),
-    }
-
-
 class OpenAIChatAdapter:
     """Adapter for the OpenAI Chat Completions API; see the module docstring.
 
@@ -303,17 +273,7 @@ class OpenAIChatAdapter:
         sync_http_client: httpx.Client | None = None,
     ) -> None:
         _check_capabilities(capabilities, settings)
-        # without a key variable the SDK still needs some key; each request drops the header
-        api_key = read_api_key(ADAPTER_NAME, settings.api_key_env) or "no-key"
-        options: dict[str, Any] = {
-            "api_key": api_key,
-            "organization": settings.organization,
-            "project": settings.project,
-            "base_url": settings.base_url,
-            "timeout": settings.timeout,
-            "max_retries": 0,  # the LLM class is the only retry owner
-            "default_headers": settings.default_headers or None,
-        }
+        options = client_options(ADAPTER_NAME, settings)  # SDK retries off
         self.settings = settings
         self.capabilities = capabilities
         self._prompt_cache_key = settings.prompt_cache_key or uuid.uuid4().hex
@@ -496,7 +456,9 @@ class OpenAIChatAdapter:
         has_calls = any(isinstance(p, ToolCall) for p in parts)
         if request.output_type is None or has_calls:
             return response
-        return response.model_copy(update={"parsed": _parse(request.output_type, content)})
+        return response.model_copy(
+            update={"parsed": parse_answer(ADAPTER_NAME, request.output_type, content or "")}
+        )
 
     def _audio_parts(self, audio: Any) -> list[OutputPart]:
         """The ``Audio`` part and its transcript for the reply's ``message.audio``."""
@@ -750,18 +712,6 @@ def _reasoning_text(extras: Mapping[str, Any]) -> str:
     return ""
 
 
-def _parse(output_type: type[BaseModel], content: str | None) -> BaseModel:
-    """The answer validated into ``output_type``; ``BadRequest`` when it does not fit."""
-    text = strip_fence(content or "")
-    try:
-        return output_type.model_validate_json(text)
-    except ValidationError as exc:
-        raise BadRequest(
-            f"{ADAPTER_NAME}: the answer does not fit {output_type.__name__}: "
-            f"{exc.error_count()} validation error(s)",
-        ) from exc
-
-
 def _usage(usage: Any) -> LLMUsage | None:
     if usage is None:
         return None
@@ -790,104 +740,15 @@ def _cost(value: object) -> float | None:
 
 # ---- errors ----
 
-_CODE_FAILURES: dict[str, type[ModelError]] = {
-    "context_length_exceeded": ContextExceeded,
-    "string_above_max_length": ContextExceeded,
-    "model_not_found": ConfigError,
-    "unsupported_parameter": ConfigError,
-    "unsupported_value": ConfigError,
-    "insufficient_quota": ConfigError,
-    "billing_hard_limit_reached": ConfigError,
-    "billing_not_active": ConfigError,
-    "invalid_image": MediaRejected,
-    "invalid_image_format": MediaRejected,
-    "invalid_base64_image": MediaRejected,
-    "invalid_image_url": MediaRejected,
-    "invalid_image_mode": MediaRejected,
-    "image_parse_error": MediaRejected,
-    "image_too_small": MediaRejected,
-    "empty_image_file": MediaRejected,
-    "failed_to_download_image": MediaRejected,
-    "image_file_not_found": MediaRejected,
-    "unsupported_image_media_type": MediaRejected,
-    "image_content_policy_violation": MediaRejected,
-    "image_too_large": MediaLimit,
-    "image_file_too_large": MediaLimit,
-    "too_many_images": MediaLimit,
-}
-_CONTEXT_PHRASES = (
-    "maximum context length",
-    "context length",
-    "context_length",
-    "context window",
-    "prompt is too long",
-    "too many tokens",
-)
+_CEILING_FIELDS = ("max_tokens", "max_completion_tokens")
 
 
 def _failure(exc: openai.OpenAIError | httpx.HTTPError, request: LLMRequest) -> ModelError:
-    """The ``ModelError`` that stands for an SDK or HTTP exception.
-
-    Only those are mapped; any other exception is a bug and propagates (the
-    ``LLM`` class reports it).
-    """
-    if isinstance(exc, openai.APIStatusError):
-        status = exc.status_code
-        code, message = _error_details(exc.body)
-        cls = _status_failure(status, code, message, request)
-        if cls in (Transient, CallTimeout) and should_not_retry(exc.response.headers):
-            cls = BadRequest
-        detail = f": {message}" if message else ""
-        return cls(
-            f"{ADAPTER_NAME}: HTTP {status}{f' {code}' if code else ''}{detail}",
-            retry_after=retry_after(exc.response.headers),
-        )
-    if isinstance(exc, (openai.APITimeoutError, httpx.TimeoutException)):
-        return CallTimeout(f"{ADAPTER_NAME}: the request timed out")
-    if isinstance(exc, (openai.APIConnectionError, httpx.TransportError)):
-        cause = exc.__cause__ or exc
-        return Transient(f"{ADAPTER_NAME}: connection failed: {cause}")
-    return BadRequest(f"{ADAPTER_NAME}: the call failed: {type(exc).__name__}: {exc}")
-
-
-def _error_details(body: object) -> tuple[str, str]:
-    """The error code (or type) and message of an error body."""
-    if isinstance(body, Mapping) and isinstance(body.get("error"), Mapping):
-        body = body["error"]
-    if not isinstance(body, Mapping):
-        return "", str(body or "")
-    code = body.get("code") or body.get("type") or ""
-    message = body.get("message") or ""
-    return str(code), str(message)
-
-
-def _status_failure(status: int, code: str, message: str, request: LLMRequest) -> type[ModelError]:
-    if code in _CODE_FAILURES:
-        return _CODE_FAILURES[code]
-    if status == 429:
-        return RateLimited
-    if status == 408:
-        return CallTimeout
-    if status == 409 or status >= 500:
-        return Transient
-    if status in (401, 403):
-        return AuthError
-    if status == 404:
-        return ConfigError
-    if status == 413:
-        return MediaLimit if has_media(request) else ContextExceeded
-    text = message.lower()
-    # The reply ceiling first: vLLM says "max_tokens is too large ... maximum
-    # context length", which is about the ceiling set at load, not the prompt.
-    if ("max_tokens" in text or "max_completion_tokens" in text) and (
-        "too large" in text or "at most" in text or "exceed" in text
-    ):
-        return ConfigError  # the reply ceiling set at load is above what the model allows
-    if any(phrase in text for phrase in _CONTEXT_PHRASES):
-        return ContextExceeded
-    if "image" in text:
-        if "too large" in text or "too many" in text or "exceed" in text:
-            return MediaLimit
-        if "invalid" in text or "unsupported" in text or "could not" in text:
-            return MediaRejected
-    return BadRequest
+    """The ``ModelError`` for an SDK or HTTP exception; other exceptions propagate."""
+    return failure(
+        exc,
+        request,
+        adapter=ADAPTER_NAME,
+        code_failures=CODE_FAILURES,
+        ceiling_fields=_CEILING_FIELDS,
+    )
