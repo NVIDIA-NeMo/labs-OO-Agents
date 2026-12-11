@@ -268,6 +268,122 @@ def test_library_manager_reload_all(tmp_path: Path):
     assert sys.modules["lm_all_b"].add(0, 0) == 20
 
 
+def _skill_source(version: int, *, fail: bool = False, async_detach: bool = False) -> str:
+    """A library whose Skill records attach/detach on the agent's ``events`` list."""
+    raise_line = "        raise RuntimeError('broken attach')\n" if fail else ""
+    detach = "    async def detach(self):\n" if async_detach else "    def detach(self):\n"
+    return (
+        # Vary the size too: a same-size rewrite within a second reuses the stale .pyc.
+        f"# {'v' * version}\n"
+        "from nooa.skill import Skill\n\n"
+        "class Lib(Skill):\n"
+        f'    """Library v{version}."""\n\n'
+        "    def attach(self, agent):\n"
+        "        super().attach(agent)\n"
+        f"        agent.events.append(('attach', {version}))\n"
+        f"{raise_line}\n"
+        f"{detach}"
+        f"        self._agent.events.append(('detach', {version}))\n"
+        "        super().detach()\n"
+    )
+
+
+class _FakeQueueManager:
+    """Records which skills had their channels removed."""
+
+    def __init__(self) -> None:
+        self.removed: list[object] = []
+
+    def remove_owned(self, owner: object) -> None:
+        self.removed.append(owner)
+
+
+def _install_versioned(
+    tmp_path: Path, lib_name: str, *, async_detach: bool = False
+) -> tuple[_FakeAgent, LibraryManager, Path]:
+    lib_dir = _make_lib_dir(tmp_path, lib_name, _skill_source(1, async_detach=async_detach))
+    agent = _make_agent()
+    agent.events = []
+    agent.queue_manager = _FakeQueueManager()
+    mgr = LibraryManager.install(agent, libs_dir=tmp_path)
+    return agent, mgr, lib_dir
+
+
+def test_library_manager_reload_detaches_the_previous_instance(tmp_path: Path):
+    """A reload retires the old instance: detach() runs and its channels are removed."""
+    agent, mgr, lib_dir = _install_versioned(tmp_path, "lm_detach")
+    old = agent.lm_detach
+
+    (lib_dir / "lm_detach.py").write_text(_skill_source(2))
+    mgr.reload()
+
+    assert agent.lm_detach is not old
+    assert agent.events == [("attach", 1), ("detach", 1), ("attach", 2)]
+    assert agent.queue_manager.removed == [old]
+    assert old._agent is None
+
+
+def test_library_manager_failed_reload_restores_the_previous_instance(tmp_path: Path):
+    """If the new attach() raises, its channels go and the old instance is attached again."""
+    agent, mgr, lib_dir = _install_versioned(tmp_path, "lm_restore")
+    old = agent.lm_restore
+
+    (lib_dir / "lm_restore.py").write_text(_skill_source(2, fail=True))
+    with pytest.raises(RuntimeError, match="broken attach"):
+        mgr._reload("lm_restore")
+
+    assert agent.lm_restore is old
+    assert old._agent is agent
+    assert agent.events == [("attach", 1), ("detach", 1), ("attach", 2), ("attach", 1)]
+    failed = agent.queue_manager.removed[1]
+    assert agent.queue_manager.removed == [old, failed]
+    assert failed is not old
+
+
+@pytest.mark.asyncio
+async def test_library_manager_areload_finishes_an_async_detach_before_restoring(tmp_path: Path):
+    """A failed reload restores the old instance only after its async detach() has finished."""
+    import asyncio
+
+    agent, mgr, lib_dir = _install_versioned(tmp_path, "lm_adetach", async_detach=True)
+    old = agent.lm_adetach
+
+    (lib_dir / "lm_adetach.py").write_text(_skill_source(2, fail=True, async_detach=True))
+    with pytest.raises(RuntimeError, match="broken attach"):
+        await mgr._areload("lm_adetach")
+    await asyncio.sleep(0)  # let any detach left scheduled run
+
+    assert agent.lm_adetach is old
+    assert old._agent is agent
+    assert agent.events == [("attach", 1), ("detach", 1), ("attach", 2), ("attach", 1)]
+
+
+@pytest.mark.asyncio
+async def test_library_manager_sync_reload_refuses_an_async_detach_in_a_running_loop(
+    tmp_path: Path,
+):
+    """The sync reload cannot await detach() here, so it refuses and changes nothing."""
+    agent, mgr, lib_dir = _install_versioned(tmp_path, "lm_refuse", async_detach=True)
+    old = agent.lm_refuse
+
+    (lib_dir / "lm_refuse.py").write_text(_skill_source(2, async_detach=True))
+    with pytest.raises(RuntimeError, match="areload"):
+        mgr._reload("lm_refuse")
+
+    assert agent.lm_refuse is old
+    assert old._agent is agent
+    assert agent.events == [("attach", 1)]
+
+
+def test_library_manager_sync_reload_runs_an_async_detach_without_a_loop(tmp_path: Path):
+    agent, mgr, lib_dir = _install_versioned(tmp_path, "lm_arun", async_detach=True)
+
+    (lib_dir / "lm_arun.py").write_text(_skill_source(2, async_detach=True))
+    mgr.reload()
+
+    assert agent.events == [("attach", 1), ("detach", 1), ("attach", 2)]
+
+
 # ---------------------------------------------------------------------------
 # SkillWriting.create
 # ---------------------------------------------------------------------------
