@@ -526,8 +526,8 @@ class SkillManager(Skill):
             "3. Tell the user to run `/mcp approve <name>` to review the exact config, then "
             "run the displayed `/mcp approve <name> <code>` command themselves. The agent "
             "must not approve MCP config. If the server needs a sign-in, the user opens the "
-            "link shown and pastes the address the browser ends on with `/mcp auth <name> "
-            "<address>`.\n"
+            "link shown, signs in and pastes the address the browser ends on as a message "
+            "(`/mcp auth <name> <address>` also works).\n"
             "4. Confirm what you wrote and show the resulting config block without resolving "
             "or printing secret values.\n\n"
             f"Currently configured servers: {configured}.\n"
@@ -698,9 +698,14 @@ class SkillManager(Skill):
             return f"{name}: not approved; ask the person to run /mcp approve {name}"
         except MCPSignInRequired as needed:
             self._owner.message(str(needed))
+            if needed.via_url:
+                return (
+                    f"{name}: needs sign-in; the person's client opened a sign-in prompt for "
+                    "it; you get a notice when it connects"
+                )
             return (
-                f"{name}: needs sign-in; the person was sent the link and finishes with "
-                f"/mcp auth {name} <address>; you get a notice when it connects"
+                f"{name}: needs sign-in; the person was sent the link and finishes by pasting "
+                "the address the browser ends on; you get a notice when it connects"
             )
         except Exception as exc:
             return f"{name}: failed: {exc}"

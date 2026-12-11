@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import sys
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -19,7 +18,6 @@ from nooa.config import CodeActConfig
 from nooa.context_blocks.events import ResultStatus
 from nooa.events import AfterTurn, PythonOutput
 from nooa.runtime.harness_metrics import HarnessMetrics
-from nooa.runtime.sandbox.config import SandboxConfig
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.codeact_v2 import CodeActV2
 from nooa.strategies.pure_python import PurePythonStrategy
@@ -70,7 +68,7 @@ class RejectingController:
         raise self.error
 
 
-def _strategy(strategy_type, *, execution="inprocess", prefill=None):
+def _strategy(strategy_type, *, prefill=None):
     """Use one retry budget and vary only strategy behavior relevant to the contract."""
     if strategy_type is PurePythonStrategy:
         return PurePythonStrategy(max_retries=3, prefill=prefill)
@@ -78,8 +76,6 @@ def _strategy(strategy_type, *, execution="inprocess", prefill=None):
         config=CodeActConfig(
             prefill=prefill,
             max_retries=3,
-            execution_backend=execution,
-            sandbox=SandboxConfig(require=True, filesystem=False, network=False),
         )
     )
 
@@ -324,15 +320,8 @@ async def test_real_controller_failures_escape_without_strategy_retries(strategy
 
 
 @pytest.mark.parametrize("strategy_type", [CodeActStrategy, CodeActV2])
-@pytest.mark.parametrize(
-    "execution", ["inprocess", pytest.param("sandbox", marks=pytest.mark.sandbox)]
-)
-async def test_exhausted_cap_after_executed_cell_preserves_output_and_final_turn(
-    strategy_type, execution
-):
-    """A later rejection stays terminal after a real in-process or guarded cell."""
-    if execution == "sandbox" and sys.platform != "linux":
-        pytest.skip("Guarded worker validation requires Linux")
+async def test_exhausted_cap_after_executed_cell_preserves_output_and_final_turn(strategy_type):
+    """A later rejection stays terminal after a real in-process cell."""
     broker = AdmissionBroker(max_in_flight=1, max_calls=1).start()
     controller = broker.controller()
     llm = AdmissionControl(
@@ -346,7 +335,7 @@ async def test_exhausted_cap_after_executed_cell_preserves_output_and_final_turn
             """Record where the first cell executed."""
             self._cell_pid = pid
 
-        @strategy(_strategy(strategy_type, execution=execution))
+        @strategy(_strategy(strategy_type))
         async def answer(self) -> int:
             """Run a cell before asking for the final model result."""
             ...
@@ -369,7 +358,7 @@ async def test_exhausted_cap_after_executed_cell_preserves_output_and_final_turn
                 await agent.answer()
             assert provider.await_count == 1
             assert acquire.await_count == 2
-            assert (agent._cell_pid != os.getpid()) == (execution == "sandbox")
+            assert agent._cell_pid == os.getpid()
             assert any(
                 isinstance(e, PythonOutput) and "completed first cell" in e.stdout
                 for e in agent.events.query(type="PythonOutput")

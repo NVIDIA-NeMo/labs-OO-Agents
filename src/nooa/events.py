@@ -734,10 +734,6 @@ class ExecutionResult(BaseModel):
 
     stdout: str = Field(default="", description="Captured stdout from execution")
     stderr: str = Field(default="", description="Captured stderr from execution")
-    truncation_reasons: list[str] = Field(
-        default_factory=list,
-        description="Formatting omissions reported by an isolated execution worker",
-    )
     error: Exception | None = Field(default=None, description="Exception if execution failed")
     signal: ExecutionSignal | None = Field(
         default=None, description="Control flow signal (not an error), e.g. return_result()"
@@ -753,7 +749,7 @@ class ExecutionResult(BaseModel):
         default_factory=dict,
         description=(
             "Kept for compatibility, always empty from the runtime: in-process cells bind "
-            "into their ExecutionNamespace (read its globals), and a sandbox worker keeps its own"
+            "into their ExecutionNamespace (read its globals)"
         ),
         exclude=True,
     )
@@ -766,7 +762,7 @@ class ExecutionResult(BaseModel):
         default=0,
         description=(
             "Number of wrapper lines before user code (for traceback adjustment); "
-            "sandbox only, 0 in-process"
+            "0 for the in-process cell engine"
         ),
     )
     cancelled: bool = Field(

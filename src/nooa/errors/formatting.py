@@ -17,9 +17,7 @@ shown to an agent.  It is intentionally responsible for one complete pipeline:
 
 The module does *not* execute code, register generated source with ``linecache``,
 or serialize exceptions across process boundaries.  Those jobs belong to the
-runtime and sandbox layers.  A trusted backend may pass its already-rendered
-text to :func:`format_error_for_llm`; that preserves worker-side source context
-but still applies the final size bound.
+runtime.
 
 Formatting must never replace the original failure with a formatter failure.
 Resolution of optional hints is therefore defensive, and the public entry point
@@ -57,8 +55,8 @@ _CELL_PATTERN = re.compile(r"^Cell In\[\d+\](?: \[ns:[0-9a-f]+:\d+\])?$")
 # the model sees the IPython name only.
 _NAMESPACE_SUFFIX = re.compile(r"(Cell In\[\d+\]) \[ns:[0-9a-f]+:\d+\]")
 
-# Internal wrapper function names to replace with <module>: the sandbox
-# worker's ``__repl_wrapper__`` and the in-process cell engine's
+# Internal wrapper function names to replace with <module>: legacy
+# ``__repl_wrapper__`` and the in-process cell engine's
 # ``_nooa_ns_cell_<hex>`` (``nooa.runtime.execution_namespace``).
 _WRAPPER_NAMES = ("__repl_wrapper__",)
 _ENGINE_WRAPPER_PREFIX = "_nooa_ns_cell_"
@@ -888,15 +886,6 @@ class IPythonErrorFormatter:
         Returns:
             Formatted error string with adjusted line numbers.
         """
-        from nooa.runtime.sandbox.errors import SandboxExecutionError
-
-        if isinstance(error, SandboxExecutionError):
-            limit, _ = _diagnostic_budget(max_error, tail_chars)
-            return _hard_bound_text(
-                error.diagnostic.rstrip() or str(error),
-                limit + 1_024,
-            )
-
         wrapped_syntax = _wrapped_syntax_error(error)
         if isinstance(error, SyntaxError):
             formatted = self._format_syntax_error(error, code, line_offset)
@@ -987,7 +976,7 @@ def format_error_for_llm(
     - Syntax errors retain Python's source marker when available
     - Validation errors show clean messages without tracebacks
     - Runtime errors filter to user code frames only
-    - Line numbers are adjusted to account for wrapper code (sandbox only)
+    - Line numbers are adjusted to account for legacy wrapper code
     - Internal wrapper function names are replaced with <module>, and the
       in-process ``Cell In[N] [ns:...]`` filename is shown as ``Cell In[N]``
     - Source code lines are shown (the cell engine registers each cell with linecache)
@@ -996,7 +985,7 @@ def format_error_for_llm(
         error: The exception to format.
         code: Optional source code (used for syntax errors if text is missing).
         line_offset: Number of wrapper lines to subtract from line numbers.
-            This compensates for the header lines the sandbox worker's async
+            This compensates for the header lines a legacy async
             wrapper adds (``async def __repl_wrapper__():``...); in-process
             cells have none (0).
         max_error: Maximum retained diagnostic characters. ``None`` uses the

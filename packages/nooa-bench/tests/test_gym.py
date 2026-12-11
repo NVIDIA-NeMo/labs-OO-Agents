@@ -2141,7 +2141,7 @@ async def test_a_granted_mcp_server_never_falls_back_to_this_process_s_oauth_cac
 
     monkeypatch.setattr(oauth, "handle_mcp_oauth", never)
     servers = await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}})
-    assert servers["docs"]._refresh_ctx == {}
+    # Built with `use_oauth_cache=False`: the tool has nothing to refresh a token with.
     assert await servers["docs"]._refresh_access_token() is None
 
 
@@ -2363,6 +2363,64 @@ async def test_worker_connects_mcp_grants_for_an_agent_that_does_not(tmp_path, m
     )
     assert episode.return_value == "docs has worker"
     assert {t["name"] for t in log[0]["body"]["tools"]} == {"shell", "mcp__docs__lookup"}
+
+
+async def test_the_worker_closes_the_mcp_servers_it_connected(tmp_path, mcp_urls, monkeypatch):
+    """A granted tool keeps a session open for its calls. A caller that runs several episodes in
+    one process must not collect them: the worker closes them when the episode ends."""
+    from nooa_bench import gym_worker
+
+    import nooa.mcp
+
+    released: list[str] = []
+    release = nooa.mcp.release_tool
+
+    def recording_release(tool):
+        released.append(tool._server_name)
+        release(tool)
+
+    monkeypatch.setattr(nooa.mcp, "release_tool", recording_release)
+    monkeypatch.setattr(gym_worker, "_import", lambda name: ServerReporter)
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    try:
+        episode = await gym_worker.run_payload(
+            {
+                "task": "say hi",
+                "agent": "test_gym:ServerReporter",
+                "turn_method": "report",
+                "model_url": f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+                "workdir": str(tmp_path),
+                "mcp_servers": {"docs": {"url": mcp_urls["docs"]}},
+            },
+            tmp_path / "result.json",
+            run_command=lambda c: asyncio.sleep(0, result="ok"),
+            handle_sigterm=False,
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.return_value == "docs has worker"
+    assert released == ["docs"]
+
+
+async def test_a_failed_required_grant_releases_the_servers_already_connected(
+    mcp_urls, monkeypatch
+):
+    import nooa.mcp
+
+    released: list[str] = []
+    release = nooa.mcp.release_tool
+
+    def recording_release(tool):
+        released.append(tool._server_name)
+        release(tool)
+
+    monkeypatch.setattr(nooa.mcp, "release_tool", recording_release)
+    dead = f"http://127.0.0.1:{_free_port()}/mcp"
+    with pytest.raises(RuntimeError, match="required MCP server 'gone'"):
+        await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}, "gone": {"url": dead}})
+    assert released == ["docs"]
 
 
 # --- media the task itself carries ---------------------------------------------------------------

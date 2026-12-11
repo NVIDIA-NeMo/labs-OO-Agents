@@ -380,6 +380,7 @@ async def run_payload(
     # The grants this worker connects itself. Nothing is connected here: a grant's headers
     # are sent only once every refusal below has had its say, and inside the running episode.
     worker_grants: dict[str, Any] = {}
+    connected: dict[str, Any] = {}  # the MCP tools this worker connected, closed when it ends
     if mcp_grants:
         if "mcp_servers" in supplied:
             raise ValueError("mcp_servers is given by Gym's grants, not by agent_kwargs")
@@ -500,7 +501,8 @@ async def run_payload(
                 # the episode can be rendered, so a stop that lands during a slow discovery
                 # still leaves a `timeout_exceeded` result. The task's own tools are bound by
                 # now, so a name shared between the two grants is refused.
-                bind_mcp_servers(agent, await connect_mcp_servers(worker_grants))
+                connected.update(await connect_mcp_servers(worker_grants))
+                bind_mcp_servers(agent, connected)
         except BaseException:
             # The turn never starts, so the agent's own end-of-turn cleanup never runs. A
             # harness that set something up at construction (Atom's session directory) is
@@ -568,6 +570,14 @@ async def run_payload(
     finally:
         if handle_sigterm:
             loop.remove_signal_handler(signal.SIGTERM)
+        # A granted MCP tool keeps a session open. Close them without waiting: the result is
+        # still to be written, perhaps inside a stop's short grace period, and a caller that
+        # runs several episodes in one process must not collect their sessions.
+        if connected:
+            from nooa.mcp import release_tool  # the optional MCP extra, present once one connected
+
+            for server in connected.values():
+                release_tool(server)
     try:
         write(episode)
     except BaseException:

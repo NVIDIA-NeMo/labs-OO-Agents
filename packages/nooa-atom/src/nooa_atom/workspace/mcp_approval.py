@@ -11,6 +11,7 @@ store.  Environment placeholders are resolved only after that check succeeds.
 from __future__ import annotations
 
 import copy
+import difflib
 import hashlib
 import hmac
 import json
@@ -70,6 +71,29 @@ def _safe_preview(value: Any, limit: int = _TARGET_PREVIEW_LENGTH) -> str:
     return rendered[:limit] + f"… ({len(rendered) - limit} more characters)"
 
 
+def unknown_server_message(name: str, configured: Any) -> str:
+    """ "No MCP server named 'X'", with the closest configured name or the list of them.
+
+    Case-insensitive: an exact match ignoring case wins, then
+    ``difflib.get_close_matches`` over the lowercased names.
+    """
+    names = sorted(str(n) for n in configured)
+    text = f"No MCP server named {_safe_display(name)!r}."
+    by_lower: dict[str, str] = {}
+    for candidate in names:
+        by_lower.setdefault(candidate.lower(), candidate)
+    guess = by_lower.get(name.lower())
+    if guess is None:
+        close = difflib.get_close_matches(name.lower(), list(by_lower), n=1, cutoff=0.6)
+        guess = by_lower[close[0]] if close else None
+    if guess is not None:
+        return f"{text} Did you mean {_safe_display(guess)!r}?"
+    if names:
+        listed = ", ".join(repr(_safe_display(n)) for n in names)
+        return f"{text} Configured servers: {listed}."
+    return f"{text} No MCP servers are configured."
+
+
 def _load_server_config(
     server_name: str,
     *,
@@ -90,6 +114,8 @@ def _load_server_config(
             # treated as empty, while inline interactive host servers remain usable.
             pass
     configured.update(servers)
+    if server_name not in configured:
+        raise ValueError(unknown_server_message(server_name, configured))
     config = configured.get(server_name)
     if not isinstance(config, dict):
         raise ValueError(f"MCP server {server_name!r} has no valid configuration mapping")
@@ -189,8 +215,11 @@ class MCPApprovalRequest:
             value.encode(), self.confirmation.encode()
         ) or hmac.compare_digest(value.encode(), self.fingerprint.encode())
 
-    def review_text(self) -> str:
-        """Render a secret-safe review and a second-step confirmation command."""
+    def review_text(self, *, with_command: bool = True) -> str:
+        """Render a secret-safe review and, ``with_command``, the command that approves it.
+
+        Without the command the review suits a host that asks the person yes/no itself.
+        """
         lines = [
             f"Approval required for MCP server {_safe_display(self.server_name)!r}.",
             "",
@@ -227,11 +256,19 @@ class MCPApprovalRequest:
                 "",
                 "Approval is user-level and applies only to this exact configuration. Any change",
                 "to its URL, command, arguments, headers, environment, or OAuth settings requires approval again.",
-                "",
-                "Review the source config, then approve and connect with:",
-                f"  {self.approval_command}",
             )
         )
+        if with_command:
+            lines.extend(
+                (
+                    "",
+                    "Review the source config, then approve and connect with:",
+                    f"  {self.approval_command}",
+                )
+            )
+        else:
+            # Long arguments may be cut short above: the config has them all.
+            lines.extend(("", "Review the source config before you approve."))
         return "\n".join(lines)
 
 
@@ -476,4 +513,5 @@ __all__ = [
     "build_approval_request",
     "redact_approved_environment",
     "resolve_approved_environment",
+    "unknown_server_message",
 ]
