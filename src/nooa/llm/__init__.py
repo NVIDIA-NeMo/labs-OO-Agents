@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Provider-independent LLM interface: the ``LLM`` class, adapters, types and errors.
 
-It replaces ``nooa.unifiedllm`` and ``nooa.llm_types``.
+``load_llm`` builds a checked ``LLM`` from a config entry and
+``close_llm_connections`` closes the HTTP clients loads share; the loader's
+helpers live in ``nooa.llm.loader`` and the adapter table in
+``nooa.llm.registry``. It replaces ``nooa.unifiedllm`` and
+``nooa.llm_types``.
 """
 
 from nooa.llm.adapter import Adapter
@@ -23,6 +27,8 @@ from nooa.llm.errors import (
 )
 from nooa.llm.limiter import ConcurrencyLimiter, Limiter
 from nooa.llm.llm import LLM, RetrySettings
+from nooa.llm.loader import close_llm_connections, load_llm
+from nooa.llm.requirements import Need, Requirements
 from nooa.llm.types import (
     CacheBoundary,
     Content,
@@ -64,12 +70,14 @@ __all__ = [
     "MediaRejected",
     "MediaSupport",
     "ModelError",
+    "Need",
     "Output",
     "OutputLimit",
     "OutputPart",
     "RateLimited",
     "Reasoning",
     "Refused",
+    "Requirements",
     "RetrySettings",
     "Text",
     "Tool",
@@ -77,4 +85,6 @@ __all__ = [
     "ToolResult",
     "Transient",
     "Turn",
+    "close_llm_connections",
+    "load_llm",
 ]
