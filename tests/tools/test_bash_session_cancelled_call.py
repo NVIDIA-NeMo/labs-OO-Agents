@@ -272,6 +272,58 @@ async def test_a_child_orphaned_by_a_cancelled_recovery_is_killed_by_the_next_ca
         await s.close()
 
 
+async def test_close_kills_a_cancelled_escalations_targets_but_keeps_background_jobs(
+    tmp_path, reap, monkeypatch
+):
+    """keep_background_on_close spares earlier jobs, not the abandoned command's own child."""
+    monkeypatch.setattr(bash_session, "_SIGTERM_GRACE", 1.0)
+    s = BashSession(cwd=tmp_path, keep_background_on_close=True)
+    pid_file = tmp_path / "child.pid"
+    ignores_term = (
+        "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    )
+    try:
+        out, _, _ = await s.run("sleep 60 & echo $!", timeout=10)
+        job = int(out)
+        reap.append(job)
+        child = f"{shlex.quote(sys.executable)} -c {shlex.quote(ignores_term)}"
+        parent = f"trap 'sleep 1; exit 0' TERM; {child} & wait; wait"
+        await _abandon(s, f"sh -c {shlex.quote(parent)}", ready=pid_file)
+        orphan = int(pid_file.read_text())
+        reap.append(orphan)
+        with pytest.raises(TimeoutError):  # cancelled within the SIGTERM grace
+            await asyncio.wait_for(s.run("echo second", timeout=10), timeout=0.5)
+        await asyncio.sleep(1.5)  # the parent has exited, the child lives
+    finally:
+        await s.close()
+
+    assert await _wait_dead(orphan, 2)  # before: it kept running after close()
+    assert _alive(job)
+
+
+async def test_a_target_close_could_not_check_is_retried_by_the_next_call(
+    tmp_path, reap, monkeypatch
+):
+    """close() keeps a target it skipped, so the next call can still kill it."""
+    proc = await asyncio.create_subprocess_exec("sleep", "60")
+    reap.append(proc.pid)
+    identity = bash_session._process_start_time(proc.pid)
+    s = BashSession(cwd=tmp_path)
+    try:
+        await s.run("true")
+        s._unkilled = {proc.pid: identity}
+        real_start_time = bash_session._process_start_time
+        monkeypatch.setattr(bash_session, "_process_start_time", lambda pid: None)
+        await s.close()  # e.g. /proc could not be read: no signal sent
+        assert _alive(proc.pid)
+        monkeypatch.setattr(bash_session, "_process_start_time", real_start_time)
+        await s.run("true")
+        await asyncio.wait_for(proc.wait(), 2)
+    finally:
+        await s.close()
+
+
 async def test_without_process_identities_the_next_call_kills_no_retained_pid(
     tmp_path, reap, monkeypatch
 ):

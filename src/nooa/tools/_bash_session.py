@@ -1054,6 +1054,11 @@ class BashSession:
 
     async def close(self) -> None:
         """Terminate the bash session cleanly."""
+        # A cancelled escalation's targets are the abandoned command's own processes, not
+        # background jobs: kill them now, as the next call would, even with keep_background.
+        # They stay recorded: one whose identity could not be read is retried by that call.
+        if self._unkilled:
+            _signal_processes(self._unkilled, signal.SIGKILL)
         # Whatever ran, this session's sentinel is no longer awaited.
         self._outstanding_sentinel = None
         self._recovering = False
