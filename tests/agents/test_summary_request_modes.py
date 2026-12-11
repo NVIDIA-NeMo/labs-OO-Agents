@@ -196,6 +196,31 @@ async def test_checkpoint_is_a_nested_call_in_the_live_namespace_and_its_events_
         await agent.aclose()
 
 
+async def test_checkpoint_runs_without_live_context():
+    agent, summarizer, llm = nested_setup(
+        [
+            cell("x = 1", "p1"),
+            cell("print('next')", "p2", tokens=100),  # over budget: the checkpoint runs here
+            cell(
+                "from nooa.runtime.actor import _current_context_view_var\n"
+                "print('view', type(_current_context_view_var.get().live_context).__name__)",
+                "n1",
+            ),
+            cell("return_result('checkpoint')", "n2"),
+            cell("return_result('done')", "p3"),
+        ]
+    )
+    try:
+        assert await agent.handle("go") == "done"
+        marker = [e for e in agent.event_manager.values() if isinstance(e, Summary)][-1]
+        children = [agent.event_manager[tag] for tag in marker.children_tags]
+        outputs = " ".join(getattr(e, "stdout", "") or "" for e in children)
+        assert "view NoLiveContext" in outputs
+        assert not any(type(e).__name__ == "LiveContextSnapshot" for e in children)
+    finally:
+        await agent.aclose()
+
+
 async def test_checkpoint_request_continues_the_parent_request():
     agent, summarizer, llm = nested_setup(
         [

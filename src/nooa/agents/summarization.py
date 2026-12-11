@@ -850,10 +850,19 @@ class TokenBudgetSummarizer(SummarizationAgent):
         """
         from uuid import uuid4
 
-        from nooa.runtime.actor import _current_call_var
+        from nooa.context_blocks.live_context import NoLiveContext
+        from nooa.runtime.actor import _current_call_var, _current_context_view_var
         from nooa.strategies.current_call import CurrentCall
 
         token = _in_summary_fork.set(True)
+        # The checkpoint sees the parent's prefix and history only: no freshly
+        # rendered live blocks and no new live-context snapshot in its turns.
+        view_token = None
+        parent_view = _current_context_view_var.get()
+        if parent_view is not None and hasattr(parent_view, "live_context"):
+            view = copy.copy(parent_view)
+            view.live_context = NoLiveContext()
+            view_token = _current_context_view_var.set(view)
         events = self.target_event_manager
         assert events is not None and self._pending_range is not None
         before = set(events.keys())
@@ -887,6 +896,8 @@ class TokenBudgetSummarizer(SummarizationAgent):
             self._record_summary_failure()
         finally:
             _in_summary_fork.reset(token)
+            if view_token is not None:
+                _current_context_view_var.reset(view_token)
             added = [tag for tag in events.keys() if tag not in before]
             if added:
                 # Archive the nested call's events (still readable by tag); the
