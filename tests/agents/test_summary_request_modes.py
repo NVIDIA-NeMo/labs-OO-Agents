@@ -306,7 +306,7 @@ async def test_codeact_runs_a_call_in_an_already_entered_parent_namespace():
     call = CurrentCall(id="c", method_name="m", decorator="agent", parent_namespace=shared)
     seen = {}
 
-    async def run_generation(runtime, current, holder):
+    async def run_generation(runtime, current):
         seen["namespace"] = current.execution_namespace
         return "ok"
 
