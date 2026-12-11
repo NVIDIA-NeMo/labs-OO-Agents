@@ -6,20 +6,15 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
-- The optional NeMo Relay integration now supports and checks `>=0.11.2,<0.12`,
-  within the global dependency cutoff. Same-task nesting preserves
-  scope-local rules and subscribers; concurrent calls use independent stacks
-  carrying the caller's propagation root and parent trace links. Global rules
-  and exporters apply throughout; ancestor scope-local registrations do not
-  cross task boundaries. Tool telemetry uses bounded
-  `nooa.snapshot` inspection instead of full codec/pickle serialization, leaving
-  original caller results unchanged. The new `export_nemo_relay_atif()` helper
-  formats sanitized ATIF-v1.7 exports with readable observations and unique
-  tool-call ID correlation. Callback exception text stays out of native error
-  metadata; cancellation allows one second for cleanup before returning, with a
-  warning if the callback outlives it. The example offers optional diagnostics and
-  CPU/memory measurements in private files. See the
-  [quickstart](examples/quickstart/15_nemo_relay.py) for usage.
+- Removed the legacy CodeAct OS sandbox backend and `nooa.runtime.sandbox`.
+  Legacy backend/config and ARC per-cell isolation requests now fail explicitly.
+  In-process cell timeouts are cooperative, without hard per-cell deadlines or
+  kernel limits. Whole-agent/container and OpenShell isolation remain available;
+  see [migration details](docs/codeact-sandbox-removal.md).
+- Gym worker (`nooa_bench`): MCP servers Gym grants a rollout are connected with
+  `use_oauth_cache=False` (#740), and the worker closes the ones it connected when the
+  episode ends. `connect_mcp_servers` releases the servers it had connected when a
+  required one fails.
 - Gym episodes (`nooa_bench.gym`): the stored output items and conversation now keep the
   policy's reasoning between tool calls. Each earlier call's `reasoning` items are placed
   right before the tool call that followed them in that response (matched on `call_id`),
@@ -287,6 +282,18 @@ to follow semantic versioning.
   `adopt_host_trust`; nothing is written to the user's settings. A grant whose
   name the workspace already configures is refused, and granted servers never
   fall back to a cached OAuth token on a 401.
+- nooa-atom's `/mcp approve NAME` approves in one step: it shows the
+  server's review and asks the person Approve/Cancel. Yes approves exactly
+  the reviewed configuration (a config changed meanwhile is refused with
+  the usual mismatch message) and connects, like `/mcp approve NAME CODE`,
+  which still works. Over ACP the question is a `session/request_permission`
+  (Approve = `allow_once`, Cancel = `reject_once`) with the review as the
+  tool call's content; a client that fails the request gets today's review
+  with the `/mcp approve NAME CODE` line. A command's question reaches hosts
+  as `CommandResult.confirm` (`CommandConfirm`) and is answered with
+  `Session.answer_command(id, yes)`; controls build it with `ControlConfirm`.
+  The agent never sees it.
+
 - A shell call (`ShellTools.run`, `BashSession.run`/`run_stream`) cancelled
   while its command runs, for example by a cell timeout, no longer breaks the
   shell. Before, every later command returned empty output, and the first one
@@ -430,6 +437,9 @@ to follow semantic versioning.
   `keep_background_on_close` (now also a settable property). One internal
   owner holds the process across restarts, so a cancelled `close()` no longer
   leaks it.
+- The NeMo Relay middleware works with nemo-relay 0.9: the `nemo-relay` extra
+  requires `>=0.9.3,<0.10` (was `>=0.6,<0.7`). Code cells run through Relay
+  again (0.9 failed every one), with the model's `tool_call_id`.
 - The NeMo Relay middleware hands Relay the model's response as an OpenAI chat
   completion, so Relay's events and OpenTelemetry `chat` spans carry the
   model's output, finish reason and token usage. Breaking for Relay
@@ -437,9 +447,7 @@ to follow semantic versioning.
   at `choices[0].message`, cached tokens at
   `usage.prompt_tokens_details.cached_tokens` and reasoning tokens at
   `usage.completion_tokens_details.reasoning_tokens`, and a zero `cost_usd`
-  is left out. Scope-end event redactors must also sanitize
-  `category_profile.annotated_response`; LLM sanitize-response guardrails run
-  before decoding and cover both representations.
+  is left out.
 - **Behaviour change:** the live `<context>` (state, todo status, context usage,
   `set_dynamic` blocks) is now **appended to the history at least every 5 turns**
   (exactly every 5 when nothing is archived) instead of being regenerated on
