@@ -24,7 +24,13 @@ from typing import TYPE_CHECKING, Any
 from nooa.agentdoc._format_observation import record_truncation
 from nooa.agentdoc._info import REQUIRED, CallableInfo, ModuleInfo, TypeInfo
 from nooa.agentdoc._metadata import is_expand_false
-from nooa.agentdoc._structured import _ClassRef, _InstanceRef, is_compiled_callable
+from nooa.agentdoc._structured import (
+    _ClassRef,
+    _InstanceRef,
+    _unavailable,
+    _UnavailableRef,
+    is_compiled_callable,
+)
 from nooa.agentdoc._visibility import _type_hint_scope
 from nooa.agentdoc.protocols import SupportsInstanceValues
 
@@ -47,7 +53,7 @@ def _resolve_field_type_class(field_default: Any, context_obj: type | None) -> t
     if field_default is REQUIRED or field_default is ...:
         return None
 
-    if isinstance(field_default, (_InstanceRef, _ClassRef)):
+    if isinstance(field_default, (_InstanceRef, _ClassRef, _UnavailableRef)):
         class_name = getattr(field_default, "class_name", None) or getattr(
             field_default, "name", None
         )
@@ -439,9 +445,9 @@ def _is_structured_instance(obj: Any, *, respect_custom_repr: bool = True) -> bo
     if isinstance(obj, (str, int, float, bool, bytes, bytearray)):
         return False
 
-    from nooa.agentdoc._structured import _ClassRef, _InstanceRef
+    from nooa.agentdoc._structured import _ClassRef, _InstanceRef, _UnavailableRef
 
-    if isinstance(obj, (_ClassRef, _InstanceRef)):
+    if isinstance(obj, (_ClassRef, _InstanceRef, _UnavailableRef)):
         return False
 
     obj_type = type(obj)
@@ -1024,12 +1030,22 @@ def _extract_instance_values(obj: Any, type_info: TypeInfo) -> dict[str, Any]:
             # This handles annotated class defaults like `x: int = 5`.
             # Descriptors (property, classmethod, etc.) are skipped — they
             # can trigger arbitrary I/O.
+            if isinstance(field.default, _UnavailableRef):
+                # The class walker already found a missing-dependency placeholder;
+                # keep its marker (and reason) instead of the raw placeholder.
+                values[field.name] = field.default
+                continue
             class_val = inspect.getattr_static(obj_type, field.name, _MISSING)
             if (
                 class_val is not _MISSING
                 and inspect.getattr_static(type(class_val), "__get__", None) is None
             ):
-                values[field.name] = class_val
+                try:
+                    _ = class_val.__class__
+                except Exception as exc:  # noqa: BLE001 - a missing-dependency placeholder
+                    values[field.name] = _UnavailableRef(_unavailable(exc))
+                else:
+                    values[field.name] = class_val
 
     # Also include runtime-only attributes that are not declared type fields.
     # Most objects store them in __dict__; Pydantic models with extra="allow"
@@ -1172,7 +1188,7 @@ def _value_text(
     """
     from nooa.snapshot import capture, render_python
 
-    if type(_object) is _ClassRef or type(_object) is _InstanceRef:
+    if type(_object) in (_ClassRef, _InstanceRef, _UnavailableRef):
         return repr(_object)
     snapshot = capture(_object, _value_limits(max_length, max_string, max_depth, max_chars))
     _record_cuts(snapshot)

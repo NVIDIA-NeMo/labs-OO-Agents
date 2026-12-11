@@ -28,7 +28,9 @@ Two layers of bounds:
      (its field values, every turn).
 3. **Char budgets of other model-visible text** (top level):
    ``placeholder_chars`` (one docstring ``{expr}``),
-   ``trace_code_preview_chars`` (code in trace previews); in ``capture``:
+   ``trace_code_preview_chars`` (code in trace previews),
+   ``doc_unavailable_head_chars``/``doc_unavailable_tail_chars`` (the error
+   doc() shows for a member it could not inspect); in ``capture``:
    ``max_shell_output`` (shell command results).
 
 Read the config in force with ``nooa.config.effective(TruncationConfig)``, when
@@ -300,6 +302,23 @@ class TruncationConfig(BaseModel):
             )
         ),
     ] = 10_000
+    doc_unavailable_head_chars: Annotated[
+        int,
+        Field(
+            description=(
+                "Characters kept from the start of the error message doc() shows for a "
+                "member it could not inspect (for example a missing optional dependency)."
+            )
+        ),
+    ] = 300
+    doc_unavailable_tail_chars: Annotated[
+        int,
+        Field(
+            description=(
+                "Characters kept from the end of that error message; the middle is cut with a note."
+            )
+        ),
+    ] = 100
     capture: CaptureConfig = CaptureConfig()
     media_capture: MediaCaptureConfig = MediaCaptureConfig()
     # Generous: rendered every turn, especially PythonOutput.value (the LLM
@@ -326,6 +345,14 @@ class TruncationConfig(BaseModel):
                 errors.append(f"{name} must be > 0 or None, got {v}")
         if self.placeholder_chars is not None and self.placeholder_chars <= 0:
             errors.append(f"placeholder_chars must be > 0 or None, got {self.placeholder_chars}")
+        if self.doc_unavailable_head_chars < 0:
+            errors.append(
+                f"doc_unavailable_head_chars must be >= 0, got {self.doc_unavailable_head_chars}"
+            )
+        if self.doc_unavailable_tail_chars < 0:
+            errors.append(
+                f"doc_unavailable_tail_chars must be >= 0, got {self.doc_unavailable_tail_chars}"
+            )
         if self.trace_code_preview_chars is not None and self.trace_code_preview_chars <= 0:
             errors.append(
                 f"trace_code_preview_chars must be > 0 or None, got {self.trace_code_preview_chars}"

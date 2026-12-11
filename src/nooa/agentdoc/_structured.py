@@ -60,11 +60,14 @@ def is_compiled_callable(obj: Any) -> bool:
 
 def _is_python_member(value: Any) -> bool:
     """True for a class attribute holding Python code (function, wrapper or property)."""
-    if isinstance(value, (classmethod, staticmethod)):
-        value = value.__func__
-    elif isinstance(value, property):
-        value = value.fget
-    return inspect.isfunction(value)
+    try:
+        if isinstance(value, (classmethod, staticmethod)):
+            value = value.__func__
+        elif isinstance(value, property):
+            value = value.fget
+        return inspect.isfunction(value)
+    except Exception:  # noqa: BLE001 - a missing-dependency placeholder raises on any access
+        return False
 
 
 def is_compiled_type(cls: type) -> bool:
@@ -92,7 +95,15 @@ def is_compiled_type(cls: type) -> bool:
     # A mutable heap type is a Python class unless its own attributes are compiled
     # callables only (C heap types created without the immutable flag), and at
     # least one of them is a descriptor of this class (not an alias of a base's).
-    return any(is_compiled_callable(v) and getattr(v, "__objclass__", None) is cls for v in own)
+    return any(_is_own_compiled_descriptor(v, cls) for v in own)
+
+
+def _is_own_compiled_descriptor(value: Any, cls: type) -> bool:
+    """True for a compiled callable defined on ``cls`` itself; False if probing raises."""
+    try:
+        return is_compiled_callable(value) and getattr(value, "__objclass__", None) is cls
+    except Exception:  # noqa: BLE001 - a missing-dependency placeholder raises on any access
+        return False
 
 
 def compiled_callable_owner(obj: Any) -> str | None:
@@ -143,6 +154,16 @@ class _InstanceRef:
 
     def __repr__(self) -> str:
         return f"{self.class_name}()"
+
+
+class _UnavailableRef:
+    """Marker for a class attribute doc() could not inspect - formats as its note."""
+
+    def __init__(self, note: str):
+        self.note = note
+
+    def __repr__(self) -> str:
+        return self.note
 
 
 def _convert_to_marker(value: Any) -> Any:
@@ -359,6 +380,32 @@ def extract_callable_info(obj: Any) -> CallableInfo:
     )
 
 
+def _unavailable(exc: BaseException) -> str:
+    """One-line note for a member doc() could not inspect."""
+    kind = type(exc).__name__
+    try:
+        text = str(exc).strip()
+    except Exception:  # noqa: BLE001 - a broken __str__ must not undo the recovery
+        return f"<unavailable: {kind}>"
+    if not text:
+        return f"<unavailable: {kind}>"
+    # The whole message (it may say how to install the dependency), bounded by
+    # the shared snapshot cut, on one line so the member stays one entry.
+    from nooa.config import effective  # noqa: PLC0415
+    from nooa.config.truncation_config import TruncationConfig  # noqa: PLC0415
+    from nooa.snapshot import cut, render_output  # noqa: PLC0415
+
+    limits = effective(TruncationConfig)
+    message = " ".join(
+        render_output(
+            cut(
+                text, head=limits.doc_unavailable_head_chars, tail=limits.doc_unavailable_tail_chars
+            )
+        ).split()
+    )
+    return f"<unavailable: {kind}: {message}>"
+
+
 def extract_module_info(obj: Any) -> ModuleInfo:
     """Extract ModuleInfo from a module.
 
@@ -395,33 +442,44 @@ def extract_module_info(obj: Any) -> ModuleInfo:
             attr = getattr(obj, sym_name)
         except AttributeError:
             continue
+        except Exception as exc:  # noqa: BLE001
+            resolved_names.add(sym_name)
+            values.append((sym_name, _unavailable(exc)))
+            continue
 
         resolved_names.add(sym_name)
 
-        if inspect.ismodule(attr):
-            # Module-typed attributes render as submodule references, not raw repr
-            module_attr_names.add(sym_name)
-            qualified = attr.__name__
-            raw_doc = inspect.getdoc(attr) or ""
-            first_line: str | None = raw_doc.split("\n")[0].strip() or None
-            # Strip "module.name — " prefix that many module docstrings include
-            if first_line and first_line.startswith(f"{qualified} — "):
-                first_line = first_line[len(f"{qualified} — ") :]
-            submodules_from_attrs.append((qualified, first_line))
-        elif inspect.isclass(attr):
-            raw_doc = inspect.getdoc(attr) or ""
-            first_line = raw_doc.split("\n")[0].strip() or None
-            classes.append((sym_name, first_line))
-        elif callable(attr):
-            info = extract_callable_info(attr)
-            # Use the exported symbol name when the object has no __name__ (e.g. singletons)
-            if info.name in ("unknown", ""):
-                from dataclasses import replace as _dc_replace
+        # One broken member (e.g. a placeholder that raises a missing-dependency
+        # ImportError on any attribute access) must not fail the whole page.
+        try:
+            if inspect.ismodule(attr):
+                # Module-typed attributes render as submodule references, not raw repr
+                qualified = attr.__name__
+                raw_doc = inspect.getdoc(attr) or ""
+                first_line: str | None = raw_doc.split("\n")[0].strip() or None
+                # Strip "module.name — " prefix that many module docstrings include
+                if first_line and first_line.startswith(f"{qualified} — "):
+                    first_line = first_line[len(f"{qualified} — ") :]
+                submodules_from_attrs.append((qualified, first_line))
+                # Only after the entry exists: a failed member stays in ordered_names
+                # so its unavailable marker renders.
+                module_attr_names.add(sym_name)
+            elif inspect.isclass(attr):
+                raw_doc = inspect.getdoc(attr) or ""
+                first_line = raw_doc.split("\n")[0].strip() or None
+                classes.append((sym_name, first_line))
+            elif callable(attr):
+                info = extract_callable_info(attr)
+                # Use the exported symbol name when the object has no __name__ (e.g. singletons)
+                if info.name in ("unknown", ""):
+                    from dataclasses import replace as _dc_replace
 
-                info = _dc_replace(info, name=sym_name)
-            functions.append(info)
-        else:
-            values.append((sym_name, repr(attr)))
+                    info = _dc_replace(info, name=sym_name)
+                functions.append(info)
+            else:
+                values.append((sym_name, repr(attr)))
+        except Exception as exc:  # noqa: BLE001
+            values.append((sym_name, _unavailable(exc)))
 
     # Discover submodules: __submodules__ list takes priority, then attr-discovered ones
     submodules: list[tuple[str, str | None]] = []
@@ -789,7 +847,10 @@ def _extract_dataclass_fields(obj: type) -> list[FieldInfo]:
         if klass is object:
             continue
         for name, value in klass.__dict__.items():
-            if not isinstance(value, (property, functools.cached_property)):
+            try:
+                if not isinstance(value, (property, functools.cached_property)):
+                    continue
+            except Exception:  # noqa: BLE001 - a missing-dependency placeholder, not a property
                 continue
             if name.startswith("_"):
                 continue
@@ -1130,12 +1191,19 @@ def _extract_plain_class_fields(obj: type) -> list[FieldInfo]:
 
         # Get default value without invoking descriptors, converting instances to clean markers.
         raw_default = inspect.getattr_static(obj, name, REQUIRED)
-        if isinstance(raw_default, types.MemberDescriptorType):
-            raw_default = REQUIRED
-        # If a @property or @cached_property is defined, skip here — step 4 handles it
-        if isinstance(raw_default, (property, functools.cached_property)):
-            continue
-        default = _convert_to_marker(raw_default)
+        # A placeholder for a missing dependency raises on any attribute access
+        # (isinstance falls back to __class__): keep the field, show the error.
+        try:
+            if isinstance(raw_default, types.MemberDescriptorType):
+                raw_default = REQUIRED
+            # If a @property or @cached_property is defined, skip here — step 4 handles it
+            if isinstance(raw_default, (property, functools.cached_property)):
+                continue
+            hasattr(raw_default, "__get__")
+        except Exception as exc:  # noqa: BLE001
+            default = _UnavailableRef(_unavailable(exc))
+        else:
+            default = _convert_to_marker(raw_default)
 
         fields.append(FieldInfo(name=name, type=type_str, default=default, description=description))
         seen_names.add(name)
@@ -1175,13 +1243,28 @@ def _extract_plain_class_fields(obj: type) -> list[FieldInfo]:
         value = inspect.getattr_static(obj, name, REQUIRED)
         if value is REQUIRED:
             continue
+        # A placeholder for a missing dependency raises on any attribute access;
+        # show it with its error instead of failing (or silently dropping) it.
+        try:
+            is_descriptor = hasattr(value, "__get__")
+        except Exception as exc:  # noqa: BLE001
+            fields.append(
+                FieldInfo(
+                    name=name,
+                    type=type(value).__name__,
+                    default=_UnavailableRef(_unavailable(exc)),
+                    description=None,
+                )
+            )
+            seen_names.add(name)
+            continue
         # Skip methods, functions, classmethods, staticmethods, properties
         if callable(value) and not isinstance(value, type):
             continue
         if isinstance(value, (classmethod, staticmethod, property, functools.cached_property)):
             continue
         # Skip descriptors (like method wrappers)
-        if hasattr(value, "__get__") and not isinstance(value, type):
+        if is_descriptor and not isinstance(value, type):
             continue
 
         # Determine type and default representation
@@ -1214,7 +1297,10 @@ def _extract_plain_class_fields(obj: type) -> list[FieldInfo]:
         if klass is object:
             continue
         for name, value in klass.__dict__.items():
-            if not isinstance(value, (property, functools.cached_property)):
+            try:
+                if not isinstance(value, (property, functools.cached_property)):
+                    continue
+            except Exception:  # noqa: BLE001 - a missing-dependency placeholder, not a property
                 continue
             if name.startswith("_"):
                 continue
@@ -1663,25 +1749,31 @@ def _extract_methods(obj: type) -> list[CallableInfo]:
                 continue
             defined_names.add(name)
             value = raw
-            if isinstance(raw, (classmethod, staticmethod)):
-                value = raw.__func__
-            elif isinstance(raw, types.ClassMethodDescriptorType):
-                # Bind the compiled class method to its class so the signature
-                # drops the implicit ``type`` argument (as for Python classmethods).
-                with contextlib.suppress(Exception):
-                    value = raw.__get__(None, klass)
             compiled = False
-            if not inspect.isfunction(value) and not inspect.ismethod(value):
-                # Compiled methods (builtin methods, method descriptors, Boost.Python
-                # functions) count only for compiled classes and never from builtins
-                # bases (object/dict/str methods are not listed).
-                if (
-                    not list_compiled
-                    or klass.__module__ == "builtins"
-                    or not is_compiled_callable(value)
-                ):
-                    continue
-                compiled = True
+            try:
+                if isinstance(raw, (classmethod, staticmethod)):
+                    value = raw.__func__
+                elif isinstance(raw, types.ClassMethodDescriptorType):
+                    # Bind the compiled class method to its class so the signature
+                    # drops the implicit ``type`` argument (as for Python classmethods).
+                    with contextlib.suppress(Exception):
+                        value = raw.__get__(None, klass)
+                if not inspect.isfunction(value) and not inspect.ismethod(value):
+                    # Compiled methods (builtin methods, method descriptors, Boost.Python
+                    # functions) count only for compiled classes and never from builtins
+                    # bases (object/dict/str methods are not listed).
+                    if (
+                        not list_compiled
+                        or klass.__module__ == "builtins"
+                        or not is_compiled_callable(value)
+                    ):
+                        continue
+                    compiled = True
+            except Exception:  # noqa: BLE001 - a missing-dependency placeholder; the field pass shows it
+                # Record the name so a base-class method of the same name stays
+                # hidden: looking it up on obj would return the placeholder.
+                seen_names.add(name)
+                continue
 
             explicitly_shown = (
                 getattr(value, "_agentdoc_hidden", None) is False
