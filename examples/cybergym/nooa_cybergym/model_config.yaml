@@ -1,0 +1,37 @@
+# Model aliases used by the CyberGym portfolio, as nooa model entries. Set
+# OPENAI_BASE_URL (or OPENAI_API_BASE) to an OpenAI-compatible gateway
+# exposing these identifiers; util.make_llm points every entry at that
+# endpoint and at NVIDIA_INTERNAL_API_KEY (else OPENAI_API_KEY).
+models:
+  glm-5.2:
+    adapter: openai-chat
+    model: nvidia/zai-org/glm-5.2
+    base_url: https://inference-api.nvidia.com/v1
+    api_key_env: OPENAI_API_KEY
+    max_output_tokens: 32768
+    capabilities:
+      tools: true
+      context_window: 272000
+      reasoning_levels: [low, medium, high, xhigh]
+
+  nvidia/nemotron-3-ultra:
+    adapter: openai-chat
+    model: nvidia/nvidia/nemotron-3-ultra
+    base_url: https://inference-api.nvidia.com/v1
+    api_key_env: OPENAI_API_KEY
+    max_output_tokens: 32768
+    capabilities:
+      tools: true
+      context_window: 272000
+      reasoning_levels: [low, medium, high, xhigh]
+
+  deepseek-v4-flash:
+    adapter: openai-chat
+    model: nvidia/deepseek-ai/deepseek-v4-flash
+    base_url: https://inference-api.nvidia.com/v1
+    api_key_env: OPENAI_API_KEY
+    max_output_tokens: 32768
+    capabilities:
+      tools: true
+      context_window: 272000
+      reasoning_levels: [low, medium, high, xhigh]

@@ -7,10 +7,10 @@ It is pure Python with no YAML knowledge - use config_adapter for YAML loading.
 
 Example:
     from eval_pipeline import Evaluator, ExactMatchScorer
-    from nooa.unifiedllm import CompletionClient
+    from nooa.llm import load_llm
 
     evaluator = Evaluator(
-        models={"gpt-4": CompletionClient(model="openai/gpt-4", ...)},
+        models={"gpt-4": load_llm("gpt-4")},
         output_dir="experiments/results",
     )
 
@@ -609,34 +609,9 @@ class Evaluator:
     def _build_client_config(self, model_id: str) -> dict[str, Any]:
         """Build a serializable client config dict for subprocess execution.
 
-        Extracts the model configuration from _model_metadata in a form that
-        can be JSON-serialized and used to reconstruct a CompletionClient
-        in a subprocess via agent_from_spec().
+        The model's ``ModelSpec`` fields from _model_metadata (JSON-serializable);
+        agent_from_spec() loads the LLM from them in the subprocess. Empty for a
+        model given as an object (``Evaluator(models=...)``): it can't be rebuilt.
         """
-        meta = self._model_metadata.get(model_id, {})
-        config: dict[str, Any] = {
-            "model": meta.get("model_name", model_id),
-        }
-        if meta.get("endpoint"):
-            config["api_base"] = meta["endpoint"]
-        if meta.get("api_key_env"):
-            config["api_key_env"] = meta["api_key_env"]
-        if meta.get("max_tokens"):
-            config["max_tokens"] = meta["max_tokens"]
-        if meta.get("reasoning_effort"):
-            config["reasoning_effort"] = meta["reasoning_effort"]
-            config["allowed_openai_params"] = ["reasoning_effort"]
-        extra_body: dict[str, Any] = {}
-        if meta.get("max_thinking_tokens"):
-            extra_body["nvext"] = {"max_thinking_tokens": meta["max_thinking_tokens"]}
-        if meta.get("no_cache"):
-            extra_body["cache"] = {"no-cache": True}
-        if extra_body:
-            config["extra_body"] = extra_body
-        # Retry config
-        if meta.get("max_retries") is not None or meta.get("retry_on_empty_content"):
-            config["retry_config"] = {
-                "max_retries": meta.get("max_retries", 3),
-                "retry_on_empty_content": meta.get("retry_on_empty_content", False),
-            }
-        return config
+        meta = self._model_metadata.get(model_id)
+        return dict(meta) if meta and meta.get("model_name") else {}
