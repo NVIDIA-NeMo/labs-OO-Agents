@@ -64,7 +64,7 @@ from typing import TYPE_CHECKING, Any, cast
 import yaml
 
 if TYPE_CHECKING:
-    from nooa.decisions import UnifiedDecisionModel
+    from nooa.decisions.client import DecisionClient as UnifiedDecisionModel
     from nooa.unifiedllm import UnifiedLLM
 
 logger = logging.getLogger(__name__)
@@ -449,7 +449,7 @@ def client_from_config(
 
     selected_client_type = client_type or config.get("client_type", "completion")
     if selected_client_type == "decision":
-        from nooa.decisions import DecisionClient
+        from nooa.decisions.client import DecisionClient
 
         if (
             overrides.get("structured_output_mode", config.get("structured_output_mode"))

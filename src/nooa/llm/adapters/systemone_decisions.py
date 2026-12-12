@@ -45,7 +45,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from nooa._immutable_json import freeze
-from nooa.decisions.client import (
+from nooa.decisions.requests import (
     BooleanAnswer,
     BooleanQuestion,
     ChoiceAnswer,
@@ -270,8 +270,7 @@ class SystemOneDecisionsAdapter:
 
 # TODO(remove-unifiedllm): _question_payload and _parse_response copy
 # DecisionClient's, kept in step by tests/llm/test_decision_wire_parity.py. The
-# old client is removed when the runtime switches to nooa.llm decision models;
-# then drop the parity tests.
+# old client goes away with the old stack; then drop the parity tests.
 def _question_payload(question: DecisionQuestion) -> dict[str, Any]:
     """One question in the System One format."""
     payload: dict[str, Any] = {"type": question.type, "instructions": question.instructions}

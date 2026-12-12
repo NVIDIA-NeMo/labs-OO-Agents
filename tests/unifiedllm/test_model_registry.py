@@ -144,7 +144,7 @@ class TestGetLlmClient:
 
     def test_decision_alias_builds_decision_client(self, tmp_path, monkeypatch):
         """client_type selects a decision client without changing registry shape."""
-        from nooa.decisions import DecisionClient
+        from nooa.decisions.client import DecisionClient
 
         monkeypatch.setenv("DECISION_TEST_KEY", "secret")
         path = _write_project_config(

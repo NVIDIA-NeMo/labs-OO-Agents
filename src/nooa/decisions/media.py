@@ -3,7 +3,7 @@
 """Collect and validate image attachments for native decision-model requests.
 
 A decision method may take ``nooa.media.Image`` arguments. This module turns
-those arguments into ``DecisionAttachment`` objects that a decision client can
+those arguments into ``DecisionAttachment`` objects that a decision adapter can
 send next to the JSON state, and checks them before any HTTP request is made.
 
 Terms used here:
@@ -14,9 +14,10 @@ Terms used here:
   rejected, not collected.
 - *Alias*: the placeholder text ``<decision-image-N>`` written into the JSON
   state instead of the image, so the model can tell which input an image is.
-- *Media permission*: the model entry's ``media_inputs`` setting. Images are
-  allowed only when it lists ``"image"``. The permission is checked separately
-  from how the image is encoded on the wire (JSON or multipart).
+- *Media permission*: the ``image/...`` keys of the decision model's
+  ``capabilities.media_input``. ``nooa.llm.DecisionModel`` checks it before each
+  call, separately from how the image is encoded on the wire (JSON or
+  multipart).
 
 Remote image URLs are validated but never fetched here, and limits on image
 count and size are enforced per request.
@@ -130,7 +131,10 @@ class DecisionAttachment:
 
 
 def decision_media_inputs(value: object) -> tuple[MediaInput, ...]:
-    """Validate a ``media_inputs`` setting for a decision client.
+    """Validate a ``media_inputs`` setting for the old decision client.
+
+    TODO(remove-unifiedllm): only ``nooa.decisions.client`` and the old
+    stack's Connect use it; it goes away with them.
 
     Decision clients support images only, so any other media kind (audio,
     video, pdf) raises ``ValueError`` instead of being silently accepted.
@@ -144,16 +148,15 @@ def decision_media_inputs(value: object) -> tuple[MediaInput, ...]:
     return permissions
 
 
-def validate_attachments(
-    attachments: tuple[DecisionAttachment, ...], media_inputs: object
-) -> tuple[bytes | None, ...]:
-    """Check attachments against the media permission and the request limits.
+def validate_attachments(attachments: tuple[DecisionAttachment, ...]) -> tuple[bytes | None, ...]:
+    """Check attachments against the request limits.
 
     This runs before any HTTP request, also for requests built by hand
     rather than through ``collect_decision_attachments``. It checks that
-    images are permitted, that there are at most 16, that aliases and input
-    names are unique, that the detail hint is valid, and that the total size
-    stays within 50 MiB.
+    there are at most 16 images, that aliases and input names are unique,
+    that the detail hint is valid, and that the total size stays within
+    50 MiB. Whether the model takes images at all is its capabilities'
+    question, checked by ``nooa.llm.DecisionModel``.
 
     Returns:
         The decoded bytes of each attachment, in order (``None`` for HTTP(S)
@@ -162,11 +165,6 @@ def validate_attachments(
     Raises:
         ValueError: If any check fails.
     """
-    permissions = decision_media_inputs(media_inputs)
-    if attachments and "image" not in permissions:
-        raise ValueError(
-            "Decision image attachments require explicit media_inputs: [image] for this route"
-        )
     if len(attachments) > MAX_DECISION_IMAGES:
         raise ValueError("Decision requests support at most 16 images")
     aliases: set[str] = set()
@@ -239,7 +237,7 @@ def reject_nested_media(value: Any, seen: set[int] | None = None) -> None:
 
 
 def collect_decision_attachments(
-    parameters: Mapping[str, object], media_inputs: object
+    parameters: Mapping[str, object],
 ) -> tuple[dict[str, str], tuple[DecisionAttachment, ...]]:
     """Turn the Image arguments of a decision call into attachments.
 
@@ -293,5 +291,5 @@ def collect_decision_attachments(
             )
         references[name] = attachments[index].alias
     result = tuple(attachments)
-    validate_attachments(result, media_inputs)
+    validate_attachments(result)
     return references, result

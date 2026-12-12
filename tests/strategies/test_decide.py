@@ -20,14 +20,14 @@ from nooa import (
 )
 from nooa.context_blocks import ScopedContext
 from nooa.context_view import Block, is_model_visible
-from nooa.decisions.client import (
+from nooa.decisions.context_view import DecisionContextView
+from nooa.decisions.provenance import question_digest
+from nooa.decisions.requests import (
     BooleanAnswer,
     BooleanQuestion,
     DecisionRequest,
     DecisionResponse,
 )
-from nooa.decisions.context_view import DecisionContextView
-from nooa.decisions.provenance import question_digest
 from nooa.events import DebugTrace, DecisionRecord, Error, EventBase, Message
 from nooa.llm import Text
 from nooa.llm.testing import fake_llm
@@ -370,7 +370,7 @@ async def test_standalone_decision_alias_is_resolved_once(monkeypatch) -> None:
         resolutions.append(alias)
         return client
 
-    monkeypatch.setattr("nooa.unifiedllm.get_decision_model", resolve)
+    monkeypatch.setattr("nooa.llm.loader.load_decision_model", resolve)
 
     @strategy(DecideStrategy(), decision_model="decisions")
     async def urgent(message: str) -> bool:
@@ -433,7 +433,7 @@ async def test_agent_resolves_configured_decision_model_alias(monkeypatch) -> No
         resolutions.append(alias)
         return client
 
-    monkeypatch.setattr("nooa.unifiedllm.get_decision_model", resolve)
+    monkeypatch.setattr("nooa.llm.loader.load_decision_model", resolve)
 
     class TriageAgent(Agent, llm=fake_llm(), decision_model="decisions"):
         @strategy(DecideStrategy())
@@ -455,7 +455,7 @@ async def test_method_decision_alias_is_cached_per_agent(monkeypatch) -> None:
         resolutions.append(alias)
         return client
 
-    monkeypatch.setattr("nooa.unifiedllm.get_decision_model", resolve)
+    monkeypatch.setattr("nooa.llm.loader.load_decision_model", resolve)
 
     class TriageAgent(Agent, llm=fake_llm()):
         @strategy(DecideStrategy(), decision_model="decisions")
@@ -737,7 +737,7 @@ async def test_agent_decision_alias_is_shared_per_class(monkeypatch) -> None:
         resolutions.append(alias)
         return FakeDecisionClient()
 
-    monkeypatch.setattr("nooa.unifiedllm.get_decision_model", resolve)
+    monkeypatch.setattr("nooa.llm.loader.load_decision_model", resolve)
 
     class TriageAgent(Agent, decision_model="decisions"):
         pass
@@ -879,7 +879,7 @@ async def test_call_site_decision_model_supports_alias_and_resolver(monkeypatch)
         resolutions.append(alias)
         return aliased
 
-    monkeypatch.setattr("nooa.unifiedllm.get_decision_model", resolve)
+    monkeypatch.setattr("nooa.llm.loader.load_decision_model", resolve)
 
     class TriageAgent(Agent, decision_model=FakeDecisionClient()):
         backup = resolved
@@ -955,7 +955,7 @@ async def test_standalone_call_site_decision_model(monkeypatch) -> None:
         resolutions.append(alias)
         return aliased
 
-    monkeypatch.setattr("nooa.unifiedllm.get_decision_model", resolve)
+    monkeypatch.setattr("nooa.llm.loader.load_decision_model", resolve)
 
     @strategy(DecideStrategy(), decision_model=decorated)
     async def urgent(message: str) -> bool:

@@ -66,7 +66,6 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
         ChoiceDecision,
         Criteria,
         Decision,
-        DecisionClient,
         DecisionModel,
         DecisionModelRequiredError,
         DecisionRequest,
@@ -74,7 +73,7 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
         Instructions,
         ScoreDecision,
         Threshold,
-        UnifiedDecisionModel,
+        decisions_from_llm,
     )
     from nooa.decisions.context_view import DecisionContextView
     from nooa.decorators import strategy
@@ -150,7 +149,6 @@ _LAZY = {
     "ChoiceDecision": "nooa.decisions",
     "Criteria": "nooa.decisions",
     "Decision": "nooa.decisions",
-    "DecisionClient": "nooa.decisions",
     "DecisionModel": "nooa.decisions",
     "DecisionModelRequiredError": "nooa.decisions",
     "DecisionRequest": "nooa.decisions",
@@ -158,7 +156,7 @@ _LAZY = {
     "Instructions": "nooa.decisions",
     "ScoreDecision": "nooa.decisions",
     "Threshold": "nooa.decisions",
-    "UnifiedDecisionModel": "nooa.decisions",
+    "decisions_from_llm": "nooa.decisions",
     "DecisionContextView": "nooa.decisions.context_view",
     "strategy": "nooa.decorators",
     "CodeActView": "nooa.default_context_view",
@@ -324,7 +322,6 @@ __all__ = [
     "ChoiceDecision",
     "Criteria",
     "Decision",
-    "DecisionClient",
     "DecisionModel",
     "DecisionModelRequiredError",
     "DecisionRequest",
@@ -332,7 +329,7 @@ __all__ = [
     "Instructions",
     "ScoreDecision",
     "Threshold",
-    "UnifiedDecisionModel",
+    "decisions_from_llm",
     # Logging
     "enable_logging",
     # Visibility

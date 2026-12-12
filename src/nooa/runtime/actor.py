@@ -33,11 +33,7 @@ from nooa.snapshot import SharedTextStream, render_output
 if TYPE_CHECKING:
     from nooa.config.truncation_config import CaptureConfig, TruncationConfig
     from nooa.context_blocks.models import ContextWindowStats
-    from nooa.decisions import (
-        DecisionRequest,
-        DecisionResponse,
-        UnifiedDecisionModel,
-    )
+    from nooa.decisions import DecisionModel, DecisionRequest, DecisionResponse
     from nooa.llm import Tool
     from nooa.runtime.context_limits import ContextLimits
     from nooa.runtime.restrictions import RestrictionsConfig
@@ -736,7 +732,7 @@ class ActorRuntime:
         """
         if self._current_method is None:
             raise RuntimeError("decide() called with no current method context")
-        client = cast("UnifiedDecisionModel | None", _current_decision_model_var.get())
+        client = cast("DecisionModel | None", _current_decision_model_var.get())
         if client is None:
             raise RuntimeError("decide() called with no decision model in context")
 
@@ -745,7 +741,7 @@ class ActorRuntime:
 
         generation_id = self._generation_id_stack[-1] if self._generation_id_stack else ""
         requested_model = getattr(client, "model", "") or ""
-        # DecisionModel subclasses declare their source; other clients are native.
+        # Models from decisions_from_llm declare decision_source="llm"; others are native.
         decision_source: Literal["native", "llm"] = (
             "llm" if getattr(client, "decision_source", "native") == "llm" else "native"
         )
@@ -833,12 +829,12 @@ class ActorRuntime:
             )
 
     @property
-    def decision_model(self) -> "UnifiedDecisionModel":
+    def decision_model(self) -> "DecisionModel":
         """Return the decision model resolved for the current call."""
         client = _current_decision_model_var.get()
         if client is None:
             raise RuntimeError("decision_model accessed with no decision model in context")
-        return cast("UnifiedDecisionModel", client)
+        return cast("DecisionModel", client)
 
     def _set_decision_trace_attributes(
         self,

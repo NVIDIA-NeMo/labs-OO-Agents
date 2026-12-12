@@ -10,7 +10,7 @@ from typing import Any, cast
 import pytest
 
 from nooa import Agent, DecideStrategy, strategy
-from nooa.decisions.client import BooleanAnswer, DecisionRequest, DecisionResponse
+from nooa.decisions.requests import BooleanAnswer, DecisionRequest, DecisionResponse
 from nooa.llm.testing import FakeLLM, fake_llm
 from nooa.llm_types import LLMResponse
 from nooa.runtime.hooks import set_hooks

@@ -16,13 +16,12 @@ from nooa import (
     ChoiceDecision,
     Criteria,
     DecideStrategy,
-    DecisionClient,
     Instructions,
     ScoreDecision,
     Threshold,
     strategy,
 )
-from nooa.decisions import DecisionRefusedError, InvalidDecisionResponseError
+from nooa.decisions.client import DecisionClient, DecisionRefusedError, InvalidDecisionResponseError
 from nooa.events import DecisionRecord
 
 ENDPOINT = "https://api.openai.com/v1/decisions"

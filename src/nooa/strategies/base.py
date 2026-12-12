@@ -15,7 +15,7 @@ from nooa.metaclass import AgentMeta
 if TYPE_CHECKING:
     from nooa.config.truncation_config import TruncationConfig
     from nooa.context_view import ContextView
-    from nooa.decisions import DecisionRequest, DecisionResponse, UnifiedDecisionModel
+    from nooa.decisions import DecisionModel, DecisionRequest, DecisionResponse
     from nooa.llm.requirements import Need, Requirements
     from nooa.runtime.execution_namespace import ExecutionNamespace
     from nooa.runtime.restrictions import RestrictionsConfig
@@ -205,7 +205,7 @@ class DecisionRuntimeServices(RuntimeServices, Protocol):
     """Additional runtime operation required only by decision strategies."""
 
     @property
-    def decision_model(self) -> "UnifiedDecisionModel":
+    def decision_model(self) -> "DecisionModel":
         """Return the decision model resolved for the current call."""
         ...
 

@@ -36,8 +36,8 @@ ALLOWED = {
     # TODO(remove-unifiedllm): the bridge that runs an old client behind the LLM call path,
     # and the old-stack names the runtime looks up only once they are loaded.
     "src/nooa/runtime/_legacy_llm.py": "bridge for old clients",
-    # TODO(remove-unifiedllm): the Decisions client moves to nooa.llm.
-    "src/nooa/decisions/": "Decisions client",
+    # TODO(remove-unifiedllm): the old HTTP decision client, used only by the old stack.
+    "src/nooa/decisions/client.py": "old decision client",
     # TODO(remove-unifiedllm): the deprecated ACP package.
     "packages/nooa-acp/src/": "deprecated nooa-acp package",
     # TODO(remove-unifiedllm): the trace viewer's playground re-run calls LiteLLM with the

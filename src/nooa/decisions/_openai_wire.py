@@ -15,13 +15,13 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 from nooa._immutable_json import freeze
-from nooa.decisions.client import (
+from nooa.decisions.client import DecisionRefusedError
+from nooa.decisions.requests import (
     BooleanAnswer,
     BooleanQuestion,
     ChoiceAnswer,
     ChoiceQuestion,
     DecisionAnswer,
-    DecisionRefusedError,
     DecisionRequest,
     DecisionResponse,
     ScoreAnswer,
