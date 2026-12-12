@@ -415,9 +415,7 @@ def test_litellm_copy_of_readable_reasoning_is_not_an_unknown_field(caplog):
     with caplog.at_level("WARNING", logger="nooa.unifiedllm.replay_state"):
         parts = capture_chat_parts(source, "chat:openai:nvidia/nemotron")
     assert "Ignoring unrecognized provider field" not in caplog.text
-    assert [part.text for part in parts if type(part).__name__ == "AssistantReasoning"] == [
-        "I think so."
-    ]
+    assert [part.text for part in parts if part.kind == "reasoning"] == ["I think so."]
 
 
 def test_provider_reasoning_field_that_differs_is_still_reported(caplog):

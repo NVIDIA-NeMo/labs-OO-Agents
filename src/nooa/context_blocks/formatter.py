@@ -12,13 +12,17 @@ Two orthogonal formatters:
 
 2. :class:`ProviderFormatter` — a thin syntactic adapter that reshapes the
    neutral message list into the OpenAI-compatible ``list[dict]`` that
-   UnifiedLLM accepts. Provider-specific wire translation happens downstream
-   (LiteLLM, or the client's own projection), never here.
+   UnifiedLLM accepts (:class:`OpenAIProviderFormatter`, also the shape of
+   traces and relays), or into the turns of a ``nooa.llm`` request
+   (:class:`TurnsProviderFormatter`). Provider-specific wire translation
+   happens downstream (LiteLLM, the client's own projection, or a
+   ``nooa.llm`` adapter), never here.
 
 This split keeps the "format" axis (XML / Markdown / Plain) orthogonal to the
 message-shape axis. Neither knows about the other.
 """
 
+import json
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from enum import StrEnum
@@ -42,7 +46,17 @@ from nooa.context_blocks.models import (
     Role,
     ToolCallInfo,
 )
-from nooa.llm_types import assistant_message
+
+
+def assistant_message(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """``nooa.llm_types.assistant_message``, imported late to avoid an import cycle.
+
+    ``nooa.llm_types`` imports ``nooa.llm``, whose media types import the
+    runtime, which imports this package.
+    """
+    from nooa.llm_types import assistant_message as build
+
+    return build(*args, **kwargs)
 
 
 def _is_llm_response(event: EventBase | None) -> TypeGuard["LLMResponse"]:
@@ -595,3 +609,123 @@ class OpenAIProviderFormatter(ProviderFormatter):
                     )
                 )
         return out
+
+
+class _CallIds:
+    """Ids for tool calls stored without one, and for the results that answer them.
+
+    ``nooa.llm`` needs an id on every call and result. A call stored without
+    one gets a stand-in (from its event, or ``nooa_call_<n>`` counted along
+    the request); results with an empty id take the stand-ins in call order.
+    """
+
+    def __init__(self) -> None:
+        self._count = 0
+        self._pending: list[str] = []
+
+    def call(self, call_id: str, stand_in: str | None = None) -> str:
+        if call_id:
+            return call_id
+        if stand_in is None:
+            self._count += 1
+            stand_in = f"nooa_call_{self._count}"
+        self._pending.append(stand_in)
+        return stand_in
+
+    def result(self, call_id: str) -> str:
+        if call_id:
+            return call_id
+        if self._pending:
+            return self._pending.pop(0)
+        self._count += 1
+        return f"nooa_call_{self._count}"
+
+
+class TurnsProviderFormatter(ProviderFormatter):
+    """Emit the turns of a ``nooa.llm.LLMRequest`` (``tuple[Turn, ...]``).
+
+    The same rendered messages as :class:`OpenAIProviderFormatter`, as
+    ``nooa.llm`` turns:
+
+    - system messages become ``Instructions``, at their place;
+    - user and other input messages become ``Input``; stored media (LiteLLM
+      content blocks) become ``nooa.media`` objects here, the stored events
+      keep their blocks;
+    - a stored assistant turn (``LLMResponse``) rendered unchanged becomes its
+      ``output`` (parts and ``replay_scope`` as stored); an edited one, and
+      any assistant message without a stored turn, becomes an ``Output``
+      without ``replay_scope``, so no provider data goes with it;
+    - tool results become ``ToolResult`` parts; consecutive results share one
+      ``Input``;
+    - the cache boundary becomes ``nooa.llm.CacheBoundary``.
+
+    Tool calls stored without an id get a stand-in id, and their results the
+    same one.
+    """
+
+    def format(self, messages: list[RenderedMessage]) -> tuple[Any, ...]:
+        from nooa.llm.types import CacheBoundary as Boundary
+        from nooa.llm.types import Input, Instructions, ToolResult
+        from nooa.llm_types import CacheBoundary, LLMResponse
+        from nooa.runtime.media_capture import content_block_to_media
+
+        turns: list[Any] = []
+        ids = _CallIds()
+        for msg in messages:
+            replay = msg.replay_message
+            if isinstance(replay, CacheBoundary):
+                turns.append(Boundary())
+            elif isinstance(replay, LLMResponse):
+                kept = replay.render_message(msg.content, msg.tool_calls, reasoning=msg.reasoning)
+                if kept is replay:
+                    for index, part in enumerate(replay.parts):
+                        if part.kind == "tool_call" and not part.id:
+                            ids.call("", replay.fallback_call_id(index))
+                    turns.append(replay.output)
+                else:
+                    turns.append(_synthetic_output(msg, ids))
+            elif msg.role in (Role.RUNTIME_EVENT, Role.METADATA):
+                raise UnsupportedContextLayout(
+                    f"nooa.llm turns cannot represent context role {msg.role.value!r}"
+                )
+            elif msg.tool_calls or msg.role is Role.ASSISTANT:
+                turns.append(_synthetic_output(msg, ids))
+            elif msg.tool_call_id is not None:
+                result = ToolResult(
+                    tool_call_id=ids.result(msg.tool_call_id), content=msg.content or ""
+                )
+                last = turns[-1] if turns else None
+                if isinstance(last, Input) and all(
+                    isinstance(part, ToolResult) for part in last.parts
+                ):
+                    turns[-1] = Input(parts=(*last.parts, result))
+                else:
+                    turns.append(Input(parts=(result,)))
+            elif msg.role is Role.SYSTEM:
+                turns.append(Instructions(text=msg.content or ""))
+            else:
+                media = tuple(content_block_to_media(block) for block in msg.images or ())
+                text: tuple[str, ...] = (msg.content or "",) if msg.content or not media else ()
+                turns.append(Input(parts=(*text, *media)))
+        return tuple(turns)
+
+
+def _synthetic_output(msg: RenderedMessage, ids: _CallIds) -> Any:
+    """An ``Output`` from a message's public fields, without provider data."""
+    from nooa.llm.types import Output, Reasoning, Text, ToolCall
+
+    parts: list[Any] = []
+    if msg.reasoning:
+        parts.append(Reasoning(text=msg.reasoning))
+    if msg.content or not msg.tool_calls:
+        parts.append(Text(text=msg.content or ""))
+    for call in msg.tool_calls:
+        arguments = call.arguments
+        parts.append(
+            ToolCall(
+                id=ids.call(call.id),
+                name=call.name or "unknown_tool",
+                arguments=arguments if isinstance(arguments, str) else json.dumps(arguments),
+            )
+        )
+    return Output(parts=tuple(parts), replay_scope=None)
