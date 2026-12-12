@@ -235,6 +235,29 @@ def test_an_unknown_alias_is_not_a_configuration_read_error(workspace):
     assert not isinstance(caught.value, ModelConfigurationError)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can open any folder")
+def test_an_override_file_that_cannot_be_checked_is_an_error_not_skipped(
+    workspace, tmp_path, _user_dir, monkeypatch
+):
+    from nooa_atom.workspace.models import ModelConfigurationError
+
+    write_models(_user_dir / "model_config.yaml", pick="from-user")
+    locked = tmp_path / "locked"
+    override = write_models(locked / "models.yaml", pick="from-override")
+    missing = tmp_path / "missing.yaml"
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", f"{missing},{override}")
+    assert workspace_models(workspace)["pick"]["model"] == "from-override"
+    locked.chmod(0)
+    try:
+        # Not the user's entry in its place: the override can't be checked.
+        with pytest.raises(ModelConfigurationError, match="models.yaml"):
+            workspace_models(workspace)
+    finally:
+        locked.chmod(0o700)
+    # A file that does not exist is still skipped.
+    assert workspace_models(workspace)["pick"]["model"] == "from-override"
+
+
 _SECRET_CASES = [
     # A flow mapping that is never closed.
     "models:\n  a: {api_key: sk-SECRET-123, adapter: fake\n",

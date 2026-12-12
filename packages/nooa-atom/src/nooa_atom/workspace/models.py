@@ -59,24 +59,42 @@ def model_config_files(workspace: Path) -> list[Path]:
     is left out unless the workspace is trusted, and the launch project's
     file unless the launch directory is (``nooa.workspace_trust``).
     """
+    from nooa.layered_config import layered_paths
     from nooa.llm import loader
     from nooa.workspace_trust import is_trusted, launch_project_trusted
 
-    chain = loader.model_config_files(trust_project_config=launch_project_trusted())
     own = workspace_config_file(workspace)
-    if not own.is_file() or not is_trusted(workspace):
-        return chain
-    own = own.resolve()
-    env = {
-        Path(entry.strip()).expanduser().resolve()
-        for entry in os.environ.get(loader.MODEL_CONFIG_ENV, "").split(",")
-        if entry.strip()
-    }
-    if own in env:
-        return chain
-    rest = [path for path in chain if path != own]
-    at = next((index for index, path in enumerate(rest) if path in env), len(rest))
-    return [*rest[:at], own, *rest[at:]]
+    _check_env_files(loader.MODEL_CONFIG_ENV)
+    return layered_paths(
+        loader.MODEL_CONFIG_FILE,
+        loader.MODEL_CONFIG_ENV,
+        include_project=launch_project_trusted(),
+        above_project=[own] if is_trusted(workspace) else [],
+    )
+
+
+def _check_env_files(env_var: str) -> None:
+    """Raise ``ModelConfigurationError`` for a file in ``env_var`` that can't be checked.
+
+    ``layered_paths`` leaves out a file it can't check (a folder on its
+    path that can't be opened, say) as if it did not exist; an explicit
+    override must not be replaced silently by a lower-priority file. A
+    file that does not exist is still skipped.
+    """
+    for entry in os.environ.get(env_var, "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        path = Path(entry).expanduser()
+        try:
+            path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            raise ModelConfigurationError(
+                f"The model configuration can't be read; repair the file and try again. "
+                f"Can't check model config {path} ({env_var}): {exc.strerror or exc}"
+            ) from exc
 
 
 def _client_safe(message: str, exc: ConfigError, files: list[Path]) -> str:
