@@ -34,7 +34,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from nooa._immutable_json import freeze
-from nooa.decisions.client import (
+from nooa.decisions.requests import (
     BooleanAnswer,
     BooleanQuestion,
     ChoiceAnswer,
@@ -169,8 +169,8 @@ class OpenAIDecisionsAdapter:
 
 # TODO(remove-unifiedllm): _payload, _parse_response, _text, _described and
 # _number copy nooa.decisions._openai_wire, kept in step by
-# tests/llm/test_decision_wire_parity.py. The old module is removed when the
-# runtime switches to nooa.llm decision models; then drop the parity tests.
+# tests/llm/test_decision_wire_parity.py. The old module goes away with the
+# old stack; then drop the parity tests.
 def _payload(model: str, request: DecisionRequest) -> dict[str, Any]:
     """The ``POST /v1/decisions`` body for ``request``.
 

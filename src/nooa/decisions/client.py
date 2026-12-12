@@ -1,192 +1,41 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Decision-model interface, request/answer types and the HTTP decision client.
+"""The old HTTP decision client, used only by ``nooa.unifiedllm``.
 
-A *decision model* answers typed questions about a state (boolean, choice or
-score) and returns probabilities for the possible answers, instead of
-generating free text. ``DecideStrategy`` builds a ``DecisionRequest``, passes
-it to a ``UnifiedDecisionModel`` and turns the ``DecisionResponse`` back into
-the method's declared return type.
+TODO(remove-unifiedllm): this module goes away with the old stack. NOOA code
+loads decision models with ``nooa.llm.load_decision_model``; the request and
+answer types are in ``nooa.decisions.requests``.
 
 ``DecisionClient`` talks to decision endpoints over HTTP in one of two API
 styles: ``"systemone"`` (System One endpoints such as TypeSafe's Jev) and
-``"openai"`` (OpenAI's ``/v1/decisions``). In the System One format a boolean
-question has the type ``"noul"``.
+``"openai"`` (OpenAI's ``/v1/decisions``).
 """
 
 from __future__ import annotations
 
 import json
-from abc import abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import httpx
-from pydantic import JsonValue
 
 from nooa._immutable_json import freeze
 from nooa.decisions.media import DecisionAttachment, decision_media_inputs, validate_attachments
-from nooa.decisions.types import Criterion
+from nooa.decisions.requests import (
+    BooleanAnswer,
+    BooleanQuestion,
+    ChoiceAnswer,
+    ChoiceQuestion,
+    DecisionAnswer,
+    DecisionQuestion,
+    DecisionRequest,
+    DecisionResponse,
+    ScoreAnswer,
+)
 
 if TYPE_CHECKING:
     # Importing nooa.unifiedllm loads LiteLLM; keep `import nooa` lightweight.
     from nooa.unifiedllm.retry_config import RetryConfig
-    from nooa.unifiedllm.unifiedllm import UnifiedLLM
-
-type DecisionState = str | dict[str, JsonValue] | list[JsonValue]
-
-
-@dataclass(frozen=True, slots=True)
-class BooleanQuestion:
-    """A yes/no question, with optional criteria for the ``"true"``/``"false"`` keys."""
-
-    instructions: Criterion
-    criteria: dict[str, Criterion] | None = None
-    type: Literal["noul"] = "noul"
-
-
-@dataclass(frozen=True, slots=True)
-class ChoiceQuestion:
-    """A question whose answer is one option; ``criteria`` maps option IDs to descriptions."""
-
-    instructions: Criterion
-    criteria: dict[str, Criterion]
-    type: Literal["choice"] = "choice"
-
-
-@dataclass(frozen=True, slots=True)
-class ScoreQuestion:
-    """A question answered with a level; ``criteria`` describes levels 0, 1, ... in order."""
-
-    instructions: Criterion
-    criteria: list[Criterion]
-    type: Literal["score"] = "score"
-
-
-type DecisionQuestion = BooleanQuestion | ChoiceQuestion | ScoreQuestion
-
-
-@dataclass(frozen=True, slots=True)
-class DecisionRequest:
-    """Provider-independent request passed to a decision model.
-
-    ``state`` is the JSON state the questions are about, ``questions`` maps
-    each answer name to its question, and ``attachments`` holds the images
-    referenced from ``state["inputs"]`` by alias.
-    """
-
-    state: DecisionState
-    questions: dict[str, DecisionQuestion]
-    attachments: tuple[DecisionAttachment, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class BooleanAnswer:
-    """Answer to a ``BooleanQuestion``: the probability that the answer is true."""
-
-    probability_true: float
-
-
-@dataclass(frozen=True, slots=True)
-class ChoiceAnswer:
-    """Answer to a ``ChoiceQuestion``: the selected option ID and per-option probabilities."""
-
-    selected: str
-    probabilities: dict[str, float]
-    confidence: float
-
-
-@dataclass(frozen=True, slots=True)
-class ScoreAnswer:
-    """Answer to a ``ScoreQuestion``: expected score, per-level probabilities and level legend."""
-
-    score: float
-    probabilities: dict[int, float]
-    legend: dict[int, Criterion]
-    confidence: float
-
-
-type DecisionAnswer = BooleanAnswer | ChoiceAnswer | ScoreAnswer
-
-
-@dataclass(frozen=True, slots=True)
-class DecisionResponse:
-    """Provider-independent answers to a ``DecisionRequest``, keyed by question name."""
-
-    answers: dict[str, DecisionAnswer]
-    model: str
-    id: str | None = None
-    usage: dict[str, Any] = field(default_factory=dict)
-    # The complete, read-only response body, when the client has one.
-    raw: Mapping[str, Any] | None = None
-
-
-@runtime_checkable
-class UnifiedDecisionModel(Protocol):
-    """Provider-neutral model interface required by ``DecideStrategy``.
-
-    Decision models expose calibrated answers rather than chat completions.
-    Keeping that capability explicit avoids pretending their distributions are
-    ordinary generated text.
-    """
-
-    # TODO: Share identity, configuration, and lifecycle through a future
-    # UnifiedModel abstraction while retaining explicit chat, decision, and
-    # vision capabilities on their specialized interfaces.
-
-    model: str
-
-    async def adecide(self, request: DecisionRequest) -> DecisionResponse:
-        """Evaluate a normalized decision request."""
-        ...
-
-
-class DecisionModel(UnifiedDecisionModel):
-    """Base class for NOOA decision models.
-
-    Subclasses declare what their answers can support. A model with
-    ``provides_probabilities = False`` returns a selected value without
-    probability evidence, so ``DecideStrategy`` rejects detailed results and
-    thresholds for it before making a request. Clients that implement only
-    ``UnifiedDecisionModel`` are treated as providing probabilities.
-    """
-
-    #: Whether answers carry real probability evidence.
-    provides_probabilities: ClassVar[bool] = True
-    #: Recorded as ``DecisionRecord.decision_source`` for this model's calls.
-    decision_source: ClassVar[Literal["native", "llm"]] = "native"
-
-    @abstractmethod
-    async def adecide(self, request: DecisionRequest) -> DecisionResponse:
-        """Evaluate a normalized decision request."""
-
-    async def aclose(self) -> None:
-        """Release resources owned by this model."""
-
-    @classmethod
-    def from_llm(cls, llm: UnifiedLLM | str) -> DecisionModel:
-        """Answer decision questions with a chat model.
-
-        The chat model selects one option, boolean, or score level per
-        question; it provides no probabilities. Methods returning detailed
-        decision objects or using ``Threshold`` therefore raise
-        ``DecisionModelRequiredError`` with this model.
-
-        Args:
-            llm: A chat client, or a configured model alias.
-
-        Returns:
-            A decision model whose calls are recorded with
-            ``decision_source="llm"``.
-        """
-        from nooa.decisions.llm_adapter import LLMDecisionModel
-
-        if isinstance(llm, str):
-            from nooa.unifiedllm.registry import get_llm_client
-
-            llm = get_llm_client(llm)
-        return LLMDecisionModel(llm)
 
 
 class DecisionClientError(RuntimeError):
@@ -225,7 +74,7 @@ type DecisionApiStyle = Literal["systemone", "openai"]
 type DecisionImageTransport = Literal["json", "typesafe_multipart"]
 
 
-class DecisionClient(DecisionModel):
+class DecisionClient:
     """Async client for HTTP decision-model endpoints.
 
     ``api_style`` selects the wire format: ``"systemone"`` for System One
@@ -236,6 +85,11 @@ class DecisionClient(DecisionModel):
     from :meth:`aclose`. A client supplied through ``client=`` remains owned by
     the caller.
     """
+
+    #: Whether answers carry real probability evidence.
+    provides_probabilities: ClassVar[bool] = True
+    #: Recorded as ``DecisionRecord.decision_source`` for this model's calls.
+    decision_source: ClassVar[Literal["native", "llm"]] = "native"
 
     def __init__(
         self,
@@ -329,7 +183,11 @@ class DecisionClient(DecisionModel):
             DecisionRefusedError: If an OpenAI-style endpoint refuses a question.
             InvalidDecisionResponseError: If the response body is malformed.
         """
-        decoded = validate_attachments(request.attachments, self.media_inputs)
+        if request.attachments and "image" not in self.media_inputs:
+            raise ValueError(
+                "Decision image attachments require explicit media_inputs: [image] for this route"
+            )
+        decoded = validate_attachments(request.attachments)
         # Check the state here too: requests built by hand or changed by
         # middleware have not gone through render_decision_state.
         from nooa.decisions.schema import _json_value
@@ -533,11 +391,9 @@ __all__ = [
     "DecisionAuthenticationError",
     "DecisionClient",
     "DecisionClientError",
-    "DecisionModel",
     "DecisionRefusedError",
     "DecisionRequest",
     "DecisionResponse",
     "DecisionTransportError",
     "InvalidDecisionResponseError",
-    "UnifiedDecisionModel",
 ]

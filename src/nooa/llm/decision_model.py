@@ -28,7 +28,7 @@ from nooa.llm.limiter import Limiter
 from nooa.llm.llm import RetrySettings
 
 if TYPE_CHECKING:
-    from nooa.decisions.client import DecisionRequest, DecisionResponse
+    from nooa.decisions.requests import DecisionRequest, DecisionResponse
 
 __all__ = ["DecisionModel"]
 
@@ -131,7 +131,7 @@ class DecisionModel:
 
     def _check(self, request: DecisionRequest) -> None:
         """Check ``request`` against the capabilities; see ``adecide``."""
-        from nooa.decisions.client import DecisionRequest
+        from nooa.decisions.requests import DecisionRequest
 
         if not isinstance(request, DecisionRequest):
             raise BadRequest(f"expected a DecisionRequest, got {type(request).__name__}")
@@ -276,14 +276,14 @@ def check_decision_images(request: DecisionRequest, capabilities: Capabilities) 
             "bytes in total",
         )
     try:
-        media.validate_attachments(attachments, ("image",))
+        media.validate_attachments(attachments)
     except ValueError as exc:  # the structure passed check_decision_attachments
         raise MediaRejected(f"invalid decision image: {exc}") from exc
 
 
 def _checked(response: object) -> DecisionResponse:
     """``response`` if the adapter returned a ``DecisionResponse``; else ``BadRequest``."""
-    from nooa.decisions.client import DecisionResponse
+    from nooa.decisions.requests import DecisionResponse
 
     if not isinstance(response, DecisionResponse):
         raise BadRequest(

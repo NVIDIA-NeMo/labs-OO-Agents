@@ -13,12 +13,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from nooa.decisions.client import (
-    BooleanAnswer,
-    BooleanQuestion,
-    ChoiceQuestion,
-    DecisionRequest,
-)
+from nooa.decisions.requests import BooleanAnswer, BooleanQuestion, ChoiceQuestion, DecisionRequest
 from nooa.llm import (
     BadRequest,
     Capabilities,

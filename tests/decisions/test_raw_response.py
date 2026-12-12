@@ -15,11 +15,11 @@ from nooa import (
     ChoiceDecision,
     Criteria,
     DecideStrategy,
-    DecisionClient,
     Instructions,
     strategy,
 )
-from nooa.decisions.client import ChoiceAnswer, DecisionResponse
+from nooa.decisions.client import DecisionClient
+from nooa.decisions.requests import ChoiceAnswer, DecisionResponse
 from nooa.events import DecisionRecord
 from nooa.runtime.middleware import DecisionCallContext
 

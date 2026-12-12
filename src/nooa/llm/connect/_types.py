@@ -27,7 +27,7 @@ from nooa.llm.errors import ModelError
 from nooa.llm.types import LLMRequest
 
 if TYPE_CHECKING:
-    from nooa.decisions.client import DecisionRequest
+    from nooa.decisions.requests import DecisionRequest
 
 __all__ = [
     "Check",

@@ -248,7 +248,7 @@ async def _run_one(
 
     try:
         if kind == "decision":
-            from nooa.decisions.client import DecisionRequest
+            from nooa.decisions.requests import DecisionRequest
 
             if not isinstance(check.request, DecisionRequest):
                 return result("invalid", detail="a decision check needs a DecisionRequest")

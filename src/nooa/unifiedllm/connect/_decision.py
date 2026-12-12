@@ -122,7 +122,7 @@ def planned_body(name):
     """
     _, result_type, guidance, inputs = case(name)
     schema = compile_decision_schema(result_type, guidance)
-    request = schema.request(inputs, media_inputs=["image"] if name == "media:image" else [])
+    request = schema.request(inputs)
     return {
         "state": request.state,
         "questions": {key: asdict(value) for key, value in request.questions.items()},

@@ -15,7 +15,7 @@ from nooa.llm.capabilities import Capabilities
 from nooa.llm.types import LLMRequest, LLMResponse
 
 if TYPE_CHECKING:
-    from nooa.decisions.client import DecisionRequest, DecisionResponse
+    from nooa.decisions.requests import DecisionRequest, DecisionResponse
 
 __all__ = ["Adapter", "DecisionAdapter"]
 

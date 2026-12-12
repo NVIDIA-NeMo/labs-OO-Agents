@@ -20,8 +20,8 @@ if TYPE_CHECKING:
 
     from nooa.config.truncation_config import TruncationConfig
     from nooa.context_view import ContextView
-    from nooa.decisions import UnifiedDecisionModel
     from nooa.llm import LLM, Need, Requirements
+    from nooa.llm.decision_model import DecisionModel
     from nooa.strategies import GenerationStrategy as GenerationStrategyABC
 
 P = ParamSpec("P")
@@ -34,7 +34,7 @@ def strategy(
     *,
     llm: "LLM | str | Callable[[Any], LLM] | None" = None,
     require: "Requirements | Need | None" = None,
-    decision_model: "UnifiedDecisionModel | str | Callable[[Any], UnifiedDecisionModel] | None" = None,
+    decision_model: "DecisionModel | str | Callable[[Any], DecisionModel] | None" = None,
     truncation: "TruncationConfig | None" = None,
     context_view: "ContextView[Any] | None" = None,
     configs: "Iterable[BaseModel] | None" = None,

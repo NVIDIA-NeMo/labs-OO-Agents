@@ -12,10 +12,11 @@ import pytest
 from pydantic import BaseModel, ConfigDict, field_serializer
 
 from nooa import Agent, Context, DecideStrategy, is_model_visible, replayable, strategy
-from nooa.decisions import DecisionClient, DecisionModel, DecisionRequest
-from nooa.decisions.client import BooleanQuestion
+from nooa.decisions import DecisionRequest
+from nooa.decisions.client import DecisionClient
 from nooa.decisions.context_view import DecisionContextView
 from nooa.decisions.media import collect_decision_attachments
+from nooa.decisions.requests import BooleanQuestion
 from nooa.decisions.schema import compile_decision_schema
 from nooa.events import Task
 from nooa.media import Audio, File, Image, Media, Video
@@ -48,7 +49,6 @@ def disable_auto_network_tracing(monkeypatch):
 def image_request(image=None):
     return compile_decision_schema(bool, "Visible damage?").request(
         {"photo": image or Image.from_bytes(PNG, media_type="image/png")},
-        media_inputs=["image"],
     )
 
 
@@ -182,7 +182,7 @@ def test_malformed_images_rejected_during_schema_preflight(image, match):
 def test_unsupported_native_media_and_permissions(kind):
     with pytest.raises(TypeError, match="unsupported Media"):
         compile_decision_schema(bool, "?").request(
-            {"input": kind.from_bytes(b"x", media_type="application/pdf")}, media_inputs=["image"]
+            {"input": kind.from_bytes(b"x", media_type="application/pdf")}
         )
 
 
@@ -206,26 +206,24 @@ def test_nested_media_never_textualized_by_model_serializer():
     image = Image.from_bytes(PNG, media_type="image/png")
     for value in ([image], {"photo": image}, Container(photo=image)):
         with pytest.raises(TypeError, match="[Nn]ested"):
-            compile_decision_schema(bool, "?").request({"container": value}, media_inputs=["image"])
+            compile_decision_schema(bool, "?").request({"container": value})
     with pytest.raises(TypeError, match="context block"):
-        compile_decision_schema(bool, "?").request(
-            {}, context={"photo": image}, media_inputs=["image"]
-        )
+        compile_decision_schema(bool, "?").request({}, context={"photo": image})
     with pytest.raises(TypeError, match="event at index"):
-        compile_decision_schema(bool, "?").request({}, events=[image], media_inputs=["image"])
+        compile_decision_schema(bool, "?").request({}, events=[image])
 
 
 def test_bounded_images_and_dedup(monkeypatch):
     from nooa.decisions import media
 
     image = Image.from_bytes(PNG, media_type="image/png")
-    references, attachments = collect_decision_attachments({"a": image, "b": image}, ["image"])
+    references, attachments = collect_decision_attachments({"a": image, "b": image})
     assert references == {"a": "<decision-image-0>", "b": "<decision-image-0>"}
     assert attachments[0].input_names == ("a", "b")
     assert attachments[0].decoded_bytes() == PNG
     assert "base64" not in repr(attachments)
     _, distinct = collect_decision_attachments(
-        {"a": image, "b": Image.from_bytes(PNG, media_type="image/png")}, ["image"]
+        {"a": image, "b": Image.from_bytes(PNG, media_type="image/png")}
     )
     assert len(distinct) == 2
     monkeypatch.setattr(media, "MAX_DECISION_IMAGE_BYTES", 2)
@@ -235,11 +233,11 @@ def test_bounded_images_and_dedup(monkeypatch):
     monkeypatch.setattr(media, "MAX_DECISION_TOTAL_IMAGE_BYTES", len(PNG))
     with pytest.raises(ValueError, match="total size"):
         collect_decision_attachments(
-            {"a": image, "b": Image.from_bytes(JPEG, media_type="image/jpeg")}, ["image"]
+            {"a": image, "b": Image.from_bytes(JPEG, media_type="image/jpeg")}
         )
     monkeypatch.setattr(media, "MAX_DECISION_IMAGES", 1)
     with pytest.raises(ValueError, match="at most"):
-        media.validate_attachments(distinct, ["image"])
+        media.validate_attachments(distinct)
 
 
 @pytest.mark.parametrize(
@@ -344,19 +342,6 @@ async def test_typesafe_retry_replays_bytes_and_keeps_caller_client_open():
         assert all(JPEG in r.content and b'name="request"' in r.content for r in seen)
 
 
-@pytest.mark.asyncio
-async def test_from_llm_explicit_rejection_before_chat_call():
-    class Chat:
-        model = "fake"
-        media_inputs = ("image",)
-
-        async def acall(self, *args, **kwargs):
-            pytest.fail("attachments must not reach JSON-only adapter")
-
-    with pytest.raises(ValueError, match="from_llm does not support"):
-        await DecisionModel.from_llm(Chat()).adecide(image_request())
-
-
 @pytest.mark.parametrize("style", ["openai", "systemone"])
 @pytest.mark.asyncio
 async def test_no_media_requests_keep_old_json_contract(style):
@@ -418,7 +403,6 @@ async def test_nested_sets_reject_before_model_serializer_and_http(permissions, 
                         photos=container([Image.from_bytes(PNG, media_type="image/png")])
                     )
                 },
-                media_inputs=permissions,
             )
             await client.adecide(request)
     assert sent == []
@@ -525,29 +509,6 @@ async def test_direct_request_must_preserve_exact_named_association(state):
     assert sent == []
 
 
-@pytest.mark.parametrize("permissions", [("audio",), ("image", "audio", "video", "pdf")])
-@pytest.mark.asyncio
-async def test_text_only_from_llm_keeps_multimodal_chat_routes_working(permissions, monkeypatch):
-    from nooa.unifiedllm import AssistantText, LLMResponse
-
-    monkeypatch.setattr("nooa.agent._auto_tracing_attempted", True)
-    llm = FakeLLMClient(
-        [LLMResponse(parts=(AssistantText(text='{"result": true}'),), finish_reason="stop")]
-    )
-    llm.media_inputs = permissions
-    adapter = DecisionModel.from_llm(llm)
-
-    class Inspector(Agent, decision_model=adapter):
-        @strategy(DecideStrategy())
-        async def check(self, text: str) -> bool:
-            """Does it match?"""
-            ...
-
-    assert await Inspector().check("text") is True
-    assert len(llm.calls) == 1
-    assert adapter.media_inputs == ()
-
-
 @pytest.mark.asyncio
 async def test_typesafe_multiple_distinct_assets_and_inherited_json_header():
     seen = []
@@ -568,7 +529,6 @@ async def test_typesafe_multiple_distinct_assets_and_inherited_json_header():
                 "png": Image.from_bytes(PNG, media_type="image/png"),
                 "jpeg": Image.from_bytes(JPEG, media_type="image/jpeg"),
             },
-            media_inputs=["image"],
         )
         await client.adecide(request)
         assert http.headers["Content-Type"] == "application/json"
@@ -660,5 +620,5 @@ def test_mapping_key_media_rejected_before_model_serializer(permissions):
     image = Image.from_bytes(PNG, media_type="image/png")
     with pytest.raises(TypeError, match="Nested Media"):
         compile_decision_schema(bool, "?").request(
-            {"container": Container(photos={image: "photo"})}, media_inputs=permissions
+            {"container": Container(photos={image: "photo"})}
         )
