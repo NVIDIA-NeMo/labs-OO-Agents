@@ -12,15 +12,16 @@ from nooa.llm.testing import fake_llm
 from nooa.skill import Skill, get_slash_commands, slash_command
 
 
-async def test_close_awaits_background_components_before_closing_shared_client(tmp_path):
+async def test_close_awaits_background_components_and_leaves_the_shared_llm_open(tmp_path):
     from unittest.mock import AsyncMock
 
     agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     calls = []
     agent.event_manager.on_close(AsyncMock(side_effect=lambda: calls.append("component")))
+    # An LLM shares its connections with the process; the host closes them once.
     agent.llm.aclose = AsyncMock(side_effect=lambda: calls.append("client"))
     await agent.close()
-    assert calls == ["component", "client"]
+    assert calls == ["component"]
 
 
 def test_agent_instructions_follow_repository_hierarchy(tmp_path):

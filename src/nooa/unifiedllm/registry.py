@@ -13,7 +13,7 @@ Define them in YAML and point the framework at them.
 
 Discovery is *not* done here. ``unifiedllm`` is intentionally ignorant of
 project filesystem conventions; the framework helper
-:func:`nooa.llm_config.llm_config_chain` returns the YAML files
+:func:`nooa.unifiedllm._config_chain.llm_config_chain` returns the YAML files
 to load (user, project and ``NEMO_OO_LLM_CONFIG`` files).
 The registry exposes:
 
@@ -209,15 +209,12 @@ def _load_models_from_yaml(path: Path) -> dict[str, dict[str, Any] | None]:
 #   - External tools (eval_pipeline, nat plugin) — resolve alias → endpoint/key
 #
 # Starts empty. The first get_llm_client() call triggers ensure_loaded(),
-# which auto-discovers via nooa.llm_config.llm_config_chain. The
+# which auto-discovers via nooa.unifiedllm._config_chain.llm_config_chain. The
 # framework (a host's bootstrap) can call reload_registry() explicitly during
 # startup. reload_registry() updates this dict in-place so existing
 # references stay live.
 # NOTE: entries are raw dicts so litellm can receive arbitrary passthrough
 # kwargs and external readers (nat plugin, eval_pipeline, viewer) keep working.
-# The typed boundary is ``nooa.config.ModelConfig`` /
-# ``get_model_config()``. Long term this should become
-# ``dict[str, ModelConfig]`` once those readers are migrated.
 MODELS: dict[str, dict[str, Any]] = {}
 
 # Set to True once reload_registry has run (with or without paths) so
@@ -255,7 +252,7 @@ def reload_registry(*paths: Path) -> dict[str, dict[str, Any]]:
     ``reload_registry(*llm_config_chain())``).
 
     With no arguments: **re-discover via**
-    :func:`nooa.llm_config.llm_config_chain` and load.
+    :func:`nooa.unifiedllm._config_chain.llm_config_chain` and load.
     Matches the pre-refactor behavior — callers can edit
     ``llm_config.yaml`` or change ``NEMO_OO_LLM_CONFIG`` and call
     ``reload_registry()`` to pick the changes up. To truly clear the
@@ -274,8 +271,8 @@ def reload_registry(*paths: Path) -> dict[str, dict[str, Any]]:
 
     if not paths:
         # Imported lazily so the unifiedllm package doesn't pull in
-        # nooa.llm_config / paths at module-load time.
-        from nooa.llm_config import llm_config_chain
+        # the config-chain / paths machinery at module-load time.
+        from nooa.unifiedllm._config_chain import llm_config_chain
 
         paths = tuple(llm_config_chain())
 
@@ -322,8 +319,7 @@ def get_registry_config(name: str) -> dict[str, Any]:
     Public accessor over the raw ``MODELS`` dict for external readers (the
     ``nat`` plugin, ``eval_pipeline``, viewer) that need the untyped
     passthrough dict without importing the module-private ``MODELS`` /
-    ``_registry_lock``. Prefer :func:`nooa.config.get_model_config`
-    when a typed :class:`~nooa.config.ModelConfig` is enough.
+    ``_registry_lock``.
 
     Triggers :func:`ensure_loaded` first so standalone processes (no host
     bootstrap) still see registered aliases, then copies the entry under
@@ -345,7 +341,7 @@ def get_llm_client(name: str, *, client_type: str | None = None, **overrides) ->
 
     Triggers :func:`ensure_loaded` on the first call so the registry
     auto-populates from
-    :func:`nooa.llm_config.llm_config_chain` if the framework
+    :func:`nooa.unifiedllm._config_chain.llm_config_chain` if the framework
     hasn't already called :func:`reload_registry`.
 
     Client class selection (first wins):

@@ -10,12 +10,12 @@ import httpx
 import pytest
 
 from nooa import Agent, no_trace
-from nooa.config import ModelConfig
 from nooa.config.strategy_config import CodeActConfig
 from nooa.decorators import strategy
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.codeact_v2 import CodeActV2
 from nooa.unifiedllm import registry
+from nooa.unifiedllm._model_config import ModelConfig
 from nooa.unifiedllm.connect._session import TOKEN_RESERVATION, session_steps
 from tests.unifiedllm.connect.connect_http import mock_http, response_body
 from tests.unifiedllm.test_anthropic_native_profile import http_fixture

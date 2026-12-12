@@ -12,11 +12,11 @@ import pytest
 from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError, field_validator
 
 from nooa import Agent, no_trace
-from nooa.config import ModelConfig
 from nooa.config.strategy_config import PredictConfig
 from nooa.decorators import strategy
 from nooa.strategies.predict import PredictStrategy
 from nooa.unifiedllm import CompletionClient, ResponsesClient, RetryConfig, connect, registry
+from nooa.unifiedllm._model_config import ModelConfig
 from nooa.unifiedllm.connect._baseline import typed_baseline
 from nooa.unifiedllm.connect._records import public_record, text_baseline_passed
 from nooa.unifiedllm.structured_output import anthropic_output_format

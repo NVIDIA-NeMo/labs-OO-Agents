@@ -4,13 +4,13 @@
 
 ``resolved_config()`` is the programmatic equivalent of ``nooa config
 show``: it reads the three layered config files (``settings.yaml``,
-``secrets.yaml``, ``llm_config.yaml``) through the shared loader and returns
-a typed :class:`ResolvedConfig` rather than raw dicts.
+``secrets.yaml``, ``model_config.yaml``) through the shared loaders and
+returns a :class:`ResolvedConfig` rather than loose dicts.
 
     from nooa.config import resolved_config
     print(resolved_config())
 
-Registry / loader imports are kept lazy (inside the functions) to avoid an
+Loader imports are kept lazy (inside the functions) to avoid an
 import cycle and to keep this module's load cheap.
 """
 
@@ -20,12 +20,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from nooa.config.model_config import ModelConfig
-
 # (filename, env-var) for each layered config file.
 _SETTINGS = ("settings.yaml", "NEMO_OO_SETTINGS")
 _SECRETS = ("secrets.yaml", "NEMO_OO_SECRETS")
-_LLM = ("llm_config.yaml", "NEMO_OO_LLM_CONFIG")
 
 
 class Secrets(BaseModel):
@@ -50,7 +47,9 @@ class Secrets(BaseModel):
 class ResolvedConfig(BaseModel):
     """Everything the three config files resolve to, as typed objects.
 
-    - ``models`` — alias → :class:`ModelConfig` (from the ``llm_config.yaml`` layers).
+    - ``models`` — alias → entry, as written in the ``model_config.yaml``
+      layers (merged, a later file replacing whole entries; not validated:
+      ``nooa.llm.load_llm`` checks an entry when it loads it).
     - ``secrets`` — :class:`Secrets`; values are ``SecretStr`` (masked on
       print/dump; ``.get_secret_value()`` for plaintext).
     - ``settings`` — merged ``settings.yaml`` mapping. Left as a dict because
@@ -61,28 +60,10 @@ class ResolvedConfig(BaseModel):
     """
 
     model_config = ConfigDict(frozen=True)
-    models: dict[str, ModelConfig] = Field(default_factory=dict)
+    models: dict[str, dict[str, Any]] = Field(default_factory=dict)
     secrets: Secrets = Field(default_factory=Secrets)
     settings: dict[str, Any] = Field(default_factory=dict)
     sources: dict[str, list[str]] = Field(default_factory=dict)
-
-
-def get_model_config(name: str) -> ModelConfig | None:
-    """Return the typed :class:`ModelConfig` for alias *name*, or ``None``.
-
-    Reads the unifiedllm registry (auto-loading it if needed). This is the
-    typed accessor over the raw ``MODELS`` dict.
-    """
-    from nooa.unifiedllm import MODELS
-    from nooa.unifiedllm.registry import _registry_lock, ensure_loaded
-
-    ensure_loaded()
-    with _registry_lock:
-        raw = MODELS.get(name)
-        raw = dict(raw) if raw is not None else None
-    if raw is None:
-        return None
-    return ModelConfig.from_registry(name, raw)
 
 
 def resolved_config() -> ResolvedConfig:
@@ -94,8 +75,7 @@ def resolved_config() -> ResolvedConfig:
     ``resolved_config().secrets.env["KEY"].get_secret_value()``.
     """
     from nooa.layered_config import layered_paths, load_layered_yaml
-    from nooa.llm_config import llm_config_chain
-    from nooa.unifiedllm.registry import load_model_entries
+    from nooa.llm.loader import model_config_files, read_llm_config
 
     settings = load_layered_yaml(*_SETTINGS)
 
@@ -105,12 +85,11 @@ def resolved_config() -> ResolvedConfig:
         {str(k): SecretStr(str(v)) for k, v in env_raw.items()} if isinstance(env_raw, dict) else {}
     )
 
-    models_raw = load_model_entries(*llm_config_chain())
-    models: dict[str, ModelConfig] = {}
-    if isinstance(models_raw, dict):
-        for name, cfg in models_raw.items():
-            if isinstance(cfg, dict):
-                models[name] = ModelConfig.from_registry(name, cfg)
+    models = {
+        str(alias): dict(entry)
+        for alias, entry in read_llm_config().items()
+        if isinstance(entry, dict)
+    }
 
     return ResolvedConfig(
         models=models,
@@ -119,9 +98,9 @@ def resolved_config() -> ResolvedConfig:
         sources={
             "settings": [str(p) for p in layered_paths(*_SETTINGS)],
             "secrets": [str(p) for p in layered_paths(*_SECRETS)],
-            "llm_config": [str(p) for p in llm_config_chain()],
+            "model_config": [str(p) for p in model_config_files()],
         },
     )
 
 
-__all__ = ["Secrets", "ResolvedConfig", "resolved_config", "get_model_config"]
+__all__ = ["Secrets", "ResolvedConfig", "resolved_config"]

@@ -27,8 +27,8 @@ from nooa_cli.coding import (
 from nooa.context_blocks.events import ResultStatus, ToolCallEvent
 from nooa.events import LLMResponse, PythonOutput
 from nooa.interactive import AgentMessage
+from nooa.llm.testing import FAKE_CAPABILITIES, fake_llm
 from nooa.llm_types import LLMUsage
-from nooa.unifiedllm import FakeLLMClient
 
 
 class _RecordingClient:
@@ -46,7 +46,7 @@ def _content_text(content: ContentToolCallContent) -> str:
 
 @pytest.mark.parametrize("tool_name", ["execute_python", "python_cell"])
 async def test_bridge_preserves_message_tool_and_usage_order(tmp_path, tool_name):
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
@@ -129,7 +129,7 @@ async def test_bridge_preserves_message_tool_and_usage_order(tmp_path, tool_name
 
 
 async def test_bridge_marks_failed_python_output(tmp_path):
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
@@ -168,7 +168,7 @@ async def test_bridge_marks_failed_python_output(tmp_path):
 
 
 async def test_bridge_retains_python_source_when_interrupted(tmp_path):
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
@@ -200,9 +200,8 @@ async def test_bridge_retains_python_source_when_interrupted(tmp_path):
 
 
 async def test_bridge_omits_usage_when_context_window_is_unknown(tmp_path):
-    llm = FakeLLMClient()
-    cast(Any, llm)._context_window = None
-    agent = CodingAgent(llm=llm, cwd=tmp_path)
+    unsized = FAKE_CAPABILITIES.model_copy(update={"context_window": None})
+    agent = CodingAgent(llm=fake_llm(capabilities=unsized), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
@@ -226,7 +225,7 @@ async def test_bridge_omits_usage_when_context_window_is_unknown(tmp_path):
     # UsageUpdate. Without this, `return` at the top of _on_llm_response passes
     # both halves — an AgentMessageChunk control comes from a different handler
     # and cannot tell "the guard works" from "usage never fires".
-    sized = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    sized = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     sized_client = _RecordingClient()
     sized_bridge = ACPEventBridge(sized, sized_client, "session-2")  # type: ignore[arg-type]
     sized.event_manager.add(
@@ -239,7 +238,7 @@ async def test_bridge_omits_usage_when_context_window_is_unknown(tmp_path):
 
 
 async def test_an_unknown_call_cost_leaves_the_cost_out_from_then_on(tmp_path):
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
     for cost in (0.25, None, 0.5):
@@ -256,7 +255,7 @@ async def test_an_unknown_call_cost_leaves_the_cost_out_from_then_on(tmp_path):
 
 
 async def test_bridge_emits_structured_file_edit(tmp_path):
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
     path = str(tmp_path / "example.py")
@@ -294,7 +293,7 @@ async def test_bridge_emits_structured_file_edit(tmp_path):
 
 
 async def test_bridge_emits_terminal_lifecycle(tmp_path):
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
@@ -346,7 +345,7 @@ class _BlockingClient(_RecordingClient):
 
 
 async def test_cancelled_flush_does_not_stop_update_pump(tmp_path):
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _BlockingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
     agent.event_manager.add(AgentMessage(content="First"))
@@ -376,7 +375,7 @@ async def test_a_failed_update_does_not_silence_the_session_for_good(tmp_path):
     on every future flush — the agent kept running turns, at full cost, that
     the client never saw.
     """
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
 
     class _FlakyClient:
         def __init__(self) -> None:
@@ -410,7 +409,7 @@ async def test_a_failed_update_does_not_silence_the_session_for_good(tmp_path):
 
 async def test_a_cancelled_command_reads_as_cancellation_not_a_crash(tmp_path):
     """The client must see the user's action, not a Python exception name."""
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
@@ -442,7 +441,7 @@ async def test_bare_expression_result_is_shown_not_reported_as_no_output(tmp_pat
     means the client is told there was no output while the agent reasons from
     one.
     """
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
@@ -498,7 +497,7 @@ def _wrapped(value: Any, depth: int) -> Any:
 )
 async def test_a_large_value_card_is_bounded_as_a_whole(tmp_path, value):
     """Every string being capped is not enough: a container is bounded in total."""
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
@@ -524,7 +523,7 @@ async def test_a_large_value_card_is_bounded_as_a_whole(tmp_path, value):
 
 
 async def test_a_small_value_card_shows_the_whole_value(tmp_path):
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
@@ -552,7 +551,7 @@ async def test_synthetic_text_replies_are_not_rendered_as_python_runs(tmp_path):
     Nothing was executed, so surfacing it as a Python tool call shows the user
     a run that never happened, with their model's prose commented out inside.
     """
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
@@ -572,7 +571,7 @@ async def test_synthetic_text_replies_are_not_rendered_as_python_runs(tmp_path):
 
 async def test_an_unfinished_tool_call_does_not_leak_for_the_session(tmp_path):
     """Closing the bridge must not leave a card spinning or state retained."""
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
@@ -603,7 +602,7 @@ async def test_a_cancelled_tool_card_is_titled_cancelled(tmp_path):
     a technical-sounding failure and had to expand the card to learn it was
     their own action.
     """
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
@@ -628,7 +627,7 @@ async def test_a_dead_pump_fails_flush_instead_of_hanging(tmp_path):
     marker and never observed the task, so it blocked forever, and close()
     flushes before awaiting the pump, hanging session teardown too.
     """
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
 
     class _DyingClient:
         async def session_update(self, session_id: str, update: object, **kwargs) -> None:
@@ -651,7 +650,7 @@ async def test_a_dead_pump_fails_flush_instead_of_hanging(tmp_path):
 async def test_bridge_shows_partial_output_on_cancelled_card(tmp_path):
     """A cancelled cell's stdout/stderr (recorded by core as a CANCELLED
     PythonOutput) stays visible on the card fail_open_tools closes."""
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
@@ -692,7 +691,7 @@ async def test_bridge_shows_partial_output_on_cancelled_card(tmp_path):
 async def test_bridge_keeps_streamed_terminal_output_on_force_closed_card(tmp_path):
     """A terminal command still running when fail_open_tools closes its card keeps
     the output it streamed, with the reason below it."""
-    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = CodingAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 

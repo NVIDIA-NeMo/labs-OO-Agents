@@ -10,13 +10,13 @@ import pytest
 import yaml
 
 from nooa import Agent, no_trace
-from nooa.config.model_config import ModelConfig
 from nooa.config.strategy_config import PredictConfig
 from nooa.decorators import strategy
 from nooa.media import Audio, File, Image, Media, Video
 from nooa.media_policy import entry_input_interface, implemented_input_kinds
 from nooa.strategies.predict import PredictStrategy
 from nooa.unifiedllm import CompletionClient, ResponsesClient, RetryConfig, registry
+from nooa.unifiedllm._model_config import ModelConfig
 from nooa.unifiedllm.registry import client_from_config, get_llm_client, reload_registry
 from nooa.unifiedllm.unifiedllm import _ClientHttp
 
