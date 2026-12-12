@@ -116,19 +116,14 @@ def main() -> None:
     from nooa import Agent
     from nooa._platform import PosixOnlyFeatureError
     from nooa.decorators import strategy
+    from nooa.llm import Output, ToolCall
+    from nooa.llm.testing import fake_llm
     from nooa.strategies.predict import PredictStrategy
-    from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
     print("platform:", sys.platform, "nooa", getattr(nooa, "__version__", "?"))
 
     # 1. PredictStrategy with a scripted LLM
-    predict_llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                raw_response=None, content='{"value": "hello"}', tool_calls=[], finish_reason="stop"
-            )
-        ]
-    )
+    predict_llm = fake_llm('{"value": "hello"}')
 
     class Greeter(Agent, llm=predict_llm):
         @strategy(PredictStrategy())
@@ -141,20 +136,15 @@ def main() -> None:
     print("predict:", out)
 
     # 2. In-process CodeAct (default strategy) with a scripted LLM
-    codeact_llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                raw_response=None,
-                content="",
-                tool_calls=[
-                    ToolCall(
-                        id="c1", name="execute_python", arguments=json.dumps({"code": "x = 2 + 3"})
-                    ),
-                    ToolCall(id="c2", name="return_result", arguments=json.dumps({"result": 5})),
-                ],
-                finish_reason="tool_calls",
+    codeact_llm = fake_llm(
+        Output(
+            parts=(
+                ToolCall(
+                    id="c1", name="execute_python", arguments=json.dumps({"code": "x = 2 + 3"})
+                ),
+                ToolCall(id="c2", name="return_result", arguments=json.dumps({"result": 5})),
             )
-        ]
+        )
     )
 
     class Adder(Agent, llm=codeact_llm):

@@ -3,7 +3,7 @@
 """Quickstart 12: Long-term memory — an opt-in, brain-inspired memory add-on.
 
 Demonstrates the additive memory subsystem end to end WITHOUT needing an LLM
-(uses the deterministic, offline hashing embedder + a FakeLLMClient):
+(uses the deterministic, offline hashing embedder + a scripted fake LLM):
 
   * install memory onto any agent (zero core changes)
   * conscious tools: remember() / recall()
@@ -28,12 +28,12 @@ from nooa_memory.config import ForgetPolicy, ReflectionPolicy
 
 from nooa import Agent, hidden
 from nooa.events import Task
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 DAY = 24 * 3600.0
 
 
-class AssistantAgent(MemoryToolsMixin, Agent, llm=FakeLLMClient()):
+class AssistantAgent(MemoryToolsMixin, Agent, llm=fake_llm()):
     """A plain agent that has opted into the memory tools via the mixin."""
 
 

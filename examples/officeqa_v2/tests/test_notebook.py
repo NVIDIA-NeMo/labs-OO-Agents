@@ -130,11 +130,13 @@ def test_notebook_runs_the_agent_directly_and_opens_its_trace(tmp_path, monkeypa
     async def close_client():
         clients_closed.append(True)
 
-    def make_llm(model, **options):
-        assert model == "openai/example"
+    def make_llm(alias, *, config):
+        assert alias == "officeqa"
+        options = config[alias]
+        assert options["model"] == "openai/example"
         assert options["api_base"] == reasoning_url
-        assert options["client_type"] == ("completion" if setup_mode == "self-hosted" else "responses")
-        assert options["api_key"] == reasoning_key
+        assert options["adapter"] == ("litellm-chat" if setup_mode == "self-hosted" else "litellm-responses")
+        assert os.environ[options["api_key_env"]] == reasoning_key
         return SimpleNamespace(aclose=close_client)
 
     active_session = None
@@ -214,7 +216,7 @@ def test_notebook_runs_the_agent_directly_and_opens_its_trace(tmp_path, monkeypa
         OfficeQAAgentWithRules=make_agent,
         SearchRequest=SimpleNamespace,
     )
-    install("nooa.unifiedllm", get_llm_client=make_llm)
+    install("nooa.llm", load_llm=make_llm, close_llm_connections=close_client)
     install(
         "nooa.tracing",
         enable_tracing=lambda **kwargs: None,

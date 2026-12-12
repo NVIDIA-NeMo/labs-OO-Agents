@@ -28,18 +28,10 @@ STATE = {"turn": 0, "state": "NOT_FINISHED", "available_actions": ["UP", "DOWN"]
 
 
 def _tool_response(name: str, args: dict):
-    from nooa.unifiedllm.unifiedllm import LLMResponse, ToolCall
+    from nooa.llm.testing import tool_reply
 
     args_json = json.dumps(args)
-    call_id = f"call_{abs(hash(args_json)) & 0xFFFF}"
-    return LLMResponse(
-        raw_response=None,
-        content="",
-        tool_calls=[ToolCall(id=call_id, name=name, arguments=args_json)],
-        finish_reason="tool_calls",
-        reasoning=None,
-        usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-    )
+    return tool_reply(name, args_json, call_id=f"call_{abs(hash(args_json)) & 0xFFFF}")
 
 
 def _cell(code: str):
@@ -47,9 +39,9 @@ def _cell(code: str):
 
 
 def _build_agent(tmp_path, scripted_responses):
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    llm = FakeLLMClient(scripted_responses=scripted_responses)
+    llm = fake_llm(*scripted_responses, strict=False)
     agent = sa.MdArcSolverAgent(
         llm=llm,
         run_dir=tmp_path,
@@ -87,7 +79,7 @@ async def test_wait_via_direct_tool_call_without_submission_is_rejected(tmp_path
     entries = [json.loads(x) for x in agent._actions_path.read_text().splitlines() if x]
     assert len(entries) == 1, "the WAIT lie was accepted — no submission ever reached the harness"
     assert entries[0]["actions"] == ["UP", "DOWN", "UP"]
-    assert llm.call_count == 2  # bounce + real submit, all within the same turn
+    assert len(llm.requests) == 2  # bounce + real submit, all within the same turn
 
 
 @pytest.mark.asyncio
@@ -105,7 +97,7 @@ async def test_wait_via_inline_return_result_without_submission_is_rejected(tmp_
 
     entries = [json.loads(x) for x in agent._actions_path.read_text().splitlines() if x]
     assert len(entries) == 1, "the inline WAIT lie was accepted — nothing was submitted"
-    assert llm.call_count == 2
+    assert len(llm.requests) == 2
 
 
 @pytest.mark.asyncio
@@ -117,8 +109,48 @@ async def test_legitimate_wait_from_submit_actions_still_passes(tmp_path):
 
     entries = [json.loads(x) for x in agent._actions_path.read_text().splitlines() if x]
     assert len(entries) == 1
-    assert llm.call_count == 1  # no bounce for a backed WAIT
+    assert len(llm.requests) == 1  # no bounce for a backed WAIT
     assert isinstance(result, sa.Waiting)
+
+
+# --------------------------------------------------------------------------- #
+# effort ladder: a long turn's next call goes to the LLM loaded at the lower effort
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_effort_ladder_sends_late_calls_to_the_lower_effort_llm(tmp_path):
+    import time
+
+    from nooa.llm.testing import fake_llm
+
+    primary = fake_llm()  # strict: a call reaching it fails the test
+    lower = fake_llm(_cell(_SUBMIT_CELL))
+    built: list[str] = []
+
+    def llm_for_effort(effort):
+        built.append(effort)
+        return lower
+
+    agent = sa.MdArcSolverAgent(
+        llm=primary,
+        run_dir=tmp_path,
+        game_id="g1",
+        alias="g1",
+        skill_path=None,
+        effort_ladder=[(0.0, "high"), (600.0, "medium")],
+        llm_for_effort=llm_for_effort,
+    )
+    state = dict(STATE, grid_rows=["0" * 64] * 64)
+    agent._states_path.write_text(json.dumps(state) + "\n")
+    agent._turn_started_at = time.monotonic() - 1000  # the turn has run past 600 s
+
+    await agent.handle({"game_states": [json.dumps(state)]})
+
+    assert built == ["medium"]
+    assert len(lower.requests) == 1
+    assert primary.requests == []
+    assert agent._ladder_downshifts == 1
 
 
 # --------------------------------------------------------------------------- #
@@ -175,5 +207,5 @@ def test_build_llm_sets_hard_request_timeout(monkeypatch):
     monkeypatch.setenv("ARC_LLM_BASE_URL", "https://example.invalid/v1")
     monkeypatch.setenv("ARC_LLM_API_KEY", "test-key")
     monkeypatch.setenv("ARC_LLM_USE_RESPONSES", "0")
-    client = arc_llm.build_llm()
-    assert client.config.get("timeout") == 180.0
+    assert arc_llm.llm_entry()["timeout"] == 180.0
+    arc_llm.build_llm()  # the entry loads; the gateway is not contacted
