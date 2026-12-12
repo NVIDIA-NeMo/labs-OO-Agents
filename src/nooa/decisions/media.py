@@ -37,7 +37,6 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel
 
 from nooa.media import Image, Media
-from nooa.media_inputs import MediaInput, validate_media_inputs
 
 MAX_DECISION_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_DECISION_TOTAL_IMAGE_BYTES = 50 * 1024 * 1024
@@ -128,24 +127,6 @@ class DecisionAttachment:
         ):
             raise ValueError("Decision image URI must be a data URL or credential-free HTTP(S) URL")
         return None
-
-
-def decision_media_inputs(value: object) -> tuple[MediaInput, ...]:
-    """Validate a ``media_inputs`` setting for the old decision client.
-
-    TODO(remove-unifiedllm): only ``nooa.decisions.client`` and the old
-    stack's Connect use it; it goes away with them.
-
-    Decision clients support images only, so any other media kind (audio,
-    video, pdf) raises ``ValueError`` instead of being silently accepted.
-    Returns the validated permissions.
-    """
-    permissions = validate_media_inputs(value)
-    if any(kind != "image" for kind in permissions):
-        raise ValueError(
-            "The NOOA decision client currently supports image attachments only. Use media_inputs: [image], or choose a chat model for audio, video or PDFs."
-        )
-    return permissions
 
 
 def validate_attachments(attachments: tuple[DecisionAttachment, ...]) -> tuple[bytes | None, ...]:

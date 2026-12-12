@@ -8,7 +8,8 @@ from pydantic import BaseModel, Field
 from nooa.agentdoc import pformat
 from nooa.context_blocks import MarkdownBlockFormatter, XMLBlockFormatter
 from nooa.events import PythonOutput, ResultStatus
-from nooa.llm_types import AssistantReasoning, AssistantText, LLMResponse, ToolCall
+from nooa.llm import Reasoning, Text, ToolCall
+from nooa.llm_types import LLMResponse
 from nooa.runtime.event_manager import EventManager
 from nooa.snapshot import capture, render_json
 from nooa.tracing._secret_scrubber import scrub_value
@@ -19,8 +20,8 @@ SECRET = "private-provider-state-12345"
 def response():
     return LLMResponse(
         parts=(
-            AssistantReasoning(text="readable reasoning", native={"encrypted_content": SECRET}),
-            AssistantText(text="readable answer"),
+            Reasoning(text="readable reasoning", native={"encrypted_content": SECRET}),
+            Text(text="readable answer"),
             ToolCall(id="call", name="public_tool", arguments="{}", native={"signature": SECRET}),
         )
     )
@@ -60,7 +61,7 @@ def test_search_keeps_nested_models_public():
 @pytest.mark.parametrize("wrap", [lambda r: r, lambda r: [r]])
 def test_public_content_retains_no_truncation_rule(wrap):
     text = "answer" * 1000
-    assert text in pformat(wrap(LLMResponse(parts=(AssistantText(text=text),))), max_string=20)
+    assert text in pformat(wrap(LLMResponse(parts=(Text(text=text),))), max_string=20)
 
 
 def test_nested_pydantic_fields_obey_repr_and_exclude():

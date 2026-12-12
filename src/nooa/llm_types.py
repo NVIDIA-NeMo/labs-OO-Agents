@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Provider-independent values returned by :mod:`nooa.unifiedllm` and the stored assistant turn.
+"""The stored assistant turn and the values stored with it.
 
 The stored assistant turn (``LLMResponse``, an event) holds the parts of
-``nooa.llm``: ``Text``, ``ToolCall`` and ``Reasoning``. ``AssistantText`` and
-``AssistantReasoning`` are their older names.
+``nooa.llm``: ``Text``, ``ToolCall`` and ``Reasoning``.
 """
 
 from __future__ import annotations
@@ -34,10 +33,6 @@ from nooa.llm.types import Output, Reasoning, Text, ToolCall
 from nooa.snapshot import capture, object_like
 
 _logger = logging.getLogger(__name__)
-
-# Provider stop reasons meaning the provider refused or filtered the request.
-# LiteLLM reports Anthropic's ``refusal`` stop reason as ``content_filter``.
-REFUSAL_FINISH_REASONS = frozenset({"content_filter", "refusal"})
 
 
 class CacheBoundary(BaseModel):
@@ -120,13 +115,6 @@ def assistant_message(
         message["tool_calls"] = calls
     return message
 
-
-# TODO(remove-unifiedllm): only the old stack and its tests use these two names.
-AssistantText = Text
-"""The stored name of ``nooa.llm.Text`` (kept until the old client is removed)."""
-
-AssistantReasoning = Reasoning
-"""The stored name of ``nooa.llm.Reasoning`` (kept until the old client is removed)."""
 
 AssistantPart = Annotated[Text | ToolCall | Reasoning, Field(discriminator="kind")]
 """One part of a stored assistant turn: ``Text``, ``ToolCall`` or ``Reasoning`` of ``nooa.llm``.
@@ -350,14 +338,6 @@ class LLMResponse(EventBase):
             "finish reasons are deliberately collapsed into these four portable values"
         ),
     )
-    provider_finish_reason: str | None = Field(
-        default=None,
-        repr=False,
-        description=(
-            "The provider's own stop reason before normalization (e.g. 'content_filter', "
-            "'refusal', 'max_output_tokens'); None when the provider reported none"
-        ),
-    )
     usage: LLMUsage | None = Field(
         default=None,
         repr=False,
@@ -423,8 +403,8 @@ class LLMResponse(EventBase):
             # only; opaque state from the old representation is intentionally lost.
             parts: list[AssistantPart] = []
             if value.get("reasoning"):
-                parts.append(AssistantReasoning(text=value["reasoning"]))
-            parts.append(AssistantText(text=value.get("content", "")))
+                parts.append(Reasoning(text=value["reasoning"]))
+            parts.append(Text(text=value.get("content", "")))
             parts.extend(
                 lenient_tool_call(call).model_copy(update={"native": None})
                 for call in value.get("tool_calls", [])
@@ -502,7 +482,7 @@ class LLMResponse(EventBase):
 
     @property
     def content(self) -> Annotated[str, spec(max_string=None)]:
-        return "".join(part.text for part in self.parts if isinstance(part, AssistantText))
+        return "".join(part.text for part in self.parts if isinstance(part, Text))
 
     def __instance_values__(self) -> dict[str, Any]:
         """Display readable response values, not the archived provider parts."""
@@ -517,22 +497,13 @@ class LLMResponse(EventBase):
     @property
     def reasoning(self) -> str | None:
         return (
-            "\n".join(
-                part.text
-                for part in self.parts
-                if isinstance(part, AssistantReasoning) and part.text
-            )
+            "\n".join(part.text for part in self.parts if isinstance(part, Reasoning) and part.text)
             or None
         )
 
     @property
     def tool_calls(self) -> list[ToolCall]:
         return [part for part in self.parts if isinstance(part, ToolCall)]
-
-    @property
-    def refused(self) -> bool:
-        """True when the provider refused or filtered this request (finish_reason is "error")."""
-        return self.provider_finish_reason in REFUSAL_FINISH_REASONS
 
     @property
     def replay_tool_calls(self) -> tuple[ToolCall, ...]:
@@ -658,10 +629,8 @@ class LLMResponse(EventBase):
 
     def replace_text(self, text: str) -> LLMResponse:
         """Replace visible text, retaining readable reasoning and public tool calls."""
-        parts: list[AssistantPart] = [
-            part for part in self.parts if not isinstance(part, AssistantText)
-        ]
-        parts.insert(0, AssistantText(text=text))
+        parts: list[AssistantPart] = [part for part in self.parts if not isinstance(part, Text)]
+        parts.insert(0, Text(text=text))
         return self.replace_parts(tuple(parts))
 
     def public_message(self) -> dict[str, Any]:

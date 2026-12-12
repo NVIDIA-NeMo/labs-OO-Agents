@@ -51,8 +51,9 @@ from nooa_atom.session.session import Session
 from nooa.context_blocks.events import ResultStatus, ToolCallEvent
 from nooa.events import LLMResponse, PythonOutput, Summary
 from nooa.interactive import AgentMessage, Done, NeedInput, Waiting
+from nooa.llm import Reasoning
 from nooa.llm.testing import FAKE_CAPABILITIES, fake_llm
-from nooa.llm_types import AssistantReasoning, LLMUsage
+from nooa.llm_types import LLMUsage
 
 
 class _FakeSession:
@@ -1241,7 +1242,7 @@ async def test_reasoning_becomes_thought_chunks(bridged):
     agent, _session, client, bridge = bridged
     agent.event_manager.add(
         LLMResponse(
-            parts=(AssistantReasoning(text="Check the tests first."),),
+            parts=(Reasoning(text="Check the tests first."),),
             usage=LLMUsage(input_tokens=5, output_tokens=5),
         )
     )
@@ -1928,7 +1929,7 @@ async def test_activity_verbosity(tmp_path, level, tool_name):
             value={"detail": "hidden"},
         )
     )
-    agent.event_manager.add(LLMResponse(parts=(AssistantReasoning(text="Long reasoning"),)))
+    agent.event_manager.add(LLMResponse(parts=(Reasoning(text="Long reasoning"),)))
     # Real collapse emission, not merely a manually added Summary event.
     agent.event_manager.collapse("1", "2", summary_text="Full recap\nMore recap")
     agent.event_manager.add(AgentMessage(content="User-facing answer\nStill visible"))

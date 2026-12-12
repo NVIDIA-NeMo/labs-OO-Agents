@@ -240,7 +240,7 @@ def trust(folder: str | Path) -> None:
 def launch_project_trusted() -> bool:
     """Whether the process's own project directory (``nooa.paths.get_project_dir``) is trusted.
 
-    Process-start loading (``secrets.yaml``, ``llm_config.yaml``) takes its
+    Process-start loading (``secrets.yaml``, ``model_config.yaml``) takes its
     project layer from there, not from a session workspace.
     """
     from nooa.paths import get_project_dir

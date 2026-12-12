@@ -47,7 +47,6 @@ VIEWS_OWN_CACHE = (
 REQUEST_BUILDERS: dict[str, dict[str, str]] = {
     "render_context": {
         "src/nooa/runtime/actor.py": "the runtime renders the collected items of each request",
-        "src/nooa/unifiedllm/connect/_session.py": "a direct connection renders its own turn",
     },
     "collect_context_items": {
         "src/nooa/runtime/actor.py": "the runtime collects a view's items for each request",
@@ -58,7 +57,6 @@ REQUEST_BUILDERS: dict[str, dict[str, str]] = {
 CACHE_BOUNDARY_BUILDERS: dict[str, str] = {
     "src/nooa/default_context_view.py": "the default views place the boundary",
     "src/nooa/context_blocks/renderer.py": "renders the boundary a view yielded",
-    "src/nooa/unifiedllm/connect/_session.py": "a direct connection has no view; it places its own",
 }
 
 # View modules, and the packages they must not import when they load.

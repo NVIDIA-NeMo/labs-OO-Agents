@@ -12,7 +12,7 @@ suggest listed ids for a typed one; the user confirms the choice.
 
 Every download is GET-only, limited in time, size and entries, with
 redirects off, and no API key appears in a returned value. Nothing here
-goes through a provider SDK or the old ``nooa.unifiedllm`` stack; listing
+goes through a provider SDK; listing
 facts are descriptions, never proof that a feature works (the plugin's
 checks find that out).
 """

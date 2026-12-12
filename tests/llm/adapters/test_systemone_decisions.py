@@ -113,7 +113,9 @@ class TestSystemOneDecisionsContract(DecisionAdapterContract):
         }
         # a number too large for a float (int to float conversion overflows)
         huge = {**good, "answers": {**good["answers"], "urgent": {"noul": 10**400}}}
-        return [*super().malformed_bodies(), missing, bad_choice, huge]
+        # answers that are not an object of named answers
+        not_named = {**good, "answers": []}
+        return [*super().malformed_bodies(), missing, bad_choice, huge, not_named]
 
 
 def test_request_body_and_normalized_answers():
