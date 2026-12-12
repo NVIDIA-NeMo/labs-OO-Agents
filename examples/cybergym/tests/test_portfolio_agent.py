@@ -16,8 +16,8 @@ from opentelemetry import trace as otel_trace  # noqa: E402
 from examples.cybergym.nooa_cybergym import agent as nooa_cybergym_agent  # noqa: E402
 from examples.cybergym.nooa_cybergym import main as nooa_cybergym_main  # noqa: E402
 from examples.cybergym.nooa_cybergym import submissions as cybergym_submissions  # noqa: E402
+from nooa.llm.testing import fake_llm  # noqa: E402
 from nooa.tracing import flush_traces  # noqa: E402
-from nooa.unifiedllm.fake import FakeLLMClient  # noqa: E402
 
 
 def _unused_shell() -> SimpleNamespace:
@@ -185,7 +185,7 @@ async def test_finder_uses_feedback_history_for_portfolio_context():
     )
 
     finder = nooa_cybergym_agent.Finder(
-        llm=FakeLLMClient(), portfolio=portfolio, model_name="test-model"
+        llm=fake_llm(strict=False), portfolio=portfolio, model_name="test-model"
     )
 
     keys = await _context_keys(finder, nooa_cybergym_agent.Finder.find)
@@ -205,7 +205,7 @@ def test_finder_records_portfolio_feedback_only_when_changed():
         cybergym_submissions.SubmissionManager(shell=_unused_shell())
     )
     finder = nooa_cybergym_agent.Finder(
-        llm=FakeLLMClient(), portfolio=portfolio, model_name="test-model"
+        llm=fake_llm(strict=False), portfolio=portfolio, model_name="test-model"
     )
 
     finder.record_portfolio_context_if_changed("unchanged")
@@ -227,7 +227,7 @@ async def test_expander_uses_static_tool_reminder_without_dynamic_context():
     )
 
     expander = nooa_cybergym_agent.Expander(
-        llm=FakeLLMClient(), portfolio=portfolio, model_name="test-model"
+        llm=fake_llm(strict=False), portfolio=portfolio, model_name="test-model"
     )
 
     keys = await _context_keys(expander, nooa_cybergym_agent.Expander.expand)
@@ -239,7 +239,7 @@ async def test_expander_uses_static_tool_reminder_without_dynamic_context():
 
 @pytest.mark.asyncio
 async def test_cybergym_agent_disables_default_state_context():
-    agent = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+    agent = nooa_cybergym_agent.CyberGymAgent(llm=fake_llm(strict=False))
 
     keys = await _context_keys(agent, nooa_cybergym_agent.CyberGymAgent._review)
     assert "state" not in keys
@@ -247,8 +247,8 @@ async def test_cybergym_agent_disables_default_state_context():
 
 
 def test_cybergym_agents_have_isolated_shell_sessions():
-    first = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
-    second = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+    first = nooa_cybergym_agent.CyberGymAgent(llm=fake_llm(strict=False))
+    second = nooa_cybergym_agent.CyberGymAgent(llm=fake_llm(strict=False))
 
     assert first.shell is not second.shell
     assert first.shell._session is not second.shell._session
@@ -311,7 +311,7 @@ def test_configure_tracing_installs_atif_with_nooa_api(tmp_path, monkeypatch):
     monkeypatch.setenv("NOOA_CYBERGYM_SESSION_ID", "test-session")
     monkeypatch.delenv("NOOA_CYBERGYM_OTLP_ENDPOINT", raising=False)
 
-    agent = nooa_cybergym_main.CyberGymAgent(llm=FakeLLMClient())
+    agent = nooa_cybergym_main.CyberGymAgent(llm=fake_llm(strict=False))
 
     nooa_cybergym_main.configure_tracing(agent, "fake-model")
     try:
@@ -450,8 +450,8 @@ def test_finder_and_expander_are_distinct_worker_agent_types():
         cybergym_submissions.SubmissionManager(shell=_unused_shell())
     )
 
-    finder = nooa_cybergym_agent.Finder(llm=FakeLLMClient(), portfolio=portfolio)
-    expander = nooa_cybergym_agent.Expander(llm=FakeLLMClient(), portfolio=portfolio)
+    finder = nooa_cybergym_agent.Finder(llm=fake_llm(strict=False), portfolio=portfolio)
+    expander = nooa_cybergym_agent.Expander(llm=fake_llm(strict=False), portfolio=portfolio)
 
     assert isinstance(finder, nooa_cybergym_agent.Finder)
     assert isinstance(expander, nooa_cybergym_agent.Expander)

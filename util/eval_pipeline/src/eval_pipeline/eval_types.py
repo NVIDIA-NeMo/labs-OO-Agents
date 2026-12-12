@@ -66,13 +66,16 @@ class ModelSpec(BaseModel):
     # Reasoning model parameters
     reasoning_effort: str | None = None  # "low", "medium", "high" for reasoning models
     max_thinking_tokens: int | None = None  # Cap on reasoning tokens (nvext)
-    # Retry configuration (for handling transient failures)
-    max_retries: int | None = None  # Max retry attempts (default: 3 if retry enabled)
-    retry_on_empty_content: bool = False  # Retry when reasoning models return empty content
+    # Retries of rate limits and transient failures (default: the LLM's, 3)
+    max_retries: int | None = None
     # Cache control (NVIDIA inference API caches by default, bad for pass@k diversity)
     no_cache: bool = False
-    # Client type: "completion" (default) or "responses" (Responses API)
+    # API format of an inline model: "completion" (default, Chat Completions)
+    # or "responses" (Responses API)
     client_type: str | None = None
+    # Alias of a model in the nooa model config (model_config.yaml); the
+    # fields above are then overrides of that entry
+    config_alias: str | None = None
 
 
 class ScoreDetail(BaseModel):
@@ -237,7 +240,7 @@ class AgentSpec(BaseModel):
     agent_module: str  # e.g. "tests.capability.agents.sentiment"
     agent_class: str  # e.g. "SentimentAgent"
     method: str  # e.g. "classify_single"
-    client_config: dict[str, Any]  # CompletionClient kwargs
+    client_config: dict[str, Any]  # ModelSpec fields of the agent's model ({}: no LLM)
     agent_file: str | None = None  # File path for file-based agents (--agent flag)
 
 

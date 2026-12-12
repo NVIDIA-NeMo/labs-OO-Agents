@@ -22,11 +22,11 @@ tools. No separate installation step is needed.
 
 ```python
 from eval_pipeline import Evaluator, ExactMatchScorer
-from nooa.unifiedllm import CompletionClient
+from nooa.llm import load_llm
 
-# Create your LLM clients
-gpt4 = CompletionClient(model="openai/gpt-4", api_key="...")
-claude = CompletionClient(model="anthropic/claude-3", api_key="...")
+# Load your LLMs (aliases of your model_config.yaml)
+gpt4 = load_llm("gpt-4")
+claude = load_llm("claude")
 
 # Create evaluator
 evaluator = Evaluator(
@@ -250,6 +250,10 @@ models:
     endpoint: https://...        # API endpoint
     api_key_env: ENV_VAR_NAME    # Environment variable with API key
     max_tokens: 4096             # Max output tokens
+    # client_type: responses     # Responses API instead of Chat Completions
+  judge:                         # A model of the nooa model config (model_config.yaml)
+    registry: judge-alias        # Its alias; the other keys override the entry
+    max_tokens: 2048
 
 # Which models to use for agent evaluation
 agent_models:

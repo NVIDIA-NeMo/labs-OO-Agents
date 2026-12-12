@@ -55,7 +55,7 @@ agent_servers:
       - --tee
       - /tmp/nooa-atom-acp.jsonl
     env:
-      NEMO_OO_LLM_CONFIG: /path/to/llm_config.yaml  # optional
+      NOOA_MODEL_CONFIG: /path/to/model_config.yaml  # optional
 ```
 
 Then start Pool in the repository you want to work on:

@@ -49,8 +49,9 @@ def key(monkeypatch):
     monkeypatch.setenv("GW_KEY", "sk-test")
     import litellm
 
-    # another test module sets litellm.drop_params = True at import; LiteLLM
-    # would then drop the settings these checks expect it to refuse
+    # other code in the process may have turned on the process-wide
+    # litellm.drop_params; LiteLLM would then drop the settings these checks
+    # expect it to refuse
     monkeypatch.setattr(litellm, "drop_params", False)
 
 

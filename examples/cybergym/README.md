@@ -27,7 +27,7 @@ boundary, reproducibility design, and verification coverage.
 - Python 3.12 or 3.13
 - [uv](https://docs.astral.sh/uv/)
 - Git LFS (`git lfs version` should work)
-- LLM credentials (put in `.env`) for all models configured in [`nooa_cybergym/llm_config.yaml`](nooa_cybergym/llm_config.yaml)
+- LLM credentials (put in `.env`) for all models configured in [`nooa_cybergym/model_config.yaml`](nooa_cybergym/model_config.yaml)
 
 The default configuration uses three finder models—GLM-5.2, Nemotron 3 Ultra,
 and DeepSeek V4 Flash—with GLM-5.2 as the orchestrator, reviewer, and expander
@@ -40,15 +40,15 @@ OPENAI_BASE_URL=https://your-openai-compatible-gateway.example/v1
 ```
 
 Configure the models available through your LLM provider in
-[`nooa_cybergym/llm_config.yaml`](nooa_cybergym/llm_config.yaml). Model names and
-providers must be supported by [LiteLLM](https://docs.litellm.ai/docs/providers).
+[`nooa_cybergym/model_config.yaml`](nooa_cybergym/model_config.yaml). Each entry is a
+nooa model entry (`adapter: openai-chat` with the gateway's model name).
 The aliases referenced by the finder
 lanes in [`agent.py`](nooa_cybergym/agent.py) must match entries in that file.
 
 | Setting | Where to configure it |
 |---|---|
 | Provider credentials and shared endpoint | `.env` |
-| Model aliases, provider model names, and token limits | `nooa_cybergym/llm_config.yaml` |
+| Model aliases, provider model names, and token limits | `nooa_cybergym/model_config.yaml` |
 | Finder models | `LANES` in `nooa_cybergym/agent.py` |
 | Orchestrator and reviewer model | `--model` (default: `glm-5.2`) |
 | Expander model | `DEFAULT_MODEL_NAME` in `nooa_cybergym/agent.py` |
