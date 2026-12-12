@@ -138,6 +138,13 @@ class SessionClosedError(RuntimeError):
     """The session is closed."""
 
 
+class ModelSelectionRequiredError(ValueError):
+    """The saved model did not load: the user must choose a model before any new turn.
+
+    The message names the saved alias (``Session.model_notice``).
+    """
+
+
 def type_name(value: Any) -> str:
     """``module:qualname`` of a value's class, as recorded for typed re-loading.
 
@@ -345,8 +352,11 @@ class Session:
         # The reasoning level ``_loaded_llm`` was loaded with (None: its default).
         self._loaded_level: str | None = None
         # Why the saved model did not load when the session opened (None: it
-        # did); the session then has no model until set_model picks one.
+        # did); the session then has no model until set_model picks one, and
+        # no turn runs (check_model_selection).
         self._model_error = model_error
+        # A host pause (pause_dispatch) that a model selection must not lift.
+        self._dispatch_paused = False
         # Set when the saved reasoning level no longer loads and the model's
         # default is used instead; cleared by the next set_model/set_reasoning.
         self._reasoning_notice: str | None = None
@@ -464,6 +474,9 @@ class Session:
             if self.options.experimental_done_reflection
             else None,
         )
+        if self.model_selection_required or self._dispatch_paused:
+            # Queued and replayed input waits for a model (or the host's resume).
+            self._agent.turns.pause()
 
     async def _after_turn_settled(self, event: TurnSettled) -> None:
         # _settle set this only after successful delivery and durable settlement.
@@ -591,6 +604,7 @@ class Session:
     def _ensure_external_admission(self) -> None:
         """Reject new external work while allowing durable internal deliveries."""
         self._ensure_open()
+        self.check_model_selection()
         if self._agent.turns.dispatch_error is not None:
             raise TurnFailedError(
                 "dispatch is blocked; repair and resume_dispatch()",
@@ -612,6 +626,7 @@ class Session:
         Synchronous, so a caller can fence several sessions before its first await;
         ``resume_dispatch`` lifts the gate, ``close`` makes it permanent.
         """
+        self._dispatch_paused = True
         self._agent.turns.pause()
 
     def resume_dispatch(self) -> None:
@@ -619,10 +634,14 @@ class Session:
 
         Previously failed prompt outcomes remain failed; use a new prompt or
         observe updates for retries. Crash replay remains never-consumed only.
+        While the session waits for a model selection this raises
+        ``ModelSelectionRequiredError`` and nothing resumes.
         """
         self._ensure_open()
+        self.check_model_selection()
         self._admit_leftover_steers()  # repaired ledger: explicit buffered-steer retry
         self._recording_error = None
+        self._dispatch_paused = False
         self._agent.turns.resume()
 
     async def submit(
@@ -1438,10 +1457,22 @@ class Session:
         emitted. The new model starts from its default reasoning level.
         A model that lacks what the agent requires (its ``require=``) is
         refused here with a ``ConfigError``, before anything is recorded.
+
+        This is also how a session whose saved model did not load gets a
+        model again: once the choice is recorded, prompts are accepted and
+        turns resume, unless something else holds them (a host's
+        ``pause_dispatch``, a recording or dispatch failure, or close). A
+        failed choice leaves the session waiting for one.
+
+        An empty ``alias`` is a ``ValueError``, raised before anything is
+        loaded or recorded: only a new session starts on the default model.
         """
+        if not isinstance(alias, str) or not alias.strip():
+            raise ValueError("set_model() needs a model alias")
         if self._llm_factory is None:
             raise RuntimeError("set_model() needs the registry's llm_factory to load models")
         self._ensure_open()
+        waiting = self.model_selection_required
         llm = self._llm_factory(alias, self.options.workspace)
         self._check_requirements(llm)
         # Recorded now: a load before the next turn resumes on this model.
@@ -1451,6 +1482,15 @@ class Session:
         self._pending_model = (alias, None, llm)
         self._reasoning_notice = None
         self._emit(ModelChangedUpdate(session_id=self.id, model=alias))
+        if (
+            waiting
+            and self._started
+            and not self.closing
+            and not self._dispatch_paused
+            and self._recording_error is None
+            and self._agent.turns.dispatch_error is None
+        ):
+            self._agent.turns.resume()
 
     async def _apply_pending_model(self) -> None:
         pending, self._pending_model = self._pending_model, None
@@ -1515,11 +1555,31 @@ class Session:
 
         offer(load)
 
+    @property
+    def model_selection_required(self) -> bool:
+        """Whether the saved model did not load and no model was chosen since.
+
+        No new prompt is accepted then (``check_model_selection``) and no
+        turn runs; the history, commands that do not start a turn and
+        ``set_model`` still work.
+        """
+        return self._model_error is not None and self._pending_model is None
+
+    def check_model_selection(self) -> None:
+        """Raise ``ModelSelectionRequiredError`` while the session waits for a model choice.
+
+        Its message names the saved alias and asks the user to choose a
+        model (``model_notice``). Nothing is recorded or queued.
+        """
+        if self.model_selection_required:
+            raise ModelSelectionRequiredError(self.model_notice())
+
     def model_notice(self) -> str | None:
         """The message for the user when the saved model did not load; None otherwise.
 
         The session then has no model until the user picks one
-        (``set_model``: the client's model selector).
+        (``set_model``: the client's model selector); until then prompts
+        are refused with this message (``check_model_selection``).
         """
         if self._pending_model is not None:
             return None
@@ -1557,19 +1617,22 @@ class Session:
         The session's alias is loaded again with that level (the registry's
         ``llm_factory``) and swapped in before the next turn, as with
         ``set_model``. The level is recorded (``info.reasoning``, and the
-        store, so a load restores it) and announced with a
-        ``ReasoningChangedUpdate``. A later ``set_model`` resets it: the new
+        store, so a load restores it, saved with the alias it was chosen
+        for) and announced with a ``ReasoningChangedUpdate``. A later ``set_model`` resets it: the new
         model starts from its default. ``None`` goes back to the model's
         default. A same-model child keeps the model it shares until it
         switches itself.
 
         Raises:
+            ModelSelectionRequiredError: While the saved model did not load
+                and no model was chosen since (``check_model_selection``).
             ValueError: If the model does not offer ``level``.
             RuntimeError: Without an ``llm_factory`` or a model to reload.
             ConfigError: If the model loaded with ``level`` lacks what the
                 agent requires; nothing is recorded then.
         """
         self._ensure_open()
+        self.check_model_selection()
         capabilities = _capabilities(self._next_llm())
         levels = tuple(getattr(capabilities, "reasoning_levels", None) or ())
         if level is not None and level not in levels:
@@ -1582,7 +1645,12 @@ class Session:
         llm = self._llm_factory(alias, self.options.workspace, **settings)
         self._check_requirements(llm)
         # Saved first (as in set_model): a failed write leaves no reload pending.
-        self.handle.set_reasoning(level)
+        if self.handle.info.model != alias:
+            # A session on the host's default model has no saved alias: the
+            # level is saved with the model it was chosen for, in one record.
+            self.handle.set_model(alias, reasoning=level)
+        else:
+            self.handle.set_reasoning(level)
         self._pending_model = (alias, level, llm)
         self._reasoning_notice = None
         self.info.reasoning = level

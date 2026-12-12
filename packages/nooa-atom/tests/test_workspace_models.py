@@ -185,3 +185,107 @@ def test_an_old_llm_config_file_is_not_read_and_the_error_says_to_rename(workspa
     with pytest.raises(ConfigError, match=r"rename the file to model_config\.yaml") as info:
         load_workspace_llm("mine", workspace)
     assert str(old) in str(info.value)
+
+
+@pytest.mark.parametrize("content", ["models: [", "models: []", "[not, a, mapping]"])
+def test_a_model_config_that_cannot_be_read_is_its_own_error_and_recovers(workspace, content):
+    from nooa_atom.workspace.models import ModelConfigurationError
+
+    path = write_models(workspace_file(workspace), healthy="openai/gpt-4o")
+    assert "healthy" in workspace_models(workspace)
+    path.write_text(content, encoding="utf-8")
+    for _ in range(2):  # not cached as an empty configuration
+        with pytest.raises(ModelConfigurationError, match="repair the file and try again"):
+            workspace_models(workspace)
+    # Still a ConfigError for callers that catch any model configuration error.
+    assert issubclass(ModelConfigurationError, ConfigError)
+    write_models(path, healthy="openai/gpt-4o")
+    assert "healthy" in workspace_models(workspace)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_an_unreadable_model_config_is_not_cached_as_empty(workspace, monkeypatch, warm):
+    from nooa_atom.workspace.models import ModelConfigurationError
+
+    path = write_models(workspace_file(workspace), healthy="openai/gpt-4o")
+    if warm:
+        assert "healthy" in workspace_models(workspace)
+    # A changed file, so a warm cache is read again.
+    write_models(path, healthy="openai/gpt-4o", added="openai/gpt-4o")
+    read_text = Path.read_text
+
+    def unreadable(self, *args, **kwargs):
+        if self.resolve() == path.resolve():
+            raise PermissionError("temporarily unreadable")
+        return read_text(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", unreadable)
+        with pytest.raises(ModelConfigurationError, match="temporarily unreadable"):
+            workspace_models(workspace)
+    assert set(workspace_models(workspace)) == {"healthy", "added"}
+
+
+def test_an_unknown_alias_is_not_a_configuration_read_error(workspace):
+    from nooa_atom.workspace.models import ModelConfigurationError
+
+    write_models(workspace_file(workspace), healthy="openai/gpt-4o")
+    with pytest.raises(ConfigError) as caught:
+        load_workspace_llm("removed", workspace)
+    assert not isinstance(caught.value, ModelConfigurationError)
+
+
+_SECRET_CASES = [
+    # A flow mapping that is never closed.
+    "models:\n  a: {api_key: sk-SECRET-123, adapter: fake\n",
+    # An alias, a plain tag and a tag with escaped quotes the parser quotes back.
+    "models:\n  a:\n    api_key: *sk-SECRET-123\n",
+    "models:\n  a:\n    api_key: !sk-SECRET-123 x\n",
+    "models:\n  a:\n    api_key: !a%27sk-SECRET-123%22 x\n",
+    # A quoted value that is never closed.
+    "models:\n  a:\n    api_key: 'sk-SECRET-123\n",
+]
+
+
+def _chain_text(exc: BaseException) -> str:
+    import traceback
+
+    return "".join(traceback.format_exception(exc))
+
+
+@pytest.mark.parametrize("content", _SECRET_CASES)
+def test_a_config_value_is_not_quoted_in_the_error_or_the_log(workspace, content, caplog):
+    from nooa_atom.workspace.models import ModelConfigurationError
+
+    path = workspace_file(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    with caplog.at_level("DEBUG"), pytest.raises(ModelConfigurationError) as caught:
+        workspace_models(workspace)
+    message = str(caught.value)
+    assert "SECRET" not in message
+    assert "SECRET" not in caplog.text
+    # Nothing chained keeps the parser's text, which quotes the source.
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    assert "SECRET" not in _chain_text(caught.value)
+    assert f"invalid YAML at {path.resolve()} line " in message and " column " in message
+
+
+async def test_the_reflection_log_does_not_quote_a_broken_config(workspace, caplog):
+    from nooa_atom.agent.agent import AtomAgent
+
+    from nooa.llm.testing import fake_llm
+
+    path = workspace_file(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_SECRET_CASES[3], encoding="utf-8")
+    agent = AtomAgent(cwd=workspace, llm=fake_llm(strict=False))
+    try:
+        agent.set_model_loader(lambda **settings: load_workspace_llm("a", workspace, **settings))
+        with caplog.at_level("DEBUG"):
+            assert agent._reflection_model() is agent.llm
+        assert "The reflection's model could not be loaded" in caplog.text
+        assert "invalid YAML at " in caplog.text
+        assert "SECRET" not in caplog.text
+    finally:
+        await agent.aclose()

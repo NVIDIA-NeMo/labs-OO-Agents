@@ -61,6 +61,7 @@ from nooa_atom.session.store import (
     SessionStore,
 )
 from nooa_atom.session.tracing import trace_in_relay, trace_in_tree, trace_under_caller
+from nooa_atom.workspace.models import ModelConfigurationError
 
 logger = logging.getLogger(__name__)
 
@@ -147,8 +148,14 @@ class SessionRegistry:
         for the factory's default, which its ``resolve`` names and the
         session records as ``info.model``. A loaded session also gets its
         saved reasoning level (``reasoning_level=``). When a saved model no
-        longer loads, the session opens without one and its
-        ``model_notice()`` asks the user to pick one (``set_model``).
+        longer loads, the session opens without one: its history stays
+        readable, but every new prompt is refused with
+        ``ModelSelectionRequiredError`` (``model_notice()`` says why) until
+        the user picks a model (``set_model``). No other model stands in. A
+        saved session that never recorded a model reopens on the factory's
+        current default, which may have changed since. A model configuration
+        that can't be read is a ``ModelConfigurationError``: the load fails,
+        to be retried after the file is repaired.
         Models are not closed per session: the host closes the shared
         connections once at shutdown (``nooa.llm.close_llm_connections``).
         """
@@ -344,6 +351,8 @@ class SessionRegistry:
             if callable(resolve):
                 try:
                     alias = resolve(options.model, options.workspace) or options.model
+                except ModelConfigurationError:
+                    raise  # the file must be repaired: not a model that no longer loads
                 except ConfigError as exc:
                     # The default model cannot be named (a broken model config):
                     # a saved session still opens, without a model, as when
@@ -421,10 +430,13 @@ class SessionRegistry:
 
         Returns ``(llm, level, error, notice)``. A level the model no longer
         accepts falls back to its default (``level`` is then ``None``) and
-        ``notice`` tells the user so (``Session.model_notice``). A
-        model that does not load at all (its alias was removed or changed in
-        the model config) is not an error here: the session opens without a
-        model and ``error`` says why.
+        ``notice`` tells the user so (``Session.model_notice``). A model that
+        does not load at all (its alias was removed or changed in the model
+        config) is not an error here: the session opens without a model,
+        ``error`` says why, and turns wait until the user picks a model. No
+        other model is loaded in its place: a default the user did not
+        choose could cost money they did not expect. A model configuration
+        that can't be read (``ModelConfigurationError``) fails the load.
         """
         factory = self.llm_factory
         assert factory is not None
@@ -433,6 +445,8 @@ class SessionRegistry:
         if level:
             try:
                 return factory(alias, options.workspace, reasoning_level=level), level, None, None
+            except ModelConfigurationError:
+                raise
             except Exception as exc:
                 notice = (
                     f"This session's reasoning level {level!r} could not be loaded with "
@@ -449,9 +463,12 @@ class SessionRegistry:
                 )
         try:
             return factory(alias, options.workspace), None, None, notice
+        except ModelConfigurationError:
+            raise
         except Exception as exc:
             logger.warning(
-                "Session %s: its model %r could not be loaded; it opens without a model",
+                "Session %s: its model %r could not be loaded; it opens without a model "
+                "and waits for the user to choose one",
                 handle.id,
                 alias,
                 exc_info=True,

@@ -232,7 +232,11 @@ def default_llm_factory() -> LLMFactory:
     ``NOOA_MODEL`` (read when the factory is made), else the session
     workspace's ``atom.default_model`` setting, else the first alias its
     model configuration names (``nooa_atom.workspace.models.default_model``).
-    Without any of them a load is a ``ConfigError``.
+    Without any of them a load is a ``ConfigError``. The default applies to
+    new sessions and to saved sessions that never recorded a model (they
+    reopen on the current default, which may have changed). A saved
+    session whose recorded model no longer loads waits for the user to
+    choose one (``SessionRegistry``).
     """
     return WorkspaceLLMFactory(
         default=os.environ.get("NOOA_MODEL") or None,
