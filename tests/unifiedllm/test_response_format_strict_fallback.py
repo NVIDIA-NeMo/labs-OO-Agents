@@ -333,9 +333,11 @@ class TestResponsesToolSchemaFallback:
     """The return_result tool for tuple/set must yield a Responses-API-safe schema."""
 
     def _convert(self, return_type):
+        from nooa.runtime._legacy_llm import _old_tool
         from nooa.unifiedllm.unifiedllm import ResponsesClient
 
-        tool = CodeActStrategy()._build_return_result_tool(return_type, "meth")
+        # The strategy's tool as the bridge hands it to the old client.
+        tool = _old_tool(CodeActStrategy()._build_return_result_tool(return_type, "meth"))
         # _convert_tool_to_schema is a plain method using only `self`-free helpers.
         return ResponsesClient._convert_tool_to_schema(object.__new__(ResponsesClient), tool)
 

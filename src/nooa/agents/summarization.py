@@ -34,20 +34,14 @@ from nooa.agentdoc import hidden
 from nooa.config.strategy_config import PredictConfig
 from nooa.decorators import strategy
 from nooa.metaclass import no_trace
+from nooa.runtime._legacy_llm import legacy_incomplete
 from nooa.strategies import PredictStrategy
 
 logger = logging.getLogger(__name__)
 
 _in_summary_fork = contextvars.ContextVar("in_summary_fork", default=False)
-
-
-def copy_request_structure(value: Any) -> Any:
-    """Copy nested lists and dictionaries; preserve response objects and other values."""
-    if isinstance(value, dict):
-        return {key: copy_request_structure(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [copy_request_structure(item) for item in value]
-    return value
+# Upper bound on the summary requests of one forced compaction (compact_now).
+_MAX_COMPACTION_PASSES = 6
 
 
 # CodeAct tools whose ``code`` argument may carry a final ``return_result``.
@@ -594,6 +588,123 @@ class SummarizationAgent(Agent):
 
     @hidden
     @no_trace
+    def _compaction_keep(self) -> int:
+        """How many of the most recent events a forced compaction keeps as they are."""
+        keep = getattr(getattr(self, "config", None), "preserve_recent", None)
+        return keep if isinstance(keep, int) and keep >= 0 else 2
+
+    @hidden
+    @no_trace
+    async def compact_now(self) -> bool:
+        """Summarize the older history now and apply it at once; True if the history changed.
+
+        The runtime calls this when the model refused a request as too long
+        for its context window (forced compaction); it then rebuilds the
+        request and sends it once more. Every event older than the most
+        recent ones (``preserve_recent`` of the config, else 2) collapses
+        into summaries. A summary still running is awaited and applied first.
+
+        The older history is usually too long for one summary request too, so
+        it is summarized in passes, oldest first: each pass takes the oldest
+        events that fit the summary LLM's input budget (``_input_token_budget``,
+        its context window less the reply reserve) and collapses them into one
+        summary, which the next pass summarizes again with the following
+        events. A pass that fails is tried once more with half as much. At most
+        ``_MAX_COMPACTION_PASSES`` passes; a failure leaves the history as the
+        passes before it left it. Returns False when nothing changed.
+        """
+        manager = self.target_event_manager
+        if manager is None or _in_summary_fork.get():
+            return False
+        if self._pending_task is not None:
+            await asyncio.gather(self._pending_task, return_exceptions=True)
+            self._apply_pending_summary()
+        budget = self._input_token_budget()
+        count = self._input_token_counter()
+        keep = self._compaction_keep()
+        changed = False
+        for _ in range(_MAX_COMPACTION_PASSES):
+            pairs = list(manager.items())
+            selected = pairs[:-keep] if keep else pairs
+            # After a pass the summary is the oldest event: done once it is alone.
+            if not selected or (changed and len(selected) < 2):
+                break
+            chunk, size = self._compaction_chunk(selected, budget, count, merge=changed)
+            start, end = chunk[0][0], chunk[-1][0]
+            try:
+                text = self._render_range_to_markdown(start, end, model_visible_only=True)
+            except Exception:
+                logger.warning(
+                    "Could not prepare the summary source; history is unchanged", exc_info=True
+                )
+                break
+            summary = await self._forced_summary(text, start, end) if text else None
+            if not summary:
+                if len(chunk) <= (2 if changed else 1):
+                    break  # nothing smaller left to try
+                budget = max(1, size // 2)
+                continue
+            try:
+                manager.collapse(start, end, summary)
+            except Exception:
+                logger.warning("Failed to apply the forced summary", exc_info=True)
+                break
+            changed = True
+            if end == selected[-1][0]:
+                break
+        return changed
+
+    @hidden
+    @no_trace
+    def _compaction_chunk(
+        self,
+        selected: list[tuple[str, "EventBase"]],
+        budget: int | None,
+        count: "Callable[[str], int]",
+        *,
+        merge: bool,
+    ) -> tuple[list[tuple[str, "EventBase"]], int]:
+        """The oldest events of ``selected`` that fit ``budget`` tokens, and their size.
+
+        Sized like ``_render_range_to_markdown`` renders them. At least one
+        event, or two when ``merge`` (the first is the previous pass's summary,
+        which alone makes no progress). Without a budget, all of ``selected``.
+        """
+        rendered = self._rendered_events(selected, model_visible_only=True)
+        sizes = {tag: count(text) + 4 for tag, text in rendered}
+        minimum = 2 if merge else 1
+        chunk: list[tuple[str, EventBase]] = []
+        used = 0
+        for tag, event in selected:
+            cost = sizes.get(tag, 0)
+            if budget is not None and len(chunk) >= minimum and used + cost > budget:
+                break
+            chunk.append((tag, event))
+            used += cost
+        return chunk, used
+
+    @hidden
+    @no_trace
+    async def _forced_summary(self, text: str, start: str, end: str) -> str | None:
+        """Summarize ``text`` (events ``start``..``end``) as a separate task; None on failure."""
+        from nooa.context_blocks.scoped import _scoped_blocks_var
+        from nooa.runtime.actor import _decorator_context_var
+
+        # A separate task, not a nested continuation of the parent's prompt.
+        token = _in_summary_fork.set(True)
+        decorator_token = _decorator_context_var.set(None)
+        scoped_token = _scoped_blocks_var.set(None)
+        try:
+            await self._run_summarization(text, start, end)
+        finally:
+            _scoped_blocks_var.reset(scoped_token)
+            _decorator_context_var.reset(decorator_token)
+            _in_summary_fork.reset(token)
+        summary, self._pending_summary = self._pending_summary, None
+        return summary if isinstance(summary, str) and summary.strip() else None
+
+    @hidden
+    @no_trace
     def _apply_pending_summary(self) -> None:
         """Apply a completed summary to the target event manager.
 
@@ -665,6 +776,51 @@ class SummarizationAgent(Agent):
 
     @hidden
     @no_trace
+    def _rendered_events(
+        self, events: "Sequence[tuple[str, EventBase]]", *, model_visible_only: bool = False
+    ) -> list[tuple[str, str]]:
+        """``(tag, markdown)`` of each event as the summary source shows it.
+
+        ``model_visible_only`` skips records the model never sees (metadata,
+        runtime and empty events).
+        """
+        if model_visible_only:
+            from nooa.context_view import is_model_visible
+
+            events = [(tag, event) for tag, event in events if is_model_visible(event)]
+        if not events:
+            return []
+
+        from nooa.context_blocks import (
+            BlockMetadata,
+            ResolvedBlock,
+            Role,
+            format_message_content,
+        )
+        from nooa.context_blocks.utils import truncating_pformat
+
+        event_format = None
+        if self._target_agent is not None:
+            target_truncation = getattr(self._target_agent, "_truncation", None)
+            if target_truncation is not None:
+                event_format = target_truncation.event_format
+        format_kwargs = event_format.model_dump() if event_format is not None else {}
+
+        rendered: list[tuple[str, str]] = []
+        for tag, event in events:
+            event_role = getattr(event, "_role", Role.USER)
+            body = truncating_pformat(event, **format_kwargs)
+            block = ResolvedBlock(
+                key=f"event_{tag}",
+                content=body,
+                role=event_role,
+                metadata=BlockMetadata(tag=str(tag)),
+            )
+            rendered.append((tag, format_message_content(block, "markdown")))
+        return rendered
+
+    @hidden
+    @no_trace
     def _render_range_to_markdown(
         self, start_tag: str, end_tag: str, *, model_visible_only: bool = False
     ) -> str:
@@ -686,40 +842,11 @@ class SummarizationAgent(Agent):
             return ""
 
         events = self._get_events_in_range(start_tag, end_tag)
-        if model_visible_only:
-            from nooa.context_view import is_model_visible
-
-            events = [(tag, event) for tag, event in events if is_model_visible(event)]
-
-        if not events:
+        rendered = [
+            text for _, text in self._rendered_events(events, model_visible_only=model_visible_only)
+        ]
+        if not rendered:
             return ""
-
-        from nooa.context_blocks import (
-            BlockMetadata,
-            ResolvedBlock,
-            Role,
-            format_message_content,
-        )
-        from nooa.context_blocks.utils import truncating_pformat
-
-        event_format = None
-        if self._target_agent is not None:
-            target_truncation = getattr(self._target_agent, "_truncation", None)
-            if target_truncation is not None:
-                event_format = target_truncation.event_format
-        format_kwargs = event_format.model_dump() if event_format is not None else {}
-
-        rendered: list[str] = []
-        for tag, event in events:
-            event_role = getattr(event, "_role", Role.USER)
-            body = truncating_pformat(event, **format_kwargs)
-            block = ResolvedBlock(
-                key=f"event_{tag}",
-                content=body,
-                role=event_role,
-                metadata=BlockMetadata(tag=str(tag)),
-            )
-            rendered.append(format_message_content(block, "markdown"))
 
         # Total-input cap. Per-event ``event_format`` bounds each event's fields,
         # but the SUM across a long range can still exceed the summarizer's own
@@ -785,7 +912,7 @@ class SummarizationAgent(Agent):
 
     @hidden
     @no_trace
-    def _summary_budget_tokens(self, client: Any, params: dict[str, Any] | None = None) -> int:
+    def _summary_budget_tokens(self, client: Any) -> int:
         """Tokens a summary may use: ``config.summary_window_fraction`` of ``client``'s usable input window.
 
         Falls back to ``config.target_chars`` (about four characters per token)
@@ -795,7 +922,6 @@ class SummarizationAgent(Agent):
                 client,
                 self.config.summary_window_fraction,
                 fallback=None,
-                request_params=params,
             )
             if client is not None
             else None
@@ -825,18 +951,17 @@ def context_budget(
     percent: float = 0.8,
     fallback: int | None = 100_000,
     *,
-    request_params: dict[str, Any] | None = None,
     fallback_reserve: int = 0,
 ) -> int | None:
     """Calculate a percentage of the usable input window, after the reply reserve.
 
     Args:
-        llm: LLM instance with ``context_window`` attribute (``context_limit``
-             also accepted for historical callers)
+        llm: The LLM; its window is ``capabilities.context_window`` (an object
+             with a ``context_window`` attribute also works)
         percent: Fraction of context to use (0.0-1.0), default 0.8 (80%)
-        fallback: Value returned when the LLM doesn't expose either attribute
-        request_params: Effective per-call settings, including reasoning level.
-        fallback_reserve: Planning reserve when no reply limit is configured.
+        fallback: Value returned when the window is unknown
+        fallback_reserve: Planning reserve for the reply (the reply ceiling is
+             fixed when the LLM is loaded and is not known here).
 
     Returns:
         Token budget as integer.
@@ -849,11 +974,9 @@ def context_budget(
     if percent <= 0:
         raise ValueError("percent must be > 0")
 
-    from nooa.unifiedllm.limits import context_limits_for
+    from nooa.runtime.context_limits import llm_context_limits
 
-    limit = context_limits_for(
-        llm, request_params, fallback_reserve=fallback_reserve
-    ).usable_input_tokens
+    limit = llm_context_limits(llm, fallback_reserve=fallback_reserve).usable_input_tokens
     return max(1, int(limit * percent)) if limit is not None else fallback
 
 
@@ -912,7 +1035,9 @@ class TokenBudgetSummarizer(SummarizationAgent):
         active_ids = {event.id for event in self.event_manager.values()}
         if not all(task_id in active_ids for task_id in tasks):
             raise RuntimeError("Summary source task changed during dispatch")
-        if ctx.response is None or ctx.response.finish_reason in {"length", "error"}:
+        # A cut-off or refused reply raises OutputLimit or Refused.
+        # TODO(remove-unifiedllm): an old client returns them as finish_reason length/error.
+        if ctx.response is None or legacy_incomplete(ctx.response):
             raise RuntimeError("Summary response did not complete")
         return ctx
 
@@ -920,17 +1045,19 @@ class TokenBudgetSummarizer(SummarizationAgent):
     @no_trace
     async def _configure_summary_request(self, ctx: Any, nxt: Any) -> Any:
         """Add the configured instructions to a standalone summary request."""
-        ctx.messages = self._with_summary_instructions(ctx.messages)
+        ctx.request = self._with_summary_instructions(ctx.request)
         return await nxt(ctx)
 
     @hidden
     @no_trace
-    def _with_summary_instructions(self, messages: list[Any]) -> list[Any]:
-        """Add ``summary_instructions`` as a last user message, after the built-in instruction."""
+    def _with_summary_instructions(self, request: Any) -> Any:
+        """Add ``summary_instructions`` as a last user input, after the built-in instruction."""
+        from nooa.llm import Input
+
         text = self.config.summary_instructions
         if text is None or not text.strip():
-            return messages
-        return [*messages, {"role": "user", "content": text}]
+            return request
+        return request.model_copy(update={"turns": (*request.turns, Input(parts=(text,)))})
 
     @hidden
     @no_trace
@@ -1007,17 +1134,22 @@ class TokenBudgetSummarizer(SummarizationAgent):
             budget = context_budget(
                 ctx.client,
                 self._automatic_context_budget_percent,
-                request_params=ctx.params,
                 fallback_reserve=ctx.runtime.truncation_config.response_reserve_tokens,
             )
             self.config = self.config.model_copy(update={"max_tokens": budget})
         usage = ctx.response.usage if ctx.response is not None else None
+        used = usage.input_tokens if usage is not None else None
+        if usage is not None and used is None:
+            # The provider did not report the input: the rendered request's
+            # estimate stands in, never 0 tokens.
+            stats = getattr(ctx.agent, "context_stats", None)
+            used = getattr(stats, "prompt_tokens", None)
         if (
             self._unsub_llm is None
             or self._pending_task is not None
             or not pairs
-            or usage is None
-            or usage.input_tokens <= self.config.max_tokens
+            or used is None
+            or used <= self.config.max_tokens
             or ctx.client is None
         ):
             return ctx
@@ -1062,67 +1194,75 @@ class TokenBudgetSummarizer(SummarizationAgent):
     @no_trace
     async def _run_cached_summary(self, ctx: Any) -> None:
         """Append a summary instruction to the completed default-view request."""
+        from nooa.llm import Input, Text, ToolCall
         from nooa.runtime.middleware import LLMCallContext
 
         token = _in_summary_fork.set(True)
         try:
             assert self._pending_range is not None
             assert self.target_event_manager is not None
-            messages = copy_request_structure(ctx.messages)
-            params = copy_request_structure(ctx.params)
-            params.setdefault("output_model", None)
             start, end = self._pending_range
-            messages.append(
-                {
-                    "role": "user",
-                    "content": _summary_instruction(
-                        str(start),
-                        str(end),
-                        self._summary_budget_tokens(ctx.client, ctx.params),
-                        self.config.quote_max_chars,
-                    ),
-                }
+            # Same turns and tools (the cached prefix), no output type.
+            turns = (
+                *ctx.request.turns,
+                Input(
+                    parts=(
+                        _summary_instruction(
+                            str(start),
+                            str(end),
+                            self._summary_budget_tokens(ctx.client),
+                            self.config.quote_max_chars,
+                        ),
+                    )
+                ),
             )
-            messages = self._with_summary_instructions(messages)
+            request = self._with_summary_instructions(
+                ctx.request.model_copy(update={"turns": turns, "output_type": None})
+            )
 
             def attempt(extra: dict[str, Any]) -> Any:
-                # Fresh copies per attempt: middleware may edit a request in place,
+                # A fresh context per attempt: middleware may replace its request,
                 # and a retry must not see the first attempt's edits.
                 return ctx.model_copy(
-                    update={
-                        "messages": copy_request_structure(messages),
-                        "params": {**copy_request_structure(params), **extra},
-                        "response": None,
-                    }
+                    update={"request": request.model_copy(update=extra), "response": None}
                 )
 
-            async def dispatch(request: Any) -> Any:
-                request.response = await request.client.acall(request.messages, **request.params)
-                return request
+            async def dispatch(call: Any) -> Any:
+                from nooa.runtime.token_usage import acall_counting
 
-            async def ask(request: Any) -> tuple[Any, bool]:
+                call.response = await acall_counting(call.client, call.request)
+                return call
+
+            async def ask(call: Any) -> tuple[Any, bool]:
                 """Return the response and whether the dispatched request let the model call tools."""
                 assert self.target_event_manager is not None
                 result = cast(
                     LLMCallContext,
-                    await self.target_event_manager.run_middleware("llm_call", request, dispatch),
+                    await self.target_event_manager.run_middleware("llm_call", call, dispatch),
                 )
                 response = result.response
-                if response is None or response.finish_reason in {"length", "error"}:
+                # TODO(remove-unifiedllm): an old client's cut-off or refused reply.
+                if response is None or legacy_incomplete(response):
                     raise ValueError("Summary response did not complete")
-                sent = result.params or {}
+                sent = result.request
                 # Judge the request as dispatched: middleware may add tools. A
                 # retry only helps if the model could still pick a tool.
-                return response, bool(sent.get("tools")) and sent.get("tool_choice") != "none"
+                return response, bool(sent.tools) and sent.tool_use != "must_not"
+
+            def reply_text(response: Any) -> str:
+                return "".join(
+                    part.text for part in response.output.parts if isinstance(part, Text)
+                )
+
+            def reply_calls(response: Any) -> list[ToolCall]:
+                return [part for part in response.output.parts if isinstance(part, ToolCall)]
 
             def answer(response: Any, offered_tools: bool) -> Any:
-                if not response.tool_calls:
-                    return response.content
-                if (
-                    not offered_tools
-                    and isinstance(response.content, str)
-                    and response.content.strip()
-                ):
+                calls = reply_calls(response)
+                content = reply_text(response)
+                if not calls:
+                    return content
+                if not offered_tools and content.strip():
                     # Tool calls were off, yet the endpoint returned one beside the
                     # text (some servers do not enforce tool_choice "none"). The
                     # text is the answer, even when the cell holds a final value
@@ -1131,30 +1271,30 @@ class TokenBudgetSummarizer(SummarizationAgent):
                     logger.warning(
                         "Summary reply had a tool call although tool_choice was none; "
                         "using its text and ignoring %d tool call(s)",
-                        len(response.tool_calls),
+                        len(calls),
                     )
-                    return response.content
+                    return content
                 # Read CodeAct's final value as data, never as an invocation. A
                 # cell answer as short as "Checkpoint complete." is a completion
                 # signal, not a checkpoint: unusable, so it gets the retry.
-                text = _final_text_from_tool_calls(response.tool_calls)
+                text = _final_text_from_tool_calls(calls)
                 if isinstance(text, str) and len(text.strip()) < _MIN_CELL_CHECKPOINT_CHARS:
                     return None
                 return text
 
-            # tool_choice is decided from what the provider reports, not from the
-            # model name. Tools stay on until a retry with tool_choice "none" reads
-            # about as much from the cache as the last tools-on request did; then
-            # later summaries go straight to "none" and skip the wasted first
-            # answer. Every "none" request is measured again, so one clearly lower
-            # reading switches back. A provider that reports no cache counts reads
-            # as "cache lost": tools stay on and a cell answer costs one retry each
-            # time. That is deliberate, not a bug.
+            # Whether tool calls are off is decided from what the provider reports,
+            # not from the model name. Tools stay on until a retry with tool calls
+            # off (tool_use "must_not") reads about as much from the cache as the
+            # last tools-on request did; then later summaries start with tool calls
+            # off and skip the wasted first answer. Every tools-off request is
+            # measured again, so one clearly lower reading switches back. A provider
+            # that reports no cache counts reads as "cache lost": tools stay on and a
+            # cell answer costs one retry each time. That is deliberate, not a bug.
             # _summary_tools_off is only learned from a dispatched request that
             # carried tools, so it also covers tools that middleware adds.
             first: dict[str, Any] = {}
             if self._summary_tools_off:
-                first = {"tool_choice": "none"}
+                first = {"tool_use": "must_not"}
             response, offered_tools = await ask(attempt(first))
             if first:
                 self._note_tools_off_cache(response)
@@ -1165,13 +1305,13 @@ class TokenBudgetSummarizer(SummarizationAgent):
                     self._summary_tools_on_share = share
             text = answer(response, offered_tools)
             if not (isinstance(text, str) and text.strip()) and offered_tools:
-                # Same messages and tools; only tool calls are switched off for this
+                # Same turns and tools; only tool calls are switched off for this
                 # one retry, which may change what the provider caches.
                 logger.info("Summary answer was unusable; retrying without tool calls")
-                response, offered_tools = await ask(attempt({"tool_choice": "none"}))
+                response, offered_tools = await ask(attempt({"tool_use": "must_not"}))
                 self._note_tools_off_cache(response)
                 text = answer(response, offered_tools)
-            if text is None and response.tool_calls:
+            if text is None and reply_calls(response):
                 raise ValueError("Summary requested executable tools")
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("Summary must be nonempty text")

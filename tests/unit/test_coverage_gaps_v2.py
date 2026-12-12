@@ -1065,23 +1065,15 @@ class TestNemoRelayMiddlewareLLMModelName:
     """
 
     def test_llm_model_name_extracted_from_agent(self):
-        """Lines 99-101: model_name comes from agent._llm.model."""
-        try:
-            from nooa.nemo_relay_middleware import _extract_model_name
-        except (ImportError, AttributeError):
-            # If the helper isn't exposed, test via the agent attribute path
-            agent = MagicMock()
-            agent._llm = MagicMock()
-            agent._llm.model = "gpt-4"
+        """Without a client on the call, the model name comes from agent._llm.model."""
+        from types import SimpleNamespace
 
-            llm = getattr(agent, "_llm", None)
-            model_name = getattr(llm, "model", "") if llm is not None else ""
-            assert model_name == "gpt-4"
-        else:
-            agent = MagicMock()
-            agent._llm = MagicMock()
-            agent._llm.model = "gpt-4"
-            assert _extract_model_name(agent) == "gpt-4"
+        from nooa.nemo_relay_middleware import _extract_model_name
+
+        agent = MagicMock()
+        agent._llm = MagicMock()
+        agent._llm.model = "gpt-4"
+        assert _extract_model_name(SimpleNamespace(client=None, agent=agent)) == "gpt-4"
 
     def test_llm_model_name_empty_when_no_llm(self):
         """model_name remains empty when agent has no _llm."""

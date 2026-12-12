@@ -179,8 +179,7 @@ async def test_a_collapsed_cell_keeps_its_printed_output_and_tool_pairing():
 
 
 async def test_the_context_window_retry_is_covered_by_image_recovery():
-    from litellm.exceptions import ContextWindowExceededError
-
+    from nooa.llm import ContextExceeded
     from nooa.runtime.actor import ActorRuntime
 
     class ImageRecovery:
@@ -188,10 +187,15 @@ async def test_the_context_window_retry_is_covered_by_image_recovery():
             return True if isinstance(exc, _TooManyImages) else None
 
     class Runtime:
-        def __init__(self):
+        def __init__(self, compacted):
             self._request_recoveries = [ImageRecovery()]
+            self.compacted = compacted
 
-    window = ContextWindowExceededError("context length exceeded", "m", "openai")
+        async def _compact_for_overflow(self):
+            seen.append("compact")
+            return self.compacted
+
+    window = ContextExceeded("context length exceeded")
     errors = [window, _TooManyImages("Too many images: 2 (max 1)")]
     seen = []
 
@@ -204,16 +208,16 @@ async def test_the_context_window_retry_is_covered_by_image_recovery():
         seen.append("rebuild")
 
     run = ActorRuntime._call_with_recovery
-    assert await run(Runtime(), call, rebuild, lambda exc: seen.append(exc) or True) == "ok"
-    assert seen == [window, "rebuild", "rebuild"]
+    assert await run(Runtime(True), call, rebuild) == "ok"
+    assert seen == ["compact", "rebuild", "rebuild"]
     # Each recovery runs once: a second context-window error is raised.
     errors[:] = [window, window]
-    with pytest.raises(ContextWindowExceededError):
-        await run(Runtime(), call, rebuild, lambda exc: True)
+    with pytest.raises(ContextExceeded):
+        await run(Runtime(True), call, rebuild)
     # A context window that cannot be recovered is raised as is.
     errors[:] = [window]
-    with pytest.raises(ContextWindowExceededError):
-        await run(Runtime(), call, rebuild, lambda exc: False)
+    with pytest.raises(ContextExceeded):
+        await run(Runtime(False), call, rebuild)
 
 
 async def test_only_the_events_the_request_includes_count_toward_the_limit():

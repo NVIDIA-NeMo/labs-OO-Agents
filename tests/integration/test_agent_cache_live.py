@@ -34,9 +34,13 @@ with hidden:
     import pytest
 
     from nooa.events import PythonOutput
+    from nooa.llm import CacheBoundary as CallCacheBoundary
+    from nooa.llm import LLMResponse as CallResponse
+    from nooa.llm import Output
+    from nooa.llm import ToolCall as CallToolCall
     from nooa.llm_types import LLMResponse, LLMUsage
     from nooa.storage import SQLiteStorageManager
-    from nooa.unifiedllm import CacheBoundary, CompletionClient, ResponsesClient
+    from nooa.unifiedllm import CompletionClient, ResponsesClient
     from nooa.unifiedllm.http_config import HttpConfig
     from nooa.unifiedllm.retry_config import RetryConfig
     from nooa.unifiedllm.unifiedllm import _ClientHttp, _extract_usage
@@ -189,23 +193,27 @@ async def _run_agent(case, client, database):
     usages, states, replay_counts = [], [], []
 
     async def observe(ctx, nxt):
-        assert sum(isinstance(m, CacheBoundary) for m in ctx.messages) == 1
-        public_strings = list(_strings([dict(m) for m in ctx.messages]))
+        request_turns = ctx.request.turns
+        boundaries = sum(isinstance(t, CallCacheBoundary) for t in request_turns)
+        assert boundaries == 1
+        public_strings = list(_strings([t.model_dump(mode="json") for t in request_turns]))
         fixed = f"<cache_reference>\n{reference}\n</cache_reference>"
         assert any(fixed in text for text in public_strings), "per-agent fixed reference changed"
         live = f'<live_state expr="self._live_state">\n{agent._live_state}\n</live_state>'
         assert any(live in text for text in public_strings), "live Context was not refreshed"
         states.append(agent._live_state)
-        turns = [(i, m) for i, m in enumerate(ctx.messages) if isinstance(m, LLMResponse)]
-        assert len(turns) == len(usages), "prior native assistant turns missing"
+        turns = [e for e in agent.event_manager.values() if isinstance(e, LLMResponse) and e.parts]
+        positions = [i for i, t in enumerate(request_turns) if isinstance(t, Output)]
+        assert len(turns) == len(usages) == len(positions), "prior native assistant turns missing"
         # Roundtrip only historical responses: the current completion has not
-        # been enriched/stored by the runtime yet. Never flatten native replay.
+        # been stored by the runtime yet. Never flatten native replay.
         with SQLiteStorageManager(database) as storage:
-            for _, turn in turns:
+            for turn in turns:
                 if storage.event_backend.get(turn.id) is None:
                     storage.event_backend.store(turn.id, turn)
+        replaced = list(request_turns)
         with SQLiteStorageManager(database) as storage:
-            for i, turn in turns:
+            for i, turn in zip(positions, turns, strict=True):
                 restored = storage.event_backend.get(turn.id)
                 assert isinstance(restored, LLMResponse)
                 assert restored is not turn and restored.raw_response is None
@@ -216,11 +224,13 @@ async def _run_agent(case, client, database):
                 assert scope_equal, "SQLite changed replay scope"
                 assert has_scope, "provider returned no native replay scope"
                 assert restored.usage == turn.usage, "SQLite changed usage"
-                ctx.messages[i] = restored
+                assert request_turns[i].parts == restored.parts, "request lost native parts"
+                replaced[i] = restored.output
+        ctx.request = ctx.request.model_copy(update={"turns": tuple(replaced)})
         replay_counts.append(len(turns))
         ctx = await nxt(ctx)
         response = ctx.response
-        assert isinstance(response, LLMResponse)
+        assert isinstance(response, CallResponse)
         usages.append(response.usage)
         print(
             json.dumps(
@@ -236,10 +246,10 @@ async def _run_agent(case, client, database):
             ),
             flush=True,
         )
-        assert response.finish_reason == "tool_calls", "invalid or truncated model response"
-        assert len(response.tool_calls) == 1, "expected one cell per model response"
-        assert response.tool_calls[0].name == "python_cell", "unexpected tool"
-        _validate_cell(response.tool_calls[0].arguments, len(usages) - 1)
+        calls = [p for p in response.output.parts if isinstance(p, CallToolCall)]
+        assert len(calls) == 1, "expected one cell per model response"
+        assert calls[0].name == "python_cell", "unexpected tool"
+        _validate_cell(calls[0].arguments, len(usages) - 1)
         return ctx
 
     agent.event_manager.intercept("llm_call", observe)
@@ -574,7 +584,7 @@ async def _check_mock_http_run(case, tmp_path, monkeypatch):
     assert [u.input_tokens for u in usages] == [14_000] * 4
     assert [u.cached_input_tokens for u in usages] == [0, 12_000, 12_000, 12_000]
     assert [u.cache_write_input_tokens for u in usages] == [0] * 4
-    assert [u.total_tokens for u in usages] == [14_040] * 4
+    assert [u.input_tokens + u.output_tokens for u in usages] == [14_040] * 4
     assert not (tmp_path / "native-turns.db").exists(), "native archive was retained"
     assert len(bodies) == 4
     # The middleware checks the exact reference on every LLM call. Check it on

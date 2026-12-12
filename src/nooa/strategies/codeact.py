@@ -65,6 +65,8 @@ from nooa.events import (
     Task,
     TextOnlyReply,
 )
+from nooa.llm import Tool, ToolCall
+from nooa.llm_types import LLMResponse
 from nooa.runtime.execution_namespace import (
     ExecutionNamespace,
     enter_call_namespace,
@@ -73,7 +75,8 @@ from nooa.runtime.execution_namespace import (
 from nooa.runtime.harness_metrics import get_harness_metrics
 from nooa.runtime.hooks import call_after_hook, call_before_hook
 from nooa.strategies._completion_guard import completion_binding_errors
-from nooa.strategies.base import RuntimeServices, build_sampling_kwargs
+from nooa.strategies._llm_errors import TERMINAL_LLM_ERRORS
+from nooa.strategies.base import RuntimeServices
 from nooa.strategies.codeact_errors import (
     ReturnForm,
     format_validation_error,
@@ -93,13 +96,9 @@ from nooa.strategy_validation import (
     run_postconditions,
     run_preconditions,
 )
-from nooa.unifiedllm import (
-    TERMINAL_LLM_ERRORS,
-    AdmissionQueueFullError,
-    LLMResponse,
-    Tool,
-    ToolCall,
-)
+
+# TODO(remove-unifiedllm): raised only by the old client's admission queue.
+from nooa.unifiedllm.admission import AdmissionQueueFullError
 
 if TYPE_CHECKING:
     from nooa.config.strategy_config import CodeActConfig
@@ -741,10 +740,6 @@ class CodeActStrategy(CompositeStrategy):
         self.error_formatter = error_formatter
         self.on_text_only = on_text_only
 
-    def _build_sampling_kwargs(self) -> dict[str, Any]:
-        """Build sampling kwargs for llm calls, excluding None values."""
-        return build_sampling_kwargs(self.config)
-
     @property
     def name(self) -> str:
         """Strategy name."""
@@ -1208,15 +1203,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                 parent_generation_id,
                 turn_number,
             ) as turn_state:
-                # Use "auto" for tool_choice - "required" can cause 500 errors
-                # on some models (e.g., Nemotron) when there's conversation events
-                tool_choice = "auto"
-
                 logger.debug(
                     f"[CODEACT] Loop iteration: iter={session.iteration}/{session.max_iterations}, "
                     f"err={session.error_count}/{session.max_retries}, "
-                    f"api_err={session.consecutive_api_errors}/{session.max_retries}, "
-                    f"tool_choice={tool_choice}"
+                    f"api_err={session.consecutive_api_errors}/{session.max_retries}"
                 )
 
                 response = None
@@ -1226,8 +1216,6 @@ Standard Python builtins and agent instance (`self`) are available."""
                     # so events added in prior iterations change what the LLM sees.
                     response, event_id = await runtime.generate(
                         tools=tools,
-                        tool_choice=tool_choice,
-                        **self._build_sampling_kwargs(),
                     )
                 except TERMINAL_LLM_ERRORS:
                     # Admission rejections (including queue overflow) are
@@ -3143,7 +3131,8 @@ Standard Python builtins and agent instance (`self`) are available."""
             """
             return ""
 
-        return Tool(
+        return Tool.from_callable(
+            execute_python,
             name=self._python_tool_name(),
             description=(
                 "Execute Python code in the agent's environment. "
@@ -3152,8 +3141,6 @@ Standard Python builtins and agent instance (`self`) are available."""
                 "(see Execution Context). "
                 "Use `return <value>` to capture results."
             ),
-            callable=execute_python,
-            parameters_model=None,  # Auto-generate from callable signature
         )
 
     def _is_pydantic_compatible(self, return_type: Any) -> bool:
@@ -3350,10 +3337,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                     f"to pass computed results directly."
                 )
 
-        return Tool(
+        return Tool.from_callable(
+            return_result,
             name="return_result",
             description=description,
-            callable=return_result,
             parameters_model=ReturnResultModel,
         )
 

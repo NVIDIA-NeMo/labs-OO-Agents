@@ -10,6 +10,7 @@ import httpx
 import pytest
 from litellm import ContextWindowExceededError
 
+from nooa.llm import ContextExceeded
 from nooa.unifiedllm import connect, registry
 from nooa.unifiedllm.connect._baseline import _TextBaseline, typed_baseline
 from nooa.unifiedllm.connect._records import text_baseline_passed
@@ -213,7 +214,9 @@ async def test_tools_stage_remains_tools_only_no_typed_call(monkeypatch):
     assert len(bodies) == 1 and "response_format" not in bodies[0]
 
 
-async def test_runtime_cap_recovery_blocked_before_second_acall(monkeypatch):
+async def test_context_overflow_without_summarizer_sends_one_call(monkeypatch):
+    # The runtime recovers from an overflow only through a summarizer; the
+    # probe agent has none, so the error propagates after a single call.
     proposal = plan()
     proposal.entry.update(context_window=8000, max_tokens=5000)
     client = registry.client_from_config("local", proposal.entry, api_key="fake")
@@ -225,7 +228,7 @@ async def test_runtime_cap_recovery_blocked_before_second_acall(monkeypatch):
         )
     )
     try:
-        with pytest.raises(RuntimeError, match="only one outbound call"):
+        with pytest.raises(ContextExceeded):
             await typed_baseline(client)
         assert client.acall.await_count == 1
     finally:

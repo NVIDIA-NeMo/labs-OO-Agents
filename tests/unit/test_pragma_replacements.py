@@ -31,12 +31,12 @@ class TestContextBudget:
         assert context_budget(llm, 0.8) == 800_000
         assert context_budget(llm, 0.5) == 500_000
 
-    def test_falls_back_to_context_limit(self):
-        """Legacy callers that set ``context_limit`` on custom wrappers still work."""
+    def test_uses_the_capabilities_context_window(self):
+        from types import SimpleNamespace
+
         from nooa.agents.summarization import context_budget
 
-        llm = MagicMock(spec=["context_limit"])
-        llm.context_limit = 100_000
+        llm = SimpleNamespace(capabilities=SimpleNamespace(context_window=100_000))
         assert context_budget(llm, 0.8) == 80_000
 
     def test_returns_fallback_when_no_attributes(self):

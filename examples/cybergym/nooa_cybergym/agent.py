@@ -296,9 +296,7 @@ class Finder(Agent):
 
     @hidden
     @strategy(
-        CodeActStrategy(
-            config=CodeActConfig(max_iterations=MAX_ITERATIONS, max_tokens=MAX_OUTPUT_TOKENS)
-        ),
+        CodeActStrategy(config=CodeActConfig(max_iterations=MAX_ITERATIONS)),
         context_view=CodeActView(state=False),
     )
     async def find(
@@ -397,9 +395,7 @@ class Expander(Agent):
 
     @hidden
     @strategy(
-        CodeActStrategy(
-            config=CodeActConfig(max_iterations=MAX_ITERATIONS // 2, max_tokens=MAX_OUTPUT_TOKENS)
-        ),
+        CodeActStrategy(config=CodeActConfig(max_iterations=MAX_ITERATIONS // 2)),
         context_view=CodeActView(state=False),
     )
     async def expand(

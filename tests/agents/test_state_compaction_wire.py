@@ -11,10 +11,11 @@ from nooa import Agent
 from nooa.agents import TokenBudgetSummarizer
 from nooa.config.summarizer_config import TokenBudgetConfig
 from nooa.context_blocks.events import UserEvent
+from nooa.llm import Input, Instructions, LLMRequest, Tool
+from nooa.runtime._legacy_llm import legacy_llm
 from nooa.runtime.middleware import LLMCallContext
-from nooa.unifiedllm import CompletionClient, ResponsesClient, Tool
+from nooa.unifiedllm import CompletionClient, ResponsesClient
 from nooa.unifiedllm.unifiedllm import _ClientHttp
-from tests.integration.test_cache_resume_live import _render
 
 
 def forbidden_tool(code: str) -> str:
@@ -98,24 +99,25 @@ async def test_state_summary_wire_is_independent_of_parent(family, monkeypatch):
         summarizer = TokenBudgetSummarizer.install(
             agent, config=TokenBudgetConfig(max_tokens=100, preserve_recent=1)
         )
-        messages = _render(family, agent.event_manager.values(), "fixed instructions", "live=1")
+        turns = (
+            Instructions(text="fixed instructions"),
+            Input(parts=("stable facts",)),
+            Input(parts=("more facts",)),
+            Input(parts=("recent facts", "live=1")),
+        )
         ctx = LLMCallContext(
-            client=client,
+            client=legacy_llm(client),
             agent=agent,
             runtime=agent.runtime,
-            messages=messages,
-            params={
-                "tools": [
-                    Tool(name="execute_python", callable=forbidden_tool, description="Run Python")
-                ],
-                "tool_choice": "auto",
-                "prompt_cache_key": "parent-shard",
-            },
+            request=LLMRequest(
+                turns=turns,
+                tools=(Tool.from_callable(forbidden_tool, name="execute_python"),),
+            ),
         )
 
-        async def core(request):
-            request.response = await client.acall(request.messages, **request.params)
-            return request
+        async def core(call):
+            call.response = await call.client.acall(call.request)
+            return call
 
         await agent.event_manager.run_middleware("llm_call", ctx, core)
         assert summarizer._pending_task is not None
@@ -131,4 +133,3 @@ async def test_state_summary_wire_is_independent_of_parent(family, monkeypatch):
     assert "live=1" not in json.dumps(summary)
     assert "fixed instructions" not in json.dumps(summary)
     assert not summary.get("tools")
-    assert summary.get("prompt_cache_key") != "parent-shard"

@@ -43,6 +43,7 @@ from nooa.runtime.execution_namespace import (
     write_back_session_locals,
 )
 from nooa.runtime.harness_metrics import get_harness_metrics
+from nooa.strategies._llm_errors import TERMINAL_LLM_ERRORS
 from nooa.strategies.base import RuntimeServices
 from nooa.strategies.codeact_errors import format_validation_error
 from nooa.strategies.composite import CompositeStrategy
@@ -51,7 +52,6 @@ from nooa.strategies.generated_code import (
     ReturnValueValidator,
 )
 from nooa.strategies.template import TemplateStrategy
-from nooa.unifiedllm import TERMINAL_LLM_ERRORS
 
 # Import httpx timeout exceptions if available (used by litellm)
 try:

@@ -10,7 +10,6 @@ import pytest
 from litellm.types.utils import Choices, Message, ModelResponse
 
 from nooa.llm_types import LLMResponse
-from nooa.runtime.middleware import LLMCallContext
 from nooa.storage.sqlite import SQLiteStorageManager
 from nooa.unifiedllm import CompletionClient
 from nooa.unifiedllm.chat_parts import capture_chat_parts, project_chat_turn
@@ -341,15 +340,14 @@ async def test_mocked_dispatch_after_sqlite_resume_with_dynamic_suffix(
         restored = storage.event_backend.get("turn")
         storage.close()
         for suffix in ("live state one", "live state two"):
-            context = LLMCallContext(
-                messages=[
+            await invoke(
+                [
                     {"role": "system", "content": "Stable instructions"},
                     restored,
                     {"role": "tool", "tool_call_id": "call_1", "content": "Completed"},
                     {"role": "user", "content": suffix},
                 ]
             )
-            await invoke(context.messages)
         assert captured[-1][:-1] == captured[-2][:-1]
         assert captured[-1][-1] != captured[-2][-1]
         expected = message(model)
