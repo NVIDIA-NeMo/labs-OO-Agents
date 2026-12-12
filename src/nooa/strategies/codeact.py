@@ -65,7 +65,7 @@ from nooa.events import (
     Task,
     TextOnlyReply,
 )
-from nooa.llm import Tool, ToolCall
+from nooa.llm import OutputLimit, Tool, ToolCall
 from nooa.llm_types import LLMResponse
 from nooa.runtime._legacy_llm import is_admission_queue_full  # TODO(remove-unifiedllm)
 from nooa.runtime.execution_namespace import (
@@ -151,7 +151,7 @@ OUTPUT_LIMIT_NUDGE = (
     "return it)."
 )
 """Feedback after a tool call (code cell or ``return_result``) was cut off at its
-output-token limit (finish_reason=length). The half-written call never runs."""
+output-token limit (``OutputLimit``). The half-written call never runs."""
 
 LENGTH_CONTINUATION_NUDGE = (
     "Your last reply was cut off at the output-token limit. Continue exactly "
@@ -438,6 +438,15 @@ def _handler_name(handler: TextOnlyResponseHandler) -> str:
     return getattr(handler, "__qualname__", type(handler).__qualname__)
 
 
+def _cut_off_reply(error: OutputLimit) -> LLMResponse:
+    """The cut-off reply of ``error`` as an (unrecorded) incomplete turn."""
+    if error.partial is None:
+        return LLMResponse(finish_reason="length")
+    response = LLMResponse.from_response(error.partial)
+    response.finish_reason = "length"
+    return response
+
+
 def _response_debug_details(response: LLMResponse) -> str:
     """Summarize an incomplete provider response for internal diagnostics."""
     parts = [
@@ -445,17 +454,8 @@ def _response_debug_details(response: LLMResponse) -> str:
         f"provider_finish_reason={response.provider_finish_reason!r}",
         f"content={response.content!r}",
         f"tool_calls={response.tool_calls!r}",
+        f"output_parts={[type(part).__name__ for part in response.parts]!r}",
     ]
-    raw = getattr(response, "raw_response", None)
-    if raw is not None and (output := getattr(raw, "output", None)) is not None:
-        if isinstance(output, (list, tuple)):
-            item_types = [
-                item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
-                for item in output
-            ]
-            parts.append(f"raw_response.output_count={len(output)}; output_types={item_types!r}")
-        else:
-            parts.append(f"raw_response.output_type={type(output).__name__!r}")
     return "; ".join(parts)
 
 
@@ -524,7 +524,7 @@ class CodeActSession:
     result_error_count: int = 0  # invalid return_result values (max_result_retries or max_retries)
     consecutive_api_errors: int = 0
     consecutive_text_only: int = 0
-    length_recoveries: int = 0  # Cut-off (finish_reason=length) replies nudged so far
+    length_recoveries: int = 0  # Cut-off (OutputLimit) replies nudged so far
     # A cut-off text-only reply is being continued; the reply that finishes it is
     # marked output_continued for the text-only handler (all parts stay in history).
     length_text_continued: bool = False
@@ -1222,6 +1222,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                     response, event_id = await runtime.generate(
                         tools=tools,
                     )
+                except OutputLimit as e:
+                    # The reply was cut off; the runtime keeps its partial text
+                    # in history. Handled with the cut-off replies below.
+                    response = _cut_off_reply(e)
                 except terminal_llm_errors():
                     # Admission rejections (including queue overflow) are
                     # application policy decisions, not provider faults that
@@ -1236,10 +1240,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                     raise
 
                 except Exception as e:
-                    # LLM API errors (rate limits, connection errors, timeouts, etc.)
-                    # Note: unifiedllm already has retry logic with exponential backoff
-                    # for 429, 500, 502, 503, 504 errors. This handles cases where
-                    # all retries are exhausted or the error is not retryable.
+                    # Not a model failure (those are terminal above: the LLM
+                    # class already retried them), e.g. an old client's error.
                     # Only consecutive failures count: a transient endpoint error
                     # followed by a successful call must not eat into the budget
                     # for the rest of a long turn.
@@ -1271,8 +1273,9 @@ Standard Python builtins and agent instance (`self`) are available."""
                     continue
                 session.reset_api_errors()
 
-                # Output-limit responses are incomplete even when they carry
-                # partial text. Preserve the exact LLMResponse in history, but
+                # Cut-off replies (``OutputLimit``, or an old client's
+                # finish_reason "length") are incomplete even when they carry
+                # partial text. The partial turn stays in history, but
                 # never run a cut-off tool call or let a text-only handler
                 # accept cut-off text as a result. Empty turns are filtered
                 # from provider projection.
@@ -1306,6 +1309,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                     turn_state.is_final = True
                     raise GenerationError(OUTPUT_TOKENS_EXHAUSTED_MESSAGE)
 
+                # TODO(remove-unifiedllm): only an old client returns this; a
+                # ``nooa.llm`` refusal is ``Refused``, terminal above.
                 # A provider-declared error is incomplete even if it includes
                 # partial text. Preserve that output for diagnostics, but do
                 # not let a text-only handler turn it into a successful result.

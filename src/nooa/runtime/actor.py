@@ -54,7 +54,7 @@ from nooa.events import (
     LLMCallStart,
     SystemPrompt,
 )
-from nooa.llm.errors import ContextExceeded
+from nooa.llm.errors import ContextExceeded, OutputLimit
 from nooa.llm_types import LLMResponse, LLMUsage
 from nooa.runtime.cell_deadline import run_with_deadline
 from nooa.runtime.context_vars import (
@@ -874,6 +874,11 @@ class ActorRuntime:
             Tuple of (LLMResponse, event_id) where:
             - LLMResponse is the stored assistant turn (content, reasoning, usage)
             - event_id identifies the canonical provider turn for inspection or linking
+
+        Raises:
+            ModelError: The model call failed (after the ``LLM`` class's own
+                retries). For ``OutputLimit`` the partial reply, if any, is
+                stored first as an incomplete turn (``finish_reason`` ``length``).
         """
         if self._current_method is None:
             raise RuntimeError("generate() called with no current method context")
@@ -1024,6 +1029,18 @@ class ActorRuntime:
                 ctx = await self._call_with_recovery(_call, _rebuild)
             except Exception as _exc:
                 _emit_llm_end(success=False, exception_type=type(_exc).__name__)
+                if isinstance(_exc, OutputLimit) and _exc.partial is not None:
+                    # Keep what the model wrote before the cut-off in history,
+                    # as an incomplete turn: its text is sent back, a cut-off
+                    # tool call is not (it never runs).
+                    cut_off = LLMResponse.from_response(
+                        _exc.partial,
+                        generation_id=current_generation_id or "",
+                        dynamic_context=built.dynamic_context,
+                    )
+                    cut_off.finish_reason = "length"
+                    cut_off.model_name = llm.model or cut_off.model_name
+                    em.add(cut_off)
                 raise
             _emit_llm_end(success=True)
         result = ctx.response

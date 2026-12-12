@@ -2,37 +2,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """Model failures that end a strategy's call instead of being retried by the strategy.
 
-Retrying the same request cannot repair these: the ``LLM`` class already
-retried what can be retried (rate limits, transient failures, timeouts), the
-runtime already tried its one compaction for a context-window overflow (and
-its registered recoveries, such as the media limit), and a request the
-provider rejected (``BadRequest``) or media it refused (``MediaRejected``)
-is rejected again.
+A strategy does not retry a model failure (``nooa.llm.ModelError``): the
+``LLM`` class already retried what can be retried (rate limits, transient
+failures, timeouts), the runtime already tried its one compaction for a
+context-window overflow (and its registered recoveries, such as the media
+limit), and anything else (a rejected request, refused content, bad
+credentials) fails the same way again. The failure propagates to the caller.
 
-``OutputLimit`` is not here: an adapter raises it only for a reply with an
-output type cut off at the reply ceiling. The loop strategies send no output
-type (they see a cut-off reply as ``finish_reason == "length"`` and ask again
-in smaller steps), and Predict lets every model failure propagate.
+``OutputLimit`` is a ``ModelError`` too, so it ends a call unless a strategy
+handles it first: the loop strategies keep the cut-off text in history and ask
+the model to go on in smaller steps (see CodeAct).
 """
 
-from nooa.llm import (
-    AuthError,
-    BadRequest,
-    ConfigError,
-    ContextExceeded,
-    MediaRejected,
-)
+from nooa.llm import ModelError
 from nooa.runtime._legacy_llm import legacy_terminal_errors
 
 __all__ = ["TERMINAL_LLM_ERRORS", "terminal_llm_errors"]
 
-TERMINAL_LLM_ERRORS: tuple[type[BaseException], ...] = (
-    ContextExceeded,
-    AuthError,
-    ConfigError,
-    BadRequest,
-    MediaRejected,
-)
+TERMINAL_LLM_ERRORS: tuple[type[BaseException], ...] = (ModelError,)
 """Failures a strategy does not retry: it ends the call and re-raises them."""
 
 
