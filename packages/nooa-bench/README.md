@@ -44,7 +44,7 @@ session is stored in `.nooa/sessions` there (or in `NOOA_SESSIONS_DIR`), so
 it can be opened afterwards like any other session:
 
 ```bash
-NEMO_OO_LLM_CONFIG=llm_config.yaml nooa-bench run --workspace /tmp/task --model glm-5.3 \
+NOOA_MODEL_CONFIG=model_config.yaml nooa-bench run --workspace /tmp/task --model glm-5.3 \
     "Create a file hello.py that prints hello, then run it."
 ```
 
@@ -137,7 +137,8 @@ Supplied delegation context is an ordinary worker-method argument, displayed by
 NOOA's standard parameter formatting. There is no delegation-specific renderer
 or redaction policy; pass only the data the worker needs.
 Failure to generate the behavior report does not fail an otherwise completed
-task. Agents close their shells; the runner closes the shared model client.
+task. Agents close their shells; the runner closes the model connections
+(`nooa.llm.close_llm_connections`) once at the end.
 
 These are the current agent prompts and strategy. Reproducing a historical tech
 report run requires its original code revision and configuration.
