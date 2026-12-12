@@ -254,6 +254,54 @@ async def test_a_required_grant_is_connected_and_active_before_the_first_turn(tm
     assert not (tmp_path / "user" / "mcp_approvals.json").exists()
 
 
+# An MCP server over stdio that counts the calls one process has answered.
+_COUNTING_STDIO_SERVER = """
+from mcp.server.mcpserver import MCPServer
+
+app = MCPServer("counter", log_level="WARNING")
+calls = 0
+
+
+@app.tool()
+def count(label: str) -> str:
+    global calls
+    calls += 1
+    return f"{label} {calls}"
+
+
+app.run(transport="stdio")
+"""
+
+
+async def test_a_grant_given_as_a_command_is_started_and_keeps_one_session(tmp_path, granted):
+    """A task may bring a server that is started as a command where the agent runs. Atom starts
+    it, the model calls it as ``self.<name>``, and one process answers every call."""
+    import sys
+
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    script = tmp_path / "counting_mcp_server.py"
+    script.write_text(_COUNTING_STDIO_SERVER, encoding="utf-8")
+    llm = CellLLM(
+        [
+            cell(
+                "assert self.skills.mcp.state('task_counter') == 'active'\n"
+                "first = await self.task_counter.count(label='a')\n"
+                "second = await self.task_counter.count(label='b')\n"
+                "report = f'{first} | {second}'\n" + _done("ECHO").replace("'ECHO'", "report")
+            )
+        ]
+    )
+    harness = AtomHarness(
+        llm,
+        workdir=workdir,
+        mcp_servers={"task_counter": {"command": sys.executable, "args": [str(script)]}},
+    )
+    result = await harness.solve("use the task's own server")
+    assert result.report == "a 1 | b 2"
+    assert "self.task_counter" in str(llm.calls[0].messages)
+
+
 async def test_an_orchestrating_roots_child_inherits_the_grant(tmp_path, granted):
     workdir = tmp_path / "work"
     workdir.mkdir()
@@ -316,6 +364,14 @@ async def test_a_required_grant_that_fails_fails_the_solve_naming_the_server(tmp
         ({"tools": {}}, "'url'"),
         ({"tools": {"url": "file:///etc/passwd"}}, "'url'"),
         ({"tools": {"url": "https://x/mcp", "transport": "stdio"}}, "'transport'"),
+        ({"tools": {"url": "https://x/mcp", "args": ["--x"]}}, "belong to a 'command' server"),
+        ({"tools": {"command": "server", "url": "https://x/mcp"}}, "not both"),
+        ({"tools": {"command": "server", "transport": "sse"}}, "'transport' 'stdio'"),
+        ({"tools": {"command": ""}}, "'command'"),
+        ({"tools": {"command": "server", "args": "--x"}}, "'args'"),
+        ({"tools": {"command": "server", "env": {"A": 1}}}, "'env'"),
+        ({"tools": {"command": "server", "env": {"A": "${HOME}"}}}, "placeholders"),
+        ({"tools": {"command": "${SHELL}"}}, "placeholders"),
         ({"tools": {"url": "https://x/mcp", "required": "yes"}}, "'required'"),
         ({"tools": {"url": "https://x/mcp", "headers": {"A": 1}}}, "'headers'"),
         ({"tools": {"url": "https://x/mcp", "headers": {"A": "${HOME}"}}}, "placeholders"),

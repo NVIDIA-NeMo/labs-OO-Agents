@@ -6,6 +6,12 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Gym worker (`nooa_bench`) and Atom's Gym harness: an MCP server granted to a rollout may
+  be one the process starts itself and talks to over its standard streams
+  (`{"command": ..., "args": [...], "env": {...}}`), next to servers given by address.
+  Atom's harness also takes an `sse` server. A server started as a command runs with the
+  process's files and environment, so the worker refuses one when its caller supplied a
+  shell into a sandbox (embedded mode) unless `allow_local_shell=True`.
 - Gym episodes (`nooa_bench.gym`): an applied history summary names the model call it came
   from also when the summarizer read the text from a tool call (a `return_result` call or
   a code cell that returns a string literal). Before, such a summary was recorded with no

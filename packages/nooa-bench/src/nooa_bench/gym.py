@@ -70,6 +70,7 @@ __all__ = [
     "accepts_attachments",
     "bind_mcp_servers",
     "connect_mcp_servers",
+    "is_stdio_mcp_grant",
     "load_task_media",
     "gym_tools_skill",
     "resource_tools",
@@ -710,13 +711,51 @@ _MCP_SERVER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 _FUNCTION_NAME_LIMIT = 64
 
 
+def is_stdio_mcp_grant(grant: Any) -> bool:
+    """Whether a granted MCP server is one the process starts itself (``command``), not a URL."""
+    return isinstance(grant, Mapping) and grant.get("command") is not None
+
+
+def _stdio_grant(
+    name: str, grant: Mapping[str, Any]
+) -> tuple[str, list[str], dict[str, str] | None] | None:
+    """The command, arguments and extra environment of a stdio grant; ``None`` for a URL grant.
+
+    Messages name the server and the key, never a value: arguments and environment may hold
+    credentials.
+    """
+    if not is_stdio_mcp_grant(grant):
+        return None
+    if grant.get("url") is not None:
+        raise ValueError(f"MCP server {name!r}: give 'url' or 'command', not both")
+    if grant.get("transport", "stdio") != "stdio":
+        raise ValueError(f"MCP server {name!r}: a 'command' server has transport 'stdio'")
+    command = grant["command"]
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError(f"MCP server {name!r}: 'command' must be a non-empty string")
+    arguments = grant.get("args") or []
+    if not isinstance(arguments, list) or not all(isinstance(item, str) for item in arguments):
+        raise ValueError(f"MCP server {name!r}: 'args' must be a list of strings")
+    environment = grant.get("env")
+    if environment is not None and not (
+        isinstance(environment, Mapping)
+        and all(isinstance(k, str) and isinstance(v, str) for k, v in environment.items())
+    ):
+        raise ValueError(f"MCP server {name!r}: 'env' must map strings to strings")
+    return command, list(arguments), dict(environment) if environment else None
+
+
 async def connect_mcp_servers(
     grants: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Connect the MCP servers Gym grants a rollout; return attribute name -> NOOA MCP tool.
 
     ``grants`` maps a server's name to ``{"url": ..., "transport": ..., "headers": ...,
-    "required": ...}``. A server is known to the agent by its own name (``-`` becomes ``_``),
+    "required": ...}``, or, for a server this process starts and talks to over its standard
+    streams, to ``{"command": ..., "args": [...], "env": {...}, "required": ...}``. A stdio
+    server runs with this process's files and environment, so the caller grants one only where
+    this process is the place the task may act in (the worker in the task sandbox does; see
+    ``run_payload``). A server is known to the agent by its own name (``-`` becomes ``_``),
     never by a name NOOA invents: a task's instructions refer to its servers by name. Two
     servers that would share an attribute are refused. A required server that does not
     connect raises; an optional one is left out with a warning.
@@ -744,21 +783,30 @@ async def connect_mcp_servers(
         if attr in owners:
             raise ValueError(f"MCP servers {owners[attr]!r} and {name!r} would both be self.{attr}")
         owners[attr] = name
+        stdio = _stdio_grant(name, grant)
         url = grant.get("url")
-        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        if stdio is None and (
+            not isinstance(url, str) or not url.startswith(("http://", "https://"))
+        ):
             raise ValueError(f"MCP server {name!r}: 'url' must be an http(s) URL")
         try:
-            server = await MCPManager.create_url_server(
-                name,
-                url,
-                headers=dict(grant.get("headers") or {}),
-                transport=grant.get("transport", "streamable-http"),
-                # A grant is used with the identity Gym supplied and no other. With the OAuth
-                # cache, NOOA's MCP tool answers a 401 by looking for a token in this process's
-                # cache and retrying with it; for a grant that would be a call under a
-                # different principal. Without it the tool reports the 401.
-                use_oauth_cache=False,
-            )
+            if stdio is not None:
+                command, arguments, environment = stdio
+                server = await MCPManager.create_stdio_server(
+                    name, command, args=arguments, env=environment
+                )
+            else:
+                server = await MCPManager.create_url_server(
+                    name,
+                    url,
+                    headers=dict(grant.get("headers") or {}),
+                    transport=grant.get("transport", "streamable-http"),
+                    # A grant is used with the identity Gym supplied and no other. With the
+                    # OAuth cache, NOOA's MCP tool answers a 401 by looking for a token in this
+                    # process's cache and retrying with it; for a grant that would be a call
+                    # under a different principal. Without it the tool reports the 401.
+                    use_oauth_cache=False,
+                )
             connected[attr] = server
         except Exception as error:
             # The message may quote the URL or a header: name the server and the error type only.
