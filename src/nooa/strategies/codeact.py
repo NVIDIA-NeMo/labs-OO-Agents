@@ -70,6 +70,7 @@ from nooa.events import (
 )
 from nooa.llm import Tool, ToolCall
 from nooa.llm_types import LLMResponse
+from nooa.runtime._legacy_llm import is_admission_queue_full  # TODO(remove-unifiedllm)
 from nooa.runtime.execution_namespace import (
     ExecutionNamespace,
     enter_call_namespace,
@@ -78,7 +79,7 @@ from nooa.runtime.execution_namespace import (
 from nooa.runtime.harness_metrics import get_harness_metrics
 from nooa.runtime.hooks import call_after_hook, call_before_hook
 from nooa.strategies._completion_guard import completion_binding_errors
-from nooa.strategies._llm_errors import TERMINAL_LLM_ERRORS
+from nooa.strategies._llm_errors import terminal_llm_errors
 from nooa.strategies.base import RuntimeServices
 from nooa.strategies.codeact_errors import (
     ReturnForm,
@@ -99,9 +100,6 @@ from nooa.strategy_validation import (
     run_postconditions,
     run_preconditions,
 )
-
-# TODO(remove-unifiedllm): raised only by the old client's admission queue.
-from nooa.unifiedllm.admission import AdmissionQueueFullError
 
 if TYPE_CHECKING:
     from nooa.config.strategy_config import CodeActConfig
@@ -178,7 +176,7 @@ than repeated as literals.
 
 def _raise_if_admission_queue_full(error: Exception | None) -> None:
     """Propagate policy rejections without strategy retries."""
-    if isinstance(error, AdmissionQueueFullError):
+    if is_admission_queue_full(error):
         raise error
 
 
@@ -632,7 +630,7 @@ class CodeActSession:
         except Exception as exc:
             if state.exception is None:  # Don't overwrite caller-set value
                 state.exception = type(exc).__name__
-            if isinstance(exc, AdmissionQueueFullError):
+            if is_admission_queue_full(exc):
                 state.is_final = True
             raise
         finally:
@@ -1183,7 +1181,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         try:
             with _init_hm.timer("time_prefill"):
                 await self._run_prefill(runtime, call, builtins, session)
-        except TERMINAL_LLM_ERRORS:
+        except terminal_llm_errors():
             # The call ends here; keep what its cells changed for the caller.
             write_back_session_locals(call)
             raise
@@ -1227,7 +1225,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                     response, event_id = await runtime.generate(
                         tools=tools,
                     )
-                except TERMINAL_LLM_ERRORS:
+                except terminal_llm_errors():
                     # Admission rejections (including queue overflow) are
                     # application policy decisions, not provider faults that
                     # another strategy retry can repair.
@@ -1694,7 +1692,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 result = await self._process_guarded_tool_call(
                     tool_call, runtime, builtins, session, call, return_type, llm_response_id
                 )
-            except TERMINAL_LLM_ERRORS:
+            except terminal_llm_errors():
                 raise
             except GenerationError:
                 # An exhausted return_result ends the generation from inside
@@ -2032,7 +2030,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             return await self._execute_recorded_tool_call(
                 tool_call, args, runtime, builtins, session, call, return_type, tool_call_event_id
             )
-        except TERMINAL_LLM_ERRORS:
+        except terminal_llm_errors():
             raise
         except GenerationError:
             raise  # The exhausted call already recorded its result.
@@ -3504,7 +3502,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             )
         )
 
-        if isinstance(result.error, TERMINAL_LLM_ERRORS):
+        if isinstance(result.error, terminal_llm_errors()):
             raise result.error
         if result.error:
             logger.warning(f"[CODEACT] Prefill ({prefill_type}) execution error: {result.error}")
