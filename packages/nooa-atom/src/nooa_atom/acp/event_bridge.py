@@ -1086,7 +1086,10 @@ class ACPEventBridge:
                 session_update="usage_update",
                 used=used,
                 size=max(context_window, used),
-                cost=Cost(amount=totals.cost_usd, currency="USD"),
+                # An unknown cost is left out, never sent as a smaller sum.
+                cost=None
+                if totals.cost_usd is None
+                else Cost(amount=totals.cost_usd, currency="USD"),
                 field_meta=meta,
             )
         )
