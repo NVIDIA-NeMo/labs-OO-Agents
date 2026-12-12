@@ -1042,6 +1042,11 @@ class TokenBudgetSummarizer(SummarizationAgent):
                     # text (some servers do not enforce tool_choice "none"). The
                     # text is the answer; the tool call is ignored, never run.
                     if isinstance(response.content, str) and response.content.strip():
+                        logger.warning(
+                            "Summary reply had a tool call although tool_choice was none; "
+                            "using its text and ignoring %d tool call(s)",
+                            len(response.tool_calls),
+                        )
                         return response.content
                     return None
                 return response.content

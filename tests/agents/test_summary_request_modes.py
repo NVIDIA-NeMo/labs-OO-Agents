@@ -467,8 +467,8 @@ async def test_no_cache_counts_keep_tool_calls_on_and_retry_each_time():
         await agent.aclose()
 
 
-async def test_text_beside_a_cell_is_the_summary_when_tool_calls_were_off():
-    """Some servers ignore tool_choice "none"; the text is kept and the cell never runs."""
+async def test_text_beside_a_cell_is_the_summary_when_tool_calls_were_off(caplog):
+    """Some servers ignore tool_choice "none"; the text is kept, the cell never runs, and a warning is logged."""
     agent, summarizer, ctx = cached_setup(
         [
             LLMResponse(
@@ -481,6 +481,10 @@ async def test_text_beside_a_cell_is_the_summary_when_tool_calls_were_off():
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
         assert summarizer._pending_summary == "## Task and user words\nthe summary"
+        assert any(
+            r.levelname == "WARNING" and "tool_choice was none" in r.getMessage()
+            for r in caplog.records
+        )
         agent.llm.acall.assert_awaited_once()
         assert agent.llm.acall.call_args.kwargs["tool_choice"] == "none"
     finally:
