@@ -429,8 +429,7 @@ class Agent(metaclass=AgentMeta):
     def _take_llm(self, value: Any, origin: str) -> "LLM":
         """``value`` as this agent's LLM: an alias is loaded, an LLM is checked.
 
-        TODO(remove-unifiedllm): an old ``nooa.unifiedllm`` client is still taken as it
-        is (the runtime bridges it); its requirements are not checked.
+        Anything else (for example another library's client object) is a ``TypeError``.
         """
         from nooa.method_llm import check_llm, is_llm, load_alias
 

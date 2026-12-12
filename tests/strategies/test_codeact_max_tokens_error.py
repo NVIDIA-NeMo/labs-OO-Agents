@@ -68,7 +68,7 @@ class TestMaxTokensExhaustedError:
 
         agent_instance = TestAgent(llm=scripted_llm)
 
-        with pytest.raises(GenerationError, match="max_tokens"):
+        with pytest.raises(GenerationError, match="max_output_tokens"):
             await agent_instance.my_task()
 
         # Verify a DebugTrace was emitted (not an Error event in LLM context)
@@ -112,7 +112,7 @@ class TestMaxTokensExhaustedError:
             )
         )
 
-        with pytest.raises(GenerationError, match="max_tokens"):
+        with pytest.raises(GenerationError, match="max_output_tokens"):
             await agent_instance.my_task()
 
         events = agent_instance.event_manager.values()
@@ -143,7 +143,7 @@ class TestMaxTokensExhaustedError:
         )
         agent_instance = TestAgent(llm=fake_llm(*[response] * 3))
 
-        with pytest.raises(GenerationError, match="max_tokens"):
+        with pytest.raises(GenerationError, match="max_output_tokens"):
             await agent_instance.my_task()
 
         debug = next(
@@ -224,7 +224,7 @@ class TestMaxTokensExhaustedError:
                 ...
 
         agent_instance = TestAgent(llm=fake_llm(_resp("", finish_reason="length")))
-        with pytest.raises(GenerationError, match="max_tokens"):
+        with pytest.raises(GenerationError, match="max_output_tokens"):
             await agent_instance.my_task()
 
 

@@ -38,8 +38,7 @@ from openinference.semconv.trace import (
 from otlp_test_helpers import read_all_otlp_jsonl_spans
 
 from nooa import Agent
-from nooa.llm import ToolCall
-from nooa.llm_types import LLMResponse
+from nooa.llm.testing import fake_llm, tool_reply
 from nooa.runtime.hooks import set_hooks
 
 # Set of all valid OpenInference span-kind string values (tracks upstream).
@@ -53,28 +52,13 @@ SPAN_KIND = SpanAttributes.OPENINFERENCE_SPAN_KIND
 # ---------------------------------------------------------------------------
 
 
-class _CodeActFakeLLM:
-    """Emits one ``execute_python`` call that invokes ``self.lookup()`` then
+_LOOKUP_CODE = "x = self.lookup('widget')\nreturn_result({'stock': x})\n"
+
+
+def _codeact_fake_llm():
+    """One ``execute_python`` call that invokes ``self.lookup()`` then
     terminates via ``return_result()``.  Network-free; never calls litellm."""
-
-    def __init__(self) -> None:
-        self.call_count = 0
-
-    async def acall(self, messages, tools=None, **kwargs):
-        self.call_count += 1
-        code = "x = self.lookup('widget')\nreturn_result({'stock': x})\n"
-        return LLMResponse(
-            raw_response=None,
-            content="",
-            tool_calls=[
-                ToolCall(
-                    id=f"call_{self.call_count}",
-                    name="execute_python",
-                    arguments=json.dumps({"code": code}),
-                ),
-            ],
-            finish_reason="tool_calls",
-        )
+    return fake_llm(tool_reply("execute_python", {"code": _LOOKUP_CODE}, call_id="call_1"))
 
 
 class _InventoryAgent(Agent):
@@ -127,7 +111,7 @@ def framework_spans():
 
 async def _run_agent(exporter) -> dict:
     """Run the agent and return ``{span_name: [span, ...]}`` grouped by name."""
-    agent = _InventoryAgent(llm=_CodeActFakeLLM())
+    agent = _InventoryAgent(llm=_codeact_fake_llm())
     await agent.run("how many widgets?")
     spans = exporter.get_finished_spans()
     by_name: dict[str, list] = {}

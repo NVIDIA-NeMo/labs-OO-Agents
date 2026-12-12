@@ -202,10 +202,7 @@ def _capabilities(llm: Any) -> Any:
     """What ``llm`` supports (``LLM.capabilities``), or None without a model."""
     if llm is None:
         return None
-    # TODO(remove-unifiedllm): an agent may still carry an old client; legacy_llm describes it.
-    from nooa.runtime._legacy_llm import legacy_llm
-
-    return legacy_llm(llm).capabilities
+    return llm.capabilities
 
 
 def _preview(value: Any, limit: int = 120) -> str:

@@ -41,8 +41,8 @@ import pytest
 
 from nooa import Agent
 from nooa.context_blocks import DynamicLiveContext, RenderConfig
-from nooa.llm import ToolCall
-from nooa.llm_types import LLMResponse
+from nooa.llm import LLMRequest, Output, ToolCall
+from nooa.llm.testing import FakeAdapter, FakeLLM
 
 
 class SimpleResult(TypedDict):
@@ -65,35 +65,39 @@ class SimpleAgent(Agent):
         ...
 
 
-class FakeLLM:
-    """Fake LLM that returns deterministic code."""
+def _code_reply(code: str, call_id: str) -> Output:
+    return Output(
+        parts=(ToolCall(id=call_id, name="execute_python", arguments=json.dumps({"code": code})),)
+    )
 
-    def __init__(self, should_fail_after: int = -1):
-        self.call_count = 0
-        self.model_name = "fake-llm"
-        self.should_fail_after = should_fail_after
 
-    async def acall(self, messages, **kwargs):
-        """Return code that computes and returns the result."""
-        self.call_count += 1
+class _ReplyAdapter(FakeAdapter):
+    """A fake adapter answering every request with ``reply(request)``."""
 
+    def __init__(self, reply, model: str) -> None:
+        super().__init__(model=model)
+        self._reply = reply
+
+    def _next(self, request: LLMRequest):
+        self.requests.append(request)
+        return self._response(request, self._reply(request))
+
+
+def make_fake_llm(should_fail_after: int = -1) -> FakeLLM:
+    """A fake LLM that returns deterministic code (wrong code after ``should_fail_after`` calls)."""
+    calls = 0
+
+    def reply(request: LLMRequest) -> Output:
+        nonlocal calls
+        calls += 1
         # Simulate the bug: after N calls, return empty/wrong result
-        if self.should_fail_after > 0 and self.call_count > self.should_fail_after:
+        if should_fail_after > 0 and calls > should_fail_after:
             code = """return_result(computed=False, value=0)"""
         else:
             code = """return_result(computed=True, value=x + y)"""
+        return _code_reply(code, f"call_{calls}")
 
-        return LLMResponse(
-            finish_reason="tool_calls",
-            tool_calls=[
-                ToolCall(
-                    id=f"call_{self.call_count}",
-                    name="execute_python",
-                    arguments=json.dumps({"code": code}),
-                )
-            ],
-            content=None,
-        )
+    return FakeLLM(_ReplyAdapter(reply, "fake-llm"))
 
 
 @pytest.mark.asyncio
@@ -107,7 +111,7 @@ async def test_repeated_runs_same_task():
     # Run 40 times (matching the eval that showed the bug)
     for run_id in range(1, 41):
         # Create fresh agent each time (like eval pipeline does)
-        llm = FakeLLM()
+        llm = make_fake_llm()
         agent = SimpleAgent(llm=llm)
 
         # Run computation
@@ -130,7 +134,7 @@ async def test_parallel_runs_same_task():
     """Run many tasks in parallel (like eval pipeline with parallel=20)."""
 
     async def run_single(run_id: int) -> tuple[int, SimpleResult]:
-        llm = FakeLLM()
+        llm = make_fake_llm()
         agent = SimpleAgent(llm=llm)
         result = await agent.compute(x=5, y=3)
         return run_id, result
@@ -161,7 +165,7 @@ async def test_shared_llm_pollution():
 
     # In eval pipeline, each sample gets a fresh LLM client
     # But let's test what happens with a shared one
-    shared_llm = FakeLLM()
+    shared_llm = make_fake_llm()
 
     results = []
     for run_id in range(1, 21):
@@ -188,7 +192,7 @@ async def test_simulated_degradation():
     demonstrating the failure mode.
     """
     # Simulate LLM that degrades after 5 calls
-    llm = FakeLLM(should_fail_after=5)
+    llm = make_fake_llm(should_fail_after=5)
 
     results = []
     for run_id in range(1, 11):
@@ -255,7 +259,7 @@ async def test_linecache_pollution():
 
     results = []
     for run_id in range(1, 21):
-        llm = FakeLLM()
+        llm = make_fake_llm()
         agent = SimpleAgent(llm=llm)
         result = await agent.compute(x=5, y=3)
         results.append(result)
@@ -285,73 +289,58 @@ async def test_router_with_fake_llm():
     """
     from tests.capability.agents.router import RouterTestWrapper
 
-    class RouterFakeLLM:
-        """Fake LLM for router tests that generates appropriate subagent code."""
+    calls = 0
 
-        def __init__(self):
-            self.call_count = 0
-            self.model_name = "router-fake-llm"
+    def reply(request: LLMRequest) -> Output:
+        """Return code based on context."""
+        nonlocal calls
+        calls += 1
 
-        async def acall(self, messages, **kwargs):
-            """Return code based on context."""
-            self.call_count += 1
+        # The last turn says what is being generated.
+        content = str(request.turns[-1]) if request.turns else ""
 
-            # Parse the last message to understand what we're generating
-            last_msg = messages[-1] if messages else {}
-            content = str(last_msg.get("content", ""))
-
-            # Check if this is for a subagent (Analyzer, Validator, Transformer)
-            if "AnalyzerSubAgent" in content or "analyze" in content.lower():
-                if "sum" in content.lower() or "mean" in content.lower():
-                    # Subagent computing statistics
-                    code = """
+        # Check if this is for a subagent (Analyzer, Validator, Transformer)
+        if "AnalyzerSubAgent" in content or "analyze" in content.lower():
+            if "sum" in content.lower() or "mean" in content.lower():
+                # Subagent computing statistics
+                code = """
 total = sum(values)
 count = len(values)
 mean = total / count if count > 0 else 0
 return_result(sum=total, mean=mean, count=count)
 """
-                else:
-                    code = """return_result(sum=15.0, mean=3.0, count=5)"""
-            elif "ValidatorSubAgent" in content or "validate" in content.lower():
-                code = """
+            else:
+                code = """return_result(sum=15.0, mean=3.0, count=5)"""
+        elif "ValidatorSubAgent" in content or "validate" in content.lower():
+            code = """
 all_pos = all(v > 0 for v in values)
 no_dups = len(values) == len(set(values))
 is_sorted = values == sorted(values)
 return_result(all_positive=all_pos, no_duplicates=no_dups, is_sorted=is_sorted)
 """
-            elif "TransformerSubAgent" in content or "transform" in content.lower():
-                code = """
+        elif "TransformerSubAgent" in content or "transform" in content.lower():
+            code = """
 if format == "CSV":
-    result = ",".join(str(v) for v in values)
+result = ",".join(str(v) for v in values)
 elif format == "JSON":
-    result = str(values)
+result = str(values)
 else:
-    result = f"Total: {sum(values)}"
+result = f"Total: {sum(values)}"
 return_result(result)
 """
-            else:
-                # Router code - delegate to validator
-                code = """
+        else:
+            # Router code - delegate to validator
+            code = """
 validator = self.ValidatorSubAgent(llm=self._llm, render_config=self.render_config)
 result = await validator.validate(values)
 return_result(agents_called=["Validator"], results={"Validator": result})
 """
 
-            return LLMResponse(
-                finish_reason="tool_calls",
-                tool_calls=[
-                    ToolCall(
-                        id=f"call_{self.call_count}",
-                        name="execute_python",
-                        arguments=json.dumps({"code": code}),
-                    )
-                ],
-                content=None,
-            )
+        return _code_reply(code, f"call_{calls}")
 
     results = []
     for run_id in range(1, 21):
-        llm = RouterFakeLLM()
+        llm = FakeLLM(_ReplyAdapter(reply, "router-fake-llm"))
         # The fake reads the last message; the live-context snapshot event would
         # take that place under the append policy, so pin the dynamic policy.
         agent = RouterTestWrapper(

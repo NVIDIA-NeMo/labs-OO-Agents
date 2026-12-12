@@ -48,17 +48,10 @@ def llm_context_limits(llm: Any, *, fallback_reserve: int = 0) -> ContextLimits:
     The reserve is the reply ceiling the ``LLM`` was loaded with
     (``llm.max_output_tokens``) or ``fallback_reserve`` (a planning reserve),
     whichever is larger, capped so that at least one input token remains in a
-    known window. TODO(remove-unifiedllm): an object with
-    ``get_context_limits`` (the temporary bridge to the old clients) answers
-    itself, and an old client that is not bridged reports its
-    ``context_window`` attribute if it has one.
+    known window.
     """
-    if callable(resolve := getattr(llm, "get_context_limits", None)):
-        return resolve(None, fallback_reserve=fallback_reserve)
     capabilities = getattr(llm, "capabilities", None)
     window = getattr(capabilities, "context_window", None)
-    if window is None:
-        window = getattr(llm, "context_window", None)
     if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
         window = None
     ceiling = getattr(llm, "max_output_tokens", None)
