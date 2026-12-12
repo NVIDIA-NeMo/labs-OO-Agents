@@ -268,9 +268,6 @@ class SystemOneDecisionsAdapter:
             ) from exc
 
 
-# TODO(remove-unifiedllm): _question_payload and _parse_response copy
-# DecisionClient's, kept in step by tests/llm/test_decision_wire_parity.py. The
-# old client goes away with the old stack; then drop the parity tests.
 def _question_payload(question: DecisionQuestion) -> dict[str, Any]:
     """One question in the System One format."""
     payload: dict[str, Any] = {"type": question.type, "instructions": question.instructions}

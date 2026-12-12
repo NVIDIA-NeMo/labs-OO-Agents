@@ -209,7 +209,7 @@ class TestCodeActStrategySimpleExecution:
     @pytest.mark.asyncio
     async def test_reasoning_items_are_stored_once_and_fail_closed_on_replay(self):
         """The IR retains opaque state but never sends it to a fake provider."""
-        from nooa.llm_types import AssistantReasoning
+        from nooa.llm import Reasoning
 
         class TestAgent(Agent, llm=_TEST_LLM):
             async def compute(self) -> int:
@@ -227,7 +227,7 @@ class TestCodeActStrategySimpleExecution:
         )
         first_response = LLMResponse(
             parts=(
-                AssistantReasoning(text="", native={"reasoning_items": [reasoning_item]}),
+                Reasoning(text="", native={"reasoning_items": [reasoning_item]}),
                 *first_response.parts,
             ),
             replay_scope="chat:openai:test",

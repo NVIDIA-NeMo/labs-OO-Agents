@@ -165,11 +165,6 @@ class OpenAIDecisionsAdapter:
             ) from exc
 
 
-# TODO(remove-unifiedllm): _payload, _parse_response, _text and _described copy
-# nooa.decisions._openai_wire (reply numbers are read with the shared
-# real_number, which raises BadRequest), kept in step by
-# tests/llm/test_decision_wire_parity.py. The old module goes away with the
-# old stack; then drop the parity tests.
 def _payload(model: str, request: DecisionRequest) -> dict[str, Any]:
     """The ``POST /v1/decisions`` body for ``request``.
 

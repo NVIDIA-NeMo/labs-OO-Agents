@@ -338,6 +338,16 @@ class Evaluator:
                 raise ValueError(
                     f"Model '{model_id}' not found. Available: {list(self.models.keys())}"
                 )
+            if engine_type == "subprocess" and self.models[model_id] is not None:
+                meta = self._model_metadata.get(model_id)
+                if not (meta and meta.get("model_name")):
+                    raise ValueError(
+                        f"Model '{model_id}' was given as an object, but the subprocess "
+                        "engine loads the model again in each worker and can't rebuild "
+                        "an object. Name the model in the eval config instead (a "
+                        "model_config.yaml alias, `config_alias`), or use "
+                        'engine_type="asyncio".'
+                    )
 
         # Setup output directory (unique per run: microseconds + optional runs/parallel)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")

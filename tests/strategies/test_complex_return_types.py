@@ -26,7 +26,6 @@ from nooa.errors import GenerationError
 from nooa.llm.testing import fake_llm
 from nooa.strategies import PredictStrategy
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm.unifiedllm import _resolve_schema_refs, _schema_strict_compatible
 
 np = pytest.importorskip("numpy")
 pd = pytest.importorskip("pandas")
@@ -104,25 +103,6 @@ class TestPredictNonSerializable:
         assert "CodeActStrategy" in str(ei.value)
 
 
-class TestNestedSchemaRouting:
-    """Nested/reused models stay strict-compatible; free-form dicts do not."""
-
-    def _schema(self, return_type):
-        m = PredictStrategy()._create_response_model(return_type, "m")
-        return _resolve_schema_refs(m.model_json_schema())
-
-    def test_nested_model_strict_compatible(self):
-        assert _schema_strict_compatible(self._schema(Person))
-
-    def test_reused_subtype_strict_compatible(self):
-        assert _schema_strict_compatible(self._schema(Route))
-
-    def test_dict_of_models_not_strict_compatible(self):
-        # free-form object (additionalProperties) → routed to non-strict
-        assert not _schema_strict_compatible(self._schema(dict[str, Person]))
-
-
-# ── CodeActStrategy ───────────────────────────────────────────────────────
 class TestCodeActPydanticCompat:
     """The return_result tool must fall back to Any for non-serializable types."""
 

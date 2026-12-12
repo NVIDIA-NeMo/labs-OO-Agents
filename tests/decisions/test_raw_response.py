@@ -18,9 +18,13 @@ from nooa import (
     Instructions,
     strategy,
 )
-from nooa.decisions.client import DecisionClient
 from nooa.decisions.requests import ChoiceAnswer, DecisionResponse
 from nooa.events import DecisionRecord
+from nooa.llm import Capabilities, DecisionModel
+from nooa.llm.adapters.systemone_decisions import (
+    SystemOneDecisionsAdapter,
+    SystemOneDecisionsSettings,
+)
 from nooa.runtime.middleware import DecisionCallContext
 
 ENDPOINT = "https://decision.example/v1/decisions"
@@ -41,12 +45,15 @@ TEAM_CRITERIA = Criteria(
 TeamDecision = Annotated[ChoiceDecision[Team], TEAM_CRITERIA]
 
 
-def _client(answers: dict) -> DecisionClient:
+def _client(answers: dict) -> DecisionModel:
     body = {"id": "decision-1", "model": "loaded-model", "answers": answers, "metadata": METADATA}
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json=body))
-    return DecisionClient(
-        "requested-model", endpoint=ENDPOINT, client=httpx.AsyncClient(transport=transport)
+    adapter = SystemOneDecisionsAdapter(
+        SystemOneDecisionsSettings(model="requested-model", endpoint=ENDPOINT),
+        Capabilities(),
+        http_client=httpx.AsyncClient(transport=transport),
     )
+    return DecisionModel(adapter, model="requested-model")
 
 
 TEAM_ANSWER = {
@@ -62,7 +69,7 @@ class Triage(BaseModel):
     escalate: Annotated[bool, Instructions("Should it be escalated?")]
 
 
-def _triage_client() -> DecisionClient:
+def _triage_client() -> DecisionModel:
     return _client({"team": TEAM_ANSWER, "urgent": {"noul": 0.9}, "escalate": {"noul": 0.1}})
 
 

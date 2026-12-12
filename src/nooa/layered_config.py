@@ -3,8 +3,7 @@
 """Shared layered-config discovery for NVIDIA OO Agents.
 
 One mental model for *every* config file the project ships — model
-aliases (``model_config.yaml``, read by ``nooa.llm.loader``; the old
-stack's ``llm_config.yaml`` too), host settings (``settings.yaml``), and
+aliases (``model_config.yaml``, read by ``nooa.llm.loader``), host settings (``settings.yaml``), and
 secrets (``secrets.yaml``). All of them live in the same directories,
 share the same precedence rules, and are discovered through the helpers
 here.
@@ -98,7 +97,7 @@ def layered_paths(
 
     Args:
         filename: Bare filename looked up under the user and project
-            directories (e.g. ``"llm_config.yaml"``).
+            directories (e.g. ``"model_config.yaml"``).
         env_var: Optional environment variable holding a comma-separated
             list of override paths (highest priority). ``None`` disables
             the env-var layer.

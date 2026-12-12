@@ -543,12 +543,12 @@ def test_strict_fast_checks_sync_all_public_ci_dependencies_first(mr, monkeypatc
     )
 
 
-def test_strict_arm_uses_explicit_wheel_without_env_or_ambient_extras(mr, tmp_path, monkeypatch):
+def test_strict_arm_reads_aliases_from_the_ci_model_config_only(mr, tmp_path, monkeypatch):
     tree = tmp_path / "tree"
     tree.mkdir()
     (tree / "uv.lock").write_text("locked")
-    wheel = tmp_path / "nemo_oo_agents_nvidia-0.1.0-py3-none-any.whl"
-    wheel.write_bytes(b"wheel")
+    config = tmp_path / "model_config.yaml"
+    config.write_text("models: {}\n")
     output_root = tmp_path / "evidence"
     commands = []
     eval_env = None
@@ -581,7 +581,7 @@ def test_strict_arm_uses_explicit_wheel_without_env_or_ambient_extras(mr, tmp_pa
         1,
         1,
         strict_ci=True,
-        internal_wheel=wheel,
+        model_config=config,
         output_root=output_root,
         sample_timeout=10,
         hang_timeout=20,
@@ -590,17 +590,24 @@ def test_strict_arm_uses_explicit_wheel_without_env_or_ambient_extras(mr, tmp_pa
 
     assert arm.counts() == (1, 1)
     assert ["uv", "sync", "--frozen", "--all-extras", "--no-extra", "sandbox"] in commands
-    assert any(str(wheel) in cmd and "pip" in cmd for cmd in commands)
+    assert not any("pip" in cmd for cmd in commands)
+    check = next(cmd for cmd in commands if "-c" in cmd)
+    assert check[0] == str(tree / ".venv" / "bin" / "python") and check[-1] == str(config)
+    assert "read_llm_config(sys.argv[1])" in check[2]
+    assert commands.index(check) < next(
+        i for i, cmd in enumerate(commands) if "eval_pipeline" in cmd
+    )
     eval_cmd = next(cmd for cmd in commands if "eval_pipeline" in cmd)
     assert "--no-cache" in eval_cmd and "--trace-files" in eval_cmd
     assert "--timeout" in eval_cmd and "--hang-timeout" in eval_cmd
     assert "OTLP_ENDPOINT" not in eval_env
+    assert eval_env["NOOA_MODEL_CONFIG"] == str(config)
     assert not (tree / ".env").exists()
 
 
-def test_strict_capability_installs_same_wheel_in_both_fresh_arms(mr, tmp_path, monkeypatch):
-    wheel = tmp_path / "nemo_oo_agents_nvidia-0.1.0-py3-none-any.whl"
-    wheel.write_bytes(b"wheel")
+def test_strict_capability_gives_both_fresh_arms_the_same_model_config(mr, tmp_path, monkeypatch):
+    config = tmp_path / "model_config.yaml"
+    config.write_text("models: {}\n")
     calls = []
 
     @contextmanager
@@ -610,7 +617,7 @@ def test_strict_capability_installs_same_wheel_in_both_fresh_arms(mr, tmp_path, 
         yield tree
 
     def fake_arm(tree, label, cache_key, models, runs, limit, **kwargs):
-        calls.append((tree, kwargs["internal_wheel"], kwargs["strict_ci"]))
+        calls.append((tree, kwargs["model_config"], kwargs["strict_ci"]))
         arm = mr.ArmResults(label)
         arm.by_case["case"] = [True]
         arm.case_tier["case"] = "stable"
@@ -627,13 +634,13 @@ def test_strict_capability_installs_same_wheel_in_both_fresh_arms(mr, tmp_path, 
         1,
         1,
         strict_ci=True,
-        internal_wheel=wheel,
+        model_config=config,
         artifact_dir=tmp_path / "artifacts",
     )
 
     assert diff.hard_gate_passed
     assert len(calls) == 2
-    assert all(call[1:] == (wheel, True) for call in calls)
+    assert all(call[1:] == (config, True) for call in calls)
     assert calls[0][0] != calls[1][0]
 
 
@@ -729,8 +736,12 @@ def test_public_notes_have_a_fallback_when_github_returns_no_changes(mr):
 
 
 def _ci_args(mr, tmp_path):
-    wheel = tmp_path / "nemo_oo_agents_nvidia-0.1.0-py3-none-any.whl"
-    wheel.write_bytes(b"wheel")
+    # Every gate alias has an entry: the gate checks that before anything runs.
+    config = tmp_path / "model_config.yaml"
+    config.write_text(
+        "models:\n"
+        + "".join(f"  {alias}: {{adapter: openai-chat, model: m}}\n" for alias in mr.GATE_MODELS)
+    )
     return mr._parser().parse_args(
         [
             "v1.2.3",
@@ -739,8 +750,8 @@ def _ci_args(mr, tmp_path):
             "a" * 40,
             "--controller-sha",
             "b" * 40,
-            "--internal-wheel",
-            str(wheel),
+            "--model-config",
+            str(config),
             "--artifact-dir",
             str(tmp_path / "artifacts"),
             "--pipeline-url",
@@ -752,6 +763,18 @@ def _ci_args(mr, tmp_path):
             "--create-draft",
         ]
     )
+
+
+def test_ci_fails_before_any_step_when_a_gate_alias_is_missing(mr, tmp_path, monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "fake-github-token")
+    args = _ci_args(mr, tmp_path)
+    args.model_config.write_text("models:\n  claude-haiku: {adapter: openai-chat, model: m}\n")
+    monkeypatch.setenv("NVIDIA_INTERNAL_API_KEY", "test-key")
+    monkeypatch.setattr(
+        mr, "preflight", lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran"))
+    )
+    with pytest.raises(mr.ReleaseError, match="missing model aliases"):
+        mr.ci_main(args)
 
 
 def test_unmerged_candidate_requires_reduced_scope_and_never_drafts(mr, tmp_path, monkeypatch):

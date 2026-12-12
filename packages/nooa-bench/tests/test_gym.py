@@ -968,7 +968,7 @@ async def _second_request_types(replay_reasoning: bool) -> tuple[list[str], GymE
 
 
 async def test_prior_reasoning_is_not_replayed_by_default():
-    # The Gym route looks like OpenAI, so ResponsesClient would otherwise replay the reasoning
+    # The Gym route looks like OpenAI, so the openai-responses adapter would otherwise replay the reasoning
     # summary every turn; the thick nooa_agent never does, and chat-backed Gym servers would
     # render it back to the policy as <think> text.
     types, episode = await _second_request_types(replay_reasoning=False)

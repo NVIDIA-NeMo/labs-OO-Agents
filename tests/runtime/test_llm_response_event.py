@@ -16,9 +16,9 @@ from typing import Any
 import pytest
 
 from nooa import Agent, Context, DynamicContext, strategy
-from nooa.llm import ToolCall
+from nooa.llm import Reasoning, Text, ToolCall
 from nooa.llm.testing import fake_llm
-from nooa.llm_types import AssistantReasoning, AssistantText, LLMResponse
+from nooa.llm_types import LLMResponse
 from nooa.runtime.event_manager import EventManager
 from nooa.runtime.request_view import request_messages
 from nooa.strategies import PredictStrategy
@@ -50,8 +50,8 @@ def test_durable_response_excludes_ephemeral_views() -> None:
     response = LLMResponse(
         raw_response=object(),
         parts=(
-            AssistantText(text='{"value":42}'),
-            AssistantReasoning(text="plain reasoning", native={"opaque": "provider-state"}),
+            Text(text='{"value":42}'),
+            Reasoning(text="plain reasoning", native={"opaque": "provider-state"}),
         ),
         replay_scope="responses:openai:test",
         parsed={"value": 42},
@@ -78,8 +78,8 @@ def test_opaque_state_is_not_searchable() -> None:
     manager = EventManager()
     response = LLMResponse(
         parts=(
-            AssistantText(text="public answer"),
-            AssistantReasoning(native={"encrypted_content": "provider-secret"}),
+            Text(text="public answer"),
+            Reasoning(native={"encrypted_content": "provider-secret"}),
         ),
         replay_scope="responses:openai:test",
     )

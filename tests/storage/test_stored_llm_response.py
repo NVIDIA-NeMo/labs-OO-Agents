@@ -12,8 +12,6 @@ from pydantic import ValidationError
 
 import nooa.llm as llm
 from nooa.llm_types import (
-    AssistantReasoning,
-    AssistantText,
     LLMResponse,
     LLMUsage,
     ToolCall,
@@ -74,8 +72,6 @@ def _backend_with_rows(rows: list[tuple[str, dict]]) -> SQLiteEventBackend:
 
 
 def test_parts_are_the_nooa_llm_types():
-    assert AssistantText is llm.Text
-    assert AssistantReasoning is llm.Reasoning
     assert ToolCall is llm.ToolCall
 
 
@@ -88,9 +84,18 @@ def test_old_row_loads_with_identical_json():
     assert event.usage is not None and event.usage.total_tokens == 14
     assert event.dynamic_context == "ctx"
     dumped = json.loads(event.model_dump_json())
-    # Same keys and values (only the key order of parts differs), plus the provider's stop
-    # reason, which the row predates.
-    assert dumped == {**OLD_ROW, "provider_finish_reason": None}
+    # Same keys and values (only the key order of parts differs).
+    assert dumped == OLD_ROW
+
+
+def test_old_row_with_the_provider_stop_reason_loads_and_drops_it():
+    # Rows from before refusals became ``nooa.llm.Refused`` carry the provider's stop reason.
+    row = {**OLD_ROW, "provider_finish_reason": "content_filter"}
+    backend = _backend_with_rows([("1", row)])
+    event = backend.get("1")
+    assert isinstance(event, LLMResponse)
+    assert event.content == "Calling the tool."
+    assert json.loads(event.model_dump_json()) == OLD_ROW
 
 
 def test_old_sqlite_rows_load():

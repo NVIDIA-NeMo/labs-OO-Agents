@@ -91,12 +91,12 @@ async def test_the_cadence_and_change_rule_skip_snapshots():
 
 async def test_a_due_snapshot_is_skipped_when_no_live_block_changed():
     """every_n=1 but the live context is identical on the second call: no second snapshot."""
-    from nooa.llm_types import AssistantText
+    from nooa.llm import Text
     from nooa.strategies import PredictStrategy
 
     llm = fake_llm(
-        LLMResponse(parts=(AssistantText(text='{"value": "a"}'),)),
-        LLMResponse(parts=(AssistantText(text='{"value": "b"}'),)),
+        LLMResponse(parts=(Text(text='{"value": "a"}'),)),
+        LLMResponse(parts=(Text(text='{"value": "b"}'),)),
     )
 
     class Echo(Agent, llm=llm):
@@ -114,7 +114,7 @@ async def test_a_due_snapshot_is_skipped_when_no_live_block_changed():
         assert len(snapshots) == 1
         # A change to a live block makes the next due request record again.
         agent.context["plan"] = Context("a new plan")
-        llm.fake.extend([LLMResponse(parts=(AssistantText(text='{"value": "c"}'),))])
+        llm.fake.extend([LLMResponse(parts=(Text(text='{"value": "c"}'),))])
         await agent.say("three")
         assert len(_snapshots(agent)) == 2
     finally:

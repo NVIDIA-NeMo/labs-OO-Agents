@@ -283,14 +283,12 @@ class TestXMLBlockFormatter:
     @pytest.mark.parametrize("field", ["reasoning", "llm_state"])
     def test_replay_only_response_creates_private_carrier(self, field):
         value = "private thought" if field == "reasoning" else {"opaque": "state"}
-        from nooa.llm_types import AssistantReasoning
+        from nooa.llm import Reasoning
 
         response = (
             LLMResponse(reasoning=value)
             if field == "reasoning"
-            else LLMResponse(
-                parts=(AssistantReasoning(native=value),), replay_scope="chat:openai:test"
-            )
+            else LLMResponse(parts=(Reasoning(native=value),), replay_scope="chat:openai:test")
         )
         messages = XMLBlockFormatter().format(
             [ResolvedBlock(key="turn", content="", role=Role.ASSISTANT, event=response)]
@@ -314,10 +312,10 @@ class TestXMLBlockFormatter:
         class CustomLLMResponse(LLMResponse):
             pass
 
-        from nooa.llm_types import AssistantReasoning
+        from nooa.llm import Reasoning
 
         response = CustomLLMResponse(
-            parts=(AssistantReasoning(native={"opaque": "state"}),), replay_scope="chat:openai:test"
+            parts=(Reasoning(native={"opaque": "state"}),), replay_scope="chat:openai:test"
         )
 
         messages = XMLBlockFormatter().format(
@@ -597,17 +595,10 @@ class TestEndToEndPipelines:
 
         messages = XMLBlockFormatter().format(blocks)
         openai_input = OpenAIProviderFormatter().format(messages)
-        responses_input = _responses_wire(messages)
 
         openai_tool_call = next(message for message in openai_input if "tool_calls" in message)
         assert "reasoning_items" not in openai_tool_call
-        assert reasoning_item not in responses_input
-        function_call_index = next(
-            index
-            for index, item in enumerate(responses_input)
-            if item.get("type") == "function_call"
-        )
-        assert responses_input[function_call_index + 1]["type"] == "function_call_output"
+        assert reasoning_item not in openai_input
 
     def test_responses_boundary_follows_complete_tool_expansion(self):
         messages = [
@@ -651,45 +642,6 @@ class TestBlockFormatterFormatEvent:
 
         event = UserEvent(content="Hello world", tag="1")
         assert "Hello world" in MinimalFormatter().format_event(event)
-
-
-def _responses_wire(messages):
-    from nooa.unifiedllm import ResponsesClient
-
-    with ResponsesClient(model="openai/gpt-5.6") as client:
-        wire, _ = client._transform_messages(OpenAIProviderFormatter().format(messages))
-    return wire
-
-
-class TestResponsesClientImages:
-    """Responses API image blocks: image_url must be a URL STRING, not the
-    Chat-Completions {"url": ...} object (regression — the object shape makes the
-    API reject the request with 'expected an image URL, but got an object')."""
-
-    def _image_message(self, image_url):
-        img = {"type": "image_url", "image_url": image_url}
-        return [RenderedMessage(role=Role.USER, content="the grid", images=[img])]
-
-    def test_image_url_object_becomes_input_image_string(self):
-        msgs = self._image_message({"url": "data:image/png;base64,AAAA", "detail": "high"})
-        out = _responses_wire(msgs)
-        parts = out[-1]["content"]
-        assert parts[0] == {"type": "input_text", "text": "the grid"}
-        img = parts[1]
-        assert img["type"] == "input_image"
-        assert isinstance(img["image_url"], str), img
-        assert img["image_url"] == "data:image/png;base64,AAAA"
-        assert img.get("detail") == "high"
-
-    def test_image_url_already_string_passthrough(self):
-        out = _responses_wire(self._image_message("data:image/png;base64,BBBB"))
-        img = out[-1]["content"][1]
-        assert img == {"type": "input_image", "image_url": "data:image/png;base64,BBBB"}
-
-    def test_image_url_dict_without_url_raises(self):
-        # Fail fast instead of emitting an empty image_url the API rejects opaquely.
-        with pytest.raises(ValueError, match="no 'url'"):
-            _responses_wire(self._image_message({"detail": "high"}))
 
 
 def test_synthetic_inline_return_is_observable_but_not_replayed_to_provider():
