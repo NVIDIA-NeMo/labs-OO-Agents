@@ -43,6 +43,8 @@ directory. For code you can run immediately, use the
 1. [Connect a model](model-connect.md) — find the adapter an endpoint speaks,
    check what the model supports, and save an alias.
 2. [Media API](media.md) — images, audio, video, PDFs, and CodeAct `show()`.
+3. [Live tests](live-tests.md) — opt-in tests of every adapter against real
+   models on OpenRouter.
 
 ### Learn by building
 
