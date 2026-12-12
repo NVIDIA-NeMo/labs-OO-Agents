@@ -27,6 +27,7 @@ from nooa_atom.session.loader import load_agent_class
 from nooa.context_blocks import Metadata
 from nooa.context_blocks.roles import Role
 from nooa.interactive import Done, InteractiveAgent, NeedInput, Waiting  # noqa: F401
+from nooa.llm import Need
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage, ToolCall
 
 # Cells can reach these; tests replace them with fresh events per test.
@@ -36,6 +37,10 @@ BLOCK: asyncio.Event | None = None
 
 class EchoAgent(InteractiveAgent, llm=FakeLLMClient()):
     """An interactive agent whose turns are scripted through a fake model."""
+
+
+class VisionAgent(InteractiveAgent, require=Need.IMAGES):
+    """An agent whose model must take images (``require=``); it has no model of its own."""
 
 
 class BatchAgent(InteractiveAgent, llm=FakeLLMClient()):
@@ -295,31 +300,45 @@ class CommandAgent(InteractiveAgent, llm=FakeLLMClient()):
 
 
 class TrackedLLM(CellLLM):
-    """A strict fake model that records whether it was closed."""
+    """A strict fake model that remembers its alias and load settings, and whether it was closed."""
 
-    def __init__(self, alias: str, responses: list[LLMResponse]) -> None:
+    def __init__(
+        self, alias: str, responses: list[LLMResponse], settings: dict[str, Any] | None = None
+    ) -> None:
         super().__init__(responses)
         self.alias = alias
+        self.settings = dict(settings or {})
         self.closed = False
 
     async def aclose(self) -> None:
         self.closed = True
 
 
+LEVELS = ("low", "high")
+
+
 class LeveledModelFactory:
-    """An ``llm_factory`` whose clients declare reasoning levels (``low`` by default)."""
+    """An ``llm_factory`` whose models declare the reasoning levels ``low`` and ``high``.
+
+    ``loads`` records each load as ``(alias, settings)``.
+    """
 
     def __init__(self) -> None:
-        self.made: list[TrackedLLM] = []
+        self.made: list[Any] = []
+        self.loads: list[tuple[str, dict[str, Any]]] = []
 
-    def __call__(self, alias: str | None, workspace: Any) -> TrackedLLM:
-        from nooa.unifiedllm.reasoning import ReasoningConfig
+    def __call__(self, alias: str | None, workspace: Any, **settings: Any) -> Any:
+        from nooa.llm.testing import FAKE_CAPABILITIES, fake_llm
 
-        llm = TrackedLLM(alias or "default-model", [])
-        llm._reasoning_config = ReasoningConfig(
-            levels={"low": {"reasoning_effort": "low"}, "high": {"reasoning_effort": "high"}},
-            default="low",
+        level = settings.get("reasoning_level")
+        if level is not None and level not in LEVELS:
+            raise ValueError(f"unknown reasoning level {level!r}")
+        llm = fake_llm(
+            capabilities=FAKE_CAPABILITIES.model_copy(update={"reasoning_levels": LEVELS}),
+            model=alias or "default-model",
+            strict=False,
         )
+        self.loads.append((alias or "default-model", dict(settings)))
         self.made.append(llm)
         return llm
 
@@ -332,13 +351,17 @@ class ModelFactory:
         self.made: list[TrackedLLM] = []
         self.calls: list[tuple[str | None, Any]] = []
 
-    def __call__(self, alias: str | None, workspace: Any) -> TrackedLLM:
+    def resolve(self, alias: str | None, workspace: Any) -> str:
+        """The alias a load uses: ``default-model`` without one."""
+        return alias or "default-model"
+
+    def __call__(self, alias: str | None, workspace: Any, **settings: Any) -> TrackedLLM:
         self.calls.append((alias, workspace))
         if alias == "bad-alias":
             raise ValueError("unknown model alias 'bad-alias'")
         resolved = alias or "default-model"  # None means the factory's default
         queue = self.scripts.get(resolved, [])
-        llm = TrackedLLM(resolved, queue.pop(0) if queue else [])
+        llm = TrackedLLM(resolved, queue.pop(0) if queue else [], settings)
         self.made.append(llm)
         return llm
 

@@ -21,6 +21,7 @@ from typing import Any, Protocol
 
 from nooa.events import SessionResumed
 from nooa.interactive import AgentMessage, Done
+from nooa.llm import ConfigError
 from nooa.storage.sqlite import SessionAlreadyActiveError
 from nooa_atom.session.events import (
     ChildClosed,
@@ -89,8 +90,15 @@ class ChildRoute(Protocol):
 Prepare = Callable[[Session], Awaitable[None]]
 """Host hook run on a built session before it starts and is published."""
 
-LLMFactory = Callable[[str | None, Path], Any]
-"""Builds a model client from a model-registry alias and the session's workspace."""
+LLMFactory = Callable[..., Any]
+"""Loads a model: ``factory(alias, workspace, **settings)`` returns a ``nooa.llm.LLM``.
+
+``alias`` is a model alias of the model config, or ``None`` for the factory's
+default; ``settings`` are ``nooa.llm.load_llm`` load settings
+(``reasoning_level``, ``max_output_tokens``), passed only when set. A
+factory may also have ``resolve(alias, workspace)``, which names the alias
+``None`` stands for; the session records it as its model.
+"""
 
 
 _REQUEUED_CHANNELS = ("user_messages", "delegates")
@@ -131,11 +139,16 @@ class SessionRegistry:
         """``agent_factory(options, storage)`` builds each agent; the host
         chooses it (usually the agent layer's ``create_session_agent``,
         which loads ``options.agent_spec`` and gives an Atom agent its
-        workspace settings). ``llm_factory(model_alias, workspace)`` builds the model
-        client for every session whose options carry no ``llm``;
-        ``model_alias`` is ``options.model``, or ``None`` for the factory's
-        default. The session owns that client and closes it. When the client
-        has a non-empty ``alias`` attribute, it is recorded as ``info.model``.
+        workspace settings). ``llm_factory(model_alias, workspace)`` loads the
+        model for every session whose options carry no ``llm`` (see
+        ``LLMFactory``); ``model_alias`` is ``options.model``, or ``None``
+        for the factory's default, which its ``resolve`` names and the
+        session records as ``info.model``. A loaded session also gets its
+        saved reasoning level (``reasoning_level=``). When a saved model no
+        longer loads, the session opens without one and its
+        ``model_notice()`` asks the user to pick one (``set_model``).
+        Models are not closed per session: the host closes the shared
+        connections once at shutdown (``nooa.llm.close_llm_connections``).
         """
         self.store = store
         self.llm_factory = llm_factory
@@ -232,6 +245,7 @@ class SessionRegistry:
             )
             session = await self._build(options, handle)
             if parent is not None:
+                self._share_parent_model(session, parent)
                 trace_under_caller(session)
                 trace_in_relay(session)
                 await self._inherit_tools(session, parent)
@@ -258,6 +272,24 @@ class SessionRegistry:
                 )
             )
         return session
+
+    @staticmethod
+    def _share_parent_model(child: Session, parent: Session) -> None:
+        """A child that shares its parent's loaded model also takes its reasoning level.
+
+        The shared LLM was loaded at the parent's level, so the child's info
+        (and store) name that level and its reflection reloads with it.
+        """
+        shared = parent._loaded_llm
+        if shared is None or child.options.llm is not shared or child._loaded_llm is not None:
+            return
+        level = parent._loaded_level
+        child._loaded_llm = shared
+        child._loaded_level = level
+        if level is not None:
+            child.handle.set_reasoning(level)
+        child.info.reasoning = level
+        child._offer_reflection_model(child.info.model, level)
 
     @staticmethod
     async def _inherit_tools(child: Session, parent: Session) -> None:
@@ -299,40 +331,123 @@ class SessionRegistry:
         # Build the agent outside the caller's context: a child is created
         # from inside its parent's cell, and the agent must not inherit the
         # parent's call stack or LLM inheritance.
-        owned_llm = None
+        loaded_llm = None
+        model_error = None
+        reasoning_notice = None
+        level = None
+        alias = options.model
         build_options = options
         if options.llm is None and self.llm_factory is not None:
-            # A None model asks the factory for its default; the session owns
-            # the client either way and closes it.
-            owned_llm = self.llm_factory(options.model, options.workspace)
-            build_options = options.model_copy(update={"llm": owned_llm})
+            resolve = getattr(self.llm_factory, "resolve", None)
+            if callable(resolve):
+                try:
+                    alias = resolve(options.model, options.workspace) or options.model
+                except ConfigError as exc:
+                    # The default model cannot be named (a broken model config):
+                    # a saved session still opens, without a model, as when
+                    # its saved alias no longer loads.
+                    if not restore:
+                        raise
+                    logger.warning(
+                        "Session %s: its default model could not be resolved; "
+                        "it opens without a model",
+                        handle.id,
+                        exc_info=True,
+                    )
+                    model_error = f"{type(exc).__name__}: {exc}"
+            if restore:
+                if model_error is None:
+                    loaded_llm, level, model_error, reasoning_notice = self._load_saved_model(
+                        alias, options, handle
+                    )
+            else:
+                loaded_llm = self.llm_factory(alias, options.workspace)
+            if loaded_llm is not None:
+                build_options = options.model_copy(update={"llm": loaded_llm})
         try:
             agent = contextvars.Context().run(self._agent_factory, build_options, handle.storage)
-            if restore:
-                agent = await self._restore(agent, build_options, handle)
-        except BaseException:
-            if owned_llm is not None and hasattr(owned_llm, "aclose"):
-                await asyncio.shield(owned_llm.aclose())
-            raise
-        # The Session keeps the options with the client, so a same-model
-        # child (options.inherit) shares it instead of building another.
+        except ConfigError as exc:
+            if not restore or loaded_llm is None:
+                raise
+            # The saved model loads but lacks what the agent requires: open
+            # without a model, as when the saved alias no longer loads.
+            logger.warning(
+                "Session %s: its model %r does not meet the agent's requirements; "
+                "it opens without a model",
+                handle.id,
+                alias,
+                exc_info=True,
+            )
+            loaded_llm, level, reasoning_notice = None, None, None
+            model_error = f"{type(exc).__name__}: {exc}"
+            build_options = options
+            agent = contextvars.Context().run(self._agent_factory, build_options, handle.storage)
+        if restore:
+            agent = await self._restore(agent, build_options, handle)
+        # The Session keeps the options with the model, so a same-model
+        # child (options.inherit) shares it instead of loading another.
         session = Session(
             options=build_options,
             agent=agent,
             handle=handle,
-            owned_llm=owned_llm,
+            loaded_llm=loaded_llm,
             llm_factory=self.llm_factory,
             before_close=lambda: self._close_children(handle.id),
-            llm_in_use=lambda llm: any(
-                other.id != handle.id and other.options.llm is llm
-                for other in self.sessions.values()
-            ),
+            model_error=model_error,
         )
-        resolved = getattr(owned_llm, "alias", None)
-        if isinstance(resolved, str) and resolved:
-            session.info.model = resolved
+        if alias:
+            session.info.model = alias
+        if loaded_llm is not None:
+            session.info.reasoning = level
+            session._loaded_level = level
+            session._reasoning_notice = reasoning_notice
+        session._offer_reflection_model(session.info.model, session.info.reasoning)
         install_port(agent, session, self)
         return session
+
+    def _load_saved_model(
+        self, alias: str | None, options: SessionOptions, handle: SessionHandle
+    ) -> tuple[Any, str | None, str | None, str | None]:
+        """Load a saved session's model with its saved reasoning level.
+
+        Returns ``(llm, level, error, notice)``. A level the model no longer
+        accepts falls back to its default (``level`` is then ``None``) and
+        ``notice`` tells the user so (``Session.model_notice``). A
+        model that does not load at all (its alias was removed or changed in
+        the model config) is not an error here: the session opens without a
+        model and ``error`` says why.
+        """
+        factory = self.llm_factory
+        assert factory is not None
+        level = handle.info.reasoning
+        notice = None
+        if level:
+            try:
+                return factory(alias, options.workspace, reasoning_level=level), level, None, None
+            except Exception as exc:
+                notice = (
+                    f"This session's reasoning level {level!r} could not be loaded with "
+                    f"{alias!r} ({type(exc).__name__}: {exc}); it uses the model's default. "
+                    "Choose a reasoning level to change it."
+                )
+                logger.info(
+                    "Session %s: the saved reasoning level %r does not load with %r; "
+                    "using the model's default",
+                    handle.id,
+                    level,
+                    alias,
+                    exc_info=True,
+                )
+        try:
+            return factory(alias, options.workspace), None, None, notice
+        except Exception as exc:
+            logger.warning(
+                "Session %s: its model %r could not be loaded; it opens without a model",
+                handle.id,
+                alias,
+                exc_info=True,
+            )
+            return None, None, f"{type(exc).__name__}: {exc}", None
 
     async def _restore(self, agent: Any, options: SessionOptions, handle: SessionHandle) -> Any:
         """Restore the latest snapshot into ``agent``; on failure, a fresh agent.

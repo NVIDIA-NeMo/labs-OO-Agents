@@ -254,7 +254,7 @@ def test_legacy_agent_specs_load_the_moved_class(spec):
     assert load_agent_class(spec) is AtomAgent
 
 
-async def test_a_child_with_another_model_gets_its_own_client(workspace, sessions_dir):
+async def test_a_child_with_another_model_loads_its_own(workspace, sessions_dir):
     models = ModelFactory({"other": [[cell(CHILD_RESULT)]]})
     registry = SessionRegistry(
         SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=models
@@ -274,14 +274,6 @@ async def test_a_child_with_another_model_gets_its_own_client(workspace, session
         assert [alias for alias, _ in models.calls] == ["other"]
         [child] = registry.children(root.id)
         assert child.model == "other"
-
-        # The child's session created that client, so it closes it; the
-        # throwaway child is closed in the background after its result.
-        async def closed():
-            while not models.made[0].closed:
-                await asyncio.sleep(0.01)
-
-        await asyncio.wait_for(closed(), TIMEOUT)
     finally:
         await registry.close_all()
 
@@ -378,20 +370,56 @@ async def test_a_restore_that_skips_a_context_block_leaves_a_note(
         await registry.close_all()
 
 
-def test_the_default_llm_factory_uses_the_workspace_default_model(workspace, monkeypatch):
+def test_the_default_llm_factory_chooses_the_default_model_as_acp_does(workspace, monkeypatch):
     import nooa_atom.agent.factory as factory
 
+    monkeypatch.delenv("NOOA_MODEL", raising=False)
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(workspace / "package-project"))
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(workspace / "user"))
+    monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
     (workspace / ".nooa").mkdir()
-    (workspace / ".nooa" / "settings.yaml").write_text("atom:\n  default_model: ws-model\n")
-    built: list[str] = []
-    monkeypatch.setattr(
-        factory, "workspace_llm_client", lambda alias, workspace: built.append(alias) or alias
+    (workspace / ".nooa" / "model_config.yaml").write_text(
+        "models:\n"
+        "  first:\n    adapter: openai-chat\n    model: first-model\n"
+        "  second:\n    adapter: openai-chat\n    model: second-model\n"
     )
+    built: list[tuple[str, dict]] = []
+
+    def fake_load(alias, workspace, **settings):
+        built.append((alias, settings))
+        return alias
+
+    monkeypatch.setattr(factory, "load_workspace_llm", fake_load)
     make = default_llm_factory()
-    assert make(None, workspace) == "ws-model"
-    assert make("named", workspace) == "named"
-    assert default_llm_factory(workspace_default="fixed")(None, workspace) == "fixed"
-    assert built == ["ws-model", "named", "fixed"]
+    assert make(None, workspace) == "first", "the workspace's first alias"
+    assert make("named", workspace, reasoning_level="high") == "named"
+    (workspace / ".nooa" / "settings.yaml").write_text("atom:\n  default_model: second\n")
+    assert make(None, workspace) == "second", "the saved atom.default_model"
+    monkeypatch.setenv("NOOA_MODEL", "third")
+    assert default_llm_factory()(None, workspace) == "third", "NOOA_MODEL wins"
+    assert [alias for alias, _ in built] == ["first", "named", "second", "third"]
+    assert built[1][1] == {"reasoning_level": "high", "max_output_tokens": None}
+
+
+def test_the_default_llm_factory_has_no_built_in_model(workspace, monkeypatch):
+    from nooa.llm import ConfigError
+
+    monkeypatch.delenv("NOOA_MODEL", raising=False)
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(workspace / "package-project"))
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(workspace / "user"))
+    monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
+    with pytest.raises(ConfigError, match="no model configured"):
+        default_llm_factory()(None, workspace)
+
+
+def test_without_any_default_the_factory_refuses_to_guess(workspace, monkeypatch):
+    import nooa_atom.agent.factory as factory
+
+    from nooa.llm import ConfigError
+
+    make = factory.WorkspaceLLMFactory()
+    with pytest.raises(ConfigError, match="no model configured"):
+        make(None, workspace)
 
 
 async def test_a_host_registry_builds_the_workspace_default_model(
@@ -399,35 +427,35 @@ async def test_a_host_registry_builds_the_workspace_default_model(
 ):
     """default_llm_factory() as the registry's llm_factory, for a session without a model."""
     import nooa_atom.agent.factory as factory
-    from atom_test_agents import TrackedLLM
 
+    from nooa.llm.testing import fake_llm
+
+    monkeypatch.delenv("NOOA_MODEL", raising=False)
+    monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(workspace / "package-project"))
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(workspace / "user"))
     (workspace / ".nooa").mkdir()
-    (workspace / ".nooa" / "settings.yaml").write_text("atom:\n  default_model: ws-model\n")
-    built: list[TrackedLLM] = []
+    (workspace / ".nooa" / "model_config.yaml").write_text(
+        "models:\n  ws-model:\n    adapter: openai-chat\n    model: ws-model\n"
+    )
+    built: list[tuple[str, object]] = []
 
-    def fake_client(alias, workspace):
-        built.append(TrackedLLM(alias, []))
-        return built[-1]
+    def fake_load(alias, workspace, **settings):
+        built.append((alias, fake_llm(model=f"provider/{alias}", strict=False)))
+        return built[-1][1]
 
-    monkeypatch.setattr(factory, "workspace_llm_client", fake_client)
-    make = default_llm_factory()
-    aliases: list[str | None] = []
-
-    def spy(alias, path):
-        aliases.append(alias)
-        return make(alias, path)
-
+    monkeypatch.setattr(factory, "load_workspace_llm", fake_load)
     registry = SessionRegistry(
-        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=spy
+        SessionStore(sessions_dir),
+        agent_factory=create_session_agent,
+        llm_factory=default_llm_factory(),
     )
     try:
         root = await registry.create(_options(workspace, sessions_dir))
-        assert aliases == [None]
-        [client] = built
-        assert client.alias == "ws-model"
-        assert root._agent.llm is client
-        assert root.info.model == "ws-model"
-        await registry.close(root.id)
-        assert client.closed is True
+        [(alias, llm)] = built
+        assert alias == "ws-model"
+        assert root._agent.llm is llm
+        assert root.info.model == "ws-model"  # the session keeps the alias
+        assert root._agent.llm.model == "provider/ws-model"  # the LLM, the provider id
     finally:
         await registry.close_all()

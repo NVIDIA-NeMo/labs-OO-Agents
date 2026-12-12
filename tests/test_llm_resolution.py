@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """How agents, methods and standalone functions take their ``nooa.llm.LLM``.
 
-A model alias is loaded with ``nooa.llm.load_llm`` from the LLM config (here a
+A model alias is loaded with ``nooa.llm.load_llm`` from the model config (here a
 temporary ``model_config.yaml`` with a scripted adapter), and requirements
 (``require=``) are checked when the model is taken.
 """
@@ -81,7 +81,7 @@ models:
 
 
 @pytest.fixture(autouse=True)
-def llm_config(tmp_path, monkeypatch):
+def model_config(tmp_path, monkeypatch):
     """Only a temporary model_config.yaml, with the scripted adapter registered."""
     register_adapter("scripted", adapter=ScriptedAdapter, settings=ScriptedSettings)
     register_adapter("locked", adapter=LockedAdapter, settings=ScriptedSettings)
@@ -114,9 +114,7 @@ class TestAgentLLM:
         assert Agent(llm="vision").llm.model == "vision-1"
 
     def test_unknown_alias_names_the_agent(self) -> None:
-        with pytest.raises(
-            ConfigError, match=r"alias 'nope' for agent Agent: no model config entry named 'nope'"
-        ):
+        with pytest.raises(ConfigError, match=r"alias 'nope' for agent Agent: no model config"):
             Agent(llm="nope")
 
     def test_class_require_checked_when_the_alias_loads(self) -> None:

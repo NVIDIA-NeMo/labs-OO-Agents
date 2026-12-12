@@ -157,7 +157,7 @@ def create_standalone_wrapper(
         func: Original async function with an ellipsis body.
         strategy: GenerationStrategy instance resolved from the decorator.
         llm: Optional explicit LLM value from ``@strategy(..., llm=...)``.
-            An ``LLM``, or a model alias from the LLM config (loaded with
+            An ``LLM``, or a model alias from the model config (loaded with
             ``nooa.llm.load_llm`` on first call and cached per wrapper, one
             decorated function object, since standalone functions have no
             agent instance to cache on). Never a resolver callable:

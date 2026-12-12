@@ -356,7 +356,7 @@ async def test_delete_closes_keeps_files_and_leaves_a_tombstone(
     assert not (sessions_dir / f"{other.id}.db").exists()
 
 
-async def test_the_llm_factory_builds_owned_clients(root_options, sessions_dir):
+async def test_the_llm_factory_loads_each_sessions_model(root_options, sessions_dir):
     factory = ModelFactory(
         {
             "alias-a": [
@@ -382,14 +382,11 @@ async def test_the_llm_factory_builds_owned_clients(root_options, sessions_dir):
         assert await asyncio.wait_for(root.prompt("go"), TIMEOUT) == Done(explanation="ok")
         child_llm = factory.made[1]
         assert (child_llm.alias, factory.calls[1][0]) == ("alias-b", "alias-b")
-        await asyncio.wait_for(_until_closed(child_llm), TIMEOUT)  # throwaway child closed
-        assert not root_llm.closed
     finally:
         await registry.close_all()
-    assert root_llm.closed
 
 
-async def test_a_given_client_is_not_rebuilt_or_closed(root_options, sessions_dir):
+async def test_a_given_model_is_not_loaded_again(root_options, sessions_dir):
     factory = ModelFactory()
     given = TrackedLLM("given", [])
     registry = SessionRegistry(
@@ -398,11 +395,6 @@ async def test_a_given_client_is_not_rebuilt_or_closed(root_options, sessions_di
     root = await registry.create(root_options.model_copy(update={"model": "alias-a", "llm": given}))
     assert root._agent.llm is given and factory.calls == []
     await registry.close_all()
-    assert not given.closed
-
-
-async def _until_closed(llm):
-    await until(lambda: llm.closed)
 
 
 async def test_set_model_swaps_the_client_before_the_next_turn(root_options, sessions_dir):
@@ -428,12 +420,10 @@ async def test_set_model_swaps_the_client_before_the_next_turn(root_options, ses
         assert await asyncio.wait_for(first, TIMEOUT) == Done(explanation="on a")
         assert await asyncio.wait_for(root.prompt("two"), TIMEOUT) == Done(explanation="on b")
         old, new = factory.made
-        assert (old.closed, new.closed) == (True, False)
         assert root._agent.llm is new
         assert (root.info.model, root.options.model) == ("alias-b", "alias-b")
     finally:
         await registry.close_all()
-    assert new.closed
 
 
 async def test_set_model_records_the_alias_at_once_and_says_so(root_options, sessions_dir):
@@ -462,7 +452,6 @@ async def test_a_same_model_child_shares_the_parents_client(root_options, sessio
         kid = await registry.create(root.options.inherit(name="kid", kept=True), parent_id=root.id)
         assert kid._agent.llm is root_llm and len(factory.calls) == 1
         await registry.close(kid.id)
-        assert not root_llm.closed  # the child did not own it
         reopened = await registry.open_child(root, kid.id)
         assert reopened._agent.llm is root_llm and len(factory.calls) == 1
         other = await registry.create(
@@ -471,10 +460,9 @@ async def test_a_same_model_child_shares_the_parents_client(root_options, sessio
         assert other._agent.llm is not root_llm and len(factory.calls) == 2
     finally:
         await registry.close_all()
-    assert root_llm.closed
 
 
-async def test_set_model_keeps_a_client_a_child_still_uses(root_options, sessions_dir):
+async def test_set_model_leaves_a_child_on_the_model_it_shares(root_options, sessions_dir):
     factory = ModelFactory({"alias-b": [[done("on b")]]})
     registry = SessionRegistry(
         SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
@@ -485,15 +473,14 @@ async def test_set_model_keeps_a_client_a_child_still_uses(root_options, session
         await root.set_model("alias-b")
         assert await asyncio.wait_for(root.prompt("go"), TIMEOUT) == Done(explanation="on b")
         old, new = factory.made
-        assert kid._agent.llm is old and not old.closed
+        assert kid._agent.llm is old
         assert root._agent.llm is new
     finally:
         await registry.close_all()
-    assert old.closed and new.closed
 
 
 @pytest.mark.parametrize("error", [RuntimeError("aclose failed"), asyncio.CancelledError()])
-async def test_the_owned_client_closes_when_the_agent_close_fails(
+async def test_the_session_closes_when_the_agent_close_fails(
     root_options, sessions_dir, monkeypatch, error
 ):
     factory = ModelFactory()
@@ -508,8 +495,6 @@ async def test_the_owned_client_closes_when_the_agent_close_fails(
     # Agent.aclose() awaits the event manager's aclose(), which can raise.
     monkeypatch.setattr(root._agent.event_manager, "aclose", broken_aclose)
     await asyncio.wait_for(registry.close(root.id), TIMEOUT)
-    [llm] = factory.made
-    assert llm.closed
     assert root.handle.closed and root.info.status == "closed"
     assert registry.get(root.id) is None
 
@@ -558,6 +543,82 @@ async def test_mode_and_model_changes_survive_a_reload(root_options, sessions_di
         assert (loaded.options.permission_mode, loaded.info.mode) == ("ask", "ask")
         assert (loaded.options.model, loaded.info.model) == ("alias-b", "alias-b")
         assert fresh_factory.calls[0][0] == "alias-b"
+    finally:
+        await fresh.close_all()
+
+
+async def test_a_saved_model_that_no_longer_loads_opens_the_session_without_it(
+    root_options, sessions_dir
+):
+    registry = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=ModelFactory()
+    )
+    try:
+        root = await registry.create(root_options.model_copy(update={"model": "gone"}))
+    finally:
+        await registry.close_all()
+
+    class GoneFactory(ModelFactory):
+        def __call__(self, alias, workspace, **settings):
+            if alias == "gone":
+                raise ValueError("unknown model alias 'gone'")
+            return super().__call__(alias, workspace, **settings)
+
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir),
+        agent_factory=create_session_agent,
+        llm_factory=GoneFactory({"alias-b": [[done("on b")]]}),
+    )
+    try:
+        loaded = await fresh.load(root.id)  # opens instead of failing
+        assert loaded.info.model == "gone"
+        notice = loaded.model_notice()
+        assert notice is not None and "'gone'" in notice and "Choose a model" in notice
+        await loaded.set_model("alias-b")
+        assert loaded.model_notice() is None
+        assert await asyncio.wait_for(loaded.prompt("go"), TIMEOUT) == Done(explanation="on b")
+    finally:
+        await fresh.close_all()
+
+
+async def test_a_broken_model_config_opens_a_saved_session_without_a_model(
+    root_options, sessions_dir, tmp_path, monkeypatch
+):
+    from nooa_atom.workspace.models import default_model
+
+    class NoDefault(ModelFactory):
+        def resolve(self, alias, workspace):
+            return alias  # no saved alias: the factory's own default
+
+    registry = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=NoDefault()
+    )
+    try:
+        root = await registry.create(root_options)
+    finally:
+        await registry.close_all()
+    assert not registry.store.get(root.id).model  # no saved alias
+
+    broken = tmp_path / "broken-llm.yaml"
+    broken.write_text("models: [unclosed\n")
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", str(broken))
+
+    class ConfigDefault(ModelFactory):
+        def resolve(self, alias, workspace):
+            return alias or default_model(workspace)  # reads the broken config
+
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir),
+        agent_factory=create_session_agent,
+        llm_factory=ConfigDefault({"alias-b": [[done("on b")]]}),
+    )
+    try:
+        loaded = await fresh.load(root.id)  # opens instead of failing
+        notice = loaded.model_notice()
+        assert notice is not None and "ConfigError" in notice and "Choose a model" in notice
+        await loaded.set_model("alias-b")
+        assert loaded.model_notice() is None
+        assert await asyncio.wait_for(loaded.prompt("go"), TIMEOUT) == Done(explanation="on b")
     finally:
         await fresh.close_all()
 
@@ -757,13 +818,12 @@ async def test_a_failed_prepare_closes_the_half_built_session(root_options, sess
 
     with pytest.raises(RuntimeError, match="bridge failed"):
         await registry.create(root_options.model_copy(update={"model": "alias-a"}), prepare=prepare)
-    [llm] = factory.made
-    assert len(closed) == 1 and llm.closed
+    assert len(factory.made) == 1 and len(closed) == 1
     assert _db_files(sessions_dir) == []
     assert not registry.store.is_active(closed[0])
 
 
-async def test_a_failed_agent_build_closes_the_owned_client(root_options, sessions_dir):
+async def test_a_failed_agent_build_leaves_no_session(root_options, sessions_dir):
     factory = ModelFactory()
     registry = SessionRegistry(
         SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
@@ -773,24 +833,22 @@ async def test_a_failed_agent_build_closes_the_owned_client(root_options, sessio
     )
     with pytest.raises(RuntimeError, match="construction failed"):
         await registry.create(failing)
-    [llm] = factory.made
-    assert llm.closed
+    assert len(factory.made) == 1
     assert _db_files(sessions_dir) == []
 
 
-async def test_the_factorys_default_client_is_owned_too(root_options, sessions_dir):
+async def test_without_an_alias_the_factorys_default_is_loaded(root_options, sessions_dir):
     factory = ModelFactory({"default-model": [[done("default")]]})
     registry = SessionRegistry(
         SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
     )
     root = await registry.create(root_options)  # no model: the factory's default
     [llm] = factory.made
-    assert factory.calls == [(None, root_options.workspace)]
+    assert factory.calls == [("default-model", root_options.workspace)]
     assert root._agent.llm is llm
     assert root.info.model == "default-model"
     assert await asyncio.wait_for(root.prompt("go"), 5) == Done(explanation="default")
     await registry.close_all()
-    assert llm.closed
 
 
 async def test_a_closing_parent_gets_no_new_children(registry, root_options, sessions_dir):

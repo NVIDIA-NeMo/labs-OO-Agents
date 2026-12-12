@@ -112,3 +112,34 @@ async def test_the_turn_loop_registers_the_tracing_hooks(tmp_path, monkeypatch):
 
     assert run.done is not None
     assert calls
+
+
+async def test_without_a_model_the_run_uses_the_default_model_acp_would(tmp_path, monkeypatch):
+    """No model in the options: NOOA_MODEL, else the workspace's first alias; no built-in name."""
+    import nooa_atom.agent.factory as factory
+
+    monkeypatch.delenv("NOOA_MODEL", raising=False)
+    monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path / "package-project"))
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    workspace = tmp_path / "workspace"
+    (workspace / ".nooa").mkdir(parents=True)
+    (workspace / ".nooa" / "model_config.yaml").write_text(
+        "models:\n"
+        "  first:\n    adapter: openai-chat\n    model: first-model\n"
+        "  second:\n    adapter: openai-chat\n    model: second-model\n"
+    )
+    loaded: list[str] = []
+
+    def fake_load(alias, workspace, **settings):
+        loaded.append(alias)
+        return CellLLM([cell(RESULT)])
+
+    monkeypatch.setattr(factory, "load_workspace_llm", fake_load)
+    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC)
+    run = await asyncio.wait_for(run_task(options, "Create hello.py"), TIMEOUT)
+    assert run.done is not None and loaded == ["first"]
+
+    monkeypatch.setenv("NOOA_MODEL", "second")
+    run = await asyncio.wait_for(run_task(options, "Create hello.py"), TIMEOUT)
+    assert run.done is not None and loaded == ["first", "second"]

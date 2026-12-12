@@ -177,7 +177,7 @@ class Agent(metaclass=AgentMeta):
 
         Args:
             llm: The agent class's model: a loaded ``nooa.llm.LLM`` or a model
-                alias from the LLM config (loaded with ``nooa.llm.load_llm``
+                alias from the model config (loaded with ``nooa.llm.load_llm``
                 for each instance). Omit to enable cascading.
             decision_model: Optional decision model for ``DecideStrategy`` methods.
                 Pass a client or configured registry alias. Omit to inherit
@@ -243,7 +243,7 @@ class Agent(metaclass=AgentMeta):
 
         Args:
             llm: The model to use: a loaded ``nooa.llm.LLM`` or a model alias
-                from the LLM config (loaded with ``nooa.llm.load_llm``). Omit
+                from the model config (loaded with ``nooa.llm.load_llm``). Omit
                 to enable cascading resolution.
             require: What the model must support (``Need`` flags or
                 ``Requirements``); replaces the class's ``require=``. A model

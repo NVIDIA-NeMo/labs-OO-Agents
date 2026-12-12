@@ -336,12 +336,6 @@ class SummarizationConfig(BaseModel):
     target_chars: int = 4000
 
 
-# The model alias a host loads when nothing else names one (a host setting:
-# nothing is loaded at import time; an InteractiveAgent without an LLM gets
-# one from its host, see InteractiveAgent).
-DEFAULT_MODEL = "claude-opus-4-8"
-
-
 # Summarizer trigger as a fraction of the LLM's context window. This is the
 # ONLY budget managed here — event-pile truncation is enforced at the
 # runtime level (see ActorRuntime._build_messages) and adapts to whichever

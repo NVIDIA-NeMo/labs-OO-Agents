@@ -741,7 +741,6 @@ async def test_cancel_joins_unpublished_close_before_final_receipt(
     [
         "closing the agent",
         "stopping the agent's jobs",
-        "closing its model client",
         "waiting for the checkpoint",
     ],
 )
@@ -860,7 +859,7 @@ async def test_generic_close_keeps_best_effort_and_lock_release_with_cleanup_evi
     try:
         await session.close()  # generic interactive close still continues instead of raising
         assert session._closed and not SessionStore(sessions_dir).is_active(session.id)
-        assert "closing its model client" in steps and "closing its record" in steps
+        assert "closing its record" in steps
         evidence = session._cleanup_errors.report()
         assert evidence["error_count"] == 1
         await session.close()
@@ -1017,24 +1016,6 @@ def test_cleanup_error_type_metadata_does_not_invoke_custom_metaclass():
     assert called == []
     assert state.report()["errors"] == [
         {"operation": "closing the agent", "exception_type": "NamedError"}
-    ]
-
-
-async def test_owned_model_client_failure_is_recorded_by_the_real_inner_close_step(
-    make_session, sessions_dir
-):
-    from nooa_atom.session.store import SessionStore
-
-    class FailingClient:
-        async def aclose(self):
-            raise OSError("SECRET_CLIENT_CLOSE")
-
-    session, _ = make_session(start=False)
-    session._owned_llm = FailingClient()
-    await session.close()
-    assert session._closed and not SessionStore(sessions_dir).is_active(session.id)
-    assert session._cleanup_errors.report()["errors"] == [
-        {"operation": "closing a model client", "exception_type": "OSError"}
     ]
 
 

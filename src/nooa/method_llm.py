@@ -5,7 +5,7 @@
 An ``llm=`` value is one of:
 
 * a loaded :class:`nooa.llm.LLM` (from :func:`nooa.llm.load_llm`), used as it is;
-* a **model alias** from the LLM config (``llm_config.yaml``), loaded with
+* a **model alias** from the model config (``model_config.yaml``), loaded with
   :func:`nooa.llm.load_llm` on first use and cached on the agent instance::
 
     class SupportAgent(Agent, llm=default_llm):
@@ -174,7 +174,7 @@ def load_alias(
     sharing an alias may require different things.
 
     Args:
-        alias: A model alias from the LLM config.
+        alias: A model alias from the model config.
         cache: Caller-owned ``{alias: LLM}`` dict, or ``None`` to load
             without caching.
         subject: Who needs the model, for error messages.
@@ -254,7 +254,7 @@ def validate_method_llm_spec(
         if not spec:
             raise TypeError(
                 f"@strategy(llm=...) on '{func_name}' got an empty string. Pass a "
-                f"model alias from the LLM config, an LLM or a callable."
+                f"model alias from the model config, an LLM or a callable."
             )
         return
 
@@ -315,7 +315,7 @@ def resolve_method_llm(
         if not spec:
             raise TypeError(
                 f"{origin} for '{method_name}' got an empty string. Pass a model "
-                f"alias from the LLM config, an LLM or a callable."
+                f"alias from the model config, an LLM or a callable."
             )
         return load_alias(spec, _alias_cache(agent), subject, require=require, origin=origin)
 
