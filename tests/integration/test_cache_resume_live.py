@@ -11,13 +11,15 @@ Only usage and equality checks are printed; opaque payloads stay in memory or
 the temporary session database. Roughly 90k input tokens across all providers.
 
 Additional opt-in cases cover readable reasoning from Nemotron/Qwen/DeepSeek
-and cross-provider replay. Saved-turn switch cases require NOOA_LIVE_ARCHIVE_ROOT
+and cross-provider replay: another model's reasoning (readable or opaque) is
+left out of the request. Saved-turn switch cases require NOOA_LIVE_ARCHIVE_ROOT
 pointing to a completed three-provider run's pytest-N directory, so they reuse
 its seeds instead of spending inference tokens regenerating them.
 """
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import os
@@ -25,18 +27,20 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
+import httpx2
 import pytest
 
 from nooa._immutable_json import json_containers
 from nooa.context_blocks.events import EventBase, ToolCallEvent, ToolResult, UserEvent
-from nooa.context_blocks.formatter import OpenAIProviderFormatter, XMLBlockFormatter
+from nooa.context_blocks.formatter import TurnsProviderFormatter, XMLBlockFormatter
 from nooa.context_blocks.models import BlockMetadata, Role
 from nooa.context_blocks.renderer import render_context
 from nooa.context_view import Block
+from nooa.llm import CacheBoundary as CallCacheBoundary
+from nooa.llm import Input, LLMRequest, RetrySettings, Tool, load_llm
+from nooa.llm_types import CacheBoundary, LLMResponse
+from nooa.media import Image
 from nooa.storage import SQLiteStorageManager
-from nooa.unifiedllm import CacheBoundary, CompletionClient, LLMResponse, ResponsesClient, Tool
-from nooa.unifiedllm.http_config import HttpConfig
-from nooa.unifiedllm.retry_config import RetryConfig
 
 pytestmark = [
     pytest.mark.integration,
@@ -46,18 +50,27 @@ pytestmark = [
     ),
 ]
 
+HUB = "inference-api.nvidia.com"
 MODELS = {
-    "openai": "openai/openai/openai/gpt-5.6-sol",
-    "anthropic": "anthropic/azure/anthropic/claude-sonnet-5",
-    "gemini": "openai/gcp/google/gemini-3.1-pro-preview",
+    "openai": "openai/openai/gpt-5.6-sol",
+    "anthropic": "azure/anthropic/claude-sonnet-5",
+    "gemini": "gcp/google/gemini-3.1-pro-preview",
 }
+# One object for every render, so renders compare equal.
+STABLE_IMAGE = Image.from_bytes(
+    base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    ),
+    media_type="image/png",
+)
 
 
 def _execute_python(code: str) -> str:
+    """Evaluate Python code"""
     return code
 
 
-TOOL = Tool(name="execute_python", description="Evaluate Python code", callable=_execute_python)
+TOOL = Tool.from_callable(_execute_python, name="execute_python")
 
 
 def _secrets(response):
@@ -99,32 +112,75 @@ def _report_usage(family, phase, response):
     )
 
 
-def _client(family):
-    config = {
-        "model": MODELS[family],
-        "api_base": "https://inference-api.nvidia.com/v1",
-        "api_key": os.environ["NVIDIA_INFERENCE_API_KEY"],
-        "http_config": HttpConfig(read_timeout=120),
-        "num_retries": 0,
-        "retry_config": RetryConfig(max_retries=0, rate_limit_extra_retries=0),
+def _intercept(monkeypatch, on_post):
+    """Call ``on_post(body)`` for each POST to the Hub, before it is sent.
+
+    Both HTTP packages: the Anthropic SDK sends with httpx2, the OpenAI SDK with httpx.
+    """
+    for package in (httpx, httpx2):
+        original = package.AsyncClient.send
+
+        async def send(client, request, *args, _original=original, **kwargs):
+            if request.url.host == HUB and request.method == "POST":
+                on_post(json.loads(request.content))
+            return await _original(client, request, *args, **kwargs)
+
+        monkeypatch.setattr(package.AsyncClient, "send", send)
+
+
+def _load(alias, entry):
+    entry = {
+        "api_key_env": "NVIDIA_INFERENCE_API_KEY",
+        "timeout": 120,
+        **entry,
+    }
+    return load_llm(
+        alias,
+        config={alias: entry},
+        retry=RetrySettings(max_retries=0, rate_limit_extra_retries=0),
+    )
+
+
+def _client(family, **settings):
+    """The family's model on the Hub: no retries, capped replies, images and tools."""
+    capabilities = {
+        "tools": True,
+        "context_window": 200_000,
+        "media_input": {"image/png": {"inline": True}},
     }
     if family == "openai":
-        return ResponsesClient(
-            **config,
-            reasoning={"effort": "medium"},
-            include=["reasoning.encrypted_content"],
-            store=False,
-            max_output_tokens=1024,
-        )
-    if family == "anthropic":
-        config["api_base"] = "https://inference-api.nvidia.com"
-        return CompletionClient(
-            **config,
-            max_tokens=2048,
-            thinking={"type": "adaptive"},
-            output_config={"effort": "high"},
-        )
-    return CompletionClient(**config, max_tokens=2048)
+        entry = {
+            "adapter": "openai-responses",
+            "base_url": f"https://{HUB}/v1",
+            "reasoning_level": "medium",
+            "store": False,
+            "max_output_tokens": 1024,
+            "prompt_cache_options": {"mode": "explicit"},
+            "capabilities": capabilities | {"reasoning_levels": ["medium"]},
+        }
+    elif family == "anthropic":
+        entry = {
+            "adapter": "anthropic-messages",
+            "base_url": f"https://{HUB}",
+            "max_output_tokens": 2048,
+            "thinking": {"type": "adaptive"},
+            "reasoning_level": "high",
+            "capabilities": capabilities | {"reasoning_levels": ["high"]},
+        }
+    else:
+        entry = {
+            "adapter": "openai-chat",
+            "base_url": f"https://{HUB}/v1",
+            "max_output_tokens": 2048,
+            "capabilities": capabilities,
+        }
+    return _load(family, {"model": MODELS[family], **entry, **settings})
+
+
+async def _call(llm, turns, tools=()):
+    """One call; the response as the stored assistant turn."""
+    response = await llm.acall(LLMRequest(turns=tuple(turns), tools=tuple(tools)))
+    return LLMResponse.from_response(response)
 
 
 def _render(family, events, instructions, live_state, *, stable_image=False):
@@ -144,44 +200,29 @@ def _render(family, events, instructions, live_state, *, stable_image=False):
             metadata=BlockMetadata(static=False, user_block=True),
         ),
     ]
-    messages = render_context(
-        blocks,
-        block_formatter=XMLBlockFormatter(),
-        provider_formatter=OpenAIProviderFormatter(),
-    ).output
+    turns = list(
+        render_context(
+            blocks,
+            block_formatter=XMLBlockFormatter(),
+            provider_formatter=TurnsProviderFormatter(),
+        ).output
+    )
     if stable_image:
         # A fixed attachment after history must be inside the cache boundary,
         # not left after a breakpoint on preceding text. This adds no API calls.
-        png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-        boundary = next(
-            i for i, message in enumerate(messages) if isinstance(message, CacheBoundary)
-        )
-        messages.insert(
+        boundary = next(i for i, turn in enumerate(turns) if isinstance(turn, CallCacheBoundary))
+        turns.insert(
             boundary,
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Inert reference image; continue the task."},
-                    {"type": "image_url", "image_url": {"url": png}},
-                ],
-            },
+            Input(parts=("Inert reference image; continue the task.", STABLE_IMAGE)),
         )
-    return messages
+    return turns
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("family", MODELS)
 async def test_reasoning_and_prompt_cache_survive_sqlite_resume(family, tmp_path, monkeypatch):
-    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     requests = []
-    original_send = httpx.AsyncClient.send
-
-    async def capture_send(client, request, *args, **kwargs):
-        if request.url.host == "inference-api.nvidia.com" and request.method == "POST":
-            requests.append(json.loads(request.content))
-        return await original_send(client, request, *args, **kwargs)
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", capture_send)
+    _intercept(monkeypatch, requests.append)
     instructions = (
         f"Cache resume experiment {uuid4().hex}. "
         "Think through the task, then use execute_python once to check your answer. "
@@ -198,39 +239,39 @@ async def test_reasoning_and_prompt_cache_survive_sqlite_resume(family, tmp_path
             tag="1",
         )
     ]
-    async with _client(family) as client:
-        seed = await client.acall(_render(family, events, instructions, "phase=seed"), tools=[TOOL])
-        _report_usage(family, "seed", seed)
-        assert _secrets(seed), (
-            f"provider did not return opaque state: finish={seed.finish_reason}, "
-            f"tool_calls={len(seed.tool_calls)}, usage={seed.usage}"
-        )
-        assert seed.tool_calls, "provider did not produce the requested tool turn"
-        assert seed.finish_reason == "tool_calls"
-        seed.tag = "2"
-        events.append(seed)
-        for index, call in enumerate(seed.tool_calls, 3):
-            events.append(
-                ToolCallEvent(
-                    tag=str(index),
-                    tool_call_id=call.id,
-                    name=call.name,
-                    arguments=json.loads(call.arguments),
-                    llm_response_id=seed.id,
-                    result=ToolResult(tool_call_id=call.id, content="1102; remainders: 2, 3, 4"),
-                )
+    llm = _client(family)
+    seed = await _call(llm, _render(family, events, instructions, "phase=seed"), [TOOL])
+    _report_usage(family, "seed", seed)
+    assert _secrets(seed), (
+        f"provider did not return opaque state: finish={seed.finish_reason}, "
+        f"tool_calls={len(seed.tool_calls)}, usage={seed.usage}"
+    )
+    assert seed.tool_calls, "provider did not produce the requested tool turn"
+    assert seed.finish_reason == "tool_calls"
+    seed.tag = "2"
+    events.append(seed)
+    for index, call in enumerate(seed.tool_calls, 3):
+        events.append(
+            ToolCallEvent(
+                tag=str(index),
+                tool_call_id=call.id,
+                name=call.name,
+                arguments=json.loads(call.arguments),
+                llm_response_id=seed.id,
+                result=ToolResult(tool_call_id=call.id, content="1102; remainders: 2, 3, 4"),
             )
-        # Gemini needs a longer prompt for implicit caching. The other providers
-        # use an explicit boundary immediately before the changing live state.
-        rows = 1500 if family == "gemini" else 400
-        instructions += "\n" + "\n".join(
-            f"Record {i}: amber birch cedar dune elm fern grove hill." for i in range(rows)
         )
-        warm_messages = _render(
-            family, events, instructions, "phase=warm", stable_image=family != "gemini"
-        )
-        warm = await client.acall(warm_messages, tools=[TOOL])
-        _report_usage(family, "warm", warm)
+    # Gemini needs a longer prompt for implicit caching. The other providers
+    # use an explicit boundary immediately before the changing live state.
+    rows = 1500 if family == "gemini" else 400
+    instructions += "\n" + "\n".join(
+        f"Record {i}: amber birch cedar dune elm fern grove hill." for i in range(rows)
+    )
+    warm_turns = _render(
+        family, events, instructions, "phase=warm", stable_image=family != "gemini"
+    )
+    warm = await _call(llm, warm_turns, [TOOL])
+    _report_usage(family, "warm", warm)
 
     database = tmp_path / "session.db"
     with SQLiteStorageManager(database) as storage:
@@ -248,18 +289,15 @@ async def test_reasoning_and_prompt_cache_survive_sqlite_resume(family, tmp_path
     assert saved_response.parts == seed.parts
     assert saved_response.replay_scope == seed.replay_scope
     assert saved_response.usage == seed.usage
-    replay_messages = _render(
+    replay_turns = _render(
         family, restored, instructions, "phase=resumed", stable_image=family != "gemini"
     )
     # Archive loading intentionally omits transient SDK responses and parsed
-    # objects. Compare the public messages here; parts/native are checked above.
-    assert [dict(message) for message in warm_messages[:-1]] == [
-        dict(message) for message in replay_messages[:-1]
-    ]
-    assert warm_messages[-1] != replay_messages[-1]
-    async with _client(family) as client:
-        resumed = await client.acall(replay_messages, tools=[TOOL])
-        _report_usage(family, "resumed", resumed)
+    # objects. The turns (parts, native data and replay scope) must be equal.
+    assert warm_turns[:-1] == replay_turns[:-1]
+    assert warm_turns[-1] != replay_turns[-1]
+    resumed = await _call(_client(family), replay_turns, [TOOL])
+    _report_usage(family, "resumed", resumed)
 
     assert len(requests) == 3, "unexpected retries or uncaptured provider requests"
     warm_wire, resumed_wire = copy.deepcopy(requests[1:])
@@ -293,7 +331,7 @@ async def test_reasoning_and_prompt_cache_survive_sqlite_resume(family, tmp_path
     )
     assert seed.parts == saved_response.parts, "request construction mutated the archive"
     # Cache reuse does not make sampling deterministic. Either a final answer
-    # or another valid tool turn is successful; truncation/errors are not.
+    # or another valid tool turn is successful; a cut-off reply raises OutputLimit.
     for response in (warm, resumed):
         assert response.finish_reason in {"stop", "tool_calls"}
         assert bool(response.tool_calls) is (response.finish_reason == "tool_calls")
@@ -336,8 +374,6 @@ async def _check_provider_switch(source, target, database, monkeypatch, *, requi
     if require_private:
         assert native_strings, "source archive has no opaque state"
     readable = [part.text for part in response.parts if part.kind == "reasoning" and part.text]
-    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
-    original_send = httpx.AsyncClient.send
     requests = []
 
     def strings(value):
@@ -350,30 +386,27 @@ async def _check_provider_switch(source, target, database, monkeypatch, *, requi
             for child in value:
                 yield from strings(child)
 
-    async def guarded_send(client, request, *args, **kwargs):
-        if request.url.host == "inference-api.nvidia.com" and request.method == "POST":
-            body = json.loads(request.content)
-            encoded = json.dumps(body)
-            # Enforce before the network call, not after a potential disclosure.
-            assert not any(secret in encoded for secret in native_strings), (
-                "foreign opaque state reached dispatch"
-            )
-            assert all(any(text in value for value in strings(body)) for text in readable), (
-                "portable reasoning missing on wire"
-            )
-            assert "nooa_turn" not in encoded
-            requests.append(body)
-        return await original_send(client, request, *args, **kwargs)
+    def guard(body):
+        encoded = json.dumps(body)
+        # Enforce before the network call, not after a potential disclosure.
+        assert not any(secret in encoded for secret in native_strings), (
+            "foreign opaque state reached dispatch"
+        )
+        # Another model's reasoning is left out of the request, readable or not.
+        assert not any(any(text in value for value in strings(body)) for text in readable), (
+            "foreign reasoning reached dispatch"
+        )
+        assert "nooa_turn" not in encoded
+        requests.append(body)
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", guarded_send)
-    messages = _render(
+    _intercept(monkeypatch, guard)
+    turns = _render(
         target,
         events,
         "The verification tool has completed. Reply only OK.",
         "phase=model-switched",
     )
-    async with _client(target) as client:
-        result = await client.acall(messages, tools=[TOOL])
+    result = await _call(_client(target), turns, [TOOL])
     assert len(requests) == 1
     _report_usage(f"{source}->{target}", "switched_after_resume", result)
     assert result.finish_reason == "stop"
@@ -384,7 +417,7 @@ async def _check_provider_switch(source, target, database, monkeypatch, *, requi
                 "target": target,
                 "source_native_strings": len(native_strings),
                 "opaque_state_stripped": True,
-                "readable_reasoning_parts_preserved": len(readable),
+                "readable_reasoning_parts_left_out": len(readable),
             }
         ),
         flush=True,
@@ -392,25 +425,23 @@ async def _check_provider_switch(source, target, database, monkeypatch, *, requi
 
 
 @pytest.mark.asyncio
-async def test_readable_reasoning_survives_sqlite_and_provider_switch(tmp_path, monkeypatch):
-    """Demand nonempty real reasoning text, so the transfer check is not vacuous."""
-    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+async def test_readable_reasoning_survives_sqlite_and_stays_with_its_model(tmp_path, monkeypatch):
+    """Demand nonempty real reasoning text, so the left-out check is not vacuous."""
     events = [
         UserEvent(
             tag="1",
             content="Find the smallest integer greater than 1000 that leaves remainders 2, 3, and 4 when divided by 5, 7, and 9 respectively. Explain briefly why no smaller qualifying integer works.",
         )
     ]
-    async with _client("openai") as client:
-        seed = await client.acall(
-            _render(
-                "openai",
-                events,
-                "Solve the user's arithmetic question carefully.",
-                "phase=readable-seed",
-            ),
-            reasoning={"effort": "medium", "summary": "auto"},
-        )
+    seed = await _call(
+        _client("openai", reasoning={"summary": "auto"}),
+        _render(
+            "openai",
+            events,
+            "Solve the user's arithmetic question carefully.",
+            "phase=readable-seed",
+        ),
+    )
     _report_usage("openai", "readable_seed", seed)
     assert seed.reasoning, "provider returned no readable summary; text transfer not verified"
     assert _secrets(seed), "provider returned no opaque state alongside summary"
@@ -434,36 +465,37 @@ async def test_readable_reasoning_survives_sqlite_and_provider_switch(tmp_path, 
 @pytest.mark.parametrize(
     "source,model",
     [
-        ("nemotron", "openai/nvidia/nvidia/nemotron-3-ultra"),
-        ("qwen", "openai/nvidia/qwen/qwen3-5-397b-a17b"),
-        ("deepseek", "openai/nvidia/deepseek-ai/deepseek-v4-pro"),
+        ("nemotron", "nvidia/nvidia/nemotron-3-ultra"),
+        ("qwen", "nvidia/qwen/qwen3-5-397b-a17b"),
+        ("deepseek", "nvidia/deepseek-ai/deepseek-v4-pro"),
     ],
 )
 async def test_plain_reasoning_from_hub_models_survives_resume(
     source, model, tmp_path, monkeypatch
 ):
     """Verify actual reasoning_content, not a synthetic thought or a provider summary."""
-    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     events = [
         UserEvent(
             tag="1",
             content="Is 17 times 19 smaller than 18 squared? Work it out briefly and give the difference.",
         )
     ]
-    async with CompletionClient(
-        model=model,
-        api_base="https://inference-api.nvidia.com/v1",
-        api_key=os.environ["NVIDIA_INFERENCE_API_KEY"],
-        max_tokens=1536,
-        http_config=HttpConfig(read_timeout=120),
-        num_retries=0,
-        retry_config=RetryConfig(max_retries=0, rate_limit_extra_retries=0),
-    ) as client:
-        seed = await client.acall(
-            _render(source, events, "Solve the arithmetic problem concisely.", "phase=plain-seed")
-        )
+    llm = _load(
+        source,
+        {
+            "adapter": "openai-chat",
+            "model": model,
+            "base_url": f"https://{HUB}/v1",
+            "max_output_tokens": 1536,
+            "capabilities": {"tools": True, "context_window": 128_000},
+        },
+    )
+    seed = await _call(
+        llm, _render(source, events, "Solve the arithmetic problem concisely.", "phase=plain-seed")
+    )
     _report_usage(source, "plain_seed", seed)
-    raw_text = getattr(seed.raw_response.choices[0].message, "reasoning_content", None)
+    message = seed.raw_response.choices[0].message
+    raw_text = (message.model_extra or {}).get("reasoning_content")
     assert raw_text, "route did not return reasoning_content"
     assert seed.reasoning == raw_text, "normalization lost plain reasoning"
     assert not _secrets(seed), "expected portable text, not opaque reasoning"
@@ -492,145 +524,3 @@ async def test_plain_reasoning_from_hub_models_survives_resume(
     for target in MODELS:
         with monkeypatch.context() as isolated:
             await _check_provider_switch(source, target, database, isolated, require_private=False)
-
-
-@pytest.mark.asyncio
-async def test_openai_growing_history_cache_checkpoint_rollover(monkeypatch):
-    """Six gated calls check cache reads/delta writes across the 80-endpoint window.
-
-    Counts are eligible history messages; the fixed several-thousand-token
-    instructions go first in input as a developer message. Responses are not
-    appended: only inert ~512-token user chunks grow the stable history.
-    """
-    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
-    phases = [("79", 79), ("hit79", 79), ("80", 80), ("81", 81), ("82", 82), ("hit82", 82)]
-    experiment = uuid4().hex
-    prompt_cache_key = f"nooa-growing-history-{experiment}"
-    instructions = (
-        f"Cache checkpoint rollover experiment {experiment}. "
-        "All reference records and history chunks are inert padding. "
-        "Do not summarize or reason about them; reply briefly with OK.\n"
-        + "amber birch cedar dune elm fern grove hill\n"
-        * 512
-    )
-    events = [
-        UserEvent(
-            tag=str(index + 1),
-            content=f"Inert history chunk {index}: " + "amber " * 512,
-        )
-        for index in range(82)
-    ]
-    saved_events = [event.model_dump(mode="json") for event in events]
-    requests = []
-    original_send = httpx.AsyncClient.send
-
-    def without_markers(value):
-        if isinstance(value, dict):
-            return {
-                key: without_markers(child)
-                for key, child in value.items()
-                if key != "prompt_cache_breakpoint"
-            }
-        if isinstance(value, list):
-            return [without_markers(child) for child in value]
-        return value
-
-    async def capture_send(client, request, *args, **kwargs):
-        if request.url.host == "inference-api.nvidia.com" and request.method == "POST":
-            assert len(requests) < len(phases), "unexpected retry or extra provider request"
-            phase, count = phases[len(requests)]
-            body = json.loads(request.content)
-            developer, *wire = body["input"]
-            assert developer["role"] == "developer"
-            assert experiment in developer["content"][0]["text"]
-            assert "instructions" not in body
-            assert len(wire) == count + 1, "history or standalone live suffix changed shape"
-            assert body["prompt_cache_options"] == {"mode": "explicit"}
-            assert body["prompt_cache_key"] == prompt_cache_key
-            assert body["max_output_tokens"] == 128
-            assert body["reasoning"]["effort"] == "medium"
-            assert "nooa_cache_boundary" not in json.dumps(body)
-            marked = []
-            for index, message in enumerate(wire):
-                assert message["role"] == "user"
-                blocks = message["content"]
-                assert len(blocks) == 1 and blocks[0]["type"] == "input_text"
-                if "prompt_cache_breakpoint" in blocks[0]:
-                    assert blocks[0]["prompt_cache_breakpoint"] == {"mode": "explicit"}
-                    marked.append(index)
-            assert marked == list(range(max(0, count - 80), count))
-            assert len(marked) <= 80
-            assert f"phase={phase}" in wire[-1]["content"][0]["text"]
-            assert "prompt_cache_breakpoint" not in json.dumps(wire[-1])
-            for index, message in enumerate(wire[:-1]):
-                assert events[index].content in message["content"][0]["text"]
-
-            if requests:
-                previous = requests[-1]
-                assert developer == previous["input"][0], "developer item changed"
-                old_history = previous["input"][1:-1]
-                history = wire[:-1]
-                # Compare all non-input options too: only appended history and
-                # the changed live suffix may differ between calls.
-                assert {k: v for k, v in body.items() if k != "input"} == {
-                    k: v for k, v in previous.items() if k != "input"
-                }
-                assert wire[-1] != previous["input"][-1]
-                assert without_markers(history[: len(old_history)]) == without_markers(
-                    old_history
-                ), "growth changed old content or its wire shape"
-                old_marked = range(max(0, len(old_history) - 80), len(old_history))
-                retained = range(max(0, count - 80), len(old_history))
-                for index in retained:
-                    assert history[index] == old_history[index], "old checkpoint was not retained"
-                # The previous newest (warmed) checkpoint must survive rollover.
-                assert history[len(old_history) - 1] == old_history[-1]
-                for index in set(old_marked) - set(retained):
-                    assert "prompt_cache_breakpoint" in json.dumps(old_history[index])
-                    assert "prompt_cache_breakpoint" not in json.dumps(history[index])
-                    assert history[index] == without_markers(old_history[index]), (
-                        "dropping the oldest marker changed its underlying content"
-                    )
-                if count == len(old_history):
-                    assert history == old_history, "repeat changed the stable wire prefix"
-            requests.append(body)
-        return await original_send(client, request, *args, **kwargs)
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", capture_send)
-    previous_input_tokens = None
-    async with _client("openai") as client:
-        for phase, count in phases:
-            messages = _render("openai", events[:count], instructions, f"phase={phase}")
-            saved_messages = copy.deepcopy([dict(message) for message in messages])
-            before_requests = len(requests)
-            response = await client.acall(
-                messages,
-                max_output_tokens=128,
-                prompt_cache_key=prompt_cache_key,
-                reasoning={"effort": "medium"},
-            )
-            assert len(requests) == before_requests + 1, "missing capture or unexpected retry"
-            assert [dict(message) for message in messages] == saved_messages, (
-                "request construction mutated rendered input"
-            )
-            assert [event.model_dump(mode="json") for event in events] == saved_events, (
-                "rendering or dispatch mutated history"
-            )
-            _report_usage("openai", phase, response)
-            # A tiny output cap may exhaust reasoning before any answer text.
-            # This experiment tests cache behaviour, not output semantics.
-            assert response.finish_reason in {"stop", "length"}
-            assert response.usage is not None
-            usage = response.usage
-            assert usage.input_tokens > 0
-            if previous_input_tokens is not None:
-                # Repeats alone also hit with the old moving-marker policy;
-                # the growing phases are the regression signal. Require reuse
-                # of history, not a small instructions-only cache hit.
-                assert usage.cached_input_tokens >= 0.9 * previous_input_tokens, (
-                    f"{phase} did not reuse most of the previous prompt: {usage}"
-                )
-            # Cache-write telemetry varies by gateway. Log it via _report_usage,
-            # but do not make successful reads depend on reported writes.
-            previous_input_tokens = usage.input_tokens
-    assert len(requests) == 6, "expected exactly six provider requests"

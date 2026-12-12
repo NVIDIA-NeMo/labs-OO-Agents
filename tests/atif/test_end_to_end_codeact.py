@@ -230,7 +230,7 @@ async def test_canonical_call_id_used_when_both_ids_present(tmp_path: Path) -> N
     OpenAI Responses produces two ids per tool call: a model-emitted
     ``fc_*`` function-call id and a runtime ``call_*`` runtime id. The
     exporter reads from ``LLMResponse.tool_calls`` whose ``id`` is set to
-    the canonical ``call_*`` by ``unifiedllm.ResponsesClient``. This test
+    the canonical ``call_*`` by the openai-responses adapter. This test
     simulates an LLMResponse-shape that carries BOTH ids (the
     ``raw_response`` mirrors the OpenAI Responses output: ``fc_*`` as
     ``id``, ``call_*`` as ``call_id``) and asserts the trajectory shows
@@ -262,7 +262,7 @@ async def test_canonical_call_id_used_when_both_ids_present(tmp_path: Path) -> N
         content="",
         tool_calls=[
             ToolCall(
-                id="call_RUNTIME_ID",  # canonical (matches unifiedllm.Responses)
+                id="call_RUNTIME_ID",  # canonical (matches the openai-responses adapter)
                 name="return_result",
                 arguments=json.dumps({"result": 42}),
             )

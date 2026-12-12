@@ -658,7 +658,7 @@ def test_event_expansion_preserves_position():
     assert "after" in output[2]["content"]
 
 
-def test_provider_formatter_preserves_layout_for_unifiedllm():
+def test_provider_formatter_preserves_layout():
     items = (
         Block(key="first", content="first", role=Role.USER),
         Block(key="late_system", content="late", role=Role.SYSTEM),

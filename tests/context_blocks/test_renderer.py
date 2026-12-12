@@ -118,20 +118,6 @@ class TestRenderContextBasic:
         assert result[0] == CacheBoundary()
         assert "continue" in result[1]["content"]
 
-    def test_leading_boundary_keeps_explicit_cache_policy(self):
-        from nooa.unifiedllm.cache_policy import apply_cache_policy
-
-        rendered = render_context(
-            [CacheBoundary(), Block(key="task", content="volatile", role=Role.USER)],
-            block_formatter=XMLBlockFormatter(),
-            provider_formatter=OpenAIProviderFormatter(),
-        ).output
-        direct = [CacheBoundary(), {"role": "user", "content": "volatile"}]
-        for messages in (direct, rendered):
-            clean, _, explicit = apply_cache_policy(messages, "openai", responses=True)
-            assert explicit
-            assert "cache_control" not in repr(clean)
-
     def test_boundary_after_tool_event_marks_complete_result(self):
         event = ToolCallEvent(
             tool_call_id="tc_1",

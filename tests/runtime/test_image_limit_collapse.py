@@ -18,7 +18,6 @@ from nooa.runtime.media_recovery import (
     record_unsendable_media,
 )
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm.media_inputs import explicitly_rejected, image_limit
 
 
 class _TooManyImages(Exception):
@@ -63,27 +62,6 @@ class ImageAgent(Agent, llm=fake_llm()):
     async def look(self) -> str:
         """Look at images with show()."""
         ...
-
-
-@pytest.mark.parametrize(
-    "text,limit",
-    [
-        ("Too many images: 7 (max 5)", 5),
-        ("too many images in request (7), max 5", 5),
-        ("You can send at most 3 images per request", 3),
-        ("Maximum of 10 images allowed", 10),
-        ("request exceeds the maximum of 20 images", 20),
-        ("Exceeded maximum number of images (50) allowed in the request.", 50),
-        ("Invalid image", None),
-        ("context length exceeded", None),
-    ],
-)
-def test_image_limit_is_read_from_the_provider_error(text, limit):
-    assert image_limit(_TooManyImages(text)) == limit
-
-
-def test_an_image_limit_is_not_a_rejection_of_one_image():
-    assert not explicitly_rejected(_TooManyImages("Too many images: 7 (max 5)"), "image")
 
 
 async def test_the_oldest_images_are_collapsed_and_can_be_shown_again(monkeypatch):

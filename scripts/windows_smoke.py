@@ -4,7 +4,7 @@
 
 Native Windows is refused at import unless NOOA_SKIP_PLATFORM_CHECK=1; this
 script opts in for itself. Exits 0 and prints ``SMOKE OK`` when: ``import nooa``
-works, a scripted (FakeLLMClient) agent runs with PredictStrategy and with
+works, a scripted (``fake_llm``) agent runs with PredictStrategy and with
 in-process CodeAct, every POSIX-only feature raises PosixOnlyFeatureError naming
 WSL 2, and (on real Windows) the refusal without the override is clean and the
 real ``nooa connect`` saves with its output redirected.
@@ -92,7 +92,7 @@ def _real_windows_checks() -> None:
     print("redirected output: check marks encode as UTF-8")
 
     with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp) / "llm_config.yaml"
+        out = Path(tmp) / "model_config.yaml"
         save = subprocess.run(
             [str(nooa_exe), "connect", *CONNECT_ARGS, "--output", str(out)],
             env=_child_env(skip="1"),
@@ -211,7 +211,7 @@ def main() -> None:
                 import yaml
 
                 with tempfile.TemporaryDirectory() as tmp:
-                    out = Path(tmp) / "llm_config.yaml"
+                    out = Path(tmp) / "model_config.yaml"
                     res = CliRunner().invoke(connect_command, [*CONNECT_ARGS, "--output", str(out)])
                     assert res.exit_code == 0, (res.exit_code, res.output)
                     assert "fake" in yaml.safe_load(out.read_text(encoding="utf-8"))["models"], (

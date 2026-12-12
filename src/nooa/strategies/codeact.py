@@ -437,7 +437,6 @@ def _response_debug_details(response: LLMResponse) -> str:
     """Summarize an incomplete provider response for internal diagnostics."""
     parts = [
         f"finish_reason={response.finish_reason!r}",
-        f"provider_finish_reason={response.provider_finish_reason!r}",
         f"content={response.content!r}",
         f"tool_calls={response.tool_calls!r}",
         f"output_parts={[type(part).__name__ for part in response.parts]!r}",

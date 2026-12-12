@@ -23,8 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "pydantic>=2.14.2",
-    # context_blocks + unifiedllm now ship as nooa.context_blocks /
-    # nooa.unifiedllm subpackages — pull their formerly-external deps in.
+    # LiteLLM backs the litellm-chat and litellm-responses adapters.
     # >=1.97.0: routes GPT-5.4 tool calls through Responses and replays reasoning_items;
     # also stays past CVE-2026-49468 and the yanked 1.82.7/1.82.8 backdoor.
     # These released versions import optional MCP dependencies for ordinary tool calls.
@@ -262,7 +261,6 @@ testpaths = [
     "tests/agentdoc",
     "tests/viewer",
     "tests/context_blocks",
-    "tests/unifiedllm",
     "tests/tracing",
     "tests/test_mcp",
     "packages/nooa-cli/tests",

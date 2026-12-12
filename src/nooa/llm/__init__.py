@@ -7,8 +7,7 @@
 of chat turns), and ``close_llm_connections`` closes the HTTP clients loads
 share; the loader's
 helpers live in ``nooa.llm.loader`` and the adapter table in
-``nooa.llm.registry``. It replaces ``nooa.unifiedllm`` and
-``nooa.llm_types``.
+``nooa.llm.registry``.
 """
 
 from nooa.llm.adapter import Adapter, DecisionAdapter

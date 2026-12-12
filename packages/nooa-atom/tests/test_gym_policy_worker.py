@@ -691,10 +691,9 @@ async def test_worker_rejects_removed_namespace_selector_before_model_call(
 
 async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path, wire):
     from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
     from pydantic import BaseModel, Field
-
-    from nooa.unifiedllm import Tool
 
     class MessageArgs(BaseModel):
         text: str = Field(description="What to say to the user")
@@ -752,9 +751,8 @@ async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_th
     tmp_path, wire, monkeypatch, presentation
 ):
     from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
-
-    from nooa.unifiedllm import Tool
 
     monkeypatch.chdir(tmp_path)
 
@@ -822,9 +820,8 @@ async def test_an_orchestrating_root_is_told_that_the_tasks_tools_are_its_alone(
 ):
     """A worker the root delegates to has no ``self.task_tools``: the root has to know."""
     from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
-
-    from nooa.unifiedllm import Tool
 
     monkeypatch.chdir(tmp_path)
 
@@ -858,9 +855,8 @@ async def test_a_delegated_worker_is_told_that_it_does_not_have_the_tasks_tools(
     tmp_path, wire, monkeypatch
 ):
     from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
-
-    from nooa.unifiedllm import Tool
 
     monkeypatch.chdir(tmp_path)
 
@@ -955,9 +951,8 @@ async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
     tmp_path, wire, monkeypatch
 ):
     from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
-
-    from nooa.unifiedllm import Tool
 
     monkeypatch.chdir(tmp_path)
 
