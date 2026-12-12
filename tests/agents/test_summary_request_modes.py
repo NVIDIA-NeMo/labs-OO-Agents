@@ -6,80 +6,87 @@ import pytest
 
 from nooa import Agent
 from nooa.agents import TokenBudgetSummarizer
-from nooa.agents.summarization import copy_request_structure, summary_fork_active
+from nooa.agents.summarization import summary_fork_active
 from nooa.config.summarizer_config import TokenBudgetConfig
 from nooa.events import Message
+from nooa.llm import (
+    CacheBoundary,
+    Input,
+    Instructions,
+    LLMRequest,
+    LLMResponse,
+    LLMUsage,
+    Output,
+    Text,
+    Tool,
+    ToolCall,
+)
+from nooa.llm.testing import fake_llm
 from nooa.runtime.middleware import LLMCallContext
-from nooa.unifiedllm import CacheBoundary, FakeLLMClient, LLMResponse, LLMUsage, ToolCall
+from nooa.unifiedllm import FakeLLMClient
 
 
 def all_event_ids(agent):
     return frozenset(event.id for event in agent.event_manager.values())
 
 
-def test_copy_request_structure_detaches_mutable_data_only():
-    response = LLMResponse(content="native")
-    boundary = CacheBoundary()
-    original = [{"content": [{"text": "parent"}]}, response, boundary]
-    copied = copy_request_structure(original)
-    copied[0]["content"][0]["text"] = "summary"
-    assert original[0]["content"][0]["text"] == "parent"
-    assert copied[1] is response and copied[2] is boundary
+def parent_reply(text="parent"):
+    return LLMResponse(
+        output=Output(parts=(Text(text=text),)),
+        usage=LLMUsage(input_tokens=100, output_tokens=1),
+        model_name="fake",
+    )
+
+
+def execute_python(code: str) -> str:
+    """Run code."""
+    return code
 
 
 @pytest.mark.parametrize("placement", ["before", "after"])
-@pytest.mark.parametrize("mutation", ["replace", "in_place"])
-async def test_summary_middleware_edits_reach_dispatch_without_changing_parent(placement, mutation):
+async def test_summary_middleware_edits_reach_dispatch_without_changing_parent(placement):
     agent = Agent(llm=FakeLLMClient())
     for i in range(3):
         agent.event_manager.add(Message(content=f"fact {i}"))
     seen = []
 
-    async def middleware(request, nxt):
+    async def middleware(call, nxt):
+        turns = call.request.turns
         if summary_fork_active():
             seen.append("summary")
-            if mutation == "replace":
-                request.messages = [*request.messages, {"role": "user", "content": "summary-only"}]
-                request.params = {**request.params, "temperature": 0.25}
-            else:
-                request.messages.append({"role": "user", "content": "summary-only"})
-                request.params["temperature"] = 0.25
-            request.messages[0]["content"][0]["text"] = "edited summary"
-            request.params["extra_body"]["nested"] = "edited summary"
+            turns = (*turns, Input(parts=("summary-only",)))
         else:
             seen.append("parent")
-            request.messages.insert(0, {"role": "system", "content": [{"text": "policy"}]})
-        return await nxt(request)
+            turns = (Instructions(text="policy"), *turns)
+        call.request = call.request.model_copy(update={"turns": turns})
+        return await nxt(call)
 
     if placement == "before":
         agent.event_manager.intercept("llm_call", middleware)
     TokenBudgetSummarizer.install(agent, config=TokenBudgetConfig(max_tokens=1, preserve_recent=1))
     if placement == "after":
         agent.event_manager.intercept("llm_call", middleware)
-    agent.llm.acall = AsyncMock(return_value=LLMResponse(content="summary"))
+    llm = fake_llm("summary")
     ctx = LLMCallContext(
-        messages=[{"role": "user", "content": "facts"}],
-        params={"extra_body": {"nested": "parent"}},
-        client=agent.llm,
+        request=LLMRequest(turns=(Input(parts=("facts",)),)),
+        client=llm,
         event_ids=all_event_ids(agent),
     )
 
-    async def dispatch(request):
-        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=100))
-        return request
+    async def dispatch(call):
+        call.response = parent_reply()
+        return call
 
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
-        sent = agent.llm.acall.call_args
+        await agent._summarizers[0]._pending_task
         assert seen == ["parent", "summary"]
-        assert sent.args[0][-1]["content"] == "summary-only"
-        assert sent.args[0][0]["content"][0]["text"] == "edited summary"
-        assert sent.kwargs["temperature"] == 0.25
-        assert sent.kwargs["extra_body"]["nested"] == "edited summary"
-        assert ctx.messages[0]["content"][0]["text"] == "policy"
-        assert len(ctx.messages) == 2
-        assert ctx.params == {"extra_body": {"nested": "parent"}}
-        assert sum(m["role"] == "system" for m in sent.args[0]) == 1
+        (sent,) = llm.requests
+        assert sent.turns[-1] == Input(parts=("summary-only",))
+        assert sent.turns[0] == Instructions(text="policy")
+        assert sum(isinstance(turn, Instructions) for turn in sent.turns) == 1
+        # The summary fork's edits never reach the parent's request.
+        assert ctx.request.turns == (Instructions(text="policy"), Input(parts=("facts",)))
     finally:
         await agent.aclose()
 
@@ -93,39 +100,44 @@ async def test_summary_request_mode_preserves_prefix_or_uses_state(mode):
         agent, config=TokenBudgetConfig(max_tokens=1, preserve_recent=1)
     )
     summarizer.summarize = AsyncMock(return_value="independent")
-    agent.llm.acall = AsyncMock(return_value=LLMResponse(content="cached"))
-    prefix = [{"role": "user", "content": "facts"}, CacheBoundary()]
-    params = {"tools": [{"name": "execute_python"}], "prompt_cache_key": "key"}
+    llm = fake_llm("cached")
+    tools = (Tool.from_callable(execute_python),)
     ctx = LLMCallContext(
-        messages=prefix,
-        params=params,
-        client=agent.llm,
+        request=LLMRequest(
+            turns=(Input(parts=("facts",)), CacheBoundary()), tools=tools, output_type=None
+        ),
+        client=llm,
         event_ids=frozenset() if mode == "omits-source" else all_event_ids(agent),
     )
 
-    async def dispatch(request):
+    async def dispatch(call):
         if mode == "rewritten":
             # Rewrites keep the source events, as event_ids still claims them.
-            request.messages = [{"role": "user", "content": "fact 0\nfact 1 (rewritten)"}]
-        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=100))
-        return request
+            call.request = call.request.model_copy(
+                update={"turns": (Input(parts=("fact 0\nfact 1 (rewritten)",)),)}
+            )
+        call.response = parent_reply()
+        return call
 
     try:
         result = await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
-        assert result.response.content == "parent"
-        assert summarizer._pending_task.done()
+        assert result.response.output.parts == (Text(text="parent"),)
+        await summarizer._pending_task
         assert agent.event_manager.keys() == ["1", "2", "3"]
         if mode != "omits-source":
-            messages = agent.llm.acall.call_args.args[0]
-            assert messages[:-1] == ctx.messages
-            # The first summary request keeps every parent setting.
-            assert agent.llm.acall.call_args.kwargs == {**params, "output_model": None}
-            assert len(ctx.messages) == (1 if mode == "rewritten" else 2)
+            (sent,) = llm.requests
+            # The same prefix and tools (the cached prefix), plus the instruction.
+            assert sent.turns[:-1] == ctx.request.turns
+            assert sent.tools == ctx.request.tools
+            assert sent.output_type is None
+            # The first summary request lets the model call tools, as the parent did.
+            assert sent.tool_use == "may"
+            assert len(ctx.request.turns) == (1 if mode == "rewritten" else 2)
             if mode == "rewritten":
-                assert "fact 0" in str(messages) and "fact 1" in str(messages)
+                assert "fact 0" in str(sent.turns) and "fact 1" in str(sent.turns)
             summarizer.summarize.assert_not_awaited()
         else:
-            agent.llm.acall.assert_not_awaited()
+            assert llm.requests == []
             assert "fact 0" in summarizer.summarize.call_args.args[0]
         summarizer._apply_pending_summary()
         assert agent.event_manager.keys() == ["1..2", "3"]
@@ -140,21 +152,24 @@ async def test_cached_summary_never_executes_tools_or_collapses_on_tool_reply():
     summarizer = TokenBudgetSummarizer.install(
         agent, config=TokenBudgetConfig(max_tokens=1, preserve_recent=1)
     )
-    agent.llm.acall = AsyncMock(
-        return_value=LLMResponse(
-            tool_calls=[
-                ToolCall(id="tool", name="execute_python", arguments='{"code":"raise Exception()"}')
-            ]
+    llm = fake_llm(
+        Output(
+            parts=(
+                ToolCall(
+                    id="tool", name="execute_python", arguments='{"code":"raise Exception()"}'
+                ),
+            )
         )
     )
-    ctx = LLMCallContext(messages=[], client=agent.llm, event_ids=all_event_ids(agent))
+    ctx = LLMCallContext(request=LLMRequest(turns=()), client=llm, event_ids=all_event_ids(agent))
 
-    async def dispatch(request):
-        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=100))
-        return request
+    async def dispatch(call):
+        call.response = parent_reply()
+        return call
 
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+        await summarizer._pending_task
         summarizer._apply_pending_summary()
         assert agent.event_manager.keys() == ["1", "2", "3"]
     finally:
@@ -242,10 +257,20 @@ def test_only_code_tools_and_single_calls_carry_a_final_answer():
     )
 
 
-TOOLS = [{"type": "function", "name": "python_cell"}]
+def python_cell_tool(code: str) -> str:
+    """Run code."""
+    return code
+
+
+TOOLS = (Tool.from_callable(python_cell_tool, name="python_cell"),)
 
 
 CLAUDE = "claude-opus-5.5"  # no model name changes the summary request
+
+
+def reply(text=None, calls=(), usage=None):
+    parts = ((Text(text=text),) if text is not None else ()) + tuple(calls)
+    return LLMResponse(output=Output(parts=parts), usage=usage, model_name="fake")
 
 
 def cached_setup(replies, model=None):
@@ -256,32 +281,39 @@ def cached_setup(replies, model=None):
     summarizer = TokenBudgetSummarizer.install(
         agent, config=TokenBudgetConfig(max_tokens=1, preserve_recent=1)
     )
-    agent.llm.acall = AsyncMock(side_effect=replies)
+    llm = fake_llm(*replies, **({"model": model} if model else {}))
     ctx = LLMCallContext(
-        messages=[{"role": "user", "content": "parent"}],
-        params={"tools": TOOLS, "tool_choice": "auto", **({"model": model} if model else {})},
-        client=agent.llm,
+        request=LLMRequest(turns=(Input(parts=("parent",)),), tools=TOOLS),
+        client=llm,
         event_ids=all_event_ids(agent),
     )
     return agent, summarizer, ctx
 
 
-async def parent_dispatch(request):
-    request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=100))
-    return request
+async def parent_dispatch(call):
+    call.response = parent_reply()
+    return call
 
 
 LONG = "Task and user words: ... " + "kept detail; " * 20
 
 
+def sent(ctx):
+    return ctx.client.requests
+
+
+def sent_tool_uses(ctx):
+    return [request.tool_use for request in sent(ctx)]
+
+
 async def test_codeact_v2_done_reply_becomes_the_summary_in_one_call():
     agent, summarizer, ctx = cached_setup(
-        [LLMResponse(tool_calls=[python_cell(f"return_result(Done(message='''{LONG}'''))")])]
+        [reply(calls=[python_cell(f"return_result(Done(message='''{LONG}'''))")])]
     )
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
         assert summarizer._pending_summary == LONG
-        agent.llm.acall.assert_awaited_once()
+        assert len(sent(ctx)) == 1
     finally:
         await agent.aclose()
 
@@ -289,28 +321,25 @@ async def test_codeact_v2_done_reply_becomes_the_summary_in_one_call():
 @pytest.mark.parametrize(
     "retry_reply,expected",
     [
-        (LLMResponse(content="retried summary"), "retried summary"),
-        (LLMResponse(tool_calls=[python_cell("print(1)")]), None),
+        (reply("retried summary"), "retried summary"),
+        # Tool calls off and only a cell: the LLM refuses the reply (BadRequest).
+        (reply(calls=[python_cell("print(1)")]), None),
     ],
 )
 async def test_rejected_tool_reply_retries_once_without_tool_calls(retry_reply, expected):
     agent, summarizer, ctx = cached_setup(
-        [
-            LLMResponse(tool_calls=[python_cell("print(states)\nreturn_result('s')")]),
-            retry_reply,
-        ],
+        [reply(calls=[python_cell("print(states)\nreturn_result('s')")]), retry_reply],
         CLAUDE,
     )
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
         assert summarizer._pending_summary == expected
-        assert agent.llm.acall.await_count == 2
-        first, second = agent.llm.acall.call_args_list
-        assert first.args == second.args  # same messages: the cached prefix is reused
-        assert first.kwargs["tool_choice"] == "auto"
-        assert second.kwargs["tool_choice"] == "none"
-        assert second.kwargs["tools"] == TOOLS
-        assert ctx.params["tool_choice"] == "auto"  # parent request untouched
+        first, second = sent(ctx)
+        assert first.turns == second.turns  # same turns: the cached prefix is reused
+        assert first.tool_use == "may"
+        assert second.tool_use == "must_not"
+        assert second.tools == TOOLS
+        assert ctx.request.tool_use == "may"  # parent request untouched
     finally:
         await agent.aclose()
 
@@ -318,54 +347,47 @@ async def test_rejected_tool_reply_retries_once_without_tool_calls(retry_reply, 
 @pytest.mark.parametrize("unusable", ["return_result('')", "return_result(42)"])
 async def test_empty_or_non_string_final_answer_retries_without_tool_calls(unusable):
     agent, summarizer, ctx = cached_setup(
-        [
-            LLMResponse(tool_calls=[python_cell(unusable)]),
-            LLMResponse(content="retried summary"),
-        ],
-        CLAUDE,
+        [reply(calls=[python_cell(unusable)]), reply("retried summary")], CLAUDE
     )
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
         assert summarizer._pending_summary == "retried summary"
-        assert agent.llm.acall.await_count == 2
-        assert agent.llm.acall.call_args_list[1].kwargs["tool_choice"] == "none"
+        assert sent_tool_uses(ctx) == ["may", "must_not"]
         assert summarizer._failed_summaries == 0
     finally:
         await agent.aclose()
 
 
 async def test_blank_text_reply_with_tools_retries_without_tool_calls():
-    agent, summarizer, ctx = cached_setup(
-        [LLMResponse(content="  "), LLMResponse(content="retried summary")], CLAUDE
-    )
+    agent, summarizer, ctx = cached_setup([reply("  "), reply("retried summary")], CLAUDE)
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
         assert summarizer._pending_summary == "retried summary"
-        assert agent.llm.acall.call_args_list[1].kwargs["tool_choice"] == "none"
+        assert sent_tool_uses(ctx) == ["may", "must_not"]
     finally:
         await agent.aclose()
 
 
 async def test_retry_follows_tools_that_middleware_added_and_sees_no_earlier_edits():
     agent, summarizer, ctx = cached_setup(
-        [LLMResponse(tool_calls=[python_cell("print(1)")]), LLMResponse(content="retried")]
+        [reply(calls=[python_cell("print(1)")]), reply("retried")]
     )
-    ctx.params = {}
+    ctx.request = ctx.request.model_copy(update={"tools": ()})
 
-    async def add_tools(request, nxt):
+    async def add_tools(call, nxt):
         if summary_fork_active():
-            request.params = {**request.params, "tools": TOOLS}  # replaces the dict
-            request.messages.append({"role": "user", "content": "appended"})  # in place
-        return await nxt(request)
+            turns = (*call.request.turns, Input(parts=("appended",)))
+            call.request = call.request.model_copy(update={"tools": TOOLS, "turns": turns})
+        return await nxt(call)
 
     agent.event_manager.intercept("llm_call", add_tools)
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
         assert summarizer._pending_summary == "retried"
-        first, second = agent.llm.acall.call_args_list
-        assert first.args == second.args  # the retry starts from the unedited request
-        assert sum(m.get("content") == "appended" for m in second.args[0]) == 1
-        assert second.kwargs["tool_choice"] == "none"
+        first, second = sent(ctx)
+        assert first.turns == second.turns  # the retry starts from the unedited request
+        assert second.turns.count(Input(parts=("appended",))) == 1
+        assert second.tool_use == "must_not"
     finally:
         await agent.aclose()
 
@@ -373,14 +395,13 @@ async def test_retry_follows_tools_that_middleware_added_and_sees_no_earlier_edi
 @pytest.mark.parametrize("model", [None, "gpt-6.1-sol", "openai/glm-5.3", CLAUDE])
 async def test_first_summary_request_keeps_the_parents_tool_choice(model):
     """Nothing is known about the provider's cache yet, so no model name changes the request."""
-    agent, summarizer, ctx = cached_setup([LLMResponse(content="the summary")], model)
+    agent, summarizer, ctx = cached_setup([reply("the summary")], model)
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
         assert summarizer._pending_summary == "the summary"
-        agent.llm.acall.assert_awaited_once()
-        sent = agent.llm.acall.call_args.kwargs
-        assert sent["tool_choice"] == "auto"
-        assert sent["tools"] == TOOLS
+        (request,) = sent(ctx)
+        assert request.tool_use == "may"
+        assert request.tools == TOOLS
         assert summarizer._summary_tools_off is False
     finally:
         await agent.aclose()
@@ -388,11 +409,11 @@ async def test_first_summary_request_keeps_the_parents_tool_choice(model):
 
 def cell_reply(cached=None, total=1000):
     usage = None if cached is None else LLMUsage(input_tokens=total, cached_input_tokens=cached)
-    return LLMResponse(tool_calls=[python_cell("print(1)")], usage=usage)
+    return reply(calls=[python_cell("print(1)")], usage=usage)
 
 
 def text_reply(text, cached, total=1000):
-    return LLMResponse(content=text, usage=LLMUsage(input_tokens=total, cached_input_tokens=cached))
+    return reply(text, usage=LLMUsage(input_tokens=total, cached_input_tokens=cached))
 
 
 async def summarize_once(agent, summarizer, ctx):
@@ -400,10 +421,6 @@ async def summarize_once(agent, summarizer, ctx):
     summarizer._pending_task = None
     summarizer._pending_summary = None
     await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
-
-
-def sent_tool_choices(agent):
-    return [c.kwargs["tool_choice"] for c in agent.llm.acall.call_args_list]
 
 
 async def test_a_cached_retry_turns_tool_calls_off_for_later_summaries():
@@ -416,9 +433,9 @@ async def test_a_cached_retry_turns_tool_calls_off_for_later_summaries():
         assert summarizer._summary_tools_off is True
         await summarize_once(agent, summarizer, ctx)
         assert summarizer._pending_summary == "second"
-        # One wasted first answer, then later summaries go straight to "none".
-        assert sent_tool_choices(agent) == ["auto", "none", "none"]
-        assert ctx.params["tool_choice"] == "auto"  # parent request untouched
+        # One wasted first answer, then later summaries start with tool calls off.
+        assert sent_tool_uses(ctx) == ["may", "must_not", "must_not"]
+        assert ctx.request.tool_use == "may"  # parent request untouched
     finally:
         await agent.aclose()
 
@@ -432,13 +449,13 @@ async def test_an_uncached_retry_keeps_tool_calls_on():
         assert summarizer._summary_tools_off is False
         await summarize_once(agent, summarizer, ctx)
         assert summarizer._pending_summary == "second"
-        assert sent_tool_choices(agent) == ["auto", "none", "auto"]
+        assert sent_tool_uses(ctx) == ["may", "must_not", "may"]
     finally:
         await agent.aclose()
 
 
 async def test_a_low_reading_with_tool_calls_off_switches_back():
-    """One odd reading cannot fix the choice for the run: every "none" request is measured."""
+    """One odd reading cannot fix the choice for the run: every tools-off request is measured."""
     agent, summarizer, ctx = cached_setup(
         [
             cell_reply(cached=990),
@@ -453,7 +470,7 @@ async def test_a_low_reading_with_tool_calls_off_switches_back():
         assert summarizer._summary_tools_off is False
         await summarize_once(agent, summarizer, ctx)
         assert summarizer._pending_summary == "third"
-        assert sent_tool_choices(agent) == ["auto", "none", "none", "auto"]
+        assert sent_tool_uses(ctx) == ["may", "must_not", "must_not", "may"]
     finally:
         await agent.aclose()
 
@@ -469,7 +486,7 @@ async def test_a_route_that_caches_less_of_every_request_still_turns_tool_calls_
         await summarize_once(agent, summarizer, ctx)
         assert summarizer._pending_summary == "second"
         assert summarizer._summary_tools_off is True
-        assert sent_tool_choices(agent) == ["auto", "none", "none"]
+        assert sent_tool_uses(ctx) == ["may", "must_not", "must_not"]
     finally:
         await agent.aclose()
 
@@ -477,25 +494,25 @@ async def test_a_route_that_caches_less_of_every_request_still_turns_tool_calls_
 async def test_no_cache_counts_keep_tool_calls_on_and_retry_each_time():
     """A provider without cache counts reads as "cache lost": the deliberate fallback."""
     agent, summarizer, ctx = cached_setup(
-        [cell_reply(), LLMResponse(content="first"), cell_reply(), LLMResponse(content="second")]
+        [cell_reply(), reply("first"), cell_reply(), reply("second")]
     )
     try:
         await summarize_once(agent, summarizer, ctx)
         await summarize_once(agent, summarizer, ctx)
         assert summarizer._pending_summary == "second"
         assert summarizer._summary_tools_off is False
-        assert sent_tool_choices(agent) == ["auto", "none", "auto", "none"]
+        assert sent_tool_uses(ctx) == ["may", "must_not", "may", "must_not"]
     finally:
         await agent.aclose()
 
 
-async def test_text_beside_a_cell_is_the_summary_when_tool_calls_were_off(caplog):
-    """Some servers ignore tool_choice "none"; the text is kept, the cell never runs, and a warning is logged."""
+async def test_text_beside_a_cell_is_the_summary_when_tool_calls_were_off():
+    """Some models call a tool although tool calls are off; the text is kept and the cell never runs."""
     agent, summarizer, ctx = cached_setup(
         [
-            LLMResponse(
-                content="## Task and user words\nthe summary",
-                tool_calls=[python_cell("print('Checkpoint complete.')")],
+            reply(
+                "## Task and user words\nthe summary",
+                calls=[python_cell("print('Checkpoint complete.')")],
             )
         ]
     )
@@ -503,12 +520,7 @@ async def test_text_beside_a_cell_is_the_summary_when_tool_calls_were_off(caplog
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
         assert summarizer._pending_summary == "## Task and user words\nthe summary"
-        assert any(
-            r.levelname == "WARNING" and "tool_choice was none" in r.getMessage()
-            for r in caplog.records
-        )
-        agent.llm.acall.assert_awaited_once()
-        assert agent.llm.acall.call_args.kwargs["tool_choice"] == "none"
+        assert sent_tool_uses(ctx) == ["must_not"]
     finally:
         await agent.aclose()
 
@@ -517,20 +529,20 @@ async def test_text_beside_a_cell_retries_when_tool_calls_were_on():
     """With tools on, text next to a work cell is usually a preamble, not the summary."""
     agent, summarizer, ctx = cached_setup(
         [
-            LLMResponse(content="Let me check one file.", tool_calls=[python_cell("print(1)")]),
-            LLMResponse(content="retried summary"),
+            reply("Let me check one file.", calls=[python_cell("print(1)")]),
+            reply("retried summary"),
         ]
     )
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
         assert summarizer._pending_summary == "retried summary"
-        assert sent_tool_choices(agent) == ["auto", "none"]
+        assert sent_tool_uses(ctx) == ["may", "must_not"]
     finally:
         await agent.aclose()
 
 
 async def test_fork_pause_counts_only_calls_that_would_summarize():
-    agent, summarizer, ctx = cached_setup([LLMResponse(content="summary")])
+    agent, summarizer, ctx = cached_setup([reply("summary")])
     summarizer.config = summarizer.config.model_copy(update={"preserve_recent": 10})
     summarizer._fork_pause = 1
     try:
@@ -539,7 +551,7 @@ async def test_fork_pause_counts_only_calls_that_would_summarize():
         summarizer.config = summarizer.config.model_copy(update={"preserve_recent": 1})
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
         assert summarizer._fork_pause == 0
-        agent.llm.acall.assert_not_awaited()
+        assert sent(ctx) == []
     finally:
         await agent.aclose()
 
@@ -555,11 +567,11 @@ def test_final_answer_too_deep_to_parse_is_not_a_literal(code):
 
 
 async def test_no_retry_when_the_first_request_already_disabled_tool_calls():
-    agent, summarizer, ctx = cached_setup([LLMResponse(content=" "), LLMResponse(content="unused")])
-    ctx.params = {"tools": TOOLS, "tool_choice": "none"}
+    agent, summarizer, ctx = cached_setup([reply(" "), reply("unused")])
+    ctx.request = ctx.request.model_copy(update={"tool_use": "must_not"})
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
-        agent.llm.acall.assert_awaited_once()
+        assert sent_tool_uses(ctx) == ["must_not"]
         assert summarizer._pending_summary is None
         assert summarizer._failed_summaries == 1
     finally:
@@ -606,13 +618,13 @@ def test_the_cut_never_splits_a_tool_call_turn(keep):
         assert turn <= chosen or not (turn & chosen)
 
 
-async def test_text_beats_a_final_cell_value_when_tool_calls_were_off(caplog):
-    """CodeRabbit #700: return_result("Checkpoint complete.") beside the real text must not replace it."""
+async def test_text_beats_a_final_cell_value_when_tool_calls_were_off():
+    """return_result("Checkpoint complete.") beside the real text must not replace it."""
     agent, summarizer, ctx = cached_setup(
         [
-            LLMResponse(
-                content="## Task and user words\\nthe summary",
-                tool_calls=[python_cell("return_result('Checkpoint complete.')")],
+            reply(
+                "## Task and user words\\nthe summary",
+                calls=[python_cell("return_result('Checkpoint complete.')")],
             )
         ]
     )
@@ -620,23 +632,22 @@ async def test_text_beats_a_final_cell_value_when_tool_calls_were_off(caplog):
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
         assert summarizer._pending_summary == "## Task and user words\\nthe summary"
-        assert any("tool_choice was none" in r.getMessage() for r in caplog.records)
-        agent.llm.acall.assert_awaited_once()
+        assert sent_tool_uses(ctx) == ["must_not"]
     finally:
         await agent.aclose()
 
 
 async def test_cache_learning_follows_tools_that_middleware_added():
-    """Tools added by middleware count as offered: the share is learned and later summaries start with "none"."""
+    """Tools added by middleware count as offered: the share is learned and later summaries start with tool calls off."""
     agent, summarizer, ctx = cached_setup(
         [cell_reply(cached=990), text_reply("first", cached=950), text_reply("second", cached=950)]
     )
-    ctx.params = {}
+    ctx.request = ctx.request.model_copy(update={"tools": ()})
 
-    async def add_tools(request, nxt):
+    async def add_tools(call, nxt):
         if summary_fork_active():
-            request.params = {**request.params, "tools": TOOLS}
-        return await nxt(request)
+            call.request = call.request.model_copy(update={"tools": TOOLS})
+        return await nxt(call)
 
     agent.event_manager.intercept("llm_call", add_tools)
     try:
@@ -645,8 +656,7 @@ async def test_cache_learning_follows_tools_that_middleware_added():
         assert summarizer._summary_tools_off is True
         await summarize_once(agent, summarizer, ctx)
         assert summarizer._pending_summary == "second"
-        calls = agent.llm.acall.call_args_list
-        assert [c.kwargs.get("tool_choice") for c in calls] == [None, "none", "none"]
+        assert sent_tool_uses(ctx) == ["may", "must_not", "must_not"]
     finally:
         await agent.aclose()
 
@@ -675,15 +685,15 @@ async def test_a_short_cell_answer_is_a_completion_signal_and_retries(short):
     """A one-line final value is not a checkpoint: it must not archive the events behind it."""
     agent, summarizer, ctx = cached_setup(
         [
-            LLMResponse(tool_calls=[python_cell(short)]),
-            LLMResponse(content="retried summary"),
+            reply(calls=[python_cell(short)]),
+            reply("retried summary"),
         ],
         CLAUDE,
     )
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
         assert summarizer._pending_summary == "retried summary"
-        assert sent_tool_choices(agent) == ["auto", "none"]
+        assert sent_tool_uses(ctx) == ["may", "must_not"]
     finally:
         await agent.aclose()
 
@@ -692,7 +702,7 @@ async def test_a_tools_on_reply_without_cache_counts_keeps_the_last_share():
     agent, summarizer, ctx = cached_setup(
         [
             text_reply("first", cached=990),
-            LLMResponse(content="second", usage=LLMUsage(input_tokens=1000)),
+            reply("second", usage=LLMUsage(input_tokens=1000)),
         ]
     )
     try:

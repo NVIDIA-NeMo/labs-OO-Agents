@@ -762,8 +762,8 @@ async def test_current_call_facts_come_from_the_request_client_and_limits():
         async def run(self) -> str: ...
 
     agent = Example()
-    # Only the legacy window attribute: the view must see the window the request uses.
-    request_client = LLM("call/model", context_limit=100_000)
+    # The view must see the window of the client the request uses.
+    request_client = LLM("call/model", context_window=100_000)
     token = _current_context_view_var.set(CaptureView())
     try:
         await agent.runtime._build_messages(Example.run, llm_client=request_client)

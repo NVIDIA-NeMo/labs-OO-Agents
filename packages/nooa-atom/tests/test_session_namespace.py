@@ -290,7 +290,8 @@ async def test_accepted_done_reflects_archives_and_drops_only_proposed_variable(
         reflection_model = llm.calls[1].output_model
         assert len(llm.calls) == 2 and reflection_model is not None
         assert reflection_model.__name__ == "DoneReflectionPlan"
-        assert llm.calls[1].kwargs["max_tokens"] == 2048
+        # TODO(PR 5, host step): the reflection's own 2048-token LLM comes back
+        # when Atom loads nooa.llm LLMs; strategies no longer set max_tokens.
         assert "TOOL_EVIDENCE_73100" in str(llm.calls[1].messages)
         assert root.info.usage.input_tokens >= 11 and root.info.usage.output_tokens >= 7
         assert await root.prompt("next") == NeedInput(question="retained helper works")

@@ -11,8 +11,10 @@ from nooa_bench.rlm_bench_agent import RLMBenchAgent
 
 from nooa.events import Message
 from nooa.interactive import SummarizationConfig
+from nooa.llm import Input, LLMRequest, LLMResponse, LLMUsage, Output, Text
+from nooa.runtime._legacy_llm import legacy_llm
 from nooa.runtime.middleware import LLMCallContext
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage
+from nooa.unifiedllm import FakeLLMClient
 
 
 @pytest.mark.asyncio
@@ -63,13 +65,16 @@ async def test_close_drains_pending_summary_before_shell_and_shared_client(
     ctx = LLMCallContext(
         agent=agent,
         runtime=agent.runtime,
-        client=llm,
-        messages=[{"role": "user", "content": "task"}],
-        params={"tools": []},
+        client=legacy_llm(llm),
+        request=LLMRequest(turns=(Input(parts=("task",)),)),
     )
 
     async def complete(request):
-        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=1000))
+        request.response = LLMResponse(
+            output=Output(parts=(Text(text="parent"),)),
+            usage=LLMUsage(input_tokens=1000),
+            model_name="fake",
+        )
         return request
 
     parent_call = asyncio.create_task(agent.event_manager.run_middleware("llm_call", ctx, complete))

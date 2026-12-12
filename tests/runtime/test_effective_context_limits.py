@@ -11,7 +11,11 @@ from nooa.agents.summarization import context_budget
 from nooa.context_blocks import DynamicLiveContext, RenderConfig
 from nooa.events import Message
 from nooa.interactive import SummarizationConfig, apply_model_limits, install_summarizer
-from nooa.runtime.actor import _compute_reduced_max_tokens, _current_llm_var
+from nooa.llm import Input, LLMRequest, Output, Text
+from nooa.llm import LLMResponse as CallResponse
+from nooa.llm import LLMUsage as CallUsage
+from nooa.runtime._legacy_llm import legacy_llm
+from nooa.runtime.actor import _current_llm_var
 from nooa.runtime.middleware import LLMCallContext
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage
 from nooa.unifiedllm.reasoning import ReasoningConfig
@@ -67,26 +71,19 @@ def test_active_level_not_metadata_default_and_unknown_reserve():
 
 
 @pytest.mark.parametrize("cap", [32_768, 65_536])
-@pytest.mark.parametrize("source", ["default", "override", "alias", "extra_body", "level"])
+@pytest.mark.parametrize("source", ["default", "level"])
 def test_reply_cap_must_leave_room_for_input(cap, source):
     llm = client()
     llm._context_window = 32_768
     llm.config["max_tokens"] = 8192
-    overrides = {}
     if source == "default":
         llm.config["max_tokens"] = cap
-    elif source == "override":
-        overrides = {"max_tokens": cap}
-    elif source == "alias":
-        overrides = {"max_output_tokens": cap}
-    elif source == "extra_body":
-        overrides = {"extra_body": {"max_tokens": cap}}
     else:
         llm._reasoning_config = ReasoningConfig(levels={"high": {"max_tokens": cap}})
-        overrides = {"reasoning_level": "high"}
+        llm.reasoning_level = "high"
 
     with pytest.raises(ValueError, match="reply cap.*leaves no room for input"):
-        context_budget(llm, request_params=overrides)
+        context_budget(llm)
 
 
 @pytest.mark.parametrize("cap", [16_384, 24_576])
@@ -130,11 +127,15 @@ def test_invalid_reply_cap_cannot_install_a_one_token_automatic_summary_budget()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "overrides,expected",
-    [({}, 64_000), ({"reasoning_level": "high"}, 96_000), ({"max_tokens": 16_000}, 16_000)],
+    "setting,expected",
+    [(None, 64_000), ("level", 96_000), ("ceiling", 16_000)],
 )
-async def test_rendered_context_and_stats_use_request_limit(overrides, expected):
+async def test_rendered_context_and_stats_use_the_loaded_reply_ceiling(setting, expected):
     llm = client()
+    if setting == "level":
+        llm.reasoning_level = "high"
+    elif setting == "ceiling":
+        llm.config["max_tokens"] = 16_000
 
     class A(Agent):
         async def answer(self) -> str:
@@ -152,7 +153,7 @@ async def test_rendered_context_and_stats_use_request_limit(overrides, expected)
         agent.runtime._last_context_stats = agent.context_stats.model_copy(
             update={"prompt_tokens": 32_000}
         )
-        messages = await agent.runtime._build_messages(A.answer, request_params=overrides)
+        messages = await agent.runtime._build_messages(A.answer)
     finally:
         _current_llm_var.reset(token)
     stats = agent.context_stats.model_copy(update={"prompt_tokens": 32_000})
@@ -188,17 +189,20 @@ async def test_automatic_summary_threshold_tracks_actual_call_cap(
     assert summarizer.config.max_tokens == initial_threshold
     agent.event_manager.add(Message(content="remember this"))
     llm.acall = AsyncMock(return_value=LLMResponse(content='{"value":"summary"}'))
+    # The reasoning level changes the reply ceiling the next call is sent with.
+    llm.reasoning_level = "high"
     ctx = LLMCallContext(
         agent=agent,
         runtime=agent.runtime,
-        client=llm,
-        messages=[{"role": "user", "content": "question"}],
-        params={"reasoning_level": "high"},
+        client=legacy_llm(llm),
+        request=LLMRequest(turns=(Input(parts=("question",)),)),
     )
 
     async def core(request):
-        request.response = LLMResponse(
-            content="answer", usage=LLMUsage(input_tokens=30_000, output_tokens=1)
+        request.response = CallResponse(
+            output=Output(parts=(Text(text="answer"),)),
+            usage=CallUsage(input_tokens=30_000, output_tokens=1),
+            model_name="fake",
         )
         return request
 
@@ -210,59 +214,6 @@ async def test_automatic_summary_threshold_tracks_actual_call_cap(
         llm.acall.assert_awaited_once()
     finally:
         await summarizer.aclose()
-
-
-def test_overflow_recovery_never_increases_reply_limit():
-    assert (
-        _compute_reduced_max_tokens(ValueError("prompt contains 1000 tokens"), 128_000, 4000)
-        <= 4000
-    )
-
-
-@pytest.mark.parametrize("middleware", [False, True])
-@pytest.mark.parametrize(
-    "params", [{}, {"reasoning_level": "high"}, {"max_completion_tokens": 48_000}]
-)
-async def test_recovery_uses_effective_cap_and_keeps_reasoning(middleware, params):
-    from nooa.runtime.actor import _current_method_var
-
-    class ContextWindowExceededError(Exception):
-        pass
-
-    llm = client()
-    agent = Agent(llm=llm)
-    seen = []
-
-    async def answer():
-        pass
-
-    async def passthrough(ctx, nxt):
-        return await nxt(ctx)
-
-    if middleware:
-        agent.event_manager.intercept("llm_call", passthrough)
-
-    async def call(messages, **kwargs):
-        seen.append(llm._prepare_call_config(kwargs))
-        if len(seen) == 1:
-            raise ContextWindowExceededError("context window exceeded")
-        return LLMResponse(content="answer", usage=LLMUsage(input_tokens=100, output_tokens=1))
-
-    llm.acall = call
-    lt = _current_llm_var.set(llm)
-    mt = _current_method_var.set(answer)
-    original = llm.get_context_limits(params).reserved_output_tokens
-    try:
-        await agent.runtime.generate(**params)
-    finally:
-        _current_llm_var.reset(lt)
-        _current_method_var.reset(mt)
-    assert len(seen) == 2
-    cap_key = "max_completion_tokens" if "max_completion_tokens" in params else "max_tokens"
-    assert seen[1][cap_key] == original // 2
-    assert agent.context_stats.reserved_output_tokens == original // 2
-    if "reasoning_level" in params:
-        assert seen[1]["reasoning_effort"] == "high"
 
 
 def test_model_override_does_not_reuse_original_window_and_fallback_is_labelled():
@@ -284,7 +235,7 @@ def test_model_override_does_not_reuse_original_window_and_fallback_is_labelled(
 
 
 @pytest.mark.parametrize("override_client", [True, False])
-async def test_selected_client_and_final_middleware_settings_drive_stats(override_client):
+async def test_selected_client_drives_stats(override_client):
     from nooa.runtime.actor import _current_method_var
 
     original = client()
@@ -301,7 +252,7 @@ async def test_selected_client_and_final_middleware_settings_drive_stats(overrid
     )
 
     async def route(ctx, nxt):
-        ctx.params["max_tokens"] = 32_000
+        assert ctx.client.legacy_client is selected
         return await nxt(ctx)
 
     async def answer():
@@ -316,10 +267,9 @@ async def test_selected_client_and_final_middleware_settings_drive_stats(overrid
         _current_llm_var.reset(lt)
         _current_method_var.reset(mt)
     selected.acall.assert_awaited_once()
-    assert selected.acall.call_args.kwargs["max_tokens"] == 32_000
     assert agent.context_stats.model_context_window == selected.context_window
-    assert agent.context_stats.reserved_output_tokens == 32_000
-    assert agent.context_stats.overall_utilization == 32_000 / (selected.context_window - 32_000)
+    assert agent.context_stats.reserved_output_tokens == 64_000
+    assert agent.context_stats.overall_utilization == 32_000 / (selected.context_window - 64_000)
 
 
 @pytest.mark.parametrize("key", ["max_completion_tokens", "max_output_tokens"])

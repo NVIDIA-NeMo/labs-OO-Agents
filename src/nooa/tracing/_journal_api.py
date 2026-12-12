@@ -328,7 +328,9 @@ def _tokens(response: Any) -> dict[str, int] | None:
     usage = LLMUsage.from_provider(getattr(response, "usage", None))
     if usage is None:
         return None
-    tokens = {"prompt": usage.input_tokens, "completion": usage.output_tokens}
+    # A count the provider did not report is left out, not stored as 0.
+    counts = {"prompt": usage.input_tokens, "completion": usage.output_tokens}
+    tokens = {key: value for key, value in counts.items() if value is not None}
     if usage.cached_input_tokens:
         tokens["cached"] = usage.cached_input_tokens
     return tokens

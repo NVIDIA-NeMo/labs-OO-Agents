@@ -162,6 +162,63 @@ def test_tool_calls_and_reasoning_level_are_recorded_without_arguments(traced):
     assert (span.start_time, span.end_time) == (1_000_000_000, 1_250_000_000)
 
 
+def test_a_count_the_provider_did_not_report_is_left_off_the_span(traced):
+    hooks, exporter, agent, context = _hooks_and_generation(traced)
+    usage = LLMUsage.from_provider({"input_tokens": None, "output_tokens": 7})
+    hooks.on_llm_call(
+        agent=agent,
+        method_name="answer",
+        generation_id="gen-1",
+        start_time_ns=1_000_000_000,
+        end_time_ns=1_250_000_000,
+        response=_reply(usage=usage),
+        turn_number=1,
+    )
+    hooks.after_generation(
+        agent=agent,
+        method_name="answer",
+        result="x",
+        exception=None,
+        context=context,
+        generation_id="gen-1",
+    )
+    [span] = [s for s in exporter.get_finished_spans() if s.name == "llm_call"]
+    attrs = dict(span.attributes)
+    assert attrs["nooa.llm.usage_reported"] is True
+    assert attrs["llm.token_count.completion"] == 7
+    assert "llm.token_count.prompt" not in attrs
+    assert "llm.token_count.total" not in attrs
+    assert "gen_ai.usage.input_tokens" not in attrs
+
+
+def test_the_reasoning_level_the_llm_was_loaded_with_is_on_the_span(traced):
+    from nooa.llm.testing import FakeAdapter, FakeLLM
+
+    hooks, exporter, agent, context = _hooks_and_generation(traced)
+    llm = FakeLLM(FakeAdapter(), reasoning_level="high")
+    hooks.on_llm_call(
+        agent=agent,
+        method_name="answer",
+        generation_id="gen-1",
+        start_time_ns=1_000_000_000,
+        end_time_ns=1_250_000_000,
+        response=_reply(),
+        turn_number=1,
+        llm_client=llm,
+    )
+    hooks.after_generation(
+        agent=agent,
+        method_name="answer",
+        result="x",
+        exception=None,
+        context=context,
+        generation_id="gen-1",
+    )
+    [span] = [s for s in exporter.get_finished_spans() if s.name == "llm_call"]
+    assert span.attributes["nooa.llm.reasoning.level"] == "high"
+    assert span.attributes["nooa.llm.reasoning.enabled"] is True
+
+
 def test_a_failed_call_is_an_error_span(traced):
     hooks, exporter, agent, context = _hooks_and_generation(traced)
     hooks.on_llm_call(

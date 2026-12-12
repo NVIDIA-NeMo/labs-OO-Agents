@@ -77,16 +77,17 @@ class TestLLMCallMiddlewareViaGenerate:
         assert trail == ["mw-before", "mw-after"]
 
     @pytest.mark.asyncio
-    async def test_llm_call_middleware_can_modify_messages(self):
-        """Middleware can inject a system message before the LLM sees it."""
-        agent = _make_agent()
-        captured_messages = []
+    async def test_llm_call_middleware_can_modify_the_request(self):
+        """Middleware can add instructions before the LLM sees the request."""
+        from nooa.llm import Instructions
+
+        client = FakeLLMClient()
+        agent = _make_agent(client)
 
         async def spy(ctx, nxt):
-            ctx.messages.insert(0, {"role": "system", "content": "INJECTED"})
-            ctx = await nxt(ctx)
-            captured_messages.extend(ctx.messages)
-            return ctx
+            turns = (Instructions(text="INJECTED"), *ctx.request.turns)
+            ctx.request = ctx.request.model_copy(update={"turns": turns})
+            return await nxt(ctx)
 
         agent.event_manager.intercept("llm_call", spy)
 
@@ -106,7 +107,7 @@ class TestLLMCallMiddlewareViaGenerate:
             _current_call_var.reset(tok2)
             _current_llm_var.reset(tok3)
 
-        assert captured_messages[0]["content"] == "INJECTED"
+        assert client.last_messages[0] == {"role": "system", "content": "INJECTED"}
 
     @pytest.mark.asyncio
     async def test_llm_call_middleware_short_circuit(self):
@@ -204,13 +205,13 @@ class TestLLMCallMiddlewareViaGenerate:
         assert trail == ["a", "b"]
 
     @pytest.mark.asyncio
-    async def test_llm_call_middleware_sees_output_model_in_params(self):
-        """output_model is forwarded via ctx.params."""
+    async def test_llm_call_middleware_sees_the_output_type(self):
+        """output_model becomes the request's output_type."""
         agent = _make_agent()
-        seen_params = {}
+        seen = {}
 
         async def spy(ctx, nxt):
-            seen_params.update(ctx.params)
+            seen["output_type"] = ctx.request.output_type
             return await nxt(ctx)
 
         agent.event_manager.intercept("llm_call", spy)
@@ -236,7 +237,7 @@ class TestLLMCallMiddlewareViaGenerate:
             _current_call_var.reset(tok2)
             _current_llm_var.reset(tok3)
 
-        assert seen_params.get("output_model") is Dummy
+        assert seen["output_type"] is Dummy
 
 
 # ---------------------------------------------------------------------------

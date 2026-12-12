@@ -50,19 +50,8 @@ _agent_cls_cache: dict[str, type] = {}
 # Per-Python-process token, generated once at module import.
 #
 # Blended into the standalone ``_agent_id`` (alongside the decorated function's
-# identity) so the resulting ``prompt_cache_key`` shards behave correctly:
-#
-# - Within one process, all calls to the same standalone function share a
-#   shard — fan-out like ``asyncio.gather(*(summarise(t) for t in texts))``
-#   keeps shared-prefix cache hits.
-# - Two separate Python processes running the same code get different shards
-#   — 50 parallel benchmark trials (cybergym-style) spread across 50 shards
-#   instead of compounding load on one (OpenAI recommends ~15 req/min per
-#   key for cache routing on models before GPT-5.6).
-#
-# Caveat: ``multiprocessing.fork`` workers inherit the parent's token; they
-# would collide on shards. Spawn-style multiprocessing and separate
-# ``python script.py`` invocations are unaffected.
+# identity): within one process all calls to the same standalone function share
+# an id; separate Python processes running the same code get different ids.
 _PROCESS_AGENT_ID = uuid4().hex[:8]
 
 
@@ -96,9 +85,8 @@ def _get_agent_cls(module_name: str) -> type:
             self.events = EventsApi(self)
             self.context_manager = ContextManager()
             self.runtime = ActorRuntime(self)
-            # Used by ActorRuntime to default prompt_cache_key per agent.
             # The wrapper passes a deterministic id derived from the
-            # decorated function's identity so repeated calls share a shard.
+            # decorated function's identity so repeated calls share it.
             self._agent_id = agent_id
 
         def __instance_values__(self) -> dict[str, Any]:

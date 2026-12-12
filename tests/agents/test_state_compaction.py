@@ -7,6 +7,7 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import BaseModel
 
 from nooa import Agent, Block, strategy
 from nooa.agents import TokenBudgetSummarizer
@@ -17,11 +18,27 @@ from nooa.context_blocks.events import ToolCallEvent, ToolResult
 from nooa.default_context_view import PredictView
 from nooa.errors import SummarizationError
 from nooa.events import Message
+from nooa.llm import BadRequest, Input, LLMRequest, Output, Text, Tool
+from nooa.llm import LLMResponse as CallResponse
+from nooa.llm import LLMUsage as CallUsage
+from nooa.llm import ToolCall as CallToolCall
+from nooa.llm.testing import fake_llm
+from nooa.runtime._legacy_llm import legacy_llm
 from nooa.runtime.harness_metrics import HarnessMetrics, harness_metrics_session
 from nooa.runtime.middleware import LLMCallContext
 from nooa.strategies import CodeActStrategy, PredictStrategy
 from nooa.strategies.pure_python import PurePythonStrategy
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage, ToolCall
+
+
+class _NoArgs(BaseModel):
+    pass
+
+
+def bare_ctx(agent):
+    return LLMCallContext(
+        client=legacy_llm(agent.llm), runtime=agent.runtime, request=LLMRequest(turns=())
+    )
 
 
 def setup(preserve=1):
@@ -34,9 +51,11 @@ def setup(preserve=1):
     ctx = LLMCallContext(
         agent=agent,
         runtime=agent.runtime,
-        client=agent.llm,
-        messages=[{"role": "user", "content": "PARENT PROJECTION ONLY"}],
-        params={"tools": [object()], "prompt_cache_key": "parent-shard"},
+        client=legacy_llm(agent.llm),
+        request=LLMRequest(
+            turns=(Input(parts=("PARENT PROJECTION ONLY",)),),
+            tools=(Tool(name="parent_tool", description="Parent only.", parameters_model=_NoArgs),),
+        ),
     )
     return agent, summarizer, ctx
 
@@ -46,14 +65,18 @@ def carrying_source(agent, ctx, reply="summary"):
     return ctx.model_copy(
         update={
             "event_ids": frozenset(event.id for event in agent.event_manager.values()),
-            "params": {},
-            "client": FakeLLMClient([LLMResponse(content=reply)]),
+            "request": LLMRequest(turns=ctx.request.turns),
+            "client": legacy_llm(FakeLLMClient([LLMResponse(content=reply)])),
         }
     )
 
 
 async def dispatch(ctx, tokens=1000):
-    ctx.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=tokens))
+    ctx.response = CallResponse(
+        output=Output(parts=(Text(text="parent"),)),
+        usage=CallUsage(input_tokens=tokens),
+        model_name="fake",
+    )
     return ctx
 
 
@@ -70,11 +93,10 @@ async def test_under_budget_does_not_prepare_summary_source(monkeypatch):
     monkeypatch.setattr(summarizer, "_select_source", unexpected)
     monkeypatch.setattr(summarizer, "_render_range_to_markdown", unexpected)
     monkeypatch.setattr(Message, "model_dump_json", unexpected)
-    monkeypatch.setattr(ctx.client, "count_tokens", unexpected)
     result = await agent.event_manager.run_middleware(
         "llm_call", ctx, lambda request: dispatch(request, tokens=1)
     )
-    assert result.response.content == "parent"
+    assert result.response.output.parts[0].text == "parent"
     assert summarizer._pending_task is None
     await agent.aclose()
 
@@ -87,7 +109,6 @@ async def test_cached_summary_does_not_prepare_standalone_prompt(monkeypatch):
         pytest.fail("Standalone prompt preparation ran for a cached summary")
 
     monkeypatch.setattr(summarizer, "_render_range_to_markdown", unexpected)
-    monkeypatch.setattr(ctx.client, "count_tokens", unexpected)
     await trigger(agent, ctx)
     assert summarizer._pending_summary == "summary"
     await agent.aclose()
@@ -128,7 +149,9 @@ async def test_real_parent_reuses_request_only_when_it_carries_the_source(view, 
             self.requests = []
 
         async def acall(self, messages, **kwargs):
-            self.requests.append(json.dumps(messages, default=lambda value: value.model_dump()))
+            self.requests.append(
+                json.dumps(messages, default=lambda value: value.model_dump(mode="json"))
+            )
             return await super().acall(messages, **kwargs)
 
     class Parent(Agent):
@@ -291,9 +314,10 @@ async def test_close_during_parent_dispatch_cannot_schedule_background_work():
     summarizer.summarize.assert_not_awaited()
 
 
-async def test_summary_overflow_cannot_retry_without_its_source_task(caplog):
+async def test_summary_overflow_is_not_retried_without_a_summarizer():
+    """The summary request has no summarizer of its own: an overflow fails the summary."""
     agent, summarizer, ctx = setup()
-    ctx.client.acall = AsyncMock(
+    agent.llm.acall = AsyncMock(
         side_effect=[
             RuntimeError(
                 "This model's maximum context length is 10000 tokens. "
@@ -302,17 +326,12 @@ async def test_summary_overflow_cannot_retry_without_its_source_task(caplog):
             LLMResponse(content='{"value":"ungrounded summary"}'),
         ]
     )
-    # Force the runtime's generic recovery to archive the summary's Task.
-    summarizer.runtime._archive_on_context_error = lambda *args, **kwargs: (
-        summarizer.event_manager.clear()
-    )
     await trigger(agent, ctx)
     await summarizer._pending_task
     summarizer._apply_pending_summary()
-    assert ctx.client.acall.await_count == 1
+    assert agent.llm.acall.await_count == 1
     assert agent.event_manager.keys() == ["1", "2", "3", "4"]
     assert summarizer._pending_summary is None
-    assert "Summary source task is no longer active" in caplog.text
     await agent.aclose()
 
 
@@ -371,7 +390,7 @@ async def test_interleaved_hidden_records_collapse_into_one_summary():
         agent, config=TokenBudgetConfig(max_tokens=1, preserve_recent=1)
     )
     summarizer.summarize = AsyncMock(return_value="summary")
-    await trigger(agent, LLMCallContext(client=agent.llm, runtime=agent.runtime, messages=[]))
+    await trigger(agent, bare_ctx(agent))
     await summarizer._pending_task
     summarizer._apply_pending_summary()
     assert agent.event_manager.keys() == ["1..7", "8"]
@@ -409,7 +428,7 @@ async def test_hidden_records_are_archived_with_their_range_but_not_summarized()
         ),
     )
     summarizer.summarize = AsyncMock(return_value="summary")
-    ctx = LLMCallContext(client=agent.llm, runtime=agent.runtime, messages=[])
+    ctx = bare_ctx(agent)
     await trigger(agent, ctx)
     await summarizer._pending_task
     text = summarizer.summarize.call_args.args[0]
@@ -441,7 +460,7 @@ async def test_truncated_valid_json_summary_preserves_history(finish):
 async def test_dedicated_request_uses_effective_client_and_not_parent_tools():
     agent, summarizer, ctx = setup()
     effective = FakeLLMClient(scripted_responses=[LLMResponse(content='{"value":"summary"}')])
-    ctx = ctx.model_copy(update={"client": effective})
+    ctx = ctx.model_copy(update={"client": legacy_llm(effective)})
     await trigger(agent, ctx)
     await summarizer._pending_task
     assert summarizer._pending_summary == "summary"
@@ -452,7 +471,6 @@ async def test_dedicated_request_uses_effective_client_and_not_parent_tools():
     assert "PARENT PROJECTION ONLY" not in text and "STORED FACT 3" not in text
     assert not call.tools
     assert call.output_model is not None
-    assert call.kwargs.get("prompt_cache_key") != "parent-shard"
     await agent.aclose()
 
 
@@ -649,7 +667,7 @@ async def test_snapshot_failure_leaves_parent_and_history_intact():
         ValueError("bad source")
     )
     result = await trigger(agent, ctx)
-    assert result.response.content == "parent"
+    assert result.response.output.parts[0].text == "parent"
     assert summarizer._pending_task is None
     assert agent.event_manager.keys() == ["1", "2", "3", "4"]
     await agent.aclose()
@@ -786,7 +804,7 @@ async def test_a_long_failure_detail_keeps_its_root_cause(caplog):
 
 @pytest.mark.parametrize("on_failure", ["warn", "raise"])
 async def test_a_failed_tools_off_retry_is_one_failure_with_its_own_cause(on_failure):
-    """A cached summary retried with tool_choice "none" fails once, with the retry's error."""
+    """A cached summary retried without tools fails once, with the retry's error."""
     agent = Agent(llm=FakeLLMClient())
     for i in range(3):
         agent.event_manager.add(Message(content=str(i)))
@@ -794,35 +812,34 @@ async def test_a_failed_tools_off_retry_is_one_failure_with_its_own_cause(on_fai
         agent,
         config=TokenBudgetConfig(max_tokens=1, preserve_recent=1, on_failure=on_failure),
     )
-    work_cell = LLMResponse(
-        tool_calls=[
-            ToolCall(id="c", name="python_cell", arguments=json.dumps({"code": "print(states)"}))
-        ]
+    work_cell = Output(
+        parts=(
+            CallToolCall(
+                id="c", name="python_cell", arguments=json.dumps({"code": "print(states)"})
+            ),
+        )
     )
-    agent.llm.acall = AsyncMock(side_effect=[work_cell, TimeoutError("retry timed out")])
+    llm = fake_llm(work_cell, BadRequest("retry rejected"))
     ctx = LLMCallContext(
-        messages=[{"role": "user", "content": "parent"}],
-        params={"tools": [{"type": "function", "name": "python_cell"}], "tool_choice": "auto"},
-        client=agent.llm,
+        request=LLMRequest(
+            turns=(Input(parts=("parent",)),),
+            tools=(Tool(name="python_cell", description="Run code.", parameters_model=_NoArgs),),
+        ),
+        client=llm,
         event_ids=frozenset(event.id for event in agent.event_manager.values()),
     )
-
-    async def dispatch(request):
-        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=100))
-        return request
 
     try:
         with harness_metrics_session() as metrics:
             if on_failure == "raise":
-                with pytest.raises(SummarizationError, match="retry timed out") as raised:
+                with pytest.raises(SummarizationError, match="retry rejected") as raised:
                     await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
-                assert isinstance(raised.value.__cause__, TimeoutError)
+                assert isinstance(raised.value.__cause__, BadRequest)
             else:
                 await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
-        assert agent.llm.acall.await_count == 2
-        assert agent.llm.acall.call_args_list[1].kwargs["tool_choice"] == "none"
+        assert [request.tool_use for request in llm.requests] == ["may", "must_not"]
         assert metrics.summary_failures == 1
-        assert metrics.summary_failure_errors == ["TimeoutError: retry timed out"]
+        assert metrics.summary_failure_errors == ["BadRequest: retry rejected"]
         assert summarizer._pending_summary is None
         assert agent.event_manager.keys() == ["1", "2", "3"]
     finally:
@@ -830,20 +847,17 @@ async def test_a_failed_tools_off_retry_is_one_failure_with_its_own_cause(on_fai
 
 
 @pytest.mark.parametrize("on_failure", ["warn", "raise"])
-async def test_a_recovered_summary_overflow_names_the_provider_error(caplog, on_failure):
-    """The source check after a recovery keeps the provider's error as its cause."""
+async def test_a_summary_overflow_names_the_provider_error(caplog, on_failure):
+    """A summary request too long for the window fails with the provider's error."""
     agent, summarizer, ctx = setup()
     summarizer.config = summarizer.config.model_copy(update={"on_failure": on_failure})
-    ctx.client.acall = AsyncMock(
+    agent.llm.acall = AsyncMock(
         side_effect=[
             RuntimeError(
                 "This model's maximum context length is 10000 tokens. "
                 "However, your request has 8000 input tokens."
             )
         ]
-    )
-    summarizer.runtime._archive_on_context_error = lambda *args, **kwargs: (
-        summarizer.event_manager.clear()
     )
     with harness_metrics_session() as metrics:
         if on_failure == "raise":
@@ -852,8 +866,8 @@ async def test_a_recovered_summary_overflow_names_the_provider_error(caplog, on_
         else:
             await trigger(agent, ctx)
     (detail,) = metrics.summary_failure_errors
-    assert "Summary source task is no longer active" in detail
     assert "maximum context length is 10000 tokens" in detail
+    assert agent.llm.acall.await_count == 1
     assert agent.event_manager.keys() == ["1", "2", "3", "4"]
     await agent.aclose()
 
@@ -903,6 +917,9 @@ async def test_only_summarization_errors_skip_the_request_recoveries():
     class Runtime:
         _request_recoveries = [Recovery()]
 
+        async def _compact_for_overflow(self):
+            pytest.fail("window recovery ran")
+
     async def rebuild():
         pass
 
@@ -914,14 +931,14 @@ async def test_only_summarization_errors_skip_the_request_recoveries():
         return "ok"
 
     run = ActorRuntime._call_with_recovery
-    assert await run(Runtime(), call, rebuild, lambda exc: True) == "ok"
+    assert await run(Runtime(), call, rebuild) == "ok"
     assert offered == ["AdmissionCallCapError"]
 
     summary_error = SummarizationError("History summary failed")
     summary_error.__cause__ = RuntimeError("context length exceeded")
     errors[:] = [summary_error]
     with pytest.raises(SummarizationError):
-        await run(Runtime(), call, rebuild, lambda exc: pytest.fail("window recovery ran"))
+        await run(Runtime(), call, rebuild)
     assert offered == ["AdmissionCallCapError"]
 
 

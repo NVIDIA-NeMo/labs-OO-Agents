@@ -177,24 +177,25 @@ async def test_runtime_preserves_response_objects_and_rebuilds_on_recovery(
         return LLMResponse(content="done")
 
     async def intercept(ctx, nxt):
-        assert "turns" not in ctx.params
-        assert "native-secret" not in json.dumps([dict(m) for m in ctx.messages])
+        # Middleware sees the request turns; the old client gets its own messages.
+        assert ctx.request.turns
         intercepted.append(ctx)
         return await nxt(ctx)
 
     if middleware:
         agent.event_manager.intercept("llm_call", intercept)
     monkeypatch.setattr(client, "acall", dispatch)
-    monkeypatch.setattr("nooa.runtime.actor._compute_reduced_max_tokens", lambda *args: 1024)
-    monkeypatch.setattr(
-        agent.runtime,
-        "_archive_on_context_error",
-        lambda *args, **kwargs: agent.event_manager.remove(previous.id),
-    )
+
+    class Summarizer:
+        async def compact_now(self):
+            agent.event_manager.remove(previous.id)
+            return True
+
+    agent._summarizers = [Summarizer()]
     token = _current_llm_var.set(client)
     method_token = _current_method_var.set(type(agent).respond)
     try:
-        await agent.runtime.generate(max_tokens=2048)
+        await agent.runtime.generate()
     finally:
         _current_llm_var.reset(token)
         _current_method_var.reset(method_token)
