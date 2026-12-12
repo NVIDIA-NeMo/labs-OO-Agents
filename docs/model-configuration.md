@@ -175,9 +175,8 @@ decision entry and says which loader to use. A decision entry's
 `capabilities:` may list image MIME types under `media_input` (such as
 `image/png: {inline: true, url: false}`) when the endpoint takes images.
 
-The agent and method option `decision_model="alias"` still uses the
-`nooa.decisions` clients and reads the older `llm_config.yaml` entries
-described in [decisions](concepts/decisions.md).
+The agent and method option `decision_model="alias"` loads the alias the
+same way; see [decisions](concepts/decisions.md).
 
 ## Which files are read
 

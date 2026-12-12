@@ -117,7 +117,7 @@ To see the full request a method would send, `await nooa.print_prompt(agent.anal
 
 Event history is what fills the LLM's conversation window. Key model-visible event types (names have no "Event" suffix): `Task`, `Message`, `Reasoning`, `Error`, `Feedback`, `LLMResponse`, `PythonOutput`, `Summary`, `Notification`. `LLMResponse` is both the canonical assistant turn and the home of its token/cost metadata; renderers expose only its conversational fields. Runtime-only events (never shown to the LLM) include `BeforeAgentCall`/`AfterAgentCall` and `LLMCallStart`/`LLMCallEnd`.
 
-`LLMResponse.reasoning` is provider-exposed text and remains useful across model switches, where UnifiedLLM replays it as ordinary assistant text. Opaque state lives on ordered `LLMResponse.parts`; UnifiedLLM alone interprets it and replays it through a matching provider/API/model gate.
+`LLMResponse.reasoning` is provider-exposed text and remains useful across model switches, where `nooa.llm` replays it as ordinary assistant text. Opaque state lives on ordered `LLMResponse.parts`; only the `nooa.llm` adapters interpret it, and it is replayed only to the model that produced it (`replay_scope`).
 
 Pass prior `LLMResponse` objects directly in the next call's message list.
 Responses expose read-only public mapping access (`response["content"]`,

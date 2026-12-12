@@ -6,12 +6,11 @@ questions, and the model returns probabilities or score distributions. The
 agent's chat LLM remains available for its other generation methods.
 
 ```python
-import os
 from enum import StrEnum
 from typing import Annotated
 
-from nooa import Agent, Criteria, DecisionClient, DecideStrategy, strategy
-from nooa.unifiedllm.registry import get_llm_client
+from nooa import Agent, Criteria, DecideStrategy, strategy
+from nooa.llm import load_decision_model, load_llm
 
 
 class Department(StrEnum):
@@ -30,12 +29,9 @@ DepartmentChoice = Annotated[
 ]
 
 
-llm = get_llm_client("gpt-5-mini")
-decision_model = DecisionClient(
-    "typesafe/jev-1.13",
-    endpoint="https://openrouter.ai/api/alpha/decisions",
-    api_key=os.environ["OPENROUTER_API_KEY"],
-)
+# Both aliases are entries of model_config.yaml (see "Configure a decision model").
+llm = load_llm("gpt-5-mini")
+decision_model = load_decision_model("decisions")
 
 
 class Router(Agent, llm=llm, decision_model=decision_model):
@@ -82,10 +78,15 @@ themselves, as `DepartmentChoice` does above:
 A criterion can also be a JSON object or array when plain text is not enough:
 
 ```python
-Department.BILLING: {
-    "what": "Payments, invoices, and refunds.",
-    "not_for": ["Outages that block payments; choose TECHNICAL."],
-},
+Criteria(
+    by_value={
+        Department.BILLING: {
+            "what": "Payments, invoices, and refunds.",
+            "not_for": ["Outages that block payments; choose TECHNICAL."],
+        },
+        Department.TECHNICAL: "Bugs, outages, and integrations.",
+    }
+)
 ```
 
 ### Reuse the annotation
@@ -164,11 +165,11 @@ class SupportRouter(Agent, decision_model=decision_model):
 
 
 router = SupportRouter()
-try:
-    print(await router.department("I was charged twice for my invoice."))
-finally:
-    await decision_model.aclose()
+print(await router.department("I was charged twice for my invoice."))
 ```
+
+Loaded models share HTTP connections per endpoint; call
+`await nooa.llm.close_llm_connections()` at shutdown to close them.
 
 Calling a non-decision generation method on such an agent, or reading
 `agent.llm`, raises a `RuntimeError` that asks for `llm=...`. Without a decision
@@ -406,13 +407,13 @@ explicitly as described below.
 
 ### Use a chat model as a decision model
 
-`DecisionModel.from_llm` wraps a chat client, or a configured chat alias, as a
-decision model:
+`decisions_from_llm` wraps a chat model (a loaded `nooa.llm.LLM`, or a chat
+alias) as a decision model:
 
 ```python
-from nooa import DecisionModel
+from nooa import decisions_from_llm
 
-chat_decisions = DecisionModel.from_llm(llm)
+chat_decisions = decisions_from_llm(llm)
 
 
 class Router(Agent, decision_model=chat_decisions):
@@ -432,18 +433,18 @@ level per question. It provides no probabilities, so it supports only primitive
 results (`bool`, enums, `Literal`, scored `float`) and composites of them. A
 method that returns `BooleanDecision`, `ChoiceDecision`, or `ScoreDecision`, or
 uses `Threshold`, raises `DecisionModelRequiredError` before any request.
-Scores are whole levels. A reply that does not match the schema is retried
-once, then fails with `InvalidDecisionResponseError`.
+Scores are whole levels. A reply that does not match the schema is asked again
+once (`max_attempts=2`), then fails with `nooa.llm.BadRequest`.
 
-Custom decision models can subclass `DecisionModel` and set
-`provides_probabilities = False` to get the same checks. Clients that implement
-only `UnifiedDecisionModel` are treated as providing probabilities.
+A custom decision model is a `nooa.DecisionModel` (the `nooa.llm` class)
+built on its own decision adapter; set `provides_probabilities = False` on a
+subclass to get the same checks.
 
 Every decision call stores a `DecisionRecord` with the request state,
 normalized questions, answers, and provenance:
 
 - `decision_source`: `native` for decision models, or `llm` for a model
-  created with `DecisionModel.from_llm`. Compare `llm` records with native
+  created with `decisions_from_llm`. Compare `llm` records with native
   ones only on selected values; their recorded distributions are one-hot.
 - `question_digest`: a SHA-256 digest of the normalized question names,
   instructions, criteria, and candidate IDs. It is computed after
@@ -488,7 +489,7 @@ a composite, every detailed field shares the same response object. The same
 body is stored in the call's `DecisionRecord.raw_response`, and never in trace
 attributes. NOOA does not interpret it. It is excluded from equality, `repr`,
 and `model_dump()`, and it is `None` for responses created by `decision_call`
-middleware and for decision clients that do not provide a
+middleware and for decision models that do not provide a
 raw body.
 
 Standalone strategy functions can configure the same capability directly:
@@ -504,43 +505,29 @@ When a standalone function is called from an agent and does not set
 `decision_model`, it inherits the calling agent's decision model. Without one,
 it raises `DecisionModelRequiredError`. A call argument `decision_model=`
 overrides the decorator, as for agent methods; standalone functions accept a
-client or alias there, but not a callable.
+model or alias there, but not a callable.
 
 Group several outputs in a Pydantic model. Every field then needs its own
 `Instructions`; the method docstring becomes shared guidance. The strategy
 sends one request and reconstructs the declared model.
 
-`DecisionClient` requires an explicit endpoint and accepts an optional bearer
-token, timeout, retry configuration, or caller-owned `httpx.AsyncClient`. The
-example uses OpenRouter, but `UnifiedDecisionModel` is the provider-neutral
-interface consumed by the runtime. A supplied HTTP client remains owned by the
-caller; otherwise call
-`await decision_model.aclose()` when done.
+### Configure a decision model
 
-`api_key` is attached only to the HTTP client that `DecisionClient` creates. When
-you pass `client=`, configure authentication on that client yourself; `api_key`
-is then ignored:
-
-```python
-http = httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=60)
-decision_model = DecisionClient("typesafe/jev-1.13", endpoint=endpoint, client=http)
-```
-
-Decision models are intentionally distinct from `UnifiedLLM`: a chat client
-does not provide calibrated distributions. A configured registry alias with
-`client_type: decision` resolves through the same flat model registry:
+A decision model is an entry of `model_config.yaml` with a decision adapter
+(see [Model configuration](../model-configuration.md)):
 
 ```yaml
 models:
   decisions:
-    model_name: typesafe/jev-1.13
-    client_type: decision
-    api_style: systemone
+    adapter: systemone-decisions
+    model: typesafe/jev-1.13
     endpoint: https://openrouter.ai/api/alpha/decisions
     api_key_env: OPENROUTER_API_KEY
+    capabilities: {}
 ```
 
-Pass the alias at agent or method level:
+Load it with `load_decision_model("decisions")` from `nooa.llm`, or pass the
+alias at agent or method level and the runtime loads it:
 
 ```python
 class SupportAgent(Agent, llm=llm, decision_model="decisions"):
@@ -552,49 +539,38 @@ async def is_urgent(message: str) -> bool:
     ...
 ```
 
-An alias given this way resolves through `llm_config.yaml`, in the format
-above. To use an entry that Connect saved in `model_config.yaml`, load it
-with `load_decision_model("decisions")` from `nooa.llm` and pass that
-object as `decision_model=`.
+`load_decision_model` takes `retry=` and `limiter=` like `load_llm` (see
+[LLM admission control](llm-admission-control.md)); `load_llm` refuses a
+decision entry and names the right loader. Decision models are distinct from
+chat models: a chat model does not provide calibrated distributions.
 
-`nooa connect` sets up a System One decision model with the
-`systemone-decisions` adapter; see
+`nooa connect` sets up a decision model with the `systemone-decisions` or
+`openai-decisions` adapter; see
 [Check native decisions with Connect](#check-native-decisions-with-connect).
 
 ### Use OpenAI's Decisions API
 
-`DecisionClient` speaks two wire formats. The default, `api_style="systemone"`,
-is the System One API used by TypeSafe's Jev. `api_style="openai"` speaks
-OpenAI's `/v1/decisions`:
-
-```python
-decision_model = DecisionClient(
-    "gpt-6-luna",
-    endpoint="https://api.openai.com/v1/decisions",
-    api_key=os.environ["OPENAI_API_KEY"],
-    api_style="openai",
-)
-```
-
-Or in the registry:
+There are two decision adapters. `systemone-decisions` speaks the System One
+API used by TypeSafe's Jev; its `endpoint` is the complete decisions URL.
+`openai-decisions` speaks OpenAI's `/v1/decisions`; its `base_url` is the API
+root (default `https://api.openai.com/v1`):
 
 ```yaml
 models:
-  openai-decisions:
-    model_name: gpt-6-luna
-    client_type: decision
-    api_style: openai
-    endpoint: https://api.openai.com/v1/decisions
+  luna:
+    adapter: openai-decisions
+    model: gpt-6-luna
     api_key_env: OPENAI_API_KEY
+    capabilities: {}
 ```
 
 Declarations, detailed results, thresholds, raw responses, and
-`DecisionRecord` provenance work the same way with either format. The client
-adapts the request to OpenAI's shapes:
+`DecisionRecord` provenance work the same way with either adapter. The
+`openai-decisions` adapter turns the request into OpenAI's shapes:
 
-- With no attachments, the decision state is sent as JSON text in `input`,
-  preserving the original text-only contract. With permitted images, `input`
-  is a user-message list with native image blocks (see below).
+- With no attachments, the decision state is sent as JSON text in `input`.
+  With images, `input` is a user-message list with native image blocks (see
+  below).
 - Questions are sent as a named array, in order. Boolean outputs become
   `predicate` questions; their true/false criteria are appended to the
   instructions, because predicates have no criteria field.
@@ -604,42 +580,45 @@ adapts the request to OpenAI's shapes:
 - Score legends are rebuilt from the declared criteria. `response_id` comes
   from the `x-request-id` response header.
 
-OpenAI can refuse an individual question. The client then raises
-`DecisionRefusedError`, whose `questions` names the refused outputs and whose
-`raw` holds the complete response, including the answers to other questions.
+OpenAI can refuse an individual question. The call then raises
+`nooa.llm.Refused`, whose message names the refused questions.
 The call's `DecisionRecord` is stored as a failure.
 
-`nooa connect` sets up an OpenAI Decisions model with the `openai-decisions`
-adapter; see [Check native decisions with Connect](#check-native-decisions-with-connect).
-
-This uses OpenAI's native decision endpoint. `DecisionModel.from_llm(...)` with
+This uses OpenAI's native decision endpoint. `decisions_from_llm(...)` with
 an OpenAI chat model is different: it uses the chat API and provides no
 probabilities.
 
 
 ### Native image inputs
 
-Image permission is **explicit and local to the decision route**. It is not
-inferred from the model name, endpoint hostname, chat LLM, or a catalogue.
-The default `media_inputs=()` is text-only: passing an `Image` raises before
-HTTP. Only `media_inputs=["image"]` is supported for native decisions; audio,
-video and PDF/file decision contracts are unverified and rejected.
+Image permission is **explicit and local to the decision entry**: the
+`image/...` keys of its `capabilities.media_input` list the image types it may
+send. It is not inferred from the model name, endpoint hostname, chat LLM, or
+a catalogue. An entry without them is text-only: passing an `Image` raises
+`nooa.llm.BadRequest` before HTTP. Decision audio, video and PDF inputs are
+not available.
 
-For an OpenAI/Hub Decisions endpoint implementing the documented OpenAI
+For an OpenAI Decisions endpoint implementing the documented OpenAI
 Decisions input contract:
+
+```yaml
+models:
+  vision-decisions:
+    adapter: openai-decisions
+    model: YOUR_DECISION_MODEL
+    base_url: https://YOUR_VERIFIED_HOST/v1
+    api_key_env: DECISION_API_KEY
+    capabilities:
+      media_input:
+        image/png: {inline: true, url: false}
+        image/jpeg: {inline: true, url: false}
+```
 
 ```python
 from nooa.media import Image
 
-vision_decisions = DecisionClient(
-    "YOUR_DECISION_MODEL",
-    endpoint="https://YOUR_VERIFIED_HOST/v1/decisions",
-    api_style="openai",
-    media_inputs=["image"],
-    api_key=os.environ["DECISION_API_KEY"],
-)
 
-class Inspector(Agent, decision_model=vision_decisions):
+class Inspector(Agent, decision_model="vision-decisions"):
     @strategy(DecideStrategy())
     async def damaged(self, photo: Image, claim: str) -> bool:
         """Does the photo show the claimed damage?"""
@@ -657,8 +636,8 @@ performed. No attachments are harvested from hidden slots. Media already
 deliberately converted to plain strings/dicts is
 ordinary JSON data, **not** an attachment or proof of visual inspection.
 
-The normalized `DecisionRequest(state, questions, attachments=())` remains
-compatible with existing two-argument construction. `DecisionAttachment`
+The normalized request is `DecisionRequest(state, questions, attachments=())`.
+`DecisionAttachment`
 (importable from `nooa.decisions`) retains the encoded image URL/bytes, MIME,
 optional vendor `detail`, alias, and all associated input names. JSON state
 contains token strings instead of image payloads:
@@ -677,36 +656,39 @@ The OpenAI wire body uses `input=[{"role": "user", "content": [...]}]`:
 first `{"type": "input_text", "text": JSON_STATE}`, then an alias text block
 and `{"type": "input_image", "image_url": FLAT_STRING}` for each image.
 `detail` may be `low`, `high`, `auto`, or `original`; other vendor metadata is
-rejected instead of overriding trusted fields. PNG/JPEG/WebP/GIF MIME values
-are allowed by this bounded normalization (actual model support may be
-narrower). Image URLs may be locally encoded base64 data URLs or
-credential-free HTTP(S) URLs. NOOA never downloads remote images; the OpenAI
-provider may fetch a permitted URL. Supply public URLs only.
+rejected instead of overriding trusted fields. The adapter can send PNG, JPEG,
+WebP and GIF (actual model support may be narrower); list the ones the model
+takes in `capabilities.media_input`. Images are sent inline as base64 data URLs, or
+as credential-free HTTP(S) URLs when the entry's media sets `url: true`. NOOA
+never downloads remote images; the OpenAI provider may fetch a permitted URL.
+Supply public URLs only.
 
 #### Direct TypeSafe experimental multipart transport
 
-System One JSON proxies keep the old JSON request shape. Even with image
-permission enabled, attachments on that transport raise a clear **unverified
-transport** error; image data is never disguised as JSON text. Direct TypeSafe
-multipart is selected **only by explicit configuration**, not by hostname:
+The `systemone-decisions` adapter sends JSON by default (`image_transport:
+json`), which carries no images: an entry on that transport that lists image
+types in `capabilities.media_input` fails to load with a `ConfigError`, so image
+data is never disguised as JSON text. Direct TypeSafe multipart is selected
+**only by explicit configuration**, not by hostname:
 
 ```yaml
 models:
   direct-typesafe-vision:
-    client_type: decision
-    model_name: jev-preview
-    api_style: systemone
+    adapter: systemone-decisions
+    model: jev-preview
     endpoint: https://YOUR_VERIFIED_TYPESAFE_HOST/YOUR_SYSTEM_ONE_PATH
     api_key_env: TYPESAFE_API_KEY
-    media_inputs: [image]
-    decision_image_transport: typesafe_multipart
+    image_transport: typesafe_multipart
     typesafe_danger_zone_images: true
+    capabilities:
+      media_input:
+        image/png: {inline: true, url: false}
+        image/jpeg: {inline: true, url: false}
 ```
 
-These same three settings are accepted by `DecisionClient(...)`. Both image
-permission and the experimental boolean opt-in are required for an image
-request. `decision_image_transport` defaults to `json`; `typesafe_multipart`
-is incompatible with `api_style="openai"`.
+The listed image types, the multipart transport and the experimental opt-in
+are all required for an image request; `typesafe_danger_zone_images` needs
+`image_transport: typesafe_multipart`.
 
 The multipart body's **first** part is named `request`, with Content-Type
 `application/json`, containing `model`, unchanged `state` and `questions`, and
@@ -726,15 +708,12 @@ local image bytes, and 8,192 characters per HTTP(S) URL. Malformed base64,
 conflicting/unsupported MIME, empty/oversized images, bad URIs, unsupported
 media, permission denial and incompatible transports fail **before retries or
 HTTP sends**. The limits apply to local bytes, not provider-fetched remote
-content. Retries replay repeatable bytes, and caller-owned HTTP clients retain
-their ownership and authentication. Multipart overrides an inherited JSON
-Content-Type for that request only.
+content. Retries replay repeatable bytes. Multipart overrides an inherited
+JSON Content-Type for that request only.
 
-Registry endpoint/model/API-style/caller-client replacement clears inherited
-image permissions, encoding and experimental opt-in; redeclare them explicitly
-for the replacement route. `DecisionModel.from_llm(...)` remains JSON-only and
-explicitly rejects decision attachments; chat media permission does not change
-this, and text-only calls on multimodal chat routes remain supported.
+`decisions_from_llm(...)` is JSON-only and rejects decision attachments; chat
+media capabilities do not change this, and text-only calls on multimodal chat
+models remain supported.
 
 `nooa connect` supports native decision onboarding and image checks; see
 [Check native decisions with Connect](#check-native-decisions-with-connect).
