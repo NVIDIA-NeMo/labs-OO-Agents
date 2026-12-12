@@ -118,12 +118,8 @@ async def test_summary_request_mode_preserves_prefix_or_uses_state(mode):
         if mode != "omits-source":
             messages = agent.llm.acall.call_args.args[0]
             assert messages[:-1] == ctx.messages
-            # Tools stay listed, so the prefix is the parent's; only calls are off.
-            assert agent.llm.acall.call_args.kwargs == {
-                **params,
-                "output_model": None,
-                "tool_choice": "none",
-            }
+            # The first summary request keeps every parent setting.
+            assert agent.llm.acall.call_args.kwargs == {**params, "output_model": None}
             assert len(ctx.messages) == (1 if mode == "rewritten" else 2)
             if mode == "rewritten":
                 assert "fact 0" in str(messages) and "fact 1" in str(messages)
@@ -247,7 +243,7 @@ def test_only_code_tools_and_single_calls_carry_a_final_answer():
 TOOLS = [{"type": "function", "name": "python_cell"}]
 
 
-CLAUDE = "claude-opus-5.5"  # Anthropic: the first summary request keeps the parent's tool_choice
+CLAUDE = "claude-opus-5.5"  # no model name changes the summary request
 
 
 def cached_setup(replies, model=None):
@@ -369,31 +365,104 @@ async def test_retry_follows_tools_that_middleware_added_and_sees_no_earlier_edi
         await agent.aclose()
 
 
-@pytest.mark.parametrize("model", [None, "gpt-6.1-sol", "openai/glm-5.3"])
-async def test_first_summary_request_turns_tool_calls_off_except_on_anthropic(model):
+@pytest.mark.parametrize("model", [None, "gpt-6.1-sol", "openai/glm-5.3", CLAUDE])
+async def test_first_summary_request_keeps_the_parents_tool_choice(model):
+    """Nothing is known about the provider's cache yet, so no model name changes the request."""
     agent, summarizer, ctx = cached_setup([LLMResponse(content="the summary")], model)
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
         assert summarizer._pending_summary == "the summary"
         agent.llm.acall.assert_awaited_once()
         sent = agent.llm.acall.call_args.kwargs
-        assert sent["tool_choice"] == "none"
-        assert sent["tools"] == TOOLS  # the tool list stays: the cached prefix is reused
+        assert sent["tool_choice"] == "auto"
+        assert sent["tools"] == TOOLS
+        assert summarizer._summary_tools_off is False
+    finally:
+        await agent.aclose()
+
+
+def cell_reply():
+    return LLMResponse(tool_calls=[python_cell("print(1)")])
+
+
+def text_reply(text, cached, total=1000):
+    return LLMResponse(content=text, usage=LLMUsage(input_tokens=total, cached_input_tokens=cached))
+
+
+async def summarize_once(agent, summarizer, ctx):
+    """Run one parent call that summarizes, then drop its pending summary so the next can start."""
+    summarizer._pending_task = None
+    summarizer._pending_summary = None
+    await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
+
+
+def sent_tool_choices(agent):
+    return [c.kwargs["tool_choice"] for c in agent.llm.acall.call_args_list]
+
+
+async def test_a_cached_retry_turns_tool_calls_off_for_later_summaries():
+    agent, summarizer, ctx = cached_setup(
+        [cell_reply(), text_reply("first", cached=950), text_reply("second", cached=950)]
+    )
+    try:
+        await summarize_once(agent, summarizer, ctx)
+        assert summarizer._pending_summary == "first"
+        assert summarizer._summary_tools_off is True
+        await summarize_once(agent, summarizer, ctx)
+        assert summarizer._pending_summary == "second"
+        # One wasted first answer, then later summaries go straight to "none".
+        assert sent_tool_choices(agent) == ["auto", "none", "none"]
         assert ctx.params["tool_choice"] == "auto"  # parent request untouched
     finally:
         await agent.aclose()
 
 
-@pytest.mark.parametrize("by", ["model id", "cache markers"])
-async def test_first_summary_request_on_anthropic_keeps_the_parents_tool_choice(by):
-    model = CLAUDE if by == "model id" else "proxy/opus-alias"
-    agent, summarizer, ctx = cached_setup([LLMResponse(content="the summary")], model)
-    if by == "cache markers":
-        agent.llm.cache_breakpoint = "anthropic"
+async def test_an_uncached_retry_keeps_tool_calls_on():
+    agent, summarizer, ctx = cached_setup(
+        [cell_reply(), text_reply("first", cached=200), text_reply("second", cached=980)]
+    )
     try:
-        await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
-        assert summarizer._pending_summary == "the summary"
-        assert agent.llm.acall.call_args.kwargs["tool_choice"] == "auto"
+        await summarize_once(agent, summarizer, ctx)
+        assert summarizer._summary_tools_off is False
+        await summarize_once(agent, summarizer, ctx)
+        assert summarizer._pending_summary == "second"
+        assert sent_tool_choices(agent) == ["auto", "none", "auto"]
+    finally:
+        await agent.aclose()
+
+
+async def test_a_low_reading_with_tool_calls_off_switches_back():
+    """One odd reading cannot fix the choice for the run: every "none" request is measured."""
+    agent, summarizer, ctx = cached_setup(
+        [
+            cell_reply(),
+            text_reply("first", cached=950),
+            text_reply("second", cached=100),
+            text_reply("third", cached=990),
+        ]
+    )
+    try:
+        await summarize_once(agent, summarizer, ctx)
+        await summarize_once(agent, summarizer, ctx)
+        assert summarizer._summary_tools_off is False
+        await summarize_once(agent, summarizer, ctx)
+        assert summarizer._pending_summary == "third"
+        assert sent_tool_choices(agent) == ["auto", "none", "none", "auto"]
+    finally:
+        await agent.aclose()
+
+
+async def test_no_cache_counts_keep_tool_calls_on_and_retry_each_time():
+    """A provider without cache counts reads as "cache lost": the deliberate fallback."""
+    agent, summarizer, ctx = cached_setup(
+        [cell_reply(), LLMResponse(content="first"), cell_reply(), LLMResponse(content="second")]
+    )
+    try:
+        await summarize_once(agent, summarizer, ctx)
+        await summarize_once(agent, summarizer, ctx)
+        assert summarizer._pending_summary == "second"
+        assert summarizer._summary_tools_off is False
+        assert sent_tool_choices(agent) == ["auto", "none", "auto", "none"]
     finally:
         await agent.aclose()
 

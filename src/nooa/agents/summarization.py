@@ -35,7 +35,6 @@ from nooa.config.strategy_config import PredictConfig
 from nooa.decorators import strategy
 from nooa.metaclass import no_trace
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm.unifiedllm import _is_anthropic_model
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +54,9 @@ def copy_request_structure(value: Any) -> Any:
 _CODE_TOOL_NAMES = frozenset({"python_cell", "execute_python"})
 # Longest pause, in eligible parent calls, after repeated failed forks.
 _MAX_FORK_PAUSE = 32
+# Share of a tool_choice "none" summary request that must come from the prompt
+# cache before later summaries start with tool calls off.
+_TOOLS_OFF_MIN_CACHE_SHARE = 0.8
 
 
 # Share of the usable input window a summary may use (Paul, #700 thread 15965).
@@ -822,6 +824,8 @@ class TokenBudgetSummarizer(SummarizationAgent):
     _pending_source: Annotated[tuple[tuple[str, str], ...] | None, hidden] = None
     _failed_summaries: Annotated[int, hidden] = 0
     _fork_pause: Annotated[int, hidden] = 0
+    # Per summarizer (so per session), not persisted: a restored session measures again.
+    _summary_tools_off: Annotated[bool, hidden] = False
     _automatic_context_budget: Annotated[bool, hidden] = False
     _automatic_context_budget_percent: Annotated[float, hidden] = 0.8
 
@@ -1034,25 +1038,27 @@ class TokenBudgetSummarizer(SummarizationAgent):
                     return _final_text_from_tool_calls(response.tool_calls)
                 return response.content
 
-            # Turn tool calls off from the first request, except on Anthropic: there a
-            # change of tool_choice drops the cached message blocks we fork to reuse.
-            # Anthropic is known by the model id (as UnifiedLLM decides where cache
-            # markers go) or by a client set to place Anthropic cache markers.
-            model = str(params.get("model") or getattr(ctx.client, "model", "") or "")
-            anthropic = (
-                _is_anthropic_model(model)
-                or getattr(ctx.client, "cache_breakpoint", None) == "anthropic"
-            )
+            # tool_choice is decided from what the provider reports, not from the
+            # model name. Tools stay on until a retry with tool_choice "none" shows
+            # the provider still served the request from its cache; then later
+            # summaries go straight to "none" and skip the wasted first answer.
+            # Every "none" request is measured again, so one low reading switches
+            # back. A provider that reports no cache counts reads as "cache lost":
+            # tools stay on and a cell answer costs one retry each time. That is
+            # deliberate, not a bug.
             first: dict[str, Any] = {}
-            if params.get("tools") and not anthropic:
+            if params.get("tools") and self._summary_tools_off:
                 first = {"tool_choice": "none"}
             response, offered_tools = await ask(attempt(first))
+            if first:
+                self._note_tools_off_cache(response)
             text = answer(response)
             if not (isinstance(text, str) and text.strip()) and offered_tools:
                 # Same messages and tools; only tool calls are switched off for this
                 # one retry, which may change what the provider caches.
                 logger.info("Summary answer was unusable; retrying without tool calls")
                 response, _ = await ask(attempt({"tool_choice": "none"}))
+                self._note_tools_off_cache(response)
                 text = answer(response)
             if text is None and response.tool_calls:
                 raise ValueError("Summary requested executable tools")
@@ -1093,6 +1099,22 @@ class TokenBudgetSummarizer(SummarizationAgent):
             _in_summary_fork.reset(activity_token)
             self._summary_llm_override.reset(token)
             self.event_manager.clear()
+
+    @hidden
+    @no_trace
+    def _note_tools_off_cache(self, response: Any) -> None:
+        """Set whether summaries start with tool_choice "none", from this response's cache share."""
+        usage = getattr(response, "usage", None)
+        total = getattr(usage, "input_tokens", 0) or 0
+        cached = getattr(usage, "cached_input_tokens", 0) or 0
+        share = cached / total if total else 0.0
+        self._summary_tools_off = share >= _TOOLS_OFF_MIN_CACHE_SHARE
+        logger.info(
+            "Summary request with tool_choice none read %.0f%% from cache; next summary "
+            "starts with tool_choice %s",
+            100 * share,
+            "none" if self._summary_tools_off else "unchanged",
+        )
 
     @hidden
     @no_trace
