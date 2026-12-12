@@ -325,7 +325,8 @@ def test_catalogue_metadata_is_not_claimed_as_probe_evidence():
 
 
 def test_connect_uses_existing_registry_discovery(tmp_path, monkeypatch):
-    from nooa import layered_config, llm_config
+    from nooa import layered_config
+    from nooa.unifiedllm import _config_chain as llm_config
 
     user = tmp_path / "user"
     project = tmp_path / "project"

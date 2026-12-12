@@ -64,11 +64,11 @@ from nooa_cli.sessions import (
 )
 
 from nooa.errors import GenerationError
+from nooa.llm import LLM, close_llm_connections
 from nooa.mcp import MCPManager, MCPTool
 from nooa.slash_dispatch import CoercionError
 from nooa.storage.json_snapshot import snapshot_to_json
 from nooa.strategies.codeact import MAX_ITERATIONS_MESSAGE, OUTPUT_TOKENS_EXHAUSTED_MESSAGE
-from nooa.unifiedllm import UnifiedLLM
 from nooa_acp._runtime import (
     SessionBusyError,
     SessionRuntime,
@@ -163,7 +163,7 @@ class _ACPSession:
 
 
 class CodingACPAdapter:
-    def __init__(self, llm_factory: Callable[[], UnifiedLLM]) -> None:
+    def __init__(self, llm_factory: Callable[[], LLM]) -> None:
         self._llm_factory = llm_factory
         self._client: Client | None = None
         self._sessions: SessionRuntimePool[_ACPSession] = SessionRuntimePool()
@@ -217,17 +217,13 @@ class CodingACPAdapter:
         del kwargs
         root = self._validate_workspace(cwd, additional_directories)
         llm = self._llm_factory()
-        try:
-            handle = self._store(root).create(
-                model=llm.model,
-                agent="CodingAgent",
-                working_directory=str(root),
-                origin="acp",
-                check_same_thread=False,
-            )
-        except BaseException:
-            await llm.aclose()
-            raise
+        handle = self._store(root).create(
+            model=llm.model,
+            agent="CodingAgent",
+            working_directory=str(root),
+            origin="acp",
+            check_same_thread=False,
+        )
         try:
             runtime = await self._create_runtime(handle, root, mcp_servers, llm=llm)
         except BaseException:
@@ -433,12 +429,11 @@ class CodingACPAdapter:
         root: Path,
         mcp_servers: list[Any] | None,
         *,
-        llm: UnifiedLLM | None = None,
+        llm: LLM | None = None,
         available: bool = True,
     ) -> SessionRuntime[_ACPSession]:
         llm = llm or self._llm_factory()
         if self._client is None:
-            await llm.aclose()
             raise RequestError.internal_error({"reason": "ACP client is not connected"})
         agent: CodingAgent | None = None
         commands: CodingSlashCommandRegistry | None = None
@@ -497,12 +492,10 @@ class CodingACPAdapter:
                 if commands is not None:
                     commands.close()
                 await agent.close()
-            else:
-                await llm.aclose()
             raise
 
     @staticmethod
-    def _build_agent(llm: UnifiedLLM, root: Path, handle: SessionHandle) -> CodingAgent:
+    def _build_agent(llm: LLM, root: Path, handle: SessionHandle) -> CodingAgent:
         return CodingAgent(
             llm=llm,
             cwd=root,
@@ -696,7 +689,7 @@ class CodingACPAdapter:
         await self._sessions.close()
 
 
-async def serve(llm_factory: Callable[[], UnifiedLLM]) -> None:
+async def serve(llm_factory: Callable[[], LLM]) -> None:
     adapter = CodingACPAdapter(llm_factory)
     try:
         # session/close is registered by the router as unstable. initialize()
@@ -707,6 +700,9 @@ async def serve(llm_factory: Callable[[], UnifiedLLM]) -> None:
     finally:
         with suppress(Exception):
             await adapter.close()
+        # Every session's LLM shares the process's connections: close them once.
+        with suppress(Exception):
+            await close_llm_connections()
 
 
 def _available_commands_update(commands: tuple[CodingSlashCommand, ...]):

@@ -19,9 +19,8 @@ class MissingOptionalDependencies(importlib.abc.MetaPathFinder):
             raise ImportError('optional dependency intentionally unavailable')
 sys.meta_path.insert(0, MissingOptionalDependencies())
 {statement}
-from nooa.config.model_config import ModelConfig
-assert ModelConfig(media_inputs=['pdf']).media_inputs == ('pdf',)
-assert 'media_inputs' in ModelConfig.model_json_schema()['properties']
+from nooa.media_inputs import validate_media_inputs
+assert validate_media_inputs(['pdf']) == ('pdf',)
 assert not any(m in sys.modules for m in ('litellm', 'nooa.unifiedllm'))
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
@@ -30,11 +29,10 @@ assert not any(m in sys.modules for m in ('litellm', 'nooa.unifiedllm'))
 
 def test_public_policy_types_retain_identity_and_validation():
     from nooa import media_inputs as policy
-    from nooa.config.model_config import ModelConfig
     from nooa.unifiedllm import media_inputs as public
 
     assert public.MediaInputs is policy.MediaInputs
     assert public.validate_media_inputs is policy.validate_media_inputs
     assert public.attachment_kind is policy.attachment_kind
     with pytest.raises(ValueError, match="duplicates"):
-        ModelConfig(media_inputs=["image", "image"])
+        policy.validate_media_inputs(["image", "image"])

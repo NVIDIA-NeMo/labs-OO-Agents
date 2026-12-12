@@ -1,17 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Typed representation of an ``llm_config.yaml`` model-alias entry.
+"""Typed view of one old ``llm_config.yaml`` entry, for the old registry's tests.
 
-The unifiedllm registry (``MODELS``) still stores raw dicts internally so
-litellm can receive arbitrary passthrough kwargs and external readers
-(``nat`` plugin, ``eval_pipeline``, viewer) keep working. ``ModelConfig`` is
-the *typed boundary* over one of those entries — use
-:func:`nooa.config.get_model_config` /
-:func:`nooa.config.resolved_config` to get validated objects
-instead of poking at dicts.
-
-Long term, ``MODELS`` itself should hold ``ModelConfig`` objects rather than
-dicts (see ``unifiedllm/registry.py``); this model is the first step.
+TODO(remove-unifiedllm): goes away with this package; ``nooa.config``
+no longer exports it (``resolved_config().models`` holds the
+``model_config.yaml`` entries as written).
 """
 
 from __future__ import annotations
@@ -71,7 +64,7 @@ class ModelConfig(BaseModel):
         """Build a :class:`ModelConfig` from a raw registry dict for *name*.
 
         ``model_name`` defaults to the alias *name* when the entry omits it,
-        mirroring :func:`nooa.unifiedllm.get_llm_client`.
+        mirroring the old ``get_llm_client``.
         """
         data = dict(raw)
         data.setdefault("model_name", name)

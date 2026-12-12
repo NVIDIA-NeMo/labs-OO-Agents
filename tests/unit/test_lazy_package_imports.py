@@ -21,15 +21,14 @@ def test_package_import_does_not_load_the_llm_stack(statement):
 
 def test_lazy_names_resolve_to_the_defining_objects():
     import nooa
-    import nooa.llm_config
+    import nooa.llm_types
     import nooa.strategies
-    import nooa.unifiedllm
-    from nooa import CodeActStrategy, LLMResponse, llm_config_chain, set_default_strategy
+    from nooa import CodeActStrategy, LLMResponse, set_default_strategy
 
     assert CodeActStrategy is nooa.strategies.CodeActStrategy
     assert set_default_strategy is nooa.strategies.set_default_strategy
-    assert LLMResponse is nooa.unifiedllm.LLMResponse
-    assert llm_config_chain is nooa.llm_config.llm_config_chain
+    assert LLMResponse is nooa.llm_types.LLMResponse
+    assert not hasattr(nooa, "llm_config_chain")
     for name in nooa._LAZY:
         assert name in nooa.__all__
         assert getattr(nooa, name) is not None

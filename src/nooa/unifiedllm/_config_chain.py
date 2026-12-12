@@ -1,16 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""LLM-registry config-file discovery.
+"""Where the old LLM registry finds its ``llm_config.yaml`` files.
 
-The ``unifiedllm`` package is intentionally ignorant of project-wide
-filesystem conventions (``paths.py``). This module is where the
-project's path infrastructure combines with the LLM-config discovery
-rules into a single helper:
-
-- :func:`llm_config_chain` returns a priority-ordered list of YAML
-  files (lowest priority first). Pass it to
-  :func:`nooa.unifiedllm.reload_registry` to populate the
-  registry.
+TODO(remove-unifiedllm): goes away with this package. The new stack reads
+``model_config.yaml`` (``nooa.llm.loader.model_config_files``).
 
 Priority (last wins):
 
