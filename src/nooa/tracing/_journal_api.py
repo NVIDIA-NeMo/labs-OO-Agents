@@ -5,7 +5,7 @@
 The journal sinks (:class:`~nooa.tracing._litellm_journal.MessageJournalCallback`
 for the live viewer, :class:`~nooa.tracing._litellm_journal.FileMessageJournalCallback`
 for ``exporters.journal_file``) are LiteLLM callbacks, so a client that talks
-to its model server directly (for example a ``UnifiedLLM`` subclass that posts
+to its model server directly (for example a custom adapter that posts
 over aiohttp) never produces a journal record.  :func:`journal_llm_call` lets
 such a client hand over one finished call; it is normalized exactly like the
 LiteLLM path and written to every installed sink.

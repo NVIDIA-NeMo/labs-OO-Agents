@@ -51,7 +51,7 @@ harness must associate files with a particular task.
 ### Journal calls from clients that bypass LiteLLM
 
 `exporters.journal_file(...)` and the live viewer's journal record each model
-call's messages through LiteLLM callbacks. A `UnifiedLLM` subclass that talks to
+call's messages through LiteLLM callbacks. A client that talks to
 its model server directly (for example Gym's policy client) records its calls
 with `journal_llm_call` once the response arrives:
 

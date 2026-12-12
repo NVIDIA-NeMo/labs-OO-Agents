@@ -94,7 +94,7 @@ class TestLLMResponseEvent:
 
     @pytest.mark.asyncio
     async def test_fires_exactly_once_per_generate(self) -> None:
-        """Runtime records the exact response object returned by UnifiedLLM once."""
+        """Runtime records the exact response object built from the model's reply once."""
         recorded: list[LLMResponse] = []
         response = _resp(
             content='{"answer":"hi"}',

@@ -36,11 +36,12 @@ _logger = logging.getLogger(__name__)
 
 
 class CacheBoundary(BaseModel):
-    """End the stable prefix in a UnifiedLLM message list.
+    """End the stable prefix in a rendered message list.
 
-    Renderers and middleware pass this object through unchanged. UnifiedLLM
-    consumes it after projecting assistant turns, so provider-specific expansion
-    cannot move the boundary. It is never sent to a model. The read-only mapping
+    Renderers and middleware pass this object through unchanged. The runtime
+    turns it into a ``nooa.llm.CacheBoundary`` when it builds the request, so
+    provider-specific expansion cannot move the boundary. It is never sent to a
+    model. The read-only mapping
     is its public JSON view for integrations such as NeMo Relay, not a second
     input format: direct callers should pass CacheBoundary(). Like LLMResponse,
     it is a Pydantic model so SDK utilities can read it without special handling.
@@ -287,21 +288,21 @@ class LLMUsage(BaseModel):
 
 
 class LLMResponse(EventBase):
-    """Response produced by UnifiedLLM and stored by NOOA: the stored assistant turn.
+    """The stored assistant turn: a model's reply as NOOA records it.
 
     ``parts`` are the ``nooa.llm`` output parts (``Text``, ``ToolCall``,
     ``Reasoning``); ``output`` gives the turn as a ``nooa.llm.Output`` and
     ``from_response`` builds the turn from a ``nooa.llm.LLMResponse``. Stored
     tool calls without an id or a name still load (see ``lenient_tool_call``).
 
-    UnifiedLLM creates a fresh object for every call. The runtime records that
-    same object; renderers project its conversational fields while telemetry
-    consumers read its model and usage metadata.
+    The runtime builds a fresh object for every call and records it;
+    renderers project its conversational fields while telemetry consumers read
+    its model and usage metadata.
 
     Parts are immutable; model_copy also strips native state on part edits
     because Pydantic's frozen fields alone do not protect copy(update=...).
 
-    Pass this object directly back in a client's message list. Mapping access
+    Mapping access
     exposes public values only; replace the list element with dict(response)
     to edit it without native state. Nested projected containers are detached:
     editing them alone does not modify this response.
