@@ -56,8 +56,8 @@ def summary_fork_active() -> bool:
 if TYPE_CHECKING:
     from nooa.config.summarizer_config import MethodSummarizerConfig, TokenBudgetConfig
     from nooa.events import AfterTurn, EventBase
+    from nooa.llm import LLM
     from nooa.runtime.event_manager import EventManager
-    from nooa.unifiedllm import UnifiedLLM
 
 
 class SummarizationAgent(Agent):
@@ -143,11 +143,17 @@ class SummarizationAgent(Agent):
         """
         # Default summaries follow later parent model switches as well.
         self._inherits_parent_llm = "llm" not in kwargs
-        kwargs.setdefault("llm", agent.llm)
+        # A summarizer that follows its parent's LLM may be built before the
+        # parent has one only if the parent may itself wait for one (an
+        # interactive agent whose host sets it later). Otherwise, with no LLM
+        # anywhere, it fails at construction like a plain Agent.
+        self._llm_optional = self._inherits_parent_llm and agent._llm_optional
+        if agent._llm is not None:
+            kwargs.setdefault("llm", agent._llm)
         self.target_event_manager = agent.event_manager
         self._target_agent = agent
-        self._summary_llm_override: contextvars.ContextVar[UnifiedLLM | None] = (
-            contextvars.ContextVar(f"summary_llm_override_{id(self)}", default=None)
+        self._summary_llm_override: contextvars.ContextVar[LLM | None] = contextvars.ContextVar(
+            f"summary_llm_override_{id(self)}", default=None
         )
 
         # Extract annotated class attributes from kwargs (max_tokens, preserve_recent, etc.)
@@ -176,15 +182,15 @@ class SummarizationAgent(Agent):
 
     @hidden
     @no_trace
-    def set_llm(self, llm: "UnifiedLLM") -> None:
-        """Select a fixed summary client, opting out of parent model switches."""
+    def set_llm(self, llm: "LLM") -> None:
+        """Select a fixed summary LLM, opting out of parent model switches."""
         super().set_llm(llm)
         self._inherits_parent_llm = False
 
     @hidden
     @no_trace
-    def _summary_llm(self) -> "UnifiedLLM":
-        """Resolve the client for standalone summaries and their input budget."""
+    def _summary_llm(self) -> "LLM":
+        """Resolve the LLM for standalone summaries and their input budget."""
         override = self._summary_llm_override.get()
         if override is not None:
             return override
@@ -947,7 +953,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
 
     @hidden
     @no_trace
-    async def _run_state_summary(self, text: str, client: "UnifiedLLM") -> None:
+    async def _run_state_summary(self, text: str, client: "LLM") -> None:
         from nooa.context_blocks.scoped import _scoped_blocks_var
         from nooa.runtime.actor import _decorator_context_var
 

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
 from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
@@ -45,7 +46,7 @@ class TestPurePythonStrategyProperties:
 
         strategy = PurePythonStrategy()
         call = CurrentCall(id="test", method_name="run", decorator="strategy", strategy=strategy)
-        blocks = await strategy.default_context_view.instruction_blocks(Agent(llm=object()), call)
+        blocks = await strategy.default_context_view.instruction_blocks(Agent(llm=fake_llm()), call)
         assert blocks["strategy_prompt"].value
 
 

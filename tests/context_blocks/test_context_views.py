@@ -33,6 +33,7 @@ from nooa.context_blocks import (
 from nooa.context_blocks.events import UserEvent
 from nooa.default_context_view import ManagedContextView, PredictView, collect_skill_blocks
 from nooa.events import DebugTrace, LLMResponse, Task
+from nooa.llm.testing import fake_llm
 from nooa.strategies import CodeActStrategy, PredictStrategy
 from nooa.strategies.current_call import CurrentCall
 
@@ -92,7 +93,7 @@ def test_context_text_uses_call_format():
 
 
 async def test_expression_helper_binds_the_requested_owner():
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         pass
 
     class Owner:
@@ -104,7 +105,7 @@ async def test_expression_helper_binds_the_requested_owner():
 
 
 def test_resolution_call_method_strategy_default():
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         @strategy(PredictStrategy(), context_view=NamedView("method"))
         async def run(self) -> str: ...
 
@@ -159,7 +160,7 @@ def test_agents_and_skills_do_not_register_views():
     assert not hasattr(Agent, "__context_view__")
     assert not hasattr(Skill, "__context_view__")
     with pytest.raises(TypeError):
-        Agent(llm=object(), context_view=NamedView("unsupported"))
+        Agent(llm=fake_llm(), context_view=NamedView("unsupported"))
     with pytest.raises(TypeError):
         Skill(content="instructions", context_view=NamedView("unsupported"))
     with pytest.raises(TypeError):
@@ -181,7 +182,7 @@ async def test_custom_agent_view_bypasses_managers_and_skills():
     class DeclaredSkill(Skill):
         context_block = ("skill", Context("skill"))
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         skill = DeclaredSkill()
 
         @strategy(context_view=NamedView("only"))
@@ -223,7 +224,7 @@ async def test_hidden_skill_contributes_nothing():
     class DeclaredSkill(Skill):
         context_block = ("hidden_skill", Context("secret"))
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         def __init__(self):
             super().__init__()
             self.hidden_skill = DeclaredSkill()
@@ -243,7 +244,7 @@ async def test_registry_skill_contributes_only_while_active():
     class RegisteredSkill(Skill):
         context_block = ("registered", Context("active"))
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         def __init__(self):
             super().__init__()
             with patch("nooa.skill_registry.entry_points", return_value=[]):
@@ -275,7 +276,7 @@ async def test_hidden_active_registry_skill_contributes_nothing():
     class RegisteredSkill(Skill):
         context_block = ("registered", Context("active"))
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         def __init__(self):
             super().__init__()
             with patch("nooa.skill_registry.entry_points", return_value=[]):
@@ -295,7 +296,7 @@ async def test_skill_declaration_is_materialized_by_strategy_view():
         context_block = ("skill_state", Context(expr="self.value"))
         value = "ready"
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         skill = DeclaredSkill()
 
         async def run(self): ...
@@ -334,7 +335,7 @@ def test_skill_expression_syntax_error_fails_at_class_definition():
 async def test_skill_expression_binds_skill_under_any_attribute_name():
     from nooa.tools.todo import TodoManager
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         def __init__(self):
             super().__init__()
             self.todos = TodoManager()
@@ -354,7 +355,7 @@ async def test_prefixed_skill_context_is_static():
     class DeclaredSkill(Skill):
         context_block = ("guide", Context("Use the guide.", prefix=True))
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         skill = DeclaredSkill()
 
         async def run(self): ...
@@ -375,7 +376,7 @@ async def test_disabled_key_suppresses_default_skill_shorthand():
             self.reads += 1
             return "visible"
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         skill = DeclaredSkill()
 
         def __init__(self):
@@ -395,7 +396,7 @@ async def test_skill_discovery_does_not_reserve_active_skills_name(method):
     class DeclaredSkill(Skill):
         context_block = ("skill_state", Context("visible"))
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         skill = DeclaredSkill()
 
         async def active_skills(self) -> str:
@@ -423,7 +424,7 @@ async def test_skill_block_named_like_a_view_block_is_an_extra_block():
             self.reads += 1
             return "skill state"
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         skill = DeclaredSkill()
 
         def __init__(self):
@@ -447,7 +448,7 @@ async def test_manager_declaration_wins_without_evaluating_skill_fallback():
             self.reads += 1
             return "fallback"
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         skill = DeclaredSkill()
 
         def __init__(self):
@@ -463,7 +464,7 @@ async def test_manager_declaration_wins_without_evaluating_skill_fallback():
 
 
 async def test_default_view_partitions_and_evicts_manager_blocks():
-    class Example(Agent, llm=object(), context={"tail": DynamicContext("'tail'")}):
+    class Example(Agent, llm=fake_llm(), context={"tail": DynamicContext("'tail'")}):
         async def run(self): ...
 
     agent = Example()
@@ -489,7 +490,7 @@ async def test_default_skill_shorthand_keeps_legacy_trailing_order():
     class DeclaredSkill(Skill):
         context_block = ("skill", Context("skill"))
 
-    class Example(Agent, llm=object(), context={"tail": DynamicContext("'tail'")}):
+    class Example(Agent, llm=fake_llm(), context={"tail": DynamicContext("'tail'")}):
         skill = DeclaredSkill()
 
         async def run(self): ...
@@ -506,7 +507,7 @@ async def test_default_skill_shorthand_keeps_legacy_trailing_order():
 
 
 async def test_default_view_places_one_boundary_before_trailing_context():
-    class Example(Agent, llm=object(), context={"tail": DynamicContext("'tail'")}):
+    class Example(Agent, llm=fake_llm(), context={"tail": DynamicContext("'tail'")}):
         async def run(self): ...
 
     agent = Example()
@@ -521,7 +522,7 @@ async def test_default_view_places_one_boundary_before_trailing_context():
 
 
 async def test_empty_llm_output_is_persisted_but_not_provider_visible():
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         async def run(self): ...
 
     agent = Example()
@@ -538,7 +539,7 @@ async def test_empty_llm_output_is_persisted_but_not_provider_visible():
 
 
 def test_event_helper_uses_active_history_and_filters_non_model_events():
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         pass
 
     agent = Example()
@@ -567,7 +568,7 @@ def test_event_helper_uses_active_history_and_filters_non_model_events():
 def test_event_helper_preserves_native_only_assistant_replay():
     from nooa.unifiedllm import AssistantReasoning
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         pass
 
     native = {
@@ -597,7 +598,7 @@ def test_event_helper_preserves_native_only_assistant_replay():
 
 
 async def test_default_view_boundary_with_empty_history_and_no_trailing_context():
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         @strategy(context_view=CodeActView(state=False))
         async def run(self): ...
 
@@ -608,7 +609,7 @@ async def test_default_view_boundary_with_empty_history_and_no_trailing_context(
 
 
 async def test_custom_view_without_boundary_gets_no_implicit_boundary():
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         @strategy(context_view=NamedView("only"))
         async def run(self): ...
 
@@ -629,7 +630,7 @@ async def test_agent_view_controls_exact_skill_placement():
                 yield item
             yield Block(key="after", content="after")
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         skill = DeclaredSkill()
 
         @strategy(context_view=PlacementView())
@@ -734,7 +735,7 @@ async def test_budget_evictions_are_counted_with_or_without_metadata(monkeypatch
     async def prepared(*args, **kwargs):
         return items
 
-    agent = Agent(llm=object())
+    agent = Agent(llm=fake_llm())
     monkeypatch.setattr(agent.runtime, "_prepare_context", prepared)
     try:
         await agent.runtime._build_messages(lambda: None)
@@ -753,17 +754,18 @@ async def test_current_call_facts_come_from_the_request_client_and_limits():
             captured.append(call)
             yield Block(key="capture", content="capture")
 
-    class LLM:
-        def __init__(self, model, **window):
-            self.model = model
-            self.__dict__.update(window)
+    from nooa.llm.testing import FAKE_CAPABILITIES
 
-    class Example(Agent, llm=LLM("agent/model", context_window=100)):
+    def llm(model, window):
+        capabilities = FAKE_CAPABILITIES.model_copy(update={"context_window": window})
+        return fake_llm(model=model, capabilities=capabilities)
+
+    class Example(Agent, llm=llm("agent/model", 100)):
         async def run(self) -> str: ...
 
     agent = Example()
     # The view must see the window of the client the request uses.
-    request_client = LLM("call/model", context_window=100_000)
+    request_client = llm("call/model", 100_000)
     token = _current_context_view_var.set(CaptureView())
     try:
         await agent.runtime._build_messages(Example.run, llm_client=request_client)
@@ -790,7 +792,7 @@ async def test_prepare_context_refreshes_mutable_scoped_state():
             captured.append(call)
             yield Block(key="capture", content="capture")
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         async def run(self) -> str: ...
 
     agent = Example()
@@ -825,7 +827,7 @@ async def test_skill_registry_label_names_its_agent_attribute():
     class NoteSkill(Skill):
         """Takes notes."""
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         def __init__(self):
             super().__init__()
             with patch("nooa.skill_registry.entry_points", return_value=[]):

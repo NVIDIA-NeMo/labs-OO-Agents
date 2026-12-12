@@ -126,6 +126,11 @@ class ReflexionStrategy(GenerationStrategy):
         """Inherit lock requirement from base strategy."""
         return self.base.requires_lock
 
+    @property
+    def llm_requirements(self):
+        """What the wrapped strategy needs from the model."""
+        return self.base.llm_requirements
+
     @strategy(TemplateStrategy())
     async def reflection_prompt(self, runtime: RuntimeServices, task: str, result: str) -> str:
         """Critically evaluate the result of the task execution.

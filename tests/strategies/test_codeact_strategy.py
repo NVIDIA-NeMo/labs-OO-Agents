@@ -21,6 +21,7 @@ from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.context_blocks import DynamicLiveContext, RenderConfig
 from nooa.events import PythonOutput, ResultStatus
+from nooa.llm.testing import fake_llm
 from nooa.strategies.codeact import CodeActStrategy, return_text_as_result
 from nooa.strategies.codeact_errors import (
     format_validation_error,
@@ -82,7 +83,7 @@ class TestCodeActStrategyProperties:
 
         strat = CodeActStrategy(config=CodeActConfig())
         call = CurrentCall(id="test", method_name="run", decorator="strategy", strategy=strat)
-        blocks = await strat.default_context_view.instruction_blocks(Agent(llm=object()), call)
+        blocks = await strat.default_context_view.instruction_blocks(Agent(llm=fake_llm()), call)
         assert blocks["strategy_prompt"].value
         assert blocks["strategy_prompt"].prefix is True
 

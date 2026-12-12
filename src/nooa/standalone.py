@@ -28,7 +28,6 @@ import types
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
-from uuid import uuid4
 
 # Set by ``install_atif`` to allow the standalone wrapper to cascade an active
 # ATIF exporter onto the fresh child agent's EventManager. Without this hook,
@@ -46,13 +45,6 @@ _atif_exporter_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
 # Each subclass has __module__ set to the function's module so that
 # ActorRuntime.execute_code's filter_module_globals picks up the right symbols.
 _agent_cls_cache: dict[str, type] = {}
-
-# Per-Python-process token, generated once at module import.
-#
-# Blended into the standalone ``_agent_id`` (alongside the decorated function's
-# identity): within one process all calls to the same standalone function share
-# an id; separate Python processes running the same code get different ids.
-_PROCESS_AGENT_ID = uuid4().hex[:8]
 
 
 def _get_agent_cls(module_name: str) -> type:
@@ -74,8 +66,10 @@ def _get_agent_cls(module_name: str) -> type:
         """Minimal agent stub: no framework blocks, fresh state per call."""
 
         _execution_config = None
+        # A standalone function has only its own @strategy(require=...).
+        _llm_require = None
 
-        def __init__(self, llm: Any, decision_model: Any, agent_id: str) -> None:
+        def __init__(self, llm: Any, decision_model: Any) -> None:
             """Initialize the per-call runtime state for a standalone function."""
             self._llm = llm
             self._decision_model = decision_model
@@ -85,9 +79,6 @@ def _get_agent_cls(module_name: str) -> type:
             self.events = EventsApi(self)
             self.context_manager = ContextManager()
             self.runtime = ActorRuntime(self)
-            # The wrapper passes a deterministic id derived from the
-            # decorated function's identity so repeated calls share it.
-            self._agent_id = agent_id
 
         def __instance_values__(self) -> dict[str, Any]:
             """Standalone calls expose no agent fields or attached skills."""
@@ -153,6 +144,7 @@ def create_standalone_wrapper(
     strategy: Any,
     llm: Any,
     decision_model: Any = None,
+    require: Any = None,
 ) -> Callable[..., Any]:
     """Wrap a standalone generation function so it can be called directly.
 
@@ -165,15 +157,18 @@ def create_standalone_wrapper(
         func: Original async function with an ellipsis body.
         strategy: GenerationStrategy instance resolved from the decorator.
         llm: Optional explicit LLM value from ``@strategy(..., llm=...)``.
-            A client, or a registry alias / litellm model string (resolved
-            lazily on first call and cached per wrapper — one decorated
-            function object — since standalone functions have no agent
-            instance to cache on). Never a resolver callable: standalone
-            functions have no agent instance to bind one against, so
-            ``@strategy`` rejects callables here at decoration time.
+            An ``LLM``, or a model alias from the LLM config (loaded with
+            ``nooa.llm.load_llm`` on first call and cached per wrapper, one
+            decorated function object, since standalone functions have no
+            agent instance to cache on). Never a resolver callable:
+            standalone functions have no agent instance to bind one against,
+            so ``@strategy`` rejects callables here at decoration time.
         decision_model: Optional decision model supplied by
             ``@strategy(..., decision_model=...)``. When omitted, a calling
             parent agent's decision model is inherited.
+        require: Optional ``Requirements`` / ``Need`` from
+            ``@strategy(..., require=...)``: the alias is loaded with them and
+            a parent agent's LLM is checked against them on each call.
 
     Returns:
         Async callable with the same signature as *func*.
@@ -181,22 +176,13 @@ def create_standalone_wrapper(
 
     # Build the adapter once — func and strategy are decoration-time constants.
     _adapted = _make_adapter(func, strategy=strategy)
-
-    # Deterministic agent_id per (process, decorated function). See
-    # ``_PROCESS_AGENT_ID`` above for the design rationale; in short:
-    #
-    #   - same function, same process → same shard (fan-out cache hits)
-    #   - different functions, same process → different shards (prefixes
-    #     already diverge, no benefit to sharing)
-    #   - same function, different processes → different shards (50
-    #     parallel ``python script.py`` invocations spread their load
-    #     instead of stacking on one shard)
-    _standalone_agent_id = f"standalone:{_PROCESS_AGENT_ID}:{func.__module__}:{func.__qualname__}"
+    # The runtime checks a call-site llm= against the function's require=.
+    _adapted._plan_require = require  # type: ignore[attr-defined]
 
     # Aliases resolved per (wrapper, alias): standalone functions have no
     # agent instance to cache on, and a fresh stub is built per call, so the
     # wrapper closure is the only stable place to remember a resolved client.
-    # Shared resolution lives in nooa.method_llm.resolve_alias so this path
+    # Shared resolution lives in nooa.method_llm.load_alias so this path
     # and the agent-method path report identical errors.
     _alias_cache: dict[str, Any] = {}
     _decision_alias_cache: dict[str, Any] = {}
@@ -259,31 +245,30 @@ def create_standalone_wrapper(
                     "to the call, or set one on the calling agent."
                 )
         else:
+            from nooa.method_llm import check_llm, load_alias
+
+            subject = f"standalone function '{func.__name__}'"
             resolved_llm = llm
             if isinstance(resolved_llm, str):
-                from nooa.method_llm import resolve_alias
-
-                resolved_llm = resolve_alias(
+                resolved_llm = load_alias(
                     resolved_llm,
                     _alias_cache,
-                    func.__name__,
+                    subject,
+                    require=require,
                     origin="standalone @strategy(llm=...)",
                 )
             if resolved_llm is None and parent is not None:
                 resolved_llm = getattr(parent, "_llm", None)
             if resolved_llm is None:
                 raise RuntimeError(
-                    f"No LLM client for standalone function '{func.__name__}'. "
-                    "Pass llm=<client> to @strategy or call it from an agent with an LLM."
+                    f"No LLM for standalone function '{func.__name__}'. Pass llm= (an "
+                    "LLM or a model alias) to @strategy or call it from an agent with an LLM."
                 )
+            check_llm(resolved_llm, require, subject=subject)
 
         # Fresh agent per call — no shared state, history resets automatically
         agent_cls = _get_agent_cls(func.__module__)
-        agent = agent_cls(
-            llm=resolved_llm,
-            decision_model=resolved_decision_model,
-            agent_id=_standalone_agent_id,
-        )
+        agent = agent_cls(llm=resolved_llm, decision_model=resolved_decision_model)
 
         # ATIF exporter cascade: if an exporter is active in the surrounding
         # context, attach it to this child agent's

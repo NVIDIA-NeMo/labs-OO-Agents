@@ -2278,6 +2278,15 @@ class ActorRuntime:
         # the agent instance; only invoke it when it would actually be used, so a
         # call-level override doesn't trigger someone else's resolver side effects.
         plan_llm = getattr(base_method, "_plan_llm", None)
+        # A method's own @strategy(require=...) wins over the agent's require=.
+        # What the strategy needs (CodeAct: tools) always applies.
+        from nooa.method_llm import merge_requirements, strategy_requirements
+
+        strategy_require = strategy_requirements(strategy)
+        method_require = getattr(base_method, "_plan_require", None)
+        if method_require is None:
+            method_require = getattr(self.agent, "_llm_require", None)
+        method_require = merge_requirements(method_require, strategy_require)
         plan_decision_model = getattr(base_method, "_plan_decision_model", None)
         decision_model = None
         decision_model_selection_source: str | None = None
@@ -2342,6 +2351,7 @@ class ActorRuntime:
                 call_llm,
                 self.agent,
                 method_name,
+                require=method_require,
                 origin="call argument llm=",
             )
             llm_selection_source = "call_site"
@@ -2350,12 +2360,24 @@ class ActorRuntime:
         elif plan_llm is not None:
             from nooa.method_llm import resolve_method_llm
 
-            llm_client = resolve_method_llm(plan_llm, self.agent, method_name)
+            llm_client = resolve_method_llm(
+                plan_llm, self.agent, method_name, require=method_require
+            )
             llm_selection_source = "decorator"
             decision_mode = None
             active_model_name = getattr(llm_client, "model", "") or ""
         else:
             llm_client = getattr(self.agent, "_llm", None)
+            # The agent's LLM already meets the agent's require=; a method's
+            # own @strategy(require=...) and its strategy's needs (also a
+            # call-site strategy's) are checked here.
+            own_require = merge_requirements(
+                getattr(base_method, "_plan_require", None), strategy_require
+            )
+            if own_require is not None and llm_client is not None:
+                from nooa.method_llm import check_llm
+
+                check_llm(llm_client, own_require, subject=f"'{method_name}'")
             llm_selection_source = "agent_default"
             decision_mode = None
             active_model_name = getattr(llm_client, "model", "") or ""
@@ -2364,7 +2386,9 @@ class ActorRuntime:
                 f"No LLM client available for {method_name}. A decision-only agent "
                 "can run only DecideStrategy methods; pass llm=... for other strategies."
                 if getattr(self.agent, "_decision_model", None) is not None
-                else f"No LLM client available for {method_name}"
+                else f"No LLM available for {method_name}: give the agent one "
+                "(llm= with an LLM from nooa.llm.load_llm or a model alias, or set_llm()) "
+                "or pass llm= to @strategy or the call"
             )
         if llm_client is not None and not callable(getattr(llm_client, "acall", None)):
             raise TypeError(

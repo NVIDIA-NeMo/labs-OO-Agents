@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from nooa.llm.testing import fake_llm
 from nooa.unifiedllm import FakeLLMClient
 
 # =============================================================================
@@ -1311,7 +1312,7 @@ class TestDefaultContextViewNoneContent:
         from nooa.default_context_view import apply_block_overrides
         from nooa.strategies.current_call import CurrentCall
 
-        class Example(Agent, llm=object()):
+        class Example(Agent, llm=fake_llm()):
             pass
 
         agent = Example()
