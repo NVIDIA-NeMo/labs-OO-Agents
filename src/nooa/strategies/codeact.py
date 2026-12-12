@@ -18,7 +18,6 @@ Reference: "Executable Code Actions Elicit Better LLM Agents" (Wang et al.)
 
 import ast
 import asyncio
-import contextlib
 import contextvars
 import inspect
 import json
@@ -1117,16 +1116,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         # model_construct/model_copy can bypass Pydantic validation.
         # Never turn a retained legacy isolation request into in-process execution.
         self.config._check_removed_sandbox_options(vars(self.config))
-        call.execution_namespace = None
-        shared = call.parent_namespace
-        if shared is not None:
-            # Already entered by the enclosing call: entering again would raise.
-            call.namespace_before = shared.snapshot()
-        with (
-            contextlib.nullcontext(shared)
-            if shared is not None
-            else enter_call_namespace(runtime.agent, call)
-        ) as namespace:
+        with enter_call_namespace(runtime.agent, call) as namespace:
             call.execution_namespace = namespace
             return await self._run_generation(runtime, call)
 

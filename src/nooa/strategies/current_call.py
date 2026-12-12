@@ -239,10 +239,6 @@ class CurrentCall:
     # PurePython, from ``enter_call_namespace``; None for strategies without one);
     # never copied into snapshot/user state.
     execution_namespace: ExecutionNamespace | None = None
-    # An in-process namespace an enclosing running call has already entered
-    # (e.g. a nested generation working in its parent's live REPL). CodeAct then
-    # runs this call's cells there without entering, seeding or writing back.
-    parent_namespace: ExecutionNamespace | None = None
     # Write-back state, set by ``enter_call_namespace`` and cleared by
     # ``write_back_session_locals`` (rules: "session_locals seeding and
     # write-back" in nooa/runtime/README.md). ``argument_names``: PurePython's
