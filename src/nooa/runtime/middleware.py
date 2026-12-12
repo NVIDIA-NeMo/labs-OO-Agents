@@ -129,7 +129,7 @@ class LLMCallContext(BaseModel):
 
     Attributes:
         request: The ``nooa.llm.LLMRequest`` about to be sent: the turns, the
-                 tools, the tool choice and the output type. Middleware may
+                 tools and the output type. Middleware may
                  replace it (requests are immutable: build a new one, for
                  example with ``request.model_copy(update={"turns": ...})``).
                  Model settings are not part of a request; they belong to the

@@ -52,8 +52,9 @@ string, or, for CodeAct v2 agents such as Atom, one `python_cell` (or
 or `return_result("...")` with a string literal. Such calls are parsed as data,
 never executed. If the summary that reuses the parent request answers with any
 other tool call, or its result is not a nonempty string, it is asked once more
-with the same messages and tools but `tool_choice="none"`. That retry changes
-the request, so the provider may not reuse its cached copy.
+with the same messages and tools but tool use forbidden
+(`tool_use="must_not"`, sent as `tool_choice="none"` where the API has it). That
+retry changes the request, so the provider may not reuse its cached copy.
 
 ## When a summary fails
 
@@ -116,7 +117,7 @@ attempts that failed, or file paths and decisions. The built-in instruction
 stays, because it says what to summarize, how to format the result and how long
 it may be (see `summary_window_fraction` at the top of this page). The text is
 sent as one more user message, the last one of the summary request; the retry
-with `tool_choice="none"` sends it too. Text that is only whitespace counts as
+with tool use forbidden sends it too. Text that is only whitespace counts as
 unset.
 
 ```python

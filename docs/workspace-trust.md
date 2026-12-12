@@ -22,7 +22,7 @@ run commands and Python in the folder on your behalf.
   when the directories are absolute
   paths outside the folder. Relative `additional_skills_dirs` in your own
   settings name folders in the workspace, so they are left out too.
-- **Atom only: model settings.** `<folder>/.nooa/llm_config.yaml` is not used,
+- **Atom only: model settings.** `<folder>/.nooa/model_config.yaml` is not used,
   so a repository cannot point a model alias (and your API key) at its own
   server.
 - **Atom only: stored agents.** A stored session whose agent is a
@@ -39,7 +39,7 @@ them (for example when the folder is your home folder): `~/.agents/skills`,
 `additional_skills_dirs` from your user `settings.yaml` and `NEMO_OO_SETTINGS`
 files.
 
-The `secrets.yaml` and `llm_config.yaml` that `nooa acp` and `nooa atom` read
+The `secrets.yaml` and `model_config.yaml` that `nooa acp` and `nooa atom` read
 when they start take their project layer from the launch directory's `.nooa`;
 that layer is skipped when the launch directory is not trusted. `nooa-acp`
 reads no per-folder model settings.

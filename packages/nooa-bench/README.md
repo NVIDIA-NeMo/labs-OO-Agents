@@ -110,7 +110,7 @@ of four. Neither variant attaches a todo tool; automatic summarization handles
 context maintenance. Method-writing tools are available in both variants.
 
 Context usage is the last provider-reported input count divided by the model
-window minus UnifiedLLM's effective reply cap (including reasoning-level and
+window minus the model's effective reply cap (including reasoning-level and
 per-call settings). For example, 32,000 input tokens with a 128,000-token window
 and 64,000-token reply cap is 50%. Automatic summarization triggers at 80% of
 that usable input window. Explicit summarization thresholds stay fixed; an

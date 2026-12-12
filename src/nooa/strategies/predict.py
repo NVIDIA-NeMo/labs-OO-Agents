@@ -665,7 +665,7 @@ class PredictStrategy(GenerationStrategy):
             json.JSONDecodeError: If string content cannot be parsed as JSON
             GenerationError: If response type is unexpected
         """
-        # UnifiedLLM keeps the validated object in ``parsed`` while ``content``
+        # The model keeps the validated object in ``parsed`` while ``content``
         # remains the durable provider text. Plain reasoning is only a fallback
         # for providers that place their requested JSON there.
         if llm_response.parsed is not None:
@@ -685,7 +685,7 @@ class PredictStrategy(GenerationStrategy):
 
         logger.debug(f"[PREDICT] Parsing: using={source}, type={type(content_to_parse).__name__}")
 
-        # Convert UnifiedLLM's validated Pydantic value to the validation layer's dict.
+        # Convert the model's validated Pydantic value to the validation layer's dict.
         if isinstance(content_to_parse, BaseModel):
             return content_to_parse.model_dump()
 
