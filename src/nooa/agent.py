@@ -22,8 +22,8 @@ if TYPE_CHECKING:
     from nooa.config.truncation_config import TruncationConfig
     from nooa.context_blocks.models import ContextWindowStats
     from nooa.context_blocks.render_config import RenderConfig
-    from nooa.decisions import UnifiedDecisionModel
     from nooa.llm import LLM, Need, Requirements
+    from nooa.llm.decision_model import DecisionModel
     from nooa.runtime.actor import ActorRuntime
     from nooa.runtime.context import ContextApi
     from nooa.runtime.context_manager import ContextManager
@@ -139,7 +139,7 @@ class Agent(metaclass=AgentMeta):
     _llm: Annotated["LLM | None", hidden, nosnapshot]
     # What the agent's model must support (require=), checked when it is taken.
     _llm_require: Annotated["Requirements | Need | None", hidden, nosnapshot]
-    _decision_model: Annotated["UnifiedDecisionModel | None", hidden, nosnapshot]
+    _decision_model: Annotated["DecisionModel | None", hidden, nosnapshot]
     _truncation: Annotated["TruncationConfig", hidden, nosnapshot]
     # Resolved configs=[...] of other config models, by type (nooa.config.effective).
     _configs: Annotated["dict[type[BaseModel], BaseModel]", hidden, nosnapshot]
@@ -158,18 +158,16 @@ class Agent(metaclass=AgentMeta):
     # True: an instance may start without an LLM and get one later with
     # set_llm() (InteractiveAgent: a host loads the model, or asks for one).
     _llm_optional: Annotated[bool, hidden] = False
-    _agent_decision_model: Annotated[
-        "UnifiedDecisionModel | str | None | _InheritSentinel", hidden
-    ] = INHERIT
+    _agent_decision_model: Annotated["DecisionModel | str | None | _InheritSentinel", hidden] = (
+        INHERIT
+    )
     # Per-instance cache of LLMs loaded from @strategy(llm="alias") strings.
     # Populated lazily by nooa.method_llm.load_alias, hidden so snapshots
     # and the LLM never see LLM objects through it.
     _strategy_llm_alias_cache: Annotated["dict[str, LLM]", hidden, nosnapshot]
-    _strategy_decision_model_alias_cache: Annotated[
-        "dict[str, UnifiedDecisionModel]", hidden, nosnapshot
-    ]
+    _strategy_decision_model_alias_cache: Annotated["dict[str, DecisionModel]", hidden, nosnapshot]
     # Per-class cache of clients resolved from agent-level decision_model aliases.
-    _agent_decision_alias_cache: Annotated["dict[str, UnifiedDecisionModel]", hidden, nosnapshot]
+    _agent_decision_alias_cache: Annotated["dict[str, DecisionModel]", hidden, nosnapshot]
     _agent_truncation: Annotated["TruncationConfig", hidden]
     _agent_configs: Annotated["dict[type[BaseModel], BaseModel]", hidden]
     _agent_context_blocks: Annotated["dict[str, str | DynamicContext | None]", hidden]
@@ -180,7 +178,7 @@ class Agent(metaclass=AgentMeta):
     def __init_subclass__(
         cls,
         llm: "LLM | str | _InheritSentinel" = INHERIT,
-        decision_model: "UnifiedDecisionModel | str | None | _InheritSentinel" = INHERIT,
+        decision_model: "DecisionModel | str | None | _InheritSentinel" = INHERIT,
         truncation: "TruncationConfig | None" = None,
         execution: "ExecutionConfig | None" = None,
         context: "dict[str, str | DynamicContext | None] | None" = None,
@@ -247,7 +245,7 @@ class Agent(metaclass=AgentMeta):
         llm: "LLM | str | _InheritSentinel | _NoLLMSentinel" = INHERIT,
         *,
         require: "Requirements | Need | None" = None,
-        decision_model: "UnifiedDecisionModel | str | None | _InheritSentinel" = INHERIT,
+        decision_model: "DecisionModel | str | None | _InheritSentinel" = INHERIT,
         truncation: "TruncationConfig | None" = None,
         render_config: "RenderConfig | Mapping[str, Any] | None" = None,
         context: "dict[str, str | DynamicContext | None] | None" = None,
@@ -477,8 +475,8 @@ class Agent(metaclass=AgentMeta):
     @hidden
     def _resolve_decision_model(
         self,
-        instance_model: "UnifiedDecisionModel | str | None | _InheritSentinel",
-    ) -> "UnifiedDecisionModel | None":
+        instance_model: "DecisionModel | str | None | _InheritSentinel",
+    ) -> "DecisionModel | None":
         """Resolve the optional decision model from instance, class, or parent.
 
         An explicit ``None`` disables inheritance so callers can deliberately
@@ -499,8 +497,8 @@ class Agent(metaclass=AgentMeta):
         if isinstance(selected, str):
             from nooa.decisions.resolution import resolve_decision_alias
 
-            # Share one client per class and alias: each DecisionClient owns a
-            # connection pool, and the agent never closes its decision model.
+            # Load each alias once per class; the agent never closes its
+            # decision model.
             cls = type(self)
             cache = cls.__dict__.get("_agent_decision_alias_cache")
             if cache is None:
@@ -512,7 +510,7 @@ class Agent(metaclass=AgentMeta):
                 cls.__name__,
                 origin="agent decision_model=",
             )
-        return cast("UnifiedDecisionModel", selected)
+        return cast("DecisionModel", selected)
 
     @no_trace
     @hidden
@@ -634,7 +632,7 @@ class Agent(metaclass=AgentMeta):
 
     @property
     @hidden
-    def decision_model(self) -> "UnifiedDecisionModel | None":
+    def decision_model(self) -> "DecisionModel | None":
         """Return the decision model configured for this agent, if any."""
         return self._decision_model
 

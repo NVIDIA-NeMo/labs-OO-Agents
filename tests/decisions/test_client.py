@@ -7,14 +7,16 @@ import httpx
 import pytest
 
 from nooa.decisions.client import (
+    DecisionAuthenticationError,
+    DecisionClient,
+    InvalidDecisionResponseError,
+)
+from nooa.decisions.requests import (
     BooleanAnswer,
     BooleanQuestion,
     ChoiceAnswer,
     ChoiceQuestion,
-    DecisionAuthenticationError,
-    DecisionClient,
     DecisionRequest,
-    InvalidDecisionResponseError,
     ScoreAnswer,
     ScoreQuestion,
 )

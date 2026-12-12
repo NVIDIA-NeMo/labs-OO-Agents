@@ -25,14 +25,8 @@ from typing import Any
 import pytest
 
 from nooa.decisions import _openai_wire
-from nooa.decisions.client import (
-    BooleanQuestion,
-    ChoiceQuestion,
-    DecisionClient,
-    DecisionRefusedError,
-    DecisionRequest,
-    ScoreQuestion,
-)
+from nooa.decisions.client import DecisionClient, DecisionRefusedError
+from nooa.decisions.requests import BooleanQuestion, ChoiceQuestion, DecisionRequest, ScoreQuestion
 from nooa.llm import BadRequest, Refused
 from nooa.llm.adapters import openai_decisions, systemone_decisions
 from nooa.media import Image

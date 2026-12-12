@@ -344,7 +344,7 @@ def test_a_loaded_model_decides_through_the_cached_clients(monkeypatch):
         }
 
     monkeypatch.setattr(systemone_decisions, "connection_options", connections)
-    from nooa.decisions.client import BooleanAnswer, BooleanQuestion, DecisionRequest
+    from nooa.decisions.requests import BooleanAnswer, BooleanQuestion, DecisionRequest
 
     model = load(JEV)
     request = DecisionRequest(state="s", questions={"result": BooleanQuestion("?")})

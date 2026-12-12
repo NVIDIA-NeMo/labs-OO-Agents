@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from nooa.decisions import media
-from nooa.decisions.client import (
+from nooa.decisions.requests import (
     BooleanAnswer,
     BooleanQuestion,
     DecisionRequest,

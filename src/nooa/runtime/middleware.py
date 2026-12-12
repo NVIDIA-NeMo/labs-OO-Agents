@@ -34,7 +34,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from nooa.agent import Agent
-from nooa.decisions import DecisionRequest, DecisionResponse, UnifiedDecisionModel
+from nooa.decisions import DecisionRequest, DecisionResponse
 from nooa.events import ExecutionResult
 from nooa.llm import LLM, LLMRequest, LLMResponse
 from nooa.runtime.actor import ActorRuntime
@@ -184,7 +184,8 @@ class DecisionCallContext(BaseModel):
     # attributes middleware needs.
     agent: Any = None
     runtime: ActorRuntime | None = None
-    client: UnifiedDecisionModel | None = Field(default=None, frozen=True)
+    # A nooa.llm.DecisionModel, or any object with an async adecide(request).
+    client: Any = Field(default=None, frozen=True)
     response: DecisionResponse | None = None
 
 

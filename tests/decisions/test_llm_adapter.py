@@ -6,25 +6,25 @@ from enum import Enum
 from typing import Annotated, Literal
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from nooa import (
     Agent,
     BooleanDecision,
     Criteria,
     DecideStrategy,
-    DecisionClient,
     DecisionModel,
     DecisionModelRequiredError,
     Instructions,
     Threshold,
-    UnifiedDecisionModel,
+    decisions_from_llm,
     strategy,
 )
-from nooa.decisions.client import InvalidDecisionResponseError
-from nooa.errors import ProviderRefusalError
+from nooa.decisions import DecisionAttachment, DecisionRequest
+from nooa.decisions.requests import BooleanQuestion
 from nooa.events import DecisionRecord
-from nooa.unifiedllm import AssistantText, FakeLLMClient, LLMResponse
+from nooa.llm import BadRequest, Refused, Transient
+from nooa.llm.testing import FakeLLM, fake_llm
 
 
 class Team(Enum):
@@ -50,48 +50,47 @@ class Triage(BaseModel):
     severity: Annotated[Severity, Instructions("How severe is it?")]
 
 
-def _reply(content: str) -> LLMResponse:
-    return LLMResponse(parts=(AssistantText(text=content),), finish_reason="stop")
+def _llm(*script) -> FakeLLM:
+    return fake_llm(*script, model="chat-model")
 
 
-def _llm(*contents: str) -> FakeLLMClient:
-    llm = FakeLLMClient([_reply(content) for content in contents])
-    llm.model = "chat-model"
-    return llm
+def _user_payload(llm: FakeLLM) -> dict:
+    (instructions, user) = llm.requests[0].turns
+    assert "typed decision questions" in instructions.text
+    return json.loads(user.parts[0])
 
 
-def _user_payload(llm: FakeLLMClient) -> dict:
-    return json.loads(llm.calls[0].messages[-1]["content"])
-
-
-def test_from_llm_declares_capabilities() -> None:
-    model = DecisionModel.from_llm(_llm())
-    client = DecisionClient("decision-model", endpoint="https://decision.example/v1")
+def test_decisions_from_llm_declares_capabilities() -> None:
+    model = decisions_from_llm(_llm())
 
     assert isinstance(model, DecisionModel)
-    assert isinstance(model, UnifiedDecisionModel)
     assert model.model == "chat-model"
     assert model.provides_probabilities is False
     assert model.decision_source == "llm"
-    assert isinstance(client, DecisionModel)
-    assert client.provides_probabilities is True
-    assert client.decision_source == "native"
+    assert dict(model.capabilities.media_input) == {}
 
 
-def test_from_llm_resolves_an_alias(monkeypatch) -> None:
+def test_decisions_from_llm_loads_an_alias(monkeypatch) -> None:
     llm = _llm()
     requested: list[str] = []
 
-    def resolve(alias: str):
+    def load(alias: str):
         requested.append(alias)
         return llm
 
-    monkeypatch.setattr("nooa.unifiedllm.registry.get_llm_client", resolve)
+    monkeypatch.setattr("nooa.llm.loader.load_llm", load)
 
-    model = DecisionModel.from_llm("chat")
+    model = decisions_from_llm("chat")
 
     assert requested == ["chat"]
     assert model.model == "chat-model"
+
+
+def test_decisions_from_llm_needs_an_llm() -> None:
+    with pytest.raises(TypeError, match="needs a nooa.llm.LLM"):
+        decisions_from_llm(object())  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_attempts"):
+        decisions_from_llm(_llm(), max_attempts=0)
 
 
 @pytest.mark.asyncio
@@ -100,7 +99,7 @@ async def test_chat_backed_agent_answers_primitive_results() -> None:
         '{"result": "TECHNICAL"}', '{"result": true}', '{"result": 2}', '{"result": "choice_1"}'
     )
 
-    class Router(Agent, decision_model=DecisionModel.from_llm(llm)):
+    class Router(Agent, decision_model=decisions_from_llm(llm)):
         @strategy(DecideStrategy())
         async def team(self, message: str) -> TeamChoice:
             """Which team owns the message?"""
@@ -134,14 +133,15 @@ async def test_chat_backed_agent_answers_primitive_results() -> None:
         "BILLING": "Payments and refunds.",
         "TECHNICAL": "Bugs and outages.",
     }
-    assert llm.calls[0].output_model is not None
+    assert llm.requests[0].output_type is not None
+    assert llm.requests[0].tools == ()
 
 
 @pytest.mark.asyncio
 async def test_chat_backed_composite_and_record() -> None:
     llm = _llm('{"team": "BILLING", "urgent": false, "severity": 0}')
 
-    class Router(Agent, decision_model=DecisionModel.from_llm(llm)):
+    class Router(Agent, decision_model=decisions_from_llm(llm)):
         @strategy(DecideStrategy())
         async def triage(self, message: str) -> Triage:
             """Triage the message."""
@@ -152,11 +152,12 @@ async def test_chat_backed_composite_and_record() -> None:
     assert await agent.triage("Refund please") == Triage(
         team=Team.BILLING, urgent=False, severity=0.0
     )
-    assert len(llm.calls) == 1
+    assert len(llm.requests) == 1
     record = agent.event_manager.filter(type="DecisionRecord")[0]
     assert isinstance(record, DecisionRecord)
     assert record.decision_source == "llm"
     assert record.requested_model == "chat-model"
+    assert record.resolved_model == "chat-model"
     assert record.success is True
 
 
@@ -164,7 +165,7 @@ async def test_chat_backed_composite_and_record() -> None:
 async def test_chat_backed_model_rejects_results_that_need_probabilities() -> None:
     llm = _llm()
 
-    class Router(Agent, decision_model=DecisionModel.from_llm(llm)):
+    class Router(Agent, decision_model=decisions_from_llm(llm)):
         @strategy(DecideStrategy())
         async def detailed(self, message: str) -> BooleanDecision:
             """Is the message urgent?"""
@@ -179,35 +180,36 @@ async def test_chat_backed_model_rejects_results_that_need_probabilities() -> No
     for method in (agent.detailed, agent.thresholded):
         with pytest.raises(DecisionModelRequiredError, match="needs probabilities"):
             await method("The API is down")
-    assert llm.call_count == 0
+    assert llm.requests == []
 
 
 @pytest.mark.asyncio
 async def test_chat_backed_model_retries_an_invalid_reply() -> None:
     llm = _llm('{"result": "SALES"}', '{"result": "BILLING"}')
 
-    class Router(Agent, decision_model=DecisionModel.from_llm(llm)):
+    class Router(Agent, decision_model=decisions_from_llm(llm)):
         @strategy(DecideStrategy())
         async def team(self, message: str) -> TeamChoice:
             """Which team owns the message?"""
             ...
 
     assert await Router().team("Refund please") is Team.BILLING
-    assert llm.call_count == 2
+    assert len(llm.requests) == 2
 
 
 @pytest.mark.asyncio
 async def test_chat_backed_model_fails_after_repeated_invalid_replies() -> None:
     llm = _llm('{"result": 7}', "not json")
 
-    class Router(Agent, decision_model=DecisionModel.from_llm(llm)):
+    class Router(Agent, decision_model=decisions_from_llm(llm)):
         @strategy(DecideStrategy())
         async def severity(self, message: str) -> Severity:
             """How severe is the reported problem?"""
             ...
 
-    with pytest.raises(InvalidDecisionResponseError, match="after 2 attempts"):
+    with pytest.raises(BadRequest, match="after 2 attempts"):
         await Router().severity("The API is down")
+    assert len(llm.requests) == 2
 
 
 @pytest.mark.asyncio
@@ -219,34 +221,7 @@ async def test_chat_backed_model_as_call_site_override() -> None:
         """Is the message urgent?"""
         ...
 
-    assert await urgent("The API is down", decision_model=DecisionModel.from_llm(llm)) is True
-
-
-def _validation_error() -> ValidationError:
-    class Answer(BaseModel):
-        result: bool
-
-    try:
-        Answer.model_validate({})
-    except ValidationError as exc:
-        return exc
-    raise AssertionError("expected a validation error")
-
-
-class _ScriptedErrorsLLM(FakeLLMClient):
-    """Raise the given errors from acall() before returning scripted replies."""
-
-    def __init__(self, errors: list[Exception], *contents: str) -> None:
-        super().__init__([_reply(content) for content in contents])
-        self.model = "chat-model"
-        self.errors = errors
-        self.attempts = 0
-
-    async def acall(self, *args, **kwargs):
-        self.attempts += 1
-        if self.errors:
-            raise self.errors.pop(0)
-        return await super().acall(*args, **kwargs)
+    assert await urgent("The API is down", decision_model=decisions_from_llm(llm)) is True
 
 
 class _UrgentRouter(Agent):
@@ -257,53 +232,70 @@ class _UrgentRouter(Agent):
 
 
 @pytest.mark.asyncio
-async def test_validation_error_from_acall_is_retried() -> None:
-    llm = _ScriptedErrorsLLM([_validation_error()], '{"result": true}')
+@pytest.mark.parametrize("error", [RuntimeError("gateway down"), BadRequest("bad request")])
+async def test_other_errors_propagate_without_asking_again(error: Exception) -> None:
+    llm = _llm(error, '{"result": true}')
 
-    agent = _UrgentRouter(decision_model=DecisionModel.from_llm(llm))
+    agent = _UrgentRouter(decision_model=decisions_from_llm(llm))
+
+    with pytest.raises(BadRequest, match=str(error)):
+        await agent.urgent("The API is down")
+    assert len(llm.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_transient_failures_are_retried_by_the_llm_only() -> None:
+    llm = _llm(Transient("overloaded"), '{"result": true}')
+
+    agent = _UrgentRouter(decision_model=decisions_from_llm(llm))
 
     assert await agent.urgent("The API is down") is True
-    assert llm.attempts == 2
+    assert len(llm.requests) == 2
 
 
 @pytest.mark.asyncio
-async def test_validation_errors_from_acall_exhaust_attempts() -> None:
-    llm = _ScriptedErrorsLLM([_validation_error(), _validation_error()])
+async def test_refused_reply_raises_without_retry() -> None:
+    llm = _llm(Refused("content_filter"), '{"result": true}')
 
-    agent = _UrgentRouter(decision_model=DecisionModel.from_llm(llm))
+    agent = _UrgentRouter(decision_model=decisions_from_llm(llm))
 
-    with pytest.raises(InvalidDecisionResponseError, match="after 2 attempts"):
+    with pytest.raises(Refused):
         await agent.urgent("The API is down")
-    assert llm.attempts == 2
+    assert len(llm.requests) == 1
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("error", [RuntimeError("gateway down"), ValueError("bad request")])
-async def test_unrelated_acall_errors_propagate_without_retry(error: Exception) -> None:
-    llm = _ScriptedErrorsLLM([error], '{"result": true}')
-
-    agent = _UrgentRouter(decision_model=DecisionModel.from_llm(llm))
-
-    with pytest.raises(type(error), match=str(error)):
-        await agent.urgent("The API is down")
-    assert llm.attempts == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("content", ['{"result": true}', "I can't help with that."])
-async def test_refused_reply_raises_without_retry(content: str) -> None:
-    # Schema-valid text sent with a refusal is still not an answer.
-    refused = LLMResponse(
-        parts=(AssistantText(text=content),),
-        finish_reason="error",
-        provider_finish_reason="content_filter",
+def test_blocking_decide_uses_the_blocking_call() -> None:
+    llm = _llm('{"urgent": "x"}', '{"urgent": true}')
+    model = decisions_from_llm(llm)
+    request = DecisionRequest(
+        state={"inputs": {"message": "The API is down"}},
+        questions={"urgent": BooleanQuestion(instructions="Is it urgent?")},
     )
-    llm = FakeLLMClient([refused, _reply('{"result": true}')])
-    llm.model = "chat-model"
 
-    agent = _UrgentRouter(decision_model=DecisionModel.from_llm(llm))
+    response = model.decide(request)
 
-    with pytest.raises(ProviderRefusalError, match="refused the decision request") as info:
-        await agent.urgent("The API is down")
-    assert info.value.provider_finish_reason == "content_filter"
-    assert llm.call_count == 1
+    assert response.answers["urgent"].probability_true == 1.0
+    assert response.model == "chat-model"
+    assert len(llm.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_images_are_refused_before_any_call() -> None:
+    llm = _llm('{"photo_ok": true}')
+    model = decisions_from_llm(llm)
+    request = DecisionRequest(
+        state={"inputs": {"photo": "<decision-image-0>"}},
+        questions={"photo_ok": BooleanQuestion(instructions="Is the photo fine?")},
+        attachments=(
+            DecisionAttachment(
+                alias="<decision-image-0>",
+                input_names=("photo",),
+                image_url="data:image/png;base64,iVBORw0KGgo=",
+                media_type="image/png",
+            ),
+        ),
+    )
+
+    with pytest.raises(BadRequest, match="can't take images"):
+        await model.adecide(request)
+    assert llm.requests == []
