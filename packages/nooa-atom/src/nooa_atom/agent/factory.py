@@ -50,8 +50,8 @@ def create_session_agent(options: SessionOptions, storage: StorageManager) -> In
     ``llm_factory``) the class's own default applies; an interactive agent
     then has no model until the host sets one. A saved session whose model
     no longer loads passes no ``llm`` either: the agent gets its class's own
-    model if it declares one that loads, otherwise none until the user
-    chooses one.
+    model if it declares one (a ``ConfigError`` when that does not load),
+    otherwise none until the user chooses one.
 
     ``AtomAgent`` (or a subclass) also gets its role from ``options.turn_method``
     (``nooa_atom.agent.roles.role_for``): the ``policy`` its ``handle`` turns
@@ -233,7 +233,11 @@ def default_llm_factory() -> LLMFactory:
     ``NOOA_MODEL`` (read when the factory is made), else the session
     workspace's ``atom.default_model`` setting, else the first alias its
     model configuration names (``nooa_atom.workspace.models.default_model``).
-    Without any of them a load is a ``ConfigError``.
+    Without any of them a load is a ``ConfigError``. The default applies to
+    new sessions and to saved sessions that never recorded a model (they
+    reopen on the current default, which may have changed). A saved
+    session whose recorded model no longer loads waits for the user to
+    choose one (``SessionRegistry``).
     """
     return WorkspaceLLMFactory(
         default=os.environ.get("NOOA_MODEL") or None,

@@ -9,6 +9,7 @@ import sqlite3
 import pytest
 from atom_test_agents import (
     BLOCKING_CELL,
+    LeveledModelFactory,
     ModelFactory,
     ScriptedModels,
     TrackedLLM,
@@ -25,10 +26,16 @@ from nooa_atom.session.registry import (
     DepthLimitError,
     SessionRegistry,
 )
-from nooa_atom.session.session import SessionClosedError, TurnFailedError
+from nooa_atom.session.session import (
+    ModelSelectionRequiredError,
+    SessionClosedError,
+    TurnFailedError,
+)
 from nooa_atom.session.store import SessionStore
+from nooa_atom.workspace.models import ModelConfigurationError
 
 from nooa.interactive import Done
+from nooa.llm import ConfigError
 
 TIMEOUT = 20
 
@@ -571,22 +578,354 @@ async def test_mode_and_model_changes_survive_a_reload(root_options, sessions_di
         await fresh.close_all()
 
 
-async def test_a_saved_model_that_no_longer_loads_opens_the_session_without_it(
+class GoneFactory(ModelFactory):
+    """A factory whose ``gone`` alias no longer loads."""
+
+    def __call__(self, alias, workspace, **settings):
+        if self.resolve(alias, workspace) == "gone":
+            raise ValueError(f"unknown model alias {alias!r}")
+        return super().__call__(alias, workspace, **settings)
+
+
+async def _saved_on(
+    sessions_dir,
+    root_options,
+    alias,
+    *,
+    history=False,
+    queued=None,
+    agent_spec="atom_test_agents:HostModelAgent",
+):
+    """A saved root session on ``alias``; with a first exchange, or an input left queued.
+
+    Its agent (``agent_spec``) has no class model by default: a session whose
+    saved model no longer loads would run on one.
+    """
+    factory = ModelFactory({alias: [[done("first answer")]]})
+    registry = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
+    )
+    try:
+        root = await registry.create(
+            root_options.model_copy(update={"model": alias, "agent_spec": agent_spec})
+        )
+        if history:
+            await asyncio.wait_for(root.prompt("first question"), TIMEOUT)
+        if queued is not None:
+            root.pause_dispatch()
+            await root.submit(queued)
+    finally:
+        await registry.close_all()
+    return root.id
+
+
+async def test_a_saved_model_that_no_longer_loads_waits_for_a_model_choice(
     root_options, sessions_dir
 ):
+    root_id = await _saved_on(sessions_dir, root_options, "gone", history=True)
+    factory = GoneFactory({"alias-b": [[done("on b")]]})
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
+    )
+    try:
+        loaded = await fresh.load(root_id)  # opens instead of failing
+        assert loaded.info.model == "gone" and loaded.model_selection_required
+        notice = loaded.model_notice()
+        assert notice is not None and "'gone'" in notice and "Choose a model" in notice
+        # The history stays readable.
+        assert [(e.role, e.content) for e in loaded.transcript()][:1] == [
+            ("user", "first question")
+        ]
+        rows = fresh.store.load_rows(root_id)
+        for _ in range(2):  # every prompt is refused, not only the first
+            with pytest.raises(ModelSelectionRequiredError, match="'gone'"):
+                await loaded.prompt("go")
+        with pytest.raises(ModelSelectionRequiredError, match="'gone'"):
+            await loaded.submit("queued", channel="system_messages")
+        with pytest.raises(ModelSelectionRequiredError, match="'gone'"):
+            await loaded.steer("steer")
+        with pytest.raises(ModelSelectionRequiredError, match="'gone'"):
+            loaded.resume_dispatch()
+        with pytest.raises(ModelSelectionRequiredError, match="'gone'"):
+            await loaded.set_reasoning(None)
+        # Nothing was recorded or queued, and no other model was loaded in its place.
+        assert fresh.store.load_rows(root_id) == rows
+        assert not loaded.has_queued_input()
+        assert factory.made == []
+        assert fresh.store.get(root_id).model == "gone"
+
+        # A choice that fails keeps the session waiting, on its saved alias.
+        with pytest.raises(ValueError, match="bad-alias"):
+            await loaded.set_model("bad-alias")
+        assert loaded.model_selection_required and loaded.info.model == "gone"
+        with pytest.raises(ModelSelectionRequiredError):
+            await loaded.prompt("go")
+
+        await loaded.set_model("alias-b")
+        assert not loaded.model_selection_required and loaded.model_notice() is None
+        assert await asyncio.wait_for(loaded.prompt("go"), TIMEOUT) == Done(explanation="on b")
+    finally:
+        await fresh.close_all()
+    assert fresh.store.get(root_id).model == "alias-b"
+
+    again = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=GoneFactory()
+    )
+    try:
+        reloaded = await again.load(root_id)
+        assert reloaded.info.model == "alias-b" and not reloaded.model_selection_required
+    finally:
+        await again.close_all()
+
+
+async def test_a_saved_model_that_no_longer_loads_gives_way_to_the_class_model(
+    root_options, sessions_dir
+):
+    # A programmed agent's own model applies, as for any instance of its class;
+    # no configured or host default is loaded.
+    import atom_test_agents
+
+    root_id = await _saved_on(
+        sessions_dir, root_options, "gone", agent_spec="atom_test_agents:EchoAgent"
+    )
+    factory = GoneFactory()
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
+    )
+    try:
+        loaded = await fresh.load(root_id)
+        assert not loaded.model_selection_required
+        assert loaded._agent._llm is atom_test_agents.EchoAgent._agent_llm
+        notice = loaded.model_notice()
+        assert notice is not None and "'gone'" in notice and "agent's own model" in notice
+        assert factory.made == []
+    finally:
+        await fresh.close_all()
+    assert fresh.store.get(root_id).model == "gone"
+
+
+async def test_a_saved_model_that_no_longer_loads_without_a_class_model_waits(
+    root_options, sessions_dir
+):
+    # AtomAgent declares no model of its own.
+    root_id = await _saved_on(
+        sessions_dir, root_options, "gone", agent_spec="nooa_atom.agent:AtomAgent"
+    )
+    factory = GoneFactory()
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
+    )
+    try:
+        loaded = await fresh.load(root_id)  # opens instead of failing
+        assert loaded.model_selection_required and loaded.info.model == "gone"
+        assert loaded._agent._llm is None
+        assert loaded.options.llm is None
+        assert factory.made == []
+    finally:
+        await fresh.close_all()
+
+
+async def test_a_saved_model_that_no_longer_loads_fails_to_open_when_the_class_model_fails_too(
+    root_options, sessions_dir
+):
+    # ClassAliasAgent names a model alias that no configuration has: an error,
+    # as for any instance of it. The session does not open without a model.
+    root_id = await _saved_on(
+        sessions_dir, root_options, "gone", agent_spec="atom_test_agents:ClassAliasAgent"
+    )
+    factory = GoneFactory()
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
+    )
+    try:
+        for _ in range(2):  # nothing is left half-open: the next load fails the same way
+            with pytest.raises(ConfigError) as caught:
+                await fresh.load(root_id)
+            message = str(caught.value)
+            assert "'gone'" in message
+            assert "'class-alias-not-configured'" in message and "ClassAliasAgent" in message
+            assert not isinstance(caught.value, ModelConfigurationError)
+            assert root_id not in fresh.sessions
+        assert factory.made == []
+    finally:
+        await fresh.close_all()
+    assert fresh.store.get(root_id).model == "gone"
+    # The saved model is back: the session opens on it.
+    back = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=ModelFactory()
+    )
+    try:
+        loaded = await back.load(root_id)
+        assert loaded.info.model == "gone" and not loaded.model_selection_required
+    finally:
+        await back.close_all()
+
+
+@pytest.mark.parametrize("alias", ["", "  "])
+async def test_an_empty_alias_does_not_release_a_session_waiting_for_a_model(
+    root_options, sessions_dir, alias
+):
+    root_id = await _saved_on(sessions_dir, root_options, "gone", queued="left queued")
+    calls = []
+
+    class Counting(GoneFactory):
+        def __call__(self, alias, workspace, **settings):
+            calls.append(alias)
+            return super().__call__(alias, workspace, **settings)
+
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=Counting()
+    )
+    try:
+        loaded = await fresh.load(root_id)
+        calls.clear()
+        with pytest.raises(ValueError, match="needs a model alias"):
+            await loaded.set_model(alias)
+        assert calls == [], "nothing was loaded"
+        assert loaded.model_selection_required and loaded.info.model == "gone"
+        assert fresh.store.get(root_id).model == "gone"
+        await asyncio.sleep(0.05)
+        assert loaded.has_queued_input()
+    finally:
+        await fresh.close_all()
+
+
+async def test_a_session_waiting_for_a_model_stays_waiting_after_a_reload(
+    root_options, sessions_dir
+):
+    root_id = await _saved_on(sessions_dir, root_options, "gone")
+    for _ in range(2):
+        registry = SessionRegistry(
+            SessionStore(sessions_dir),
+            agent_factory=create_session_agent,
+            llm_factory=GoneFactory(),
+        )
+        try:
+            loaded = await registry.load(root_id)
+            assert loaded.model_selection_required
+            with pytest.raises(ModelSelectionRequiredError, match="'gone'"):
+                await loaded.prompt("go")
+        finally:
+            await registry.close_all()
+        assert registry.store.get(root_id).model == "gone"
+
+
+async def test_queued_input_waits_for_the_model_choice(root_options, sessions_dir):
+    root_id = await _saved_on(sessions_dir, root_options, "gone", queued="left queued")
+    factory = GoneFactory({"alias-b": [[done("on b")]]})
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
+    )
+    try:
+        loaded = await fresh.load(root_id)
+        await asyncio.sleep(0.05)
+        # The replayed input stays queued: no turn runs without a model.
+        assert loaded.has_queued_input() and loaded._agent.turns.paused
+        assert loaded.info.status == "idle"
+        await loaded.set_model("alias-b")
+        await until(lambda: not loaded.has_queued_input() and loaded.info.status == "idle")
+        assert [llm.alias for llm in factory.made] == ["alias-b"]
+        assert factory.made[0].calls
+    finally:
+        await fresh.close_all()
+
+
+async def test_a_model_choice_does_not_lift_a_host_pause(root_options, sessions_dir):
+    root_id = await _saved_on(sessions_dir, root_options, "gone")
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir),
+        agent_factory=create_session_agent,
+        llm_factory=GoneFactory({"alias-b": [[done("on b")]]}),
+    )
+    try:
+        loaded = await fresh.load(root_id)
+        loaded.pause_dispatch()
+        await loaded.set_model("alias-b")
+        assert loaded._agent.turns.paused  # the host's pause holds
+        loaded.resume_dispatch()
+        assert not loaded._agent.turns.paused
+        assert await asyncio.wait_for(loaded.prompt("go"), TIMEOUT) == Done(explanation="on b")
+    finally:
+        await fresh.close_all()
+
+
+async def test_a_level_chosen_on_the_default_model_is_saved_with_that_model(
+    root_options, sessions_dir
+):
+    class DefaultIs(LeveledModelFactory):
+        def __init__(self, default):
+            super().__init__()
+            self.default = default
+
+        def resolve(self, alias, workspace):
+            return alias or self.default
+
+    registry = SessionRegistry(
+        SessionStore(sessions_dir),
+        agent_factory=create_session_agent,
+        llm_factory=DefaultIs("model-a"),
+    )
+    try:
+        root = await registry.create(root_options)  # no alias: runs on the default, model-a
+        assert registry.store.get(root.id).model == ""
+        await root.set_reasoning("high")
+    finally:
+        await registry.close_all()
+    stored = registry.store.get(root.id)
+    assert (stored.model, stored.reasoning) == ("model-a", "high")
+
+    # The default changes later: the level stays with the model it was chosen for.
+    factory = DefaultIs("model-b")
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
+    )
+    try:
+        reloaded = await fresh.load(root.id)
+        assert (reloaded.info.model, reloaded.info.reasoning) == ("model-a", "high")
+        assert factory.loads == [("model-a", {"reasoning_level": "high"})]
+    finally:
+        await fresh.close_all()
+
+
+async def test_a_failed_level_save_on_the_default_model_saves_no_model_either(
+    root_options, sessions_dir, monkeypatch
+):
+    class DefaultIs(LeveledModelFactory):
+        def resolve(self, alias, workspace):
+            return alias or "model-a"
+
+    registry = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=DefaultIs()
+    )
+    try:
+        root = await registry.create(root_options)  # no alias: runs on the default, model-a
+        events = root.handle.events
+        add = events.add
+
+        def failing_add(event, *args, **kwargs):
+            # The write that carries the level fails (a full disk, say).
+            if "high" in (getattr(event, "level", None), getattr(event, "reasoning", None)):
+                raise OSError("disk full")
+            return add(event, *args, **kwargs)
+
+        monkeypatch.setattr(events, "add", failing_add)
+        with pytest.raises(OSError, match="disk full"):
+            await root.set_reasoning("high")
+        assert root.info.reasoning is None and root._pending_model is None
+    finally:
+        await registry.close_all()
+    stored = registry.store.get(root.id)
+    assert (stored.model, stored.reasoning) == ("", None)
+
+
+async def test_a_saved_model_that_loads_is_kept_over_the_default(root_options, sessions_dir):
     registry = SessionRegistry(
         SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=ModelFactory()
     )
     try:
-        root = await registry.create(root_options.model_copy(update={"model": "gone"}))
+        root = await registry.create(root_options.model_copy(update={"model": "alias-b"}))
     finally:
         await registry.close_all()
-
-    class GoneFactory(ModelFactory):
-        def __call__(self, alias, workspace, **settings):
-            if alias == "gone":
-                raise ValueError("unknown model alias 'gone'")
-            return super().__call__(alias, workspace, **settings)
 
     fresh = SessionRegistry(
         SessionStore(sessions_dir),
@@ -594,54 +933,55 @@ async def test_a_saved_model_that_no_longer_loads_opens_the_session_without_it(
         llm_factory=GoneFactory({"alias-b": [[done("on b")]]}),
     )
     try:
-        loaded = await fresh.load(root.id)  # opens instead of failing
-        assert loaded.info.model == "gone"
-        notice = loaded.model_notice()
-        assert notice is not None and "'gone'" in notice and "Choose a model" in notice
-        await loaded.set_model("alias-b")
+        loaded = await fresh.load(root.id)
+        assert loaded.info.model == "alias-b"
         assert loaded.model_notice() is None
         assert await asyncio.wait_for(loaded.prompt("go"), TIMEOUT) == Done(explanation="on b")
     finally:
         await fresh.close_all()
 
 
-async def test_a_broken_model_config_opens_a_saved_session_without_a_model(
-    root_options, sessions_dir, tmp_path, monkeypatch
+@pytest.mark.parametrize("content", ["models: [unclosed\n", "models: [a, b]\n", "[a, b]\n"])
+async def test_a_model_config_that_cannot_be_read_fails_the_load_until_repaired(
+    root_options, sessions_dir, tmp_path, monkeypatch, content
 ):
-    from nooa_atom.workspace.models import default_model
-
-    class NoDefault(ModelFactory):
-        def resolve(self, alias, workspace):
-            return alias  # no saved alias: the factory's own default
-
-    registry = SessionRegistry(
-        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=NoDefault()
-    )
-    try:
-        root = await registry.create(root_options)
-    finally:
-        await registry.close_all()
-    assert not registry.store.get(root.id).model  # no saved alias
-
-    broken = tmp_path / "broken-llm.yaml"
-    broken.write_text("models: [unclosed\n")
-    monkeypatch.setenv("NOOA_MODEL_CONFIG", str(broken))
+    from nooa_atom.workspace.models import ModelConfigurationError, default_model
 
     class ConfigDefault(ModelFactory):
         def resolve(self, alias, workspace):
-            return alias or default_model(workspace)  # reads the broken config
+            return alias or default_model(workspace)  # reads the model config
 
-    fresh = SessionRegistry(
-        SessionStore(sessions_dir),
-        agent_factory=create_session_agent,
-        llm_factory=ConfigDefault({"alias-b": [[done("on b")]]}),
+    config = tmp_path / "models.yaml"
+    config.write_text("models:\n  alias-b: {adapter: fake}\n")
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", str(config))
+    factory = ConfigDefault({"alias-b": [[], [done("on b")]]})
+    registry = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
     )
     try:
-        loaded = await fresh.load(root.id)  # opens instead of failing
-        notice = loaded.model_notice()
-        assert notice is not None and "ConfigError" in notice and "Choose a model" in notice
-        await loaded.set_model("alias-b")
-        assert loaded.model_notice() is None
+        root = await registry.create(root_options)  # on the default: no saved alias
+    finally:
+        await registry.close_all()
+    assert not registry.store.get(root.id).model
+
+    config.write_text(content)
+    for _ in range(2):  # the failed read is not cached as an empty configuration
+        fresh = SessionRegistry(
+            SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
+        )
+        with pytest.raises(ModelConfigurationError, match="repair the file and try again"):
+            await fresh.load(root.id)
+        assert fresh.sessions == {}
+    with pytest.raises(ModelConfigurationError):
+        await fresh.create(root_options)  # a new session too: nothing is loaded instead
+
+    config.write_text("models:\n  alias-b: {adapter: fake}\n")
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
+    )
+    try:
+        loaded = await fresh.load(root.id)
+        assert loaded.info.model == "alias-b" and not loaded.model_selection_required
         assert await asyncio.wait_for(loaded.prompt("go"), TIMEOUT) == Done(explanation="on b")
     finally:
         await fresh.close_all()

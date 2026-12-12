@@ -144,7 +144,7 @@ async def test_a_saved_model_the_agent_cannot_use_opens_the_session_without_it(
         await fresh.close_all()
 
 
-async def test_a_saved_model_the_agent_cannot_use_waits_when_the_class_model_fails_too(
+async def test_a_saved_model_the_agent_cannot_use_fails_to_open_when_the_class_model_fails_too(
     root_options, sessions_dir
 ):
     options = root_options.model_copy(
@@ -157,9 +157,11 @@ async def test_a_saved_model_the_agent_cannot_use_waits_when_the_class_model_fai
         await registry.close_all()
     fresh = registry_with(sessions_dir, CapsFactory(text={"vision"}))
     try:
-        loaded = await fresh.load(root.id)  # its class's alias does not load either: it waits
-        assert loaded.model_selection_required
-        assert loaded._agent._llm is None
+        # Its class's alias does not load either: an error naming the class and its alias.
+        with pytest.raises(ConfigError, match=r"'vision'.*'class-alias-not-configured'") as caught:
+            await fresh.load(root.id)
+        assert "ClassAliasVisionAgent" in str(caught.value)
+        assert root.id not in fresh.sessions
     finally:
         await fresh.close_all()
 

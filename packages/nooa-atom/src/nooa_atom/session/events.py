@@ -50,11 +50,17 @@ class SessionModeChanged(Metadata):
 
 
 class SessionModelChanged(Metadata):
-    """The session's model alias changed (``set_model``); a load restores it."""
+    """The session's model alias changed (``set_model``); a load restores it.
+
+    ``reasoning``: the level chosen with it, saved in the same record (a
+    level chosen while the session ran on its default model); ``None``
+    starts the model from its own default.
+    """
 
     _role: ClassVar[Role] = Role.METADATA
 
     model: str = ""
+    reasoning: str | None = None
 
 
 class SessionReasoningChanged(Metadata):

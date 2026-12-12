@@ -522,13 +522,17 @@ class SessionHandle:
         with self._metadata_lock:
             self._info = self._info.model_copy(update={"mode": mode})
 
-    def set_model(self, model: str) -> None:
-        """Persist a model alias and update this handle's current metadata."""
+    def set_model(self, model: str, *, reasoning: str | None = None) -> None:
+        """Persist a model alias and update this handle's current metadata.
+
+        ``reasoning`` is saved in the same record: the alias and its level are
+        saved together or not at all. Without it the model starts from its own
+        default level.
+        """
         self._ensure_open()
-        self._events.add(SessionModelChanged(model=model))
+        self._events.add(SessionModelChanged(model=model, reasoning=reasoning))
         with self._metadata_lock:
-            # A new model starts from its own reasoning default.
-            self._info = self._info.model_copy(update={"model": model, "reasoning": None})
+            self._info = self._info.model_copy(update={"model": model, "reasoning": reasoning})
 
     def set_reasoning(self, level: str | None) -> None:
         """Persist a reasoning level (``None`` clears it) and update this handle's metadata."""
@@ -1090,9 +1094,10 @@ class SessionStore:
                 mode = str(raw["mode"])
             elif event_type == "SessionModelChanged" and raw.get("model"):
                 model = str(raw["model"])
-                reasoning = None
-            elif event_type == "SessionReasoningChanged" and raw.get("level"):
-                reasoning = str(raw["level"])
+                reasoning = _optional_str(raw.get("reasoning") or None)
+            elif event_type == "SessionReasoningChanged":
+                # ``None`` is a record too: the level was cleared.
+                reasoning = _optional_str(raw.get("level") or None)
 
         forked_from: str | None = None
         if recovered_row is not None:

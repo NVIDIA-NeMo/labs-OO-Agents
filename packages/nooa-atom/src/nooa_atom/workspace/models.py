@@ -20,13 +20,27 @@ They are read again when a file in the chain is added, removed or changed.
 
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from nooa.llm import ConfigError
+
+logger = logging.getLogger(__name__)
+
 _cache: dict[Path, tuple[tuple[Any, ...], dict[str, Any]]] = {}
 """By resolved workspace: the files' stamp and the merged entries read from them."""
+
+
+class ModelConfigurationError(ConfigError):
+    """A model configuration file can't be read; repair it and try again.
+
+    Not the same as an alias the configuration does not name: that is a
+    plain ``ConfigError``. A failed read is never cached, so the next call
+    reads the files again.
+    """
 
 
 def workspace_config_file(workspace: Path) -> Path:
@@ -65,6 +79,25 @@ def model_config_files(workspace: Path) -> list[Path]:
     return [*rest[:at], own, *rest[at:]]
 
 
+def _client_safe(message: str, exc: ConfigError, files: list[Path]) -> str:
+    """``message`` without the YAML source it quotes: a broken line can hold a key.
+
+    A YAML error is told by fixed text with its file, line and column only:
+    none of the parser's text, which quotes the source.
+    """
+    import yaml
+
+    cause = exc.__cause__
+    if not isinstance(cause, yaml.YAMLError):
+        return message
+    path = next((p for p in files if str(p) in message), None)
+    where = str(path) if path is not None else "a model config file"
+    mark = getattr(cause, "problem_mark", None)
+    if mark is None:
+        return f"invalid YAML in {where}"
+    return f"invalid YAML at {where} line {mark.line + 1} column {mark.column + 1}"
+
+
 def _stamp(files: list[Path]) -> tuple[Any, ...]:
     stamp: list[tuple[str, int, int]] = []
     for path in files:
@@ -79,8 +112,9 @@ def workspace_models(workspace: Path) -> dict[str, Any]:
 
     ``nooa.llm.loader.read_llm_config`` of ``model_config_files``: a later
     file replaces an alias's whole entry, and ``null`` removes it; a file
-    that can't be read is a ``ConfigError`` naming it. Read again only
-    when a file was added, removed or changed since the last call.
+    that can't be read or parsed is a ``ModelConfigurationError`` naming
+    it, and nothing is cached. Read again only when a file was added,
+    removed or changed since the last call.
     """
     from nooa.llm import loader
 
@@ -90,7 +124,19 @@ def workspace_models(workspace: Path) -> dict[str, Any]:
     cached = _cache.get(key)
     if cached is not None and cached[0] == stamp:
         return cached[1]
-    merged = loader.read_llm_config(files)
+    safe = None
+    try:
+        merged = loader.read_llm_config(files)
+    except ConfigError as exc:
+        # Not the parser's full text, in the log either: it can quote a key.
+        safe = _client_safe(exc.message.rstrip(), exc, files)
+    if safe is not None:
+        logger.warning("The model configuration can't be read: %s", safe)
+        # Raised outside the handler: neither the cause nor the context keeps the
+        # parser's error, which a log with its traceback would print.
+        raise ModelConfigurationError(
+            "The model configuration can't be read; repair the file and try again. " + safe
+        )
     _cache[key] = (stamp, merged)
     return merged
 

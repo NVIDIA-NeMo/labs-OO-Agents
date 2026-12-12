@@ -147,6 +147,27 @@ reasoning level, commands, usage, children, close, and each of the agent's
 own events (`AgentEventUpdate`). The ACP adapter uses only these; a test
 checks that the `nooa_atom.acp` package reads no `agent` attribute.
 
+A saved session resumes on the model it saved. When that model no longer
+loads (its alias was removed from the model configuration, or the agent no
+longer accepts it), the session still opens with its history, but it waits
+for the user to choose a model: every prompt, injected or steered message
+and command for the agent is refused with `ModelSelectionRequiredError`,
+whose message names the saved alias, and nothing is recorded or queued.
+Queued and replayed input stays queued. No configured or host default is
+loaded in its place: a default the user did not choose could cost money they
+did not expect. An agent class that declares its own model
+(`class MyAgent(InteractiveAgent, llm=...)`) runs on that model instead, as
+any instance of it would; when that model does not load either, opening the
+session fails with a `ConfigError` that names the agent class and its model
+alias. `set_model()` (the client's model picker) ends the wait; a host
+pause and a recording failure still hold the turns. A model configuration
+file that can't be read is a different error, `ModelConfigurationError`:
+the load fails, and works again once the file is repaired. Over ACP both are
+application error `-32000` with `data.reason` `model_selection_required` or
+`model_configuration_error`; a class model that does not load is invalid
+params (`-32602`), as for any model that is not configured. New sessions use the host's default model as
+before (`NOOA_MODEL`, else `atom.default_model`, else the first alias).
+
 Over ACP, a `session/prompt` sent during a turn is queued, not steered.
 `_nooa/session/inject` queues or steers a message without a prompt request,
 and `_nooa/session/revoke_inject` takes one back; see `docs/acp-router.md`

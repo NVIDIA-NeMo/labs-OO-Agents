@@ -39,6 +39,10 @@ class EchoAgent(InteractiveAgent, llm=FakeLLMClient()):
     """An interactive agent whose turns are scripted through a fake model."""
 
 
+class HostModelAgent(InteractiveAgent):
+    """``EchoAgent`` without a model of its own: it runs on the model its host gives it."""
+
+
 class VisionAgent(InteractiveAgent, require=Need.IMAGES):
     """An agent whose model must take images (``require=``); it has no model of its own."""
 

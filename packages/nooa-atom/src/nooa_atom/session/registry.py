@@ -60,6 +60,7 @@ from nooa_atom.session.store import (
     SessionStore,
 )
 from nooa_atom.session.tracing import trace_in_relay, trace_in_tree, trace_under_caller
+from nooa_atom.workspace.models import ModelConfigurationError
 
 logger = logging.getLogger(__name__)
 
@@ -146,8 +147,17 @@ class SessionRegistry:
         for the factory's default, which its ``resolve`` names and the
         session records as ``info.model``. A loaded session also gets its
         saved reasoning level (``reasoning_level=``). When a saved model no
-        longer loads, the session opens without one and its
-        ``model_notice()`` asks the user to pick one (``set_model``).
+        longer loads, the session opens without one: its history stays
+        readable, but every new prompt is refused with
+        ``ModelSelectionRequiredError`` (``model_notice()`` says why) until
+        the user picks a model (``set_model``). No configured or host
+        default stands in; an agent class that declares its own model runs
+        on it, and when that model does not load either, the load fails with
+        a ``ConfigError`` naming the class and its alias. A
+        saved session that never recorded a model reopens on the factory's
+        current default, which may have changed since. A model configuration
+        that can't be read is a ``ModelConfigurationError``: the load fails,
+        to be retried after the file is repaired.
         Models are not closed per session: the host closes the shared
         connections once at shutdown (``nooa.llm.close_llm_connections``).
         """
@@ -343,6 +353,8 @@ class SessionRegistry:
             if callable(resolve):
                 try:
                     alias = resolve(options.model, options.workspace) or options.model
+                except ModelConfigurationError:
+                    raise  # the file must be repaired: not a model that no longer loads
                 except ConfigError as exc:
                     # The default model cannot be named (a broken model config):
                     # a saved session still opens, without a model, as when
@@ -368,13 +380,16 @@ class SessionRegistry:
                 build_options = options.model_copy(update={"llm": loaded_llm, "model": alias})
         # A session whose saved model does not load is built as the agent
         # class resolves its model: its own class model if it declares one
-        # that loads, otherwise none (and the session waits for a choice).
-        # No configured or host default is loaded in place of the saved one.
+        # (a ConfigError when that does not load either), otherwise none
+        # (and the session waits for a choice). No configured or host
+        # default is loaded in place of the saved one.
         agent_options = build_options
         try:
             agent = contextvars.Context().run(self._agent_factory, agent_options, handle.storage)
         except ConfigError as exc:
             if not restore or loaded_llm is None:
+                if model_error is not None and not isinstance(exc, ModelConfigurationError):
+                    raise _no_model_error(handle, alias, model_error, exc) from exc
                 raise
             # The saved model loads but lacks what the agent requires: open
             # without a model, as when the saved alias no longer loads.
@@ -388,7 +403,14 @@ class SessionRegistry:
             loaded_llm, level, reasoning_notice = None, None, None
             model_error = f"{type(exc).__name__}: {exc}"
             build_options = agent_options = options
-            agent = contextvars.Context().run(self._agent_factory, agent_options, handle.storage)
+            try:
+                agent = contextvars.Context().run(
+                    self._agent_factory, agent_options, handle.storage
+                )
+            except ConfigError as class_exc:
+                if isinstance(class_exc, ModelConfigurationError):
+                    raise
+                raise _no_model_error(handle, alias, model_error, class_exc) from class_exc
         if model_error is not None and _agent_llm(agent) is not None:
             # The agent class's own model loaded: the session runs on it.
             logger.info(
@@ -432,10 +454,15 @@ class SessionRegistry:
 
         Returns ``(llm, level, error, notice)``. A level the model no longer
         accepts falls back to its default (``level`` is then ``None``) and
-        ``notice`` tells the user so (``Session.model_notice``). A
-        model that does not load at all (its alias was removed or changed in
-        the model config) is not an error here: the session opens without a
-        model and ``error`` says why.
+        ``notice`` tells the user so (``Session.model_notice``). A model that
+        does not load at all (its alias was removed or changed in the model
+        config) is not an error here: ``error`` says why, and the session
+        opens without a model (turns wait until the user picks one) unless
+        its agent class declares its own model: then it runs on that one, or
+        fails to open with a ``ConfigError`` when that does not load. No configured or
+        host default is loaded in its place: a default the user did not
+        choose could cost money they did not expect. A model configuration
+        that can't be read (``ModelConfigurationError``) fails the load.
         """
         factory = self.llm_factory
         assert factory is not None
@@ -444,6 +471,8 @@ class SessionRegistry:
         if level:
             try:
                 return factory(alias, options.workspace, reasoning_level=level), level, None, None
+            except ModelConfigurationError:
+                raise
             except Exception as exc:
                 notice = (
                     f"This session's reasoning level {level!r} could not be loaded with "
@@ -460,9 +489,12 @@ class SessionRegistry:
                 )
         try:
             return factory(alias, options.workspace), None, None, notice
+        except ModelConfigurationError:
+            raise
         except Exception as exc:
             logger.warning(
-                "Session %s: its model %r could not be loaded; it opens without a model",
+                "Session %s: its model %r could not be loaded; it opens without a model "
+                "and waits for the user to choose one",
                 handle.id,
                 alias,
                 exc_info=True,
@@ -1483,6 +1515,21 @@ def _refuse_untrusted_agent_file(spec: str | None, workspace: str | Path) -> Non
             "trusted. Type /trust in a new session in this folder (or add it to "
             "trusted_folders in your user settings.yaml), then open this session again."
         )
+
+
+def _no_model_error(
+    handle: SessionHandle, alias: str | None, model_error: str, exc: ConfigError
+) -> ConfigError:
+    """The error for a saved session that neither its saved model nor its class model can run.
+
+    ``exc`` is the agent class's own model failing (it names the class and
+    its alias); the session can't open on it, and no other model stands in.
+    """
+    return ConfigError(
+        f"Session {handle.id[:8]!r} can't be opened: its saved model "
+        f"{alias or 'the default model'!r} could not be used ({model_error}), "
+        f"and its agent class's own model could not be used either: {exc}"
+    )
 
 
 def _admit_delegate(parent: Session, item: Any, source: str) -> Receipt:

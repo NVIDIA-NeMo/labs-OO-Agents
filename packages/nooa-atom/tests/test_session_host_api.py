@@ -142,6 +142,20 @@ async def test_a_load_restores_the_reasoning_level_and_a_model_switch_resets_it(
     assert registry.store.get(session_id).reasoning == "high"
 
 
+async def test_clearing_the_reasoning_level_is_restored_as_cleared(leveled_registry, root_options):
+    registry, factory = leveled_registry
+    root = await registry.create(root_options.model_copy(update={"model": "alias-a"}))
+    await root.set_reasoning("high")
+    await root.set_reasoning(None)
+    session_id = root.id
+    await registry.close(session_id)
+    assert registry.store.get(session_id).reasoning is None
+    loaded = await registry.load(session_id)
+    assert loaded.model_info().reasoning_level is None
+    assert factory.loads[-1] == ("alias-a", {})
+    await registry.close(session_id)
+
+
 async def test_a_model_switch_is_recorded_as_resetting_the_level(leveled_registry, root_options):
     registry, _ = leveled_registry
     root = await registry.create(root_options.model_copy(update={"model": "alias-a"}))
