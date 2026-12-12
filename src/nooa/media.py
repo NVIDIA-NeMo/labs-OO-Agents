@@ -298,6 +298,11 @@ def _cell_names() -> dict[str, object]:
 
 
 def _register_cell_names() -> None:
+    """Register the media provider; :mod:`nooa.runtime.namespace_providers` calls this.
+
+    Not called at import: ``nooa.llm.types`` imports this module, and the
+    runtime package it would load here imports ``nooa.llm.types`` back.
+    """
     from nooa.runtime.namespace_providers import _register_builtin_provider
 
     _register_builtin_provider(
@@ -308,6 +313,3 @@ def _register_cell_names() -> None:
             "here `Image` is nooa.media.Image (e.g. Image.from_file(path)), not PIL.Image.",
         ),
     )
-
-
-_register_cell_names()

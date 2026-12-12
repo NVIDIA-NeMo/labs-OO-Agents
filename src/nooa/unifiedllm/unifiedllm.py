@@ -29,6 +29,7 @@ from nooa.llm_types import (
     LLMResponse,
     LLMUsage,
     ToolCall,
+    lenient_tool_call,
 )
 from nooa.snapshot import cut, render_output
 from nooa.unifiedllm.cache_policy import (
@@ -2716,8 +2717,12 @@ def _extract_xml_tool_calls(content: str) -> list["ToolCall"]:
         import json as _json
 
         tool_calls.append(
-            ToolCall(
-                id=f"call_{_uuid.uuid4().hex[:8]}", name=func_name, arguments=_json.dumps(params)
+            lenient_tool_call(
+                {
+                    "id": f"call_{_uuid.uuid4().hex[:8]}",
+                    "name": func_name,
+                    "arguments": _json.dumps(params),
+                }
             )
         )
 

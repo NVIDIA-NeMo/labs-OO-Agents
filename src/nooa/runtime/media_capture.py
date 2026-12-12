@@ -139,6 +139,72 @@ def media_to_content_block(media: Any) -> dict[str, Any]:
     return {"type": "image_url", "image_url": {"url": media.data_url}}
 
 
+def content_block_to_media(block: Any) -> Any:
+    """Turn a stored LiteLLM content block back into a ``nooa.media`` object.
+
+    The inverse of :func:`media_to_content_block`, used when stored events
+    (which keep media as these blocks) are rendered for ``nooa.llm``:
+    ``image_url`` -> ``Image``, ``input_audio`` -> ``Audio``, ``video_url`` ->
+    ``Video`` and ``file`` -> ``File``. Keys other than the URL and the type
+    hint (such as ``detail``) come back as ``vendor_metadata``. A ``text``
+    block gives its text. Any other block gives a short note in its place,
+    so a stored session always renders.
+    """
+    from nooa.media import Audio, File, Image, Media, Video
+
+    if isinstance(block, Media):
+        return block
+    if not isinstance(block, dict):
+        return f"[attachment that can't be shown: {type(block).__name__}]"
+    kind = block.get("type")
+    if kind == "text" and isinstance(block.get("text"), str):
+        return block["text"]
+    if kind == "image_url":
+        node = block.get("image_url")
+        if isinstance(node, str):
+            return Image.from_url(node)
+        if isinstance(node, dict) and isinstance(node.get("url"), str):
+            extra = {k: v for k, v in node.items() if k not in ("url", "format")}
+            hint = node.get("format")
+            return Image.from_url(
+                node["url"], media_type=hint if isinstance(hint, str) else None, **extra
+            )
+    if kind == "input_audio":
+        node = block.get("input_audio")
+        if isinstance(node, dict) and isinstance(node.get("data"), str):
+            data = node["data"]
+            hint = node.get("format")
+            fmt = hint if isinstance(hint, str) and hint else "wav"
+            media_type = {"mp3": "audio/mpeg", "wav": "audio/wav"}.get(fmt, f"audio/{fmt}")
+            if data[:5].lower() == "data:" or "://" in data[:16]:
+                return Audio.from_url(data, media_type=media_type)
+            return Audio(data_url=f"data:{media_type};base64,{data}", media_type=media_type)
+    if kind == "video_url":
+        node = block.get("video_url")
+        if isinstance(node, str):
+            node = {"url": node}
+        if isinstance(node, dict) and isinstance(node.get("url"), str):
+            url = node["url"]
+            extra = {k: v for k, v in node.items() if k != "url"}
+            declared = _data_url_type(url)
+            return Video.from_url(url, media_type=declared or "video/mp4", **extra)
+    if kind == "file":
+        node = block.get("file")
+        if isinstance(node, dict) and isinstance(node.get("file_data"), str):
+            url = node["file_data"]
+            hint = node.get("format")
+            media_type = hint if isinstance(hint, str) and hint else _data_url_type(url)
+            return File.from_url(url, media_type=media_type or "application/pdf")
+    return f"[attachment that can't be shown: {kind or 'unknown'} block]"
+
+
+def _data_url_type(url: str) -> str:
+    """The media type a ``data:`` URL declares, or ``""``."""
+    if url[:5].lower() != "data:":
+        return ""
+    return url[5:].split(",", 1)[0].split(";", 1)[0].strip().lower()
+
+
 # Backward-compatible alias
 image_to_content_block = media_to_content_block
 
