@@ -9,8 +9,8 @@ import litellm
 import pytest
 from pydantic import ValidationError
 
-from nooa.config.model_config import ModelConfig
 from nooa.unifiedllm import CompletionClient, FakeLLMClient, ResponsesClient, get_llm_client
+from nooa.unifiedllm._model_config import ModelConfig
 from nooa.unifiedllm.reasoning import ReasoningConfig, apply_reasoning_level
 
 LEVELS = {

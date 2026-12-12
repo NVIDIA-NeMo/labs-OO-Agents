@@ -10,11 +10,11 @@ import litellm
 import pytest
 import yaml
 
-from nooa.config.model_config import ModelConfig
 from nooa.llm_types import AssistantReasoning, AssistantText, LLMResponse, ToolCall
 from nooa.media import Audio, File, Image, Video
 from nooa.runtime.media_capture import media_to_content_block
 from nooa.unifiedllm import CompletionClient, ResponsesClient
+from nooa.unifiedllm._model_config import ModelConfig
 from nooa.unifiedllm.connect import configure_entry, plan, refresh_plan, write
 from nooa.unifiedllm.media_inputs import attachment_kind, filter_media_messages
 from nooa.unifiedllm.registry import client_from_config, get_llm_client, reload_registry

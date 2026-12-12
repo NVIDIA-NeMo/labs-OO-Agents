@@ -38,14 +38,6 @@ ALLOWED = {
     "src/nooa/runtime/_legacy_llm.py": "bridge for old clients",
     # TODO(remove-unifiedllm): the old HTTP decision client, used only by the old stack.
     "src/nooa/decisions/client.py": "old decision client",
-    # TODO(remove-unifiedllm): the deprecated ACP package.
-    "packages/nooa-acp/src/": "deprecated nooa-acp package",
-    # TODO(remove-unifiedllm): the trace viewer's playground re-run calls LiteLLM with the
-    # old registry's API key lookup; it moves to load_llm_from_entry.
-    "src/nooa/viewer/trace_routes.py": "viewer playground re-run",
-    # TODO(remove-unifiedllm): resolved_config()/get_model_config() read the old registry
-    # into the old ModelConfig shape; they move to read_llm_config.
-    "src/nooa/config/resolved.py": "typed view of the old model config",
 }
 
 

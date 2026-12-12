@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for :func:`nooa.llm_config.llm_config_chain`.
+"""Tests for :func:`nooa.unifiedllm._config_chain.llm_config_chain`.
 
 The chain layers, lowest priority first:
 
@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from nooa.llm_config import llm_config_chain
+from nooa.unifiedllm._config_chain import llm_config_chain
 
 
 @pytest.fixture
@@ -148,14 +148,14 @@ class TestDedup:
 class TestMissing:
     def test_env_var_missing_path_warns(self, user_dir, project_dir, monkeypatch, caplog):
         monkeypatch.setenv("NEMO_OO_LLM_CONFIG", "/nope/nope.yaml")
-        with caplog.at_level(logging.WARNING, logger="nooa.llm_config"):
+        with caplog.at_level(logging.WARNING, logger="nooa.unifiedllm._config_chain"):
             chain = llm_config_chain()
         assert chain == []
         assert "does not exist" in caplog.text
 
     def test_user_missing_silent(self, user_dir, project_dir, caplog):
         # User-dir file simply not present — no warning expected.
-        with caplog.at_level(logging.WARNING, logger="nooa.llm_config"):
+        with caplog.at_level(logging.WARNING, logger="nooa.unifiedllm._config_chain"):
             chain = llm_config_chain()
         assert chain == []
         assert "does not exist" not in caplog.text

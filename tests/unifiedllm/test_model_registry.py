@@ -613,7 +613,7 @@ class TestConfigLayering:
         )
         monkeypatch.setenv("NEMO_OO_LLM_CONFIG", str(env_config))
 
-        from nooa.llm_config import llm_config_chain
+        from nooa.unifiedllm._config_chain import llm_config_chain
 
         registry = reload_registry(*llm_config_chain())
         assert registry["who-wins"]["model_name"] == "from-env"

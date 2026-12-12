@@ -9,7 +9,7 @@ Two entry points:
 - :func:`load_layered_yaml` — deep-merge of every layer into one dict
   (last wins; ``null`` deletes).
 
-Like ``test_llm_config_chain``, these use the ``NEMO_OO_USER_DIR`` /
+These use the ``NEMO_OO_USER_DIR`` /
 ``NEMO_OO_PROJECT_DIR`` overrides so they never touch the real config
 directory.
 """

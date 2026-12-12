@@ -6,8 +6,8 @@ from copy import deepcopy
 
 import pytest
 
-from nooa.config import ModelConfig
 from nooa.unifiedllm import CompletionClient, ResponsesClient, registry
+from nooa.unifiedllm._model_config import ModelConfig
 
 MODEL = "openai/offline-route-context"
 BASE = "https://gateway.test/v1"

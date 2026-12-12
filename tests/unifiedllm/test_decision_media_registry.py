@@ -6,7 +6,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from nooa.config.model_config import ModelConfig
+from nooa.unifiedllm._model_config import ModelConfig
 from nooa.unifiedllm.registry import get_decision_model, reload_registry
 
 
