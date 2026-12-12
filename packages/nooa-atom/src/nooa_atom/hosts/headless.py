@@ -154,7 +154,14 @@ async def run_task(
     the running turn is then cancelled. The session is stored like any
     other, so it can be opened afterwards. ``llm_factory`` defaults to
     ``default_llm_factory()``: a session without a client (a root without
-    ``options.llm``, or a child on another model) gets one for its model.
+    ``options.llm``, or a child on another model) gets one for its model,
+    and a session without a model alias gets the default model the ACP
+    server would choose (``NOOA_MODEL``, else the workspace's
+    ``atom.default_model``, else its first alias).
+
+    The models share HTTP connections across loads, so ``run_task`` does
+    not close them: the caller calls ``await nooa.llm.close_llm_connections()``
+    once when it is done with models (``nooa-bench run`` does).
     """
     if llm_factory is None:
         from nooa_atom.agent.factory import default_llm_factory
