@@ -117,6 +117,7 @@ def test_render_range_caps_total_input_to_model_budget():
     from nooa.agents import SummarizationAgent
     from nooa.events import Message
     from nooa.llm.testing import FAKE_CAPABILITIES, fake_llm
+    from nooa.token_counter import char_approximate_token_counter
 
     # Small, known window so the per-token budget (0.7*window) is easy to exceed.
     # 0.7*2000 = 1400 token budget
@@ -136,7 +137,7 @@ def test_render_range_caps_total_input_to_model_budget():
     tags = agent.event_manager.keys()
     rendered = summarizer._render_range_to_markdown(tags[0], tags[-1])
 
-    counter = summarizer._input_token_counter()
+    counter = char_approximate_token_counter
     budget = summarizer._input_token_budget()
     assert budget == 1400
     # The rendered input fits the budget (with a small marker allowance).

@@ -9,38 +9,19 @@ Before the fix, ``before_agent_call`` chose its parent solely from ``parent_call
 span and rendered "at the end" of the loop instead of at their true position.
 """
 
-import json
-
 import pytest
 
 from nooa import Agent
-from nooa.llm import ToolCall
-from nooa.llm_types import LLMResponse
+from nooa.llm.testing import fake_llm, tool_reply
 from nooa.runtime.hooks import set_hooks
 
+_SYNC_CODE = "self.submit(1)\nself.submit(2)\nreturn_result({'done': True})\n"
 
-class _FakeLLM:
-    """Emits one ``execute_python`` call whose code invokes ``self.submit()``
-    twice, calls a nested helper, then terminates via ``return_result()``."""
 
-    def __init__(self) -> None:
-        self.call_count = 0
-
-    async def acall(self, messages, tools=None, **kwargs):
-        self.call_count += 1
-        code = "self.submit(1)\nself.submit(2)\nreturn_result({'done': True})\n"
-        return LLMResponse(
-            raw_response=None,
-            content="",
-            tool_calls=[
-                ToolCall(
-                    id=f"fake_{self.call_count}",
-                    name="execute_python",
-                    arguments=json.dumps({"code": code}),
-                ),
-            ],
-            finish_reason="tool_calls",
-        )
+def _fake_llm():
+    """One ``execute_python`` call whose code invokes ``self.submit()`` twice,
+    calls a nested helper, then terminates via ``return_result()``."""
+    return fake_llm(tool_reply("execute_python", {"code": _SYNC_CODE}, call_id="fake_1"))
 
 
 class _SubmitAgent(Agent):
@@ -57,28 +38,13 @@ class _SubmitAgent(Agent):
         ...
 
 
-class _AsyncFakeLLM:
-    """Like _FakeLLM but the code uses ``await self.submit(...)`` (the real
-    cybergym pattern — submit is an async method awaited from generated code)."""
+_ASYNC_CODE = "await self.submit(1)\nawait self.submit(2)\nreturn_result({'done': True})\n"
 
-    def __init__(self) -> None:
-        self.call_count = 0
 
-    async def acall(self, messages, tools=None, **kwargs):
-        self.call_count += 1
-        code = "await self.submit(1)\nawait self.submit(2)\nreturn_result({'done': True})\n"
-        return LLMResponse(
-            raw_response=None,
-            content="",
-            tool_calls=[
-                ToolCall(
-                    id=f"fake_{self.call_count}",
-                    name="execute_python",
-                    arguments=json.dumps({"code": code}),
-                ),
-            ],
-            finish_reason="tool_calls",
-        )
+def _async_fake_llm():
+    """Like _fake_llm but the code uses ``await self.submit(...)`` (the real
+    cybergym pattern: submit is an async method awaited from generated code)."""
+    return fake_llm(tool_reply("execute_python", {"code": _ASYNC_CODE}, call_id="fake_1"))
 
 
 class _AsyncSubmitAgent(Agent):
@@ -115,7 +81,7 @@ def in_memory_spans():
 
 @pytest.mark.asyncio
 async def test_method_called_from_code_nests_under_code_execution(in_memory_spans):
-    agent = _SubmitAgent(llm=_FakeLLM())
+    agent = _SubmitAgent(llm=_fake_llm())
     await agent.run()
 
     spans = in_memory_spans.get_finished_spans()
@@ -158,7 +124,7 @@ async def test_method_called_from_code_nests_under_code_execution(in_memory_span
 @pytest.mark.asyncio
 async def test_async_submit_from_code_nests_under_code_execution(in_memory_spans):
     """The real cybergym pattern: `await self.submit(...)` from generated code."""
-    agent = _AsyncSubmitAgent(llm=_AsyncFakeLLM())
+    agent = _AsyncSubmitAgent(llm=_async_fake_llm())
     await agent.run()
 
     spans = in_memory_spans.get_finished_spans()

@@ -19,8 +19,9 @@ from nooa.decisions.media import collect_decision_attachments
 from nooa.decisions.requests import BooleanQuestion
 from nooa.decisions.schema import compile_decision_schema
 from nooa.events import Task
+from nooa.llm.testing import fake_llm
 from nooa.media import Audio, File, Image, Media, Video
-from nooa.unifiedllm import FakeLLMClient, RetryConfig
+from nooa.unifiedllm import RetryConfig
 
 PNG = b"\x89PNG\r\n\x1a\nfixture"
 JPEG = b"\xff\xd8\xfffixture"
@@ -88,7 +89,7 @@ async def test_actual_decide_strategy_transports_native_image_and_named_dedup(st
             **options,
         )
 
-        class Inspector(Agent, llm=FakeLLMClient(), decision_model=client):
+        class Inspector(Agent, llm=fake_llm(), decision_model=client):
             @strategy(DecideStrategy(), context_view=RecentEvents(1))
             async def damaged(self, first: Image, second: Image, label: str) -> bool:
                 """Visible damage?"""
@@ -433,7 +434,7 @@ async def test_actual_decide_selected_event_rejects_visible_native_media_before_
             "fake", endpoint=ENDPOINT, api_style="openai", media_inputs=permissions, client=http
         )
 
-        class Inspector(Agent, llm=FakeLLMClient(), decision_model=client):
+        class Inspector(Agent, llm=fake_llm(), decision_model=client):
             @strategy(DecideStrategy(), context_view=RecentEvents(10))
             async def check(self, text: str) -> bool:
                 """Visible damage?"""
@@ -467,7 +468,7 @@ async def test_hidden_event_native_media_not_inspected_or_sent(monkeypatch):
     ) as http:
         client = DecisionClient("fake", endpoint=ENDPOINT, api_style="openai", client=http)
 
-        class Inspector(Agent, llm=FakeLLMClient(), decision_model=client):
+        class Inspector(Agent, llm=fake_llm(), decision_model=client):
             @strategy(DecideStrategy(), context_view=RecentEvents(10))
             async def check(self, text: str) -> bool:
                 """Visible damage?"""
@@ -596,7 +597,7 @@ async def test_actual_strategy_errors_preflight_without_any_http(
             "fake", endpoint=ENDPOINT, api_style="openai", media_inputs=permissions, client=http
         )
 
-        class Inspector(Agent, llm=FakeLLMClient(), decision_model=client):
+        class Inspector(Agent, llm=fake_llm(), decision_model=client):
             @strategy(DecideStrategy())
             async def check(self, input: object) -> bool:
                 """Visible damage?"""

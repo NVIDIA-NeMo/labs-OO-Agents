@@ -34,8 +34,8 @@ from nooa.agentdoc import hidden
 from nooa.config.strategy_config import PredictConfig
 from nooa.decorators import strategy
 from nooa.metaclass import no_trace
-from nooa.runtime._legacy_llm import legacy_incomplete
 from nooa.strategies import PredictStrategy
+from nooa.token_counter import char_approximate_token_counter
 
 logger = logging.getLogger(__name__)
 
@@ -626,7 +626,7 @@ class SummarizationAgent(Agent):
             await asyncio.gather(self._pending_task, return_exceptions=True)
             self._apply_pending_summary()
         budget = self._input_token_budget()
-        count = self._input_token_counter()
+        count = char_approximate_token_counter
         keep = self._compaction_keep()
         changed = False
         for _ in range(_MAX_COMPACTION_PASSES):
@@ -877,7 +877,7 @@ class SummarizationAgent(Agent):
         # always fits. See _input_token_budget for the budget derivation.
         budget = self._input_token_budget()
         if budget is not None:
-            count = self._input_token_counter()
+            count = char_approximate_token_counter
             kept: list[str] = []
             used = 0
             dropped = 0
@@ -901,22 +901,6 @@ class SummarizationAgent(Agent):
             rendered = list(reversed(kept))
 
         return "\n\n".join(rendered)
-
-    @hidden
-    @no_trace
-    def _input_token_counter(self) -> "Callable[[str], int]":
-        """Token counter for sizing the summarizer's own input.
-
-        Prefer the summarizer LLM's ``count_tokens``; fall back to the shared
-        char-approximate counter so the cap still applies when no counter is set.
-        """
-        llm = self._summary_llm()
-        counter = getattr(llm, "count_tokens", None)
-        if callable(counter):
-            return cast(Callable[[str], int], counter)
-        from nooa.token_counter import char_approximate_token_counter
-
-        return char_approximate_token_counter
 
     @hidden
     @no_trace
@@ -1016,8 +1000,7 @@ def context_budget(
     """Calculate a percentage of the usable input window, after the reply reserve.
 
     Args:
-        llm: The LLM; its window is ``capabilities.context_window`` (an object
-             with a ``context_window`` attribute also works)
+        llm: The LLM; its window is ``capabilities.context_window``
         percent: Fraction of context to use (0.0-1.0), default 0.8 (80%)
         fallback: Value returned when the window is unknown
         fallback_reserve: Planning reserve for the reply (the reply ceiling is
@@ -1096,8 +1079,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
         if not all(task_id in active_ids for task_id in tasks):
             raise RuntimeError("Summary source task changed during dispatch")
         # A cut-off or refused reply raises OutputLimit or Refused.
-        # TODO(remove-unifiedllm): an old client returns them as finish_reason length/error.
-        if ctx.response is None or legacy_incomplete(ctx.response):
+        if ctx.response is None:
             raise RuntimeError("Summary response did not complete")
         return ctx
 
@@ -1271,8 +1253,8 @@ class TokenBudgetSummarizer(SummarizationAgent):
                     await self.target_event_manager.run_middleware("llm_call", call, dispatch),
                 )
                 response = result.response
-                # TODO(remove-unifiedllm): an old client's cut-off or refused reply.
-                if response is None or legacy_incomplete(response):
+                # A cut-off or refused reply raises OutputLimit or Refused.
+                if response is None:
                     raise ValueError("Summary response did not complete")
                 sent = result.request
                 # Judge the request as dispatched: middleware may add tools. A

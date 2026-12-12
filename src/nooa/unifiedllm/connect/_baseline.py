@@ -18,7 +18,6 @@ from nooa.config.strategy_config import PredictConfig
 from nooa.decorators import strategy
 from nooa.llm import LLMResponse as CallResponse
 from nooa.llm import Output
-from nooa.runtime._legacy_llm import stored_turn
 from nooa.runtime.hooks import hooks_scope
 from nooa.strategies.predict import PredictStrategy
 
@@ -79,8 +78,7 @@ async def _typed_call(agent, method, *args, observe_output_model=None):
             # feedback events or span attributes.
             raise RuntimeError("Typed check did not return a validated result") from None
         response = ctx.response
-        # TODO(remove-unifiedllm): stored_turn gives back the old client's own response.
-        captured.append(stored_turn(response) or response)
+        captured.append(response)
         if response.parsed is None:
             raise RuntimeError("Typed check did not return a validated result")
         ctx.response = CallResponse(

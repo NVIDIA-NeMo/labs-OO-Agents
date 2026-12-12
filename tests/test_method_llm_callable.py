@@ -90,16 +90,17 @@ class TestValidation:
 
         assert standalone._plan_llm is client  # type: ignore[attr-defined]
 
-    def test_duck_typed_client_accepted(self) -> None:
-        """Clients have never been required to subclass UnifiedLLM."""
+    def test_object_that_is_not_an_llm_is_rejected(self) -> None:
+        """A client-like object that is not a ``nooa.llm.LLM`` is a TypeError."""
 
         class DuckLLM:
             async def acall(self, messages, tools=None, **kwargs):  # noqa: ANN001, ANN003
                 raise NotImplementedError
 
-        duck = DuckLLM()
-        validate_method_llm_spec(duck, "method")  # must not raise
-        assert resolve_method_llm(duck, object(), "method") is duck
+        with pytest.raises(TypeError, match="must be an LLM"):
+            validate_method_llm_spec(DuckLLM(), "method")
+        with pytest.raises(TypeError):
+            resolve_method_llm(DuckLLM(), object(), "method")
 
     def test_client_subclass_defining_call_is_not_treated_as_resolver(self) -> None:
         """isinstance runs before the callable check, so a client stays a client."""

@@ -51,7 +51,6 @@ from nooa.errors import (
     IterationLimitExceeded,
     LoopDetectedError,
     OutputTokensExhausted,
-    ProviderRefusalError,
     ResultValidationLimitExceeded,
     RetryLimitExceeded,
     TextOnlyLimitExceeded,
@@ -70,7 +69,6 @@ from nooa.events import (
 )
 from nooa.llm import OutputLimit, Tool, ToolCall
 from nooa.llm_types import LLMResponse
-from nooa.runtime._legacy_llm import is_admission_queue_full  # TODO(remove-unifiedllm)
 from nooa.runtime.execution_namespace import (
     ExecutionNamespace,
     enter_call_namespace,
@@ -79,7 +77,7 @@ from nooa.runtime.execution_namespace import (
 from nooa.runtime.harness_metrics import get_harness_metrics
 from nooa.runtime.hooks import call_after_hook, call_before_hook
 from nooa.strategies._completion_guard import completion_binding_errors
-from nooa.strategies._llm_errors import terminal_llm_errors
+from nooa.strategies._llm_errors import TERMINAL_LLM_ERRORS
 from nooa.strategies.base import RuntimeServices
 from nooa.strategies.codeact_errors import (
     ReturnForm,
@@ -132,16 +130,10 @@ def current_cell_tag(agent: Any | None = None) -> str | None:
 
 OUTPUT_TOKENS_EXHAUSTED_MESSAGE = (
     "The model used all available output tokens before completing a tool call. "
-    "Increase `max_tokens` (16384 or more is often needed for reasoning models)."
+    "The model's reply limit is set on its model entry (`max_output_tokens`); "
+    "reasoning models often need 16384 or more."
 )
 """The message of the ``OutputTokensExhausted`` raised when a response stops at its output-token limit."""
-
-PROVIDER_REFUSAL_MESSAGE = (
-    "The model provider refused this request (finish reason {reason!r}). "
-    "Sending the same conversation again will be refused again: change the history "
-    "(for example, undo the last collapse or remove the newest events) before continuing."
-)
-"""The ``ProviderRefusalError`` message when the provider refuses or filters the context."""
 
 MAX_LENGTH_RECOVERIES = 2
 """Cut-off replies per call that get a recovery nudge before the call fails."""
@@ -172,12 +164,6 @@ MAX_ITERATIONS_MESSAGE = (
 Hosts map these two to protocol stop reasons, so they are named here rather
 than repeated as literals.
 """
-
-
-def _raise_if_admission_queue_full(error: Exception | None) -> None:
-    """Propagate policy rejections without strategy retries."""
-    if is_admission_queue_full(error):
-        raise error
 
 
 TOOL_FAILURE_TEXT_LIMIT = 2000
@@ -525,7 +511,6 @@ class CodeActSession:
     iteration: int = 0
     error_count: int = 0
     result_error_count: int = 0  # invalid return_result values (max_result_retries or max_retries)
-    consecutive_api_errors: int = 0
     consecutive_text_only: int = 0
     length_recoveries: int = 0  # Cut-off (OutputLimit) replies nudged so far
     # A cut-off text-only reply is being continued; the reply that finishes it is
@@ -565,18 +550,6 @@ class CodeActSession:
     def reset_errors(self) -> None:
         """Clear the error count after the harness runs a model's code cell."""
         self.error_count = 0
-
-    def record_api_error(self) -> None:
-        """Count an LLM API error toward the consecutive-failure budget."""
-        self.consecutive_api_errors += 1
-
-    def reset_api_errors(self) -> None:
-        """Clear the API-error count after the model responds."""
-        self.consecutive_api_errors = 0
-
-    def api_errors_exhausted(self) -> bool:
-        """Whether consecutive LLM API errors have used up ``max_retries``."""
-        return self.consecutive_api_errors >= self.max_retries
 
     def record_text_only(self) -> None:
         self.consecutive_text_only += 1
@@ -630,8 +603,6 @@ class CodeActSession:
         except Exception as exc:
             if state.exception is None:  # Don't overwrite caller-set value
                 state.exception = type(exc).__name__
-            if is_admission_queue_full(exc):
-                state.is_final = True
             raise
         finally:
             event_manager.add(
@@ -1181,7 +1152,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         try:
             with _init_hm.timer("time_prefill"):
                 await self._run_prefill(runtime, call, builtins, session)
-        except terminal_llm_errors():
+        except TERMINAL_LLM_ERRORS:
             # The call ends here; keep what its cells changed for the caller.
             write_back_session_locals(call)
             raise
@@ -1213,8 +1184,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             ) as turn_state:
                 logger.debug(
                     f"[CODEACT] Loop iteration: iter={session.iteration}/{session.max_iterations}, "
-                    f"err={session.error_count}/{session.max_retries}, "
-                    f"api_err={session.consecutive_api_errors}/{session.max_retries}"
+                    f"err={session.error_count}/{session.max_retries}"
                 )
 
                 response = None
@@ -1229,55 +1199,20 @@ Standard Python builtins and agent instance (`self`) are available."""
                     # The reply was cut off; the runtime keeps its partial text
                     # in history. Handled with the cut-off replies below.
                     response = _cut_off_reply(e)
-                except terminal_llm_errors():
-                    # Admission rejections (including queue overflow) are
-                    # application policy decisions, not provider faults that
-                    # another strategy retry can repair.
-                    turn_state.is_final = True
-                    # The call ends here, so keep what its cells changed.
-                    write_back_session_locals(call)
-                    raise
                 except ContextAssemblyError:
                     # Assembly is deterministic local code; retrying repeats the failure.
                     turn_state.is_final = True
                     raise
+                except Exception:
+                    # A model failure (the LLM class already retried what can
+                    # be retried) or local code such as middleware: another
+                    # strategy turn repeats it, so the call ends here and
+                    # keeps what its cells changed.
+                    turn_state.is_final = True
+                    write_back_session_locals(call)
+                    raise
 
-                except Exception as e:
-                    # Not a model failure (those are terminal above: the LLM
-                    # class already retried them), e.g. an old client's error.
-                    # Only consecutive failures count: a transient endpoint error
-                    # followed by a successful call must not eat into the budget
-                    # for the rest of a long turn.
-                    session.record_api_error()
-                    error_name = type(e).__name__
-                    cause_chain = exception_chain(e)
-                    error_msg = (
-                        f"LLM API error (attempt {session.consecutive_api_errors}/{session.max_retries}): "
-                        f"{cause_chain}"
-                    )
-                    get_harness_metrics().llm_api_error(cause_chain[:500])
-                    runtime.event_manager.add(Error(content=error_msg))
-                    logger.warning(
-                        f"[CODEACT] LLM API error (iter={session.iteration}, "
-                        f"api_err={session.consecutive_api_errors}): "
-                        f"{cause_chain}",
-                        exc_info=True,
-                    )
-                    turn_state.exception = error_name
-                    if session.api_errors_exhausted():
-                        turn_state.is_final = True
-                        raise GenerationError(
-                            f"LLM API error after {session.max_retries} retries. "
-                            f"Original error: {error_name}: {e}"
-                        ) from e
-
-                # Skip rest of turn if LLM call failed
-                if response is None:
-                    continue
-                session.reset_api_errors()
-
-                # Cut-off replies (``OutputLimit``, or an old client's
-                # finish_reason "length") are incomplete even when they carry
+                # Cut-off replies (``OutputLimit``) are incomplete even when they carry
                 # partial text. The partial turn stays in history, but
                 # never run a cut-off tool call or let a text-only handler
                 # accept cut-off text as a result. Empty turns are filtered
@@ -1311,26 +1246,6 @@ Standard Python builtins and agent instance (`self`) are available."""
                         continue
                     turn_state.is_final = True
                     raise OutputTokensExhausted(OUTPUT_TOKENS_EXHAUSTED_MESSAGE)
-
-                # TODO(remove-unifiedllm): only an old client returns this; a
-                # ``nooa.llm`` refusal is ``Refused``, terminal above.
-                # A provider-declared error is incomplete even if it includes
-                # partial text. Preserve that output for diagnostics, but do
-                # not let a text-only handler turn it into a successful result.
-                if response.finish_reason == "error":
-                    session.record_error()
-                    if not response.content and not response.tool_calls:
-                        get_harness_metrics().empty_response()
-                    runtime.event_manager.add(
-                        DebugTrace(content=f"Failed response: {_response_debug_details(response)}")
-                    )
-                    turn_state.is_final = True
-                    if response.refused:
-                        raise ProviderRefusalError(
-                            PROVIDER_REFUSAL_MESSAGE.format(reason=response.provider_finish_reason),
-                            provider_finish_reason=response.provider_finish_reason,
-                        )
-                    raise GenerationError("The model returned an incomplete response.")
 
                 # A plain-text reply that finishes cut-off text is marked, so the
                 # text-only handler knows the earlier parts are in history (they
@@ -1697,7 +1612,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 result = await self._process_guarded_tool_call(
                     tool_call, runtime, builtins, session, call, return_type, llm_response_id
                 )
-            except terminal_llm_errors():
+            except TERMINAL_LLM_ERRORS:
                 raise
             except GenerationError:
                 # An exhausted return_result ends the generation from inside
@@ -2035,7 +1950,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             return await self._execute_recorded_tool_call(
                 tool_call, args, runtime, builtins, session, call, return_type, tool_call_event_id
             )
-        except terminal_llm_errors():
+        except TERMINAL_LLM_ERRORS:
             raise
         except GenerationError:
             raise  # The exhausted call already recorded its result.
@@ -2463,10 +2378,6 @@ Standard Python builtins and agent instance (`self`) are available."""
                 images=result.images,
             )
         )
-
-        # Nested generation can return a policy error inside ExecutionResult.
-        # Keep the cell trace, but do not ask the model to retry an overload.
-        _raise_if_admission_queue_full(result.error)
 
         logger.debug(
             f"[CODEACT] execute_python complete. "
@@ -3507,11 +3418,10 @@ Standard Python builtins and agent instance (`self`) are available."""
             )
         )
 
-        if isinstance(result.error, terminal_llm_errors()):
+        if isinstance(result.error, TERMINAL_LLM_ERRORS):
             raise result.error
         if result.error:
             logger.warning(f"[CODEACT] Prefill ({prefill_type}) execution error: {result.error}")
-        _raise_if_admission_queue_full(result.error)
 
     async def _execute_code(
         self,

@@ -6,7 +6,6 @@ Each test class or method documents which source lines it targets.
 """
 
 import json
-import sys
 import types
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -844,43 +843,6 @@ class TestPredictUnexpectedResponseType:
 
         with pytest.raises(GenerationError, match="Unexpected response type"):
             strat._parse_llm_response(mock_response, "test_method")
-
-
-# ===========================================================================
-# PURE_PYTHON: Lines 61-63 — httpx ImportError fallback
-# ===========================================================================
-
-
-class TestPurePythonHttpxImportError:
-    """Cover lines 61-63: httpx ImportError fallback."""
-
-    def test_httpx_timeout_exceptions_defined(self):
-        """_HTTPX_TIMEOUT_EXCEPTIONS should be defined regardless of httpx availability."""
-        from nooa.strategies.pure_python import _HTTPX_TIMEOUT_EXCEPTIONS
-
-        assert isinstance(_HTTPX_TIMEOUT_EXCEPTIONS, tuple)
-        assert len(_HTTPX_TIMEOUT_EXCEPTIONS) > 0
-
-    def test_httpx_import_error_fallback(self):
-        """When httpx is not available, fallback to (TimeoutError,) (lines 61-63)."""
-        import importlib
-
-        import nooa.strategies.pure_python as pp_mod
-
-        # Temporarily make httpx unavailable
-        original_httpx = sys.modules.get("httpx")
-        sys.modules["httpx"] = None  # type: ignore[assignment]  # Causes ImportError on import
-
-        try:
-            importlib.reload(pp_mod)
-            assert pp_mod._HTTPX_TIMEOUT_EXCEPTIONS == (TimeoutError,)
-        finally:
-            # Restore httpx
-            if original_httpx is not None:
-                sys.modules["httpx"] = original_httpx
-            else:
-                sys.modules.pop("httpx", None)
-            importlib.reload(pp_mod)  # Restore normal state
 
 
 # ===========================================================================

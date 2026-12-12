@@ -12,7 +12,6 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.context_blocks.models import Role
-from nooa.errors import GenerationError
 from nooa.events import LLMCallEnd, LLMCallStart
 from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm
 from nooa.runtime.event_manager import EventManager
@@ -94,9 +93,8 @@ async def test_generate_emits_end_with_success_false_when_acall_raises():
     """If the LLM round-trip raises, LLMCallEnd still fires with success=False
     and the exception type, so observers can clear "waiting on model" state.
 
-    PurePython wraps the raised error in a GenerationError after exhausting
-    retries; each retry is its own generate() turn, so we expect one
-    start/end pair per retry, every end reporting failure.
+    An error the LLM raises past its own retries ends the method call, so
+    there is one start/end pair and the error reaches the caller.
     """
 
     class Boom(RuntimeError):
@@ -117,11 +115,9 @@ async def test_generate_emits_end_with_success_false_when_acall_raises():
     agent.event_manager.on("LLMCallStart", lambda e: ends.append(("start", None)))
     agent.event_manager.on("LLMCallEnd", lambda e: ends.append((e.success, e.exception_type)))
 
-    with pytest.raises(GenerationError):
+    with pytest.raises(Boom):
         await agent.echo(1)
 
     assert ("start", None) in ends, ends
     end_events = [e for e in ends if e != ("start", None)]
-    assert end_events, ends
-    # Every emitted end reports failure with the underlying exception type.
-    assert all(success is False and exc == "Boom" for success, exc in end_events), ends
+    assert end_events == [(False, "Boom")], ends

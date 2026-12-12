@@ -73,7 +73,6 @@ from nooa.runtime.execution_namespace import RUNTIME_NAMES, ExecutionNamespace
 from nooa.runtime.harness_metrics import (
     HarnessMetrics,
     get_harness_metrics,
-    llm_metric_event_handler,
     restore_harness_metrics,
     start_harness_metrics,
 )
@@ -87,19 +86,11 @@ _MISSING = object()
 
 @contextmanager
 def _harness_metrics_lifecycle(should_trace: bool):
-    """Start harness metrics + unifiedllm bridge, flush/restore on exit.
+    """Start harness metrics, flush/restore on exit.
 
     Yields hm (a HarnessMetrics instance, or None if should_trace is False).
     """
     _hm, _prev_hm = start_harness_metrics() if should_trace else (None, None)
-    _llm_cb_token = None
-    # TODO(remove-unifiedllm): the old client reports its metrics through this context
-    # variable; it exists only once the old stack is loaded (an old client).
-    from nooa.runtime._legacy_llm import loaded_legacy
-
-    _llm_metrics_callback = loaded_legacy("nooa.unifiedllm.unifiedllm", "_llm_metrics_callback")
-    if _hm is not None and _llm_metrics_callback is not None:
-        _llm_cb_token = _llm_metrics_callback.set(_make_llm_metrics_bridge(_hm))
     try:
         yield _hm
     finally:
@@ -109,47 +100,6 @@ def _harness_metrics_lifecycle(should_trace: bool):
             finally:
                 if _prev_hm is not None:
                     restore_harness_metrics(_prev_hm)
-        if _llm_cb_token is not None:
-            _llm_metrics_callback.reset(_llm_cb_token)
-
-
-def _make_llm_metrics_bridge(hm: "HarnessMetrics") -> Callable[[str, Any], None]:
-    """Create a callback that bridges unifiedllm metric events to HarnessMetrics."""
-    from nooa.runtime.token_usage import accumulate_tokens
-
-    def _handle_token_usage(usage: Any) -> None:
-        normalized = LLMUsage.from_provider(usage)
-        if normalized is not None:
-            accumulate_tokens(
-                input_tokens=normalized.input_tokens,
-                output_tokens=normalized.output_tokens,
-            )
-
-    _dispatch: dict[str, Callable[[Any], None]] = {
-        "think_tag_extracted": lambda _: hm.record_think_tag_extracted(),
-        "malformed_think_tag_fixed": lambda _: hm.record_malformed_think_tag(),
-        "json_fence_removed": lambda _: hm.record_json_fence_removed(),
-        "json_control_chars_removed": lambda _: hm.record_json_control_chars_removed(),
-        "json_escape_fixed": lambda _: hm.record_json_escape_fixed(),
-        "json_nested_extraction": lambda _: hm.record_json_nested_extraction(),
-        "json_double_decoded": lambda _: hm.record_json_double_decoded(),
-        "reasoning_as_structured_output": lambda _: hm.record_reasoning_as_structured_output(),
-        "token_usage": _handle_token_usage,
-        "llm_queue": lambda detail: hm.record_llm_queue(detail),
-    }
-
-    def bridge(event: str, detail: Any = None) -> None:
-        handler = _dispatch.get(event)
-        if handler:
-            handler(detail)
-            return
-        registered = llm_metric_event_handler(event)  # a package's event (e.g. media)
-        if registered is not None:
-            registered(hm, detail)
-        else:
-            logger.debug("[HARNESS_METRICS] Unknown LLM metric event: %s", event)
-
-    return bridge
 
 
 # Suppress SyntaxWarning for invalid escape sequences (e.g. '\s' instead of r'\s')
@@ -359,8 +309,6 @@ class _BuiltRequest:
 
     # The request as ``nooa.llm`` turns: what is sent.
     turns: tuple[Any, ...]
-    # TODO(remove-unifiedllm): the old message list, only for an old client.
-    legacy_messages: list[Any] | None
     # Ids of the events the view placed in this request.
     event_ids: frozenset[str]
     # The trailing context, as recorded on the response for tracing.
@@ -892,19 +840,16 @@ class ActorRuntime:
             raise RuntimeError("generate() called with no current method context")
 
         from nooa.llm.types import LLMRequest
-        from nooa.runtime._legacy_llm import legacy_llm, new_tool, prebuilt_messages, stored_turn
         from nooa.runtime.media_recovery import record_unsendable_media
         from nooa.runtime.middleware import LLMCallContext
         from nooa.runtime.request_view import request_messages
         from nooa.runtime.token_usage import acall_counting
 
         # Get the LLM from the context var (set by _execute_with_generation).
-        # TODO(remove-unifiedllm): legacy_llm wraps an old client that an agent still holds.
-        llm_client = _current_llm_var.get()
-        if llm_client is None:
+        llm = _current_llm_var.get()
+        if llm is None:
             raise RuntimeError("generate() called with no LLM client in context")
-        llm = legacy_llm(llm_client)
-        call_tools = tuple(new_tool(tool) for tool in tools or ())
+        call_tools = tuple(tools or ())
 
         # Build the request from context + events (timers inside _build_request).
         # No proactive clamping: recovery is error-driven. If the model refuses
@@ -985,12 +930,11 @@ class ActorRuntime:
             _record_system_prompt(
                 self.event_manager, ctx.request.turns, current_generation_id or ""
             )
-            if built.legacy_messages is None:  # an old client counts this itself
-                record_unsendable_media(
-                    ctx.request.turns,
-                    getattr(ctx.client, "capabilities", None),
-                    self._unsendable_reported,
-                )
+            record_unsendable_media(
+                ctx.request.turns,
+                getattr(ctx.client, "capabilities", None),
+                self._unsendable_reported,
+            )
             # Tracing hook fires AFTER middleware pre-processing, so it sees the
             # final (possibly modified) request, in the OpenAI-shaped trace view.
             call_before_hook(
@@ -1024,11 +968,9 @@ class ActorRuntime:
                 context_view=_current_context_view_var.get(),
                 event_ids=built.event_ids,
             )
-            # TODO(remove-unifiedllm): an old client gets the old message list it got before.
-            with prebuilt_messages(sent, built.legacy_messages):
-                if has_mw:
-                    return await em.run_middleware("llm_call", ctx, _core_llm)
-                return await _core_llm(ctx)
+            if has_mw:
+                return await em.run_middleware("llm_call", ctx, _core_llm)
+            return await _core_llm(ctx)
 
         with _gen_hm.timer("time_llm_call"):
             _llm_started_ns[0] = time.time_ns()
@@ -1060,15 +1002,7 @@ class ActorRuntime:
 
         # Store the response as the assistant turn, with the runtime's
         # correlation data; there is no second output or completion event.
-        # TODO(remove-unifiedllm): stored_turn keeps the event an old client returned.
-        response = stored_turn(result)
-        if response is not None and response.tag is not None:
-            raise RuntimeError(
-                "LLM middleware returned an already-recorded LLMResponse; "
-                "each call must return a fresh response object"
-            )
-        if response is None:
-            response = LLMResponse.from_response(result)
+        response = LLMResponse.from_response(result)
         response.model_name = llm.model or response.model_name
         response.generation_id = current_generation_id or ""
         response.dynamic_context = built.dynamic_context
@@ -1664,7 +1598,7 @@ class ActorRuntime:
         result = None
         exception_caught = None
 
-        # Start harness metrics + unifiedllm bridge (cleaned up in finally below)
+        # Start harness metrics (cleaned up in finally below)
         _hm_ctx = _harness_metrics_lifecycle(should_trace)
         _hm_ctx.__enter__()
 
@@ -2415,11 +2349,12 @@ class ActorRuntime:
                 "(llm= with an LLM from nooa.llm.load_llm or a model alias, or set_llm()) "
                 "or pass llm= to @strategy or the call"
             )
-        if llm_client is not None and not callable(getattr(llm_client, "acall", None)):
+        from nooa.method_llm import is_llm
+
+        if llm_client is not None and not is_llm(llm_client):
             raise TypeError(
-                f"The effective LLM for '{method_name}' is incompatible with "
-                f"{type(strategy).__name__}: expected acall(), got "
-                f"{type(llm_client).__name__}."
+                f"The effective LLM for '{method_name}' must be a nooa.llm.LLM "
+                f"(from nooa.llm.load_llm), got {type(llm_client).__name__}."
             )
         llm_model_name = getattr(llm_client, "model", "") or ""
 
@@ -2498,7 +2433,7 @@ class ActorRuntime:
         result = None
         exception_caught = None
 
-        # Start harness metrics + unifiedllm bridge (cleaned up in finally below)
+        # Start harness metrics (cleaned up in finally below)
         _hm_ctx = _harness_metrics_lifecycle(should_trace)
         _hm_ctx.__enter__()
 
@@ -2797,11 +2732,10 @@ class ActorRuntime:
         stay as render_context fallback until provider usage is written after a
         successful call.
 
-        The window comes from the LLM's capabilities. The reply ceiling is
-        fixed when the LLM is loaded and stays inside it, so the reply reserve
-        is the truncation configuration's explicitly labelled planning reserve
-        (an old client still reports its own limits). The usable window is
-        ``context_window - reserve``.
+        The window comes from the LLM's capabilities. The reply reserve is the
+        reply ceiling the LLM was loaded with or the truncation configuration's
+        planning reserve, whichever is larger (see ``llm_context_limits``). The
+        usable window is ``context_window - reserve``.
         """
         llm_client = llm_client if llm_client is not None else _current_llm_var.get()
         limits = self._update_context_limits(llm_client)
@@ -2811,8 +2745,8 @@ class ActorRuntime:
         effective_context_limit = tc.max_context_tokens
         ctx_window = limits.context_window
 
-        # Output-token reserve (see docstring): the planning reserve, or the
-        # reply ceiling an old client reports.
+        # Output-token reserve (see docstring): the loaded reply ceiling or the
+        # planning reserve, whichever is larger.
         reserved_output = limits.reserved_output_tokens
 
         # Default (unconfigured) context budget: up to half the USABLE window
@@ -2862,11 +2796,6 @@ class ActorRuntime:
         except ContextAssemblyError:
             raise
         except Exception as exc:
-            from nooa.runtime._legacy_llm import is_legacy_error
-
-            # TODO(remove-unifiedllm): the old stack's replay error, raised rendering its turns.
-            if is_legacy_error(exc, "nooa.unifiedllm.errors", "ReasoningReplayError"):
-                raise
             raise ContextAssemblyError(
                 f"Rendering assembled context failed: {type(exc).__name__}: {exc}"
             ) from exc
@@ -2896,11 +2825,9 @@ class ActorRuntime:
         # the call. Until then, keep render_context's local estimate as a fallback
         # for diagnostics and context-window error recovery.
         from nooa.context_blocks.formatter import TurnsProviderFormatter
-        from nooa.runtime._legacy_llm import old_formatted_messages
 
         request = _BuiltRequest(
             turns=TurnsProviderFormatter().format(result.messages),
-            legacy_messages=old_formatted_messages(llm_client, result.messages),
             event_ids=frozenset(item.id for item in blocks if isinstance(item, EventBase)),
             dynamic_context=_dynamic_context_trace_snapshot(tuple(blocks), result.messages),
             stats=result.stats.model_copy(

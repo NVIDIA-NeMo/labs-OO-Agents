@@ -35,9 +35,8 @@ tools). The agent's own model must meet its ``require=`` and what the
 strategies of its generated methods need, so a model without tools is
 refused when it is given to an agent whose methods use CodeAct.
 
-TODO(remove-unifiedllm): an old ``nooa.unifiedllm`` client (any object with the old
-``acall``) is still accepted and goes through ``nooa.runtime._legacy_llm``;
-its requirements are not checked.
+Any other value (for example an object of another LLM client library) is a
+``TypeError``: wrap it in a ``nooa.llm`` adapter and load it with ``load_llm``.
 
 Standalone ``@strategy`` functions (no ``self`` parameter) have no instance
 to bind against, so they reject callables at decoration time; aliases are
@@ -59,20 +58,10 @@ _INSTANCE_LLM_CACHE_ATTR = "_strategy_llm_alias_cache"
 
 
 def is_llm(spec: Any) -> bool:
-    """True if *spec* is an ``LLM`` (or, for now, an old client) rather than a resolver.
-
-    Classes are never LLMs: ``hasattr(SomeClientClass, "acall")`` is true
-    for the unbound function, and treating the class as a client would fail
-    deep inside generation.
-    """
+    """True if *spec* is a ``nooa.llm.LLM`` rather than an alias or a resolver."""
     from nooa.llm import LLM
 
-    if isinstance(spec, LLM):
-        return True
-    if inspect.isclass(spec):
-        return False
-    # TODO(remove-unifiedllm): old clients, bridged by nooa.runtime._legacy_llm.
-    return callable(getattr(spec, "acall", None))
+    return isinstance(spec, LLM)
 
 
 def check_llm(
@@ -87,16 +76,20 @@ def check_llm(
     ``subject`` says who needs the model, for example ``"'analyze'"`` or
     ``"agent Researcher"``.
 
-    TODO(remove-unifiedllm): old clients are not checked; once they are gone,
-    callers can call ``check_requirements`` directly.
+    Raises:
+        TypeError: ``llm`` is not a ``nooa.llm.LLM``.
+        ConfigError: ``llm`` lacks a capability ``require`` names.
     """
+    if not is_llm(llm):
+        raise TypeError(
+            f"{subject} needs an LLM (from nooa.llm.load_llm) or a model alias, "
+            f"got {type(llm).__name__}"
+        )
     if require is None:
         return
-    from nooa.llm import LLM
     from nooa.llm.requirements import check_requirements
 
-    if isinstance(llm, LLM):
-        check_requirements(require, llm.capabilities, alias=llm.model, needed_by=subject)
+    check_requirements(require, llm.capabilities, alias=llm.model, needed_by=subject)
 
 
 def merge_requirements(*requires: Requirements | Need | None) -> Requirements | Need | None:

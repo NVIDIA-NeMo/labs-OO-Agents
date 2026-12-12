@@ -301,35 +301,14 @@ class TestTokenBudgetIntegration:
         chars→tokens ratio rather than the LLM tokenizer, so no count_tokens
         method is required (the old RuntimeError contract was removed).
         """
-        import json
+        from nooa.llm.testing import fake_llm, tool_reply
 
-        from nooa.llm import ToolCall
-        from nooa.llm_types import LLMResponse
-
-        class NoCountLLM:
-            """Minimal fake LLM without count_tokens — returns a return_result."""
-
-            model = "no-count-model"
-
-            async def acall(self, messages, tools=None, output_model=None, **kwargs):
-                return LLMResponse(
-                    raw_response=None,
-                    content="",
-                    tool_calls=[
-                        ToolCall(
-                            id="call_1",
-                            name="return_result",
-                            arguments=json.dumps({"result": "done"}),
-                        )
-                    ],
-                    finish_reason="tool_calls",
-                    reasoning=None,
-                    usage={"prompt_tokens": 11, "completion_tokens": 3},
-                )
+        # The fake adapter has no tokenizer.
+        llm = fake_llm(tool_reply("return_result", {"result": "done"}))
 
         class TestAgent(
             Agent,
-            llm=NoCountLLM(),
+            llm=llm,
             truncation=TruncationConfig(max_context_tokens=100_000),
         ):
             async def answer(self, question: str) -> str: ...
