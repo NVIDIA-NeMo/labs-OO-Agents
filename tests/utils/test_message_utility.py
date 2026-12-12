@@ -157,7 +157,7 @@ async def test_expansion_forbidden_private_access():
     """Test that private attribute access works (no sandboxing)."""
     agent_instance = AgentUnderTest()
 
-    text = "Private: {self._agent_id}"
+    text = "Private: {self._llm}"
 
     # Private attributes are accessible (no sandboxing)
     result = await agent_instance.runtime.expand_variables(text)

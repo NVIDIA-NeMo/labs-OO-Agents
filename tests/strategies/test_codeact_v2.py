@@ -16,6 +16,7 @@ from nooa.context_blocks import (
     ToolCallEvent,
 )
 from nooa.events import PythonOutput, Task
+from nooa.llm.testing import fake_llm
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.codeact_v2 import CodeActV2
 from nooa.unifiedllm import (
@@ -967,7 +968,7 @@ async def test_python_cell_owns_the_single_static_execution_context():
     call = CurrentCall(
         id="test", method_name="run", decorator="strategy", strategy=strategy_instance
     )
-    blocks = await view.instruction_blocks(Agent(llm=object()), call)
+    blocks = await view.instruction_blocks(Agent(llm=fake_llm()), call)
     assert "execution_context" not in blocks
     assert blocks["python_cell_context"].prefix is True
     assert blocks["python_cell_state"].prefix is False

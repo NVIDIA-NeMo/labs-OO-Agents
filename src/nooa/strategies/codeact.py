@@ -745,6 +745,13 @@ class CodeActStrategy(CompositeStrategy):
         """Strategy name."""
         return "CODEACT"
 
+    @property
+    def llm_requirements(self) -> Any:
+        """CodeAct passes its tools on every call, so the model must support tools."""
+        from nooa.llm.requirements import Need
+
+        return Need.TOOLS
+
     def _get_truncation_config(self, runtime: RuntimeServices) -> Any:
         """Get the active runtime config, including method-level overrides."""
         return runtime.truncation_config
