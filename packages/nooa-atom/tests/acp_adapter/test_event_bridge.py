@@ -70,6 +70,7 @@ class _FakeSession:
         self.handle = SimpleNamespace(update_usage=lambda usage: None)
         self._emit = self.emit
         self._pending_model = None
+        self._llm_factory = None
         agent.event_manager.on("*", self._on_agent_event)
 
     def _on_agent_event(self, event: Any) -> None:
@@ -92,6 +93,9 @@ class _FakeSession:
 
     def model_info(self) -> Any:
         return Session.model_info(self)  # type: ignore[arg-type]
+
+    def _can_reload(self) -> bool:
+        return Session._can_reload(self)  # type: ignore[arg-type]
 
     def limits(self) -> Any:
         return Session.limits(self)  # type: ignore[arg-type]

@@ -464,14 +464,13 @@ class ModelInfo(BaseModel):
 
     ``reasoning_levels`` is empty when the client declares none;
     ``reasoning_level`` is ``None`` when none was chosen, so the model
-    uses ``reasoning_default`` (or its own default when that is ``None``).
+    uses its own default.
     """
 
     alias: str = ""
     context_window: int | None = None
     reasoning_level: str | None = None
     reasoning_levels: list[str] = Field(default_factory=list)
-    reasoning_default: str | None = None
 
 
 PlanStatus = Literal["pending", "in_progress", "completed"]

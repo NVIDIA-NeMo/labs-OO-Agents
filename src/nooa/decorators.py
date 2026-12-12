@@ -59,7 +59,7 @@ def strategy(
         llm: Optional LLM override for this method. One of:
             - a loaded ``nooa.llm.LLM`` (fixed at import time and shared by
               every instance of the class)
-            - a model alias from the LLM config (loaded with
+            - a model alias from the model config (loaded with
               ``nooa.llm.load_llm`` on the first call per agent instance, then
               cached on it, so nothing is loaded at import time)
             - a callable taking the agent instance and returning an ``LLM``

@@ -10,7 +10,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from nooa.context_blocks import RenderConfig
-from nooa.interactive import DEFAULT_MODEL, SummarizationConfig
+from nooa.interactive import SummarizationConfig
 from nooa_atom.skills.reflection import ReflectionConfig
 from nooa_atom.workspace.settings import load_skills_dirs
 
@@ -29,7 +29,9 @@ class AtomOptions(BaseModel):
     agent_spec: str | None = None
     skills_dirs: list[Path] = Field(default_factory=list)
     additional_skills_dirs: list[Path] = Field(default_factory=list)
-    default_model: str = DEFAULT_MODEL
+    default_model: str | None = None
+    """The model alias a session uses when none is named (``NOOA_MODEL`` wins);
+    ``None``: the first configured alias."""
     active_skills: list[str] = Field(default_factory=list)
     inactive_skills: list[str] = Field(default_factory=list)
     mcp_file: Path = Path(".mcp.json")

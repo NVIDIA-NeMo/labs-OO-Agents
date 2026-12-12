@@ -12,15 +12,23 @@ from nooa_atom.agent.factory import default_llm_factory
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore
-from nooa_atom.workspace.models import llm_config_files, workspace_llm_client, workspace_models
+from nooa_atom.workspace.models import (
+    load_workspace_llm,
+    model_config_files,
+    workspace_models,
+)
+
+from nooa.llm import LLM, ConfigError
 
 
 def write_models(path: Path, **aliases: str) -> Path:
-    """Write an ``llm_config.yaml`` mapping each alias to a ``model_name``."""
+    """Write an ``model_config.yaml`` mapping each alias to an ``openai-chat`` model."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = ["models:"]
-    for alias, model_name in aliases.items():
-        lines += [f"  {alias}:", f"    model_name: {model_name}"]
+    for alias, model in aliases.items():
+        lines += [f"  {alias}:", "    adapter: openai-chat", f"    model: {model}"]
+        # Atom's turns run CodeAct, which needs tools.
+        lines += ["    capabilities:", "      tools: true"]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     # A same-size rewrite within one clock tick must still be seen.
     stamp = time.time_ns() + 2_000_000_000
@@ -29,13 +37,13 @@ def write_models(path: Path, **aliases: str) -> Path:
 
 
 def workspace_file(workspace: Path) -> Path:
-    return workspace / ".nooa" / "llm_config.yaml"
+    return workspace / ".nooa" / "model_config.yaml"
 
 
 @pytest.fixture(autouse=True)
 def _no_outside_config(tmp_path, monkeypatch):
     """No env file and an empty package-project directory unless a test adds one."""
-    monkeypatch.delenv("NEMO_OO_LLM_CONFIG", raising=False)
+    monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
     monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path / "package-project"))
 
 
@@ -48,15 +56,35 @@ def workspace(tmp_path):
 
 def test_a_workspace_only_alias_is_offered_and_resolves(workspace):
     write_models(workspace_file(workspace), mine="openai/mine-model")
-    assert workspace_models(workspace)["mine"]["model_name"] == "openai/mine-model"
-    assert workspace_llm_client("mine", workspace).model == "openai/mine-model"
+    assert workspace_models(workspace)["mine"]["model"] == "openai/mine-model"
+    llm = load_workspace_llm("mine", workspace)
+    assert isinstance(llm, LLM) and llm.model == "openai/mine-model"
+
+
+def test_a_workspace_model_loads_with_the_settings_and_no_limiter(workspace):
+    write_models(workspace_file(workspace), mine="mine-model")
+    llm = load_workspace_llm("mine", workspace, max_output_tokens=2048)
+    assert llm.max_output_tokens == 2048
+    assert llm._limiter is None  # unlimited admission, as before nooa.llm
+
+
+def test_a_workspace_model_carries_its_reasoning_level_for_traces(workspace):
+    path = workspace_file(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "models:\n  mine:\n    adapter: openai-chat\n    model: mine-model\n"
+        "    capabilities:\n      reasoning_levels: [low, high]\n",
+        encoding="utf-8",
+    )
+    assert load_workspace_llm("mine", workspace, reasoning_level="high").reasoning_level == "high"
+    assert load_workspace_llm("mine", workspace).reasoning_level is None
 
 
 def test_an_alias_added_later_is_seen_without_a_restart(workspace):
     write_models(workspace_file(workspace), first="openai/first")
     assert "second" not in workspace_models(workspace)
     write_models(workspace_file(workspace), first="openai/first", second="openai/second")
-    assert workspace_models(workspace)["second"]["model_name"] == "openai/second"
+    assert workspace_models(workspace)["second"]["model"] == "openai/second"
 
 
 def test_a_workspace_file_created_later_is_seen(workspace):
@@ -66,13 +94,13 @@ def test_a_workspace_file_created_later_is_seen(workspace):
 
 
 def test_unchanged_files_are_not_read_again(workspace, monkeypatch):
-    import nooa_atom.workspace.models as models
+    from nooa.llm import loader
 
     write_models(workspace_file(workspace), mine="openai/mine-model")
     workspace_models(workspace)
     reads: list[Path] = []
-    real = models._read_models
-    monkeypatch.setattr(models, "_read_models", lambda path: reads.append(path) or real(path))
+    real = loader.read_llm_config
+    monkeypatch.setattr(loader, "read_llm_config", lambda files: reads.extend(files) or real(files))
     workspace_models(workspace)
     assert reads == []
 
@@ -80,17 +108,17 @@ def test_unchanged_files_are_not_read_again(workspace, monkeypatch):
 def test_the_env_file_wins_then_the_workspace_then_the_user(
     workspace, tmp_path, _user_dir, monkeypatch
 ):
-    user = write_models(_user_dir / "llm_config.yaml", shared="openai/user", only_user="u")
-    project = write_models(tmp_path / "package-project" / "llm_config.yaml", shared="openai/pkg")
+    user = write_models(_user_dir / "model_config.yaml", shared="openai/user", only_user="u")
+    project = write_models(tmp_path / "package-project" / "model_config.yaml", shared="openai/pkg")
     own = write_models(workspace_file(workspace), shared="openai/workspace")
-    assert workspace_models(workspace)["shared"]["model_name"] == "openai/workspace"
-    assert workspace_models(workspace)["only_user"]["model_name"] == "u"
-    assert llm_config_files(workspace) == [user.resolve(), project.resolve(), own.resolve()]
+    assert workspace_models(workspace)["shared"]["model"] == "openai/workspace"
+    assert workspace_models(workspace)["only_user"]["model"] == "u"
+    assert model_config_files(workspace) == [user.resolve(), project.resolve(), own.resolve()]
 
     env = write_models(tmp_path / "env.yaml", shared="openai/env")
-    monkeypatch.setenv("NEMO_OO_LLM_CONFIG", str(env))
-    assert workspace_models(workspace)["shared"]["model_name"] == "openai/env"
-    assert llm_config_files(workspace)[-2:] == [own.resolve(), env.resolve()]
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", str(env))
+    assert workspace_models(workspace)["shared"]["model"] == "openai/env"
+    assert model_config_files(workspace)[-2:] == [own.resolve(), env.resolve()]
 
 
 def test_an_alias_of_workspace_a_does_not_resolve_in_workspace_b(tmp_path):
@@ -99,9 +127,10 @@ def test_an_alias_of_workspace_a_does_not_resolve_in_workspace_b(tmp_path):
     two.mkdir()
     assert "a_only" in workspace_models(one)
     assert "a_only" not in workspace_models(two)
-    assert workspace_llm_client("a_only", one).model == "openai/a-model"
-    # Not a registered alias in B: passed through to litellm as a model name.
-    assert workspace_llm_client("a_only", two).model == "a_only"
+    assert load_workspace_llm("a_only", one).model == "openai/a-model"
+    # Not an alias in B: a config error naming it (no fallback to a provider model name).
+    with pytest.raises(ConfigError, match="a_only"):
+        load_workspace_llm("a_only", two)
 
 
 def test_the_default_llm_factory_resolves_workspace_aliases(tmp_path):
@@ -110,21 +139,29 @@ def test_the_default_llm_factory_resolves_workspace_aliases(tmp_path):
     two.mkdir()
     make = default_llm_factory()
     assert make("a_only", one).model == "openai/a-model"
-    assert make("a_only", two).model == "a_only"
+    with pytest.raises(ConfigError, match="a_only"):
+        make("a_only", two)
+
+
+def test_the_default_llm_factory_resolves_the_default_alias(tmp_path, monkeypatch):
+    write_models(workspace_file(tmp_path), fallback="openai/f")
+    monkeypatch.setenv("NOOA_MODEL", "fallback")
+    make = default_llm_factory()
+    assert make.resolve(None, tmp_path) == "fallback"
+    assert make.resolve("other", tmp_path) == "other"
+    assert make(None, tmp_path).model == "openai/f"
 
 
 async def test_a_headless_registry_builds_a_workspace_only_alias(workspace, tmp_path):
     """The registry a headless host builds with default_llm_factory() (run_task does).
 
-    The client carries the alias's reasoning levels, which the ACP reasoning option shows.
+    The model's capabilities list its reasoning levels, which the ACP reasoning option shows.
     """
     own = workspace_file(workspace)
     own.parent.mkdir()
     own.write_text(
-        "models:\n  mine:\n    model_name: openai/mine-model\n"
-        "    reasoning_levels:\n"
-        "      low: {reasoning: {effort: low}}\n"
-        "      high: {reasoning: {effort: high}}\n"
+        "models:\n  mine:\n    adapter: openai-chat\n    model: openai/mine-model\n"
+        "    capabilities:\n      tools: true\n      reasoning_levels: [low, high]\n"
     )
     registry = SessionRegistry(
         SessionStore(tmp_path / "sessions"),
@@ -140,3 +177,11 @@ async def test_a_headless_registry_builds_a_workspace_only_alias(workspace, tmp_
         assert root.model_info().reasoning_levels == ["low", "high"]
     finally:
         await registry.close_all()
+
+
+def test_an_old_llm_config_file_is_not_read_and_the_error_says_to_rename(workspace):
+    old = write_models(workspace / ".nooa" / "llm_config.yaml", mine="openai/mine-model")
+    assert workspace_models(workspace) == {}
+    with pytest.raises(ConfigError, match=r"rename the file to model_config\.yaml") as info:
+        load_workspace_llm("mine", workspace)
+    assert str(old) in str(info.value)

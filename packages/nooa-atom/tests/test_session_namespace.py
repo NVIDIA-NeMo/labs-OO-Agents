@@ -229,6 +229,28 @@ async def wait_idle(root):
     await asyncio.wait_for(poll(), 10)
 
 
+async def test_the_reflection_loads_its_model_with_a_2048_token_reply_ceiling(tmp_path):
+    from nooa.llm.testing import fake_llm
+
+    agent = AtomAgent(cwd=tmp_path, llm=fake_llm(strict=False))
+    try:
+        assert agent._reflection_model() is agent.llm  # no loader: the agent's model
+        loads = []
+        reflection_llm = fake_llm(strict=False)
+        agent.set_model_loader(lambda **settings: loads.append(settings) or reflection_llm)
+        assert agent._reflection_model() is reflection_llm
+        assert agent._reflection_model() is reflection_llm  # loaded once per model
+        assert loads == [{"max_output_tokens": 2048}]
+
+        def broken(**settings):
+            raise ValueError("no such level")
+
+        agent.set_model_loader(broken)  # a new model: loaded again, and failing
+        assert agent._reflection_model() is agent.llm
+    finally:
+        await agent.aclose()
+
+
 def reflection(**fields):
     import json
 
@@ -290,8 +312,7 @@ async def test_accepted_done_reflects_archives_and_drops_only_proposed_variable(
         reflection_model = llm.calls[1].output_model
         assert len(llm.calls) == 2 and reflection_model is not None
         assert reflection_model.__name__ == "DoneReflectionPlan"
-        # TODO(PR 5, host step): the reflection's own 2048-token LLM comes back
-        # when Atom loads nooa.llm LLMs; strategies no longer set max_tokens.
+        # A model the host gave has no loader: the reflection uses it as it is.
         assert "TOOL_EVIDENCE_73100" in str(llm.calls[1].messages)
         assert root.info.usage.input_tokens >= 11 and root.info.usage.output_tokens >= 7
         assert await root.prompt("next") == NeedInput(question="retained helper works")

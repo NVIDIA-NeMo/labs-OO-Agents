@@ -663,14 +663,13 @@ item has already reached the consumer at that point, so resume cannot magically
 replay it in memory. Close/reopen can replay its never-recorded consumption; external
 side effects may already have occurred. This is not exactly-once execution.
 
-Model selections are persisted immediately; effective model info/options change
-only on successful activation. Pending activation is attempted once, not implicitly
-retried every turn. A failed activation restores the old client and retains the new
-client for cleanup. Old/pending/failed clients remain owned across cancelled disposal
-or metadata failure; clients shared with children are retired until children close.
-A hung old-client close is cancellable preparation with input still queued and old
-cleanup ownership retained. Final resource close requires cooperative clients; there
-is no timeout/forced-disposal policy in this change.
+Model selections are saved at once; the session switches to the new model right
+before its next turn, and a running turn keeps its model. The switch is attempted
+once, not retried every turn: if it fails, the session keeps its previous model.
+Switching does not close the previous model (a child may still share it); models
+are not closed per session, and the host closes the shared connections once at
+shutdown (`nooa.llm.close_llm_connections`). Input stays queued when preparing a
+turn fails.
 
 ### Compatibility and scope
 
