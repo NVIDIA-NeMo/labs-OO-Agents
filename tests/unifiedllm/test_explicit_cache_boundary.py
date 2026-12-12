@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stable-prefix boundaries from dynamic context to provider wire payload."""
 
-import copy
 import json
 from types import SimpleNamespace
 from typing import Literal
@@ -139,19 +138,6 @@ async def test_fake_client_consumes_boundaries_like_provider_clients(asynchronou
     assert client.last_messages == [message]
     assert json.loads(json.dumps(client.last_messages)) == [message]
     assert isinstance(history[0], CacheBoundary)
-
-
-def test_edited_relay_boundary_is_not_reinterpreted_as_cache_policy():
-    from nooa.nemo_relay_middleware import _reconcile_messages
-
-    boundary = CacheBoundary()
-    public = boundary.public_message()
-    public["nooa_cache_boundary"] = False
-    messages = _reconcile_messages([boundary], [public])
-    assert messages[0] is public
-    with ResponsesClient("openai/gpt-5.6") as client:
-        with pytest.raises(ValueError, match="Pass CacheBoundary"):
-            client._transform_messages(messages)
 
 
 def test_renderer_emits_a_standalone_boundary_before_provider_formatting():
@@ -1053,33 +1039,39 @@ async def test_codeact_v2_runtime_growing_http_prefix_retains_checkpoints(
 
     async def round_trip_middleware(ctx, nxt):
         # Actual llm_call interception, not a manually constructed context.
-        assert sum(isinstance(message, CacheBoundary) for message in ctx.messages) == 1
-        public = [dict(message) for message in ctx.messages]
-        assert any(prefix in text for text in strings(public))
-        # Deepcopy duplicates containers, not the six-MB immutable string. Keep
-        # only one snapshot at a time instead of serializing multiple huge copies.
-        before = copy.deepcopy(public)
-        turns = [
-            (i, message)
-            for i, message in enumerate(ctx.messages)
-            if isinstance(message, LLMResponse)
+        from nooa.llm import CacheBoundary as TurnBoundary
+        from nooa.llm import Input, Instructions, Output
+        from nooa.llm_types import LLMResponse as StoredTurn
+
+        request = ctx.request
+        assert sum(isinstance(turn, TurnBoundary) for turn in request.turns) == 1
+        texts = [
+            text
+            for turn in request.turns
+            if isinstance(turn, (Instructions, Input))
+            for text in ([turn.text] if isinstance(turn, Instructions) else turn.parts)
+            if isinstance(text, str)
         ]
-        native_before = [message.model_dump(mode="json") for _, message in turns]
+        assert any(prefix in text for text in texts)
+        outputs = [(i, turn) for i, turn in enumerate(request.turns) if isinstance(turn, Output)]
+        turns = list(request.turns)
+        # Each model turn goes through SQLite and back before it is sent.
         with SQLiteStorageManager(database) as storage:
-            for i, message in turns:
+            for i, turn in outputs:
                 if storage.event_backend.get(str(i)) is None:
-                    storage.event_backend.store(str(i), message)
+                    storage.event_backend.store(
+                        str(i), StoredTurn(parts=turn.parts, replay_scope=turn.replay_scope)
+                    )
         with SQLiteStorageManager(database) as storage:
-            for i, message in turns:
+            for i, turn in outputs:
                 loaded = storage.event_backend.get(str(i))
-                assert loaded is not message and loaded.raw_response is None
-                assert loaded.parts == message.parts
-                assert loaded.replay_scope == message.replay_scope
-                ctx.messages[i] = loaded
+                assert loaded.raw_response is None
+                assert loaded.parts == turn.parts
+                assert loaded.replay_scope == turn.replay_scope
+                turns[i] = loaded.output
+        ctx.request = request.model_copy(update={"turns": tuple(turns)})
         result = await nxt(ctx)
-        assert [dict(message) for message in ctx.messages] == before
-        assert [message.model_dump(mode="json") for _, message in turns] == native_before
-        middleware_calls.append(len(turns))
+        middleware_calls.append(len(outputs))
         return result
 
     agent = TestAgent()

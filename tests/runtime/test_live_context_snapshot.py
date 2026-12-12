@@ -162,6 +162,12 @@ async def test_a_retry_after_a_context_window_error_does_not_record_another_snap
         scripted_responses=[cell("x = 1", "call_1"), cell("return_result(str(x))", "call_2")]
     )
     agent = _agent(llm, every_n=5)
+
+    class Summarizer:
+        async def compact_now(self):
+            return True  # permits the one retry; the history stays as it is
+
+    agent._summarizers = [Summarizer()]
     try:
         assert await agent.count() == "1"
         assert len(_snapshots(agent)) == 1

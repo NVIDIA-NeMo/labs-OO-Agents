@@ -7,16 +7,13 @@ import asyncio
 import contextvars
 import copy
 import dataclasses
-import hashlib
 import inspect
 import io
 import logging
-import math
-import re as _re
 import time
 import types
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -41,8 +38,9 @@ if TYPE_CHECKING:
         DecisionResponse,
         UnifiedDecisionModel,
     )
+    from nooa.llm import Tool
+    from nooa.runtime.context_limits import ContextLimits
     from nooa.runtime.restrictions import RestrictionsConfig
-    from nooa.unifiedllm.limits import ContextLimits
 
 from nooa.errors.formatting import rewrite_never_awaited_warnings
 from nooa.events import (
@@ -56,6 +54,7 @@ from nooa.events import (
     LLMCallStart,
     SystemPrompt,
 )
+from nooa.llm.errors import ContextExceeded
 from nooa.llm_types import CacheBoundary, LLMResponse, LLMUsage
 from nooa.runtime.cell_deadline import run_with_deadline
 from nooa.runtime.context_vars import (
@@ -80,15 +79,6 @@ from nooa.runtime.request_recovery import RequestRecovery, request_recoveries_fo
 logger = logging.getLogger(__name__)
 
 _MISSING = object()
-
-
-def _derive_prompt_cache_key(agent_id: str, strategy_tag: str) -> str:
-    """Return a stable cache shard key within the OpenAI 64-character limit."""
-    digest = hashlib.blake2s(
-        f"{agent_id}-{strategy_tag}".encode(),
-        digest_size=16,
-    ).hexdigest()
-    return f"nooa-{digest}"
 
 
 @contextmanager
@@ -208,168 +198,9 @@ def _record_system_prompt(event_manager: Any, messages: list[Any], generation_id
         )
 
 
-# ---------------------------------------------------------------------------
-# Shared collapse/archival helpers (L4 boundary + error-driven archival)
-# ---------------------------------------------------------------------------
-
-# When the LLM API returns a context-window error, archive events until utilization
-# drops to this fraction of the token budget cap. Lower = more headroom before re-triggering.
-_ARCHIVE_TARGET_UTILIZATION = 0.60
-
 # Cold-start chars→tokens ratio (~4 chars per token) used before any provider
 # response has calibrated _tokens_per_char from real usage.
 _DEFAULT_TOKENS_PER_CHAR = 0.25
-
-
-def _collapse_oldest(
-    event_manager: Any,
-    active_tags: list[str],
-    target: int,
-    summary_text: str,
-    *,
-    log_prefix: str = "collapse",
-) -> int:
-    """Collapse the *target* oldest active events in one shot.
-
-    Collapses a single contiguous range from the start of active_tags,
-    producing one summary event instead of many tiny fragments.
-
-    Returns the number of events actually archived.
-    """
-    if target <= 0:
-        return 0
-    n = min(target, len(active_tags))
-    if n <= 0:
-        return 0
-    try:
-        event_manager.collapse(active_tags[0], active_tags[n - 1], summary_text=summary_text)
-        return n
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(
-            "%s failed for %s..%s: %s", log_prefix, active_tags[0], active_tags[n - 1], exc
-        )
-        return 0
-
-
-# ---------------------------------------------------------------------------
-# ContextWindowExceededError recovery helpers
-# ---------------------------------------------------------------------------
-
-_MIN_RECOVERY_OUTPUT_TOKENS = 1024
-
-
-_PROMPT_TOKENS_RE = _re.compile(
-    r"(?:prompt|request)[^0-9]*"
-    # "contains/has N tokens" (OpenAI/NVIDIA) OR
-    # "is too long: N tokens" (Anthropic / Azure-Anthropic gateway)
-    r"(?:contains?|has|is\s+too\s+long\s*:?)\s+(?:at\s+least\s+)?(\d[\d,]*)\s*(?:input\s+)?tokens",
-    _re.IGNORECASE,
-)
-
-_CONTEXT_WINDOW_TOKENS_RE = _re.compile(
-    r"maximum\s+context\s+length\s+is\s+(\d[\d,]*)\s+tokens"
-    r"|context\s+window\s+of\s+(?:this\s+model\s+is\s+)?(\d[\d,]*)\s+tokens"
-    r"|(\d[\d,]*)\s+tokens\s*>\s*(\d[\d,]*)\s+maximum",
-    _re.IGNORECASE,
-)
-
-
-def _is_context_window_error(exc: BaseException) -> bool:
-    """Recognize context-window errors using typed and provider-normalized signals."""
-    try:
-        from litellm.exceptions import ContextWindowExceededError
-    except Exception:  # pragma: no cover - litellm is optional at import time
-        ContextWindowExceededError = None  # type: ignore[assignment]
-
-    seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if ContextWindowExceededError is not None and isinstance(cur, ContextWindowExceededError):
-            return True
-
-        name = type(cur).__name__.lower()
-        msg = str(cur).lower()
-        if (
-            "contextwindowexceeded" in name
-            or "context length" in msg
-            or "context_length_exceeded" in msg
-            or "context window" in msg
-            # Anthropic / Azure-Anthropic gateway phrasing, surfaced as a
-            # BadRequestError rather than a typed ContextWindowExceededError:
-            #   "prompt is too long: 1017198 tokens > 1000000 maximum"
-            or "prompt is too long" in msg
-        ):
-            return True
-        cur = cur.__cause__ or cur.__context__
-    return False
-
-
-def _parse_prompt_tokens(exc: BaseException) -> int | None:
-    """Extract prompt token count from a ContextWindowExceededError chain."""
-    seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        m = _PROMPT_TOKENS_RE.search(str(cur))
-        if m:
-            return int(m.group(1).replace(",", ""))
-        cur = cur.__cause__ or cur.__context__
-    return None
-
-
-def _parse_context_window_tokens(exc: BaseException) -> int | None:
-    """Extract model context-window size from a ContextWindowExceededError chain."""
-    seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        m = _CONTEXT_WINDOW_TOKENS_RE.search(str(cur))
-        if m:
-            # Alternatives capture either the window directly or "input > maximum".
-            for group in reversed(m.groups()):
-                if group:
-                    return int(group.replace(",", ""))
-        cur = cur.__cause__ or cur.__context__
-    return None
-
-
-def _context_window_for_error(
-    llm_client: Any, exc: BaseException, params: dict[str, Any] | None = None
-) -> int | None:
-    """Return the provider-reported context window, falling back to the client."""
-    reported = _parse_context_window_tokens(exc)
-    if reported:
-        return reported
-    if params is not None:
-        from nooa.unifiedllm.limits import context_limits_for
-
-        return context_limits_for(llm_client, params).context_window
-    return getattr(llm_client, "context_window", None)
-
-
-def _compute_reduced_max_tokens(
-    exc: BaseException,
-    ctx_window: int | None,
-    original_max_tokens: int | None,
-) -> int | None:
-    """Compute reduced max_tokens for context window recovery.
-
-    Returns the reduced value, or None if recovery is not possible.
-    """
-    prompt_tok = _parse_prompt_tokens(exc)
-    if ctx_window and prompt_tok:
-        margin = max(int(ctx_window * 0.02), 256)
-        reduced = ctx_window - prompt_tok - margin
-    elif ctx_window and original_max_tokens:
-        reduced = original_max_tokens // 2
-    else:
-        return None
-    if original_max_tokens:
-        reduced = min(reduced, original_max_tokens)
-    if reduced < _MIN_RECOVERY_OUTPUT_TOKENS:
-        return None
-    return reduced
 
 
 def _strip_blocked_modules(
@@ -526,7 +357,11 @@ def _render_capture(stream: Any, capture: "CaptureConfig") -> str:
 class _BuiltRequest:
     """One request as the view built it: the messages and what they were built from."""
 
+    # The request as the configured provider formatter renders it (OpenAI
+    # shape by default): the trace and hook view of the request.
     messages: list[dict[str, Any] | LLMResponse | CacheBoundary]
+    # The same request as ``nooa.llm`` turns: what is sent.
+    turns: tuple[Any, ...]
     # Ids of the events the view placed in this request.
     event_ids: frozenset[str]
     # The trailing context, as recorded on the response for tracing.
@@ -705,92 +540,6 @@ class ActorRuntime:
             self._generation_lock = asyncio.Lock()
             self._generation_lock_loop = loop
 
-    def _archive_on_context_error(
-        self,
-        ctx_window: int | None,
-        exc: BaseException | None = None,
-    ) -> None:
-        """Archive oldest events after a ContextWindowExceededError from the API.
-
-        Only called when the LLM actually rejects the request as too large.
-        Uses the last context stats to estimate how many events to shed.
-        """
-        stats = self._last_context_stats
-        if not stats or not ctx_window:
-            return
-        active_tags = list(self.event_manager.keys())
-        n_active = len(active_tags)
-        if n_active == 0:
-            return
-        # Shed against the REAL current prompt size vs a REAL 70% budget of the
-        # USABLE window (model window minus the output-token reserve — the
-        # provider rejected prompt + completion budget, so headroom must
-        # account for the completion too).
-        # After successful calls, stats.total_tokens is provider usage. On a
-        # COLD-START context error (the first call IS the overflow, so no prior
-        # response has reported usage), stats.total_tokens is None — prefer the
-        # authoritative token count the error itself reports; if the error text
-        # omits a parseable count, fall back to chars × the calibrated ratio
-        # (the same chars→tokens estimate used everywhere else) to size the shed.
-        usable_window = max(1, ctx_window - (stats.reserved_output_tokens or 0))
-        cap = int(usable_window * 0.70)
-        target_tok = int(cap * _ARCHIVE_TARGET_UTILIZATION)
-        # Char-based estimates used only when no provider token count exists.
-        events_tok = stats.events_tokens
-        if events_tok is None:
-            events_tok = round(stats.events_chars * self._tokens_per_char)
-        total_tok = stats.total_tokens
-        if total_tok is None:
-            total_tok = round(
-                (stats.context_blocks_chars + stats.events_chars) * self._tokens_per_char
-            )
-        if exc is not None:
-            reported = _parse_prompt_tokens(exc)
-            if reported and reported > total_tok:
-                total_tok = reported
-            elif reported is None and total_tok <= target_tok:
-                # The provider rejected the request, so the prompt exceeded the
-                # true window even if our estimate is still under target and the
-                # error text omits a parseable token count. Shed at least one
-                # average event instead of no-op'ing and retrying the same prompt.
-                avg_event_guess = math.ceil(max(1, events_tok) / max(1, n_active))
-                total_tok = target_tok + max(1, avg_event_guess)
-        tokens_to_shed = max(0, total_tok - target_tok)
-        if tokens_to_shed == 0:
-            return
-        # Only event tokens are archiveable. total_tok may include fixed
-        # tool-schema tokens, and archiving events cannot remove those; using
-        # total_tok - context_blocks here would overestimate per-event size and
-        # under-archive for tool-heavy agents. If attribution says events are
-        # zero-token but active events exist (e.g. structured ToolCallEvents
-        # rendered with content=""), fall back to a prompt-wide average so one
-        # context error does not collapse the entire active history.
-        if events_tok > 0:
-            avg_event_tok = events_tok / max(1, n_active)
-        else:
-            avg_event_tok = total_tok / max(1, n_active)
-        n_to_archive = min(
-            int(math.ceil(tokens_to_shed / max(1, avg_event_tok))),
-            n_active,
-        )
-        if n_to_archive > 0:
-            summary_text = (
-                f"context-window API error: total_tokens={total_tok:,}, "
-                f"cap={cap:,}, archiving {n_to_archive} events to reach "
-                f"{_ARCHIVE_TARGET_UTILIZATION:.0%} utilization"
-            )
-            _collapse_oldest(
-                self.event_manager,
-                active_tags,
-                n_to_archive,
-                summary_text,
-                log_prefix="context-error-archival",
-            )
-            hm = get_harness_metrics()
-            if isinstance(hm, HarnessMetrics):
-                hm.context_limits_events_collapsed += n_to_archive
-                hm.context_limits_tokens_archived += int(n_to_archive * avg_event_tok)
-
     def _included_event_ids(self) -> frozenset[str] | None:
         """IDs of the events the selected view put in the last request.
 
@@ -803,21 +552,25 @@ class ActorRuntime:
         self,
         call: Callable[[], Awaitable[Any]],
         rebuild: Callable[[], Awaitable[None]],
-        recover_context_window: Callable[[BaseException], bool],
     ) -> Any:
         """``await call()``, recovering once each with the registered recoveries, then the window.
 
         The registered recoveries (:mod:`nooa.runtime.request_recovery`, e.g.
-        media's image limit) are asked in order, then the context window:
-        ``recover_context_window(exc)`` archives events and lowers the reply
-        budget (False: re-raise). After a recovery the messages are rebuilt and
-        the call made again, so each retry is covered by the other recoveries.
+        media's image limit) are asked in order, then the context window: on
+        ``ContextExceeded`` the agent's summarizers compact the history
+        (``_compact_for_overflow``); without one the failure propagates.
+        After a recovery the request is rebuilt and the call made again, so
+        each retry is covered by the other recoveries.
         """
 
-        def context_window(exc: BaseException) -> bool | None:
-            return recover_context_window(exc) if _is_context_window_error(exc) else None
+        async def context_window(exc: BaseException) -> bool | None:
+            if not isinstance(exc, ContextExceeded):
+                return None
+            return await self._compact_for_overflow()
 
-        handlers = [recovery.recover for recovery in self._request_recoveries]
+        handlers: list[Callable[[BaseException], Any]] = [
+            recovery.recover for recovery in self._request_recoveries
+        ]
         handlers.append(context_window)
         used = [False] * len(handlers)
         while True:
@@ -828,6 +581,8 @@ class ActorRuntime:
                     if used[index]:
                         continue
                     outcome = handler(exc)
+                    if inspect.isawaitable(outcome):
+                        outcome = await outcome
                     if outcome is None:
                         continue  # not this handler's error
                     used[index] = True
@@ -837,6 +592,30 @@ class ActorRuntime:
                 else:
                     raise
                 await rebuild()
+
+    async def _compact_for_overflow(self) -> bool:
+        """Ask the agent's summarizers to compact the history now; True if one did.
+
+        Called once per request when the model refused it as too long for its
+        context window. A summarizer that can compact on demand
+        (``compact_now``) summarizes the older history at once; the request is
+        then rebuilt and sent again. Without such a summarizer there is no
+        recovery and the failure propagates.
+        """
+        for summarizer in getattr(self.agent, "_summarizers", ()) or ():
+            compact = getattr(summarizer, "compact_now", None)
+            if not callable(compact):
+                continue
+            try:
+                if await compact():
+                    logger.warning(
+                        "context window exceeded: %s compacted the history; retrying once",
+                        type(summarizer).__name__,
+                    )
+                    return True
+            except Exception:
+                logger.warning("forced compaction failed; history is unchanged", exc_info=True)
+        return False
 
     @property
     def _agent_call_stack(self) -> tuple[str | None, ...]:
@@ -1079,71 +858,78 @@ class ActorRuntime:
     async def generate(
         self,
         *,
-        tools: list[dict[str, Any]] | None = None,
+        tools: "Sequence[Tool] | None" = None,
         output_model: type | None = None,
-        **kwargs: Any,
     ) -> tuple[Any, str]:
-        """Build messages from context + events, call LLM (RuntimeServices protocol).
+        """Build the request from context + events, call the LLM (RuntimeServices protocol).
 
-        Builds messages using prompt builder from:
-        - System message: context blocks + strategy.strategy_prompt
-        - Events: conversation events
+        Builds a ``nooa.llm.LLMRequest`` from:
+        - Instructions: context blocks + strategy.strategy_prompt
+        - Turns: conversation events
 
-        Creates an LLMResponse event and adds it to event manager.
+        sends it with ``await llm.acall(request)`` (through the ``llm_call``
+        middleware) and stores the response as an ``LLMResponse`` event.
+        Model settings (reply ceiling, sampling, reasoning level, prompt cache
+        key) belong to the loaded ``LLM``, not to the request.
 
         Args:
-            tools: Optional list of tool definitions.
+            tools: Tools the model may call (``nooa.llm.Tool``).
             output_model: Optional Pydantic model for structured output.
-            **kwargs: Additional LLM options.
 
         Returns:
             Tuple of (LLMResponse, event_id) where:
-            - LLMResponse from unifiedllm with content, reasoning, usage
+            - LLMResponse is the stored assistant turn (content, reasoning, usage)
             - event_id identifies the canonical provider turn for inspection or linking
         """
         if self._current_method is None:
             raise RuntimeError("generate() called with no current method context")
 
-        from nooa.unifiedllm.limits import context_limits_for, reduced_reply_params
+        from nooa.llm.types import LLMRequest
+        from nooa.runtime._legacy_llm import (
+            legacy_llm,
+            new_tool,
+            old_messages,
+            prebuilt_messages,
+            stored_turn,
+        )
+        from nooa.runtime.middleware import LLMCallContext
+        from nooa.runtime.token_usage import acall_counting
 
-        # Build messages from context + events (timers inside _build_messages).
-        # No proactive clamping — recovery is error-driven. If the API rejects
-        # with ContextWindowExceededError, the except handler archives events,
-        # rebuilds messages, and retries.
-        # Each build replaces the whole request: messages, event ids, trailing
+        # Get the LLM from the context var (set by _execute_with_generation).
+        # TODO(remove-unifiedllm): legacy_llm wraps an old client that an agent still holds.
+        llm_client = _current_llm_var.get()
+        if llm_client is None:
+            raise RuntimeError("generate() called with no LLM client in context")
+        llm = legacy_llm(llm_client)
+        call_tools = tuple(new_tool(tool) for tool in tools or ())
+
+        # Build the request from context + events (timers inside _build_request).
+        # No proactive clamping: recovery is error-driven. If the model refuses
+        # the request as too long, the summarizer compacts the history, the
+        # request is rebuilt and sent once more.
+        # Each build replaces the whole request: turns, event ids, trailing
         # context and stats always come from the same render.
-        async def build(
-            params: dict[str, Any] = kwargs,
-            *,
-            call_tools: list[Any] | None = tools,
-            client: Any = None,
-        ) -> _BuiltRequest:
+        async def build() -> _BuiltRequest:
             return await self._build_request(
                 self._current_method,
                 call_args=self._current_call.args if self._current_call else (),
                 call_kwargs=self._current_call.kwargs if self._current_call else {},
-                tools=call_tools,
-                request_params=params,
-                llm_client=client,
+                tools=list(call_tools),
+                llm_client=llm,
             )
 
-        request = await build()
+        built = await build()
         # A limit a recovery learned earlier in this session (e.g. images): keep
         # this request under it. Recoveries see the events the view selected.
         if [recovery for recovery in self._request_recoveries if recovery.before_send()]:
-            request = await build()
+            built = await build()
         _gen_hm = get_harness_metrics()
-
-        # Get LLM client from context var (set by _execute_with_generation)
-        llm_client = _current_llm_var.get()
-        if llm_client is None:
-            raise RuntimeError("generate() called with no LLM client in context")
 
         current_generation_id = self._generation_id_stack[-1] if self._generation_id_stack else None
 
         # Record the system prompt and keep the trailing context captured at
         # render time (both consumed by the ATIF exporter).
-        _record_system_prompt(self.event_manager, request.messages, current_generation_id or "")
+        _record_system_prompt(self.event_manager, built.messages, current_generation_id or "")
 
         # --- Middleware: llm_call -------------------------------------------
         # record_turn() first so turn_count reflects THIS turn (1-indexed) —
@@ -1177,12 +963,8 @@ class ActorRuntime:
                 exception_type=exception_type,
                 turn_number=_llm_event_meta["turn_number"],
                 strategy=_llm_event_meta["strategy"],
-                llm_client=llm_client,
+                llm_client=llm,
             )
-
-        def _emit_llm_start() -> None:
-            _llm_started_ns[0] = time.time_ns()
-            em.add(LLMCallStart(**_llm_event_meta), record=False)
 
         def _emit_llm_end(*, success: bool, exception_type: str | None = None) -> None:
             em.add(
@@ -1192,217 +974,104 @@ class ActorRuntime:
             if not success:
                 _notify_llm_call(exception_type=exception_type)
 
+        def _request_for(request: _BuiltRequest) -> "LLMRequest":
+            return LLMRequest(
+                turns=request.turns,
+                tools=call_tools,
+                output_type=output_model,
+            )
+
+        async def _core_llm(ctx: LLMCallContext) -> LLMCallContext:
+            # Tracing hook fires AFTER middleware pre-processing, so it sees the
+            # final (possibly modified) request, in the OpenAI-shaped trace view.
+            # TODO(remove-unifiedllm): the OpenAI-shaped view goes with the old clients; the
+            # hook then receives the request's turns.
+            messages = built.messages if ctx.request is sent else old_messages(ctx.request.turns)
+            call_before_hook(
+                "on_messages_built",
+                agent=self.agent,
+                method_name=self._current_method.__name__,
+                messages=messages,
+                generation_id=current_generation_id or "",
+                context_stats=built.stats,
+            )
+            assert ctx.client is not None and sent is not None
+            ctx.response = await acall_counting(ctx.client, ctx.request)
+            return ctx
+
         has_mw = bool(em._middleware.get("llm_call"))
-        with _gen_hm.timer("time_llm_call"):
-            if has_mw:
-                from nooa.runtime.middleware import LLMCallContext
+        ctx: LLMCallContext | None = None
+        sent: LLMRequest | None = None  # the request as built, before middleware
 
-                params: dict[str, Any] = {
-                    **kwargs,
-                    "tools": tools,
-                }
-                if output_model is not None:
-                    params["output_model"] = output_model
-                ctx = LLMCallContext(
-                    messages=request.messages,
-                    params=params,
-                    agent=self.agent,
-                    runtime=self,
-                    client=llm_client,
-                    context_view=_current_context_view_var.get(),
-                    event_ids=request.event_ids,
-                )
+        async def _rebuild() -> None:
+            nonlocal built
+            built = await build()
+            _record_system_prompt(self.event_manager, built.messages, current_generation_id or "")
 
-                async def _core_llm(ctx: LLMCallContext) -> LLMCallContext:
-                    self._update_context_limits(ctx.client, ctx.params)
-                    # Tracing hook fires AFTER middleware pre-processing,
-                    # so it sees the final (possibly modified) messages.
-                    call_before_hook(
-                        "on_messages_built",
-                        agent=self.agent,
-                        method_name=self._current_method.__name__,
-                        messages=ctx.messages,
-                        generation_id=current_generation_id or "",
-                        context_stats=request.stats,
-                    )
-                    om = ctx.params.get("output_model", None)
-                    call_params = {k: v for k, v in ctx.params.items() if k != "output_model"}
-                    _mw_strategy = _current_strategy_var.get()
-                    _mw_strategy_tag = (
-                        type(_mw_strategy).__name__ if _mw_strategy is not None else "default"
-                    )
-                    ctx.params.setdefault(
-                        "prompt_cache_key",
-                        _derive_prompt_cache_key(self.agent._agent_id, _mw_strategy_tag),
-                    )
-                    call_params["prompt_cache_key"] = ctx.params["prompt_cache_key"]
-                    ctx.response = await llm_client.acall(
-                        ctx.messages,
-                        output_model=om,
-                        **call_params,
-                    )
-                    return ctx
-
-                _emit_llm_start()
-
-                async def _rebuild_middleware_messages() -> None:
-                    nonlocal request
-                    request = await build(
-                        ctx.params, call_tools=ctx.params.get("tools"), client=ctx.client
-                    )
-                    ctx.messages = request.messages
-                    ctx.event_ids = request.event_ids
-                    _record_system_prompt(
-                        self.event_manager, ctx.messages, current_generation_id or ""
-                    )
-
-                async def _run_middleware() -> LLMCallContext:
+        async def _call() -> LLMCallContext:
+            nonlocal ctx, sent
+            sent = _request_for(built)
+            ctx = LLMCallContext(
+                request=sent,
+                agent=self.agent,
+                runtime=self,
+                client=llm,
+                context_view=_current_context_view_var.get(),
+                event_ids=built.event_ids,
+            )
+            # TODO(remove-unifiedllm): an old client gets the old message list it got before.
+            with prebuilt_messages(sent, built.messages):
+                if has_mw:
                     return await em.run_middleware("llm_call", ctx, _core_llm)
+                return await _core_llm(ctx)
 
-                def _recover_middleware_window(_cw_exc: BaseException) -> bool:
-                    # Always archive first — even if we can't reduce max_tokens,
-                    # shedding events lets the retry (or caller's next attempt) succeed.
-                    _ctx_window = _context_window_for_error(ctx.client, _cw_exc, ctx.params)
-                    self._archive_on_context_error(_ctx_window, exc=_cw_exc)
-                    _reduced = _compute_reduced_max_tokens(
-                        _cw_exc,
-                        _ctx_window,
-                        context_limits_for(ctx.client, ctx.params).reserved_output_tokens,
-                    )
-                    if _reduced is None:
-                        return False
-                    logger.warning(
-                        "context-window recovery (middleware): reducing max_tokens %s -> %d",
-                        ctx.params.get("max_tokens"),
-                        _reduced,
-                    )
-                    ctx.params = reduced_reply_params(ctx.client, ctx.params, _reduced)
-                    return True
+        with _gen_hm.timer("time_llm_call"):
+            _llm_started_ns[0] = time.time_ns()
+            em.add(LLMCallStart(**_llm_event_meta), record=False)
+            try:
+                ctx = await self._call_with_recovery(_call, _rebuild)
+            except Exception as _exc:
+                _emit_llm_end(success=False, exception_type=type(_exc).__name__)
+                raise
+            _emit_llm_end(success=True)
+        result = ctx.response
+        if result is None:
+            raise RuntimeError(
+                "llm_call middleware returned without setting ctx.response. "
+                "Short-circuiting middleware must set ctx.response before returning."
+            )
 
-                try:
-                    ctx = await self._call_with_recovery(
-                        _run_middleware, _rebuild_middleware_messages, _recover_middleware_window
-                    )
-                except Exception as _exc:
-                    _emit_llm_end(success=False, exception_type=type(_exc).__name__)
-                    raise
-                _emit_llm_end(success=True)
-                response = ctx.response
-                if response is None:
-                    raise RuntimeError(
-                        "llm_call middleware returned without setting ctx.response. "
-                        "Short-circuiting middleware must set ctx.response before returning."
-                    )
-            else:
-                # Fast path — no middleware registered
-                call_before_hook(
-                    "on_messages_built",
-                    agent=self.agent,
-                    method_name=self._current_method.__name__,
-                    messages=request.messages,
-                    generation_id=current_generation_id or "",
-                    context_stats=request.stats,
-                )
-                # Default prompt_cache_key to per-(agent, strategy) so:
-                #   - Parallel agents (same prefix) get distinct shards by
-                #     agent_id, avoiding the cybergym multi-trial collision
-                #     above the ~15 req/min per-key routing guidance for
-                #     OpenAI models before GPT-5.6.
-                #   - Within one agent, calls that use different strategies
-                #     (e.g. CodeAct vs Predict) get separate shards because
-                #     their cacheable prefixes diverge anyway — preventing
-                #     them from compounding load on a shared shard.
-                #   - Same-strategy methods on one agent stay on one shard,
-                #     keeping shared-prefix caching (system prompt + strategy
-                #     prompt + execution_context + agent doc all match).
-                _kwargs = dict(kwargs)
-                _current_strategy = _current_strategy_var.get()
-                _strategy_tag = (
-                    type(_current_strategy).__name__ if _current_strategy is not None else "default"
-                )
-                _kwargs.setdefault(
-                    "prompt_cache_key",
-                    _derive_prompt_cache_key(self.agent._agent_id, _strategy_tag),
-                )
-                _emit_llm_start()
-
-                async def _rebuild_messages() -> None:
-                    nonlocal request
-                    request = await build(_kwargs)
-                    _record_system_prompt(
-                        self.event_manager, request.messages, current_generation_id or ""
-                    )
-
-                async def _call_llm() -> Any:
-                    return await llm_client.acall(
-                        request.messages, tools=tools, output_model=output_model, **_kwargs
-                    )
-
-                def _recover_window(_cw_exc: BaseException) -> bool:
-                    nonlocal _kwargs
-                    # Always archive first — even if we can't reduce max_tokens,
-                    # shedding events lets the retry (or caller's next attempt) succeed.
-                    _ctx_window = _context_window_for_error(llm_client, _cw_exc, _kwargs)
-                    self._archive_on_context_error(_ctx_window, exc=_cw_exc)
-                    _reduced = _compute_reduced_max_tokens(
-                        _cw_exc,
-                        _ctx_window,
-                        context_limits_for(llm_client, _kwargs).reserved_output_tokens,
-                    )
-                    if _reduced is None:
-                        # Archival already ran: the caller (e.g. CodeAct) retries
-                        # with fresh messages.
-                        return False
-                    logger.warning(
-                        "context-window recovery: reducing max_tokens %s -> %d "
-                        "(prompt=%s, ctx_window=%s)",
-                        kwargs.get("max_tokens"),
-                        _reduced,
-                        _parse_prompt_tokens(_cw_exc),
-                        _ctx_window,
-                    )
-                    # _kwargs keeps the per-(agent, strategy) cache key, so the
-                    # retry lands on the same shard as the original attempt.
-                    _kwargs = reduced_reply_params(llm_client, _kwargs, _reduced)
-                    return True
-
-                try:
-                    response = await self._call_with_recovery(
-                        _call_llm, _rebuild_messages, _recover_window
-                    )
-                except Exception as _exc:
-                    _emit_llm_end(success=False, exception_type=type(_exc).__name__)
-                    raise
-                _emit_llm_end(success=True)
-
-        # UnifiedLLM creates the canonical response. Enrich that same object
-        # with runtime correlation data and persist it once as the assistant
-        # turn; there is no second output or completion event to synchronize.
-        if response.tag is not None:
+        # Store the response as the assistant turn, with the runtime's
+        # correlation data; there is no second output or completion event.
+        # TODO(remove-unifiedllm): stored_turn keeps the event an old client returned.
+        response = stored_turn(result)
+        if response is not None and response.tag is not None:
             raise RuntimeError(
                 "LLM middleware returned an already-recorded LLMResponse; "
                 "each call must return a fresh response object"
             )
-        response.model_name = getattr(llm_client, "model", "") or response.model_name
+        if response is None:
+            response = LLMResponse.from_response(result)
+        response.model_name = llm.model or response.model_name
         response.generation_id = current_generation_id or ""
-        response.dynamic_context = request.dynamic_context
+        response.dynamic_context = built.dynamic_context
         _notify_llm_call(response=response)
+        # Token usage is counted where the request is sent (acall_counting).
         usage = response.usage
         if usage is not None and usage.input_tokens > 0:
             self._last_prompt_tokens_actual = usage.input_tokens
             if self._last_context_stats is not None:
                 # The provider's exact prompt-token count is the single source of
-                # truth for ctx% display, summarization triggers, and archive
-                # sizing. render_context leaves prompt_tokens=None (no local
-                # estimate); we write the authoritative value back here.
+                # truth for ctx% display and summarization triggers. render_context
+                # leaves prompt_tokens=None (no local estimate); we write the
+                # authoritative value back here.
                 stats = self._last_context_stats
                 self._last_context_stats = stats.model_copy(
                     update={"prompt_tokens": usage.input_tokens}
                 )
                 # Recalibrate the chars→tokens ratio from this real response:
                 # tokens_per_char = prompt_tokens / total_chars. The next
-                # render's eviction sizing uses it instead of a fixed heuristic
-                # or the litellm tokenizer.
+                # render's eviction sizing uses it instead of a fixed heuristic.
                 total_chars = stats.context_blocks_chars + stats.events_chars
                 if total_chars > 0:
                     self._tokens_per_char = usage.input_tokens / total_chars
@@ -2966,8 +2635,8 @@ class ActorRuntime:
         from dataclasses import replace
 
         from nooa.context_view import collect_context_items
+        from nooa.runtime.context_limits import llm_context_limits
         from nooa.strategies.current_call import CurrentCall
-        from nooa.unifiedllm.limits import context_limits_for
 
         call = _current_call_var.get()
         if call is None:
@@ -3002,7 +2671,7 @@ class ActorRuntime:
             if getattr(strategy, "uses_decision_model", False):
                 llm_client = _current_decision_model_var.get()
         if limits is None:
-            limits = context_limits_for(llm_client)
+            limits = llm_context_limits(llm_client)
         strategy = strategy.context_strategy
 
         call = replace(
@@ -3031,12 +2700,12 @@ class ActorRuntime:
                 f"{type(view).__name__}.assemble() failed: {type(exc).__name__}: {exc}"
             ) from exc
 
-    def _update_context_limits(self, llm_client: Any, params: dict[str, Any]):
+    def _update_context_limits(self, llm_client: Any):
         """Refresh budgets before dynamic context is rendered or a call is sent."""
-        from nooa.unifiedllm.limits import context_limits_for
+        from nooa.runtime.context_limits import llm_context_limits
 
         fallback = self.truncation_config.response_reserve_tokens
-        limits = context_limits_for(llm_client, params, fallback_reserve=fallback)
+        limits = llm_context_limits(llm_client, fallback_reserve=fallback)
         if self._last_context_stats is not None:
             self._last_context_stats = self._last_context_stats.model_copy(
                 update={
@@ -3054,8 +2723,6 @@ class ActorRuntime:
         call_kwargs: dict[str, Any] | None = None,
         *,
         tools: list[Any] | None = None,
-        max_output_tokens: int | None = None,
-        request_params: dict[str, Any] | None = None,
         llm_client: Any = None,
     ) -> list[dict[str, Any] | LLMResponse | CacheBoundary]:
         """Build the messages for one LLM request (see ``_build_request``)."""
@@ -3064,8 +2731,6 @@ class ActorRuntime:
             call_args,
             call_kwargs,
             tools=tools,
-            max_output_tokens=max_output_tokens,
-            request_params=request_params,
             llm_client=llm_client,
         )
         return request.messages
@@ -3077,32 +2742,28 @@ class ActorRuntime:
         call_kwargs: dict[str, Any] | None = None,
         *,
         tools: list[Any] | None = None,
-        max_output_tokens: int | None = None,
-        request_params: dict[str, Any] | None = None,
         llm_client: Any = None,
     ) -> _BuiltRequest:
-        """Build one LLM request: its messages and what they were built from.
+        """Build one LLM request: its turns, messages and what they were built from.
 
         Calls _prepare_context() to gather and resolve all blocks,
         then render_context() to format them using the agent's configured
-        block and provider formatters.
+        block and provider formatters; the same rendered messages also become
+        the ``nooa.llm`` turns that are sent.
 
         ``tools`` is accepted for call-site compatibility. This method no
         longer performs full-payload pre-call token estimation; context stats
         stay as render_context fallback until provider usage is written after a
         successful call.
 
-        UnifiedLLM resolves the effective output allowance from client settings,
-        the selected reasoning level and ``request_params``. The usable window
-        is ``context_window - reserve``. Only an unknown cap falls back to the
-        truncation configuration's explicitly labelled planning reserve.
-        ``max_output_tokens`` is retained for direct callers of this helper.
+        The window comes from the LLM's capabilities. The reply ceiling is
+        fixed when the LLM is loaded and stays inside it, so the reply reserve
+        is the truncation configuration's explicitly labelled planning reserve
+        (an old client still reports its own limits). The usable window is
+        ``context_window - reserve``.
         """
         llm_client = llm_client if llm_client is not None else _current_llm_var.get()
-        params = dict(request_params or {})
-        if max_output_tokens is not None:
-            params["max_tokens"] = max_output_tokens
-        limits = self._update_context_limits(llm_client, params)
+        limits = self._update_context_limits(llm_client)
         hm = get_harness_metrics()
         tc = self.agent._truncation
 
@@ -3194,8 +2855,11 @@ class ActorRuntime:
         # generate() writes that actual value back into _last_context_stats after
         # the call. Until then, keep render_context's local estimate as a fallback
         # for diagnostics and context-window error recovery.
+        from nooa.context_blocks.formatter import TurnsProviderFormatter
+
         request = _BuiltRequest(
             messages=result.output,
+            turns=TurnsProviderFormatter().format(result.messages),
             event_ids=frozenset(item.id for item in blocks if isinstance(item, EventBase)),
             dynamic_context=_dynamic_context_trace_snapshot(tuple(blocks), result.messages),
             stats=result.stats.model_copy(

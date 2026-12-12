@@ -19,11 +19,10 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-import importlib
 import os
 import runpy
 import sys
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -805,74 +804,6 @@ class TestSQLiteModuleLevelAssertions:
                 self._execute_sqlite_module()
         finally:
             Task.model_fields["event_type"].default = original_default
-
-
-# =============================================================================
-# nemo_relay_middleware.py — model name extraction and _wrapper fallback
-# =============================================================================
-
-
-class TestNemoRelayMiddlewareModelExtraction:
-    """Lines 99-101: model_name extracted from ctx.agent._llm.model."""
-
-    @pytest.mark.asyncio
-    async def test_model_name_from_agent_llm(self):
-        """nemo_relay_llm_middleware extracts model_name from ctx.agent._llm.model."""
-        fake_nemo_relay, _ = _make_fake_nemo_relay_for_test()
-
-        # Ensure nooa.nemo_relay_middleware is imported
-        import nooa.nemo_relay_middleware as _nm_ensure  # noqa: F401
-
-        with patch.dict(
-            sys.modules,
-            {"nemo_relay": fake_nemo_relay},
-        ):
-            nm = sys.modules["nooa.nemo_relay_middleware"]
-            importlib.reload(nm)
-            try:
-                mock_agent = MagicMock()
-                mock_agent._llm = MagicMock()
-                mock_agent._llm.model = "gpt-4-test"
-
-                ctx = MagicMock()
-                ctx.agent = mock_agent
-                ctx.params = {"temperature": 0.5}
-                ctx.messages = [{"role": "user", "content": "hi"}]
-                ctx.response = None
-
-                async def mock_nxt(c):
-                    c.response = None
-                    return c
-
-                # The middleware should extract model_name = "gpt-4-test"
-                # We verify it doesn't crash and nemo_relay.llm.execute is called
-                # with the correct model_name
-                await nm.nemo_relay_llm_middleware(ctx, mock_nxt)
-                call_args = fake_nemo_relay.llm.execute.call_args
-                assert call_args[0][0] == "gpt-4-test"  # first positional arg is model_name
-            finally:
-                importlib.reload(nm)
-
-
-def _make_fake_nemo_relay_for_test():
-    """Build a fake nemo_relay module for testing."""
-    fake = MagicMock()
-    fake_handle = MagicMock()
-    fake_handle.uuid = "test-uuid"
-    fake.scope.scope.return_value.__enter__ = MagicMock(return_value=fake_handle)
-    fake.scope.scope.return_value.__exit__ = MagicMock(return_value=False)
-
-    async def default_llm_execute(*args, **kwargs):
-        # args: (model_name, request, wrapper)
-        wrapper = args[2]
-        request = args[1]
-        await wrapper(request)
-
-    fake.llm.execute = AsyncMock(side_effect=default_llm_execute)
-    fake.scope.push.return_value = MagicMock()
-    fake.scope.pop.return_value = None
-
-    return fake, fake_handle
 
 
 def _selective_import_error(blocked_module: str):

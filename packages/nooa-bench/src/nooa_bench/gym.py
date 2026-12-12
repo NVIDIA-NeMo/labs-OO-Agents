@@ -884,7 +884,7 @@ class ToolLoopStrategy(GenerationStrategy):
                 ),
                 record=False,
             )
-            response, _event_id = await runtime.generate(tools=tools, tool_choice="auto")
+            response, _event_id = await runtime.generate(tools=tools)
             if not response.tool_calls:
                 return response.content
             for tool_call in response.tool_calls:

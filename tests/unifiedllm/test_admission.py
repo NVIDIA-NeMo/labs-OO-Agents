@@ -14,7 +14,6 @@ import litellm
 import pytest
 
 from nooa.runtime.harness_metrics import HarnessMetrics
-from nooa.runtime.middleware import LLMCallContext
 from nooa.unifiedllm import (
     AdmissionControl,
     AdmissionControlConfig,
@@ -139,7 +138,6 @@ async def test_completion_client_uses_injected_admission_controller():
     assert events == ["acquire", "release"]
     assert client.controller is controller
     assert isinstance(client, UnifiedLLM)
-    assert LLMCallContext(messages=[], client=client).client is client
     assert "admission_controller" not in base.config
 
 

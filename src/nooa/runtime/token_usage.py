@@ -15,11 +15,18 @@ Usage (from runner.py)::
     tokens = get_task_tokens()
     # tokens == {"n_input_tokens": 1234, "n_output_tokens": 567}
 
-The accumulator is fed by ``actor.py``'s LLM metrics bridge, which calls
-``accumulate_tokens()`` whenever unifiedllm fires a ``"token_usage"`` event.
+Every ``LLM.acall`` the runtime makes goes through ``acall_counting()``,
+which adds the reply's usage. An old ``nooa.unifiedllm`` client (behind the
+temporary bridge) reports its usage itself through ``actor.py``'s LLM metrics
+bridge, which calls ``accumulate_tokens()`` on its ``"token_usage"`` event.
 """
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from nooa.llm import LLMRequest, LLMResponse
 
 from contextvars import ContextVar
 
@@ -48,3 +55,18 @@ def get_task_tokens() -> dict[str, int]:
     """Return a snapshot of accumulated token counts for the current task."""
     counter = _task_tokens_var.get()
     return dict(counter) if counter else {"n_input_tokens": 0, "n_output_tokens": 0}
+
+
+async def acall_counting(llm: Any, request: LLMRequest) -> LLMResponse:
+    """``await llm.acall(request)``, adding the reply's token usage to the task total.
+
+    The one place the runtime sends a request to an ``LLM`` (the actor's call
+    and the summary fork), so every call is counted once. An ``LLM`` that
+    counts its usage itself (``counts_own_usage``: the bridge to an old
+    client, which reports through its metrics callback) is not counted again.
+    """
+    response = await llm.acall(request)
+    usage = getattr(response, "usage", None)
+    if usage is not None and not getattr(llm, "counts_own_usage", False):
+        accumulate_tokens(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens)
+    return response

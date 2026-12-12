@@ -16,7 +16,6 @@ from nooa.context_blocks.models import BlockMetadata, Role
 from nooa.context_blocks.renderer import render_context
 from nooa.context_view import Block, replayable
 from nooa.llm_types import AssistantText, LLMResponse, ToolCall
-from nooa.runtime.middleware import LLMCallContext
 from nooa.storage.sqlite import SQLiteStorageManager
 from nooa.tracing._journal_builder import build_journal_payload
 from nooa.tracing._secret_scrubber import scrub_value
@@ -212,39 +211,6 @@ def test_replacements_strip_all_native_slots_and_leave_original_untouched():
     )
 
 
-@pytest.mark.parametrize("edited", [False, True])
-def test_relay_json_round_trip_preserves_only_unchanged_turn_references(edited):
-    original = turn()
-    ctx = LLMCallContext(
-        messages=[
-            {"role": "system", "content": "stable"},
-            original,
-        ]
-    )
-    public = json.loads(json.dumps([dict(m) for m in ctx.messages]))
-    assert "opaque" not in json.dumps(public)
-    assert public[1]["reasoning_content"] == original.reasoning
-    if edited:
-        public[1]["content"] = "changed"
-    from nooa.nemo_relay_middleware import _reconcile_messages
-
-    resolved = _reconcile_messages(ctx.messages, public)
-    assert (resolved[1] is original) is not edited
-    if edited:
-        assert resolved[1] == {**original.public_message(), "content": "changed"}
-
-
-def test_relay_insertion_does_not_attach_state_to_new_neighbors():
-    original = turn()
-    ctx = LLMCallContext(messages=[original])
-    from nooa.nemo_relay_middleware import _reconcile_messages
-
-    public = [{"role": "user", "content": "inserted"}, dict(original)]
-    resolved = _reconcile_messages(ctx.messages, public)
-    assert type(resolved[1]) is dict
-    assert resolved[0] == {"role": "user", "content": "inserted"}
-
-
 def test_renderer_keeps_reference_and_truncation_replaces_without_native_state():
     original = turn()
     assert render(original).output[1] == original
@@ -405,9 +371,9 @@ async def test_mocked_dispatch_resume_and_changing_live_suffix(monkeypatch, tmp_
         loaded = resumed.event_backend.get("1")
         resumed.close()
         for state in ("live 1", "live 2"):
-            ctx = LLMCallContext(messages=render(loaded, state).output)
-            assert ctx.messages[1] is loaded
-            await invoke(ctx.messages)
+            messages = render(loaded, state).output
+            assert messages[1] is loaded
+            await invoke(messages)
         assert captured[-2][:-1] == captured[-1][:-1]
         assert captured[-2][-1] != captured[-1][-1]
         expected = output_items() + [
@@ -617,20 +583,6 @@ def test_search_retains_response_metadata_without_native_parts():
     assert "think first" in text
     assert "Before.Between." in text
     assert "opaque-one" not in text
-
-
-def test_relay_deletion_conservatively_discards_shifted_native_state():
-    original = turn()
-    ctx = LLMCallContext(
-        messages=[
-            {"role": "user", "content": "removed"},
-            original,
-        ]
-    )
-    from nooa.nemo_relay_middleware import _reconcile_messages
-
-    public = [dict(original)]
-    assert type(_reconcile_messages(ctx.messages, public)[0]) is dict
 
 
 def test_native_mapping_is_intentionally_unhashable():

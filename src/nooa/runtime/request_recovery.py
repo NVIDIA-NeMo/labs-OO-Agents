@@ -15,7 +15,7 @@
   ``True`` or ``False`` is not asked again for that request.
 
 After the registered recoveries the runtime tries its own context-window
-recovery (archive old events, lower the reply budget).
+recovery: on ``ContextExceeded`` the agent's summarizers compact the history.
 """
 
 from __future__ import annotations

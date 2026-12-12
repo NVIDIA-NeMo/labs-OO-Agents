@@ -131,20 +131,10 @@ class TestCodeActStrategyConfig:
         with pytest.raises(TypeError):
             CodeActStrategy(max_iterations=5)  # old flat-kwarg API — must fail
 
-    def test_sampling_kwargs_exclude_none(self):
-        """_build_sampling_kwargs() excludes None values."""
-        strat = CodeActStrategy(config=CodeActConfig())
-        sampling = strat._build_sampling_kwargs()
-        assert "max_tokens" not in sampling
-        assert "temperature" not in sampling
-
-    def test_sampling_kwargs_include_set_values(self):
-        """_build_sampling_kwargs() includes non-None values."""
-        strat = CodeActStrategy(config=CodeActConfig(temperature=0.7, max_tokens=1000))
-        sampling = strat._build_sampling_kwargs()
-        assert sampling["temperature"] == 0.7
-        assert sampling["max_tokens"] == 1000
-        assert "top_p" not in sampling  # None, excluded
+    def test_sampling_keys_are_rejected(self):
+        """Sampling settings belong to the loaded LLM, not to the strategy config."""
+        with pytest.raises(ValueError, match="temperature"):
+            CodeActConfig(temperature=0.7)
 
 
 class TestCodeActStrategyInheritance:

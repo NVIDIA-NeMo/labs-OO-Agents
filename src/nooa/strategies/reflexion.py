@@ -26,7 +26,6 @@ from nooa.events import Feedback
 from nooa.strategies.base import (
     GenerationStrategy,
     RuntimeServices,
-    build_sampling_kwargs,
 )
 from nooa.strategies.template import TemplateStrategy
 
@@ -106,10 +105,6 @@ class ReflexionStrategy(GenerationStrategy):
 
         self.base = base if base is not None else PurePythonStrategy()
         self.config = config or _RC()
-
-    def _build_sampling_kwargs(self) -> dict[str, Any]:
-        """Build sampling kwargs for llm calls, excluding None values."""
-        return build_sampling_kwargs(self.config)
 
     @property
     def name(self) -> str:
@@ -278,7 +273,6 @@ class ReflexionStrategy(GenerationStrategy):
         response, _event_id = await runtime.generate(
             tools=None,
             output_model=ReflectionOutput,
-            **self._build_sampling_kwargs(),
         )
 
         if getattr(response, "refused", False) is True:

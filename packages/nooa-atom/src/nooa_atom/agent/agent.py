@@ -388,8 +388,8 @@ class AtomCodeAct(CodeActV2):
 
     def _build_execute_python_tool(self) -> Any:
         tool = super()._build_execute_python_tool()
-        tool.description = tool.description.replace(_LEGACY_TOOL_HINT, _TOOL_HINT)
-        return tool
+        description = tool.description.replace(_LEGACY_TOOL_HINT, _TOOL_HINT)
+        return tool.model_copy(update={"description": description})
 
 
 # ---- turn conditions ---------------------------------------------------------
@@ -1101,9 +1101,10 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
     @hidden
     @strategy(
         PredictStrategy(
+            # TODO(PR 5, host step): load the reflection's own LLM with a
+            # 2048-token reply ceiling once Atom loads nooa.llm LLMs.
             config=PredictConfig(
                 max_retries=1,
-                max_tokens=2048,
                 max_param_chars=28000,
             )
         ),

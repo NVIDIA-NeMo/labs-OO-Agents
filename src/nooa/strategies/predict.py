@@ -35,7 +35,6 @@ from nooa.snapshot import cut, render_output
 from nooa.strategies.base import (
     GenerationStrategy,
     RuntimeServices,
-    build_sampling_kwargs,
 )
 from nooa.strategies.template import TemplateStrategy
 
@@ -78,10 +77,6 @@ class PredictStrategy(GenerationStrategy):
         from nooa.config.strategy_config import PredictConfig as _PC
 
         self.config = config or _PC()
-
-    def _build_sampling_kwargs(self) -> dict[str, Any]:
-        """Build sampling kwargs for llm calls, excluding None values."""
-        return build_sampling_kwargs(self.config)
 
     @property
     def name(self) -> str:
@@ -645,7 +640,6 @@ class PredictStrategy(GenerationStrategy):
         response, event_id = await runtime.generate(
             tools=None,
             output_model=response_model,
-            **self._build_sampling_kwargs(),
         )
 
         logger.debug(

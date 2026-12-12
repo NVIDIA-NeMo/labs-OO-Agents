@@ -39,7 +39,16 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
-from nooa.llm_types import CacheBoundary, LLMResponse
+from nooa.llm.types import (
+    Input,
+    Instructions,
+    LLMResponse,
+    Output,
+    Reasoning,
+    Text,
+    ToolCall,
+    ToolResult,
+)
 from nooa.runtime.middleware import (
     MIDDLEWARE_AGENT_CALL,
     MIDDLEWARE_EXECUTE_PYTHON,
@@ -49,42 +58,175 @@ from nooa.runtime.middleware import (
 _logger = logging.getLogger(__name__)
 
 
-def _reconcile_messages(originals, public):
-    """Only unchanged JSON entries at the same position recover their turn.
+def _output_message(turn: Output) -> dict[str, Any]:
+    """The public OpenAI-shaped message of a model turn; no native data."""
+    from nooa.llm_types import assistant_message
 
-    Insertions/deletions conservatively demote shifted turns to portable dicts.
-    No native fields cross the relay's JSON boundary.
+    text = "".join(part.text for part in turn.parts if isinstance(part, Text))
+    reasoning = "".join(part.text for part in turn.parts if isinstance(part, Reasoning))
+    calls = [part for part in turn.parts if isinstance(part, ToolCall)]
+    return assistant_message(text, tool_calls=calls, reasoning=reasoning or None)
+
+
+def _turn_messages(turn: Any) -> list[dict[str, Any]]:
+    """The OpenAI-shaped JSON messages Relay sees for one turn.
+
+    Media become their content blocks; the cache boundary (a hint) is not shown.
     """
-    return [
-        originals[index]
-        if index < len(originals)
-        and isinstance(originals[index], (LLMResponse, CacheBoundary))
-        and message == originals[index].public_message()
-        else message
-        for index, message in enumerate(public)
-    ]
+    from nooa.runtime.media_capture import media_to_content_block
+
+    if isinstance(turn, Instructions):
+        return [{"role": "system", "content": turn.text}]
+    if isinstance(turn, Output):
+        return [_output_message(turn)]
+    if not isinstance(turn, Input):
+        return []
+    messages: list[dict[str, Any]] = []
+    pending: list[Any] = []
+
+    def flush() -> None:
+        if not pending:
+            return
+        if all(isinstance(part, str) for part in pending):
+            messages.append({"role": "user", "content": "".join(pending)})
+        else:
+            blocks = [
+                {"type": "text", "text": part}
+                if isinstance(part, str)
+                else media_to_content_block(part)
+                for part in pending
+            ]
+            messages.append({"role": "user", "content": blocks})
+        pending.clear()
+
+    # A tool message carries text only (OpenAI chat), so the media of the tool
+    # results follow them in one user message (a changed request gets them
+    # back as media of the input, next to the results).
+    tool_media: list[Any] = []
+    for part in turn.parts:
+        if isinstance(part, ToolResult):
+            flush()
+            content = part.content
+            if not isinstance(content, str):
+                tool_media.extend(item for item in content if not isinstance(item, str))
+                content = "".join(item for item in content if isinstance(item, str))
+            messages.append({"role": "tool", "tool_call_id": part.tool_call_id, "content": content})
+        else:
+            if tool_media:
+                pending.extend(tool_media)
+                tool_media.clear()
+                flush()
+            pending.append(part)
+    pending.extend(tool_media)
+    flush()
+    return messages
+
+
+def _project(turns: tuple[Any, ...]) -> tuple[list[dict[str, Any]], list[Any]]:
+    """Relay's messages for ``turns``, and for each message the turn it came from."""
+    messages: list[dict[str, Any]] = []
+    sources: list[Any] = []
+    for turn in turns:
+        for message in _turn_messages(turn):
+            messages.append(message)
+            sources.append(turn)
+    return messages, sources
+
+
+def _message_turn(message: dict[str, Any]) -> Any:
+    """A turn for one message a Relay intercept wrote (public fields only)."""
+    from nooa.runtime.media_capture import content_block_to_media
+
+    role = message.get("role")
+    content = message.get("content")
+    if role in ("system", "developer"):
+        return Instructions(text=content if isinstance(content, str) else str(content or ""))
+    if role == "tool":
+        return Input(
+            parts=(
+                ToolResult(
+                    tool_call_id=str(message.get("tool_call_id") or "relay_call"),
+                    content=content if isinstance(content, str) else str(content or ""),
+                ),
+            )
+        )
+    if role == "assistant":
+        parts: list[Any] = []
+        if message.get("reasoning_content"):
+            parts.append(Reasoning(text=str(message["reasoning_content"])))
+        parts.append(Text(text=content if isinstance(content, str) else str(content or "")))
+        for index, call in enumerate(message.get("tool_calls") or ()):
+            function = call.get("function", {})
+            parts.append(
+                ToolCall(
+                    id=str(call.get("id") or f"relay_call_{index}"),
+                    name=str(function.get("name") or "unknown_tool"),
+                    arguments=str(function.get("arguments") or "{}"),
+                )
+            )
+        return Output(parts=tuple(parts))
+    if isinstance(content, list):
+        items: list[Any] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                items.append(str(block.get("text", "")))
+            else:
+                items.append(content_block_to_media(block))
+        return Input(parts=tuple(items))
+    return Input(parts=(content if isinstance(content, str) else str(content or ""),))
+
+
+def _reconcile_turns(originals: tuple[Any, ...], public: list[Any]) -> tuple[Any, ...]:
+    """The turns for the messages a Relay intercept returned.
+
+    Unchanged messages give back the request's turns as they were. Otherwise
+    only an unchanged model turn at the same position keeps its turn (with its
+    provider data); every other message becomes a plain turn, and consecutive
+    tool results and user messages join into one input. The cache boundary
+    is dropped from a changed request (it is a hint only).
+    """
+    projected, sources = _project(originals)
+    if public == projected:
+        return originals
+    turns: list[Any] = []
+    for index, message in enumerate(public):
+        source = sources[index] if index < len(sources) else None
+        if isinstance(source, Output) and index < len(projected) and message == projected[index]:
+            turns.append(source)
+            continue
+        if not isinstance(message, dict):
+            continue
+        turn = _message_turn(message)
+        last = turns[-1] if turns else None
+        if isinstance(turn, Input) and isinstance(last, Input):
+            turns[-1] = Input(parts=(*last.parts, *turn.parts))
+        else:
+            turns.append(turn)
+    return tuple(turns)
 
 
 def _relay_response(response: LLMResponse, model_name: str = "") -> dict[str, Any]:
     """Project the response as the OpenAI chat completion that Relay's
     ``OpenAIChatCodec`` decodes."""
     choice: dict[str, Any] = {"index": 0, "finish_reason": response.finish_reason}
-    if response.content or response.tool_calls or response.reasoning:
-        choice["message"] = response.public_message()
+    message = _output_message(response.output)
+    if message.get("content") or message.get("tool_calls") or message.get("reasoning_content"):
+        choice["message"] = message
     result: dict[str, Any] = {"object": "chat.completion", "choices": [choice]}
     if model := response.model_name or model_name:
         result["model"] = model
     if response.usage is not None:
+        usage = response.usage
         result["usage"] = {
-            "prompt_tokens": response.usage.input_tokens,
-            "completion_tokens": response.usage.output_tokens,
-            "total_tokens": response.usage.total_tokens,
-            "prompt_tokens_details": {"cached_tokens": response.usage.cached_input_tokens},
-            "completion_tokens_details": {"reasoning_tokens": response.usage.reasoning_tokens},
-            "cache_creation_input_tokens": response.usage.cache_write_input_tokens,
+            "prompt_tokens": usage.input_tokens,
+            "completion_tokens": usage.output_tokens,
+            "total_tokens": usage.input_tokens + usage.output_tokens,
+            "prompt_tokens_details": {"cached_tokens": usage.cached_input_tokens},
+            "completion_tokens_details": {"reasoning_tokens": usage.reasoning_tokens},
+            "cache_creation_input_tokens": usage.cache_write_input_tokens,
         }
-        if response.usage.cost_usd:
-            result["usage"]["cost_usd"] = response.usage.cost_usd
+        if usage.cost_usd:
+            result["usage"]["cost_usd"] = usage.cost_usd
     return result
 
 
@@ -130,41 +272,16 @@ _INSTALL_MSG = (
     "`uv sync --extra nemo-relay` (or `uv add nemo-relay`)."
 )
 
-# Keys stripped from params before exposing to NeMo Relay guardrails/events.
-_SENSITIVE_KEYS: frozenset[str] = frozenset({"api_key", "api_base", "base_url"})
-
-# Keys that hold non-JSON-serializable objects (Tool instances, Pydantic models).
-# These are converted or removed before constructing LLMRequest.
-_NON_SERIALIZABLE_KEYS: frozenset[str] = frozenset({"tools", "output_model"})
-
-# Keys from LLMRequest.content that map directly to ctx.params.
-# If a NeMo Relay request intercept modifies these, we propagate them.
-# NOTE: "tools" is intentionally excluded — they are non-serializable Tool
-# instances and must not be overwritten with JSON from the Rust boundary.
-_PROPAGATABLE_LLM_PARAMS: frozenset[str] = frozenset(
-    {
-        "temperature",
-        "top_p",
-        "max_tokens",
-        "stop",
-        "frequency_penalty",
-        "presence_penalty",
-        "seed",
-    }
-)
-
 # Tool execution args that NeMo Relay intercepts may modify.
 _PROPAGATABLE_TOOL_PARAMS: frozenset[str] = frozenset({"timeout"})
 
 
-def _extract_model_name(agent: Any) -> str:
-    """Return the model name from an agent's LLM client, if available."""
-    if agent is None:
-        return ""
-    llm = getattr(agent, "_llm", None)
-    if llm is None:
-        return ""
-    return getattr(llm, "model", "")
+def _extract_model_name(ctx: Any) -> str:
+    """The provider model id of the LLM this call goes to, if available."""
+    client = getattr(ctx, "client", None)
+    if client is None:
+        client = getattr(getattr(ctx, "agent", None), "_llm", None)
+    return getattr(client, "model", "") or ""
 
 
 # ---------------------------------------------------------------------------
@@ -178,49 +295,38 @@ async def nemo_relay_llm_middleware(
 ) -> LLMCallContext:
     """Route LLM calls through the NeMo Relay LLM pipeline.
 
-    Strips sensitive keys, wraps the call through ``nemo_relay.llm.execute()``,
-    and returns the original ``LLMResponse`` to the caller.  The JSON-serialized
-    response is what flows through NeMo Relay guardrails and ATIF export.
+    Relay sees the request as OpenAI-shaped JSON messages (public fields only,
+    no provider data), wraps the call through ``nemo_relay.llm.execute()``,
+    and the caller gets the original response. The JSON-serialized response
+    is what flows through NeMo Relay guardrails and ATIF export. Messages a
+    request intercept changes go back into the request's turns; model
+    settings are fixed when the LLM is loaded, so intercepts can't change them.
     """
     assert nemo_relay is not None
 
-    # Get model name from the agent's LLM client (not in params).
-    model_name = _extract_model_name(ctx.agent)
-    safe_params = {
-        k: v
-        for k, v in ctx.params.items()
-        if k not in _SENSITIVE_KEYS and k not in _NON_SERIALIZABLE_KEYS
-    }
-    original_messages = list(ctx.messages)
-    safe_params["messages"] = [
-        dict(message) if isinstance(message, (LLMResponse, CacheBoundary)) else message
-        for message in original_messages
-    ]
-    # Tools are excluded via _NON_SERIALIZABLE_KEYS.  Do NOT re-add them:
-    # including a "tools" key in request.content triggers an AttributeError
-    # ('dict' object has no attribute 'name') inside NeMo Relay's native pipeline.
-    # The old hooks-based integration avoided this because it intercepted at
-    # unifiedllm's layer, where api_params never contained a tools key.
-    request = LLMRequest({}, safe_params)  # type: ignore[misc]
+    model_name = _extract_model_name(ctx)
+    original_turns = ctx.request.turns
+    messages, _ = _project(original_turns)
+    # Tools are not sent: including a "tools" key in request.content triggers an
+    # AttributeError ('dict' object has no attribute 'name') inside NeMo Relay's
+    # native pipeline.
+    request = LLMRequest({}, {"messages": messages})  # type: ignore[misc]
 
     captured_ctx: LLMCallContext | None = None
 
     async def _wrapper(req: Any) -> Any:
         nonlocal captured_ctx
         # Apply request intercept modifications back to ctx.
-        # NeMo Relay request intercepts can transform the LLMRequest (e.g. inject
-        # system messages, modify headers).  The modified request is passed
-        # here as `req`; we must propagate those changes to ctx so the rest
-        # of the nooa middleware chain (and the actual LLM call) sees them.
+        # NeMo Relay request intercepts can transform the request (e.g. inject
+        # system messages). The modified request is passed here as `req`; we
+        # propagate its messages to ctx.request so the rest of the nooa
+        # middleware chain (and the actual LLM call) sees them.
         if hasattr(req, "content") and isinstance(req.content, dict):
-            intercepted = req.content
-            intercepted_msgs = intercepted.get("messages")
+            intercepted_msgs = req.content.get("messages")
             if intercepted_msgs is not None:
-                ctx.messages = _reconcile_messages(original_messages, intercepted_msgs)
-            # Propagate any supported param changes from the intercept.
-            for key in _PROPAGATABLE_LLM_PARAMS:
-                if key in intercepted:
-                    ctx.params[key] = intercepted[key]
+                turns = _reconcile_turns(original_turns, list(intercepted_msgs))
+                if turns is not original_turns:
+                    ctx.request = ctx.request.model_copy(update={"turns": turns})
         # Call the rest of the middleware chain → eventually hits acall()
         captured_ctx = await nxt(ctx)
         # Return JSON to NeMo Relay (guardrails, events, ATIF).

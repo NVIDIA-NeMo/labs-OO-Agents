@@ -144,7 +144,7 @@ class TestCodeActPydanticCompat:
     def test_build_return_result_tool_for_nested_df_does_not_crash(self):
         s = CodeActStrategy()
         tool = s._build_return_result_tool(Report, "m")
-        schema = tool.get_parameter_schema()  # must not raise
+        schema = tool.parameters_model.model_json_schema()  # must not raise
         # falls back to Any → the result property carries no nested DataFrame schema
         assert "result" in schema["properties"]
         assert f"{Report.__name__}" in tool.description  # type hint still surfaced
@@ -154,9 +154,12 @@ class TestCodeActPydanticCompat:
 
         s = CodeActStrategy()
         tool = s._build_return_result_tool(Person, "m")
-        schema = tool.get_parameter_schema()
+        schema = tool.parameters_model.model_json_schema()
         # serializable nested model keeps a typed result schema
-        assert schema["properties"]["result"].get("type") == "object"
+        result = schema["properties"]["result"]
+        if "$ref" in result:
+            result = schema["$defs"][result["$ref"].rsplit("/", 1)[-1]]
+        assert result.get("type") == "object"
         # and the tool schema fully expands the nested type (Person -> address -> street/city),
         # i.e. nested structure was never hidden in this channel (only the prefill was).
         flat = json.dumps(schema)
