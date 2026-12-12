@@ -81,6 +81,8 @@ async def exercise_summarization(client, family, monkeypatch):
             parent_params = dict(params)
         if call_count == 2:
             assert messages[:-1] == parent_messages, "Summary changed the parent prefix"
+            # The first summary request keeps every setting, tool_choice included:
+            # it is switched off only after a retry shows the cache survives it.
             assert params == parent_params, "Summary changed cache-relevant settings"
             started.set()
             await release.wait()

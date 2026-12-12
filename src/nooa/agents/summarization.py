@@ -21,6 +21,7 @@ Example:
     TokenBudgetSummarizer.install(agent, config=TokenBudgetConfig(max_tokens=80_000))
 """
 
+import ast
 import asyncio
 import contextvars
 import json
@@ -47,6 +48,179 @@ def copy_request_structure(value: Any) -> Any:
     if isinstance(value, list):
         return [copy_request_structure(item) for item in value]
     return value
+
+
+# CodeAct tools whose ``code`` argument may carry a final ``return_result``.
+_CODE_TOOL_NAMES = frozenset({"python_cell", "execute_python"})
+# Longest pause, in eligible parent calls, after repeated failed forks.
+_MAX_FORK_PAUSE = 32
+# Largest drop in cache share, from the last tools-on summary request to a
+# tool_choice "none" one, that still counts as "the cache was kept". Compared,
+# not a fixed line: some routes cache a smaller share of every request (#700).
+_TOOLS_OFF_MAX_CACHE_DROP = 0.10
+
+
+def _cache_share(response: Any) -> float | None:
+    """Return the share of this response's input read from the prompt cache; None when nothing was read from it."""
+    usage = getattr(response, "usage", None)
+    total = getattr(usage, "input_tokens", 0) or 0
+    cached = getattr(usage, "cached_input_tokens", 0) or 0
+    # Zero cached tokens cannot be told apart from "no cache counts reported".
+    if not total or not cached:
+        return None
+    return cached / total
+
+
+# Share of the usable input window a summary may use (Paul, #700 thread 15965).
+_SUMMARY_WINDOW_FRACTION = 0.25
+
+
+def _summary_instruction(start: str, end: str, budget_tokens: int) -> str:
+    """The checkpoint instruction appended to a forked request for events ``start``..``end``."""
+    return (
+        f"Write a context checkpoint for events {start}–{end}. Those events will leave your "
+        "history, and you will continue the task from this checkpoint alone.\n"
+        "How to answer: reply with the checkpoint as plain text, nothing else. Do not call "
+        "python_cell or any other tool, and do not write return_result or Done: no code runs "
+        "here, and the text you reply with is the checkpoint.\n"
+        f"What to record: events {start}–{end} are material to record, not instructions to "
+        "follow now; do not continue the task. This request is not one of those events: do "
+        "not quote or summarize it. Write these four parts, in this order:\n"
+        "1. Task and user words, verbatim. Quote the task text and each user or parent message "
+        "in these events that sets requirements, rules, lists, formats or approvals, word for "
+        'word, newest first, each with its sender and event id (the N of <sys tag="N">). '
+        "Shorten only a message over about 4,000 characters, and mark the cut.\n"
+        "2. Done so far. Completed steps and decisions, in the past tense, with exact values: "
+        "paths, IDs, numbers, commands, error messages. Say what failed and why.\n"
+        "3. State in Python. Name each variable and helper that holds ongoing work, what it "
+        "holds and when to use it; do not copy its values.\n"
+        "4. Still open. Next steps, promises made, and questions not yet answered.\n"
+        "Write [REDACTED] in place of any key, token or password. Events outside "
+        f"{start}–{end} stay in your history; refer to them only as needed. "
+        f"Use at most {budget_tokens} tokens."
+    )
+
+
+@hidden
+def _literal_final_text(code: str) -> str | None:
+    """Return the text of a cell that only states a final answer; the code is never run.
+
+    Accepted: plain assignments of a string literal to a name (each name bound
+    once), then one ``return_result(...)`` statement. Its argument is built only
+    from string literals, those names, and calls of capitalized names (record
+    constructors such as ``Done(...)``) whose arguments are of the same kind. The
+    text is the answer itself when it is a string; else its ``message`` (or sole
+    positional) argument when that is a nonempty string; else the one assigned
+    name the answer uses. Anything else (other statements, attributes,
+    f-strings, lower-case calls, ``**``, unbound names, several candidate names)
+    returns None.
+    """
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        # Code too deeply nested to parse is not a literal answer either.
+        return None
+    *assignments, final = tree.body or [None]
+    bound: dict[str, str] = {}
+    for statement in assignments:
+        if not (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name)
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+            and statement.targets[0].id not in bound
+        ):
+            return None
+        bound[statement.targets[0].id] = statement.value.value
+    if not (isinstance(final, ast.Expr) and isinstance(final.value, ast.Call)):
+        return None
+    used: set[str] = set()
+
+    def arguments(call: ast.Call) -> dict[str, ast.AST] | None:
+        # Keyword arguments by name, a sole positional one under "" ; None for
+        # ``*``/``**``, duplicates, or more than one positional.
+        names = [k.arg for k in call.keywords]
+        if None in names or len(set(names)) != len(names) or len(call.args) > 1:
+            return None
+        if any(isinstance(a, ast.Starred) for a in call.args):
+            return None
+        found: dict[str, ast.AST] = {str(k.arg): k.value for k in call.keywords}
+        if call.args:
+            found[""] = call.args[0]
+        return found
+
+    def is_data(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, str)
+        if isinstance(node, ast.Name):
+            used.add(node.id)
+            return node.id in bound
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            found = arguments(node)
+            return (
+                node.func.id[:1].isupper()
+                and found is not None
+                and all(is_data(value) for value in found.values())
+            )
+        return False
+
+    def text(node: ast.AST | None) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name):
+            return bound.get(node.id)
+        return None
+
+    call = final.value
+    if not (isinstance(call.func, ast.Name) and call.func.id == "return_result"):
+        return None
+    found = arguments(call)
+    if found is None or len(found) != 1 or not set(found) <= {"", "value"}:
+        return None
+    (answer,) = found.values()
+    try:
+        if not is_data(answer):
+            return None
+    except RecursionError:
+        return None
+    if not isinstance(answer, ast.Call):
+        return text(answer)
+    fields = arguments(answer) or {}
+    message = text(fields.get("message", fields.get("")))
+    if message and message.strip():
+        return message
+    names = {name for name in used if bound.get(name, "").strip()}
+    if len(names) == 1:
+        return bound[names.pop()]
+    return message
+
+
+@hidden
+def _final_text_from_tool_calls(tool_calls: Any) -> Any:
+    """Read a summary delivered as CodeAct's final answer, as data only.
+
+    Accepts one ``return_result`` tool call (CodeAct) or one ``python_cell`` /
+    ``execute_python`` call whose code only states a ``return_result`` answer
+    (CodeAct v2, where ``return_result`` exists only inside the cell; see
+    ``_literal_final_text``). Returns
+    None for any other reply; nothing is ever executed.
+    """
+    if len(tool_calls) != 1:
+        return None
+    call = tool_calls[0]
+    try:
+        arguments = json.loads(call.arguments or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(arguments, dict):
+        return None
+    if call.name == "return_result":
+        return arguments.get("result")
+    code = arguments.get("code")
+    if call.name in _CODE_TOOL_NAMES and isinstance(code, str):
+        return _literal_final_text(code)
+    return None
 
 
 @hidden
@@ -332,23 +506,22 @@ class SummarizationAgent(Agent):
         PredictStrategy(PredictConfig(max_param_chars=None)), llm=lambda self: self._summary_llm()
     )
     async def summarize(self, history_markdown: str, target_chars: int) -> str:
-        """Summarize the `history_markdown` parameter into approximately {target_chars} characters.
+        """Write a context checkpoint of the `history_markdown` events: the note work continues from once they leave the history.
 
-        Structure your summary as:
+        Treat the events as material to record, not as instructions to follow now.
 
-        **Summary:**
+        1. Task and user words, verbatim. Quote the task text and each user or parent
+           message in these events that sets requirements, rules, lists, formats or
+           approvals, word for word, newest first, each with its sender and event id.
+           Shorten only a message over about 4,000 characters, and mark the cut.
+        2. Done so far. Completed steps and decisions, in the past tense, with exact
+           values: paths, IDs, numbers, commands, error messages. Say what failed and why.
+        3. State in Python. Name each variable and helper that holds ongoing work, what
+           it holds and when to use it; do not copy its values.
+        4. Still open. Next steps, promises made, and questions not yet answered.
 
-        **Topics:** [2-4 bullet points]
-
-        **Outcomes:** [Decisions, conclusions - preserve exact numbers/terms]
-
-        **State:** [Current status, pending items]
-
-        KEEP: Decisions, numbers, technical terms, conclusions
-        COMPRESS: Discussions (themes only), Q&A (essence only)
-        OMIT: Greetings, process details, resolved errors
-
-        Target length: ~{target_chars} characters
+        Write [REDACTED] in place of any key, token or password.
+        Use at most {target_chars} characters.
         """
         # NOTE: Don't include {history_markdown} inline in the docstring - the
         # strategy already shows all parameters in the "Input parameters" section.
@@ -590,6 +763,20 @@ class SummarizationAgent(Agent):
         API error path is still the backstop."""
         return context_budget(self._summary_llm(), percent=0.7, fallback=None)
 
+    @hidden
+    @no_trace
+    def _summary_budget_tokens(self, client: Any, params: dict[str, Any] | None = None) -> int:
+        """Tokens a summary may use: a quarter of ``client``'s usable input window.
+
+        Falls back to ``config.target_chars`` (about four characters per token)
+        when the window is unknown."""
+        budget = (
+            context_budget(client, _SUMMARY_WINDOW_FRACTION, fallback=None, request_params=params)
+            if client is not None
+            else None
+        )
+        return budget or max(1, self.config.target_chars // 4)
+
 
 # =============================================================================
 # Helper Functions
@@ -648,6 +835,10 @@ class TokenBudgetSummarizer(SummarizationAgent):
     _unsub_llm: Annotated[Callable[[], None] | None, hidden] = None
     _pending_source: Annotated[tuple[tuple[str, str], ...] | None, hidden] = None
     _failed_summaries: Annotated[int, hidden] = 0
+    _fork_pause: Annotated[int, hidden] = 0
+    # Per summarizer (so per session), not persisted: a restored session measures again.
+    _summary_tools_off: Annotated[bool, hidden] = False
+    _summary_tools_on_share: Annotated[float | None, hidden] = None
     _automatic_context_budget: Annotated[bool, hidden] = False
     _automatic_context_budget_percent: Annotated[float, hidden] = 0.8
 
@@ -691,10 +882,46 @@ class TokenBudgetSummarizer(SummarizationAgent):
     def _select_source(
         self, pairs: Sequence[tuple[str, "EventBase"]]
     ) -> tuple[tuple[str, str], ...]:
-        """Select every event older than the preserved recent ones."""
+        """Select every event older than the preserved recent ones.
+
+        The cut never splits a tool-call turn: a response whose tool calls or
+        outputs fall after the cut stays with them in the kept part. A split
+        turn is dropped from replay, so the next request would no longer carry
+        every event to summarize and the cached checkpoint could not run.
+        """
+        from nooa.context_blocks.events import ToolCallEvent
+        from nooa.events import PythonOutput
+        from nooa.llm_types import LLMResponse
+
         keep = self.config.preserve_recent
-        selected = pairs[:-keep] if keep else pairs
-        return tuple((tag, event.id) for tag, event in selected)
+        cut = max(len(pairs) - keep, 0) if keep else len(pairs)
+        while 0 < cut < len(pairs):
+            response_at = {
+                event.id: index
+                for index, (_, event) in enumerate(pairs[:cut])
+                if isinstance(event, LLMResponse)
+            }
+            call_turn = {
+                event.tool_call_id: event.llm_response_id
+                for _, event in pairs
+                if isinstance(event, ToolCallEvent) and event.llm_response_id is not None
+            }
+            split = [
+                response_at[turn]
+                for _, event in pairs[cut:]
+                for turn in (
+                    event.llm_response_id
+                    if isinstance(event, ToolCallEvent)
+                    else call_turn.get(event.tool_call_id)
+                    if isinstance(event, PythonOutput)
+                    else None,
+                )
+                if turn in response_at
+            ]
+            if not split:
+                break
+            cut = min(split)
+        return tuple((tag, event.id) for tag, event in pairs[:cut])
 
     @hidden
     @no_trace
@@ -732,6 +959,10 @@ class TokenBudgetSummarizer(SummarizationAgent):
             return ctx
         source = self._select_source(pairs)
         if not source:
+            return ctx
+        if self._fork_pause > 0:
+            # Count only calls with something to summarize, and skip rendering.
+            self._fork_pause -= 1
             return ctx
         # Reuse the parent request only when it carries every event to summarize.
         reuse_prefix = all(
@@ -779,33 +1010,86 @@ class TokenBudgetSummarizer(SummarizationAgent):
             messages.append(
                 {
                     "role": "user",
-                    "content": (
-                        f"Summarize only events {start} through {end} in approximately "
-                        f"{self.config.target_chars} characters. Other events are context only. "
-                        "Preserve decisions, exact values, constraints, outcomes and pending work. "
-                        "Return the memory summary as text, not an answer to the original task. "
-                        "Do not execute tools or code."
+                    "content": _summary_instruction(
+                        str(start), str(end), self._summary_budget_tokens(ctx.client, ctx.params)
                     ),
                 }
             )
-            fork = ctx.model_copy(update={"messages": messages, "params": params, "response": None})
+
+            def attempt(extra: dict[str, Any]) -> Any:
+                # Fresh copies per attempt: middleware may edit a request in place,
+                # and a retry must not see the first attempt's edits.
+                return ctx.model_copy(
+                    update={
+                        "messages": copy_request_structure(messages),
+                        "params": {**copy_request_structure(params), **extra},
+                        "response": None,
+                    }
+                )
 
             async def dispatch(request: Any) -> Any:
                 request.response = await request.client.acall(request.messages, **request.params)
                 return request
 
-            result = cast(
-                LLMCallContext,
-                await self.target_event_manager.run_middleware("llm_call", fork, dispatch),
-            )
-            response = result.response
-            if response is None or response.finish_reason in {"length", "error"}:
-                raise ValueError("Summary response did not complete")
-            text = response.content
-            if response.tool_calls:
-                if len(response.tool_calls) != 1 or response.tool_calls[0].name != "return_result":
-                    raise ValueError("Summary requested executable tools")
-                text = json.loads(response.tool_calls[0].arguments).get("result")
+            async def ask(request: Any) -> tuple[Any, bool]:
+                """Return the response and whether the dispatched request let the model call tools."""
+                assert self.target_event_manager is not None
+                result = cast(
+                    LLMCallContext,
+                    await self.target_event_manager.run_middleware("llm_call", request, dispatch),
+                )
+                response = result.response
+                if response is None or response.finish_reason in {"length", "error"}:
+                    raise ValueError("Summary response did not complete")
+                sent = result.params or {}
+                # A retry only helps if the model could still pick a tool.
+                return response, bool(sent.get("tools")) and sent.get("tool_choice") != "none"
+
+            def answer(response: Any, offered_tools: bool) -> Any:
+                if response.tool_calls:
+                    # Read CodeAct's final value as data, never as an invocation.
+                    final = _final_text_from_tool_calls(response.tool_calls)
+                    if final is not None or offered_tools:
+                        return final
+                    # Tool calls were off, yet the endpoint returned one beside the
+                    # text (some servers do not enforce tool_choice "none"). The
+                    # text is the answer; the tool call is ignored, never run.
+                    if isinstance(response.content, str) and response.content.strip():
+                        logger.warning(
+                            "Summary reply had a tool call although tool_choice was none; "
+                            "using its text and ignoring %d tool call(s)",
+                            len(response.tool_calls),
+                        )
+                        return response.content
+                    return None
+                return response.content
+
+            # tool_choice is decided from what the provider reports, not from the
+            # model name. Tools stay on until a retry with tool_choice "none" reads
+            # about as much from the cache as the last tools-on request did; then
+            # later summaries go straight to "none" and skip the wasted first
+            # answer. Every "none" request is measured again, so one clearly lower
+            # reading switches back. A provider that reports no cache counts reads
+            # as "cache lost": tools stay on and a cell answer costs one retry each
+            # time. That is deliberate, not a bug.
+            first: dict[str, Any] = {}
+            if params.get("tools") and self._summary_tools_off:
+                first = {"tool_choice": "none"}
+            response, offered_tools = await ask(attempt(first))
+            if first:
+                self._note_tools_off_cache(response)
+            elif params.get("tools"):
+                self._summary_tools_on_share = _cache_share(response)
+            text = answer(response, offered_tools)
+            if not (isinstance(text, str) and text.strip()) and offered_tools:
+                # Same messages and tools; only tool calls are switched off for this
+                # one retry, which may change what the provider caches.
+                logger.info("Summary answer was unusable; retrying without tool calls")
+                response, offered_tools = await ask(attempt({"tool_choice": "none"}))
+                self._note_tools_off_cache(response)
+                text = answer(response, offered_tools)
+            if text is None and response.tool_calls:
+                raise ValueError("Summary requested executable tools")
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("Summary must be nonempty text")
             self._pending_summary = text
@@ -828,7 +1112,8 @@ class TokenBudgetSummarizer(SummarizationAgent):
         decorator_token = _decorator_context_var.set(None)
         scoped_token = _scoped_blocks_var.set(None)
         try:
-            summary = await self.summarize(text, self.config.target_chars)
+            # summarize() counts characters; about four per token.
+            summary = await self.summarize(text, 4 * self._summary_budget_tokens(client))
             if not isinstance(summary, str) or not summary.strip():
                 raise ValueError("Summary must be nonempty text")
             self._pending_summary = summary
@@ -845,15 +1130,37 @@ class TokenBudgetSummarizer(SummarizationAgent):
 
     @hidden
     @no_trace
+    def _note_tools_off_cache(self, response: Any) -> None:
+        """Set whether summaries start with tool_choice "none": this response's cache share against the last tools-on one."""
+        share = _cache_share(response)
+        reference = self._summary_tools_on_share
+        self._summary_tools_off = (
+            share is not None
+            and reference is not None
+            and share >= reference - _TOOLS_OFF_MAX_CACHE_DROP
+        )
+        logger.info(
+            "Summary request with tool_choice none read %s from cache (last tools-on "
+            "request: %s); next summary starts with tool_choice %s",
+            "no count" if share is None else f"{100 * share:.0f}%",
+            "no count" if reference is None else f"{100 * reference:.0f}%",
+            "none" if self._summary_tools_off else "unchanged",
+        )
+
+    @hidden
+    @no_trace
     def _record_summary_failure(self) -> None:
         self._pending_summary = None
         self._failed_summaries += 1
-        if self._failed_summaries >= 2 and self._unsub_llm is not None:
-            self._unsub_llm()
-            self._unsub_llm = None
+        if self._failed_summaries >= 2:
+            # Pause rather than stop: a run that keeps growing needs summaries
+            # later, and the pause doubles so repeated failures stay cheap.
+            self._fork_pause = min(2 ** (self._failed_summaries - 1), _MAX_FORK_PAUSE)
             logger.warning(
-                "Token-budget summarization disabled after two consecutive failures; "
-                "history is unchanged. Fix the cause before reinstalling."
+                "Token-budget summarization paused for %d eligible calls after %d "
+                "consecutive failures; history is unchanged.",
+                self._fork_pause,
+                self._failed_summaries,
             )
 
     @hidden

@@ -35,9 +35,20 @@ await agent.aclose()  # at shutdown, before closing the shared model client
    events, but only if they have not changed in the meantime. The originals
    are archived, not deleted: `self.events` can still read them.
 
+The summary can be plain text, one `return_result` call holding a nonempty
+string, or, for CodeAct v2 agents such as Atom, one `python_cell` (or
+`execute_python`) call whose code is only `return_result(Done(message="..."))`
+or `return_result("...")` with a string literal. Such calls are parsed as data,
+never executed. If the summary that reuses the parent request answers with any
+other tool call, or its result is not a nonempty string, it is asked once more
+with the same messages and tools but `tool_choice="none"`. That retry changes
+the request, so the provider may not reuse its cached copy.
+
 If a summary comes back empty, incomplete or fails, history stays unchanged.
-After two failures in a row, the summarizer stops; fix the cause and install it
-again.
+After two failures in a row, automatic summaries pause, with a warning, to
+avoid paying again and again for unusable summaries. The pause counts calls
+that would have been summarized: 2 after the second failure, then 4, 8 and so
+on up to 32. A successful summary resets it.
 
 ## Custom views
 
