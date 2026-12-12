@@ -467,6 +467,42 @@ async def test_no_cache_counts_keep_tool_calls_on_and_retry_each_time():
         await agent.aclose()
 
 
+async def test_text_beside_a_cell_is_the_summary_when_tool_calls_were_off():
+    """Some servers ignore tool_choice "none"; the text is kept and the cell never runs."""
+    agent, summarizer, ctx = cached_setup(
+        [
+            LLMResponse(
+                content="## Task and user words\nthe summary",
+                tool_calls=[python_cell("print('Checkpoint complete.')")],
+            )
+        ]
+    )
+    summarizer._summary_tools_off = True
+    try:
+        await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
+        assert summarizer._pending_summary == "## Task and user words\nthe summary"
+        agent.llm.acall.assert_awaited_once()
+        assert agent.llm.acall.call_args.kwargs["tool_choice"] == "none"
+    finally:
+        await agent.aclose()
+
+
+async def test_text_beside_a_cell_retries_when_tool_calls_were_on():
+    """With tools on, text next to a work cell is usually a preamble, not the summary."""
+    agent, summarizer, ctx = cached_setup(
+        [
+            LLMResponse(content="Let me check one file.", tool_calls=[python_cell("print(1)")]),
+            LLMResponse(content="retried summary"),
+        ]
+    )
+    try:
+        await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
+        assert summarizer._pending_summary == "retried summary"
+        assert sent_tool_choices(agent) == ["auto", "none"]
+    finally:
+        await agent.aclose()
+
+
 async def test_fork_pause_counts_only_calls_that_would_summarize():
     agent, summarizer, ctx = cached_setup([LLMResponse(content="summary")])
     summarizer.config = summarizer.config.model_copy(update={"preserve_recent": 10})

@@ -1032,10 +1032,18 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 # A retry only helps if the model could still pick a tool.
                 return response, bool(sent.get("tools")) and sent.get("tool_choice") != "none"
 
-            def answer(response: Any) -> Any:
+            def answer(response: Any, offered_tools: bool) -> Any:
                 if response.tool_calls:
                     # Read CodeAct's final value as data, never as an invocation.
-                    return _final_text_from_tool_calls(response.tool_calls)
+                    final = _final_text_from_tool_calls(response.tool_calls)
+                    if final is not None or offered_tools:
+                        return final
+                    # Tool calls were off, yet the endpoint returned one beside the
+                    # text (some servers do not enforce tool_choice "none"). The
+                    # text is the answer; the tool call is ignored, never run.
+                    if isinstance(response.content, str) and response.content.strip():
+                        return response.content
+                    return None
                 return response.content
 
             # tool_choice is decided from what the provider reports, not from the
@@ -1052,14 +1060,14 @@ class TokenBudgetSummarizer(SummarizationAgent):
             response, offered_tools = await ask(attempt(first))
             if first:
                 self._note_tools_off_cache(response)
-            text = answer(response)
+            text = answer(response, offered_tools)
             if not (isinstance(text, str) and text.strip()) and offered_tools:
                 # Same messages and tools; only tool calls are switched off for this
                 # one retry, which may change what the provider caches.
                 logger.info("Summary answer was unusable; retrying without tool calls")
-                response, _ = await ask(attempt({"tool_choice": "none"}))
+                response, offered_tools = await ask(attempt({"tool_choice": "none"}))
                 self._note_tools_off_cache(response)
-                text = answer(response)
+                text = answer(response, offered_tools)
             if text is None and response.tool_calls:
                 raise ValueError("Summary requested executable tools")
             if not isinstance(text, str) or not text.strip():
