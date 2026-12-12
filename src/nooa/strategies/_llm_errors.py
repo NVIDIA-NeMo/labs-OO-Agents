@@ -19,19 +19,8 @@ raise) ends the call too: the caller asked to see it, and recovery is theirs.
 
 from nooa.errors import SummarizationError
 from nooa.llm import ModelError
-from nooa.runtime._legacy_llm import legacy_terminal_errors
 
-__all__ = ["TERMINAL_LLM_ERRORS", "terminal_llm_errors"]
+__all__ = ["TERMINAL_LLM_ERRORS"]
 
 TERMINAL_LLM_ERRORS: tuple[type[BaseException], ...] = (ModelError, SummarizationError)
 """Failures a strategy does not retry: it ends the call and re-raises them."""
-
-
-def terminal_llm_errors() -> tuple[type[BaseException], ...]:
-    """``TERMINAL_LLM_ERRORS`` plus the old client's, if the old stack is loaded.
-
-    TODO(remove-unifiedllm): drop this for ``TERMINAL_LLM_ERRORS`` once no agent can hold an
-    old client (its reasoning-replay and admission errors are terminal too).
-    Looked up at each use, so the runtime does not import the old stack itself.
-    """
-    return TERMINAL_LLM_ERRORS + legacy_terminal_errors()

@@ -11,11 +11,9 @@ stay under that count.
 
 The counters live in the ``media`` extension of :class:`HarnessMetrics`
 (span keys ``harness.media.<name>``), not on every agent's core metrics.
-Importing this module (``nooa.runtime`` does) registers the recovery, the
-extension and the unifiedllm metric events ``media_rejected_retry``,
-``media_recovery_probe`` and ``media_unsendable``. With a ``nooa.llm``
-model the runtime counts ``media_unsendable`` itself
-(:func:`record_unsendable_media`).
+Importing this module (``nooa.runtime`` does) registers the recovery and
+the extension. The runtime counts the attachments a model's history rule
+replaces with a note itself (:func:`record_unsendable_media`).
 """
 
 from __future__ import annotations
@@ -26,12 +24,10 @@ from typing import Any, ClassVar
 from pydantic import Field
 
 from nooa.runtime.harness_metrics import (
-    HarnessMetrics,
     HarnessMetricsExtension,
     SchemaEntry,
     get_harness_metrics,
     register_harness_metrics_extension,
-    register_llm_metric_event,
 )
 from nooa.runtime.request_recovery import register_request_recovery
 
@@ -47,23 +43,16 @@ logger = logging.getLogger(__name__)
 
 @register_harness_metrics_extension
 class MediaHarnessMetrics(HarnessMetricsExtension):
-    """Media recovery counters: rejected attachments and the request image limit."""
+    """Media recovery counters: attachments replaced by a note and the request image limit."""
 
     namespace: ClassVar[str] = "media"
 
-    # A provider rejected an attachment; it stays replaced by a note (kind).
-    # Counted only when the request finally succeeded without it.
-    rejected_retries: list[str] = Field(default_factory=list)
     # Attachments the filter replaced before sending (kind:reason), once each
     unsendable_replaced: list[str] = Field(default_factory=list)
-    # Requests media recovery added to find a bad attachment (mode: rejected/fallback)
-    recovery_probes: list[str] = Field(default_factory=list)
     image_limit_collapses: list[int] = Field(default_factory=list)  # image count kept per recovery
     image_limit_events_collapsed: int = 0
-    # Totals of the three lists above: the lists keep only a bounded sample.
-    rejected_retry_total: int = 0
+    # Total of unsendable_replaced: the list keeps only a bounded sample.
     unsendable_total: int = 0
-    recovery_probe_total: int = 0
 
     span_schema: ClassVar[tuple[SchemaEntry, ...]] = (
         SchemaEntry(
@@ -86,12 +75,6 @@ class MediaHarnessMetrics(HarnessMetricsExtension):
             lambda m: m.image_limit_events_collapsed,
         ),
         SchemaEntry(
-            "rejected_retry.count",
-            "Rejected attachments retried without them",
-            "Media Recovery",
-            lambda m: m.rejected_retry_total,
-        ),
-        SchemaEntry(
             "unsendable_replaced.count",
             "Attachments replaced by a note before sending (format)",
             "Media Recovery",
@@ -104,19 +87,6 @@ class MediaHarnessMetrics(HarnessMetricsExtension):
             lambda m: m.unsendable_replaced,
             True,
         ),
-        SchemaEntry(
-            "recovery_probes.count",
-            "Requests media recovery added to find a bad attachment",
-            "Media Recovery",
-            lambda m: m.recovery_probe_total,
-        ),
-        SchemaEntry(
-            "rejected_retry.kinds",
-            "Rejected attachment kinds",
-            "Media Recovery",
-            lambda m: m.rejected_retries,
-            True,
-        ),
     )
 
     def image_limit_collapsed(self, limit: int, events: int) -> None:
@@ -124,41 +94,11 @@ class MediaHarnessMetrics(HarnessMetricsExtension):
         self._append_item(self.image_limit_collapses, int(limit))
         self.image_limit_events_collapsed += int(events)
 
-    def rejected_retry(self, kind: Any) -> None:
-        """The provider rejected an attachment; the request was retried without it."""
-        self._append(self.rejected_retries, str(kind or "unknown"))
-        self.rejected_retry_total += 1
-
     def unsendable(self, reason: Any) -> None:
         """The filter replaced an attachment it cannot send (``image:image/svg+xml``)."""
         self._append(self.unsendable_replaced, str(reason or "unknown"))
         self.unsendable_total += 1
 
-    def recovery_probe(self, mode: Any) -> None:
-        """Media recovery sent one more request to find the attachment at fault."""
-        self._append(self.recovery_probes, str(mode or "unknown"))
-        self.recovery_probe_total += 1
-
-
-def _record_unsendable(metrics: HarnessMetrics, reason: Any) -> None:
-    metrics.extension(MediaHarnessMetrics).unsendable(reason)
-
-
-def _record_rejected_retry(metrics: HarnessMetrics, kind: Any) -> None:
-    metrics.extension(MediaHarnessMetrics).rejected_retry(kind)
-
-
-def _record_recovery_probe(metrics: HarnessMetrics, mode: Any) -> None:
-    metrics.extension(MediaHarnessMetrics).recovery_probe(mode)
-
-
-# TODO(remove-unifiedllm): only the old client fires media_rejected_retry and
-# media_recovery_probe; a nooa.llm model does neither.
-register_llm_metric_event("media_rejected_retry", _record_rejected_retry)
-register_llm_metric_event("media_recovery_probe", _record_recovery_probe)
-# The old client fires media_unsendable itself; for a nooa.llm model the
-# runtime counts it (record_unsendable_media).
-register_llm_metric_event("media_unsendable", _record_unsendable)
 
 # A bound on the attachments remembered as counted; a recount after it is harmless.
 _UNSENDABLE_REPORTED_MAX = 10_000

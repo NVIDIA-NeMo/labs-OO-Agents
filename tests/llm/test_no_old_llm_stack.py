@@ -33,9 +33,6 @@ OLD_STACK = "nooa.unifiedllm"
 ALLOWED = {
     # The old stack itself.
     "src/nooa/unifiedllm/": "the old stack",
-    # TODO(remove-unifiedllm): the bridge that runs an old client behind the LLM call path,
-    # and the old-stack names the runtime looks up only once they are loaded.
-    "src/nooa/runtime/_legacy_llm.py": "bridge for old clients",
     # TODO(remove-unifiedllm): the old HTTP decision client, used only by the old stack.
     "src/nooa/decisions/client.py": "old decision client",
     # An example that pins a released NOOA (its pyproject.toml) and runs against that
@@ -116,8 +113,7 @@ def test_only_allowed_paths_import_the_old_stack() -> None:
             if _is_old_stack(module):
                 offenders.append(f"{rel}:{line}: {module}")
     assert not offenders, (
-        "These modules import the old LLM stack; use nooa.llm instead "
-        "(or, for an old client's names, nooa.runtime._legacy_llm):\n" + "\n".join(offenders)
+        "These modules import the old LLM stack; use nooa.llm instead:\n" + "\n".join(offenders)
     )
 
 

@@ -8,7 +8,7 @@ Tests the SummarizationAgent base class and its implementations:
 """
 
 import asyncio
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -502,14 +502,12 @@ class TestAgentSummarizerIntegration:
                     _resp(f'{{"value": "{summary}"}}'),
                     capabilities=FAKE_CAPABILITIES.model_copy(update={"context_window": window}),
                 )
-                replacement.count_tokens = Mock(return_value=1)  # type: ignore[attr-defined]
                 test_agent.set_llm(replacement)
 
                 assert await summarizer.summarize("History to compact", 100) == summary
                 assert len(replacement.requests) == 1
                 assert len(scripted_llm.requests) == 0
                 assert summarizer._input_token_budget() == int(window * 0.7)
-                assert summarizer._input_token_counter() is replacement.count_tokens
         finally:
             await test_agent.aclose()
 
@@ -629,14 +627,12 @@ class TestSummarizationAsyncIntegration:
         self, test_agent, scripted_llm
     ):
         """A parent switch before task execution controls both sizing and generation."""
-        old_counter = Mock(return_value=1)
-        scripted_llm.count_tokens = old_counter
+        # The replacement's window is so small that its input budget must drop
+        # the older events; the parent's original window would keep them all.
         replacement = fake_llm(
             _resp('{"value": "Replacement summary"}'),
-            capabilities=FAKE_CAPABILITIES.model_copy(update={"context_window": 100}),
+            capabilities=FAKE_CAPABILITIES.model_copy(update={"context_window": 20}),
         )
-        replacement_counter = Mock(return_value=1)
-        replacement.count_tokens = replacement_counter
 
         for i in range(5):
             test_agent.event_manager.add(Message(content=f"Message {i}"))
@@ -649,8 +645,8 @@ class TestSummarizationAsyncIntegration:
 
         assert summarizer._pending_summary == "Replacement summary"
         assert len(replacement.requests) == 1
-        assert replacement_counter.call_count > 0
-        assert old_counter.call_count == 0
+        assert len(scripted_llm.requests) == 0
+        assert "older event(s) omitted" in str(replacement.requests[0])
 
     @pytest.mark.asyncio
     async def test_apply_pending_summary_collapses_history(self, test_agent):

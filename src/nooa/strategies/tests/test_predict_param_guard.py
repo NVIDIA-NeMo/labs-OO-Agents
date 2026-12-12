@@ -220,7 +220,7 @@ class TestPredictPromptCarriesParametersWhole:
         import json
 
         from nooa import Agent, strategy
-        from nooa.unifiedllm import FakeLLMClient, LLMResponse
+        from nooa.llm.testing import fake_llm
 
         # 60,000 chars: past the default placeholder_chars (50,000), within
         # max_param_chars (200,000). Head and tail differ so a cut shows.
@@ -232,9 +232,8 @@ class TestPredictPromptCarriesParametersWhole:
                 """Classify the document."""
                 ...
 
-        llm = FakeLLMClient(
-            [LLMResponse.model_validate({"content": json.dumps({"value": "ok"}), "tool_calls": []})]
-        )
+        llm = fake_llm(json.dumps({"value": "ok"}))
         agent = Reader(llm=llm)
         assert await agent.classify(text) == "ok"
-        assert f"document = {text!r}" in json.dumps(llm.last_messages)
+        sent = llm.requests[-1].model_dump(mode="json", exclude={"output_type"})
+        assert f"document = {text!r}" in json.dumps(sent, ensure_ascii=False)

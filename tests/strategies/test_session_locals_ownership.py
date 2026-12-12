@@ -14,11 +14,11 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
-from nooa.errors import GenerationError
+from nooa.llm import Transient
 from nooa.llm.testing import FakeLLM, fake_llm, tool_reply
 from nooa.runtime.execution_namespace import RUNTIME_NAMES, ExecutionNamespace
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.strategies.pure_python import _HTTPX_TIMEOUT_EXCEPTIONS, PurePythonStrategy
+from nooa.strategies.pure_python import PurePythonStrategy
 
 
 class _ScriptedStrategy(PurePythonStrategy):
@@ -100,13 +100,13 @@ def _raise(exc: BaseException):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "error",
-    [_HTTPX_TIMEOUT_EXCEPTIONS[0]("slow"), ConnectionError("down")],
-    ids=["timeout", "api-error"],
+    [Transient("slow"), ConnectionError("down")],
+    ids=["model-error", "local-error"],
 )
-async def test_retry_exhaustion_writes_session_locals_back(error):
+async def test_a_failed_model_turn_writes_session_locals_back(error):
     stack: dict[str, Any] = {"kept": 1}
-    agent = _agent([lambda: "made = x + kept", _raise(error), _raise(error)])
-    with pytest.raises(GenerationError, match="retries"):
+    agent = _agent([lambda: "made = x + kept", _raise(error)])
+    with pytest.raises(type(error)):
         await agent.go(x=2, _session_locals=stack)
     assert stack == {"kept": 1, "made": 3}
 

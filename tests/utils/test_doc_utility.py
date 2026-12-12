@@ -392,12 +392,9 @@ class TestAgentDocFieldExtraction:
 
 def test_hidden_method_excluded_from_type_info():
     """@hidden methods should not appear in __type_info__()."""
-    from unittest.mock import MagicMock
-
     from nooa import Agent, hidden
 
-    llm = MagicMock()
-    llm.model = "test"
+    llm = fake_llm()
 
     class TestAgent(Agent, llm=llm):
         async def public_method(self):
@@ -417,13 +414,10 @@ def test_hidden_method_excluded_from_type_info():
 
 def test_underscore_method_hidden_by_default():
     """_private methods are hidden by default; @spec(hidden=False) opts them back in."""
-    from unittest.mock import MagicMock
-
     from nooa import Agent
     from nooa.agentdoc import spec
 
-    llm = MagicMock()
-    llm.model = "test"
+    llm = fake_llm()
 
     class TestAgent(Agent, llm=llm):
         async def _private_method(self):
@@ -444,12 +438,10 @@ def test_underscore_method_hidden_by_default():
 def test_hidden_field_excluded_from_instance_values():
     """Annotated[T, hidden] fields should not appear in __instance_values__()."""
     from typing import Annotated
-    from unittest.mock import MagicMock
 
     from nooa import Agent, hidden
 
-    llm = MagicMock()
-    llm.model = "test"
+    llm = fake_llm()
 
     class TestAgent(Agent, llm=llm):
         public_val: str = "visible"
@@ -465,12 +457,9 @@ def test_hidden_field_excluded_from_instance_values():
 
 def test_underscore_field_visible_without_hidden():
     """_private fields should now be VISIBLE (no underscore convention)."""
-    from unittest.mock import MagicMock
-
     from nooa import Agent
 
-    llm = MagicMock()
-    llm.model = "test"
+    llm = fake_llm()
 
     class TestAgent(Agent, llm=llm):
         pass

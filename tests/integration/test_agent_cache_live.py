@@ -27,23 +27,18 @@ with hidden:
     import os
     import uuid
     from dataclasses import dataclass
-    from types import SimpleNamespace
 
     import httpx
-    import litellm
+    import httpx2
     import pytest
 
     from nooa.events import PythonOutput
     from nooa.llm import CacheBoundary as CallCacheBoundary
     from nooa.llm import LLMResponse as CallResponse
-    from nooa.llm import Output
+    from nooa.llm import LLMUsage, Output, RetrySettings, load_llm
     from nooa.llm import ToolCall as CallToolCall
-    from nooa.llm_types import LLMResponse, LLMUsage
+    from nooa.llm_types import LLMResponse
     from nooa.storage import SQLiteStorageManager
-    from nooa.unifiedllm import CompletionClient, ResponsesClient
-    from nooa.unifiedllm.http_config import HttpConfig
-    from nooa.unifiedllm.retry_config import RetryConfig
-    from nooa.unifiedllm.unifiedllm import _ClientHttp, _extract_usage
 
 
 @hidden
@@ -54,24 +49,27 @@ class CacheCase:
     api_base: str
     responses: bool = False
 
+    @property
+    def http(self):
+        """The HTTP package the case's SDK sends with (Anthropic's SDK uses httpx2)."""
+        return httpx2 if self.name == "opus55" else httpx
+
 
 with hidden:
     CASES = (
         CacheCase(
             "gpt61-sol",
-            "openai/azure/openai/gpt-6.1-sol",
+            "azure/openai/gpt-6.1-sol",
             "https://inference-api.nvidia.com/v1",
             True,
         ),
         CacheCase(
             "opus55",
-            "anthropic/azure/anthropic/claude-opus-5-5",
+            "azure/anthropic/claude-opus-5-5",
             "https://inference-api.nvidia.com",
         ),
-        CacheCase("glm53", "openai/nvidia/zai-org/glm-5.3", "https://inference-api.nvidia.com/v1"),
-        CacheCase(
-            "kimi-k3", "openai/nvidia/moonshotai/kimi-k3", "https://inference-api.nvidia.com/v1"
-        ),
+        CacheCase("glm53", "nvidia/zai-org/glm-5.3", "https://inference-api.nvidia.com/v1"),
+        CacheCase("kimi-k3", "nvidia/moonshotai/kimi-k3", "https://inference-api.nvidia.com/v1"),
     )
     # Approximately 12K tokens, not a tokenizer benchmark. Each run prepends a
     # nonce BEFORE this padding to avoid reusing a previous run's warmed prefix.
@@ -115,34 +113,33 @@ class CacheAgent(Agent):
 
 
 @hidden
-def _make_client(case, api_key):
-    config = {
-        "model": case.model,
-        "api_base": case.api_base,
-        "api_key": api_key,
-        "http_config": HttpConfig(read_timeout=180),
-        "timeout": 180,
-        "num_retries": 0,
-        "retry_config": RetryConfig(max_retries=0, rate_limit_extra_retries=0),
-        "cache_breakpoint": "auto",
-    }
+def _make_llm(case):
+    """The case's model entry; the key comes from NVIDIA_INFERENCE_API_KEY."""
+    entry = {"model": case.model, "base_url": case.api_base, "timeout": 180}
+    entry["api_key_env"] = "NVIDIA_INFERENCE_API_KEY"
     if case.responses:
-        return ResponsesClient(
-            **config,
-            max_output_tokens=4096,
-            reasoning={"effort": "low"},
-            include=["reasoning.encrypted_content"],
-            store=False,
-        )
-    if case.name == "opus55":
-        return CompletionClient(
-            **config,
-            max_tokens=4096,
-            thinking={"type": "adaptive"},
-            output_config={"effort": "low"},
-        )
-    # GLM and Kimi deliberately receive no unverified reasoning-effort extras.
-    return CompletionClient(**config, max_tokens=4096)
+        entry |= {
+            "adapter": "openai-responses",
+            "max_output_tokens": 4096,
+            "reasoning_level": "low",
+            "store": False,
+        }
+    elif case.name == "opus55":
+        entry |= {
+            "adapter": "anthropic-messages",
+            "max_output_tokens": 4096,
+            "thinking": {"type": "adaptive"},
+            "reasoning_level": "low",
+        }
+    else:
+        # GLM and Kimi deliberately receive no unverified reasoning-effort extras.
+        entry |= {"adapter": "openai-chat", "max_output_tokens": 4096}
+    entry["capabilities"] = {"tools": True, "context_window": 200_000, "reasoning_levels": ["low"]}
+    return load_llm(
+        case.name,
+        config={case.name: entry},
+        retry=RetrySettings(max_retries=0, rate_limit_extra_retries=0),
+    )
 
 
 @hidden
@@ -237,8 +234,7 @@ async def _run_agent(case, client, database):
                 {
                     "model": case.model,
                     "api_base": case.api_base,
-                    "client": "ResponsesClient" if case.responses else "CompletionClient",
-                    "cache_breakpoint": "auto",
+                    "case": case.name,
                     "max_output_tokens": 4096,
                     "call": len(usages),
                     "usage": response.usage.model_dump() if response.usage else None,
@@ -297,8 +293,7 @@ async def test_agent_cache_live(case, tmp_path, _live_http_observer):
     # Opt-in without credentials is an error, never a false-positive skip.
     key = os.environ.get("NVIDIA_INFERENCE_API_KEY")
     assert key, "NVIDIA_INFERENCE_API_KEY is required for opted-in live tests"
-    async with _make_client(case, key) as client:
-        await _run_agent(case, client, tmp_path / "native-turns.db")
+    await _run_agent(case, _make_llm(case), tmp_path / "native-turns.db")
     _live_http_observer.require_complete()
 
 
@@ -431,6 +426,10 @@ def _without_live_suffix(case, body, phase):
             is_text = content[-1]["type"] == "text"
             assert is_text, "unexpected live suffix shape"
             text = content[-1]["text"]
+        elif isinstance(content, list):
+            is_text = len(content) == 1 and content[0]["type"] == "text"
+            assert is_text, "unexpected live suffix shape"
+            text = content[0]["text"]
         else:
             is_text = isinstance(content, str)
             assert is_text, "unexpected live suffix shape"
@@ -492,7 +491,7 @@ class _WirePrefixObserver:
                     }
                 )
                 del body
-            except (ValueError, TypeError, KeyError, httpx.RequestNotRead):
+            except (ValueError, TypeError, KeyError, httpx.RequestNotRead, httpx2.RequestNotRead):
                 raise AssertionError("unreadable model POST") from None
             has_history = key in current
             assert has_history, "model POST is missing history"
@@ -516,14 +515,14 @@ class _WirePrefixObserver:
 @hidden
 def _install_wire_observer(case, monkeypatch):
     observer = _WirePrefixObserver(case)
-    original_send = httpx.AsyncClient.send
+    original_send = case.http.AsyncClient.send
 
     async def send(client, request, *args, **kwargs):
         observer.observe(request)
         # Forward the original request unchanged, including streaming options.
         return await original_send(client, request, *args, **kwargs)
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    monkeypatch.setattr(case.http.AsyncClient, "send", send)
     return observer
 
 
@@ -546,44 +545,36 @@ def _live_http_observer(case, monkeypatch):
 
 @hidden
 async def _check_mock_http_run(case, tmp_path, monkeypatch):
-    """Same real client/SDK/runtime/middleware as live, with hermetic HTTP replies."""
-    # Other modules set this process-global flag during collection. Keep the
-    # offline wire contract independent without changing live configuration.
-    monkeypatch.setattr(litellm, "drop_params", False)
+    """Same real adapter/SDK/runtime/middleware as live, with hermetic HTTP replies."""
     bodies = []
+    http = case.http
+    monkeypatch.setenv("NVIDIA_INFERENCE_API_KEY", "offline-dummy-key")
     observer = _install_wire_observer(case, monkeypatch)
 
     def no_network(*args, **kwargs):
         raise AssertionError("offline test escaped mock HTTP transport")
 
-    def respond(request):
+    async def respond(transport, request):
+        await request.aread()
         body = json.loads(request.content)
         index = len(bodies)
         assert index < 4, "unexpected retry or extra model call"
         assert request.url.host == "inference-api.nvidia.com"
         bodies.append(body)
-        return httpx.Response(200, json=_mock_reply(case, index))
+        return http.Response(200, json=_mock_reply(case, index), request=request)
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", no_network)
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", no_network)
-    monkeypatch.setattr(
-        _ClientHttp,
-        "_httpx_hardening",
-        staticmethod(lambda: {"transport": httpx.MockTransport(respond)}),
-    )
-    async with _make_client(case, "offline-dummy-key") as client:
-        assert client.model == case.model
-        assert client.cache_breakpoint == "auto"
-        assert client.retry_config.max_retries == client.retry_config.rate_limit_extra_retries == 0
-        assert client.config["num_retries"] == 0
-        assert client._http_config.read_timeout == client.config["timeout"] == 180
-        assert client.config["api_base"] == case.api_base
-        assert isinstance(client, ResponsesClient) == case.responses
-        usages = await _run_agent(case, client, tmp_path / "native-turns.db")
+    monkeypatch.setattr(http.HTTPTransport, "handle_request", no_network)
+    monkeypatch.setattr(http.AsyncHTTPTransport, "handle_async_request", respond)
+    llm = _make_llm(case)
+    assert llm.model == case.model
+    assert llm.max_output_tokens == 4096
+    usages = await _run_agent(case, llm, tmp_path / "native-turns.db")
     observer.require_complete()
     assert [u.input_tokens for u in usages] == [14_000] * 4
     assert [u.cached_input_tokens for u in usages] == [0, 12_000, 12_000, 12_000]
-    assert [u.cache_write_input_tokens for u in usages] == [0] * 4
+    # Only the Anthropic reply reports cache writes; the others leave them unknown.
+    writes = 0 if case.name == "opus55" else None
+    assert [u.cache_write_input_tokens for u in usages] == [writes] * 4
     assert [u.input_tokens + u.output_tokens for u in usages] == [14_040] * 4
     assert not (tmp_path / "native-turns.db").exists(), "native archive was retained"
     assert len(bodies) == 4
@@ -602,15 +593,16 @@ async def _check_mock_http_run(case, tmp_path, monkeypatch):
         ), "per-agent reference changed on wire"
     for phase, (previous, later) in enumerate(zip(bodies, bodies[1:], strict=False)):
         _assert_history_prefix_stable(case, previous, later, phase)
-    cap = "max_output_tokens" if case.responses else "max_tokens"
+    cap = {"gpt61-sol": "max_output_tokens", "opus55": "max_tokens"}.get(
+        case.name, "max_completion_tokens"
+    )
     for index, body in enumerate(bodies):
         assert body[cap] == 4096
-        assert body["model"] == case.model.split("/", 1)[1]
+        assert body["model"] == case.model
         if case.responses:
             assert body["reasoning"] == {"effort": "low"}
             assert body["store"] is False
             assert body["include"] == ["reasoning.encrypted_content"]
-            assert body["prompt_cache_options"] == {"mode": "explicit"}
             if index:
                 assert any(
                     item.get("encrypted_content") == "synthetic-encrypted-0"
@@ -618,7 +610,7 @@ async def _check_mock_http_run(case, tmp_path, monkeypatch):
                 ), "native reasoning missing on wire"
         elif case.name == "opus55":
             assert body["thinking"] == {"type": "adaptive"}
-            assert body["output_config"] == {"effort": "low"}
+            assert body["output_config"]["effort"] == "low"
             assert "cache_control" in json.dumps(body)
             if index:
                 assert "synthetic-signature-0" in json.dumps(body["messages"])
@@ -637,19 +629,6 @@ async def _check_mock_http_run(case, tmp_path, monkeypatch):
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c.name)
 async def test_agent_cache_matrix_mock_http(case, tmp_path, monkeypatch):
     await _check_mock_http_run(case, tmp_path, monkeypatch)
-
-
-@pytest.mark.asyncio
-async def test_agent_cache_mock_http_restores_prior_drop_params(tmp_path, monkeypatch):
-    monkeypatch.setattr(litellm, "drop_params", True)
-    with monkeypatch.context() as scoped:
-        # The helper checks output_config={"effort": "low"} on all four Opus
-        # HTTP bodies; drop_params=True would silently remove that parameter.
-        await _check_mock_http_run(
-            next(case for case in CASES if case.name == "opus55"), tmp_path, scoped
-        )
-        assert litellm.drop_params is False
-    assert litellm.drop_params is True
 
 
 @pytest.mark.asyncio
@@ -834,30 +813,6 @@ async def test_live_observer_forwards_unchanged_and_restores(monkeypatch):
 def test_agent_cache_hits_reject_extra_or_missing_responses(count):
     with pytest.raises(AssertionError, match="exactly four real responses"):
         _require_cache_hits([LLMUsage(input_tokens=14_000, cached_input_tokens=12_000)] * count)
-
-
-@pytest.mark.parametrize(
-    "raw_usage",
-    [
-        {"prompt_tokens": 14_000, "completion_tokens": 40},
-        {"input_tokens": 14_000, "output_tokens": 40},
-        {"input_tokens": 14_000, "output_tokens": 40, "input_tokens_details": None},
-    ],
-)
-def test_usage_omitted_cache_fields_normalize_to_zero(raw_usage):
-    usage = _extract_usage(SimpleNamespace(usage=raw_usage))
-    assert usage is not None
-    assert usage.input_tokens == 14_000
-    assert usage.total_tokens == 14_040
-    assert usage.cached_input_tokens == usage.cache_write_input_tokens == 0
-    with pytest.raises(AssertionError, match="positive cache reads"):
-        _require_cache_hits([usage] * 4)
-
-
-def test_missing_usage_is_not_a_cache_hit():
-    assert _extract_usage(SimpleNamespace()) is None
-    with pytest.raises(AssertionError, match="missing provider usage"):
-        _require_cache_hits([None] * 4)
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c.name)

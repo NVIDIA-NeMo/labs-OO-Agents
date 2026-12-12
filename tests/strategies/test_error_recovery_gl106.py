@@ -28,7 +28,6 @@ from nooa.runtime.request_view import request_messages
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.predict import PredictStrategy
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 # ---------------------------------------------------------------------------
 # Module-level Pydantic models (required for PredictStrategy type resolution)
@@ -77,55 +76,6 @@ def _exec_python(code: str, call_id: str = "call_exec") -> ToolCall:
 def _return_result(result: Any, call_id: str = "call_ret") -> ToolCall:
     """Shorthand: create a return_result tool call."""
     return _tool_call("return_result", {"result": result}, call_id=call_id)
-
-
-# A failure that is not a model error. The LLM class turns any such failure
-# into a terminal BadRequest, and strategies do not retry model errors, so
-# the strategies' own API-error budget is only reached through the old
-# client. These fakes stay on it until the old stack (and that budget) goes.
-# TODO(remove-unifiedllm): drop them with the budget.
-
-
-class ErrorAfterNFakeLLM(FakeLLMClient):
-    """FakeLLMClient that returns scripted responses then raises a RuntimeError.
-
-    This lets us test the LLM-API-error recovery path in codeact.py
-    and the generic exception path in pure_python.py.
-    """
-
-    def __init__(
-        self,
-        scripted_responses: list[LLMResponse],
-        error_message: str = "Simulated LLM API failure",
-    ):
-        super().__init__(scripted_responses=scripted_responses)
-        self._error_message = error_message
-
-    async def acall(
-        self, messages: list[dict], tools=None, output_model=None, **kwargs
-    ) -> LLMResponse:
-        # If the queue is empty, raise instead of returning the default empty response.
-        if not self._response_queue:
-            raise RuntimeError(self._error_message)
-        return await super().acall(messages, tools, output_model, **kwargs)
-
-
-class FlakyFakeLLM(FakeLLMClient):
-    """FakeLLMClient that raises RuntimeError on the given 0-based call indices."""
-
-    def __init__(self, scripted_responses: list[LLMResponse], failing_calls: set[int]):
-        super().__init__(scripted_responses=scripted_responses)
-        self._failing_calls = failing_calls
-        self.attempts = 0
-
-    async def acall(
-        self, messages: list[dict], tools=None, output_model=None, **kwargs
-    ) -> LLMResponse:
-        index = self.attempts
-        self.attempts += 1
-        if index in self._failing_calls:
-            raise RuntimeError("Simulated transient LLM API failure")
-        return await super().acall(messages, tools, output_model, **kwargs)
 
 
 class _ReasoningReplayFailingAdapter(FakeAdapter):
@@ -181,72 +131,8 @@ async def test_reasoning_replay_errors_bypass_strategy_retries(strategy_name: st
         assert after_turns[-1].exception_type == "BadRequest"
 
 
-# ---------------------------------------------------------------------------
-# CodeActStrategy — LLM API error exhaustion  (codeact.py lines 668-699)
-# ---------------------------------------------------------------------------
-
 # A shared "dummy" LLM for class-level declarations (the real LLM is set per-test)
 _DUMMY_LLM = fake_llm()
-
-
-class TestCodeActLLMApiErrorExhaustion:
-    """LLM calls raise RuntimeError; after max_retries the strategy must raise GenerationError."""
-
-    @pytest.mark.asyncio
-    async def test_llm_error_exhausts_max_retries(self):
-        """All LLM calls raise RuntimeError; after max_retries the strategy raises GenerationError.
-
-        ErrorAfterNFakeLLM with empty scripted_responses raises immediately on every call.
-        Strategy tries generate() → raises RuntimeError → records error (count=1).
-        session.is_exhausted() is False (max_retries=2, count=1 < 2) → loop continues.
-        Next iteration: generate() → raises again → count=2 → is_exhausted() → GenerationError.
-        """
-
-        class TestAgent(Agent, llm=_DUMMY_LLM):
-            @strategy(CodeActStrategy(config=CodeActConfig(max_retries=2, max_iterations=10)))
-            async def compute(self, x: int) -> int:
-                """Compute {x}."""
-                ...
-
-        scripted_llm = ErrorAfterNFakeLLM(
-            scripted_responses=[],  # All calls raise RuntimeError
-            error_message="Simulated LLM API failure",
-        )
-
-        agent = TestAgent(llm=scripted_llm)
-        with pytest.raises(GenerationError) as exc_info:
-            await agent.compute(5)
-
-        err = str(exc_info.value)
-        # Must mention "LLM API error after 2 retries" — the exact phrase from codeact.py line 697
-        assert "LLM API error after 2 retries" in err
-
-    @pytest.mark.asyncio
-    async def test_successful_call_resets_api_error_budget(self):
-        """Non-consecutive API errors must not add up across a long turn.
-
-        Calls 0, 2 and 4 fail and each retry succeeds. With max_retries=2 the
-        turn must still finish: only consecutive API errors count.
-        """
-
-        class TestAgent(Agent, llm=_DUMMY_LLM):
-            @strategy(CodeActStrategy(config=CodeActConfig(max_retries=2, max_iterations=10)))
-            async def compute(self, x: int) -> int:
-                """Compute {x}."""
-                ...
-
-        scripted_llm = FlakyFakeLLM(
-            scripted_responses=[
-                _resp(tool_calls=[_exec_python("y = 1", call_id="c1")]),
-                _resp(tool_calls=[_exec_python("y = 2", call_id="c2")]),
-                _resp(tool_calls=[_return_result(42)]),
-            ],
-            failing_calls={0, 2, 4},
-        )
-
-        agent = TestAgent(llm=scripted_llm)
-        assert await agent.compute(5) == 42
-        assert scripted_llm.attempts == 6
 
 
 # ---------------------------------------------------------------------------
@@ -486,102 +372,6 @@ class TestPurePythonValidationErrorExhaustion:
         # the outer loop exits and raises GenerationError.
         with pytest.raises(GenerationError):
             await agent.classify("test text")
-
-
-# ---------------------------------------------------------------------------
-# PurePythonStrategy — generic LLM API error (pure_python.py lines 326-345)
-# ---------------------------------------------------------------------------
-
-
-class TestPurePythonLLMApiError:
-    """PurePythonStrategy: LLM raises a generic exception.
-
-    Exercises pure_python.py lines 326-345:
-        except Exception as e:
-            session.record_error()
-            ...
-            if session.is_exhausted():
-                raise GenerationError(...)
-    """
-
-    @pytest.mark.asyncio
-    async def test_llm_api_error_exhausts_retries(self):
-        """Generic RuntimeError from LLM exhausts max_retries → GenerationError.
-
-        All calls to acall() raise RuntimeError (via ErrorAfterNFakeLLM with empty queue).
-        """
-
-        class TestAgent(Agent, llm=_DUMMY_LLM):
-            @strategy(PurePythonStrategy(max_iterations=10, max_retries=2))
-            async def analyze(self, data: str) -> str:
-                """Analyze {data}."""
-                ...
-
-        # All LLM calls raise RuntimeError
-        scripted_llm = ErrorAfterNFakeLLM(
-            scripted_responses=[],
-            error_message="Simulated network failure",
-        )
-        agent = TestAgent(llm=scripted_llm)
-        with pytest.raises(GenerationError) as exc_info:
-            await agent.analyze("test data")
-
-        err = str(exc_info.value).lower()
-        # pure_python.py line 343: "LLM API error after {max_retries} retries."
-        assert "llm api error after 2 retries" in err
-
-    @pytest.mark.asyncio
-    async def test_successful_call_resets_api_error_budget(self):
-        """Non-consecutive API errors must not add up across a long run.
-
-        Calls 0, 2 and 4 fail and each retry succeeds. With max_retries=2 the
-        run must still finish: only consecutive API errors count.
-        """
-
-        class TestAgent(Agent, llm=_DUMMY_LLM):
-            @strategy(PurePythonStrategy(max_iterations=10, max_retries=2))
-            async def compute(self, x: int) -> int:
-                """Compute {x}."""
-                ...
-
-        scripted_llm = FlakyFakeLLM(
-            scripted_responses=[
-                _resp("y = 1"),
-                _resp("y = 2"),
-                _resp("return 42"),
-            ],
-            failing_calls={0, 2, 4},
-        )
-
-        agent = TestAgent(llm=scripted_llm)
-        assert await agent.compute(5) == 42
-        assert scripted_llm.attempts == 6
-
-    @pytest.mark.asyncio
-    async def test_xml_format_error_resets_api_error_budget(self):
-        """An XML format error is a model reply, so it clears the API-error count.
-
-        API error, XMLFormatError, API error, success: with max_retries=2 the two
-        API errors are not consecutive and the run must finish.
-        """
-
-        class TestAgent(Agent, llm=_DUMMY_LLM):
-            @strategy(PurePythonStrategy(max_iterations=10, max_retries=2))
-            async def compute(self, x: int) -> int:
-                """Compute {x}."""
-                ...
-
-        scripted_llm = FlakyFakeLLM(
-            scripted_responses=[
-                _resp("<tool_code><code>return 1</code></tool_code>"),
-                _resp("return 42"),
-            ],
-            failing_calls={0, 2},
-        )
-
-        agent = TestAgent(llm=scripted_llm)
-        assert await agent.compute(5) == 42
-        assert scripted_llm.attempts == 4
 
 
 # ---------------------------------------------------------------------------

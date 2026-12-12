@@ -445,7 +445,7 @@ async def test_cells_rejected_returns_errors_and_cancellation_are_not_turn_credi
             await root.prompt("error")
         llm.fail = False
         await idle(root)
-        assert llm.api_failures == 3
+        assert llm.api_failures == 1  # a failed model call ends the turn
         assert gate.turns == 1 and gate.anchor == 0
         root._agent.started, root._agent.block = asyncio.Event(), asyncio.Event()
         pending = asyncio.create_task(root.prompt("cancel me"))
