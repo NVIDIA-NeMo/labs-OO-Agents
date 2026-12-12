@@ -1,66 +1,61 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The model registry as one workspace sees it.
+"""The model configuration as one workspace sees it.
 
-Core's ``llm_config_chain()`` takes its project layer from the directory of
-the installed ``nooa`` package, not from the workspace a session works in.
-A session in workspace ``W`` also reads ``W/.nooa/llm_config.yaml``, the file
-``nooa connect`` run in ``W`` writes. Priority, lowest first:
+``nooa.llm``'s chain takes its project layer from the launch directory, not
+from the workspace a session works in. A session in workspace ``W`` also
+reads ``W/.nooa/model_config.yaml``. Priority, lowest first:
 
-1. the user file and the package's project file (core's chain);
-2. ``W/.nooa/llm_config.yaml``, only when ``W`` is trusted
+1. the user file and the launch project's file (``nooa.llm.loader.model_config_files``);
+2. ``W/.nooa/model_config.yaml``, only when ``W`` is trusted
    (``nooa.workspace_trust``): an untrusted folder must not point a model
    alias, and with it the user's key, at its own server;
-3. the files in ``NEMO_OO_LLM_CONFIG`` (an explicit environment variable still wins).
+3. the files in ``NOOA_MODEL_CONFIG`` (an explicit environment variable still wins).
 
-The merged entries are kept per workspace and are never written into the
-process-wide ``nooa.unifiedllm.registry.MODELS``, so one process serving
-several workspaces resolves each session's aliases against its own
-workspace only. They are read again when a file in the chain is added,
-removed or changed.
+The merged entries are kept per workspace and passed to ``nooa.llm.load_llm``
+as its ``config`` (``load_workspace_llm``), so one process serving several
+workspaces resolves each session's aliases against its own workspace only.
+They are read again when a file in the chain is added, removed or changed.
 """
 
 from __future__ import annotations
 
-import logging
 import os
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-logger = logging.getLogger(__name__)
-
-_ENV_VAR = "NEMO_OO_LLM_CONFIG"
-
-_cache: dict[Path, tuple[tuple[Any, ...], dict[str, dict[str, Any]]]] = {}
+_cache: dict[Path, tuple[tuple[Any, ...], dict[str, Any]]] = {}
 """By resolved workspace: the files' stamp and the merged entries read from them."""
 
 
 def workspace_config_file(workspace: Path) -> Path:
     """The workspace's own model configuration file (it may not exist)."""
-    return Path(workspace) / ".nooa" / "llm_config.yaml"
+    from nooa.llm.loader import MODEL_CONFIG_FILE
+
+    return Path(workspace) / ".nooa" / MODEL_CONFIG_FILE
 
 
-def llm_config_files(workspace: Path) -> list[Path]:
+def model_config_files(workspace: Path) -> list[Path]:
     """The model configuration files of ``workspace``, lowest priority first.
 
-    Core's chain with the workspace file placed below the
-    ``NEMO_OO_LLM_CONFIG`` files. Only existing files, resolved; a file
+    ``nooa.llm``'s chain with the workspace file placed below the
+    ``NOOA_MODEL_CONFIG`` files. Only existing files, resolved; a file
     that appears twice keeps its higher-priority place. The workspace file
-    is left out unless the workspace is trusted, and core's project layer
-    unless the launch directory is (``nooa.workspace_trust``).
+    is left out unless the workspace is trusted, and the launch project's
+    file unless the launch directory is (``nooa.workspace_trust``).
     """
-    from nooa.llm_config import llm_config_chain
+    from nooa.llm import loader
     from nooa.workspace_trust import is_trusted, launch_project_trusted
 
-    chain = llm_config_chain(include_project=launch_project_trusted())
+    chain = loader.model_config_files(include_project=launch_project_trusted())
     own = workspace_config_file(workspace)
     if not own.is_file() or not is_trusted(workspace):
         return chain
     own = own.resolve()
     env = {
         Path(entry.strip()).expanduser().resolve()
-        for entry in os.environ.get(_ENV_VAR, "").split(",")
+        for entry in os.environ.get(loader.MODEL_CONFIG_ENV, "").split(",")
         if entry.strip()
     }
     if own in env:
@@ -79,58 +74,87 @@ def _stamp(files: list[Path]) -> tuple[Any, ...]:
     return tuple(stamp)
 
 
-def _read_models(path: Path) -> dict[str, Any]:
-    """The ``models`` mapping of one file; empty (with a warning) when unreadable."""
-    import yaml
-
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        logger.warning("Could not read model configuration %s: %s", path, exc)
-        return {}
-    models = data.get("models") if isinstance(data, dict) else None
-    return models if isinstance(models, dict) else {}
-
-
-def workspace_models(workspace: Path) -> dict[str, dict[str, Any]]:
+def workspace_models(workspace: Path) -> dict[str, Any]:
     """The merged model entries of ``workspace``, by alias.
 
-    Merged as core's ``reload_registry`` does: a later file replaces an
-    alias's whole entry, and ``null`` removes it. Read again only when a
-    file was added, removed or changed since the last call.
+    ``nooa.llm.loader.read_llm_config`` of ``model_config_files``: a later
+    file replaces an alias's whole entry, and ``null`` removes it; a file
+    that can't be read is a ``ConfigError`` naming it. Read again only
+    when a file was added, removed or changed since the last call.
     """
-    files = llm_config_files(workspace)
+    from nooa.llm import loader
+
+    files = model_config_files(workspace)
     stamp = _stamp(files)
     key = Path(workspace).resolve()
     cached = _cache.get(key)
     if cached is not None and cached[0] == stamp:
         return cached[1]
-    merged: dict[str, dict[str, Any]] = {}
-    for path in files:
-        for name, entry in _read_models(path).items():
-            if isinstance(entry, dict):
-                merged[name] = entry
-            else:
-                merged.pop(name, None)
+    merged = loader.read_llm_config(files)
     _cache[key] = (stamp, merged)
     return merged
 
 
 def default_model(workspace: Path) -> str | None:
-    """The first model alias ``workspace`` configures, or ``None`` when it has none."""
+    """The model alias a session of ``workspace`` uses when none is named.
+
+    ``atom.default_model`` from the settings (``.nooa/settings.yaml``, saved
+    by ``set_default_model``), else the first alias the workspace's model
+    configuration names; ``None`` when there is neither. ``NOOA_MODEL``,
+    when set, wins over both: the hosts apply it
+    (``WorkspaceLLMFactory(default=...)``).
+    """
+    from nooa_atom.workspace.options import AtomOptions
+
+    saved = AtomOptions.load(workspace).default_model
+    if saved:
+        return saved
     return next(iter(workspace_models(workspace)), None)
 
 
-def workspace_llm_client(
-    name: str, workspace: Path, *, client_type: str | None = None, **overrides: Any
+def load_workspace_llm(
+    name: str,
+    workspace: Path,
+    *,
+    reasoning_level: str | None = None,
+    max_output_tokens: int | None = None,
 ) -> Any:
-    """Build the client for ``name`` as ``workspace`` configures it.
+    """Load the model alias ``name`` as ``workspace`` configures it.
 
-    Like ``nooa.unifiedllm.get_llm_client``, with the workspace's merged
-    entries in place of the process-wide registry: a name that is not an
-    alias there is passed to litellm as a model name.
+    ``nooa.llm.load_llm`` with the workspace's merged entries
+    (``workspace_models``) and no limiter: calls are admitted at once, with
+    no concurrency cap and no shared pause after a rate limit. A name
+    that is not an alias there, or an entry ``load_llm`` rejects, is a
+    ``nooa.llm.ConfigError`` naming it; when no model is configured and an
+    old ``llm_config.yaml`` sits where a ``model_config.yaml`` would be read,
+    the error says to rename it. Loading never contacts the endpoint.
     """
-    from nooa.unifiedllm.registry import client_from_config
+    from nooa.llm import ConfigError, load_llm
 
-    config = workspace_models(workspace).get(name, {})
-    return client_from_config(name, dict(config), client_type=client_type, **overrides)
+    models = workspace_models(workspace)
+    try:
+        return load_llm(
+            name,
+            config=models,
+            reasoning_level=reasoning_level,
+            max_output_tokens=max_output_tokens,
+        )
+    except ConfigError as exc:
+        hint = old_config_hint(workspace) if not models else ""
+        if not hint:
+            raise
+        raise ConfigError(f"{exc.message}; {hint}") from exc
+
+
+def old_config_hint(workspace: Path) -> str:
+    """``nooa.llm.loader.old_config_hint`` for ``workspace``: its own ``.nooa`` and the user's.
+
+    The workspace's old file counts only when the workspace is trusted, as
+    its ``model_config.yaml`` would.
+    """
+    from nooa.llm import loader
+    from nooa.workspace_trust import is_trusted
+
+    return loader.old_config_hint(
+        include_project=is_trusted(workspace), project_dir=Path(workspace) / ".nooa"
+    )

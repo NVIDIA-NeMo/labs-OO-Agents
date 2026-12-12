@@ -102,12 +102,6 @@ def _resolve_agent_spec(_ctx: click.Context, _param: click.Parameter, value: str
 
 @click.command()
 @click.option(
-    "--client-type",
-    type=click.Choice(("completion", "responses")),
-    default=None,
-    help="Override the configured NOOA LLM client type.",
-)
-@click.option(
     "--agent",
     "agent_spec",
     callback=_resolve_agent_spec,
@@ -178,7 +172,6 @@ def _resolve_agent_spec(_ctx: click.Context, _param: click.Parameter, value: str
 @click.pass_context
 def command(
     ctx: click.Context,
-    client_type: str | None,
     agent_spec: str | None,
     sessions_dir: Path | None,
     tee: Path | None,
@@ -239,22 +232,14 @@ def command(
     # The project layer of secrets.yaml comes from the launch directory; an
     # untrusted one must not set keys (nooa.workspace_trust).
     load_secrets_into_env(include_project=launch_project_trusted())
-    nvidia_api_key = os.getenv("NVIDIA_API_KEY")
+    from nooa_atom.agent.factory import WorkspaceLLMFactory
+    from nooa_atom.workspace.models import default_model
 
-    def llm_factory(alias: str | None, workspace: Path) -> Any:
-        # Called per session with the alias it asks for; None is the default.
-        # The alias resolves against the session workspace's configuration.
-        from nooa_atom.workspace import models
-
-        name = alias or model or models.default_model(workspace)
-        if name is None:
-            raise click.UsageError(
-                f"No model configured for {workspace}: set NOOA_MODEL or run 'nooa connect'."
-            )
-        overrides = (
-            {"api_key": nvidia_api_key} if nvidia_api_key and name.startswith("nvidia_nim/") else {}
-        )
-        return models.workspace_llm_client(name, workspace, client_type=client_type, **overrides)
+    # Called per session with the alias it asks for; None is NOOA_MODEL, else
+    # the session workspace's atom.default_model, else the first alias its
+    # configuration names. Models
+    # load with nooa.llm.load_llm against that workspace's configuration.
+    llm_factory = WorkspaceLLMFactory(default=model, workspace_default=default_model)
 
     # A test script can run this command with its own model factory.
     obj = ctx.obj if isinstance(ctx.obj, dict) else {}
@@ -291,7 +276,7 @@ class HttpOptions:
 
 def run(
     *,
-    llm_factory: Callable[[str | None, Path], Any],
+    llm_factory: Callable[..., Any],
     model: str | None = None,
     agent_spec: str | None = None,
     sessions_dir: Path | None = None,
@@ -359,21 +344,24 @@ def _role_from_argv(argv: list[str]) -> tuple[bool, int | None, int | None]:
     return "--single-process" in argv, value("--worker-fd"), value("--id-base")
 
 
-def llm_config_summary(workspace: Path) -> str:
-    """One line naming the LLM configuration files of a workspace, for the log.
+def model_config_summary(workspace: Path) -> str:
+    """One line naming the model configuration files of a workspace, for the log.
 
     Answers "where is it loading the model configuration from?" without a
     debugger: the layered chain (user, project, the workspace's
-    ``.nooa/llm_config.yaml``, then the ``NEMO_OO_LLM_CONFIG`` paths,
+    ``.nooa/model_config.yaml``, then the ``NOOA_MODEL_CONFIG`` paths,
     highest priority last) and whether the environment variable is set.
     """
-    from nooa_atom.workspace.models import llm_config_files
+    from nooa.llm.loader import MODEL_CONFIG_ENV
+    from nooa_atom.workspace.models import model_config_files, old_config_hint
 
-    paths = [str(path) for path in llm_config_files(workspace)]
+    paths = [str(path) for path in model_config_files(workspace)]
     listed = ", ".join(paths) if paths else "none found"
-    env = os.environ.get("NEMO_OO_LLM_CONFIG")
-    source = f"NEMO_OO_LLM_CONFIG={env}" if env else "NEMO_OO_LLM_CONFIG not set"
-    return f"LLM configuration for {workspace} (lowest priority first): {listed}; {source}"
+    env = os.environ.get(MODEL_CONFIG_ENV)
+    source = f"{MODEL_CONFIG_ENV}={env}" if env else f"{MODEL_CONFIG_ENV} not set"
+    hint = "" if paths else old_config_hint(workspace)
+    summary = f"Model configuration for {workspace} (lowest priority first): {listed}; {source}"
+    return f"{summary}; {hint}" if hint else summary
 
 
 def _run_router(
@@ -445,7 +433,7 @@ def _run_worker(
     *,
     fd: int,
     id_base: int,
-    llm_factory: Callable[[str | None, Path], Any],
+    llm_factory: Callable[..., Any],
     model: str | None,
     agent_spec: str | None,
     sessions_dir: Path | None,
@@ -481,6 +469,7 @@ def _run_worker(
         fd,
         id_base=id_base,
         make_agent=make_agent,
+        on_exit=_close_llm_connections,
     )
 
 
@@ -500,7 +489,7 @@ def _configure_logging(name: str) -> None:
 
 async def _serve(
     *,
-    llm_factory: Callable[[str | None, Path], Any],
+    llm_factory: Callable[..., Any],
     model: str | None,
     agent_spec: str | None,
     sessions_dir: Path | None,
@@ -547,8 +536,23 @@ async def _serve(
             if frame_log is not None:
                 frame_log.close()
         finally:
-            if trace is not None:
-                trace.close()
+            try:
+                if trace is not None:
+                    trace.close()
+            finally:
+                await _close_llm_connections()
+
+
+async def _close_llm_connections() -> None:
+    """Close the model connections this process's sessions shared, once at its end."""
+    import logging
+
+    from nooa.llm import close_llm_connections
+
+    try:
+        await close_llm_connections()
+    except Exception:
+        logging.getLogger(__name__).warning("Closing the model connections failed", exc_info=True)
 
 
 if __name__ == "__main__":
