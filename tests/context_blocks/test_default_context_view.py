@@ -20,6 +20,7 @@ from nooa.default_context_view import (
     visible_events,
 )
 from nooa.events import Task
+from nooa.llm.testing import fake_llm
 from nooa.strategies.current_call import CurrentCall
 
 # These tests inspect live blocks in the assembled request: the dynamic policy.
@@ -39,7 +40,7 @@ def _call(agent, *, strategy=None, decorator=None, scoped=None):
     )
 
 
-class ExampleAgent(Agent, llm=object()):
+class ExampleAgent(Agent, llm=fake_llm()):
     value = "dynamic value"
 
     async def run(self): ...
@@ -133,7 +134,7 @@ async def test_stored_block_named_like_a_view_block_is_materialized_for_any_owne
 
 
 async def test_self_context_cannot_replace_or_hide_view_blocks():
-    class PromptAgent(Agent, llm=object()):
+    class PromptAgent(Agent, llm=fake_llm()):
         """Real prompt."""
 
         async def run(self): ...
@@ -172,7 +173,7 @@ async def test_state_option_omits_the_state_block():
 
 
 async def test_malformed_system_prompt_is_materialized_as_an_error():
-    class MalformedAgent(Agent, llm=object()):
+    class MalformedAgent(Agent, llm=fake_llm()):
         """malformed {"""
 
         async def run(self): ...

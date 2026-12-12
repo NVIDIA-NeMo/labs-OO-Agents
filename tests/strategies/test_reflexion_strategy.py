@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from nooa.config.strategy_config import ReflexionConfig
+from nooa.llm.testing import fake_llm
 
 
 def make_smart_execute_nested(mock_runtime, base_results):
@@ -54,7 +55,7 @@ async def test_views_see_the_wrapped_strategy_under_reflexion():
 
     base = CodeActStrategy()
 
-    class Example(Agent, llm=object()):
+    class Example(Agent, llm=fake_llm()):
         @strategy(ReflexionStrategy(base=base), context_view=SpyView())
         async def run(self) -> str: ...
 

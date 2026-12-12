@@ -14,9 +14,9 @@ steps the engine accepts:
   ``reflection``-type memories (the engine links them ``DERIVED_FROM`` the
   episodes it showed).
 
-Both take a ``get_llm`` **getter**, not a client — the model is resolved per
-call, so a host's ``/model`` switch applies to the next reflection
-automatically. Both raise on malformed LLM output; the engine's per-cluster /
+Both take a ``get_llm`` **getter** returning a ``nooa.llm.LLM``, not the LLM
+itself — the model is resolved per call, so a host's ``/model`` switch applies
+to the next reflection automatically. Both raise on malformed LLM output; the engine's per-cluster /
 per-run containment turns that into "skip this item", never a corrupted store.
 """
 
@@ -25,8 +25,12 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from nooa_memory.schema import Memory, MemoryType
+
+if TYPE_CHECKING:
+    from nooa.llm import LLM
 
 _MAX_INSIGHTS = 5  # reasoner output cap per reflection run
 _CONTENT_CLIP = 700  # per-memory text shown to the model
@@ -84,10 +88,13 @@ def _extract_json(text: str) -> dict:
     return data
 
 
-def _complete(get_llm: Callable[[], object], prompt: str) -> str:
+def _complete(get_llm: Callable[[], LLM], prompt: str) -> str:
+    """Send ``prompt`` as one user input to the ``nooa.llm.LLM`` and return its text."""
+    from nooa.llm import Input, LLMRequest, Text
+
     llm = get_llm()
-    response = llm.call(messages=[{"role": "user", "content": prompt}])
-    return response.content or ""
+    response = llm.call(LLMRequest(turns=(Input(parts=(prompt,)),)))
+    return "".join(part.text for part in response.output.parts if isinstance(part, Text))
 
 
 _EPISODE_PROMPT = """\
@@ -124,7 +131,7 @@ def render_recent_events(agent: object, n: int = _MAX_EVENTS) -> str:
     return "\n".join(lines)
 
 
-def llm_episode_writer(get_llm: Callable[[], object]) -> Callable[[str], str | None]:
+def llm_episode_writer(get_llm: Callable[[], LLM]) -> Callable[[str], str | None]:
     """Build the episode writer: recent-events transcript -> episode text.
 
     Returns None when the model judges the window not noteworthy (or the
@@ -147,7 +154,7 @@ def llm_episode_writer(get_llm: Callable[[], object]) -> Callable[[str], str | N
 
 
 def llm_reconciler(
-    get_llm: Callable[[], object],
+    get_llm: Callable[[], LLM],
 ) -> Callable[[list[Memory]], tuple[Memory | None, list[str]]]:
     """Build the engine-facing reconciler callable (see module docstring)."""
 
@@ -176,7 +183,7 @@ def llm_reconciler(
     return reconcile
 
 
-def llm_reasoner(get_llm: Callable[[], object]) -> Callable[[list[Memory]], list[Memory]]:
+def llm_reasoner(get_llm: Callable[[], LLM]) -> Callable[[list[Memory]], list[Memory]]:
     """Build the engine-facing reasoner callable (see module docstring)."""
 
     def reason(episodes: list[Memory]) -> list[Memory]:
