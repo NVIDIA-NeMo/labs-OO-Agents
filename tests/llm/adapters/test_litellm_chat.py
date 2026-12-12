@@ -1,0 +1,1119 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests of the ``litellm-chat`` adapter's mapping details.
+
+As in the contract tests, LiteLLM runs for real on a replaced HTTP layer;
+the request bodies checked here are what the provider would receive.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from typing import Any
+
+import litellm
+import pytest
+from litellm.types.router import RetryPolicy
+from pydantic import BaseModel, ValidationError
+
+from nooa.llm import (
+    LLM,
+    AuthError,
+    BadRequest,
+    CacheBoundary,
+    Capabilities,
+    ConfigError,
+    ContextExceeded,
+    Input,
+    Instructions,
+    LLMRequest,
+    MediaLimit,
+    MediaSupport,
+    ModelError,
+    Output,
+    OutputLimit,
+    RateLimited,
+    Reasoning,
+    Refused,
+    Text,
+    Tool,
+    ToolCall,
+    ToolResult,
+    Transient,
+)
+from nooa.llm.adapters.litellm_chat import LiteLLMChatAdapter, LiteLLMChatSettings
+from nooa.media import Audio, File, Image, Video
+from tests.llm.adapters.litellm_chat_recordings import (
+    ANTHROPIC_MODEL,
+    OPENAI_MODEL,
+    SIGNATURE,
+    THINKING,
+    anthropic_error,
+    anthropic_lookup,
+    completion,
+    message,
+    openai_error,
+    text_block,
+)
+from tests.llm.adapters.litellm_replay import Replay, install_replay
+from tests.llm.contract.suite import PNG, PNG_BASE64, Answer, LookupArgs
+
+KEY_ENV = "NOOA_TEST_LITELLM_KEY"
+OPENAI = f"openai/{OPENAI_MODEL}"
+ANTHROPIC = f"anthropic/{ANTHROPIC_MODEL}"
+GEMINI = "gemini/gemini-2.5-flash"
+GEMINI_HOST = "generativelanguage.googleapis.com"
+HOSTS = {
+    OPENAI: "api.openai.com",
+    ANTHROPIC: "api.anthropic.com",
+    GEMINI: GEMINI_HOST,
+    "deepseek/deepseek-reasoner": "api.deepseek.com",
+}
+LOOKUP = Tool(name="lookup", description="Look up a fact", parameters_model=LookupArgs)
+ALL_MEDIA = Capabilities(
+    tools=True,
+    media={
+        "image/*": MediaSupport(url=True),
+        "application/pdf": MediaSupport(),
+        "audio/*": MediaSupport(),
+        "video/*": MediaSupport(url=True),
+    },
+)
+
+
+@pytest.fixture(autouse=True)
+def _key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(KEY_ENV, "sk-test")
+
+
+class Wire:
+    """An adapter on a replaying transport, and what it sent."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        model: str,
+        recordings: list[dict[str, Any]],
+        capabilities: Capabilities = ALL_MEDIA,
+        **settings: Any,
+    ) -> None:
+        self.replay = Replay(recordings, HOSTS.get(model, "api.openai.com"))
+        install_replay(monkeypatch, self.replay)
+        settings.setdefault("response_format", "json_schema")
+        self.adapter = LiteLLMChatAdapter(
+            LiteLLMChatSettings(model=model, api_key_env=KEY_ENV, **settings), capabilities
+        )
+
+    @property
+    def body(self) -> dict[str, Any]:
+        return self.replay.bodies[-1]
+
+    def headers(self) -> Any:
+        return self.replay.requests[-1].headers
+
+
+def ask(*parts: Any) -> Input:
+    return Input(parts=list(parts) or ["Say hello."])
+
+
+def request(*turns: Any, **kwargs: Any) -> LLMRequest:
+    return LLMRequest(turns=list(turns) or [ask()], **kwargs)
+
+
+async def fail(adapter: LiteLLMChatAdapter, req: LLMRequest) -> ModelError:
+    with pytest.raises(ModelError) as caught:
+        await adapter.asend(req)
+    return caught.value
+
+
+# ---- settings ----
+
+
+def test_settings_are_frozen_and_closed() -> None:
+    settings = LiteLLMChatSettings(model=OPENAI)
+    with pytest.raises(ValidationError):
+        LiteLLMChatSettings(model=OPENAI, base_url="https://x")  # an openai-chat key
+    with pytest.raises(ValidationError):
+        settings.model = "other"  # type: ignore[misc]
+    assert settings.api_key_env is None  # LiteLLM's own key lookup
+
+
+def test_missing_key_is_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(KEY_ENV)
+    with pytest.raises(ModelError) as caught:
+        LiteLLMChatAdapter(LiteLLMChatSettings(model=OPENAI, api_key_env=KEY_ENV), ALL_MEDIA)
+    assert type(caught.value) is ConfigError
+    assert KEY_ENV in caught.value.message
+
+
+@pytest.mark.parametrize(
+    ("media", "problem"),
+    [
+        ({"application/pdf": MediaSupport(url=True)}, "as links (PDFs"),
+        ({"audio/*": MediaSupport(url=True)}, "as links (audio"),
+        ({"audio/flac": MediaSupport()}, "WAV or MP3 only"),
+        ({"text/plain": MediaSupport()}, "text/plain"),
+    ],
+)
+def test_unsendable_capabilities_are_config(media: dict[str, MediaSupport], problem: str) -> None:
+    with pytest.raises(ModelError) as caught:
+        LiteLLMChatAdapter(LiteLLMChatSettings(model=OPENAI), Capabilities(media=media))
+    assert type(caught.value) is ConfigError and problem in caught.value.message
+
+
+def test_unknown_response_format_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="response_format"):
+        LiteLLMChatSettings(model=OPENAI, response_format="grammar")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("media_output", "settings", "problem"),
+    [
+        (("video",), {}, "video"),
+        (("image",), {}, "image"),
+        (("audio",), {}, "audio"),
+    ],
+)
+def test_media_output_needs_the_settings_that_enable_it(
+    media_output: tuple[Any, ...], settings: dict[str, Any], problem: str
+) -> None:
+    with pytest.raises(ModelError) as caught:
+        LiteLLMChatAdapter(
+            LiteLLMChatSettings(model=OPENAI, **settings), Capabilities(media_output=media_output)
+        )
+    assert type(caught.value) is ConfigError and problem in caught.value.message
+
+
+async def test_settings_are_sent_and_globals_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
+    before = (litellm.drop_params, litellm.num_retries)
+    wire = Wire(
+        monkeypatch,
+        OPENAI,
+        [completion()],
+        temperature=0.2,
+        top_p=0.9,
+        max_tokens=321,
+        extra_headers={"X-Team": "nooa"},
+        extra_body={"service_tier": "flex"},
+        stop=["END"],
+        seed=7,
+        frequency_penalty=0.5,
+        presence_penalty=-0.5,
+        user="user-1",
+    )
+    await wire.adapter.asend(request(Instructions(text="Be brief."), ask()))
+    body = wire.body
+    assert body["temperature"] == 0.2 and body["top_p"] == 0.9
+    assert body["stop"] == ["END"] and body["seed"] == 7 and body["user"] == "user-1"
+    assert body["frequency_penalty"] == 0.5 and body["presence_penalty"] == -0.5
+    for internal in ("retry_policy", "num_retries", "max_retries", "drop_params"):
+        assert internal not in body
+    assert body["max_tokens"] == 321 or body.get("max_completion_tokens") == 321
+    assert body["service_tier"] == "flex"
+    assert wire.headers()["x-team"] == "nooa"
+    assert wire.headers()["authorization"] == "Bearer sk-test"
+    assert (litellm.drop_params, litellm.num_retries) == before
+
+
+async def test_top_k_on_anthropic(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(monkeypatch, ANTHROPIC, [message()], top_k=40)
+    await wire.adapter.asend(request())
+    assert wire.body["top_k"] == 40
+
+
+def test_litellm_params_reject_what_the_adapter_sets() -> None:
+    for key in ("num_retries", "max_retries", "messages", "model", "retry_policy", "api_key"):
+        with pytest.raises(ValidationError, match=key):
+            LiteLLMChatSettings(model=OPENAI, litellm_params={key: 1})
+
+
+async def test_litellm_params_are_keyword_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake(**kwargs: Any) -> Any:
+        seen.update(kwargs)
+        raise ValueError("stop here")
+
+    monkeypatch.setattr(litellm, "acompletion", fake)
+    params = {"aws_region_name": "eu-west-1", "vertex_credentials": {"type": "x"}}
+    adapter = LiteLLMChatAdapter(
+        LiteLLMChatSettings(model="bedrock/anthropic.claude-x", litellm_params=params),
+        Capabilities(),
+    )
+    with pytest.raises(ValueError):
+        await adapter.asend(request())
+    assert seen["aws_region_name"] == "eu-west-1"
+    assert seen["vertex_credentials"] == {"type": "x"}
+    assert seen["vertex_credentials"] is not params["vertex_credentials"]  # a fresh copy
+    assert "extra_body" not in seen
+
+
+async def test_reasoning_effort_is_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(monkeypatch, "openai/o4-mini", [completion()], reasoning_effort="high")
+    await wire.adapter.asend(request())
+    assert wire.body["reasoning_effort"] == "high"
+
+
+async def test_reasoning_effort_becomes_anthropic_thinking(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(monkeypatch, ANTHROPIC, [message()], reasoning_effort="low")
+    await wire.adapter.asend(request())
+    assert wire.body["thinking"]["type"] == "enabled"
+
+
+async def test_prompt_cache_key_reaches_openai(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(monkeypatch, OPENAI, [completion(), completion()], prompt_cache_key="llm-1")
+    await wire.adapter.asend(request())
+    assert wire.body["prompt_cache_key"] == "llm-1"
+    wire.adapter.send(request())
+    assert wire.body["prompt_cache_key"] == "llm-1"
+
+
+async def test_each_adapter_makes_its_own_prompt_cache_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = []
+    for _ in range(2):
+        wire = Wire(monkeypatch, OPENAI, [completion(), completion()])
+        await wire.adapter.asend(request())
+        first = wire.body["prompt_cache_key"]
+        await wire.adapter.asend(request())
+        assert wire.body["prompt_cache_key"] == first  # the same for every call
+        keys.append(first)
+    assert keys[0] != keys[1] and all(len(key) == 32 for key in keys)
+
+
+async def test_prompt_cache_key_is_left_out_where_litellm_rejects_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LiteLLM raises an unsupported-parameter error for Anthropic and Gemini; they get no key."""
+    wire = Wire(monkeypatch, ANTHROPIC, [message()], prompt_cache_key="llm-1")
+    await wire.adapter.asend(request())
+    assert "prompt_cache_key" not in json.dumps(wire.body)
+    wire = Wire(monkeypatch, GEMINI, [{"status": 200, "json": GEMINI_TEXT}], prompt_cache_key="k")
+    await wire.adapter.asend(request())
+    assert "prompt_cache_key" not in json.dumps(wire.body)
+    # Why the adapter checks first. Other code in the process may set the global
+    # litellm.drop_params=True, which makes LiteLLM drop the key and send the call.
+    monkeypatch.setattr(litellm, "drop_params", False)
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.completion(
+            model=ANTHROPIC, messages=[{"role": "user", "content": "Hi"}], prompt_cache_key="k"
+        )
+
+
+def test_prompt_cache_key_is_not_a_litellm_param() -> None:
+    with pytest.raises(ValidationError, match="prompt_cache_key"):
+        LiteLLMChatSettings(model=OPENAI, litellm_params={"prompt_cache_key": "k"})
+
+
+@pytest.mark.parametrize("key", ["timeout", "drop_params", "modalities", "audio"])
+def test_litellm_params_cannot_set_what_the_adapter_owns(key: str) -> None:
+    with pytest.raises(ValidationError, match=key):
+        LiteLLMChatSettings(model=OPENAI, litellm_params={key: 5})
+
+
+async def test_call_turns_litellm_retries_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake(**kwargs: Any) -> Any:
+        seen.update(kwargs)
+        raise ValueError("stop here")
+
+    monkeypatch.setattr(litellm, "acompletion", fake)
+    adapter = LiteLLMChatAdapter(
+        LiteLLMChatSettings(model=OPENAI, timeout=12, instruction_role="developer"), Capabilities()
+    )
+    with pytest.raises(ValueError):  # not a LiteLLM error: a bug, it propagates
+        await adapter.asend(request(Instructions(text="Be brief."), ask()))
+    assert seen["messages"][0] == {"role": "developer", "content": "Be brief."}
+    assert seen["num_retries"] == 0 and seen["max_retries"] == 0
+    assert seen["retry_policy"] == RetryPolicy()  # all counts None: no retry
+    assert seen["timeout"] == 12 and seen["drop_params"] is False
+    assert "api_key" not in seen  # LiteLLM looks the key up itself
+
+
+async def test_drop_params_is_passed_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake(**kwargs: Any) -> Any:
+        seen.update(kwargs)
+        raise ValueError("stop here")
+
+    monkeypatch.setattr(litellm, "acompletion", fake)
+    before = litellm.drop_params
+    adapter = LiteLLMChatAdapter(
+        LiteLLMChatSettings(model=OPENAI, drop_params=True), Capabilities()
+    )
+    with pytest.raises(ValueError):
+        await adapter.asend(request())
+    assert seen["drop_params"] is True
+    assert litellm.drop_params == before  # never the process-wide setting
+
+
+# ---- request mapping ----
+
+
+async def test_input_and_output_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(monkeypatch, OPENAI, [completion()])
+    output = Output(
+        parts=(
+            Text(text="Let me look."),
+            Text(text="One moment."),
+            ToolCall(id="call_1", name="lookup", arguments='{"query":  "a"}'),
+        )
+    )
+    await wire.adapter.asend(
+        request(
+            Instructions(text="Be brief."),
+            ask("Look it up."),
+            output,
+            Input(parts=[ToolResult(tool_call_id="call_1", content="2.1 million"), "Thanks."]),
+            Instructions(text="Answer in French."),
+            tools=[LOOKUP],
+        )
+    )
+    messages = wire.body["messages"]
+    assert [m["role"] for m in messages] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "user",
+        "system",
+    ]
+    assert messages[2]["content"] == "Let me look.\nOne moment."
+    assert messages[2]["tool_calls"][0]["function"]["arguments"] == '{"query":  "a"}'
+    assert messages[3] == {"role": "tool", "tool_call_id": "call_1", "content": "2.1 million"}
+    assert messages[5]["content"] == "Answer in French."
+
+
+async def test_media_parts(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(monkeypatch, OPENAI, [completion()])
+    image = Image.from_bytes(PNG, media_type="image/png")
+    image.vendor_metadata["detail"] = "low"
+    audio = Audio.from_bytes(b"RIFF0000WAVE", media_type="audio/wav")
+    pdf = File.from_bytes(b"%PDF-1.4", media_type="application/pdf")
+    video = Video.from_bytes(b"\x00\x00\x00\x18ftypmp42", media_type="video/mp4")
+    await wire.adapter.asend(request(ask("Look.", image, audio, pdf, video)))
+    parts = wire.body["messages"][0]["content"]
+    assert parts[1] == {
+        "type": "image_url",
+        "image_url": {"url": f"data:image/png;base64,{PNG_BASE64}", "detail": "low"},
+    }
+    assert parts[2]["type"] == "input_audio"
+    assert parts[2]["input_audio"] == {
+        "data": base64.b64encode(b"RIFF0000WAVE").decode(),
+        "format": "wav",
+    }
+    assert parts[3]["type"] == "file"
+    assert parts[3]["file"]["filename"] == "document.pdf"
+    assert parts[3]["file"]["file_data"].startswith("data:application/pdf;base64,")
+    assert parts[4]["type"] == "file"
+    assert parts[4]["file"]["file_data"].startswith("data:video/mp4;base64,")
+
+
+async def test_media_on_anthropic(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(monkeypatch, ANTHROPIC, [message()])
+    image = Image.from_bytes(PNG, media_type="image/png")
+    pdf = File.from_bytes(b"%PDF-1.4", media_type="application/pdf")
+    await wire.adapter.asend(request(ask("Look.", image, pdf)))
+    blocks = wire.body["messages"][0]["content"]
+    assert blocks[1] == {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": PNG_BASE64},
+    }
+    assert blocks[2]["type"] == "document"
+    assert blocks[2]["source"]["media_type"] == "application/pdf"
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        Audio.from_bytes(b"OggS", media_type="audio/ogg"),
+        File.from_bytes(b"a,b", media_type="text/csv"),
+    ],
+)
+async def test_unsendable_media_is_bad_request(item: Any) -> None:
+    adapter = LiteLLMChatAdapter(LiteLLMChatSettings(model=OPENAI), ALL_MEDIA)
+    failure = await fail(adapter, request(ask("Look.", item)))
+    assert type(failure) is BadRequest
+
+
+async def test_media_of_a_tool_result_follow_in_a_user_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wire = Wire(monkeypatch, ANTHROPIC, [message()])
+    image = Image.from_bytes(PNG, media_type="image/png")
+    await wire.adapter.asend(
+        request(
+            ask("Take a screenshot."),
+            Output(parts=(ToolCall(id="call.1", name="lookup", arguments="{}"),)),
+            Input(parts=[ToolResult(tool_call_id="call.1", content=["Screenshot:", image])]),
+            tools=[LOOKUP],
+        )
+    )
+    # LiteLLM joins the tool result and the user message into one user turn;
+    # the id Anthropic would reject is hashed, the same for the call and its result
+    sent_id = hashed("call.1")
+    last = wire.body["messages"][-1]["content"]
+    assert last[0]["type"] == "tool_result"
+    assert last[0]["tool_use_id"] == wire.body["messages"][1]["content"][0]["id"] == sent_id
+    assert "Screenshot:" in json.dumps(last[0]["content"])
+    assert last[1] == {"type": "text", "text": f"[media of tool result {sent_id}]"}
+    assert last[2]["type"] == "image"
+
+
+def hashed(call_id: str) -> str:
+    return "call_" + hashlib.sha256(call_id.encode()).hexdigest()[:24]
+
+
+async def test_unsafe_tool_call_ids_stay_distinct(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``call.1`` and ``call_1`` would be one id after LiteLLM's rewrite; hashed they stay two."""
+    wire = Wire(monkeypatch, ANTHROPIC, [message()])
+    calls = (
+        ToolCall(id="call.1", name="lookup", arguments='{"query": "a"}'),
+        ToolCall(id="call_1", name="lookup", arguments='{"query": "b"}'),
+    )
+    results = [ToolResult(tool_call_id=c.id, content=c.arguments) for c in calls]
+    await wire.adapter.asend(
+        request(ask("Look both up."), Output(parts=calls), Input(parts=results), tools=[LOOKUP])
+    )
+    uses = [b["id"] for b in wire.body["messages"][1]["content"] if b["type"] == "tool_use"]
+    answered = [
+        b["tool_use_id"] for b in wire.body["messages"][2]["content"] if b["type"] == "tool_result"
+    ]
+    assert uses == answered == [hashed("call.1"), "call_1"]
+
+
+async def test_reasoning_content_goes_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    earlier = Output(
+        parts=(
+            Reasoning(text="think", native={"reasoning_content": "think"}),
+            Text(text="391"),
+        )
+    )
+    turns = (ask("17 * 23?"), earlier, ask("Plus 17?"))
+    sent = Wire(monkeypatch, "deepseek/deepseek-reasoner", [completion()])
+    await sent.adapter.asend(request(*turns))
+    assert sent.body["messages"][1]["reasoning_content"] == "think"
+
+
+async def test_signed_thinking_goes_back_to_anthropic(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(
+        monkeypatch,
+        ANTHROPIC,
+        [
+            message(
+                {"type": "thinking", "thinking": THINKING, "signature": SIGNATURE},
+                {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"},
+                {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"query": "x"}},
+            ),
+            message(),
+        ],
+    )
+    first = request(ask("Think, then look it up."), tools=[LOOKUP])
+    response = await wire.adapter.asend(first)
+    [reasoning] = [p for p in response.output.parts if isinstance(p, Reasoning)]
+    assert reasoning.text == THINKING
+    assert any(isinstance(p, ToolCall) for p in response.output.parts)
+    follow_up = request(
+        *first.turns,
+        response.output,
+        Input(parts=[ToolResult(tool_call_id="toolu_1", content="x")]),
+        tools=[LOOKUP],
+    )
+    await wire.adapter.asend(follow_up)
+    assistant = wire.body["messages"][1]["content"]
+    assert [block["type"] for block in assistant] == ["thinking", "redacted_thinking", "tool_use"]
+    assert assistant[0]["signature"] == SIGNATURE
+    assert assistant[1]["data"] == "EmwKAhgBEgy3va3pzix"
+
+
+GEMINI_CALL = {
+    "candidates": [
+        {
+            "content": {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {"name": "lookup", "args": {"query": "Paris"}},
+                        "thoughtSignature": "CiQB0e2Kb7xJ4mXq",
+                    }
+                ],
+            },
+            "finishReason": "STOP",
+            "index": 0,
+        }
+    ],
+    "usageMetadata": {
+        "promptTokenCount": 30,
+        "candidatesTokenCount": 8,
+        "totalTokenCount": 52,
+        "thoughtsTokenCount": 14,
+        "cachedContentTokenCount": 12,
+    },
+    "modelVersion": "gemini-2.5-flash",
+    "responseId": "resp-1",
+}
+GEMINI_TEXT = {
+    **GEMINI_CALL,
+    "candidates": [
+        {"content": {"role": "model", "parts": [{"text": "Done."}]}, "finishReason": "STOP"}
+    ],
+}
+
+
+async def test_gemini_thought_signature_goes_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    replay = Replay(
+        [{"status": 200, "json": GEMINI_CALL}, {"status": 200, "json": GEMINI_TEXT}],
+        "generativelanguage.googleapis.com",
+    )
+    install_replay(monkeypatch, replay)
+    adapter = LiteLLMChatAdapter(
+        LiteLLMChatSettings(model="gemini/gemini-2.5-flash", api_key_env=KEY_ENV),
+        Capabilities(tools=True),
+    )
+    first = request(ask("Look up Paris."), tools=[LOOKUP])
+    response = await adapter.asend(first)
+    [call] = [p for p in response.output.parts if isinstance(p, ToolCall)]
+    assert response.usage is not None
+    assert response.usage.reasoning_tokens == 14 and response.usage.cached_input_tokens == 12
+    result = Input(parts=[ToolResult(tool_call_id=call.id, content="2.1 million")])
+    await adapter.asend(request(*first.turns, response.output, result, tools=[LOOKUP]))
+    model_turn = replay.bodies[-1]["contents"][1]
+    assert model_turn["parts"][0]["thoughtSignature"] == "CiQB0e2Kb7xJ4mXq"
+
+
+async def test_requests_are_built_fresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LiteLLM changes the messages it gets; the adapter's request and native data stay intact."""
+    wire = Wire(monkeypatch, OPENAI, [completion(), completion()])
+    req = request(Instructions(text="Be brief."), CacheBoundary(), ask())
+    await wire.adapter.asend(req)
+    await wire.adapter.asend(req)
+    assert wire.replay.bodies[0] == wire.replay.bodies[1]
+
+
+async def test_cache_boundary_marks_last_part_on_anthropic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wire = Wire(monkeypatch, ANTHROPIC, [message()])
+    turns: list[Any] = [Instructions(text="Be brief."), CacheBoundary()]
+    for n in range(5):
+        turns += [ask(f"Question {n}"), Output(parts=(Text(text=f"Answer {n}"),)), CacheBoundary()]
+    turns.append(ask("Last question"))
+    await wire.adapter.asend(request(*turns))
+    body = wire.body
+    marked = [
+        block["text"]
+        for block in [*body["system"], *(b for m in body["messages"] for b in m["content"])]
+        if "cache_control" in block
+    ]
+    # six boundaries; only the last four (the longest prefixes) are marked
+    assert marked == ["Answer 1", "Answer 2", "Answer 3", "Answer 4"]
+
+
+async def test_cache_boundary_on_openai_sends_no_mark(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(monkeypatch, OPENAI, [completion()])
+    await wire.adapter.asend(request(Instructions(text="Be brief."), CacheBoundary(), ask()))
+    assert "cache_control" not in json.dumps(wire.body)  # LiteLLM strips it for OpenAI
+
+
+async def test_cache_boundary_on_gemini_makes_one_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A mark would make LiteLLM create a Gemini context cache: two more calls, billed storage."""
+    wire = Wire(monkeypatch, GEMINI, [{"status": 200, "json": GEMINI_TEXT}])
+    long = Instructions(text="Answer in French. " * 3000)
+    await wire.adapter.asend(request(long, CacheBoundary(), ask()))
+    assert [r.url.path for r in wire.replay.requests] == [
+        "/v1beta/models/gemini-2.5-flash:generateContent"
+    ]
+    assert "cachedContent" not in wire.body and "cache_control" not in json.dumps(wire.body)
+
+
+async def test_cache_boundary_on_vertex_sends_no_mark(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake(**kwargs: Any) -> Any:
+        seen.update(kwargs)
+        raise ValueError("stop here")
+
+    monkeypatch.setattr(litellm, "acompletion", fake)
+    adapter = LiteLLMChatAdapter(
+        LiteLLMChatSettings(model="vertex_ai/gemini-2.5-pro"), Capabilities()
+    )
+    with pytest.raises(ValueError):
+        await adapter.asend(request(Instructions(text="Be brief."), CacheBoundary(), ask()))
+    assert "cache_control" not in json.dumps(seen["messages"])
+
+
+async def test_bad_tool_name_is_bad_request() -> None:
+    adapter = LiteLLMChatAdapter(LiteLLMChatSettings(model=OPENAI), ALL_MEDIA)
+    # Tool itself rejects the name; the adapter checks again for tools built around it
+    tool = Tool.model_construct(name="look up", description="d", parameters_model=LookupArgs)
+    failure = await fail(adapter, request(tools=[tool]))
+    assert type(failure) is BadRequest
+
+
+class Loose(BaseModel):
+    city: str
+    population: int | None = None
+
+
+async def test_schema_with_optional_field_is_not_strict(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(monkeypatch, OPENAI, [completion(json.dumps({"city": "Paris"}))])
+    response = await wire.adapter.asend(request(output_type=Loose))
+    assert response.parsed == Loose(city="Paris")
+    assert wire.body["response_format"]["json_schema"]["strict"] is False
+
+
+async def test_json_object_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    answer = completion(json.dumps({"city": "P", "population": 1}))
+    wire = Wire(monkeypatch, OPENAI, [answer], response_format="json_object")
+    response = await wire.adapter.asend(request(output_type=Answer))
+    assert response.parsed == Answer(city="P", population=1)
+    assert wire.body["response_format"] == {"type": "json_object"}
+    assert "population" in wire.body["messages"][-1]["content"]
+
+
+async def test_schema_in_instructions_without_formats(monkeypatch: pytest.MonkeyPatch) -> None:
+    fenced = "```json\n" + json.dumps({"city": "P", "population": 1}) + "\n```"
+    wire = Wire(
+        monkeypatch, ANTHROPIC, [message(text_block(fenced))], Capabilities(), response_format=None
+    )
+    response = await wire.adapter.asend(request(output_type=Answer))
+    assert response.parsed == Answer(city="P", population=1)
+    assert "output_format" not in wire.body
+    assert "population" in json.dumps(wire.body["system"])
+
+
+# ---- response mapping ----
+
+
+async def test_usage_and_cost_on_anthropic(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(
+        monkeypatch,
+        ANTHROPIC,
+        [message(input_tokens=10, cache_read=400, cache_write=200, output_tokens=7)],
+    )
+    response = await wire.adapter.asend(request())
+    usage = response.usage
+    assert usage is not None
+    assert usage.input_tokens == 610  # LiteLLM counts all input, cached included
+    assert usage.cached_input_tokens == 400
+    assert usage.cache_write_input_tokens == 200
+    assert usage.output_tokens == 7
+    assert usage.cost_usd > 0  # LiteLLM's price table knows the model
+    assert response.model_name == ANTHROPIC_MODEL
+
+
+async def test_reasoning_tokens_and_unknown_cost(monkeypatch: pytest.MonkeyPatch) -> None:
+    answer = completion(reasoning_tokens=40, completion_tokens=50)
+    answer["json"] = {**answer["json"], "model": "my-local-model"}
+    wire = Wire(monkeypatch, "openai/my-local-model", [answer])
+    response = await wire.adapter.asend(request())
+    assert response.usage is not None
+    assert response.usage.reasoning_tokens == 40
+    assert response.usage.cost_usd is None  # no price for the model: unknown, not 0
+
+
+@pytest.mark.parametrize(
+    ("estimate", "cost_usd"),
+    [(0.0, 0.0), (0.25, 0.25), ("0.1", None), (True, None), (-1.0, None), (float("nan"), None)],
+)
+async def test_cost_keeps_a_real_estimate_and_drops_the_rest(
+    monkeypatch: pytest.MonkeyPatch, estimate: object, cost_usd: float | None
+) -> None:
+    answer = completion()
+    answer["json"] = {**answer["json"], "model": "my-local-model"}  # no price of its own
+    wire = Wire(monkeypatch, "openai/my-local-model", [answer])
+    monkeypatch.setattr(litellm, "completion_cost", lambda **_: estimate)
+    response = await wire.adapter.asend(request())
+    assert response.usage is not None
+    assert response.usage.cost_usd == cost_usd
+    assert (response.usage.cost_usd is None) == (cost_usd is None)
+
+
+async def test_cut_off_answer_is_output_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(
+        monkeypatch, ANTHROPIC, [message(text_block('{"city": "Pa'), stop_reason="max_tokens")]
+    )
+    failure = await fail(wire.adapter, request(output_type=Answer))
+    assert type(failure) is OutputLimit
+    assert isinstance(failure, OutputLimit) and failure.partial is not None
+    assert [p.text for p in failure.partial.output.parts if isinstance(p, Text)] == ['{"city": "Pa']
+    assert failure.partial.parsed is None
+
+
+async def test_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(monkeypatch, OPENAI, [completion(None, refusal="I can't help.")])
+    failure = await fail(wire.adapter, request(output_type=Answer))
+    assert isinstance(failure, Refused) and failure.reason == "I can't help."
+    assert failure.partial is not None
+    assert [p.text for p in failure.partial.output.parts if isinstance(p, Text)] == [
+        "I can't help."
+    ]
+
+
+async def test_anthropic_refusal_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LiteLLM maps Anthropic's refusal stop reason to content_filter."""
+    wire = Wire(monkeypatch, ANTHROPIC, [message(text_block(""), stop_reason="refusal")])
+    failure = await fail(wire.adapter, request())
+    assert isinstance(failure, Refused) and failure.reason == "content_filter"
+
+
+async def test_content_filter_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(monkeypatch, OPENAI, [completion("Hi", finish_reason="content_filter")])
+    failure = await fail(wire.adapter, request())
+    assert isinstance(failure, Refused) and failure.reason == "content_filter"
+    assert failure.partial is not None
+
+
+async def test_unknown_finish_reason_with_text_is_an_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LiteLLM itself turns a finish reason it doesn't know into "stop"."""
+    wire = Wire(monkeypatch, OPENAI, [completion("Hi", finish_reason="weird")])
+    response = await wire.adapter.asend(request())
+    assert [p.text for p in response.output.parts if isinstance(p, Text)] == ["Hi"]
+
+
+AUDIO_REPLY = {
+    "id": "audio_6853b2f1c4e08191",
+    "data": base64.b64encode(b"RIFF....WAVE").decode(),
+    "expires_at": 2000000000,
+    "transcript": "Hello there.",
+}
+
+
+async def test_audio_output_and_its_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(
+        monkeypatch,
+        OPENAI,
+        [completion(None, audio=AUDIO_REPLY), completion("Bye.")],
+        Capabilities(media_output=("audio",)),
+        modalities=("text", "audio"),
+        audio={"voice": "alloy", "format": "mp3"},
+    )
+    first = request(ask("Say hello."))
+    response = await wire.adapter.asend(first)
+    assert wire.body["modalities"] == ["text", "audio"]
+    assert wire.body["audio"] == {"voice": "alloy", "format": "mp3"}
+    [audio] = [p for p in response.output.parts if isinstance(p, Audio)]
+    assert audio.media_type == "audio/mpeg"
+    assert [p.text for p in response.output.parts if isinstance(p, Text)] == ["Hello there."]
+    await wire.adapter.asend(request(*first.turns, response.output, ask("Again.")))
+    assistant = wire.body["messages"][1]
+    assert assistant["audio"] == {"id": "audio_6853b2f1c4e08191"}
+    assert AUDIO_REPLY["data"] not in json.dumps(wire.body)
+
+
+async def test_images_in_the_message_become_image_parts(monkeypatch: pytest.MonkeyPatch) -> None:
+    image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG_BASE64}"}}
+    wire = Wire(
+        monkeypatch,
+        OPENAI,
+        [completion("Here it is.", images=[image])],
+        Capabilities(media_output=("image",)),
+        modalities=("image", "text"),
+    )
+    response = await wire.adapter.asend(request())
+    [picture] = [p for p in response.output.parts if isinstance(p, Image)]
+    assert picture.data_url.endswith(PNG_BASE64)
+
+
+GEMINI_MALFORMED = {
+    **GEMINI_CALL,
+    "candidates": [
+        {"content": {"role": "model", "parts": []}, "finishReason": "MALFORMED_FUNCTION_CALL"}
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "reply"),
+    [
+        (OPENAI, completion(None)),
+        (OPENAI, completion("")),
+        (ANTHROPIC, {"status": 200, "json": {**message()["json"], "content": []}}),
+        (GEMINI, {"status": 200, "json": GEMINI_MALFORMED}),
+    ],
+    ids=["openai-null", "openai-empty", "anthropic-empty", "gemini-malformed-call"],
+)
+async def test_empty_reply_is_error(
+    monkeypatch: pytest.MonkeyPatch, model: str, reply: dict[str, Any]
+) -> None:
+    """LiteLLM reports these as "stop"; nothing readable came back, so it is an error."""
+    wire = Wire(monkeypatch, model, [reply])
+    failure = await fail(wire.adapter, request())
+    assert type(failure) is BadRequest and "holds no text" in failure.message
+
+
+async def test_tool_call_reply_is_not_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(monkeypatch, ANTHROPIC, [anthropic_lookup()])
+    response = await wire.adapter.asend(request(tools=[LOOKUP], output_type=Answer))
+    assert response.parsed is None
+    assert any(isinstance(p, ToolCall) for p in response.output.parts)
+
+
+@pytest.mark.parametrize("reply", [object(), litellm.ModelResponse(choices=[])])
+async def test_reply_without_the_shape_is_bad_request(
+    monkeypatch: pytest.MonkeyPatch, reply: Any
+) -> None:
+    async def fake(**kwargs: Any) -> Any:
+        return reply
+
+    monkeypatch.setattr(litellm, "acompletion", fake)
+    adapter = LiteLLMChatAdapter(LiteLLMChatSettings(model=OPENAI), Capabilities())
+    failure = await fail(adapter, request())
+    assert type(failure) is BadRequest
+
+
+# ---- errors ----
+
+
+@pytest.mark.parametrize(
+    ("model", "recording", "cls"),
+    [
+        (
+            OPENAI,
+            openai_error(429, "You exceeded your current quota.", code="insufficient_quota"),
+            ConfigError,
+        ),
+        (
+            ANTHROPIC,
+            anthropic_error(
+                400,
+                "invalid_request_error",
+                "Your credit balance is too low to access the Anthropic API.",
+            ),
+            ConfigError,
+        ),
+        (
+            OPENAI,
+            openai_error(
+                400,
+                "max_tokens is too large: 999999. This model supports at most 32768 completion tokens",
+            ),
+            ConfigError,
+        ),
+        (
+            ANTHROPIC,
+            anthropic_error(
+                400,
+                "invalid_request_error",
+                "max_tokens: 999999 > 64000, which is the maximum allowed number of output tokens",
+            ),
+            ConfigError,
+        ),
+        (
+            ANTHROPIC,
+            anthropic_error(
+                413, "request_too_large", "Request exceeds the maximum allowed number of bytes."
+            ),
+            ContextExceeded,
+        ),
+        (OPENAI, openai_error(502, "Bad gateway", type_="server_error"), Transient),
+        pytest.param(
+            OPENAI,
+            openai_error(503, "The billing service is unavailable, try again."),
+            Transient,
+            id="5xx-mentioning-billing-stays-transient",
+        ),
+        (
+            OPENAI,
+            openai_error(403, "Project does not have access", type_="permission_denied"),
+            AuthError,
+        ),
+        (
+            OPENAI,
+            {**openai_error(503, "Unavailable"), "headers": {"x-should-retry": "false"}},
+            BadRequest,
+        ),
+    ],
+)
+async def test_error_classes(
+    monkeypatch: pytest.MonkeyPatch, model: str, recording: dict[str, Any], cls: type[ModelError]
+) -> None:
+    wire = Wire(monkeypatch, model, [recording])
+    failure = await fail(wire.adapter, request())
+    assert type(failure) is cls
+    assert f"HTTP {recording['status']}" in failure.message
+
+
+def gemini_error(status: int, state: str, text: str) -> dict[str, Any]:
+    return {"status": status, "json": {"error": {"code": status, "message": text, "status": state}}}
+
+
+@pytest.mark.parametrize(
+    ("recording", "cls"),
+    [
+        # Gemini's per-minute limit mentions quota and billing: still a rate limit
+        (
+            gemini_error(
+                429,
+                "RESOURCE_EXHAUSTED",
+                "You exceeded your current quota, please check your plan and billing details.",
+            ),
+            RateLimited,
+        ),
+        (gemini_error(503, "UNAVAILABLE", "The model is overloaded."), Transient),
+        (
+            gemini_error(
+                400,
+                "INVALID_ARGUMENT",
+                "The input token count (1200000) exceeds the maximum number of tokens "
+                "allowed (1048576).",
+            ),
+            ContextExceeded,
+        ),
+    ],
+)
+async def test_gemini_error_classes(
+    monkeypatch: pytest.MonkeyPatch, recording: dict[str, Any], cls: type[ModelError]
+) -> None:
+    """LiteLLM's own HTTP client on Gemini: the third transport family, next to openai and anthropic."""
+    wire = Wire(monkeypatch, GEMINI, [recording])
+    failure = await fail(wire.adapter, request())
+    assert type(failure) is cls and f"HTTP {recording['status']}" in failure.message
+
+
+async def test_missing_gateway_key_is_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The openai SDK sends nothing without a key; a gateway needs api_key_env set."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_ADMIN_KEY", raising=False)
+    replay = Replay([], "gateway.example")
+    install_replay(monkeypatch, replay)
+    adapter = LiteLLMChatAdapter(
+        LiteLLMChatSettings(
+            model=OPENAI,
+            api_base="https://gateway.example/v1",
+            extra_headers={"Authorization": "Bearer gw-token"},
+        ),
+        Capabilities(),
+    )
+    failure = await fail(adapter, request())
+    assert type(failure) is ConfigError and "credentials" in failure.message.lower()
+    assert replay.requests == []
+
+
+async def test_reply_without_choices_is_bad_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = {"id": "chatcmpl-1", "object": "chat.completion", "created": 1765000000}
+    wire = Wire(monkeypatch, OPENAI, [{"status": 200, "json": body}])
+    failure = await fail(wire.adapter, request())
+    assert type(failure) is BadRequest
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        litellm.exceptions.ServiceUnavailableError(message="down", llm_provider="p", model="m"),
+        litellm.exceptions.BadGatewayError(message="bad gateway", llm_provider="p", model="m"),
+    ],
+)
+async def test_server_errors_without_http_are_transient(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    async def fake(**kwargs: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr(litellm, "acompletion", fake)
+    adapter = LiteLLMChatAdapter(LiteLLMChatSettings(model=OPENAI), Capabilities())
+    assert type(await fail(adapter, request())) is Transient
+
+
+async def test_too_large_request_with_media_is_media_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(
+        monkeypatch,
+        ANTHROPIC,
+        [
+            anthropic_error(
+                413, "request_too_large", "Request exceeds the maximum allowed number of bytes."
+            )
+        ],
+    )
+    image = Image.from_bytes(PNG, media_type="image/png")
+    failure = await fail(wire.adapter, request(ask("Look.", image)))
+    assert type(failure) is MediaLimit
+
+
+async def test_retry_after_ms(monkeypatch: pytest.MonkeyPatch) -> None:
+    recording = openai_error(
+        429, "Slow down", headers={"retry-after-ms": "1500", "retry-after": "9"}
+    )
+    wire = Wire(monkeypatch, OPENAI, [recording])
+    failure = await fail(wire.adapter, request())
+    assert type(failure) is RateLimited and failure.retry_after == 1.5
+
+
+async def test_litellm_errors_without_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    errors = iter(
+        [
+            litellm.exceptions.BudgetExceededError(current_cost=2.0, max_budget=1.0),
+            litellm.exceptions.UnsupportedParamsError(
+                message="top_k is not supported", model="m", llm_provider="p"
+            ),
+            litellm.exceptions.ContextWindowExceededError(
+                message="too long", model="m", llm_provider="p"
+            ),
+        ]
+    )
+
+    async def fake(**kwargs: Any) -> Any:
+        raise next(errors)
+
+    monkeypatch.setattr(litellm, "acompletion", fake)
+    adapter = LiteLLMChatAdapter(LiteLLMChatSettings(model=OPENAI), Capabilities())
+    failures = [(await fail(adapter, request())) for _ in range(3)]
+    assert [type(f) for f in failures] == [ConfigError, ConfigError, ContextExceeded]
+
+
+async def test_failure_inside_litellm_is_bad_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LiteLLM wraps its own bugs into its connection error; those are not retried."""
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise KeyError("choices")
+
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    wire = Wire(monkeypatch, ANTHROPIC, [message()])
+    monkeypatch.setattr(AnthropicConfig, "transform_response", broken)
+    failure = await fail(wire.adapter, request())
+    assert type(failure) is BadRequest
+    assert "KeyError" in failure.message
+
+
+async def test_through_llm_retries_once_per_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inside ``LLM`` the retries are the LLM class's: one request per attempt."""
+    wire = Wire(
+        monkeypatch,
+        OPENAI,
+        [openai_error(503, "overloaded", type_="server_error"), completion("Hi")],
+    )
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    response = await LLM(wire.adapter, model="m", sleep=sleep).acall(request())
+    assert [p.text for p in response.output.parts if isinstance(p, Text)] == ["Hi"]
+    assert len(wire.replay.bodies) == 2 and len(waits) == 1
+
+
+def test_sync_send_ignores_global_num_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A process-wide litellm.num_retries doesn't make blocking calls retry."""
+    monkeypatch.setattr(litellm, "num_retries", 3)  # restored after the test
+    wire = Wire(monkeypatch, OPENAI, [openai_error(503, "overloaded", type_="server_error")])
+    with pytest.raises(ModelError) as caught:
+        wire.adapter.send(request())
+    assert type(caught.value) is Transient and "HTTP 503" in caught.value.message
+    assert len(wire.replay.requests) == 1
+    assert "retry_policy" not in wire.body
+    # LiteLLM itself resets the global after a failed blocking call
+    assert litellm.num_retries is None
+
+
+def test_sync_send(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire(monkeypatch, ANTHROPIC, [message(text_block("Hi"))])
+    response = wire.adapter.send(request())
+    assert [p.text for p in response.output.parts if isinstance(p, Text)] == ["Hi"]

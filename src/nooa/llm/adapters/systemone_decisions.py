@@ -1,0 +1,308 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The ``systemone-decisions`` adapter: System One decision endpoints, such as TypeSafe's Jev.
+
+One ``POST`` to the entry's ``endpoint`` per call, with the JSON body
+``{"model", "state", "questions"}``; a boolean question has the type
+``"noul"``. Answers come back as an object keyed by question name.
+
+Images are sent only as a TypeSafe multipart request (``image_transport:
+typesafe_multipart`` together with ``typesafe_danger_zone_images: true``,
+for an approved direct TypeSafe connection): a ``request`` part with the
+JSON body, whose ``assets`` maps each image alias to its part, then one part
+per PNG or JPEG image. The JSON transport sends no images. Example entry::
+
+    jev:
+      adapter: systemone-decisions
+      model: typesafe/jev-1.13
+      endpoint: https://openrouter.ai/api/alpha/decisions
+      api_key_env: OPENROUTER_API_KEY
+      # Optional preferences (defaults shown):
+      # timeout: 60
+      # image_transport: json
+      # typesafe_danger_zone_images: false
+
+    jev-images:
+      adapter: systemone-decisions
+      model: typesafe/jev-1.13
+      endpoint: https://typesafe.example/v1/decisions
+      api_key_env: TYPESAFE_API_KEY
+      image_transport: typesafe_multipart
+      typesafe_danger_zone_images: true
+      capabilities:
+        media:
+          image/png: {inline: true, url: false}
+          image/jpeg: {inline: true, url: false}
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from typing import Any, Literal, cast
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+
+from nooa._immutable_json import freeze
+from nooa.decisions.client import (
+    BooleanAnswer,
+    BooleanQuestion,
+    ChoiceAnswer,
+    ChoiceQuestion,
+    DecisionAnswer,
+    DecisionQuestion,
+    DecisionRequest,
+    DecisionResponse,
+    ScoreAnswer,
+)
+from nooa.llm.adapters._decisions import (
+    HTTP_FAILURES,
+    auth_headers,
+    check_decision_capabilities,
+    connection_options,
+    json_body,
+    raise_for_status,
+    transport_failure,
+)
+from nooa.llm.adapters._shared import read_api_key
+from nooa.llm.capabilities import Capabilities
+from nooa.llm.errors import BadRequest, MediaRejected
+
+__all__ = ["SystemOneDecisionsAdapter", "SystemOneDecisionsSettings", "connection_options"]
+
+_NAME = "systemone-decisions"
+_SIGNATURES = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
+
+
+class SystemOneDecisionsSettings(BaseModel):
+    """The config schema of ``systemone-decisions`` entries.
+
+    - ``model``: the decision model id sent with every request.
+    - ``endpoint``: the complete decisions URL.
+    - ``api_key_env``: the variable holding the bearer token; none: no
+      ``Authorization`` header.
+    - ``timeout``: seconds per request.
+    - ``image_transport``: ``json`` (no images) or ``typesafe_multipart``
+      (PNG/JPEG bytes in a multipart request, for a direct TypeSafe
+      connection; never derived from the endpoint's hostname).
+    - ``typesafe_danger_zone_images``: the opt-in for TypeSafe's experimental
+      image support; needs ``typesafe_multipart``.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    model: str = Field(min_length=1)
+    endpoint: str = Field(min_length=1)
+    api_key_env: str | None = Field(default=None, min_length=1)
+    timeout: float = Field(default=60.0, gt=0)
+    image_transport: Literal["json", "typesafe_multipart"] = "json"
+    typesafe_danger_zone_images: StrictBool = False
+
+    @model_validator(mode="after")
+    def _check_images(self) -> SystemOneDecisionsSettings:
+        if self.typesafe_danger_zone_images and self.image_transport != "typesafe_multipart":
+            raise ValueError(
+                "typesafe_danger_zone_images needs image_transport: typesafe_multipart"
+            )
+        return self
+
+
+class SystemOneDecisionsAdapter:
+    """Sends decision requests to a System One endpoint; one HTTP call per ``send`` or ``asend``.
+
+    ``http_client`` and ``sync_http_client`` are the shared clients the
+    loader passes (see ``connection_options``); without them the adapter
+    makes its own on first use. Images (``image/png`` and ``image/jpeg``
+    keys of ``capabilities.media``, no URLs) need the TypeSafe multipart
+    settings.
+    """
+
+    def __init__(
+        self,
+        settings: SystemOneDecisionsSettings,
+        capabilities: Capabilities,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+        sync_http_client: httpx.Client | None = None,
+    ) -> None:
+        images = None
+        if settings.image_transport != "typesafe_multipart":
+            images = "image_transport json sends no images; use typesafe_multipart"
+        elif not settings.typesafe_danger_zone_images:
+            images = "TypeSafe images need typesafe_danger_zone_images: true"
+        check_decision_capabilities(
+            _NAME, capabilities, image_types=_SIGNATURES, image_urls=False, images=images
+        )
+        self.settings = settings
+        self.capabilities = capabilities
+        self._api_key = read_api_key(_NAME, settings.api_key_env)
+        self._http_client = http_client
+        self._sync_http_client = sync_http_client
+
+    def send(self, request: DecisionRequest) -> DecisionResponse:
+        """Send ``request`` once and return the answers; raises ``ModelError``."""
+        call = self._build(request)
+        if self._sync_http_client is None:
+            self._sync_http_client = httpx.Client()
+        try:
+            response = self._sync_http_client.post(self.settings.endpoint, **call)
+        except HTTP_FAILURES as exc:
+            raise transport_failure(_NAME, exc) from exc
+        return self._read(response, request)
+
+    async def asend(self, request: DecisionRequest) -> DecisionResponse:
+        """Async twin of ``send``."""
+        call = self._build(request)
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient()
+        try:
+            response = await self._http_client.post(self.settings.endpoint, **call)
+        except HTTP_FAILURES as exc:
+            raise transport_failure(_NAME, exc) from exc
+        return self._read(response, request)
+
+    # ---- request ----
+
+    def _build(self, request: DecisionRequest) -> dict[str, Any]:
+        """The keyword arguments of the ``post`` call for ``request``.
+
+        The transport checks here (JSON transport, the danger-zone opt-in,
+        local bytes rather than a URL, decodable data) are defensive:
+        through ``DecisionModel`` they can't fail, because the loader refuses
+        image capabilities without those settings or with ``url: true`` and
+        ``DecisionModel`` checks the images first. They guard direct use of
+        the adapter. The PNG/JPEG signature and ``detail`` checks are
+        TypeSafe rules and can fail through ``DecisionModel`` too.
+        """
+        payload: dict[str, Any] = {
+            "model": self.settings.model,
+            "state": request.state,
+            "questions": {
+                name: _question_payload(question) for name, question in request.questions.items()
+            },
+        }
+        headers = auth_headers(self._api_key)
+        timeout = self.settings.timeout
+        if not request.attachments:
+            return {"json": payload, "headers": headers, "timeout": timeout}
+        if self.settings.image_transport != "typesafe_multipart":
+            raise BadRequest(
+                f"{_NAME}: the JSON transport sends no images; use "
+                "image_transport: typesafe_multipart, or leave images off",
+            )
+        if not self.settings.typesafe_danger_zone_images:
+            raise BadRequest(f"{_NAME}: TypeSafe images need typesafe_danger_zone_images: true")
+        assets: dict[str, Any] = {}
+        image_parts: list[tuple[str, Any]] = []
+        for index, attachment in enumerate(request.attachments):
+            try:
+                data = attachment.decoded_bytes()
+            except ValueError as exc:
+                raise MediaRejected(f"{_NAME}: invalid image: {exc}") from exc
+            if data is None:
+                raise MediaRejected(
+                    f"{_NAME}: TypeSafe multipart needs local image bytes; "
+                    "remote image URLs are not fetched",
+                )
+            signature = _SIGNATURES.get(attachment.media_type)
+            if signature is None or not data.startswith(signature):
+                raise MediaRejected(
+                    f"{_NAME}: TypeSafe multipart images must be PNG or JPEG, with a "
+                    "matching MIME type and file signature",
+                )
+            if attachment.detail is not None:
+                raise MediaRejected(
+                    f"{_NAME}: TypeSafe multipart can't send an image detail setting; "
+                    "leave detail unset",
+                )
+            part = f"asset-{index}"
+            assets[attachment.alias] = {"type": "image", "part": part}
+            image_parts.append((part, (part, data, attachment.media_type)))
+        payload["assets"] = assets
+        files = [
+            (
+                "request",
+                (None, json.dumps(payload, ensure_ascii=False).encode(), "application/json"),
+            ),
+            *image_parts,
+        ]
+        # Encode the body once, with its own Content-Type (and boundary), so a
+        # client default Content-Type can't replace it and a retry resends it.
+        multipart = httpx.Request("POST", self.settings.endpoint, files=files)
+        content = multipart.read()
+        headers.update(
+            {
+                "Content-Type": multipart.headers["Content-Type"],
+                "Content-Length": str(len(content)),
+                "TypeSafe-Danger-Zone-Images": "true",
+            }
+        )
+        return {"content": content, "headers": headers, "timeout": timeout}
+
+    # ---- response ----
+
+    def _read(self, response: httpx.Response, request: DecisionRequest) -> DecisionResponse:
+        raise_for_status(_NAME, response, has_media=bool(request.attachments))
+        data = json_body(_NAME, response)
+        try:
+            return _parse_response(data, request)
+        except (AttributeError, ValueError, TypeError, KeyError) as exc:
+            raise BadRequest(
+                f"{_NAME}: invalid decision response (HTTP {response.status_code}): {exc}"
+            ) from exc
+
+
+# TODO(remove-unifiedllm): _question_payload and _parse_response copy
+# DecisionClient's, kept in step by tests/llm/test_decision_wire_parity.py. The
+# old client is removed when the runtime switches to nooa.llm decision models;
+# then drop the parity tests.
+def _question_payload(question: DecisionQuestion) -> dict[str, Any]:
+    """One question in the System One format."""
+    payload: dict[str, Any] = {"type": question.type, "instructions": question.instructions}
+    if question.criteria is not None:
+        payload["criteria"] = question.criteria
+    return payload
+
+
+def _parse_response(data: Any, request: DecisionRequest) -> DecisionResponse:
+    """Read a System One body, checked against the requested questions."""
+    if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
+        raise TypeError("expected an object containing an answers object")
+    raw_answers = data["answers"]
+    missing = set(request.questions) - set(raw_answers)
+    extra = set(raw_answers) - set(request.questions)
+    if missing or extra:
+        raise ValueError(f"answer names differ from request (missing={missing}, extra={extra})")
+
+    answers: dict[str, DecisionAnswer] = {}
+    for name, question in request.questions.items():
+        answer = raw_answers[name]
+        if not isinstance(answer, dict):
+            raise TypeError(f"answer {name!r} must be an object")
+        if isinstance(question, BooleanQuestion):
+            answers[name] = BooleanAnswer(probability_true=float(answer["noul"]))
+        elif isinstance(question, ChoiceQuestion):
+            answers[name] = ChoiceAnswer(
+                selected=str(answer["choice"]),
+                probabilities={str(k): float(v) for k, v in answer["probabilities"].items()},
+                confidence=float(answer["confidence"]),
+            )
+        else:
+            answers[name] = ScoreAnswer(
+                score=float(answer["score"]),
+                probabilities={int(k): float(v) for k, v in answer["probabilities"].items()},
+                legend={int(k): v for k, v in answer["legend"].items()},
+                confidence=float(answer["confidence"]),
+            )
+
+    usage = data.get("usage") or {}
+    if not isinstance(usage, dict):
+        raise TypeError("usage must be an object")
+    return DecisionResponse(
+        answers=answers,
+        model=str(data.get("model") or ""),
+        id=str(data["id"]) if data.get("id") is not None else None,
+        usage=usage,
+        raw=cast("Mapping[str, Any]", freeze(data)),
+    )
