@@ -46,20 +46,18 @@ def _project_config_path() -> Path:
 
 
 def _count_aliases(path: Path) -> int | None:
-    """Return the count of ``models:`` entries in a YAML file, or None on error."""
-    try:
-        import yaml
+    """The number of aliases a model config file defines, or None when the loader can't read it.
 
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except Exception:
+    Read as the loader reads it (``nooa.llm.loader.read_llm_config``: YAML 1.2
+    booleans, ``null`` entries remove an alias rather than define one).
+    """
+    from nooa.llm import ConfigError
+    from nooa.llm.loader import read_llm_config
+
+    try:
+        return len(read_llm_config([path]))
+    except ConfigError:
         return None
-    if not isinstance(data, dict):
-        return 0
-    models = data.get("models")
-    if not isinstance(models, dict):
-        return 0
-    # Count non-None entries (null entries are removal directives, not aliases).
-    return sum(1 for v in models.values() if v is not None)
 
 
 @click.group()
