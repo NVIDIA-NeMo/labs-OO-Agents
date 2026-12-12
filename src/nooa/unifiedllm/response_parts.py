@@ -10,7 +10,14 @@ import logging
 from typing import Any
 
 from nooa._immutable_json import freeze, json_containers
-from nooa.llm_types import AssistantPart, AssistantReasoning, AssistantText, LLMResponse, ToolCall
+from nooa.llm_types import (
+    AssistantPart,
+    AssistantReasoning,
+    AssistantText,
+    LLMResponse,
+    ToolCall,
+    lenient_tool_call,
+)
 
 from .replay_state import (
     ReasoningReplayError,
@@ -151,7 +158,7 @@ def capture_parts(
                 raise ReasoningReplayError(
                     "Responses tool call name and arguments must be strings."
                 )
-            part = ToolCall(id=call_id, name=name, arguments=arguments)
+            part = lenient_tool_call({"id": call_id, "name": name, "arguments": arguments})
         elif kind == "reasoning":
             encrypted = native.get("encrypted_content")
             if encrypted is not None:

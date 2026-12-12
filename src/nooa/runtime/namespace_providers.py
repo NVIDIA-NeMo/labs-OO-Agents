@@ -10,7 +10,8 @@ The cell namespace (``ActorRuntime.execute_code``) reads
 The loader runs each time a namespace is built, so a provider can import its
 objects lazily. This module registers the core provider (``typing`` names,
 ``doc``/``methods``/``variables``/``help``, ``pprint``); media registers in
-:mod:`nooa.media`, the strategy decorator and classes in :mod:`nooa.decorators`.
+:mod:`nooa.media` (when the readers first load it), the strategy decorator and
+classes in :mod:`nooa.decorators`.
 Each cell also gets ``self`` and ``asyncio`` from the runtime itself.
 """
 
@@ -44,11 +45,18 @@ _PROVIDERS: dict[str, NamespaceProvider] = {}
 # nothing eagerly, so a namespace can be built (e.g. in the sandbox worker)
 # before anything imported them; the readers below import them first.
 _BUILTIN_PROVIDER_MODULES = ("nooa.media", "nooa.decorators")
+# nooa.media does not register at import (nooa.llm.types imports it while the
+# runtime package may still be loading); it is registered here, once.
+_media_registered = False
 
 
 def _load_builtin_providers() -> None:
+    global _media_registered
     for module in _BUILTIN_PROVIDER_MODULES:
-        importlib.import_module(module)
+        loaded = importlib.import_module(module)
+        if module == "nooa.media" and not _media_registered:
+            _media_registered = True
+            loaded._register_cell_names()
 
 
 def register_namespace_provider(
