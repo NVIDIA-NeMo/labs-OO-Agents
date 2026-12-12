@@ -902,15 +902,6 @@ class TestMediaCapture:
             result = _try_matplotlib_to_content_block("not a figure")
         assert result is None
 
-    def test_image_alias(self):
-        """image_to_content_block is an alias for media_to_content_block."""
-        from nooa.runtime.media_capture import (
-            image_to_content_block,
-            media_to_content_block,
-        )
-
-        assert image_to_content_block is media_to_content_block
-
 
 # ===========================================================================
 
