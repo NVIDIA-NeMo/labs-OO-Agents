@@ -21,6 +21,7 @@ from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.context_blocks import DynamicLiveContext, RenderConfig
 from nooa.events import PythonOutput, ResultStatus
+from nooa.llm.testing import fake_llm
 from nooa.strategies.codeact import CodeActStrategy, return_text_as_result
 from nooa.strategies.codeact_errors import (
     format_validation_error,
@@ -82,7 +83,7 @@ class TestCodeActStrategyProperties:
 
         strat = CodeActStrategy(config=CodeActConfig())
         call = CurrentCall(id="test", method_name="run", decorator="strategy", strategy=strat)
-        blocks = await strat.default_context_view.instruction_blocks(Agent(llm=object()), call)
+        blocks = await strat.default_context_view.instruction_blocks(Agent(llm=fake_llm()), call)
         assert blocks["strategy_prompt"].value
         assert blocks["strategy_prompt"].prefix is True
 
@@ -131,20 +132,10 @@ class TestCodeActStrategyConfig:
         with pytest.raises(TypeError):
             CodeActStrategy(max_iterations=5)  # old flat-kwarg API — must fail
 
-    def test_sampling_kwargs_exclude_none(self):
-        """_build_sampling_kwargs() excludes None values."""
-        strat = CodeActStrategy(config=CodeActConfig())
-        sampling = strat._build_sampling_kwargs()
-        assert "max_tokens" not in sampling
-        assert "temperature" not in sampling
-
-    def test_sampling_kwargs_include_set_values(self):
-        """_build_sampling_kwargs() includes non-None values."""
-        strat = CodeActStrategy(config=CodeActConfig(temperature=0.7, max_tokens=1000))
-        sampling = strat._build_sampling_kwargs()
-        assert sampling["temperature"] == 0.7
-        assert sampling["max_tokens"] == 1000
-        assert "top_p" not in sampling  # None, excluded
+    def test_sampling_keys_are_rejected(self):
+        """Sampling settings belong to the loaded LLM, not to the strategy config."""
+        with pytest.raises(ValueError, match="temperature"):
+            CodeActConfig(temperature=0.7)
 
 
 class TestCodeActStrategyInheritance:

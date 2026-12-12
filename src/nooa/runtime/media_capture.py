@@ -107,8 +107,7 @@ def media_to_content_block(media: Any) -> dict[str, Any]:
     if isinstance(media, Audio):
         # LiteLLM input_audio format: {"type": "input_audio", "input_audio": {"data": base64, "format": "wav"}}
         # OpenAI takes only "wav"/"mp3": audio/mpeg is "mp3", audio/x-wav "wav".
-        # Other formats keep their subtype; the request filter replaces them
-        # (and an Audio.from_url clip, whose data is a URL) with a note.
+        # Other formats keep their subtype.
         from nooa.media_inputs import audio_format_name
 
         fmt = audio_format_name(media.media_type) if media.media_type else "wav"
@@ -139,8 +138,70 @@ def media_to_content_block(media: Any) -> dict[str, Any]:
     return {"type": "image_url", "image_url": {"url": media.data_url}}
 
 
-# Backward-compatible alias
-image_to_content_block = media_to_content_block
+def content_block_to_media(block: Any) -> Any:
+    """Turn a stored LiteLLM content block back into a ``nooa.media`` object.
+
+    The inverse of :func:`media_to_content_block`, used when stored events
+    (which keep media as these blocks) are rendered for ``nooa.llm``:
+    ``image_url`` -> ``Image``, ``input_audio`` -> ``Audio``, ``video_url`` ->
+    ``Video`` and ``file`` -> ``File``. Keys other than the URL and the type
+    hint (such as ``detail``) come back as ``vendor_metadata``. A ``text``
+    block gives its text. Any other block gives a short note in its place,
+    so a stored session always renders.
+    """
+    from nooa.media import Audio, File, Image, Media, Video
+
+    if isinstance(block, Media):
+        return block
+    if not isinstance(block, dict):
+        return f"[attachment that can't be shown: {type(block).__name__}]"
+    kind = block.get("type")
+    if kind == "text" and isinstance(block.get("text"), str):
+        return block["text"]
+    if kind == "image_url":
+        node = block.get("image_url")
+        if isinstance(node, str):
+            return Image.from_url(node)
+        if isinstance(node, dict) and isinstance(node.get("url"), str):
+            extra = {k: v for k, v in node.items() if k not in ("url", "format")}
+            hint = node.get("format")
+            return Image.from_url(
+                node["url"], media_type=hint if isinstance(hint, str) else None, **extra
+            )
+    if kind == "input_audio":
+        node = block.get("input_audio")
+        if isinstance(node, dict) and isinstance(node.get("data"), str):
+            data = node["data"]
+            hint = node.get("format")
+            fmt = hint if isinstance(hint, str) and hint else "wav"
+            media_type = {"mp3": "audio/mpeg", "wav": "audio/wav"}.get(fmt, f"audio/{fmt}")
+            if data[:5].lower() == "data:" or "://" in data[:16]:
+                return Audio.from_url(data, media_type=media_type)
+            return Audio(data_url=f"data:{media_type};base64,{data}", media_type=media_type)
+    if kind == "video_url":
+        node = block.get("video_url")
+        if isinstance(node, str):
+            node = {"url": node}
+        if isinstance(node, dict) and isinstance(node.get("url"), str):
+            url = node["url"]
+            extra = {k: v for k, v in node.items() if k != "url"}
+            declared = _data_url_type(url)
+            return Video.from_url(url, media_type=declared or "video/mp4", **extra)
+    if kind == "file":
+        node = block.get("file")
+        if isinstance(node, dict) and isinstance(node.get("file_data"), str):
+            url = node["file_data"]
+            hint = node.get("format")
+            media_type = hint if isinstance(hint, str) and hint else _data_url_type(url)
+            return File.from_url(url, media_type=media_type or "application/pdf")
+    return f"[attachment that can't be shown: {kind or 'unknown'} block]"
+
+
+def _data_url_type(url: str) -> str:
+    """The media type a ``data:`` URL declares, or ``""``."""
+    if url[:5].lower() != "data:":
+        return ""
+    return url[5:].split(",", 1)[0].split(";", 1)[0].strip().lower()
 
 
 def show(obj: Any) -> None:
@@ -148,10 +209,9 @@ def show(obj: Any) -> None:
 
     Call show() on any Image, Audio, Video, or File object to perceive its contents.
     Also accepts PIL images and matplotlib figures (auto-converted to PNG).
-    If the current model cannot take this kind of media, it is replaced by a
-    short note when the next request is sent. Images should be PNG, JPEG, GIF or
-    WebP (the formats the common model APIs accept); others (such as SVG) are
-    replaced by a note asking for a conversion, and show() says so at once.
+    If the current model cannot take it (its ``capabilities.media`` leave out
+    this kind, media type or transport), every request carries a short note in
+    its place; show() says so at once, and still keeps it in history.
     """
     from nooa.media import Media
 
@@ -172,47 +232,43 @@ def show(obj: Any) -> None:
         if not buf.append(block):
             print(f"[show() limit reached ({buf.max_attachments}), attachment not added]")
             return
-        warning = _unsendable_warning(block)
-        if warning:
-            print(f"[attached: {obj}, but {warning}]")
+        note = unsendable_note(block, _current_capabilities())
+        if note:
+            print(f"[attached: {obj}, but the current model gets this note instead: {note}]")
         else:
             print(f"[shown: {obj}]")
     else:
         print(f"[show() called outside execution context, not captured: {obj}]")
 
 
-def _unsendable_warning(block: dict[str, Any]) -> str:
-    """Why an attached block cannot reach the model, or "" (it may still be refused later).
+def _current_capabilities() -> Any:
+    """The capabilities of the LLM the current agent call uses, or None (no call, old client)."""
+    from nooa.llm import Capabilities
+    from nooa.runtime.actor import _current_llm_var
 
-    Uses the same check as the request filter, which replaces such a block
-    with a note on every request; ``show()`` still keeps the block in history.
-    The audio format check is the strictest route's (OpenAI ``input_audio``);
-    other routes, such as Gemini, may still receive the clip.
+    capabilities = getattr(_current_llm_var.get(), "capabilities", None)
+    return capabilities if isinstance(capabilities, Capabilities) else None
+
+
+def unsendable_note(block: Any, capabilities: Any) -> str | None:
+    """The note a model with ``capabilities`` gets in place of a stored media block, else None.
+
+    The same rule the ``LLM`` class applies to every request (its history
+    rule, based on ``capabilities.media``). None when the block reaches the
+    model as it is, when ``capabilities`` is None (not known), or when the
+    block is not media this runtime stores.
     """
-    from nooa.media_inputs import attachment_kind
-    from nooa.unifiedllm.media_inputs import unsendable_audio, unsendable_image_type
+    # Deliberately the LLM's own private rule, not a copy: what show() warns
+    # about and the images counted toward a request follow the one rule.
+    from nooa.llm._history import _media_note
+    from nooa.media import Media
 
-    kind = attachment_kind(block)
-    if kind == "image":
-        bad = unsendable_image_type(block)
-        if bad:
-            label = {"image/svg+xml": "SVG"}.get(bad, bad)
-            return (
-                f"{label} images cannot be sent to the model; convert it to PNG "
-                "(for example render the SVG) and show that instead"
-            )
-    if kind == "file" and block.get("type") == "image_url":
-        return "its image type is unknown, so it cannot be sent; save it as PNG and show that"
-    if kind == "audio":
-        reason = unsendable_audio(block)
-        if reason == "url":
-            return "audio given as a URL cannot be sent; use Audio.from_file or Audio.from_bytes"
-        if reason:
-            return (
-                f"{reason} audio cannot be sent on OpenAI-style audio routes (WAV and MP3 "
-                "only); convert it to WAV or MP3 unless the model takes it inline"
-            )
-    return ""
+    if capabilities is None:
+        return None
+    media = content_block_to_media(block)
+    if not isinstance(media, Media):
+        return None
+    return _media_note(media, capabilities)
 
 
 def _try_auto_convert(obj: Any) -> dict[str, Any] | None:

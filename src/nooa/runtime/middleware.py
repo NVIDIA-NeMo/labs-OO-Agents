@@ -36,8 +36,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from nooa.agent import Agent
 from nooa.decisions import DecisionRequest, DecisionResponse, UnifiedDecisionModel
 from nooa.events import ExecutionResult
+from nooa.llm import LLM, LLMRequest, LLMResponse
 from nooa.runtime.actor import ActorRuntime
-from nooa.unifiedllm import CacheBoundary, LLMResponse, UnifiedLLM
 
 # Sentinel indicating that ``AgentCallContext.result`` has not been set yet.
 # Distinguishes "middleware never ran the inner handler" from "method returned None".
@@ -128,30 +128,37 @@ class LLMCallContext(BaseModel):
     """Context for ``llm_call`` middleware.
 
     Attributes:
-        messages: Public dictionaries and read-only responses. Replace a response
-                  with a dictionary to edit it and discard its native state.
-        params: Extra keyword arguments forwarded to ``acall()``
-                (tools, output_model, etc.).  Middleware may add / remove keys.
+        request: The ``nooa.llm.LLMRequest`` about to be sent: the turns, the
+                 tools, the tool choice and the output type. Middleware may
+                 replace it (requests are immutable: build a new one, for
+                 example with ``request.model_copy(update={"turns": ...})``).
+                 Model settings are not part of a request; they belong to the
+                 loaded ``LLM``. Hooks and middleware see the request before
+                 the ``LLM`` applies its own history rule (for example the
+                 notes that replace media the model cannot take).
         agent: The agent instance that owns the runtime.
         runtime: The ``ActorRuntime`` instance.
-        client: Effective client for this call, including method-level overrides.
-                Read-only: route overrides belong in params, not a replacement client.
+        client: The ``nooa.llm.LLM`` this call goes to, including method-level
+                overrides. Read-only.
         context_view: Selected view for this invocation, or None for direct requests.
                       Informational; changing views requires a new assembly.
-        event_ids: Ids of the events the view placed in ``messages``. Middleware
-                   that removes event content from ``messages`` updates it;
+        event_ids: Ids of the events the view placed in ``request``. Middleware
+                   that removes event content from the request updates it;
                    compaction trusts it to decide what a summary covers.
-        response: ``None`` on the way *in*; set to the ``LLMResponse`` by the
-                  innermost handler on the way *out*.
+        response: ``None`` on the way *in*; set to the ``nooa.llm.LLMResponse``
+                  by the innermost handler on the way *out*. Short-circuiting
+                  middleware sets it itself. The runtime stores it as the
+                  assistant turn afterwards.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    messages: list[dict[str, Any] | LLMResponse | CacheBoundary]
-    params: dict[str, Any] = {}
-    agent: Agent | None = None
+    request: LLMRequest
+    # Standalone strategy functions run through a minimal agent adapter, not
+    # an ``Agent`` subclass, with the same runtime attributes middleware needs.
+    agent: Any = None
     runtime: ActorRuntime | None = None
-    client: UnifiedLLM | None = Field(default=None, frozen=True)
+    client: LLM | None = Field(default=None, frozen=True)
     context_view: Any = Field(default=None, frozen=True)
     event_ids: frozenset[str] = frozenset()
     response: LLMResponse | None = None

@@ -44,6 +44,7 @@ from nooa_atom.tools.todo_list import Todo, TodoList  # noqa: F401
 with hidden:
     import contextvars
     import inspect
+    import logging
     import re
     import sys
     import time
@@ -76,6 +77,12 @@ with hidden:
     from nooa_atom.agent.roles import TurnPolicy
 
 __all__ = ["AtomAgent", "Files"]
+
+with hidden:
+    _logger = logging.getLogger(__name__)
+
+    _REFLECTION_MAX_OUTPUT_TOKENS = 2048
+    """The reply ceiling the done reflection loads its model with (a bounded plan)."""
 
 
 class Files:
@@ -388,8 +395,8 @@ class AtomCodeAct(CodeActV2):
 
     def _build_execute_python_tool(self) -> Any:
         tool = super()._build_execute_python_tool()
-        tool.description = tool.description.replace(_LEGACY_TOOL_HINT, _TOOL_HINT)
-        return tool
+        description = tool.description.replace(_LEGACY_TOOL_HINT, _TOOL_HINT)
+        return tool.model_copy(update={"description": description})
 
 
 # ---- turn conditions ---------------------------------------------------------
@@ -711,6 +718,10 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
     _done_reflection: Annotated[bool, hidden, nosnapshot]
     _reflection_candidate: Annotated[Any, hidden, nosnapshot]
     _reflection_gate: Annotated[_ReflectionGate, hidden, nosnapshot]
+    # The host's loader for this agent's model with other load settings, and
+    # the reflection's model it loaded (see set_model_loader).
+    _model_loader: Annotated[Any, hidden, nosnapshot]
+    _reflection_llm: Annotated[Any, hidden, nosnapshot]
     _namespace_restart_notified: Annotated[bool, hidden, nosnapshot]
     _session_namespace_was_live: Annotated[bool, hidden]
     # What the host preloads into python_cell (``preload``), and its imports once resolved.
@@ -761,6 +772,8 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
         self._handle_namespace = None
         self._done_reflection = experimental_done_reflection
         self._reflection_candidate = None
+        self._model_loader = None
+        self._reflection_llm = None
         self._namespace_restart_notified = False
         self._session_namespace_was_live = False
         # Core's ``self.producers`` (QueueManager.spawn helpers) is not Atom's:
@@ -1099,11 +1112,46 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
         await reflect_accepted_done(self, outcome)
 
     @hidden
+    @no_trace
+    def set_model_loader(self, load: Any) -> None:
+        """Set how this agent's model is loaded again with other load settings, or ``None``.
+
+        The session calls it whenever its model changes: ``load(**settings)``
+        returns the session's model (same alias and reasoning level) loaded
+        with ``settings`` (``nooa.llm.load_llm`` load settings). The done
+        reflection uses it for its own model with a lower reply ceiling.
+        """
+        self._model_loader = load
+        self._reflection_llm = None
+
+    @hidden
+    @no_trace
+    def _reflection_model(self) -> Any:
+        """The done reflection's model: the agent's model with a 2048-token reply ceiling.
+
+        Loaded once per model with the session's loader. Without a loader (a
+        model the host gave), or when that load fails, the agent's own model.
+        """
+        if self._reflection_llm is None and self._model_loader is not None:
+            try:
+                self._reflection_llm = self._model_loader(
+                    max_output_tokens=_REFLECTION_MAX_OUTPUT_TOKENS
+                )
+            except Exception:
+                _logger.warning(
+                    "The reflection's model could not be loaded with a %d-token reply "
+                    "ceiling; it uses the agent's model",
+                    _REFLECTION_MAX_OUTPUT_TOKENS,
+                    exc_info=True,
+                )
+                self._model_loader = None
+        return self._reflection_llm if self._reflection_llm is not None else self.llm
+
+    @hidden
     @strategy(
         PredictStrategy(
             config=PredictConfig(
                 max_retries=1,
-                max_tokens=2048,
                 max_param_chars=28000,
             )
         ),
@@ -1112,6 +1160,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
             event_format=FormatConfig(max_string=40000, max_length=200, max_depth=8),
         ),
         context_view=CurrentCallPredictView(),
+        llm=lambda self: self._reflection_model(),
     )
     async def _reflect_done_plan(self, request: dict[str, Any]) -> DoneReflectionPlan:
         """Internal bounded reflection after an already-delivered accepted Done.

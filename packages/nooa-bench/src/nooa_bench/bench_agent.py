@@ -45,7 +45,6 @@ with _hidden:
     from nooa.media import Media
     from nooa.strategies import CodeActV2
     from nooa.strategies.prefill import InspectInputsPrefill
-    from nooa.unifiedllm import FakeLLMClient
 
     # The task text is rendered in full; other inputs keep the default bounds.
     _TaskDescription = Annotated[str, spec(max_string=None)]
@@ -106,7 +105,7 @@ with _hidden:
 
 
 if TYPE_CHECKING:
-    from nooa.unifiedllm import UnifiedLLM
+    from nooa.llm import LLM
 
 _logger = logging.getLogger(__name__)
 
@@ -151,7 +150,6 @@ def _problem_statement(task_input: dict) -> str:
 
 class BenchAgent(
     Agent,
-    llm=FakeLLMClient(),
     context={
         "context_usage": Context(expr="self.context_stats.format() if self.context_stats else ''"),
     },
@@ -172,7 +170,7 @@ class BenchAgent(
 
     def __init__(
         self,
-        llm: UnifiedLLM | None = None,
+        llm: LLM | str | None = None,
         *,
         summarization: SummarizationConfig | None = None,
         working_dir: str | None = None,

@@ -117,5 +117,4 @@ def test_agent_instantiation():
             self.data = []
 
     agent_instance = SimpleAgent()
-    assert agent_instance.agent_id is not None
     assert isinstance(agent_instance.data, list)

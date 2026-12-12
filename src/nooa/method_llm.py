@@ -1,193 +1,231 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Late-bound per-method LLM overrides for ``@strategy(llm=...)``.
+"""How an agent, a method or a standalone function gets its ``nooa.llm.LLM``.
 
-``@strategy(llm=my_client)`` pins a method to a concrete client at import
-time, so every instance of the class shares it forever. Two later-bound
-spellings avoid that:
+An ``llm=`` value is one of:
 
-* a **registry alias / litellm model string**, resolved lazily on the first
-  generation call for each agent instance through
-  :func:`nooa.unifiedllm.get_llm_client` and cached on the instance::
+* a loaded :class:`nooa.llm.LLM` (from :func:`nooa.llm.load_llm`), used as it is;
+* a **model alias** from the model config (``model_config.yaml``), loaded with
+  :func:`nooa.llm.load_llm` on first use and cached on the agent instance::
 
-    class SupportAgent(Agent, llm=default_client):
+    class SupportAgent(Agent, llm=default_llm):
         @strategy(llm="gpt-5-mini")
         async def summarize(self, text: str) -> str: ...
 
-  Strings need no client object at import time — a module that only
-  *declares* models doesn't construct any LLM I/O machinery until the
-  method is actually called, matching the framework's lazy-I/O pattern.
-  The resolved client is cached per agent instance, so repeated calls
-  share one client rather than constructing a new one per call.
+  Nothing is loaded at import time. Each agent instance loads the alias once,
+  so repeated calls share one ``LLM`` (and its prompt cache key);
 
-* a **callable** taking the agent instance, invoked on every generation
-  call for that method — so return an existing client, don't construct
-  one::
+* for ``@strategy`` and call-site ``llm=`` values on agent methods, a
+  **callable** taking the agent instance and returning an ``LLM``, invoked on
+  every generation call for that method, so return an existing ``LLM``,
+  don't load one per call::
 
     class Researcher(Agent, llm=fast):
         @strategy(llm=lambda self: self.big_model)
         async def analyze(self, doc: str) -> str: ...
 
-        @strategy(llm=lambda self: self.big if self.retries > 2 else self.fast)
-        async def solve(self, problem: str) -> str: ...
+Requirements (``Need`` flags, ``Requirements``) are checked when the LLM is
+taken: an alias is loaded with ``load_llm(alias, require=...)``, and a given
+``LLM`` (or one a callable returns, or a cached alias) is checked against its
+``capabilities``. A missing capability is a ``ConfigError`` that names the
+method or agent and the capability. A method's requirements are its
+``@strategy(require=...)`` when set, else the agent's ``require=``, plus what
+its strategy needs (``GenerationStrategy.llm_requirements``; CodeAct needs
+tools). The agent's own model must meet its ``require=`` and what the
+strategies of its generated methods need, so a model without tools is
+refused when it is given to an agent whose methods use CodeAct.
+
+TODO(remove-unifiedllm): an old ``nooa.unifiedllm`` client (any object with the old
+``acall``) is still accepted and goes through ``nooa.runtime._legacy_llm``;
+its requirements are not checked.
 
 Standalone ``@strategy`` functions (no ``self`` parameter) have no instance
-to bind against, so they reject callables at decoration time — but strings
-are fine, since a string resolves without an instance. See
-:func:`validate_method_llm_spec`.
+to bind against, so they reject callables at decoration time; aliases are
+fine. See :func:`validate_method_llm_spec`.
 """
 
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from nooa.unifiedllm import UnifiedLLM
+    from nooa.llm import LLM, Need, Requirements
 
-# Attribute on an agent instance holding its resolved string-alias clients:
-# {alias: UnifiedLLM}. Keyed on the instance (not the method) so a class
-# with several methods sharing an alias constructs one client.
+# Attribute on an agent instance holding the LLMs it loaded from aliases:
+# {alias: LLM}. Keyed on the instance (not the method) so a class with
+# several methods sharing an alias loads it once.
 _INSTANCE_LLM_CACHE_ATTR = "_strategy_llm_alias_cache"
 
 
-def _is_client(spec: Any) -> bool:
-    """True if *spec* is an LLM client rather than a resolver callable.
+def is_llm(spec: Any) -> bool:
+    """True if *spec* is an ``LLM`` (or, for now, an old client) rather than a resolver.
 
-    Subclassing :class:`~nooa.unifiedllm.UnifiedLLM` is the normal case, but
-    the framework has never *required* it — ``Agent(llm=...)`` accepts any
-    object with the client interface, and several fakes in the test-suite
-    duck-type it. Narrowing to a strict ``isinstance`` here would break them,
-    so fall back to probing for ``acall`` (one of the two abstract methods on
-    ``UnifiedLLM``; ``call`` is the sync twin, but generation is async).
-
-    The ``isinstance`` check runs first so that a ``UnifiedLLM`` subclass
-    which also defines ``__call__`` is still classified as a client, never as
-    a resolver. Resolvers are plain functions and have no ``acall``, so the
-    two categories don't overlap in practice.
-
-    Classes are excluded before the probe: ``hasattr(MyLLMClass, "acall")`` is
-    True for the *unbound* function on the class, so passing the class itself
-    (a plausible "factory" spelling) would sail through validation and then
-    fail on an unbound-method call deep inside generation — exactly the late
-    failure this module exists to prevent. A class is not a client; if it's
-    meant as a resolver it will be treated as one and called, which is the
-    behaviour a factory spelling implies anyway.
+    Classes are never LLMs: ``hasattr(SomeClientClass, "acall")`` is true
+    for the unbound function, and treating the class as a client would fail
+    deep inside generation.
     """
-    import inspect
+    from nooa.llm import LLM
 
-    from nooa.unifiedllm import UnifiedLLM
-
-    if isinstance(spec, UnifiedLLM):
+    if isinstance(spec, LLM):
         return True
     if inspect.isclass(spec):
         return False
+    # TODO(remove-unifiedllm): old clients, bridged by nooa.runtime._legacy_llm.
     return callable(getattr(spec, "acall", None))
 
 
-def _is_llm_client(spec: Any) -> bool:
-    """Backward-compatible chat-client predicate used by existing tests."""
-    return _is_client(spec)
+def check_llm(
+    llm: Any,
+    require: Requirements | Need | None,
+    *,
+    subject: str,
+) -> None:
+    """Check ``llm`` meets ``require``; raise a ``ConfigError`` naming ``subject``.
+
+    ``nooa.llm.requirements.check_requirements`` on the LLM's capabilities;
+    ``subject`` says who needs the model, for example ``"'analyze'"`` or
+    ``"agent Researcher"``.
+
+    TODO(remove-unifiedllm): old clients are not checked; once they are gone,
+    callers can call ``check_requirements`` directly.
+    """
+    if require is None:
+        return
+    from nooa.llm import LLM
+    from nooa.llm.requirements import check_requirements
+
+    if isinstance(llm, LLM):
+        check_requirements(require, llm.capabilities, alias=llm.model, needed_by=subject)
 
 
-def resolve_alias(
+def merge_requirements(*requires: Requirements | Need | None) -> Requirements | Need | None:
+    """All of ``requires`` together: the union of their flags, the largest ``min_context``.
+
+    ``None`` entries are skipped; all ``None`` gives ``None``.
+    """
+    from nooa.llm.requirements import Need, Requirements
+
+    given = [r for r in requires if r is not None]
+    if not given:
+        return None
+    need = Need(0)
+    min_context: int | None = None
+    for item in given:
+        if isinstance(item, Need):
+            need |= item
+            continue
+        need |= item.need
+        if item.min_context is not None:
+            min_context = max(min_context or 0, item.min_context)
+    if min_context is None:
+        return need
+    return Requirements(need, min_context=min_context)
+
+
+def strategy_requirements(strategy: Any) -> Requirements | Need | None:
+    """What ``strategy`` needs from its model (its ``llm_requirements``), or None."""
+    return getattr(strategy, "llm_requirements", None)
+
+
+def agent_strategy_requirements(agent_cls: type) -> Requirements | Need | None:
+    """What the strategies of ``agent_cls``'s generated methods need from the agent's LLM.
+
+    Only methods that run on the agent's own LLM count: a method with its own
+    ``@strategy(llm=...)`` or one that uses a decision model is skipped. A
+    generated method without a strategy uses the current default strategy.
+    """
+    from nooa.strategies import get_default_strategy
+
+    seen: set[str] = set()
+    found: list[Any] = []
+    for klass in inspect.getmro(agent_cls):
+        for name, member in klass.__dict__.items():
+            if name in seen:
+                continue
+            seen.add(name)
+            if not getattr(member, "_needs_generation", False):
+                continue
+            if getattr(member, "_plan_llm", None) is not None:
+                continue
+            if getattr(member, "_plan_decision_model", None) is not None:
+                continue
+            strat = getattr(member, "_plan_strategy", None) or get_default_strategy()
+            if getattr(strat, "uses_decision_model", False):
+                continue
+            found.append(strategy_requirements(strat))
+    return merge_requirements(*found)
+
+
+def load_alias(
     alias: str,
     cache: dict[str, Any] | None,
-    method_name: str,
+    subject: str,
     *,
+    require: Requirements | Need | None = None,
     origin: str = "@strategy(llm=...)",
-) -> UnifiedLLM:
-    """Resolve a registry alias / litellm model string via ``get_llm_client``.
+) -> LLM:
+    """Load the model ``alias`` with ``nooa.llm.load_llm``, checked against ``require``.
 
-    Shared by every call site that accepts an alias string — the
-    ``@strategy(llm=...)`` decorator (caching on the agent instance, see
-    :func:`_resolve_alias`) and standalone ``@strategy`` functions (caching
-    in the wrapper closure, since a fresh agent stub is built per call).
-    One resolution path means one error message, one cache policy, and one
-    place to change if client construction ever grows validation.
-
-    A resolved alias is cached for the life of the cache owner, so a later
-    ``reload_registry()`` does not invalidate clients already resolved — an
-    alias pins a specific model at first use, like a client passed directly.
+    Shared by every place that accepts an alias: ``@strategy(llm=...)`` and
+    call-site ``llm=`` values (cached on the agent instance), standalone
+    ``@strategy`` functions (cached in the wrapper) and ``Agent(llm=...)``.
+    A cached ``LLM`` is checked again against ``require``, since methods
+    sharing an alias may require different things.
 
     Args:
-        alias: Registry key or litellm-supported model string.
-        cache: Caller-owned ``{alias: client}`` dict, or ``None`` to resolve
-            without caching (for owners that cannot host a dict).
-        method_name: Method (or standalone function) name, for error messages.
-        origin: Human-readable source of the alias, for error messages.
-
-    Returns:
-        The resolved :class:`~nooa.unifiedllm.UnifiedLLM`.
+        alias: A model alias from the model config.
+        cache: Caller-owned ``{alias: LLM}`` dict, or ``None`` to load
+            without caching.
+        subject: Who needs the model, for error messages.
+        require: What the model must support.
+        origin: Where the alias came from, for error messages.
 
     Raises:
-        RuntimeError: If ``get_llm_client`` raises. The original exception
-            is chained, but the message names the method and the alias so a
-            typo'd model name points at the line that named it.
-        TypeError: If resolution returns something that is not a client.
+        ConfigError: The alias is not configured, its entry is invalid,
+            or the model lacks a required capability. The message names
+            ``origin`` and ``subject``.
+        ModelError: Any other failure while loading (for example an
+            ``AuthError`` from the adapter), re-raised as the same class
+            with ``origin`` and ``subject`` in the message, chained.
     """
+    from nooa.llm import ModelError
+
     if cache is not None:
         cached = cache.get(alias)
         if cached is not None:
-            if not _is_client(cached):
-                raise TypeError(
-                    f"The cached {origin} alias {alias!r} for '{method_name}' is "
-                    f"incompatible: {type(cached).__name__} does not implement acall()."
-                )
-            return cast("UnifiedLLM", cached)
+            check_llm(cached, require, subject=subject)
+            return cast("LLM", cached)
 
-    from nooa.unifiedllm import get_llm_client
+    from nooa.llm import loader
 
     try:
-        client = get_llm_client(alias)
-    except Exception as exc:
-        raise RuntimeError(
-            f"The {origin} alias {alias!r} for '{method_name}' could not be "
-            f"resolved by get_llm_client: {type(exc).__name__}: {exc}"
+        llm = loader.load_llm(alias, require=require)
+    except ModelError as exc:
+        # The same failure class (config, auth, ...), naming where the alias came from.
+        raise type(exc)(
+            f"{origin} alias {alias!r} for {subject}: {exc.message}",
+            retry_after=exc.retry_after,
         ) from exc
 
-    if not _is_client(client):
-        raise TypeError(
-            f"The {origin} alias {alias!r} for '{method_name}' resolved to "
-            f"{type(client).__name__}, not a UnifiedLLM instance."
-        )
-
     if cache is not None:
-        cache[alias] = client
-    return client
+        cache[alias] = llm
+    return llm
 
 
-def _resolve_alias(
-    alias: str,
-    agent: Any,
-    method_name: str,
-    *,
-    origin: str,
-) -> UnifiedLLM:
-    """Resolve a registry alias / litellm model string against *agent*.
-
-    The client is constructed once per (agent instance, alias) pair and
-    cached on the instance, so a second call reuses the client (and its
-    token budgeting bookkeeping) rather than rebuilding it.
-
-    Args:
-        alias: Registry key or litellm-supported model string.
-        agent: The agent instance to cache the client on.
-        method_name: Method name, for error messages.
-        origin: Human-readable source of the alias, for error messages.
-
-    Returns:
-        The resolved :class:`~nooa.unifiedllm.UnifiedLLM`.
-    """
+def _alias_cache(agent: Any) -> dict[str, Any] | None:
+    """The agent instance's alias cache, created on first use; ``None`` if it can't hold one."""
     cache = getattr(agent, _INSTANCE_LLM_CACHE_ATTR, None)
-    if not isinstance(cache, dict):
-        # Fresh instance, or a duck-typed stub that refuses new attributes
-        # (e.g. __slots__). Resolve without caching rather than failing the call.
-        try:
-            cache = {}
-            setattr(agent, _INSTANCE_LLM_CACHE_ATTR, cache)
-        except (AttributeError, TypeError):
-            cache = None
-    return resolve_alias(alias, cache, method_name, origin=origin)
+    if isinstance(cache, dict):
+        return cache
+    # Fresh instance, or a duck-typed stub that refuses new attributes
+    # (e.g. __slots__). Load without caching rather than failing the call.
+    try:
+        cache = {}
+        setattr(agent, _INSTANCE_LLM_CACHE_ATTR, cache)
+    except (AttributeError, TypeError):
+        return None
+    return cache
 
 
 def validate_method_llm_spec(
@@ -201,47 +239,39 @@ def validate_method_llm_spec(
     Catches the mistakes that would otherwise surface much later, in the
     middle of a generation call:
 
-    - a value that is not a client, alias string, or callable (e.g. an int
-      or a list — non-strings fall to this generic case)
+    - a value that is not an LLM, alias string, or callable
     - an empty string, which cannot name a model
     - a callable on a standalone function, which has no instance to bind to
-
-    Args:
-        spec: The value passed as ``@strategy(llm=...)``.
-        func_name: Decorated function name, for the error message.
-        standalone: True if the decorated function has no ``self`` parameter.
 
     Raises:
         TypeError: If *spec* is unusable. Raised at decoration time, so the
             failure points at the offending ``@strategy`` line.
     """
-    if _is_client(spec):
+    if is_llm(spec):
         return
 
     if isinstance(spec, str):
         if not spec:
             raise TypeError(
                 f"@strategy(llm=...) on '{func_name}' got an empty string. Pass a "
-                f"registry alias or litellm model string, or a client / callable."
+                f"model alias from the model config, an LLM or a callable."
             )
         return
 
     if callable(spec):
         if standalone:
             raise TypeError(
-                f"@strategy(llm=...) on standalone function '{func_name}' must be a "
-                f"UnifiedLLM client or an alias string, not a callable. Callables "
-                f"resolve against an agent instance, and standalone functions have "
-                f"none. Pass a client or a string alias, or make '{func_name}' a "
-                f"method on an Agent subclass."
+                f"@strategy(llm=...) on standalone function '{func_name}' must be an "
+                f"LLM or a model alias, not a callable. Callables resolve against an "
+                f"agent instance, and standalone functions have none. Pass an LLM or "
+                f"an alias, or make '{func_name}' a method on an Agent subclass."
             )
         return
 
     raise TypeError(
-        f"@strategy(llm=...) on '{func_name}' must be a UnifiedLLM client, "
-        f"a registry alias / model string, or a callable taking the agent and "
-        f"returning one, got {type(spec).__name__}. For a per-instance model, use "
-        f"llm=lambda self: self.my_client."
+        f"@strategy(llm=...) on '{func_name}' must be an LLM, a model alias, or a "
+        f"callable taking the agent and returning an LLM, got {type(spec).__name__}. "
+        f"For a per-instance model, use llm=lambda self: self.my_llm."
     )
 
 
@@ -250,52 +280,49 @@ def resolve_method_llm(
     agent: Any,
     method_name: str,
     *,
+    require: Requirements | Need | None = None,
     origin: str = "@strategy(llm=...)",
-) -> UnifiedLLM:
-    """Resolve an ``llm=`` value against an agent instance.
+) -> LLM:
+    """Resolve an ``llm=`` value for a method against an agent instance.
 
     Args:
-        spec: A ``UnifiedLLM``, a registry alias / litellm model string
-            (resolved lazily and cached per agent instance), or a callable
-            taking the agent instance.
+        spec: An ``LLM``, a model alias (loaded with ``load_llm`` and cached
+            per agent instance), or a callable taking the agent instance.
         agent: The agent the method is executing on.
         method_name: Method name, for error messages.
-        origin: Human-readable source of *spec*, for error messages — the
-            ``@strategy`` decorator or a call-site ``llm=`` kwarg, so a
-            failure points at the line that supplied the value.
-
-    Returns:
-        The client required by the selected strategy.
+        require: What the method's model must support (checked for every
+            spelling).
+        origin: Where *spec* came from (the ``@strategy`` decorator or a
+            call-site ``llm=``), for error messages.
 
     Raises:
-        TypeError: If *spec* is not a client, string, or callable, an empty
-            string, or if a callable returns something that is not a
-            ``UnifiedLLM``.
-        RuntimeError: If a string alias cannot be resolved by
-            ``get_llm_client``, or if the callable itself raises. The original
-            exception is chained, but the message names the method and makes
-            clear the failure came from the ``llm=`` value rather than from
-            generation — a bare AttributeError from a typo'd attribute or a
-            404 from a typo'd model name is otherwise very hard to place.
+        TypeError: *spec* is not an LLM, string, or callable, is an empty
+            string, or a callable returned something that is not an LLM.
+        ConfigError: An alias can't be loaded, or the model lacks a
+            required capability.
+        RuntimeError: The callable itself raised (the original exception is
+            chained), so the failure points at the ``llm=`` value rather
+            than at generation.
     """
-    if _is_client(spec):
-        return cast("UnifiedLLM", spec)
+    subject = f"'{method_name}'"
+    if is_llm(spec):
+        check_llm(spec, require, subject=subject)
+        return cast("LLM", spec)
 
     if isinstance(spec, str):
         # Decoration time rejects empty strings, but call-site values bypass
-        # validation — catch them here too, with the same targeted message.
+        # validation, so catch them here too.
         if not spec:
             raise TypeError(
-                f"{origin} for '{method_name}' got an empty string. Pass a registry "
-                f"alias or litellm model string, or a client / callable."
+                f"{origin} for '{method_name}' got an empty string. Pass a model "
+                f"alias from the model config, an LLM or a callable."
             )
-        return _resolve_alias(spec, agent, method_name, origin=origin)
+        return load_alias(spec, _alias_cache(agent), subject, require=require, origin=origin)
 
     if not callable(spec):
         raise TypeError(
-            f"{origin} for '{method_name}' must be a UnifiedLLM client, a "
-            f"registry alias / model string, or a callable returning one, got "
-            f"{type(spec).__name__}."
+            f"{origin} for '{method_name}' must be an LLM, a model alias, or a "
+            f"callable returning an LLM, got {type(spec).__name__}."
         )
 
     try:
@@ -305,13 +332,22 @@ def resolve_method_llm(
             f"The {origin} callable for '{method_name}' raised {type(exc).__name__}: {exc}"
         ) from exc
 
-    if not _is_client(resolved):
+    if not is_llm(resolved):
         raise TypeError(
-            f"The {origin} callable for '{method_name}' must return a UnifiedLLM instance, "
+            f"The {origin} callable for '{method_name}' must return an LLM, "
             f"got {type(resolved).__name__}."
         )
+    check_llm(resolved, require, subject=subject)
+    return cast("LLM", resolved)
 
-    return cast("UnifiedLLM", resolved)
 
-
-__all__ = ["resolve_alias", "resolve_method_llm", "validate_method_llm_spec"]
+__all__ = [
+    "agent_strategy_requirements",
+    "check_llm",
+    "is_llm",
+    "load_alias",
+    "merge_requirements",
+    "resolve_method_llm",
+    "strategy_requirements",
+    "validate_method_llm_spec",
+]

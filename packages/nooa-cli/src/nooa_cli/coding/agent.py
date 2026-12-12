@@ -36,7 +36,7 @@ from nooa_cli.coding.limits import CodingLimits
 from nooa_cli.tools.repo_tools import RepoTools
 
 if TYPE_CHECKING:
-    from nooa.unifiedllm import UnifiedLLM
+    from nooa.llm import LLM
 
 __all__ = ["CodingAgent"]
 
@@ -85,7 +85,7 @@ class CodingAgent(InteractiveAgent):
 
     def __init__(
         self,
-        llm: UnifiedLLM | None = None,
+        llm: LLM | str | None = None,
         *,
         cwd: str | Path = ".",
         summarization: SummarizationConfig | None = None,
@@ -268,7 +268,22 @@ class CodingAgent(InteractiveAgent):
                 try:
                     await shell.close()
                 finally:
-                    await self.llm.aclose()
+                    await self._close_old_client()
+
+    async def _close_old_client(self) -> None:
+        """Close an old-style client (``aclose``); an ``LLM`` is never closed per agent.
+
+        A ``nooa.llm.LLM`` shares its connections with every other LLM of the
+        process; its host closes them once (``nooa.llm.close_llm_connections``).
+        """
+        # TODO(remove-unifiedllm): only the deprecated nooa-acp host gives it an old client.
+        try:
+            llm = self.llm
+        except RuntimeError:
+            return
+        aclose = getattr(llm, "aclose", None)
+        if callable(aclose):
+            await aclose()
 
 
 # A blocked subprocess/os.system: use the agent's shell.

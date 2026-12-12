@@ -592,7 +592,9 @@ class UsageControl(BehaviorControl):
 def _usage_lines(usage: Any) -> list[str]:
     width = max(len(label) for label, _ in _USAGE_ROWS)
     lines = [f"  {label:<{width}}  {getattr(usage, field):>12,}" for label, field in _USAGE_ROWS]
-    if usage.cost_usd:
+    if usage.cost_usd is None:  # a call's cost was not reported
+        lines.append(f"  {'Cost (USD)':<{width}}  {'unknown':>12}")
+    elif usage.cost_usd:
         lines.append(f"  {'Cost (USD)':<{width}}  {usage.cost_usd:>12.4f}")
     return lines
 

@@ -43,6 +43,7 @@ from nooa.runtime.execution_namespace import (
     write_back_session_locals,
 )
 from nooa.runtime.harness_metrics import get_harness_metrics
+from nooa.strategies._llm_errors import terminal_llm_errors
 from nooa.strategies.base import RuntimeServices
 from nooa.strategies.codeact_errors import format_validation_error
 from nooa.strategies.composite import CompositeStrategy
@@ -51,7 +52,6 @@ from nooa.strategies.generated_code import (
     ReturnValueValidator,
 )
 from nooa.strategies.template import TemplateStrategy
-from nooa.unifiedllm import TERMINAL_LLM_ERRORS
 
 # Import httpx timeout exceptions if available (used by litellm)
 try:
@@ -284,7 +284,7 @@ class PurePythonStrategy(CompositeStrategy):
         if self.prefill:
             try:
                 await self._run_prefill(runtime, call, builtins, session)
-            except TERMINAL_LLM_ERRORS:
+            except terminal_llm_errors():
                 # The call ends here; keep what its cells changed for the caller.
                 write_back_session_locals(call)
                 raise
@@ -325,7 +325,7 @@ class PurePythonStrategy(CompositeStrategy):
                 generate_event_id: str | None = None
                 try:
                     code, generate_event_id = await self._generate_code(runtime, session)
-                except (ContextAssemblyError, *TERMINAL_LLM_ERRORS) as e:
+                except (ContextAssemblyError, *terminal_llm_errors()) as e:
                     turn_final = True
                     turn_exception = type(e).__name__
                     # The call ends here, so keep what its cells changed.
@@ -582,7 +582,7 @@ class PurePythonStrategy(CompositeStrategy):
                 line_offset=getattr(result, "wrapper_line_offset", 0),
                 metadata={"prefill": True, "prefill_type": "inspect_inputs"},
             )
-            if isinstance(result.error, TERMINAL_LLM_ERRORS):
+            if isinstance(result.error, terminal_llm_errors()):
                 raise result.error
             # Prefill errors are visible to the LLM but remain non-fatal.
             logger.warning(f"[PURE_PYTHON] Prefill execution error: {result.error}")

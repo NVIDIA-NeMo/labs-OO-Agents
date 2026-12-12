@@ -192,32 +192,6 @@ async def test_preparation_steer_is_queued_not_stranded(make_session):
     assert session._pending_steers == []
 
 
-async def test_model_swap_attempt_once_retains_old_cleanup_on_cancel(make_session):
-    session, _ = make_session(done("unused"), start=False)
-    entered = asyncio.Event()
-
-    class Old:
-        async def aclose(self):
-            entered.set()
-            await asyncio.Event().wait()
-
-    old = Old()
-    session._owned_llm = old
-    new = session._agent.llm
-    session._pending_model = ("new", new)
-    session.start()
-    pending = asyncio.ensure_future(session.prompt("queued"))
-    await asyncio.wait_for(entered.wait(), TIMEOUT)
-    assert session._agent.llm is new and session.info.model == "new"
-    assert session._pending_model is None and old in session._retired_llms
-    assert await asyncio.wait_for(session.cancel(), TIMEOUT)
-    assert isinstance(await asyncio.wait_for(pending, TIMEOUT), TurnCancelledOutcome)
-    assert session._agent.queue_manager.get_channel("user_messages").snapshot() == ["queued"]
-    assert old in session._retired_llms
-    # Release the test double for final cleanup (production ownership remains retained).
-    session._retired_llms.remove(old)
-
-
 async def test_model_activation_failure_is_not_retried_implicitly(make_session, monkeypatch):
     session, _ = make_session(done("after failure"), start=False)
     old = session._agent.llm
@@ -226,7 +200,7 @@ async def test_model_activation_failure_is_not_retried_implicitly(make_session, 
     from nooa.unifiedllm import FakeLLMClient
 
     new = FakeLLMClient([])
-    session._pending_model = ("bad", new)
+    session._pending_model = ("bad", None, new)
     attempts = []
 
     def failing(agent):
@@ -238,7 +212,7 @@ async def test_model_activation_failure_is_not_retried_implicitly(make_session, 
     with pytest.raises(TurnFailedError, match="bad swap"):
         await asyncio.wait_for(session.prompt("first"), TIMEOUT)
     assert session._agent.llm is old and session._pending_model is None
-    assert new in session._retired_llms and attempts == [new]
+    assert attempts == [new]
     session.resume_dispatch()
     assert await asyncio.wait_for(session.prompt("second"), TIMEOUT) == Done(
         explanation="after failure"
@@ -246,19 +220,11 @@ async def test_model_activation_failure_is_not_retried_implicitly(make_session, 
     assert attempts == [new]
 
 
-async def test_model_metadata_failure_retains_client_and_prior_pending(make_session, monkeypatch):
+async def test_model_metadata_failure_keeps_the_prior_pending_model(make_session, monkeypatch):
     session, _ = make_session(start=False)
-
-    class Client:
-        def __init__(self):
-            self.closed = False
-
-        async def aclose(self):
-            self.closed = True
-
-    client, prior = Client(), Client()
-    session._pending_model = ("prior", prior)
-    session._llm_factory = lambda _alias, _workspace: client
+    client, prior = object(), object()
+    session._pending_model = ("prior", None, prior)
+    session._llm_factory = lambda _alias, _workspace, **_settings: client
 
     def fail(_alias):
         raise OSError("metadata failed")
@@ -266,10 +232,7 @@ async def test_model_metadata_failure_retains_client_and_prior_pending(make_sess
     monkeypatch.setattr(session.handle, "set_model", fail)
     with pytest.raises(OSError, match="metadata failed"):
         await session.set_model("new")
-    assert session._pending_model == ("prior", prior)
-    assert client in session._retired_llms
-    await session.close()
-    assert client.closed and prior.closed
+    assert session._pending_model == ("prior", None, prior)
 
 
 @pytest.mark.parametrize("failure", ["consumed", "leftover"])

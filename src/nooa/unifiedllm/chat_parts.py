@@ -10,7 +10,14 @@ adapter knows the names of LiteLLM's native extension fields.
 from typing import Any
 
 from nooa._immutable_json import json_containers
-from nooa.llm_types import AssistantPart, AssistantReasoning, AssistantText, LLMResponse, ToolCall
+from nooa.llm_types import (
+    AssistantPart,
+    AssistantReasoning,
+    AssistantText,
+    LLMResponse,
+    ToolCall,
+    lenient_tool_call,
+)
 from nooa.request_interface import interface_for_provider
 from nooa.unifiedllm.cache_policy import wrap_anthropic_text
 
@@ -182,11 +189,13 @@ def capture_chat_parts(message: Any, scope: str | None) -> tuple[AssistantPart, 
         ids.add(call_id)
         function = _field(call, "function")
         parts.append(
-            ToolCall(
-                id=call_id,
-                name=_field(function, "name") or "",
-                arguments=_field(function, "arguments") or "",
-                native=native,
+            lenient_tool_call(
+                {
+                    "id": call_id,
+                    "name": _field(function, "name") or "",
+                    "arguments": _field(function, "arguments") or "",
+                    "native": native,
+                }
             )
         )
     if portable_only:

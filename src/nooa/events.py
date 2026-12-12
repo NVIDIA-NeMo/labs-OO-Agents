@@ -664,8 +664,8 @@ class Summary(EventBase):  # type: ignore[misc]
 class SystemPrompt(EventBase):  # type: ignore[misc]
     """Snapshot of the static SYSTEM-role content for an LLM call.
 
-    Fired by ``runtime.generate()`` right after the messages list is
-    built. Carries the rendered ``messages[0].content`` (the static
+    Fired by ``runtime.generate()`` as the request is sent, after the
+    ``llm_call`` middleware. Carries the request's leading instructions (the static
     system prompt: strategy prompt + ``doc(self)`` + static context
     blocks). The rendered trailing dynamic-context blocks are captured
     separately on :class:`LLMResponse.dynamic_context`.

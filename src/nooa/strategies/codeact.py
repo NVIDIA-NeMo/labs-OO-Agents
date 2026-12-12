@@ -65,6 +65,9 @@ from nooa.events import (
     Task,
     TextOnlyReply,
 )
+from nooa.llm import OutputLimit, Tool, ToolCall
+from nooa.llm_types import LLMResponse
+from nooa.runtime._legacy_llm import is_admission_queue_full  # TODO(remove-unifiedllm)
 from nooa.runtime.execution_namespace import (
     ExecutionNamespace,
     enter_call_namespace,
@@ -73,7 +76,8 @@ from nooa.runtime.execution_namespace import (
 from nooa.runtime.harness_metrics import get_harness_metrics
 from nooa.runtime.hooks import call_after_hook, call_before_hook
 from nooa.strategies._completion_guard import completion_binding_errors
-from nooa.strategies.base import RuntimeServices, build_sampling_kwargs
+from nooa.strategies._llm_errors import terminal_llm_errors
+from nooa.strategies.base import RuntimeServices
 from nooa.strategies.codeact_errors import (
     ReturnForm,
     format_validation_error,
@@ -92,13 +96,6 @@ from nooa.strategy_validation import (
     InvariantError,
     run_postconditions,
     run_preconditions,
-)
-from nooa.unifiedllm import (
-    TERMINAL_LLM_ERRORS,
-    AdmissionQueueFullError,
-    LLMResponse,
-    Tool,
-    ToolCall,
 )
 
 if TYPE_CHECKING:
@@ -154,7 +151,7 @@ OUTPUT_LIMIT_NUDGE = (
     "return it)."
 )
 """Feedback after a tool call (code cell or ``return_result``) was cut off at its
-output-token limit (finish_reason=length). The half-written call never runs."""
+output-token limit (``OutputLimit``). The half-written call never runs."""
 
 LENGTH_CONTINUATION_NUDGE = (
     "Your last reply was cut off at the output-token limit. Continue exactly "
@@ -176,7 +173,7 @@ than repeated as literals.
 
 def _raise_if_admission_queue_full(error: Exception | None) -> None:
     """Propagate policy rejections without strategy retries."""
-    if isinstance(error, AdmissionQueueFullError):
+    if is_admission_queue_full(error):
         raise error
 
 
@@ -441,6 +438,15 @@ def _handler_name(handler: TextOnlyResponseHandler) -> str:
     return getattr(handler, "__qualname__", type(handler).__qualname__)
 
 
+def _cut_off_reply(error: OutputLimit) -> LLMResponse:
+    """The cut-off reply of ``error`` as an (unrecorded) incomplete turn."""
+    if error.partial is None:
+        return LLMResponse(finish_reason="length")
+    response = LLMResponse.from_response(error.partial)
+    response.finish_reason = "length"
+    return response
+
+
 def _response_debug_details(response: LLMResponse) -> str:
     """Summarize an incomplete provider response for internal diagnostics."""
     parts = [
@@ -448,17 +454,8 @@ def _response_debug_details(response: LLMResponse) -> str:
         f"provider_finish_reason={response.provider_finish_reason!r}",
         f"content={response.content!r}",
         f"tool_calls={response.tool_calls!r}",
+        f"output_parts={[type(part).__name__ for part in response.parts]!r}",
     ]
-    raw = getattr(response, "raw_response", None)
-    if raw is not None and (output := getattr(raw, "output", None)) is not None:
-        if isinstance(output, (list, tuple)):
-            item_types = [
-                item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
-                for item in output
-            ]
-            parts.append(f"raw_response.output_count={len(output)}; output_types={item_types!r}")
-        else:
-            parts.append(f"raw_response.output_type={type(output).__name__!r}")
     return "; ".join(parts)
 
 
@@ -527,7 +524,7 @@ class CodeActSession:
     result_error_count: int = 0  # invalid return_result values (max_result_retries or max_retries)
     consecutive_api_errors: int = 0
     consecutive_text_only: int = 0
-    length_recoveries: int = 0  # Cut-off (finish_reason=length) replies nudged so far
+    length_recoveries: int = 0  # Cut-off (OutputLimit) replies nudged so far
     # A cut-off text-only reply is being continued; the reply that finishes it is
     # marked output_continued for the text-only handler (all parts stay in history).
     length_text_continued: bool = False
@@ -630,7 +627,7 @@ class CodeActSession:
         except Exception as exc:
             if state.exception is None:  # Don't overwrite caller-set value
                 state.exception = type(exc).__name__
-            if isinstance(exc, AdmissionQueueFullError):
+            if is_admission_queue_full(exc):
                 state.is_final = True
             raise
         finally:
@@ -741,14 +738,17 @@ class CodeActStrategy(CompositeStrategy):
         self.error_formatter = error_formatter
         self.on_text_only = on_text_only
 
-    def _build_sampling_kwargs(self) -> dict[str, Any]:
-        """Build sampling kwargs for llm calls, excluding None values."""
-        return build_sampling_kwargs(self.config)
-
     @property
     def name(self) -> str:
         """Strategy name."""
         return "CODEACT"
+
+    @property
+    def llm_requirements(self) -> Any:
+        """CodeAct passes its tools on every call, so the model must support tools."""
+        from nooa.llm.requirements import Need
+
+        return Need.TOOLS
 
     def _get_truncation_config(self, runtime: RuntimeServices) -> Any:
         """Get the active runtime config, including method-level overrides."""
@@ -1178,7 +1178,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         try:
             with _init_hm.timer("time_prefill"):
                 await self._run_prefill(runtime, call, builtins, session)
-        except TERMINAL_LLM_ERRORS:
+        except terminal_llm_errors():
             # The call ends here; keep what its cells changed for the caller.
             write_back_session_locals(call)
             raise
@@ -1208,15 +1208,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                 parent_generation_id,
                 turn_number,
             ) as turn_state:
-                # Use "auto" for tool_choice - "required" can cause 500 errors
-                # on some models (e.g., Nemotron) when there's conversation events
-                tool_choice = "auto"
-
                 logger.debug(
                     f"[CODEACT] Loop iteration: iter={session.iteration}/{session.max_iterations}, "
                     f"err={session.error_count}/{session.max_retries}, "
-                    f"api_err={session.consecutive_api_errors}/{session.max_retries}, "
-                    f"tool_choice={tool_choice}"
+                    f"api_err={session.consecutive_api_errors}/{session.max_retries}"
                 )
 
                 response = None
@@ -1226,10 +1221,12 @@ Standard Python builtins and agent instance (`self`) are available."""
                     # so events added in prior iterations change what the LLM sees.
                     response, event_id = await runtime.generate(
                         tools=tools,
-                        tool_choice=tool_choice,
-                        **self._build_sampling_kwargs(),
                     )
-                except TERMINAL_LLM_ERRORS:
+                except OutputLimit as e:
+                    # The reply was cut off; the runtime keeps its partial text
+                    # in history. Handled with the cut-off replies below.
+                    response = _cut_off_reply(e)
+                except terminal_llm_errors():
                     # Admission rejections (including queue overflow) are
                     # application policy decisions, not provider faults that
                     # another strategy retry can repair.
@@ -1243,10 +1240,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                     raise
 
                 except Exception as e:
-                    # LLM API errors (rate limits, connection errors, timeouts, etc.)
-                    # Note: unifiedllm already has retry logic with exponential backoff
-                    # for 429, 500, 502, 503, 504 errors. This handles cases where
-                    # all retries are exhausted or the error is not retryable.
+                    # Not a model failure (those are terminal above: the LLM
+                    # class already retried them), e.g. an old client's error.
                     # Only consecutive failures count: a transient endpoint error
                     # followed by a successful call must not eat into the budget
                     # for the rest of a long turn.
@@ -1278,8 +1273,9 @@ Standard Python builtins and agent instance (`self`) are available."""
                     continue
                 session.reset_api_errors()
 
-                # Output-limit responses are incomplete even when they carry
-                # partial text. Preserve the exact LLMResponse in history, but
+                # Cut-off replies (``OutputLimit``, or an old client's
+                # finish_reason "length") are incomplete even when they carry
+                # partial text. The partial turn stays in history, but
                 # never run a cut-off tool call or let a text-only handler
                 # accept cut-off text as a result. Empty turns are filtered
                 # from provider projection.
@@ -1313,6 +1309,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                     turn_state.is_final = True
                     raise GenerationError(OUTPUT_TOKENS_EXHAUSTED_MESSAGE)
 
+                # TODO(remove-unifiedllm): only an old client returns this; a
+                # ``nooa.llm`` refusal is ``Refused``, terminal above.
                 # A provider-declared error is incomplete even if it includes
                 # partial text. Preserve that output for diagnostics, but do
                 # not let a text-only handler turn it into a successful result.
@@ -1696,7 +1694,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 result = await self._process_guarded_tool_call(
                     tool_call, runtime, builtins, session, call, return_type, llm_response_id
                 )
-            except TERMINAL_LLM_ERRORS:
+            except terminal_llm_errors():
                 raise
             except GenerationError:
                 # An exhausted return_result ends the generation from inside
@@ -2034,7 +2032,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             return await self._execute_recorded_tool_call(
                 tool_call, args, runtime, builtins, session, call, return_type, tool_call_event_id
             )
-        except TERMINAL_LLM_ERRORS:
+        except terminal_llm_errors():
             raise
         except GenerationError:
             raise  # The exhausted call already recorded its result.
@@ -3143,7 +3141,8 @@ Standard Python builtins and agent instance (`self`) are available."""
             """
             return ""
 
-        return Tool(
+        return Tool.from_callable(
+            execute_python,
             name=self._python_tool_name(),
             description=(
                 "Execute Python code in the agent's environment. "
@@ -3152,8 +3151,6 @@ Standard Python builtins and agent instance (`self`) are available."""
                 "(see Execution Context). "
                 "Use `return <value>` to capture results."
             ),
-            callable=execute_python,
-            parameters_model=None,  # Auto-generate from callable signature
         )
 
     def _is_pydantic_compatible(self, return_type: Any) -> bool:
@@ -3350,10 +3347,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                     f"to pass computed results directly."
                 )
 
-        return Tool(
+        return Tool.from_callable(
+            return_result,
             name="return_result",
             description=description,
-            callable=return_result,
             parameters_model=ReturnResultModel,
         )
 
@@ -3503,7 +3500,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             )
         )
 
-        if isinstance(result.error, TERMINAL_LLM_ERRORS):
+        if isinstance(result.error, terminal_llm_errors()):
             raise result.error
         if result.error:
             logger.warning(f"[CODEACT] Prefill ({prefill_type}) execution error: {result.error}")

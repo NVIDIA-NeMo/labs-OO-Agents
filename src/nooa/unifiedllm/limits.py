@@ -2,42 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Resolved request limits, shared by display and context management."""
 
-from dataclasses import dataclass
 from typing import Any
 
+from nooa.runtime.context_limits import ContextLimits
+
+__all__ = ["REPLY_CAP_KEYS", "ContextLimits", "context_limits_for", "reduced_reply_params"]
+
 REPLY_CAP_KEYS = frozenset({"max_tokens", "max_completion_tokens", "max_output_tokens"})
-
-
-@dataclass(frozen=True)
-class ContextLimits:
-    """The selected model window minus the effective request's reply allowance.
-
-    A fallback is a planning reserve, not a claim about the server's default.
-    Unknown windows stay unknown; a reply ceiling is not a requested reply cap.
-    """
-
-    context_window: int | None
-    reserved_output_tokens: int
-    reserve_is_fallback: bool = False
-
-    def __post_init__(self) -> None:
-        if (
-            not self.reserve_is_fallback
-            and self.context_window is not None
-            and self.reserved_output_tokens >= self.context_window
-        ):
-            raise ValueError(
-                f"Configured reply cap ({self.reserved_output_tokens:,}) leaves no room for input "
-                f"in the context window ({self.context_window:,}). Reduce the reply cap or "
-                "correct the model's context_window before using context management."
-            )
-
-    @property
-    def usable_input_tokens(self) -> int | None:
-        """Remaining input capacity, or None when the window is unknown."""
-        if self.context_window is None:
-            return None
-        return max(1, self.context_window - self.reserved_output_tokens)
 
 
 def context_limits_for(

@@ -123,13 +123,37 @@ async def test_usage_reports_this_session_then_with_its_subagents(registry, root
 
 
 async def test_usage_without_subagents_has_one_block(registry, root_options, models):
-    models.scripts[None] = [done("one", usage=LLMUsage(input_tokens=3, output_tokens=1))]
+    models.scripts[None] = [
+        done("one", usage=LLMUsage(input_tokens=3, output_tokens=1, cost_usd=0.0))
+    ]
     root = await registry.create(root_options)
     await asyncio.wait_for(root.prompt("one"), TIMEOUT)
     text = str(await UsageControl(root._agent, None).invoke(""))
     assert "Including subagents" not in text
     assert "Cost (USD)" not in text  # nothing was spent
     assert _row(text, "Output tokens") == "1"
+
+
+async def test_one_call_of_unknown_cost_makes_the_total_unknown(
+    registry, root_options, models, sessions_dir
+):
+    unknown = LLMUsage(input_tokens=3, output_tokens=1)  # the provider reported no cost
+    models.scripts[None] = [done("one", usage=CALL), done("two", usage=unknown)]
+    root = await registry.create(root_options)
+    await asyncio.wait_for(root.prompt("one"), TIMEOUT)
+    await asyncio.wait_for(root.prompt("two"), TIMEOUT)
+    assert root.info.usage.cost_usd is None
+    assert root.info.usage.input_tokens == 103
+    text = str(await UsageControl(root._agent, None).invoke(""))
+    assert _row(text, "Cost (USD)") == "unknown"  # never a smaller sum or $0
+    await registry.close_all()
+
+    assert SessionStore(sessions_dir).get(root.id).usage.cost_usd is None
+    fresh, loaded = await _reloaded(sessions_dir, root.id)
+    try:
+        assert loaded.info.usage.cost_usd is None
+    finally:
+        await fresh.close_all()
 
 
 @pytest.mark.parametrize("agent", [object(), None])

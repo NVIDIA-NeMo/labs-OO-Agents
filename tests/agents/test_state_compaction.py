@@ -7,6 +7,7 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import BaseModel
 
 from nooa import Agent, Block, strategy
 from nooa.agents import TokenBudgetSummarizer
@@ -16,9 +17,23 @@ from nooa.context_blocks import ScopedContext
 from nooa.context_blocks.events import ToolCallEvent, ToolResult
 from nooa.default_context_view import PredictView
 from nooa.events import Message
+from nooa.llm import Input, LLMRequest, Output, Text, Tool
+from nooa.llm import LLMResponse as CallResponse
+from nooa.llm import LLMUsage as CallUsage
+from nooa.runtime._legacy_llm import legacy_llm
 from nooa.runtime.middleware import LLMCallContext
 from nooa.strategies import PredictStrategy
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage, ToolCall
+
+
+class _NoArgs(BaseModel):
+    pass
+
+
+def bare_ctx(agent):
+    return LLMCallContext(
+        client=legacy_llm(agent.llm), runtime=agent.runtime, request=LLMRequest(turns=())
+    )
 
 
 def setup(preserve=1):
@@ -31,9 +46,11 @@ def setup(preserve=1):
     ctx = LLMCallContext(
         agent=agent,
         runtime=agent.runtime,
-        client=agent.llm,
-        messages=[{"role": "user", "content": "PARENT PROJECTION ONLY"}],
-        params={"tools": [object()], "prompt_cache_key": "parent-shard"},
+        client=legacy_llm(agent.llm),
+        request=LLMRequest(
+            turns=(Input(parts=("PARENT PROJECTION ONLY",)),),
+            tools=(Tool(name="parent_tool", description="Parent only.", parameters_model=_NoArgs),),
+        ),
     )
     return agent, summarizer, ctx
 
@@ -43,14 +60,18 @@ def carrying_source(agent, ctx, reply="summary"):
     return ctx.model_copy(
         update={
             "event_ids": frozenset(event.id for event in agent.event_manager.values()),
-            "params": {},
-            "client": FakeLLMClient([LLMResponse(content=reply)]),
+            "request": LLMRequest(turns=ctx.request.turns),
+            "client": legacy_llm(FakeLLMClient([LLMResponse(content=reply)])),
         }
     )
 
 
 async def dispatch(ctx, tokens=1000):
-    ctx.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=tokens))
+    ctx.response = CallResponse(
+        output=Output(parts=(Text(text="parent"),)),
+        usage=CallUsage(input_tokens=tokens),
+        model_name="fake",
+    )
     return ctx
 
 
@@ -67,11 +88,10 @@ async def test_under_budget_does_not_prepare_summary_source(monkeypatch):
     monkeypatch.setattr(summarizer, "_select_source", unexpected)
     monkeypatch.setattr(summarizer, "_render_range_to_markdown", unexpected)
     monkeypatch.setattr(Message, "model_dump_json", unexpected)
-    monkeypatch.setattr(ctx.client, "count_tokens", unexpected)
     result = await agent.event_manager.run_middleware(
         "llm_call", ctx, lambda request: dispatch(request, tokens=1)
     )
-    assert result.response.content == "parent"
+    assert result.response.output.parts[0].text == "parent"
     assert summarizer._pending_task is None
     await agent.aclose()
 
@@ -84,7 +104,6 @@ async def test_cached_summary_does_not_prepare_standalone_prompt(monkeypatch):
         pytest.fail("Standalone prompt preparation ran for a cached summary")
 
     monkeypatch.setattr(summarizer, "_render_range_to_markdown", unexpected)
-    monkeypatch.setattr(ctx.client, "count_tokens", unexpected)
     await trigger(agent, ctx)
     assert summarizer._pending_summary == "summary"
     await agent.aclose()
@@ -125,7 +144,9 @@ async def test_real_parent_reuses_request_only_when_it_carries_the_source(view, 
             self.requests = []
 
         async def acall(self, messages, **kwargs):
-            self.requests.append(json.dumps(messages, default=lambda value: value.model_dump()))
+            self.requests.append(
+                json.dumps(messages, default=lambda value: value.model_dump(mode="json"))
+            )
             return await super().acall(messages, **kwargs)
 
     class Parent(Agent):
@@ -288,9 +309,10 @@ async def test_close_during_parent_dispatch_cannot_schedule_background_work():
     summarizer.summarize.assert_not_awaited()
 
 
-async def test_summary_overflow_cannot_retry_without_its_source_task(caplog):
+async def test_summary_overflow_is_not_retried_without_a_summarizer():
+    """The summary request has no summarizer of its own: an overflow fails the summary."""
     agent, summarizer, ctx = setup()
-    ctx.client.acall = AsyncMock(
+    agent.llm.acall = AsyncMock(
         side_effect=[
             RuntimeError(
                 "This model's maximum context length is 10000 tokens. "
@@ -299,17 +321,12 @@ async def test_summary_overflow_cannot_retry_without_its_source_task(caplog):
             LLMResponse(content='{"value":"ungrounded summary"}'),
         ]
     )
-    # Force the runtime's generic recovery to archive the summary's Task.
-    summarizer.runtime._archive_on_context_error = lambda *args, **kwargs: (
-        summarizer.event_manager.clear()
-    )
     await trigger(agent, ctx)
     await summarizer._pending_task
     summarizer._apply_pending_summary()
-    assert ctx.client.acall.await_count == 1
+    assert agent.llm.acall.await_count == 1
     assert agent.event_manager.keys() == ["1", "2", "3", "4"]
     assert summarizer._pending_summary is None
-    assert "Summary source task is no longer active" in caplog.text
     await agent.aclose()
 
 
@@ -368,7 +385,7 @@ async def test_interleaved_hidden_records_collapse_into_one_summary():
         agent, config=TokenBudgetConfig(max_tokens=1, preserve_recent=1)
     )
     summarizer.summarize = AsyncMock(return_value="summary")
-    await trigger(agent, LLMCallContext(client=agent.llm, runtime=agent.runtime, messages=[]))
+    await trigger(agent, bare_ctx(agent))
     await summarizer._pending_task
     summarizer._apply_pending_summary()
     assert agent.event_manager.keys() == ["1..7", "8"]
@@ -406,7 +423,7 @@ async def test_hidden_records_are_archived_with_their_range_but_not_summarized()
         ),
     )
     summarizer.summarize = AsyncMock(return_value="summary")
-    ctx = LLMCallContext(client=agent.llm, runtime=agent.runtime, messages=[])
+    ctx = bare_ctx(agent)
     await trigger(agent, ctx)
     await summarizer._pending_task
     text = summarizer.summarize.call_args.args[0]
@@ -438,7 +455,7 @@ async def test_truncated_valid_json_summary_preserves_history(finish):
 async def test_dedicated_request_uses_effective_client_and_not_parent_tools():
     agent, summarizer, ctx = setup()
     effective = FakeLLMClient(scripted_responses=[LLMResponse(content='{"value":"summary"}')])
-    ctx = ctx.model_copy(update={"client": effective})
+    ctx = ctx.model_copy(update={"client": legacy_llm(effective)})
     await trigger(agent, ctx)
     await summarizer._pending_task
     assert summarizer._pending_summary == "summary"
@@ -449,7 +466,6 @@ async def test_dedicated_request_uses_effective_client_and_not_parent_tools():
     assert "PARENT PROJECTION ONLY" not in text and "STORED FACT 3" not in text
     assert not call.tools
     assert call.output_model is not None
-    assert call.kwargs.get("prompt_cache_key") != "parent-shard"
     await agent.aclose()
 
 
@@ -622,7 +638,7 @@ async def test_snapshot_failure_leaves_parent_and_history_intact():
         ValueError("bad source")
     )
     result = await trigger(agent, ctx)
-    assert result.response.content == "parent"
+    assert result.response.output.parts[0].text == "parent"
     assert summarizer._pending_task is None
     assert agent.event_manager.keys() == ["1", "2", "3", "4"]
     await agent.aclose()

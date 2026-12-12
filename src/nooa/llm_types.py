@@ -1,21 +1,39 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Provider-independent values returned by :mod:`nooa.unifiedllm`."""
+"""Provider-independent values returned by :mod:`nooa.unifiedllm` and the stored assistant turn.
+
+The stored assistant turn (``LLMResponse``, an event) holds the parts of
+``nooa.llm``: ``Text``, ``ToolCall`` and ``Reasoning``. ``AssistantText`` and
+``AssistantReasoning`` are their older names.
+"""
 
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterable, Mapping
 from functools import cached_property
 from typing import Annotated, Any, ClassVar, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
-from nooa._immutable_json import NativeJSON, freeze, json_containers
+from nooa._immutable_json import freeze, json_containers
 from nooa.agentdoc import spec
 from nooa.context_blocks.events import EventBase
 from nooa.context_blocks.roles import Role
+from nooa.llm import types as llm
+from nooa.llm.types import Output, Reasoning, Text, ToolCall
 from nooa.snapshot import capture, object_like
+
+_logger = logging.getLogger(__name__)
 
 # Provider stop reasons meaning the provider refused or filtered the request.
 # LiteLLM reports Anthropic's ``refusal`` stop reason as ``content_filter``.
@@ -103,41 +121,62 @@ def assistant_message(
     return message
 
 
-class ToolCall(BaseModel):
-    """Provider-independent tool call exactly as emitted by the model."""
+# TODO(remove-unifiedllm): only the old stack and its tests use these two names.
+AssistantText = Text
+"""The stored name of ``nooa.llm.Text`` (kept until the old client is removed)."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+AssistantReasoning = Reasoning
+"""The stored name of ``nooa.llm.Reasoning`` (kept until the old client is removed)."""
 
-    kind: Literal["tool_call"] = "tool_call"
-    native: NativeJSON | None = Field(default=None, repr=False)
-    id: str = Field(description="Provider-assigned identifier used to match the tool result")
-    name: str = Field(description="Name of the tool requested by the model")
-    arguments: str = Field(description="Exact JSON argument string emitted by the model")
+AssistantPart = Annotated[Text | ToolCall | Reasoning, Field(discriminator="kind")]
+"""One part of a stored assistant turn: ``Text``, ``ToolCall`` or ``Reasoning`` of ``nooa.llm``.
 
-
-class AssistantText(BaseModel):
-    """One assistant message, with immutable adapter-only JSON extensions."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    kind: Literal["text"] = "text"
-    text: str
-    native: NativeJSON | None = Field(default=None, repr=False)
+Media the model produced (``Image``, ``Audio``, ``Video`` output parts) is not
+stored in the turn; see ``LLMResponse.from_response``."""
 
 
-class AssistantReasoning(BaseModel):
-    """Readable reasoning and optional immutable adapter-only JSON extensions."""
+def lenient_tool_call(value: Any) -> ToolCall:
+    """A ``ToolCall`` from ``value`` (a mapping or a ``ToolCall``), also with an empty id or name.
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    ``nooa.llm.ToolCall`` needs a non-empty id and name, but some providers
+    reply with calls without an id, and stored sessions may hold such calls.
+    They are kept as they are (built without validation, so the event still
+    loads); ``LLMResponse.output`` gives them an id and a name before they go
+    back to a model.
+    """
+    if isinstance(value, ToolCall):
+        return value
+    if isinstance(value, BaseModel):
+        value = value.model_dump()
+    try:
+        return ToolCall.model_validate(value)
+    except ValidationError:
+        if not isinstance(value, Mapping):
+            raise
+        fields = {key: value.get(key) for key in ("id", "name", "arguments")}
+        extra = set(value) - {"kind", "id", "name", "arguments", "native"}
+        if extra or not all(isinstance(field, str) for field in fields.values()):
+            raise
+        if value.get("kind", "tool_call") != "tool_call":
+            raise
+        if fields["id"] and fields["name"]:
+            raise  # the id and name are fine, so something else is wrong
+        # Validate the rest with placeholders, then keep the stored id and name.
+        checked = ToolCall.model_validate({**value, "id": "x", "name": "x"})
+        return ToolCall.model_construct(
+            kind="tool_call",
+            id=fields["id"],
+            name=fields["name"],
+            arguments=checked.arguments,
+            native=checked.native,
+        )
 
-    kind: Literal["reasoning"] = "reasoning"
-    text: str = ""
-    native: NativeJSON | None = Field(default=None, repr=False)
 
-
-AssistantPart = Annotated[
-    AssistantText | ToolCall | AssistantReasoning, Field(discriminator="kind")
-]
+def _stored_part(part: Any) -> Any:
+    """A stored part as a ``nooa.llm`` part; tool calls may have an empty id or name."""
+    if isinstance(part, Mapping) and part.get("kind") == "tool_call":
+        return lenient_tool_call(part)
+    return part
 
 
 class LLMUsage(BaseModel):
@@ -159,8 +198,11 @@ class LLMUsage(BaseModel):
     total_tokens: int = Field(
         default=0, description="Total input and output tokens reported by the provider"
     )
-    cost_usd: float = Field(
-        default=0.0, description="Estimated call cost in US dollars, when available"
+    cost_usd: float | None = Field(
+        default=None,
+        description=(
+            "Call cost in US dollars as reported; None when unknown (0.0 means it cost nothing)"
+        ),
     )
 
     @classmethod
@@ -215,12 +257,17 @@ class LLMUsage(BaseModel):
                 or 0
             ),
             total_tokens=int(first(value, "total_tokens") or input_tokens + output_tokens),
-            cost_usd=float(first(value, "cost_usd", "cost") or 0.0),
+            cost_usd=None if (cost := first(value, "cost_usd", "cost")) is None else float(cost),
         )
 
 
 class LLMResponse(EventBase):
-    """Response produced by UnifiedLLM and stored by NOOA.
+    """Response produced by UnifiedLLM and stored by NOOA: the stored assistant turn.
+
+    ``parts`` are the ``nooa.llm`` output parts (``Text``, ``ToolCall``,
+    ``Reasoning``); ``output`` gives the turn as a ``nooa.llm.Output`` and
+    ``from_response`` builds the turn from a ``nooa.llm.LLMResponse``. Stored
+    tool calls without an id or a name still load (see ``lenient_tool_call``).
 
     UnifiedLLM creates a fresh object for every call. The runtime records that
     same object; renderers project its conversational fields while telemetry
@@ -342,14 +389,82 @@ class LLMResponse(EventBase):
                 parts.append(AssistantReasoning(text=value["reasoning"]))
             parts.append(AssistantText(text=value.get("content", "")))
             parts.extend(
-                ToolCall.model_validate(call).model_copy(update={"native": None})
+                lenient_tool_call(call).model_copy(update={"native": None})
                 for call in value.get("tool_calls", [])
             )
             value["parts"] = tuple(parts)
             value["replay_scope"] = None
+        elif isinstance(value["parts"], (list, tuple)):
+            value["parts"] = tuple(_stored_part(part) for part in value["parts"])
         for field in ("content", "tool_calls", "reasoning", "llm_state"):
             value.pop(field, None)
         return value
+
+    @classmethod
+    def from_response(cls, response: llm.LLMResponse, **fields: Any) -> LLMResponse:
+        """The stored turn for a ``nooa.llm.LLMResponse``; ``fields`` sets event fields.
+
+        Keeps the output's parts and ``replay_scope``, the parsed answer, the
+        usage (``total_tokens`` is input plus output; an unknown cost stays
+        ``None``) and the model name; ``fields`` adds others such as
+        ``generation_id`` or ``dynamic_context``. A ``nooa.llm`` response is
+        always a complete reply, so ``finish_reason`` is ``tool_calls`` when
+        the output calls a tool and ``stop`` otherwise. Media output parts are
+        left out of the stored turn (it holds text, tool calls and reasoning
+        only) and logged; the live response still has them.
+        """
+        usage = None
+        if response.usage is not None:
+            counts = response.usage.model_dump()
+            usage = LLMUsage(
+                **counts, total_tokens=counts["input_tokens"] + counts["output_tokens"]
+            )
+        parts = tuple(
+            part for part in response.output.parts if isinstance(part, Text | ToolCall | Reasoning)
+        )
+        if len(parts) != len(response.output.parts):
+            _logger.warning(
+                "the stored turn leaves out %d media part(s) the model produced",
+                len(response.output.parts) - len(parts),
+            )
+        return cls(
+            parts=parts,
+            replay_scope=response.output.replay_scope,
+            parsed=response.parsed,
+            raw_response=response.raw_response,
+            finish_reason=(
+                "tool_calls"
+                if any(isinstance(part, llm.ToolCall) for part in response.output.parts)
+                else "stop"
+            ),
+            usage=usage,
+            model_name=response.model_name,
+            **fields,
+        )
+
+    @property
+    def output(self) -> Output:
+        """This turn as a ``nooa.llm.Output``, to send back to a model.
+
+        Parts and ``replay_scope`` are kept as stored. A tool call stored
+        without an id gets ``call_<event id>_<n>`` (``n`` counts the parts),
+        one without a name ``unknown_tool``, so the output is a valid one.
+        """
+        parts: list[AssistantPart] = []
+        for index, part in enumerate(self.parts):
+            if isinstance(part, ToolCall) and not (part.id and part.name):
+                part = ToolCall(
+                    id=part.id or self.fallback_call_id(index),
+                    name=part.name or "unknown_tool",
+                    arguments=part.arguments,
+                    native=part.native,
+                )
+            parts.append(part)
+        return Output(parts=tuple(parts), replay_scope=self.replay_scope)
+
+    def fallback_call_id(self, index: int) -> str:
+        """The id ``output`` gives the tool call at ``parts[index]`` when it has none."""
+        return f"call_{self.id.replace('-', '')[:16]}_{index}"
 
     @property
     def content(self) -> Annotated[str, spec(max_string=None)]:
@@ -509,7 +624,9 @@ class LLMResponse(EventBase):
 
     def replace_text(self, text: str) -> LLMResponse:
         """Replace visible text, retaining readable reasoning and public tool calls."""
-        parts = [part for part in self.parts if not isinstance(part, AssistantText)]
+        parts: list[AssistantPart] = [
+            part for part in self.parts if not isinstance(part, AssistantText)
+        ]
         parts.insert(0, AssistantText(text=text))
         return self.replace_parts(tuple(parts))
 

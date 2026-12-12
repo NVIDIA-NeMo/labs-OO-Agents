@@ -19,7 +19,6 @@ import uuid
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
-from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -78,7 +77,9 @@ from nooa_atom.session.items import (
     TurnStartedUpdate,
     Usage,
     UsageChangedUpdate,
+    add_usage,
     question_id,
+    sub_usage,
 )
 from nooa_atom.session.media_items import (
     MEDIA_MESSAGE_TYPE,
@@ -189,11 +190,22 @@ def as_data(item: Any) -> Any:
     return json.loads(item_to_json(item))
 
 
-async def _aclose(client: Any) -> None:
-    """Close a model client if it has ``aclose()``."""
-    aclose = getattr(client, "aclose", None)
-    if aclose is not None:
-        await aclose()
+def _agent_llm(agent: Any) -> Any:
+    """The agent's LLM, or None while it has none (``agent.llm`` raises then)."""
+    try:
+        return agent.llm
+    except RuntimeError:
+        return None
+
+
+def _capabilities(llm: Any) -> Any:
+    """What ``llm`` supports (``LLM.capabilities``), or None without a model."""
+    if llm is None:
+        return None
+    # TODO(remove-unifiedllm): an agent may still carry an old client; legacy_llm describes it.
+    from nooa.runtime._legacy_llm import legacy_llm
+
+    return legacy_llm(llm).capabilities
 
 
 def _preview(value: Any, limit: int = 120) -> str:
@@ -217,15 +229,12 @@ class _CleanupErrors:
         {
             "closing its children",
             "stopping the turn loop",
-            "closing the pending model client",
             "waiting for the checkpoint",
             "unsubscribing from agent events",
             "unsubscribing the steer flush",
             "stopping the agent's jobs",
             "closing the agent",
             "unsubscribing from its queues",
-            "closing its model client",
-            "closing a model client",
             "closing its record",
             "other",
         }
@@ -306,10 +315,10 @@ class Session:
         options: SessionOptions,
         agent: InteractiveAgent,
         handle: SessionHandle,
-        owned_llm: Any = None,
-        llm_factory: Callable[[str | None, Path], Any] | None = None,
+        loaded_llm: Any = None,
+        llm_factory: Callable[..., Any] | None = None,
         before_close: Callable[[], Awaitable[None]] | None = None,
-        llm_in_use: Callable[[Any], bool] | None = None,
+        model_error: str | None = None,
     ) -> None:
         info = handle.info
         self.id: str = info.id
@@ -331,17 +340,24 @@ class Session:
         self.info: SessionInfo = info.model_copy(
             update={"status": "idle", "mode": options.permission_mode}, deep=True
         )
-        self._owned_llm = owned_llm
+        # The LLM this session loaded with its llm_factory (None when the host
+        # gave one): only such a model is reloaded for the reflection.
+        self._loaded_llm = loaded_llm
+        # The reasoning level ``_loaded_llm`` was loaded with (None: its default).
+        self._loaded_level: str | None = None
+        # Why the saved model did not load when the session opened (None: it
+        # did); the session then has no model until set_model picks one.
+        self._model_error = model_error
+        # Set when the saved reasoning level no longer loads and the model's
+        # default is used instead; cleared by the next set_model/set_reasoning.
+        self._reasoning_notice: str | None = None
         # When the current (or last) turn was claimed (time.monotonic()); None
         # before the first. The parent's status block shows a running child's age.
         self.turn_started_at: float | None = None
-        # Clients this session built and swapped out while another live
-        # session (a child) still used them; closed when this one closes.
-        self._retired_llms: list[Any] = []
-        # Whether another live session uses a client; the registry sets it.
-        self.llm_in_use: Callable[[Any], bool] = llm_in_use or (lambda _llm: False)
         self._llm_factory = llm_factory
-        self._pending_model: tuple[str, Any] | None = None  # (alias, built client)
+        # (alias, reasoning level, loaded LLM) a set_model/set_reasoning left
+        # for the next turn.
+        self._pending_model: tuple[str, str | None, Any] | None = None
         # Questions commands asked the person (CommandResult.confirm), by id,
         # until the host answers them with answer_command().
         self._command_confirms: dict[str, Any] = {}
@@ -399,8 +415,6 @@ class Session:
             events.on("TurnSettled", self._on_turn_settled),
             events.on("TurnLoopEnded", self._on_loop_ended),
         )
-        if self.info.reasoning:
-            self._restore_reasoning(self.info.reasoning)
         # The one listener of the agent's command registry: hosts see
         # changes as CommandsChangedUpdate.
         set_on_change = getattr(getattr(agent, "slash_commands", None), "set_on_change", None)
@@ -483,8 +497,9 @@ class Session:
 
         Order: children first (the registry's hook), cancel a running turn,
         stop the loop, shut down the agent's background jobs, close the
-        agent, close a model client the session created, close the store
-        handle.
+        agent, close the store handle. Models are not closed: their
+        connections are shared, and the host closes them once at shutdown
+        (``nooa.llm.close_llm_connections``).
         """
         if self.id in _closing_sessions.get():
             return
@@ -508,9 +523,8 @@ class Session:
 
     async def _close_body(self) -> None:
         # Every step has its own guard: a failure (or a CancelledError out
-        # of a step) is logged and the close goes on, so the model client is
-        # closed, the file lock released and ClosedUpdate emitted whatever
-        # failed before.
+        # of a step) is logged and the close goes on, so the file lock is
+        # released and ClosedUpdate emitted whatever failed before.
         self._closing = True
         # No new turn from here on (a running one goes on while children
         # close): an item a doomed turn took would be recorded as consumed
@@ -519,9 +533,7 @@ class Session:
         await self._close_step("closing its children", self._before_close)
         await self._close_step("stopping the turn loop", self._agent.turns.stop)
         self._resolve_all(TurnCancelledOutcome(by="host"))
-        pending, self._pending_model = self._pending_model, None
-        if pending is not None:
-            await self._close_step("closing the pending model client", lambda: _aclose(pending[1]))
+        self._pending_model = None
         await self._close_step("waiting for the checkpoint", self.wait_for_checkpoint)
         await self._close_step("unsubscribing from agent events", self._unsubscribe_agent)
         await self._close_step("unsubscribing the steer flush", self._unsubscribe_steers)
@@ -529,7 +541,6 @@ class Session:
         await self._close_step("closing the agent", self._agent.aclose)
         for unsubscribe in self._unsubscribe_items:
             await self._close_step("unsubscribing from its queues", unsubscribe)
-        await self._close_step("closing its model client", self._close_owned_llm)
         await self._close_step("closing its record", self.handle.close)
         self._closed = True
         self.info.status = "closed"
@@ -565,12 +576,6 @@ class Session:
         for item_id in waiting:
             self._resolve(item_id, TurnCancelledOutcome(by=by))
         return False
-
-    async def _close_owned_llm(self) -> None:
-        llm, self._owned_llm = self._owned_llm, None
-        retired, self._retired_llms = self._retired_llms, []
-        for client in (*retired, llm):
-            await self._close_step("closing a model client", lambda c=client: _aclose(c))
 
     def _ensure_open(self) -> None:
         if self._closed or self._closing:
@@ -1424,66 +1429,107 @@ class Session:
     async def set_model(self, alias: str) -> None:
         """Switch the model from the next turn on.
 
-        The client is built now with the registry's ``llm_factory``, so a
-        bad alias fails here. The loop swaps it in right before the next
-        turn and closes the old client if this session created it; a
-        running turn keeps its model. A second call before that turn
-        replaces (and closes) the first pending client. The alias is
-        recorded at once (``info.model``, and the store, so a load resumes
-        on it) and a ``ModelChangedUpdate`` is emitted.
+        The model is loaded now with the registry's ``llm_factory``
+        (``nooa.llm.load_llm`` for Atom's hosts), so a bad alias fails here.
+        The loop swaps it in right before the next turn; a running turn
+        keeps its model. A second call before that turn replaces the first
+        pending model. The alias is recorded at once (``info.model``, and the
+        store, so a load resumes on it) and a ``ModelChangedUpdate`` is
+        emitted. The new model starts from its default reasoning level.
+        A model that lacks what the agent requires (its ``require=``) is
+        refused here with a ``ConfigError``, before anything is recorded.
         """
         if self._llm_factory is None:
-            raise RuntimeError("set_model() needs the registry's llm_factory to build clients")
+            raise RuntimeError("set_model() needs the registry's llm_factory to load models")
         self._ensure_open()
-        client = self._llm_factory(alias, self.options.workspace)
-        # Own immediately: a metadata write failure must not orphan this client.
-        self._retired_llms.append(client)
+        llm = self._llm_factory(alias, self.options.workspace)
+        self._check_requirements(llm)
         # Recorded now: a load before the next turn resumes on this model.
-        # The new client starts from its own reasoning default.
         self.handle.set_model(alias)
         self.info.model = alias
         self.info.reasoning = None
-        previous, self._pending_model = self._pending_model, (alias, client)
-        self._retired_llms.remove(client)
-        if previous is not None:
-            self._retired_llms.append(previous[1])
-            await _aclose(previous[1])
-            self._retired_llms.remove(previous[1])
+        self._pending_model = (alias, None, llm)
+        self._reasoning_notice = None
         self._emit(ModelChangedUpdate(session_id=self.id, model=alias))
 
     async def _apply_pending_model(self) -> None:
         pending, self._pending_model = self._pending_model, None
         if pending is None:
             return
-        alias, client = pending
-        old_agent_llm = self._agent.llm
+        alias, level, llm = pending
+        old_agent_llm = _agent_llm(self._agent)
         try:
-            self._agent.set_llm(client)
+            self._agent.set_llm(llm)
             apply_model_limits(self._agent)
         except BaseException:
-            # Attempt once. Failed clients remain owned for later cleanup.
-            self._retired_llms.append(client)
-            self._agent.set_llm(old_agent_llm)
+            # Attempted once: the session keeps its previous model.
+            if old_agent_llm is not None:
+                self._agent.set_llm(old_agent_llm)
             raise
-        old, self._owned_llm = self._owned_llm, client
-        # New same-model children share the new client.
-        self.options = self.options.model_copy(update={"model": alias, "llm": client})
+        self._loaded_llm = llm
+        self._loaded_level = level
+        self._model_error = None
+        # New same-model children share the new model.
+        self.options = self.options.model_copy(update={"model": alias, "llm": llm})
         self.info.model = alias
-        if old is not None:
-            self._retired_llms.append(old)  # retain ownership across cancelled/hung disposal
-            if not self.llm_in_use(old):
-                await _aclose(old)
-                self._retired_llms.remove(old)
+        self._offer_reflection_model(alias, level)
+
+    def _check_requirements(self, llm: Any) -> None:
+        """Raise ``ConfigError`` if ``llm`` lacks what the agent requires (``require=``)."""
+        from nooa.method_llm import check_llm
+
+        require = getattr(self._agent, "llm_requirements", None)
+        check_llm(llm, require, subject=f"agent {type(self._agent).__name__}")
 
     def channels(self) -> list[str]:
         """Names of the agent's queue channels: where ``submit`` can put an item."""
         return list(self._agent.queue_manager.channels())
 
     def _next_llm(self) -> Any:
-        """The client the next model call uses: one a ``set_model`` left pending, else the agent's."""
+        """The LLM the next model call uses: one a ``set_model`` left pending, else the agent's."""
         if self._pending_model is not None:
-            return self._pending_model[1]
-        return getattr(self._agent, "llm", None)
+            return self._pending_model[2]
+        return _agent_llm(self._agent)
+
+    def _offer_reflection_model(self, alias: str | None, level: str | None) -> None:
+        """Give the agent a way to load its own model again with other load settings.
+
+        An agent with ``set_model_loader`` (the Atom agent, whose reflection
+        loads its model with a lower reply ceiling) gets
+        ``load(**settings)``: the session's alias and reasoning level loaded
+        with the registry's ``llm_factory`` plus ``settings``. Only for a
+        model this session loaded; with a model the host gave it gets
+        ``None``.
+        """
+        offer = getattr(self._agent, "set_model_loader", None)
+        if not callable(offer):
+            return
+        factory, workspace = self._llm_factory, self.options.workspace
+        if factory is None or not alias or self._loaded_llm is None:
+            offer(None)
+            return
+        fixed: dict[str, Any] = {} if level is None else {"reasoning_level": level}
+
+        def load(**settings: Any) -> Any:
+            return factory(alias, workspace, **fixed, **settings)
+
+        offer(load)
+
+    def model_notice(self) -> str | None:
+        """The message for the user when the saved model did not load; None otherwise.
+
+        The session then has no model until the user picks one
+        (``set_model``: the client's model selector).
+        """
+        if self._pending_model is not None:
+            return None
+        if self._model_error is None:
+            return self._reasoning_notice
+        alias = self.info.model or "the default model"
+        return (
+            f"This session's model {alias!r} could not be loaded ({self._model_error}). "
+            "Choose a model for this session to continue."
+        )
 
     def limits(self) -> AtomLimits:
         """The ``AtomLimits`` in force for this session's agent (``effective(AtomLimits, agent)``)."""
@@ -1492,55 +1538,55 @@ class Session:
     def model_info(self) -> ModelInfo:
         """The model the next call uses, as data: alias, context window, reasoning levels.
 
-        After a ``set_model`` whose client is not swapped in yet, this
-        describes that client: it is the one the next turn uses.
+        After a ``set_model`` or ``set_reasoning`` whose model is not
+        swapped in yet, this describes that model: it is the one the next
+        turn uses. Without a model (the saved one did not load) only the
+        alias is set.
         """
-        client = self._next_llm()
+        capabilities = _capabilities(self._next_llm())
         return ModelInfo(
             alias=self.info.model,
-            context_window=getattr(client, "context_window", None),
-            reasoning_level=getattr(client, "reasoning_level", None),
-            reasoning_levels=list(getattr(client, "reasoning_levels", None) or ()),
-            reasoning_default=getattr(client, "reasoning_default", None),
+            context_window=getattr(capabilities, "context_window", None),
+            reasoning_level=self.info.reasoning,
+            reasoning_levels=list(getattr(capabilities, "reasoning_levels", None) or ()),
         )
 
     async def set_reasoning(self, level: str | None) -> None:
-        """Choose a reasoning level the client declares; it applies from the next model call.
+        """Choose a reasoning level the model offers; it applies from the next model call.
 
-        The level is set on the client the next call uses (see
-        ``model_info``), recorded (``info.reasoning``, and the store, so a
-        load restores it) and announced with a ``ReasoningChangedUpdate``.
-        A later ``set_model`` resets it: the new client starts from its own
-        default. A same-model child shares its parent's client, so a level
-        set on either applies to both.
+        The session's alias is loaded again with that level (the registry's
+        ``llm_factory``) and swapped in before the next turn, as with
+        ``set_model``. The level is recorded (``info.reasoning``, and the
+        store, so a load restores it) and announced with a
+        ``ReasoningChangedUpdate``. A later ``set_model`` resets it: the new
+        model starts from its default. ``None`` goes back to the model's
+        default. A same-model child keeps the model it shares until it
+        switches itself.
 
         Raises:
-            ValueError: If the client does not declare ``level``.
+            ValueError: If the model does not offer ``level``.
+            RuntimeError: Without an ``llm_factory`` or a model to reload.
+            ConfigError: If the model loaded with ``level`` lacks what the
+                agent requires; nothing is recorded then.
         """
         self._ensure_open()
-        client = self._next_llm()
-        levels = tuple(getattr(client, "reasoning_levels", None) or ())
+        capabilities = _capabilities(self._next_llm())
+        levels = tuple(getattr(capabilities, "reasoning_levels", None) or ())
         if level is not None and level not in levels:
             allowed = ", ".join(levels) if levels else "none for this model"
             raise ValueError(f"Unknown reasoning level {level!r}; allowed: {allowed}")
-        # None clears the choice: the model's own default applies again.
-        client.reasoning_level = level
+        alias = self.info.model
+        if self._llm_factory is None or not alias:
+            raise RuntimeError("set_reasoning() needs a model alias and the registry's llm_factory")
+        settings = {} if level is None else {"reasoning_level": level}
+        llm = self._llm_factory(alias, self.options.workspace, **settings)
+        self._check_requirements(llm)
+        # Saved first (as in set_model): a failed write leaves no reload pending.
         self.handle.set_reasoning(level)
+        self._pending_model = (alias, level, llm)
+        self._reasoning_notice = None
         self.info.reasoning = level
         self._emit(ReasoningChangedUpdate(session_id=self.id, level=level))
-
-    def _restore_reasoning(self, level: str) -> None:
-        """Apply a recorded level on load, if the client still declares it."""
-        client = getattr(self._agent, "llm", None)
-        if level in tuple(getattr(client, "reasoning_levels", None) or ()):
-            client.reasoning_level = level
-        else:
-            logger.info(
-                "Session %s: the recorded reasoning level %r is not offered by the model; "
-                "using its default",
-                self.id,
-                level,
-            )
 
     async def set_mode(self, mode: str) -> None:
         """Record the permission mode (``auto`` or ``ask``); nothing enforces it yet.
@@ -1562,12 +1608,14 @@ class Session:
         The addition is recorded (``UsageAttributed``) so a load rebuilds it.
         """
         own = usage.own()
-        if not any(getattr(own, name) for name in USAGE_FIELDS):
+        if not own.has_any():
             return
         totals = self.info.usage
         for name in USAGE_FIELDS:
             attributed = f"attributed_{name}"
-            setattr(totals, attributed, getattr(totals, attributed) + getattr(own, name))
+            setattr(
+                totals, attributed, add_usage(name, getattr(totals, attributed), getattr(own, name))
+            )
         try:
             self.handle.events.add(UsageAttributed(child_id=child_id, usage=own))
         except Exception:
@@ -1582,7 +1630,10 @@ class Session:
             return
         totals = self.info.usage
         for name in USAGE_FIELDS:
-            setattr(totals, name, getattr(totals, name) + (getattr(usage, name, 0) or 0))
+            value = getattr(usage, name, 0)
+            if name != "cost_usd":
+                value = value or 0
+            setattr(totals, name, add_usage(name, getattr(totals, name), value))
         totals.last_input_tokens = usage.input_tokens or 0
         self.handle.update_usage(totals)
         self._emit(UsageChangedUpdate(session_id=self.id, usage=totals.model_copy()))
@@ -1698,7 +1749,12 @@ def _explanation(outcome: Any, kind: OutcomeKind) -> str:
 
 
 def _usage_delta(before: Usage, after: Usage) -> Usage:
-    return Usage(**{name: getattr(after, name) - getattr(before, name) for name in USAGE_FIELDS})
+    return Usage(
+        **{
+            name: sub_usage(name, getattr(after, name), getattr(before, name))
+            for name in USAGE_FIELDS
+        }
+    )
 
 
 def turn_method_of(agent: Any, turn_method: str) -> str:

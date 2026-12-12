@@ -99,7 +99,7 @@ with hidden:
     _ATOM_VIEW = _AtomView()
 
 if TYPE_CHECKING:
-    from nooa.unifiedllm import UnifiedLLM
+    from nooa.llm import LLM
 
 __all__ = [
     "ChildFailed",
@@ -229,7 +229,7 @@ class AtomAgentBase(InteractiveAgent):
 
     def __init__(
         self,
-        llm: UnifiedLLM | None = None,
+        llm: LLM | str | None = None,
         *,
         cwd: str | Path = ".",
         summarization: SummarizationConfig | None = None,
@@ -356,7 +356,7 @@ class AtomAgentBase(InteractiveAgent):
         self._workspace_trusted = True
         return (
             f"Trusted {self.cwd}. Its skills are loaded (skills in .nooa/skills are active; "
-            "others: /skills activate). Its model settings (.nooa/llm_config.yaml) apply "
+            "others: /skills activate). Its model settings (.nooa/model_config.yaml) apply "
             "from the next session."
         )
 

@@ -352,7 +352,23 @@ USAGE_FIELDS = (
 """A session's own usage fields; each has an ``attributed_`` twin for its children.
 
 The names match ``nooa.llm_types.LLMUsage``, which a model response carries.
+``cost_usd`` is ``None`` when it is unknown: a total with any unknown part is
+unknown (use ``add_usage``, not ``+``).
 """
+
+
+def add_usage(name: str, a: Any, b: Any) -> Any:
+    """``a + b`` for the usage field ``name``; an unknown cost (``None``) makes the sum unknown."""
+    if name.endswith("cost_usd") and (a is None or b is None):
+        return None
+    return a + b
+
+
+def sub_usage(name: str, after: Any, before: Any) -> Any:
+    """``after - before`` for the usage field ``name``; unknown if either cost is unknown."""
+    if name.endswith("cost_usd") and (after is None or before is None):
+        return None
+    return after - before
 
 
 class Usage(BaseModel):
@@ -363,7 +379,8 @@ class Usage(BaseModel):
     ``reasoning_tokens`` output tokens spent on reasoning.
     ``last_input_tokens`` is the input of this session's latest model call
     (the context in use); it is not a total, so ``own()`` and
-    ``with_attributed()`` leave it out.
+    ``with_attributed()`` leave it out. ``cost_usd`` is ``None`` once a call's
+    cost was unknown: the total is unknown then, never a smaller sum.
     """
 
     input_tokens: int = 0
@@ -372,14 +389,14 @@ class Usage(BaseModel):
     cache_write_input_tokens: int = 0
     reasoning_tokens: int = 0
     total_tokens: int = 0
-    cost_usd: float = 0.0
+    cost_usd: float | None = 0.0
     attributed_input_tokens: int = 0
     attributed_output_tokens: int = 0
     attributed_cached_input_tokens: int = 0
     attributed_cache_write_input_tokens: int = 0
     attributed_reasoning_tokens: int = 0
     attributed_total_tokens: int = 0
-    attributed_cost_usd: float = 0.0
+    attributed_cost_usd: float | None = 0.0
     last_input_tokens: int = 0
 
     def own(self) -> "Usage":
@@ -390,13 +407,21 @@ class Usage(BaseModel):
         """Own plus attributed totals, as own totals."""
         return Usage(
             **{
-                name: getattr(self, name) + getattr(self, f"attributed_{name}")
+                name: add_usage(name, getattr(self, name), getattr(self, f"attributed_{name}"))
                 for name in USAGE_FIELDS
             }
         )
 
     def has_attributed(self) -> bool:
-        return any(getattr(self, f"attributed_{name}") for name in USAGE_FIELDS)
+        return any(_counted(getattr(self, f"attributed_{name}")) for name in USAGE_FIELDS)
+
+    def has_any(self) -> bool:
+        """Whether any own total is set (an unknown cost counts: a call was made)."""
+        return any(_counted(getattr(self, name)) for name in USAGE_FIELDS)
+
+
+def _counted(value: Any) -> bool:
+    return value is None or bool(value)
 
 
 class SessionInfo(BaseModel):
@@ -464,14 +489,13 @@ class ModelInfo(BaseModel):
 
     ``reasoning_levels`` is empty when the client declares none;
     ``reasoning_level`` is ``None`` when none was chosen, so the model
-    uses ``reasoning_default`` (or its own default when that is ``None``).
+    uses its own default.
     """
 
     alias: str = ""
     context_window: int | None = None
     reasoning_level: str | None = None
     reasoning_levels: list[str] = Field(default_factory=list)
-    reasoning_default: str | None = None
 
 
 PlanStatus = Literal["pending", "in_progress", "completed"]

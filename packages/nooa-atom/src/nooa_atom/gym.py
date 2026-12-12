@@ -522,7 +522,7 @@ class AtomHarness(Agent):
                     await self._close_half_built(session)
                     raise
 
-        def refuse_alias(alias: str | None, workspace: Path) -> Any:
+        def refuse_alias(alias: str | None, workspace: Path, **_: Any) -> Any:
             raise ValueError("A Gym rollout permits only its registered policy model")
 
         registry = HookedRegistry(
@@ -624,7 +624,7 @@ class AtomHarness(Agent):
                 session.add_loop_context_hook(ready)
                 return session
 
-        def refuse_alias(alias: str | None, workspace: Path) -> Any:
+        def refuse_alias(alias: str | None, workspace: Path, **_: Any) -> Any:
             raise ValueError("A Gym rollout permits only its registered policy model")
 
         registry = HookedRegistry(

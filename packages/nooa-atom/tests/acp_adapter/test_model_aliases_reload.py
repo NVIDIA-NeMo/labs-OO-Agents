@@ -22,9 +22,9 @@ def _write(path: Path, *aliases: str) -> None:
 
 
 def test_an_alias_connected_after_start_up_appears(tmp_path, workspace, monkeypatch):
-    registry = tmp_path / "llm_config.yaml"
+    registry = tmp_path / "model_config.yaml"
     _write(registry, "first")
-    monkeypatch.setenv("NEMO_OO_LLM_CONFIG", str(registry))
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", str(registry))
 
     assert "first" in server.model_aliases(workspace)
     assert "second" not in server.model_aliases(workspace)
@@ -34,14 +34,14 @@ def test_an_alias_connected_after_start_up_appears(tmp_path, workspace, monkeypa
 
 
 def test_an_unchanged_registry_is_not_reloaded(tmp_path, workspace, monkeypatch):
-    from nooa_atom.workspace import models
+    from nooa.llm import loader
 
-    registry = tmp_path / "llm_config.yaml"
+    registry = tmp_path / "model_config.yaml"
     _write(registry, "first")
-    monkeypatch.setenv("NEMO_OO_LLM_CONFIG", str(registry))
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", str(registry))
     server.model_aliases(workspace)
 
     calls: list[int] = []
-    monkeypatch.setattr(models, "_read_models", lambda *a: calls.append(1) or {})
+    monkeypatch.setattr(loader, "read_llm_config", lambda *a: calls.append(1) or {})
     server.model_aliases(workspace)
     assert calls == []

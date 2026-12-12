@@ -228,7 +228,6 @@ class TestAgentDocHidesInternals:
         output = doc(agent_instance)
 
         # Should NOT show private attributes
-        assert "_agent_id" not in output
         assert "_llm" not in output
 
     def test_hides_framework_attributes(self):
@@ -334,17 +333,6 @@ class TestAgentDocFrameworkAPIs:
             field_name = line.strip().split(":")[0].split("=")[0].strip()
             assert field_name != "runtime", f"runtime field should be hidden, found in: {line}"
 
-    def test_agent_id_hidden_in_doc(self):
-        """Test that agent_id is NOT visible in doc(agent_instance).
-
-        agent_id is a @hidden @property — public read-only for devs but hidden from LLM.
-        """
-        agent_instance = SimpleAgent()
-        output = doc(agent_instance)
-        assert "agent_id" not in output, (
-            "agent_id should be hidden from doc(self) — it is a @hidden @property"
-        )
-
     def test_event_manager_hidden_in_doc(self):
         """Test that self.event_manager is NOT visible in doc(agent_instance).
 
@@ -392,7 +380,6 @@ class TestAgentDocFieldExtraction:
         assert "runtime" not in field_names
         assert "event_manager" not in field_names
         assert "_llm" not in field_names
-        assert "_agent_id" not in field_names
 
     def test_agent_with_tool_shows_tool(self):
         """Test that tool-bearing agents show the tool in doc output."""

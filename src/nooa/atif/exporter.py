@@ -637,7 +637,7 @@ class AtifExporter:
                 prompt_tokens=usage.input_tokens if usage else 0,
                 completion_tokens=usage.output_tokens if usage else 0,
                 cached_tokens=usage.cached_input_tokens if usage else 0,
-                cost_usd=usage.cost_usd if usage else 0.0,
+                cost_usd=usage.cost_usd if usage else None,  # None: unknown
                 extra={"reasoning_tokens": usage.reasoning_tokens}
                 if usage and usage.reasoning_tokens
                 else None,
@@ -1269,14 +1269,18 @@ class AtifExporter:
         total_prompt = sum(m.prompt_tokens or 0 for m in agent_metrics)
         total_completion = sum(m.completion_tokens or 0 for m in agent_metrics)
         total_cached = sum(m.cached_tokens or 0 for m in agent_metrics)
-        total_cost = sum(m.cost_usd or 0.0 for m in agent_metrics)
+        # Unknown (None) if any step's cost is unknown.
+        costs = [m.cost_usd for m in agent_metrics]
+        total_cost = None if None in costs else sum(c for c in costs if c is not None)
         total_reasoning = sum((m.extra or {}).get("reasoning_tokens", 0) for m in agent_metrics)
 
         fm = FinalMetricsSchema(
             total_prompt_tokens=total_prompt if agent_metrics else None,
             total_completion_tokens=total_completion if agent_metrics else None,
             total_cached_tokens=total_cached if agent_metrics else None,
-            total_cost_usd=round(total_cost, 6) if agent_metrics else None,
+            total_cost_usd=round(total_cost, 6)
+            if agent_metrics and total_cost is not None
+            else None,
             total_steps=len(self._trajectory.steps),
             extra=({"reasoning_output_tokens": total_reasoning} if total_reasoning else None),
         )

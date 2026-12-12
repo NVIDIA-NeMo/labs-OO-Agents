@@ -1200,6 +1200,7 @@ def _llm_call_attributes(
     if isinstance(raw_model, str) and raw_model:
         attrs["gen_ai.response.model"] = raw_model
 
+    # The level the LLM was loaded with (an old client carries its own).
     level = getattr(llm_client, "reasoning_level", None)
     attrs["nooa.llm.reasoning.level"] = str(level) if level is not None else "default"
     if exception_type:

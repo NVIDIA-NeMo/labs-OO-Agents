@@ -238,6 +238,23 @@ async def test_bridge_omits_usage_when_context_window_is_unknown(tmp_path):
     await sized.close()
 
 
+async def test_an_unknown_call_cost_leaves_the_cost_out_from_then_on(tmp_path):
+    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    client = _RecordingClient()
+    bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
+    for cost in (0.25, None, 0.5):
+        agent.event_manager.add(
+            LLMResponse(usage=LLMUsage(input_tokens=40, output_tokens=10, cost_usd=cost))
+        )
+    await bridge.flush()
+
+    usages = [update for _, update in client.updates if isinstance(update, UsageUpdate)]
+    costs = [None if update.cost is None else update.cost.amount for update in usages]
+    assert costs == [0.25, None, None]  # never a smaller sum
+    await bridge.close()
+    await agent.close()
+
+
 async def test_bridge_emits_structured_file_edit(tmp_path):
     agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
     client = _RecordingClient()

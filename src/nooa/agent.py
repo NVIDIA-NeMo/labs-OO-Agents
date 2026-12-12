@@ -5,7 +5,6 @@
 import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Any, cast
-from uuid import uuid4
 
 from nooa.agentdoc import hidden
 from nooa.context_blocks import DynamicContext
@@ -24,6 +23,7 @@ if TYPE_CHECKING:
     from nooa.context_blocks.models import ContextWindowStats
     from nooa.context_blocks.render_config import RenderConfig
     from nooa.decisions import UnifiedDecisionModel
+    from nooa.llm import LLM, Need, Requirements
     from nooa.runtime.actor import ActorRuntime
     from nooa.runtime.context import ContextApi
     from nooa.runtime.context_manager import ContextManager
@@ -31,7 +31,6 @@ if TYPE_CHECKING:
     from nooa.runtime.events import EventsApi
     from nooa.runtime.execution_namespace import ExecutionNamespace
     from nooa.storage.manager import StorageManager
-    from nooa.unifiedllm import UnifiedLLM
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +64,19 @@ class _InheritSentinel:
 
 
 INHERIT = _InheritSentinel()
+
+
+def _validate_require_param(require: object, class_name: str) -> None:
+    """Validate the require parameter for __init_subclass__ and __init__."""
+    if require is None:
+        return
+    from nooa.llm.requirements import Need, Requirements
+
+    if not isinstance(require, (Need, Requirements)):
+        raise TypeError(
+            f"{class_name}: require= must be Need flags or Requirements, "
+            f"got {type(require).__name__}"
+        )
 
 
 def _validate_llm_param(llm: object, class_name: str) -> None:
@@ -109,8 +121,9 @@ class Agent(metaclass=AgentMeta):
     event_manager: Annotated["EventManager", hidden, nosnapshot]
     context_manager: Annotated["ContextManager", hidden, nosnapshot]
     render_config: Annotated["RenderConfig", hidden, nosnapshot]
-    _agent_id: Annotated[str, hidden, nosnapshot]
-    _llm: Annotated["UnifiedLLM | None", hidden, nosnapshot]
+    _llm: Annotated["LLM | None", hidden, nosnapshot]
+    # What the agent's model must support (require=), checked when it is taken.
+    _llm_require: Annotated["Requirements | Need | None", hidden, nosnapshot]
     _decision_model: Annotated["UnifiedDecisionModel | None", hidden, nosnapshot]
     _truncation: Annotated["TruncationConfig", hidden, nosnapshot]
     # Resolved configs=[...] of other config models, by type (nooa.config.effective).
@@ -125,14 +138,18 @@ class Agent(metaclass=AgentMeta):
     _abc_impl: Annotated[Any, hidden]
     _enable_tracing: Annotated[bool, hidden]
     _execution_config: Annotated["ExecutionConfig", hidden]
-    _agent_llm: Annotated["UnifiedLLM | _InheritSentinel", hidden]
+    _agent_llm: Annotated["LLM | str | _InheritSentinel", hidden]
+    _agent_require: Annotated["Requirements | Need | None", hidden] = None
+    # True: an instance may start without an LLM and get one later with
+    # set_llm() (InteractiveAgent: a host loads the model, or asks for one).
+    _llm_optional: Annotated[bool, hidden] = False
     _agent_decision_model: Annotated[
         "UnifiedDecisionModel | str | None | _InheritSentinel", hidden
     ] = INHERIT
-    # Per-instance cache of clients resolved from @strategy(llm="alias") strings.
-    # Populated lazily by nooa.method_llm._resolve_alias, hidden so snapshots
-    # and the LLM never see client objects through it.
-    _strategy_llm_alias_cache: Annotated["dict[str, UnifiedLLM]", hidden, nosnapshot]
+    # Per-instance cache of LLMs loaded from @strategy(llm="alias") strings.
+    # Populated lazily by nooa.method_llm.load_alias, hidden so snapshots
+    # and the LLM never see LLM objects through it.
+    _strategy_llm_alias_cache: Annotated["dict[str, LLM]", hidden, nosnapshot]
     _strategy_decision_model_alias_cache: Annotated[
         "dict[str, UnifiedDecisionModel]", hidden, nosnapshot
     ]
@@ -147,18 +164,21 @@ class Agent(metaclass=AgentMeta):
 
     def __init_subclass__(
         cls,
-        llm: "UnifiedLLM | _InheritSentinel" = INHERIT,
+        llm: "LLM | str | _InheritSentinel" = INHERIT,
         decision_model: "UnifiedDecisionModel | str | None | _InheritSentinel" = INHERIT,
         truncation: "TruncationConfig | None" = None,
         execution: "ExecutionConfig | None" = None,
         context: "dict[str, str | DynamicContext | None] | None" = None,
         configs: "Iterable[BaseModel] | None" = None,
+        require: "Requirements | Need | None" = None,
         **kwargs: Any,
     ):
         """Configure agent class with metaclass.
 
         Args:
-            llm: LLM client for this agent class. Omit to enable cascading.
+            llm: The agent class's model: a loaded ``nooa.llm.LLM`` or a model
+                alias from the model config (loaded with ``nooa.llm.load_llm``
+                for each instance). Omit to enable cascading.
             decision_model: Optional decision model for ``DecideStrategy`` methods.
                 Pass a client or configured registry alias. Omit to inherit
                 from the class or parent agent. Pass ``None`` to disable an
@@ -174,14 +194,22 @@ class Agent(metaclass=AgentMeta):
                 read with ``nooa.config.effective(Model)``. Like
                 ``truncation=``, a class's overrides are partial: the fields
                 it sets win over its base classes', the rest are inherited.
+            require: What the agent's model must support (``Need`` flags or
+                ``Requirements``), inherited by subclasses. Checked when an
+                instance takes its model (and on ``set_llm``); a model that
+                lacks one is a ``ConfigError``, so the agent never starts.
+                Methods without their own ``@strategy(require=...)`` use it too.
             **kwargs: Additional arguments for multiple inheritance support.
         """
         _validate_llm_param(llm, cls.__name__)
+        _validate_require_param(require, cls.__name__)
 
         super().__init_subclass__(**kwargs)
 
         if llm is not INHERIT:
             cls._agent_llm = llm  # type: ignore[attr-defined]
+        if require is not None:
+            cls._agent_require = require
         if decision_model is not INHERIT:
             cls._agent_decision_model = decision_model  # type: ignore[attr-defined]
         if truncation is not None:
@@ -201,8 +229,9 @@ class Agent(metaclass=AgentMeta):
 
     def __init__(
         self,
-        llm: "UnifiedLLM | _InheritSentinel" = INHERIT,
+        llm: "LLM | str | _InheritSentinel" = INHERIT,
         *,
+        require: "Requirements | Need | None" = None,
         decision_model: "UnifiedDecisionModel | str | None | _InheritSentinel" = INHERIT,
         truncation: "TruncationConfig | None" = None,
         render_config: "RenderConfig | Mapping[str, Any] | None" = None,
@@ -213,7 +242,12 @@ class Agent(metaclass=AgentMeta):
         """Initialize agent with its own runtime.
 
         Args:
-            llm: LLM client to use. Omit to enable cascading resolution.
+            llm: The model to use: a loaded ``nooa.llm.LLM`` or a model alias
+                from the model config (loaded with ``nooa.llm.load_llm``). Omit
+                to enable cascading resolution.
+            require: What the model must support (``Need`` flags or
+                ``Requirements``); replaces the class's ``require=``. A model
+                that lacks one is a ``ConfigError`` raised here.
             decision_model: Optional decision model for ``DecideStrategy`` methods.
                 Pass a client or configured registry alias. Omit to inherit
                 from the class or parent agent. Pass ``None`` to disable an
@@ -245,6 +279,7 @@ class Agent(metaclass=AgentMeta):
         _try_auto_enable_tracing()
 
         _validate_llm_param(llm, self.__class__.__name__)
+        _validate_require_param(require, self.__class__.__name__)
 
         # Deferred imports — these live here (not at module top) to break
         # circular dependencies between agent.py and the runtime package.
@@ -253,20 +288,21 @@ class Agent(metaclass=AgentMeta):
         from nooa.runtime.event_manager import EventManager
         from nooa.storage import InMemoryStorageManager
 
-        # Generate agent ID
-        self._agent_id = str(uuid4())
-
         # Storage owns the EventBackend; the agent owns the EventManager.
         # Storage swaps repoint the manager via event_manager.set_backend().
         self._storage = storage or InMemoryStorageManager()
         self.event_manager = EventManager(backend=self._storage.event_backend)
 
-        # Resolve LLM client with cascading resolution
+        # Resolve the LLM with cascading resolution, checked against require=.
         # A resolved decision model makes the chat LLM optional, so an agent
-        # whose generated methods all use DecideStrategy needs no chat client.
+        # whose generated methods all use DecideStrategy needs no chat LLM.
         instance_llm = None if llm is INHERIT else llm
+        self._llm_require = require if require is not None else type(self)._agent_require
         self._decision_model = self._resolve_decision_model(decision_model)
-        self._llm = self._resolve_llm(instance_llm, allow_missing=self._decision_model is not None)
+        self._llm = self._resolve_llm(
+            instance_llm,
+            allow_missing=self._decision_model is not None or self._llm_optional,
+        )
 
         # Resolve and store truncation config (with merge semantics)
         self._truncation = self._resolve_truncation(truncation)
@@ -329,39 +365,48 @@ class Agent(metaclass=AgentMeta):
     @no_trace
     @hidden
     def _resolve_llm(
-        self, instance_llm: "UnifiedLLM | None", *, allow_missing: bool = False
-    ) -> "UnifiedLLM | None":
+        self, instance_llm: "LLM | str | None", *, allow_missing: bool = False
+    ) -> "LLM | None":
         """Resolve which LLM to use via cascading resolution.
 
         Resolution order:
         1. Instance-level: MyAgent(llm=explicit_llm)
         2. Class hierarchy: class MyAgent(Agent, llm=class_llm) or inherited via MRO
         3. Runtime propagation: Parent agent via context variable
-        4. None when ``allow_missing`` (a decision-only agent), otherwise error
+        4. None when ``allow_missing`` (a decision-only agent, or a class
+           whose instances may get their LLM later), otherwise error
+
+        A model alias (instance or class level) is loaded with
+        ``nooa.llm.load_llm(alias, require=...)`` for this instance. An
+        ``LLM`` (given, inherited or from the parent) is checked against the
+        agent's ``require=``.
 
         Args:
             instance_llm: LLM passed to __init__, or None if INHERIT was used
             allow_missing: Return None instead of raising when no LLM is found
 
         Returns:
-            Resolved UnifiedLLM instance, or None for a decision-only agent
+            The resolved LLM, or None (see ``allow_missing``)
 
         Raises:
             ValueError: If no LLM can be resolved and ``allow_missing`` is false
+            TypeError: If the value is not an LLM or a model alias
+            ConfigError: If an alias can't be loaded or the model lacks a
+                required capability
         """
         # 1. Instance-level explicit
         if instance_llm is not None:
-            return instance_llm
+            return self._take_llm(instance_llm, "llm=")
 
         # 2. Class hierarchy (getattr walks the MRO automatically)
         class_llm = getattr(self.__class__, "_agent_llm", None)
         if class_llm is not None:
-            return cast("UnifiedLLM", class_llm)
+            return self._take_llm(class_llm, "class llm=")
 
         # 3. Runtime parent propagation
         parent = _parent_agent_var.get()
         if parent is not None and getattr(parent, "_llm", None) is not None:
-            return parent._llm
+            return self._take_llm(parent._llm, "the parent agent's LLM")
 
         # 4. No LLM found - a decision model alone is enough, otherwise error
         if allow_missing:
@@ -374,12 +419,35 @@ class Agent(metaclass=AgentMeta):
             f"  3. Runtime parent: No parent agent in context\n"
             f"\n"
             f"Solutions:\n"
-            f"  - Pass llm=my_llm to __init__\n"
+            f"  - Pass llm=my_llm (an LLM from nooa.llm.load_llm, or a model alias) to __init__\n"
             f"  - Set llm=my_llm in class definition\n"
             f"  - Inherit from an Agent class with an LLM\n"
             f"  - Instantiate within a parent agent's generated code\n"
             f"  - Set decision_model=... if every generated method uses DecideStrategy"
         )
+
+    @no_trace
+    @hidden
+    def _take_llm(self, value: Any, origin: str) -> "LLM":
+        """``value`` as this agent's LLM: an alias is loaded, an LLM is checked.
+
+        TODO(remove-unifiedllm): an old ``nooa.unifiedllm`` client is still taken as it
+        is (the runtime bridges it); its requirements are not checked.
+        """
+        from nooa.method_llm import check_llm, is_llm, load_alias
+
+        subject = f"agent {type(self).__name__}"
+        if isinstance(value, str):
+            if not value:
+                raise TypeError(f"{subject}: {origin} got an empty model alias")
+            return load_alias(value, None, subject, require=self.llm_requirements, origin=origin)
+        if not is_llm(value):
+            raise TypeError(
+                f"{subject}: {origin} must be an LLM (from nooa.llm.load_llm) or a model "
+                f"alias, got {type(value).__name__}"
+            )
+        check_llm(value, self.llm_requirements, subject=subject)
+        return cast("LLM", value)
 
     @no_trace
     @hidden
@@ -479,46 +547,66 @@ class Agent(metaclass=AgentMeta):
 
     @property
     @hidden
-    def agent_id(self) -> str:
-        """Agent ID."""
-        return self._agent_id
-
-    @property
-    @hidden
     def context_stats(self) -> "ContextWindowStats | None":
         """Most recent context window utilization stats, or None before first generation."""
         return self.runtime._last_context_stats
 
     @property
     @hidden
-    def llm(self) -> "UnifiedLLM":
-        """The agent's resolved LLM client.
+    def llm(self) -> "LLM":
+        """The agent's resolved LLM.
 
         Public accessor for the LLM resolved at construction time (see
-        ``_resolve_llm``). Framework/host code (e.g. a host's model
-        switcher) reads this instead of reaching into ``_llm``.
+        ``_resolve_llm``) or set with ``set_llm``. Framework/host code (e.g.
+        a host's model switcher) reads this instead of reaching into ``_llm``.
 
         Raises:
-            RuntimeError: If this is a decision-only agent with no chat LLM.
+            RuntimeError: If the agent has no LLM (a decision-only agent, or
+                one whose host has not given it a model yet).
         """
         if self._llm is None:
+            if self._decision_model is not None:
+                raise RuntimeError(
+                    f"{type(self).__name__} has a decision model but no chat LLM. "
+                    "Pass llm=... to use chat generation."
+                )
             raise RuntimeError(
-                f"{type(self).__name__} has a decision model but no chat LLM. "
-                "Pass llm=... to use chat generation."
+                f"{type(self).__name__} has no LLM yet. Pass llm= (an LLM from "
+                "nooa.llm.load_llm, or a model alias) or call set_llm()."
             )
         return self._llm
 
     @no_trace
     @hidden
-    def set_llm(self, llm: "UnifiedLLM") -> None:
-        """Replace the agent's LLM client.
+    def set_llm(self, llm: "LLM") -> None:
+        """Replace the agent's LLM.
 
         Used by hosts that switch models at runtime (e.g. a host's
-        ``/switch`` command). Callers that maintain model-derived state
-        (summarizer budgets, context-window limits) must refresh it after
-        calling this — see ``apply_model_limits``.
+        ``/model`` command, which loads the new model with
+        ``nooa.llm.load_llm``). The new LLM is checked against
+        ``llm_requirements`` first (the agent's ``require=`` plus what its
+        methods' strategies need, such as tools for CodeAct): one that lacks
+        a required capability raises a ``ConfigError`` and the agent
+        keeps its model. Callers that
+        maintain model-derived state (summarizer budgets, context-window
+        limits) must refresh it after calling this — see
+        ``apply_model_limits``.
         """
-        self._llm = llm
+        self._llm = self._take_llm(llm, "set_llm()")
+
+    @property
+    @hidden
+    def llm_requirements(self) -> "Requirements | Need | None":
+        """What the agent's model must support, or None.
+
+        Its ``require=`` plus what the strategies of its generated methods
+        need when they run on the agent's model (CodeAct needs tools).
+        """
+        from nooa.method_llm import agent_strategy_requirements, merge_requirements
+
+        return merge_requirements(
+            getattr(self, "_llm_require", None), agent_strategy_requirements(type(self))
+        )
 
     @property
     @hidden

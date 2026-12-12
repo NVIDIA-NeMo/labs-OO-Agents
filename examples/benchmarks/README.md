@@ -19,10 +19,16 @@ Terminal-Bench 2.0 results).
 PYTHONPATH=examples/benchmarks harbor run --config examples/benchmarks/harbor_minimal.yaml
 ```
 
+Model: `model_name` is a model alias from the NOOA model config. The trial
+container has none, so the `llm_entry` kwarg gives the alias's entry
+(`adapter`, `model`, `base_url`, `api_key_env`, `capabilities`, ... as in
+`model_config.yaml`); the adapter writes it into the container and sets
+`NOOA_MODEL_CONFIG` to it. See `harbor_minimal.yaml`.
+
 Credentials: set `NVIDIA_INFERENCE_API_KEY` (inference.nvidia.com gateway) or
 `NVIDIA_API_KEY` (public NIM endpoint) on your host — the adapter forwards it
-into the agent process, and since the NVIDIA endpoints are OpenAI-compatible
-it is also exposed as `OPENAI_API_KEY` for litellm. To use another provider
+into the agent process (the entry's `api_key_env` names the one it uses), and
+also exposes it as `OPENAI_API_KEY`. To use another provider
 directly, add its key to `FORWARDED_ENV_VARS` in `harbor_adapter.py`. The
 trial container needs network access during install (git clone + dependency
 download).
@@ -30,7 +36,7 @@ download).
 Inside the container, Harbor invokes:
 
 ```
-nemo-harbor --instruction '...' --model '...' --agent-type bench
+nemo-harbor --instruction '...' --model ALIAS --agent-type bench
 ```
 
 which runs the BenchAgent and writes `result.json` (success, response, token
