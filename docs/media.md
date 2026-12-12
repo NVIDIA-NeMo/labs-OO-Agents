@@ -5,47 +5,76 @@ as agent method arguments. For media created while CodeAct runs, use `show()`.
 
 ## Configure the model
 
-Agents: follow [nooa-connect](../skills/nooa-connect/SKILL.md), the canonical
-permission-first headless guide, before model configuration, network/media
-checks or registry writes. Bound samples and private user media separately.
-For guided human setup, [nooa connect](model-connect.md) chooses media formats,
-configures the reply limit and known context size, and tests the route.
-NOOA assumes models are text-only until configured. Set `media_inputs` in the
-model's registry entry or client constructor. Supported values are `image`,
-`audio`, `video`, and `pdf`. Omitted, null, or empty lists mean text-only.
-Use a list (or a tuple in Python); bare strings, duplicates, and unknown values
-are rejected. If you enable a format the provider does not accept, requests may fail.
+A model takes media only when its entry says so, in `capabilities.media`.
+Without it the model is text-only. [nooa connect](model-connect.md) checks
+each format with a small generated file and writes the ones that pass
+(agents: follow the [nooa-connect](../skills/nooa-connect/SKILL.md) skill,
+which asks before any check or write). By hand:
 
 ```yaml
 models:
   vision:
-    model_name: openai/your-vision-model
-    client_type: completion
-    api_base: https://gateway.example/v1
+    adapter: openai-chat
+    model: your-vision-model
+    base_url: https://gateway.example/v1
     api_key_env: MODEL_KEY
-    max_tokens: 4096
-    media_inputs: [image]
+    capabilities:
+      media:
+        image/png: {inline: true, url: true}
+        image/jpeg: {inline: true, url: true}
+        image/webp: {inline: true, url: true}
+        application/pdf: {inline: true, url: false}
 ```
 
-Replace placeholders with your provider's settings; keep the key in `MODEL_KEY`.
-See [model configuration](model-configuration.md) and [Connect](model-connect.md).
-Agents follow the canonical [headless Connect skill](../skills/nooa-connect/SKILL.md):
-get permission for configuration, network checks, media samples and writes.
+`media` is keyed by MIME type: an exact type such as `image/png` or
+`application/pdf`, or a whole kind such as `image/*` (a lookup tries the
+exact type first, then the kind). Each type says how the model takes it:
+
+| Key | Meaning |
+|---|---|
+| `inline` | The content may be sent with the request (default `true`). |
+| `url` | The model may be given a link instead (default `false`). |
+
+List only what the endpoint really accepts; the adapter refuses at load a
+type its API can't send. An agent that needs a kind says so when it loads
+the model, and a model without it fails at once instead of at the first
+request:
+
+```python
+import os
+from nooa.llm import Need, load_llm
+
+os.environ.setdefault("MODEL_KEY", "unused")
+vision = load_llm("vision", require=Need.IMAGES | Need.PDFS)
+```
+
+See [model configuration](model-configuration.md) for the rest of the entry.
+
+## Media the model produces
+
+A reply may hold media the model made (`Image`, `Audio` or `Video` output
+parts). The entry lists those kinds in `capabilities.media_output`, and the
+adapter's own settings turn the output on: `image_generation` for
+`openai-responses`, `modalities` with `audio` for `openai-chat` and
+`litellm-chat`. A caller that needs it loads with `require=Need.IMAGE_OUTPUT`
+(or `AUDIO_OUTPUT`, `VIDEO_OUTPUT`). Connect does not check media output;
+add it to the entry by hand.
 
 ## Run an image example
 
 The [multimodal quickstart](../examples/quickstart/13_multimodal.py) shows
 CodeAct describing an image and Predict returning structured image analysis.
 
-Configure an image-capable model with `nooa connect`, save it as `vision`,
-and enable `image`. From a source checkout, run:
+Configure an image-capable model with `nooa connect` and save it as
+`vision`; its entry must list image types (such as `image/png`) under
+`capabilities.media`. From a source checkout, run:
 
 ```sh
 uv run python examples/quickstart/13_multimodal.py --model vision
 ```
 
 This sends the bundled sample images to your provider.
-For a custom configuration file, add `--config /path/to/llm_config.yaml`.
+For a custom configuration file, add `--config /path/to/model_config.yaml`.
 
 ## CodeAct and `show()`
 
@@ -140,53 +169,49 @@ Limit file sizes separately. Predict's direct arguments have no per-cell cap.
 
 ## Text-only requests and replay
 
-For formats missing from `media_inputs`, NOOA replaces attachments with text
-notices when sending the request, including attachments from earlier turns:
+When a request holds media the model can't take, including attachments from
+earlier turns, NOOA sends a short note in its place:
 
 ```text
-[An image was removed here because this model is not set up to receive images.]
+[image/png not shown: this model doesn't take this media type]
 ```
 
-The notices contain no description or transcription. Stored history and Python
-media objects stay unchanged. Reusing that history with a model configured for
-the formats can send the original attachments again. Some saved provider-specific
-responses instead raise `ReasoningReplayError` when media is disabled. In that
-case, use the shared assistant-response format described in the
+The same happens for a link where the model takes that type inline only,
+and the other way round. The notes contain no description or
+transcription. Only the request changes: stored history and Python media
+objects stay as they were, so the same history sent to a model that takes
+the media carries the original attachments again. Reasoning written by
+another model or adapter is left out of the request in the same way; see the
 [replay guide](assistant-turn-replay.md).
 
-## Connect checks and migration
+When the endpoint says a request has too many or too large attachments
+(`MediaLimit`), the runtime keeps the newest images and sends the request
+again.
 
-In the wizard, choose generated-sample checks or select formats manually.
-`--test-media-inputs image,pdf` sends sample attachments and enables formats
-that pass. Test the model on your own examples before relying on its answers. Wizard `--yes` confirms checks
-and saving. Audio/video checks currently run only for Chat. See
-[Connect media setup](model-connect.md#choose-media-inputs-during-setup).
+## Connect checks
 
-For focused diagnostics, use a media stage:
+Connect checks the kinds the model's listing advertises, or the ones you
+name:
 
 ```sh
-uv run nooa connect your-model --stage media --as vision \
-  --endpoint https://gateway.example/v1 --api-style chat \
-  --api-key-env MODEL_KEY --test-media-inputs image,pdf \
-  --max-tokens 4096 --budget-tokens 32768 > media-result.json
+uv run nooa connect your-model --as vision \
+  --endpoint https://gateway.example/v1 --adapter openai-chat \
+  --api-key-env MODEL_KEY --test-media-inputs image,pdf
 ```
 
-This runs a text baseline and media checks without confirmation or automatic
-saving. Review passed, failed, and skipped checks, then save separately with
-`--stage save --input media-result.json --output llm_config.yaml`. Load the file
-with `reload_registry(Path("llm_config.yaml"))` or set `NEMO_OO_LLM_CONFIG` to
-its absolute path.
-
-For an unsaved proposal, use `--stage plan --media-inputs image,pdf` instead.
-In the wizard, `--no-probe` skips model checks but may fetch metadata; an exact
-model, endpoint, and API style plus `--no-catalogue` skips discovery too.
-
-For existing model entries, add the formats you use. Set `media_inputs: []`
-for text-only models to silence the missing-list warning.
+Each `media:<type>` check sends one small generated file and passes when the
+model describes it correctly; the types that pass are written. Test the
+model on your own examples before relying on its answers. See
+[what Connect checks](model-connect.md#what-connect-checks).
 
 ## Use a different model for one call
 
-Pass a configured client with `llm=`. Its media settings apply to that call:
+Pass a loaded model with `llm=`; its capabilities apply to that call:
 
-Use `vision = get_llm_client("vision")` for an alias configured with image input,
+```python
+from nooa.llm import Need, load_llm
+
+vision = load_llm("vision", require=Need.IMAGES)
+```
+
 then `await agent.method(image, llm=vision)` in your async application.

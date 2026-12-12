@@ -1,6 +1,6 @@
 ---
 name: nooa-media
-description: Attach images, audio, video, and PDFs to NOOA agents. Use typed parameters or CodeAct show(), configure media_inputs, and troubleshoot text-only notices, URLs, MIME types, and size limits.
+description: Attach images, audio, video, and PDFs to NOOA agents. Use typed parameters or CodeAct show(), configure capabilities.media, and troubleshoot text-only notices, URLs, MIME types, and size limits.
 compatibility: nooa package
 ---
 
@@ -14,19 +14,21 @@ obtain permission for configuration, network checks, samples and writes.
 
 ## Check setup and authorization
 
-- Identify the registry file, alias, model, endpoint, and API style. Preserve
-  unrelated entries and credentials. Load a file explicitly with `reload_registry`
-  if needed; see [model configuration](../../docs/model-configuration.md).
+- Identify the model config file, alias, model, endpoint and adapter. Preserve
+  unrelated entries and credentials. Load a file explicitly with
+  `load_llm(alias, config=path)` if needed; see
+  [model configuration](../../docs/model-configuration.md).
 - Confirm consent before transmitting user data. Media bytes and URLs,
   including signed query strings, may disclose private data.
-- Before configuration, network/media checks or registry writes, follow
+- Before configuration, network/media checks or config writes, follow
   [nooa-connect](../nooa-connect/SKILL.md), the canonical permission-first
   headless guide. Bound synthetic samples separately from private user media;
   permission to attach media is not permission to replace an alias.
-- NOOA assumes models are text-only until configured. Set `media_inputs` on the
-  registry entry or client constructor: `image`, `audio`, `video`, `pdf`.
-  Omitted/null/empty lists mean text-only. Python also accepts tuples; bare
-  strings, duplicates, and unknown values are invalid.
+- NOOA assumes models are text-only until configured. The entry's
+  `capabilities.media` lists the MIME types the model takes (`image/png`,
+  `application/pdf`, or a whole kind such as `image/*`), each with `inline`
+  and `url`; a type left out is replaced by a short note.
+  See [the media guide](../../docs/media.md) for the format.
 - If you enable a format the provider does not accept, requests may fail.
   Choose settings from the provider's documentation.
 
@@ -87,22 +89,18 @@ stay unchanged; using that history with a configured model can send originals ag
 If a saved provider-specific response raises `ReasoningReplayError`, use the
 shared assistant-response format in the [replay guide](../../docs/assistant-turn-replay.md).
 
-## Check, migrate, and report
+## Check and report
 
-Agents use [nooa-connect](../nooa-connect/SKILL.md) stages, not the wizard.
-Within the user's authorized formats, samples and allowance,
-`--stage media --test-media-inputs image,pdf --max-tokens 4096
---budget-tokens 32768` runs text and generated-sample checks. The stage does not
-prompt or save. Review failures and skips; audio/video checks currently run only
-for Chat. A pass confirms access, not general accuracy.
+Agents use [nooa-connect](../nooa-connect/SKILL.md) stages, not the guided
+setup. Within the user's agreed formats and token budget,
+`--stage check --test-media-inputs image,pdf --budget-tokens 32768` sends
+small generated files and writes the MIME types that passed into
+`capabilities.media` of the entry in its report. The stage does not prompt
+or save. Review failed and unclear checks (`media:<type>` in
+`data.results`); a pass confirms the endpoint takes the format, not general
+accuracy. Save the reviewed entry separately when the user agrees; on
+`--stage save`, `--yes` permits replacing an alias, it is not the user's
+agreement.
 
-For an unsaved proposal, use `--stage plan --media-inputs image,pdf`; this
-declares unverified formats. Save the reviewed entry separately when authorized.
-On stage save, `--yes` permits alias replacement; it is not user authorization.
-
-Older aliases need an explicit list; `[]` also silences the missing-list warning.
-Agent method `llm=vision` overrides use the selected client's configured list.
-Switching models via `existing_client.acall(model=...)` makes the request text-only.
-Prefer separate configured aliases; factory model/endpoint changes clear the
-list unless supplied again. Set `media_inputs` in configuration, not call kwargs.
-Report modified files/aliases, checks run, and anything left unverified.
+Agent method `llm="vision"` overrides use that alias's own `capabilities.media`.
+Report modified files and aliases, the checks run, and anything left unchecked.

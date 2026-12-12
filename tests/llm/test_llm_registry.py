@@ -6,15 +6,19 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import sys
 
 import pytest
 
 from nooa.llm import ConfigError, ModelError
+from nooa.llm.connect import ConnectPlugin
 from nooa.llm.registry import (
     adapter_names,
     adapter_settings_schema,
     adapter_spec,
+    connect_adapters,
     load_adapter_classes,
+    load_connect_plugin,
     load_connection_factory,
     register_adapter,
 )
@@ -166,3 +170,155 @@ def test_missing_class_is_a_config_failure(registered):
     )
     with pytest.raises(ModelError, match="tests.llm.loader_fakes:Missing does not exist"):
         load_adapter_classes("fake-noclass")
+
+
+# ---- Connect plugins ----
+
+
+def test_built_in_rows_load_their_connect_plugin():
+    with_plugin = set()
+    for name in adapter_names():
+        if adapter_spec(name).connect is None:
+            assert load_connect_plugin(name) is None
+            continue
+        plugin = load_connect_plugin(name)
+        assert isinstance(plugin, ConnectPlugin)
+        assert plugin.adapter == name
+        with_plugin.add(name)
+    assert {
+        "openai-chat",
+        "openai-responses",
+        "anthropic-messages",
+        "litellm-chat",
+        "litellm-responses",
+        "systemone-decisions",
+        "openai-decisions",
+    } <= with_plugin
+
+
+def test_connect_plugin_round_trip(registered):
+    from tests.llm.connect.plugin_fakes import FakePlugin
+
+    registered("fake-connect", adapter=FakeAdapter, settings=FakeSettings, connect=FakePlugin)
+    assert adapter_spec("fake-connect").connect is FakePlugin
+    plugin = load_connect_plugin("fake-connect")
+    assert isinstance(plugin, FakePlugin) and isinstance(plugin, ConnectPlugin)
+    assert plugin.adapter == "fake-connect"
+    instance = FakePlugin()
+    registered(
+        "fake-connect", adapter=FakeAdapter, settings=FakeSettings, connect=instance, replace=True
+    )
+    assert load_connect_plugin("fake-connect") is instance
+
+
+def test_decision_adapters_take_plugins_too(registered):
+    from tests.llm.connect.plugin_fakes import FakePlugin
+
+    registered(
+        "fake-connect",
+        adapter=FakeAdapter,
+        settings=FakeSettings,
+        kind="decision",
+        connect=FakePlugin,
+    )
+    assert adapter_spec("fake-connect").kind == "decision"
+    assert isinstance(load_connect_plugin("fake-connect"), FakePlugin)
+
+
+def test_connect_plugin_is_imported_on_first_use(registered):
+    sys.modules.pop("tests.llm.connect.plugin_fakes", None)
+    registered(
+        "fake-connect",
+        adapter=FakeAdapter,
+        settings=FakeSettings,
+        connect="tests.llm.connect.plugin_fakes:FakePlugin",
+    )
+    assert "tests.llm.connect.plugin_fakes" not in sys.modules
+    load_adapter_classes("fake-connect")
+    assert "tests.llm.connect.plugin_fakes" not in sys.modules
+    plugin = load_connect_plugin("fake-connect")
+    assert type(plugin).__name__ == "FakePlugin"
+    assert "tests.llm.connect.plugin_fakes" in sys.modules
+
+
+@pytest.mark.parametrize(
+    ("target", "message"),
+    [
+        ("tests.llm.connect.not_there:Plugin", "is not available: importing"),
+        ("tests.llm.connect.plugin_fakes:Missing", "plugin_fakes:Missing does not exist"),
+        ("tests.llm.connect.plugin_fakes:BrokenPlugin", "could not be built: boom"),
+        ("tests.llm.connect.plugin_fakes:OtherPlugin", "is for adapter 'someone-else'"),
+        ("tests.llm.connect.plugin_fakes:NotAPlugin", "is not a ConnectPlugin"),
+    ],
+)
+def test_unusable_connect_plugin_is_a_config_failure(registered, target, message):
+    registered("fake-connect", adapter=FakeAdapter, settings=FakeSettings, connect=target)
+    with pytest.raises(ModelError) as info:
+        load_connect_plugin("fake-connect")
+    assert type(info.value) is ConfigError
+    assert message in info.value.message
+    assert "fake-connect" in info.value.message
+
+
+def test_connect_plugin_of_unknown_adapter_is_a_config_failure():
+    with pytest.raises(ConfigError, match="unknown adapter 'nope'"):
+        load_connect_plugin("nope")
+
+
+def test_a_row_says_how_connect_uses_its_adapter(registered):
+    from tests.llm.connect.plugin_fakes import FakePlugin
+
+    registered("fake-connect", adapter=FakeAdapter, settings=FakeSettings, connect=FakePlugin)
+    spec = adapter_spec("fake-connect")
+    assert (spec.connect_search, spec.connect_listing, spec.connect_label) == (
+        "native",
+        "openai",
+        None,
+    )
+    registered(
+        "fake-fallback",
+        adapter=FakeAdapter,
+        settings=FakeSettings,
+        connect=FakePlugin,
+        connect_search="fallback",
+        connect_listing="anthropic",
+        connect_label="Fake fallback",
+    )
+    spec = adapter_spec("fake-fallback")
+    assert (spec.connect_search, spec.connect_listing, spec.connect_label) == (
+        "fallback",
+        "anthropic",
+        "Fake fallback",
+    )
+
+
+@pytest.mark.parametrize(
+    ("row", "message"),
+    [
+        ({"connect_search": "first"}, "connect_search must be"),
+        ({"connect_listing": "google"}, "connect_listing must be"),
+    ],
+)
+def test_a_wrong_connect_role_is_refused(row, message):
+    with pytest.raises(ValueError, match=message):
+        register_adapter("fake-connect", adapter=FakeAdapter, settings=FakeSettings, **row)
+    assert "fake-connect" not in adapter_names()
+
+
+def test_connect_adapters_are_listed_in_table_order(registered):
+    from tests.llm.connect.plugin_fakes import FakePlugin
+
+    before = connect_adapters()
+    registered("fake-connect", adapter=FakeAdapter, settings=FakeSettings, connect=FakePlugin)
+    registered("fake-noplugin", adapter=FakeAdapter, settings=FakeSettings)
+    registered(
+        "fake-decide",
+        adapter=FakeAdapter,
+        settings=FakeSettings,
+        kind="decision",
+        connect=FakePlugin,
+    )
+    assert connect_adapters() == (*before, "fake-connect", "fake-decide")
+    assert connect_adapters("llm", "native")[-1] == "fake-connect"
+    assert "fake-connect" not in connect_adapters("llm", "fallback")
+    assert connect_adapters("decision")[-1] == "fake-decide"

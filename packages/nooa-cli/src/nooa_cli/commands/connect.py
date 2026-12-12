@@ -1,14 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The ``nooa connect`` command: set up, test and save a model entry from the terminal.
+"""The ``nooa connect`` command: set up, check and save a model entry from the terminal.
 
 This module only declares the Click command and checks that its options fit
-together. The work happens elsewhere: ``--stage`` runs one non-interactive step
-that prints JSON (``_connect_stages``), and without ``--stage`` the guided
-interactive setup runs (``_connect_wizard``). Both use the shared library
-``nooa.unifiedllm.connect``, whose module docstring defines the terms used here
-(model entry, API style, model listing, test call).
+together; it imports nothing of ``nooa`` until the command runs. ``--stage``
+runs one step without prompts and prints JSON (``_connect_stages``); without
+``--stage`` the guided setup runs (``_connect_wizard``). Both work through
+``nooa.llm.connect``: each adapter has a Connect plugin that says what to ask
+and which checks to send, and the checks go through the same adapter the
+runtime uses.
 """
+
+import dataclasses
 
 import click
 
@@ -44,6 +47,48 @@ class ConnectCommand(click.Command):
         return "\n".join(rendered)
 
 
+@dataclasses.dataclass
+class Options:
+    """The command's options after checking, as the stages and the guided setup read them.
+
+    ``base_url`` is ``--endpoint`` or the provider preset's address,
+    ``api_key_env`` the key variable (``None``: no key), ``answers`` the
+    ``--set`` values, ``media`` and ``levels`` the parsed lists, and
+    ``output`` the model config file to save to.
+    """
+
+    model: str | None = None
+    alias: str | None = None
+    edit_model: str | None = None
+    provider: str | None = None
+    provider_preset: object = None
+    base_url: str | None = None
+    api_key_env: str | None = None
+    api_key_env_given: bool = False
+    api_key: str | None = None
+    prompt_key: bool = False
+    adapter: str | None = None
+    kind: str = "llm"
+    answers: dict = dataclasses.field(default_factory=dict)
+    models_url: str | None = None
+    no_metadata: bool = False
+    litellm: bool = False
+    no_catalogue: bool = False
+    catalogue_model: str | None = None
+    levels: list | None = None
+    media: list | None = None
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    probe: str = "all"
+    budget_tokens: int | None = None
+    save_checks: str | None = None
+    input_file: str | None = None
+    output: object = None
+    working_dir: str | None = None
+    output_given: bool = False
+    yes: bool = False
+
+
 @click.command(cls=ConnectCommand)
 @click.argument("model", required=False)
 @click.option(
@@ -51,186 +96,100 @@ class ConnectCommand(click.Command):
     is_flag=False,
     flag_value="",
     default=None,
-    help="Edit an existing alias; omit NAME to select from the registry.",
+    help="Edit a saved alias; omit NAME to choose one.",
 )
 @click.option(
-    "--stage", type=click.Choice(STAGES), help="Run one non-interactive stage; emit JSON and exit."
+    "--stage", type=click.Choice(STAGES), help="Run one step without prompts; print JSON and exit."
 )
 @click.option(
     "--input",
     "input_file",
     type=click.Path(exists=True, dir_okay=False),
-    help="JSON plan/result to save with --stage save.",
+    help="JSON report of --stage check (or plan) to write with --stage save.",
 )
 @click.option(
     "--provider",
     help="Connection preset: nvidia, hub (NVIDIA Inference Hub), openai, anthropic, google, openrouter, or custom.",
 )
-@click.option("--as", "alias", help="Local model alias to save (otherwise prompted).")
-@click.option("--endpoint", help="API base URL, or full decision request URL (otherwise prompted).")
+@click.option("--as", "alias", help="Alias to save the model as (otherwise prompted).")
 @click.option(
-    "--systemone-endpoint",
-    help="Full System One request URL to include in API discovery for a custom server.",
+    "--endpoint",
+    help="API base URL; for systemone-decisions the full decisions URL (otherwise prompted).",
 )
 @click.option(
-    "--share-interface-key",
-    is_flag=True,
-    help="Explicitly allow mixed interface checks to share the inference key across origins.",
+    "--adapter",
+    help="The adapter to use, such as openai-chat, openai-responses, anthropic-messages, litellm-chat or systemone-decisions; otherwise Connect finds the adapters the endpoint speaks.",
 )
 @click.option(
-    "--api-style",
-    type=click.Choice(["chat", "responses", "anthropic", "systemone", "openai"]),
-    help=(
-        "Request interface used by this model route. systemone and openai are "
-        "decision-model interfaces (System One, or OpenAI's /v1/decisions)."
-    ),
+    "--kind",
+    type=click.Choice(["llm", "decision"]),
+    default=None,
+    help="What to set up: an LLM (default) or a decision model. Implied by --adapter.",
+)
+@click.option(
+    "--set",
+    "settings",
+    multiple=True,
+    metavar="KEY=VALUE",
+    help="An adapter setting, such as --set max_completion_tokens=8192 (value read as YAML); repeatable.",
 )
 @click.option(
     "--api-key-env",
-    help="Name of the environment variable holding your key (otherwise prompted).",
-)
-@click.option(
-    "--catalogue-model", help="Explicit OpenRouter metadata ID; stages require --catalogue-file."
-)
-@click.option(
-    "--catalogue-file",
-    type=click.Path(exists=True, dir_okay=False),
-    help="Read a saved OpenRouter catalogue offline for plan/check stages; exact mapping only.",
-)
-@click.option(
-    "--discovery-file",
-    type=click.Path(exists=True, dir_okay=False),
-    help="JSON output from --stage discover; reuse endpoint limits without another request.",
-)
-@click.option(
-    "--models-url", help="Full shared catalogue GET URL; required for custom decision listing."
-)
-@click.option(
-    "--listing-style",
-    type=click.Choice(["chat", "responses", "anthropic"]),
-    help="How the model list authenticates and pages results; choose separately from --api-style.",
-)
-@click.option(
-    "--discovery-api-key-env",
-    help="Catalogue key variable; - for no authentication. Required for a different origin.",
+    help="Name of the environment variable holding your key; empty for no key (otherwise prompted).",
 )
 @click.option("--prompt-key", is_flag=True, help="Read a masked key; offer to save it at the end.")
+@click.option("--models-url", help="Full URL of the model listing, if not <endpoint>/models.")
 @click.option(
     "--no-metadata",
     is_flag=True,
-    help="Bypass all metadata GETs; supply the exact model and known interface. Testing remains optional.",
+    help="Read no model listing or catalogue; give the exact MODEL.",
 )
 @click.option(
     "--server-metadata",
     type=click.Choice(["listing", "litellm"]),
     default="listing",
-    help="Reuse model listing, or validate public LiteLLM OpenAPI then fetch one selected model group. Hub preset validates LiteLLM automatically.",
+    help="Read the model listing, or also a LiteLLM proxy's model details (the Hub preset does this).",
 )
-@click.option("--no-catalogue", is_flag=True, help="Do not fetch public model metadata.")
+@click.option("--no-catalogue", is_flag=True, help="Do not read the public model catalogue.")
 @click.option(
-    "--reasoning-template",
-    type=click.Choice(["effort", "adaptive", "budget", "toggle", "thinking"]),
-    help="Reasoning settings to try on this server.",
+    "--catalogue-model", help="The OpenRouter catalogue record to read facts from, if not MODEL."
 )
 @click.option("--levels", help="Comma-separated reasoning levels to check.")
 @click.option(
-    "--levels-file",
-    type=click.Path(exists=True, dir_okay=False),
-    help="YAML mapping from labels to complete request settings.",
+    "--test-media-inputs",
+    help="Media kinds to check (image,pdf,audio,video; - for none); default: what the listing advertises.",
 )
 @click.option(
     "--context-window",
     type=click.IntRange(min=1),
-    help="Known context window size to save (tokens).",
+    help="The model's context window (tokens), if the listing doesn't say.",
+)
+@click.option(
+    "--max-output-tokens",
+    type=click.IntRange(min=1),
+    help="The longest reply the model can give (tokens), if the listing doesn't say.",
 )
 @click.option(
     "--probe",
     type=click.Choice(["all", "minimal", "none"]),
     default="all",
     show_default=True,
-    help="All checks, connection only, or no model calls.",
-)
-@click.option("--no-probe", is_flag=True, help="Save an untested entry without model calls.")
-@click.option(
-    "--no-cache",
-    is_flag=True,
-    help="Disable explicit chat cache options/markers for this profile; provider automatic caching is unchanged.",
+    help="All checks, the basic check only, or no model calls (saves an untested entry).",
 )
 @click.option(
     "--budget-tokens",
     type=click.IntRange(min=1),
-    help="Token budget for tests (default: unlimited).",
+    help="Token budget for the checks (default: unlimited).",
 )
 @click.option(
-    "--output-tokens",
-    type=click.IntRange(1, 4096),
-    # Same value as nooa.unifiedllm.connect.DISCOVERY_OUTPUT_TOKENS, written out so
-    # the CLI need not import nooa.unifiedllm at load; a test keeps them equal.
-    default=2048,
-    show_default=True,
-    help="Reply limit for chat API discovery, before choosing the saved reply limit. Decision calls have no reply limit.",
-)
-@click.option(
-    "--reasoning-output-tokens",
-    type=click.IntRange(1, 32768),
-    default=4096,
-    show_default=True,
-    help="Deprecated compatibility option; reasoning checks use the saved reply limit.",
-)
-@click.option(
-    "--reasoning-level",
-    default=None,
-    help=(
-        "Effort/label probed when interfaces are also checked for reasoning. "
-        "Defaults to the first --levels entry, or 'medium'."
-    ),
-)
-@click.option(
-    "--max-tokens",
-    "--reply-tokens",
-    "reply_tokens",
-    type=click.IntRange(min=1),
-    help="Chat reply limit to save and use for checks. Decision calls have no reply limit.",
-)
-@click.option(
-    "--structured-output-mode",
-    type=click.Choice(["none", "auto", "anthropic"]),
-    default=None,
-    help="Completion-only structured output profile. anthropic uses native output_config.format; none/auto retain the legacy carrier. Omission preserves a same-route saved declaration.",
-)
-@click.option(
-    "--media-inputs",
-    help="Enable implemented inputs without testing (comma-separated): native Messages/Responses image,pdf; Chat image,audio,video,pdf; The NOOA decision client currently supports image attachments only. Empty or - turns media off.",
-)
-@click.option(
-    "--test-media-inputs",
-    help="Test image,audio,video,pdf inputs with generated samples. Decision models can test images only.",
-)
-@click.option(
-    "--decision-image-transport",
-    type=click.Choice(["json", "typesafe_multipart"]),
-    help="Choose how to send decision images: json or typesafe_multipart. System One image testing requires direct TypeSafe multipart and experimental opt-in.",
-)
-@click.option(
-    "--typesafe-danger-zone-images/--no-typesafe-danger-zone-images",
-    default=None,
-    help="Approve experimental TypeSafe multipart image requests.",
-)
-@click.option(
-    "--allow-unverified",
-    is_flag=True,
-    help="Stage save only: acknowledge a failed input report; writing does not verify it.",
-)
-@click.option("--show-config", is_flag=True, help="Show full YAML details before saving.")
-@click.option(
-    "--show-diagnostics",
-    is_flag=True,
-    help="Show the full troubleshooting handoff when wizard checks fail; stage JSON always includes it.",
+    "--save-checks",
+    type=click.Path(dir_okay=False),
+    help="Write the check record (names, results, usage; no keys or media) to this JSON file.",
 )
 @click.option(
     "--output",
     type=click.Path(dir_okay=False),
-    help="Registry path; defaults to the user llm_config.yaml. Mutually exclusive with --working-dir.",
+    help="Model config file to save to; default: the project's .nooa/model_config.yaml. Not with --working-dir.",
 )
 @click.option(
     "--working-dir",
@@ -240,16 +199,12 @@ class ConnectCommand(click.Command):
     # names a real directory. The command expands the path itself and then
     # checks that it exists.
     type=click.Path(file_okay=False, dir_okay=True, path_type=str),
-    help=(
-        "Save to this project's registry (<working-dir>/.nooa/llm_config.yaml) "
-        "instead of the user-global one — the project file NOOA reads when it runs "
-        "in <working-dir>. Mutually exclusive with --output."
-    ),
+    help="Save to this project's <working-dir>/.nooa/model_config.yaml. Not with --output.",
 )
 @click.option(
     "--yes",
     is_flag=True,
-    help="Approve the checks and save without prompting; supply the connection options.",
+    help="Run the checks and save without prompting (an existing alias is replaced).",
 )
 def command(
     model,
@@ -259,223 +214,135 @@ def command(
     provider,
     alias,
     endpoint,
-    systemone_endpoint,
-    share_interface_key,
-    api_style,
+    adapter,
+    kind,
+    settings,
     api_key_env,
     prompt_key,
-    catalogue_model,
-    catalogue_file,
-    discovery_file,
     models_url,
-    listing_style,
-    discovery_api_key_env,
-    no_catalogue,
     no_metadata,
     server_metadata,
-    reasoning_template,
+    no_catalogue,
+    catalogue_model,
     levels,
-    levels_file,
-    context_window,
-    probe,
-    no_probe,
-    no_cache,
-    budget_tokens,
-    output_tokens,
-    reasoning_output_tokens,
-    reasoning_level,
-    reply_tokens,
-    structured_output_mode,
-    media_inputs,
     test_media_inputs,
-    decision_image_transport,
-    typesafe_danger_zone_images,
-    allow_unverified,
-    show_config,
-    show_diagnostics,
+    context_window,
+    max_output_tokens,
+    probe,
+    budget_tokens,
+    save_checks,
     output,
     working_dir,
     yes,
 ):
-    """Walk through model setup, check the connection, and save an alias.
+    """Set up a model: find the adapter its endpoint speaks, check what it supports, save an alias.
 
-    Run `uv run nooa connect` with no arguments for guided setup. Flags prefill
-    the answers; --yes requires MODEL, --as and either --provider or an
-    explicit --endpoint and --api-style.
-    MODEL is the exact endpoint model ID, without a LiteLLM routing prefix.
+    Run `nooa connect` with no arguments for guided setup. Options prefill
+    the answers; --yes needs MODEL, --as and --provider or --endpoint.
+    MODEL is the exact model id the endpoint expects.
     """
-    from ._connect_prompts import parse_media_inputs
+    from pathlib import Path
 
-    mode_set = structured_output_mode is not None
-    if mode_set and stage in {"discover", "catalogue", "model-info", "interfaces", "decision"}:
-        raise click.UsageError(
-            "--structured-output-mode is a Completion profile control; use a plan/check/save stage"
-        )
-    if mode_set and api_style in {"responses", "systemone", "openai"}:
-        raise click.UsageError("--structured-output-mode requires Completion (chat or anthropic)")
-    mode = None if structured_output_mode == "none" else structured_output_mode
-
-    if no_metadata and (catalogue_model or models_url or discovery_file or catalogue_file):
-        raise click.UsageError("--no-metadata cannot be combined with metadata mappings/files/URLs")
-    # --no-catalogue only skips automatic lookups; an explicit catalogue stage still runs.
-    if no_catalogue and stage == "model-info":
-        raise click.UsageError(
-            "--no-catalogue disables automatic server metadata; omit it for model-info"
-        )
-    if no_metadata and stage in {"discover", "catalogue", "model-info"}:
-        raise click.UsageError("--no-metadata disables metadata stages")
-    # Older usage passed --no-catalogue with an exact MODEL to skip all metadata
-    # requests; --no-metadata keeps that behaviour by also turning off the catalogue.
-    no_catalogue = no_catalogue or no_metadata
+    from . import _connect_flow as flow
+    from ._connect_registry import project_config_path
 
     try:
-        parse_media_inputs(media_inputs)
-        selected_tests = parse_media_inputs(test_media_inputs)
-    except ValueError as exc:
+        answers = flow.parse_sets(settings)
+        media = flow.parse_kinds(test_media_inputs)
+        parsed_levels = flow.parse_levels(levels)
+        found_preset = flow.preset(provider)
+        if adapter:
+            adapter_kind = flow.adapter_kind(adapter)
+            if kind is not None and kind != adapter_kind:
+                raise flow.FlowError(
+                    f"--adapter {adapter} sets up a {adapter_kind} model, not {kind}"
+                )
+            kind = adapter_kind
+    except flow.FlowError as exc:
         raise click.UsageError(str(exc)) from None
-    if test_media_inputs is not None:
-        if not selected_tests:
-            raise click.UsageError("--test-media-inputs requires at least one format")
-        if media_inputs is not None:
-            raise click.UsageError("Choose --test-media-inputs OR --media-inputs")
-        if no_probe or probe != "all":
-            raise click.UsageError("Media tests require --probe all without --no-probe")
-        if stage and stage not in {"plan", "media", "all"}:
-            raise click.UsageError("Media tests use --stage plan, media or all")
+    if no_metadata and (models_url or catalogue_model):
+        raise click.UsageError(
+            "--no-metadata cannot be combined with --models-url or --catalogue-model"
+        )
+    if no_metadata and stage in {"discover", "model-info"}:
+        raise click.UsageError("--no-metadata turns off the metadata stages")
+    if media is not None and probe != "all":
+        raise click.UsageError("--test-media-inputs needs --probe all")
+    if save_checks and stage not in (None, "check"):
+        raise click.UsageError("--save-checks applies to the full run or --stage check")
+    if input_file and stage != "save":
+        raise click.UsageError("--input requires --stage save")
+    if stage and edit_model is not None:
+        raise click.UsageError("--edit-model is for the guided setup, not --stage")
     if working_dir:
         if output:
             raise click.UsageError("--working-dir and --output are mutually exclusive.")
         if stage and stage != "save":
             raise click.UsageError(
-                "--working-dir only applies to the full interactive run or --stage save; "
-                "other stages emit JSON and never write a registry file."
+                "--working-dir only applies to the full run or --stage save; "
+                "other stages print JSON and never write a file."
             )
-        from pathlib import Path
-
-        from nooa import paths
-
         resolved_dir = Path(working_dir).expanduser().resolve()
         # Click runs its file_okay/dir_okay checks only when the raw, unexpanded
         # argument already exists, so a "~"-relative path skips them. Check the
-        # expanded path here so a real file is reported as "not a directory"
-        # instead of "does not exist".
+        # expanded path here so a real file is reported as "not a directory".
         if not resolved_dir.exists():
             raise click.UsageError(f"--working-dir directory {str(resolved_dir)!r} does not exist.")
         if not resolved_dir.is_dir():
             raise click.UsageError(f"--working-dir path {str(resolved_dir)!r} is not a directory.")
-        output = str(resolved_dir / paths.DIR_NAME / "llm_config.yaml")
+        target = project_config_path(resolved_dir)
+    else:
+        target = Path(output).expanduser() if output else project_config_path()
+    opts = Options(
+        model=model,
+        alias=alias,
+        edit_model=edit_model,
+        provider=provider,
+        provider_preset=found_preset,
+        base_url=endpoint or (found_preset.base_url if found_preset else None),
+        api_key_env=(api_key_env or None)
+        if api_key_env is not None
+        else (found_preset.api_key_env if found_preset else None),
+        api_key_env_given=api_key_env is not None,
+        prompt_key=prompt_key,
+        adapter=adapter,
+        kind=kind or "llm",
+        answers=answers,
+        models_url=models_url,
+        no_metadata=no_metadata,
+        litellm=server_metadata == "litellm" or provider == "hub",
+        no_catalogue=no_catalogue or no_metadata,
+        catalogue_model=catalogue_model,
+        levels=parsed_levels,
+        media=media,
+        context_window=context_window,
+        max_output_tokens=max_output_tokens,
+        probe=probe,
+        budget_tokens=budget_tokens,
+        save_checks=save_checks,
+        input_file=input_file,
+        output=target,
+        working_dir=working_dir,
+        output_given=bool(output),
+        yes=yes,
+    )
     from nooa.tracing import quiet_trace_target
 
-    # Test calls create model clients, which may turn on tracing automatically.
+    # Check calls build model clients, which may turn on tracing automatically.
     # Silence the tracing setup so its "OTel tracing enabled" line does not
     # appear in the middle of the connect output.
     with quiet_trace_target():
         if stage:
             from ._connect_stages import run_stage
 
-            code = run_stage(
-                stage,
-                server_metadata=server_metadata,
-                no_metadata=no_metadata,
-                model=model,
-                alias=alias,
-                endpoint=endpoint,
-                systemone_endpoint=systemone_endpoint,
-                share_interface_key=share_interface_key,
-                api_style=api_style,
-                api_key_env=api_key_env,
-                budget_tokens=budget_tokens,
-                output_tokens=output_tokens,
-                reasoning_output_tokens=reasoning_output_tokens,
-                reasoning_template=reasoning_template if stage == "interfaces" else None,
-                reasoning_level=reasoning_level,
-                reply_tokens=reply_tokens,
-                cache_enabled=False if no_cache else None,
-                structured_output_mode=mode,
-                structured_output_mode_set=mode_set,
-                media_inputs=media_inputs,
-                test_media_inputs=test_media_inputs,
-                decision_image_transport=decision_image_transport,
-                typesafe_danger_zone_images=typesafe_danger_zone_images,
-                levels_file=levels_file,
-                context_window=context_window,
-                input_file=input_file,
-                output=output,
-                yes=yes,
-                allow_unverified=allow_unverified,
-                prompt_key=prompt_key,
-                catalogue_file=catalogue_file,
-                catalogue_model=catalogue_model,
-                discovery_file=discovery_file,
-                models_url=models_url,
-                listing_style=listing_style,
-                discovery_api_key_env=discovery_api_key_env,
-                invalid_options=[
-                    name
-                    for name, used in {
-                        "--no-probe": no_probe,
-                        "--probe": probe != "all",
-                        "--provider": provider,
-                        "--catalogue-model": catalogue_model and not catalogue_file,
-                        "--reasoning-template": reasoning_template and stage != "interfaces",
-                        "--reasoning-level": reasoning_level and stage != "interfaces",
-                        "--levels": levels,
-                        "--show-config": show_config,
-                        "--edit-model": edit_model is not None,
-                    }.items()
-                    if used
-                ],
-                working_dir=bool(working_dir),
-            )
-            raise click.exceptions.Exit(code)
-        if allow_unverified:
-            raise click.UsageError("--allow-unverified requires --stage save")
-        if input_file:
-            raise click.UsageError("--input requires --stage save")
-        if catalogue_file:
-            raise click.UsageError("--catalogue-file requires a plan/check --stage")
+            if prompt_key:
+                if not opts.api_key_env:
+                    raise click.UsageError(
+                        "--prompt-key with --stage needs --api-key-env NAME: the variable the "
+                        "entry reads the key from (or a --provider preset that names one)"
+                    )
+                opts.api_key = click.prompt("API key", hide_input=True, err=True) or None
+            raise click.exceptions.Exit(run_stage(stage, opts))
         from ._connect_wizard import run_wizard
 
-        run_wizard(
-            model=model,
-            edit_model=edit_model,
-            provider=provider,
-            alias=alias,
-            endpoint=endpoint,
-            systemone_endpoint=systemone_endpoint,
-            share_interface_key=share_interface_key,
-            api_style=api_style,
-            api_key_env=api_key_env,
-            prompt_key=prompt_key,
-            catalogue_model=catalogue_model,
-            discovery_file=discovery_file,
-            models_url=models_url,
-            listing_style=listing_style,
-            discovery_api_key_env=discovery_api_key_env,
-            no_catalogue=no_catalogue,
-            no_metadata=no_metadata,
-            server_metadata=server_metadata,
-            reasoning_template=reasoning_template,
-            reasoning_level=reasoning_level,
-            levels=levels,
-            levels_file=levels_file,
-            context_window=context_window,
-            probe=probe,
-            no_probe=no_probe,
-            budget_tokens=budget_tokens,
-            output_tokens=output_tokens,
-            reasoning_output_tokens=reasoning_output_tokens,
-            reply_tokens=reply_tokens,
-            cache_enabled=False if no_cache else None,
-            structured_output_mode=mode,
-            structured_output_mode_set=mode_set,
-            media_inputs=media_inputs,
-            test_media_inputs=test_media_inputs,
-            decision_image_transport=decision_image_transport,
-            typesafe_danger_zone_images=typesafe_danger_zone_images,
-            show_config=show_config,
-            show_diagnostics=show_diagnostics,
-            output=output,
-            working_dir=working_dir,
-            yes=yes,
-        )
+        run_wizard(opts)

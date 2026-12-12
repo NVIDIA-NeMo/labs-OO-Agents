@@ -2,17 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Quickstart 13: Images with CodeAct and structured Predict analysis.
 
-Setup: run ``uv run nooa connect``, save a vision-capable route as ``vision``,
-and choose image in its media_inputs (YAML: ``media_inputs: [image]``).
-Connect also configures the reply token limit and known or supplied context size.
-Enable image inputs for the saved model before running this example.
+Setup: run ``uv run nooa connect`` and save a vision-capable model as
+``vision``. Connect checks image inputs and writes them into the entry's
+``capabilities.media``; the example needs ``media.image``.
 
 Usage:
   uv run python examples/quickstart/13_multimodal.py
   uv run python examples/quickstart/13_multimodal.py --model vision --config FILE
 
-Without --config, the saved aliases use normal registry discovery. --config
-reloads only FILE. Importing this module neither constructs a client nor runs it.
+Without --config, the alias is read from the standard model config files;
+with it, from FILE only. Importing this module neither loads a model nor runs it.
 """
 
 import argparse
@@ -22,9 +21,9 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from nooa import Agent, hidden, strategy
+from nooa.llm import LLM, Need, close_llm_connections, load_llm
 from nooa.media import Image
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm import UnifiedLLM, get_llm_client, reload_registry
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 
@@ -55,14 +54,8 @@ class ImageAnalyzer(Agent):
 
 
 @hidden
-async def run_example(llm: UnifiedLLM) -> None:
-    """Run both image paths; the caller owns the injected client."""
-    if "image" not in llm.media_inputs:
-        raise ValueError(
-            "This example requires media_inputs: [image]. Run `uv run nooa connect`, "
-            "save a vision-capable alias (default: vision), and enable image inputs."
-        )
-
+async def run_example(llm: LLM) -> None:
+    """Run both image paths with ``llm``."""
     print(f"Model: {llm.model}\n")
     # CodeAct's default prefill calls show(image), attaching the image to the LLM turn.
     describer = ImageDescriber(llm=llm)
@@ -84,22 +77,21 @@ async def run_example(llm: UnifiedLLM) -> None:
 
 @hidden
 async def main(model: str = "vision", config: Path | None = None) -> None:
-    if config is not None:
-        if not config.is_file():
-            raise FileNotFoundError(f"Config file does not exist: {config}")
-        reload_registry(config)
-    llm = get_llm_client(model)
+    if config is not None and not config.is_file():
+        raise FileNotFoundError(f"Config file does not exist: {config}")
+    # A model without image inputs fails here, before any request.
+    llm = load_llm(model, config=config, require=Need.IMAGES)
     try:
         await run_example(llm)
     finally:
-        await llm.aclose()
+        await close_llm_connections()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--model", default="vision", help="Saved Connect alias (default: vision)")
-    parser.add_argument("--config", type=Path, help="Reload aliases from only this YAML file")
+    parser.add_argument("--model", default="vision", help="Saved alias (default: vision)")
+    parser.add_argument("--config", type=Path, help="Read the alias from only this YAML file")
     args = parser.parse_args()
     asyncio.run(main(args.model, args.config))

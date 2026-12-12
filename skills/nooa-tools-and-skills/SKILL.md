@@ -8,7 +8,7 @@ compatibility: nooa package; [mcp] extra for MCP
 
 For model onboarding or diagnostics, use
 [nooa-connect](../nooa-connect/SKILL.md), the canonical permission-first headless
-guide. Adding tools/skills does not authorize model checks or registry writes.
+guide. Adding tools/skills does not authorize model checks or model config writes.
 
 ## Methods are the tools
 
@@ -153,8 +153,9 @@ img = Image.from_file("photo.png")     # also .from_bytes(media_type=...), .from
 await MediaAgent().describe(img)
 ```
 
-Set the model's `media_inputs` to the formats your provider accepts, such as
-`[image, pdf]`. Formats left out are replaced with text notices in requests.
+The model takes the media kinds listed in its entry's `capabilities.media`
+(such as `image` and `pdf`). Kinds left out are replaced with text notices in
+requests.
 
 Predict and default CodeAct attach direct media arguments. While CodeAct runs,
 use `show(obj)` for media created by generated code or tools. Outside execution,

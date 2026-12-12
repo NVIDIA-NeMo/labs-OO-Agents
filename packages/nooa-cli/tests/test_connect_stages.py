@@ -1,521 +1,412 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Agent stage commands never prompt and share the real library/HTTP path."""
+"""``nooa connect --stage``: one step per run, JSON on stdout, no prompts, offline here."""
 
 import json
+import socket
 
-import httpx
 import pytest
 import yaml
 from click.testing import CliRunner
 from nooa_cli.commands.connect import command
 
-from nooa.unifiedllm import connect
-from tests.unifiedllm.connect.connect_http import mock_http, response_body
+from nooa.llm import load_llm
+from tests.llm.connect.chat_server import chat_endpoint, chat_handler
 
-BASE = [
-    "gpt-5.1",
-    "--endpoint",
-    "https://api.test/v1",
-    "--api-style",
-    "chat",
-    "--as",
-    "local",
-    "--api-key-env",
-    "STAGE_TEST_KEY",
-    "--max-tokens",
-    "2048",
-]
+KEY = "sk-stage-secret-123456"
+VLLM = ["qwen3", "--endpoint", "https://vllm.example/v1", "--api-key-env", "SERVER_KEY"]
 
 
-@pytest.mark.parametrize("stage", ["interfaces", "routing"])
-@pytest.mark.parametrize("pasted", [False, True])
-def test_full_stage_report_scrubs_key_accidentally_pasted_as_model(monkeypatch, stage, pasted):
-    secret = "private-active-test-key"
-    monkeypatch.setenv("STAGE_TEST_KEY", secret)
-    mock_http(monkeypatch, lambda request: httpx.Response(401))
-    options = [secret, *BASE[1:], "--stage", stage]
-    result = CliRunner().invoke(
-        command,
-        options + (["--prompt-key"] if pasted else []),
-        input=secret + "\n" if pasted else None,
-    )
-    assert result.exit_code == 1
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    """A server key in the environment, and no socket may be opened."""
+    monkeypatch.setenv("SERVER_KEY", KEY)
+
+    def blocked(*args, **kwargs):
+        raise AssertionError("a stage opened a socket")
+
+    monkeypatch.setattr(socket.socket, "connect", blocked)
+
+
+def stage(*args, input=None):
+    result = CliRunner().invoke(command, list(args), input=input)
     report = json.loads(result.stdout)
-    assert secret not in result.output
-    assert set(report) == {
-        "version",
-        "stage",
-        "ok",
-        "data",
-        "checks",
-        "error",
-        "run_context",
-        "warnings",
-        "diagnostic_prompt",
+    assert KEY not in result.output
+    return result, report
+
+
+def test_find_lists_the_adapters_the_endpoint_speaks():
+    with chat_endpoint() as bodies:
+        result, report = stage(*VLLM, "--no-metadata", "--stage", "find")
+    assert result.exit_code == 0, result.output
+    assert report["version"] == 2 and report["ok"] is True
+    data = report["data"]
+    assert data["adapters"] == ["openai-chat"]
+    assert data["fallback"] is False
+    assert [d["adapter"] for d in data["detections"]] == [
+        "openai-chat",
+        "openai-responses",
+        "anthropic-messages",
+    ]
+    assert [len(b) for b in bodies.values()] == [1, 1, 1]
+
+
+def test_find_with_nothing_working_is_not_ok_and_a_refused_key_fails_that_adapter():
+    with chat_endpoint(chat_handler(auth=False)):
+        result, report = stage(
+            *VLLM, "--no-metadata", "--stage", "find", "--adapter", "openai-chat"
+        )
+    assert result.exit_code == 1
+    data = report["data"]
+    assert data["adapters"] == []
+    # the other APIs answered 404, so the search went on; no LiteLLM fallback after a refused key
+    assert data["stopped"] == "" and data["fallback"] is False
+    assert [d["error"] for d in data["detections"]][0] == "AuthError"
+
+
+def test_plan_sends_nothing_and_lists_questions_and_checks():
+    result, report = stage(
+        *VLLM,
+        "--no-metadata",
+        "--stage",
+        "plan",
+        "--adapter",
+        "openai-chat",
+        "--set",
+        "max_completion_tokens=4096",
+        "--levels",
+        "low,high",
+        "--test-media-inputs",
+        "-",
+    )
+    assert result.exit_code == 0, result.output
+    data = report["data"]
+    assert data["settings"] == {
+        "model": "qwen3",
+        "base_url": "https://vllm.example/v1",
+        "api_key_env": "SERVER_KEY",
+        "max_completion_tokens": 4096,
     }
-    assert all("request" not in check for check in report["checks"].values())
+    names = [check["name"] for check in data["checks"]]
+    assert names[0] == "text"
+    assert "reasoning:low" in names and "reasoning:medium" not in names
+    assert not any(name.startswith("media:") for name in names)
+    assert data["questions"][0]["key"] == "max_completion_tokens"
+    assert data["token_estimate"] == sum(c["token_estimate"] for c in data["checks"])
 
 
-def test_explicit_prompt_key_keeps_stage_json_clean(monkeypatch):
-    monkeypatch.delenv("STAGE_TEST_KEY", raising=False)
-    sent = []
-
-    def handle(request):
-        sent.append(request)
-        assert request.headers["authorization"] == "Bearer pasted-test-key"
-        return httpx.Response(200, json=response_body("chat"))
-
-    mock_http(monkeypatch, handle)
-    result = CliRunner().invoke(
-        command, [*BASE, "--stage", "routing", "--prompt-key"], input="pasted-test-key\n"
-    )
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)["ok"] is True
-    assert len(sent) == 1
-    assert "pasted-test-key" not in result.output
-
-
-@pytest.mark.parametrize(
-    "stage,count", [("routing", 1), ("tools", 1), ("reasoning", 2), ("session", 3), ("all", 7)]
-)
-def test_each_check_stage_is_independent_json(monkeypatch, tmp_path, stage, count):
-    monkeypatch.setenv("STAGE_TEST_KEY", "test-secret")
-    requests = []
-
-    def handle(request):
-        body = json.loads(request.content)
-        requests.append(body)
-        data = response_body("chat")
-        if body["messages"][0]["content"] == connect.REASONING_CHECK_PROMPT:
-            data["choices"][0]["message"]["content"] = "B G D A C E F H"
-        data["choices"][0]["message"]["reasoning_content"] = "private reasoning"
-        data["usage"]["prompt_tokens_details"] = {"cached_tokens": 15}
-        if any(t["function"]["name"] == "probe_tool" for t in body.get("tools", [])):
-            data["choices"][0]["finish_reason"] = "tool_calls"
-            data["choices"][0]["message"]["tool_calls"] = [
-                {
-                    "id": "c1",
-                    "type": "function",
-                    "function": {"name": "probe_tool", "arguments": '{"value":"ok"}'},
-                }
-            ]
-        return httpx.Response(200, json=data)
-
-    mock_http(monkeypatch, handle)
-    path = tmp_path / "levels.yaml"
-    path.write_text("high: {reasoning_effort: high}\nlow: {reasoning_effort: low}\n")
-    args = [*BASE, "--stage", stage, "--levels-file", str(path)]
-    result = CliRunner().invoke(command, args, input="")
-    assert result.exit_code == 0, result.output
-    report = json.loads(result.stdout)
-    assert report["ok"] is True
-    assert report["version"] == 1
-    assert report["diagnostic_prompt"] is None
-    assert len(requests) == count
-    assert "private reasoning" not in result.output
-    assert "Approve" not in result.output
-    assert all(
-        body.get("max_tokens", body.get("max_completion_tokens")) == 2048
-        for i, body in enumerate(requests)
-    )
-    if stage == "reasoning":
-        assert [body["reasoning_effort"] for body in requests] == ["high", "low"]
-        assert all(
-            body["messages"][0]["content"] == connect.REASONING_CHECK_PROMPT for body in requests
-        )
-        assert all(record["answer_correct"] is True for record in report["checks"].values())
-
-
-def test_failure_is_json_with_safe_agent_handoff(monkeypatch):
-    monkeypatch.setenv("STAGE_KEY", "secret-value")
-    mock_http(
-        monkeypatch,
-        lambda request: httpx.Response(401, json={"error": {"message": "secret-value rejected"}}),
-    )
-    result = CliRunner().invoke(
-        command, [*BASE, "--stage", "routing", "--api-key-env", "STAGE_KEY"]
-    )
+def test_plan_takes_the_presets_adapter_but_a_custom_server_needs_one():
+    _, report = stage("m", "--provider", "anthropic", "--no-metadata", "--stage", "plan")
+    assert report["data"]["adapter"] == "anthropic-messages"
+    assert report["data"]["settings"]["base_url"] == "https://api.anthropic.com"
+    result, report = stage(*VLLM, "--no-metadata", "--stage", "plan")
     assert result.exit_code == 1
-    report = json.loads(result.stdout)
-    assert report["checks"]["routing"]["status_code"] == 401
-    assert "Diagnose and fix" in report["diagnostic_prompt"]
-    assert "STAGE_KEY" in report["diagnostic_prompt"]
-    assert "secret-value" not in result.output
-    assert "Give Feedback" not in result.output
+    assert "--adapter" in report["error"]["message"]
 
 
-def test_plan_then_explicit_save_has_no_http(monkeypatch, tmp_path):
-    mock_http(monkeypatch, lambda request: pytest.fail("No HTTP in plan or save"))
-    planned = CliRunner().invoke(command, [*BASE, "--stage", "plan"])
-    assert planned.exit_code == 0, planned.output
-    source = tmp_path / "plan.json"
-    source.write_text(planned.stdout)
-    target = tmp_path / "models.yaml"
-    saved = CliRunner().invoke(
-        command, ["--stage", "save", "--input", str(source), "--output", str(target)]
+def test_decision_adapters_plan_like_any_other():
+    _, report = stage(
+        "triage",
+        "--endpoint",
+        "https://decide.example/v1/decisions",
+        "--api-key-env",
+        "SERVER_KEY",
+        "--adapter",
+        "systemone-decisions",
+        "--stage",
+        "plan",
     )
-    assert saved.exit_code == 0, saved.output
-    assert yaml.safe_load(target.read_text())["models"]["local"]["model_name"] == "openai/gpt-5.1"
-    blocked = CliRunner().invoke(
-        command, ["--stage", "save", "--input", str(source), "--output", str(target)]
-    )
-    assert blocked.exit_code == 2
-    assert "Alias exists" in json.loads(blocked.stdout)["error"]["message"]
+    data = report["data"]
+    assert data["adapter"] == "systemone-decisions"
+    assert data["settings"]["endpoint"] == "https://decide.example/v1/decisions"
+    assert data["checks"][0]["name"] == "decision:yes_no"
 
 
-def test_decision_model_can_be_saved_without_network_calls(monkeypatch, tmp_path):
-    """The wizard saves a flat decision entry selected by client_type."""
-    mock_http(monkeypatch, lambda request: pytest.fail("No HTTP request expected"))
-    output = tmp_path / "llm_config.yaml"
-
-    result = CliRunner().invoke(
-        command,
-        [
-            "decision-model",
+def test_check_finds_the_adapter_runs_its_checks_and_keeps_the_record(tmp_path):
+    record = tmp_path / "checks.json"
+    with chat_endpoint():
+        result, report = stage(
+            *VLLM,
+            "--no-metadata",
+            "--context-window",
+            "32768",
+            "--levels",
+            "low,high",
+            "--test-media-inputs",
+            "-",
             "--as",
-            "decisions",
-            "--endpoint",
-            "https://decision.example/v1/systemone",
-            "--api-style",
-            "systemone",
-            "--api-key-env",
-            "DECISION_API_KEY",
-            "--no-probe",
-            "--no-catalogue",
-            "--yes",
-            "--output",
-            str(output),
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    entry = yaml.safe_load(output.read_text())["models"]["decisions"]
-    assert entry["model_name"] == "decision-model"
-    assert entry["client_type"] == "decision"
-    assert entry["api_style"] == "systemone"
-    assert entry["endpoint"] == "https://decision.example/v1/systemone"
-    assert entry["api_key_env"] == "DECISION_API_KEY"
-    assert "max_tokens" not in entry
-
-
-@pytest.mark.parametrize(
-    "args", [["--stage", "routing"], [*BASE, "--stage", "routing", "--no-probe"]]
-)
-def test_invalid_stage_options_fail_before_calls(monkeypatch, args):
-    mock_http(monkeypatch, lambda request: pytest.fail("Invalid options cannot send HTTP"))
-    result = CliRunner().invoke(command, args)
-    assert result.exit_code == 2
-    report = json.loads(result.stdout)
-    assert report["error"]["type"] == "UsageError"
-    assert report["diagnostic_prompt"]
-
-
-@pytest.mark.asyncio
-async def test_library_stage_rechecks_selected_probe_without_mutating_plan(monkeypatch):
-    from copy import deepcopy
-
-    sent = []
-
-    def handle(request):
-        sent.append(request)
-        return httpx.Response(200, json=response_body("chat"))
-
-    mock_http(monkeypatch, handle)
-    plan = connect.plan("local", "model", "chat", "https://api.test/v1", "")
-    prior = await connect.run(plan, approved="minimal", api_key="key")
-    from dataclasses import replace
-
-    plan = replace(plan, entry=prior.entry)
-    before = deepcopy(plan.entry)
-    await connect.check_stage(plan, "routing", api_key="key")
-    assert len(sent) == 2
-    assert plan.entry == before
-
-
-@pytest.mark.parametrize("stage", ["discover", "catalogue", "interfaces"])
-def test_discovery_stages_report_structured_results(monkeypatch, stage):
-    monkeypatch.setenv("STAGE_TEST_KEY", "test-secret")
-
-    def handle(request):
-        if request.method == "GET":
-            return httpx.Response(200, json={"data": [{"id": "model"}]})
-        if request.url.path.endswith("chat/completions"):
-            return httpx.Response(200, json=response_body("chat"))
-        return httpx.Response(404)
-
-    mock_http(monkeypatch, handle)
-    result = CliRunner().invoke(command, [*BASE, "--stage", stage])
-    assert result.exit_code == 0, result.output
-    report = json.loads(result.stdout)
-    assert report["ok"] is True
-    assert report["data"]
-
-
-def test_stage_catalogue_offers_fuzzy_suggestions_when_nothing_matches(monkeypatch):
-    """--stage catalogue used to call only match_models(), never
-    fuzzy_match_models() — the wizard's own "did you mean" fallback for a
-    gateway-routed model ID never reached this non-interactive JSON front
-    door used by scripts/agents.
-    """
-
-    async def catalogue():
-        return [{"id": "anthropic/claude-opus-5"}]
-
-    monkeypatch.setattr(connect, "catalogue", catalogue)
-    result = CliRunner().invoke(
-        command,
-        [
-            "aws/anthropic/bedrock-claude-opus-5",
+            "qwen",
             "--stage",
-            "catalogue",
-        ],
-    )
+            "check",
+            "--save-checks",
+            str(record),
+        )
     assert result.exit_code == 0, result.output
-    report = json.loads(result.stdout)
-    assert report["data"]["models"] == []
-    assert report["data"]["fuzzy_models"] == [{"id": "anthropic/claude-opus-5"}]
+    data = report["data"]
+    assert data["find"]["adapters"] == ["openai-chat"]
+    entry = data["entry"]
+    assert entry["adapter"] == "openai-chat"
+    assert entry["capabilities"] == {
+        "context_window": 32768,
+        "tools": True,
+        "reasoning_levels": ["low", "high"],
+    }
+    assert entry["response_format"] == "json_schema"
+    assert "# Optional preferences (defaults shown):" in data["yaml"]
+    assert {p["key"] for p in data["preferences"]} >= {"temperature", "max_completion_tokens"}
+    saved = json.loads(record.read_text())
+    assert [check["name"] for check in saved["checks"]] == [r["name"] for r in data["results"]]
+    assert KEY not in record.read_text()
 
 
-@pytest.mark.parametrize("stage", ["tools", "reasoning", "session"])
-def test_acceptance_without_feature_evidence_is_inconclusive(monkeypatch, tmp_path, stage):
-    monkeypatch.setenv("STAGE_TEST_KEY", "test-secret")
-    mock_http(monkeypatch, lambda request: httpx.Response(200, json=response_body("chat")))
-    levels = tmp_path / "levels.yaml"
-    levels.write_text("high: {reasoning_effort: high}\n")
-    result = CliRunner().invoke(command, [*BASE, "--stage", stage, "--levels-file", str(levels)])
-    assert result.exit_code == 1
-    report = json.loads(result.stdout)
-    assert not report["ok"]
-    assert report["diagnostic_prompt"]
-
-
-def test_stage_budget_exhaustion_and_missing_levels_are_actionable(monkeypatch):
-    monkeypatch.setenv("STAGE_TEST_KEY", "test-secret")
-    mock_http(monkeypatch, lambda request: pytest.fail("Neither case may send HTTP"))
-    result = CliRunner().invoke(command, [*BASE, "--stage", "routing", "--budget-tokens", "1"])
-    assert result.exit_code == 1
-    assert json.loads(result.stdout)["checks"]["routing"]["reason"] == "budget exhausted"
-    result = CliRunner().invoke(command, [*BASE, "--stage", "reasoning"])
-    assert result.exit_code == 2
-    assert "--levels-file" in json.loads(result.stdout)["error"]["message"]
-
-
-def test_agent_handoff_excludes_payloads_and_credential_url():
-    prompt = connect.diagnostic_prompt(
-        "routing",
-        {"api_key": "secret-value", "api_base": "https://user:secret-value@api.test/v1"},
-        {"routing": {"outcome": "rejected", "request": {"input": "OPAQUE-secret"}}},
-    )
-    assert "secret-value" not in prompt
-    assert "OPAQUE-secret" not in prompt
-    assert "invalid endpoint omitted" in prompt
-
-
-@pytest.mark.parametrize("entry", [None, [], {"api_key": "secret-value"}])
-def test_invalid_save_document_still_returns_safe_json(monkeypatch, tmp_path, entry):
-    mock_http(monkeypatch, lambda request: pytest.fail("Save must not send HTTP"))
-    source = tmp_path / "invalid.json"
-    target = tmp_path / "models.yaml"
-    source.write_text(json.dumps({"alias": "test", "entry": entry}))
-    result = CliRunner().invoke(
-        command, ["--stage", "save", "--input", str(source), "--output", str(target)]
-    )
-    assert result.exit_code == 2
-    assert json.loads(result.stdout)["diagnostic_prompt"]
-    assert "secret-value" not in result.output
-    assert not target.exists()
-
-
-def test_interfaces_stage_reports_reasoning_recommendation(monkeypatch):
-    """--stage interfaces --reasoning-template surfaces which interface to prefer.
-
-    An interface can accept ordinary calls and still never put a reasoning
-    item on the wire (e.g. Kimi/Qwen over Hub Responses without
-    reasoning.summary requested). recommended_style must reflect which
-    interface actually showed reasoning, not just the first one that worked.
-    """
-    monkeypatch.setenv("STAGE_TEST_KEY", "test-secret")
-    chat_reply = response_body("chat")
-    chat_reply["choices"][0]["message"]["reasoning_content"] = "Thinking it through."
-    responses_reply = response_body("responses")
-
-    def handle(request):
-        if request.url.path.endswith("chat/completions"):
-            return httpx.Response(200, json=chat_reply)
-        if request.url.path.endswith("/responses"):
-            return httpx.Response(200, json=responses_reply)
-        return httpx.Response(404)
-
-    mock_http(monkeypatch, handle)
-    result = CliRunner().invoke(
-        command,
-        [
-            *BASE[:3],
-            *BASE[5:],  # Omit --api-style to compare interfaces.
+def test_probe_minimal_sends_only_the_basic_check_and_none_sends_nothing():
+    with chat_endpoint() as bodies:
+        _, report = stage(
+            *VLLM,
+            "--no-metadata",
+            "--adapter",
+            "openai-chat",
             "--stage",
-            "interfaces",
-            "--reasoning-template",
-            "effort",
-            "--reasoning-level",
-            "medium",
-            "--reasoning-output-tokens",
-            "64",
-        ],
+            "check",
+            "--probe",
+            "minimal",
+        )
+    assert [r["name"] for r in report["data"]["results"]] == ["text"]
+    assert len(bodies["openai-chat"]) == 1
+    _, report = stage(
+        *VLLM, "--no-metadata", "--adapter", "openai-chat", "--stage", "check", "--probe", "none"
     )
+    assert report["ok"] is True and report["data"]["results"] == []
+    assert report["data"]["entry"]["capabilities"] == {}
+
+
+def test_a_budget_skips_the_checks_beyond_it():
+    with chat_endpoint():
+        _, report = stage(
+            *VLLM,
+            "--no-metadata",
+            "--adapter",
+            "openai-chat",
+            "--stage",
+            "check",
+            "--budget-tokens",
+            "900",
+        )
+    statuses = [r["status"] for r in report["data"]["results"]]
+    assert statuses[0] == "passed" and statuses[-1] == "skipped"
+    assert "token budget" in report["data"]["results"][-1]["detail"]
+
+
+def test_check_then_save_writes_an_entry_that_loads(tmp_path):
+    report_file = tmp_path / "check.json"
+    target = tmp_path / "model_config.yaml"
+    with chat_endpoint():
+        result = CliRunner().invoke(
+            command,
+            [
+                *VLLM,
+                "--no-metadata",
+                "--adapter",
+                "openai-chat",
+                "--as",
+                "qwen",
+                "--stage",
+                "check",
+            ],
+        )
+    report_file.write_text(result.stdout)
+    result, report = stage("--stage", "save", "--input", str(report_file), "--output", str(target))
     assert result.exit_code == 0, result.output
-    data = json.loads(result.stdout)["data"]
-    assert "chat" in data["accepted"] and "responses" in data["accepted"]
-    assert data["reasoning_observed"]["chat"] is True
-    assert data["reasoning_observed"]["responses"] is False
-    assert data["recommended_style"] == "chat"
+    assert report["data"] == {
+        "alias": "qwen",
+        "path": str(target),
+        "adapter": "openai-chat",
+        "replaced": False,
+        "untested": False,
+    }
+    text = target.read_text()
+    assert "# Optional preferences (defaults shown):" in text
+    assert yaml.safe_load(text)["models"]["qwen"]["capabilities"]["tools"] is True
+    assert load_llm("qwen", config=[target]).model == "qwen3"
 
 
-def test_reasoning_template_rejected_outside_interfaces_stage(monkeypatch):
-    monkeypatch.setenv("STAGE_TEST_KEY", "test-secret")
-    mock_http(monkeypatch, lambda request: pytest.fail("Rejected options must not send HTTP"))
-    result = CliRunner().invoke(
-        command, [*BASE, "--stage", "routing", "--reasoning-template", "effort"]
-    )
-    assert result.exit_code == 2
-    assert "--reasoning-template" in result.output
-
-
-def test_reasoning_level_rejected_outside_interfaces_stage(monkeypatch):
-    """--reasoning-level only means anything alongside --reasoning-template's
-    per-interface reasoning probe, same as --reasoning-template itself."""
-    monkeypatch.setenv("STAGE_TEST_KEY", "test-secret")
-    mock_http(monkeypatch, lambda request: pytest.fail("Rejected options must not send HTTP"))
-    result = CliRunner().invoke(command, [*BASE, "--stage", "routing", "--reasoning-level", "high"])
-    assert result.exit_code == 2
-    assert "--reasoning-level" in result.output
-
-
-DECISION_STAGE = [
-    "decision-model",
-    "--endpoint",
-    "https://decision.example/v1/systemone",
-    "--api-style",
-    "systemone",
-    "--as",
-    "decisions",
-]
-
-
-def test_decision_discover_stage_is_a_usage_error_without_http(monkeypatch):
-    mock_http(monkeypatch, lambda request: pytest.fail("No HTTP request expected"))
-
-    result = CliRunner().invoke(command, [*DECISION_STAGE, "--stage", "discover"])
-
-    assert result.exit_code == 2
-    assert "do not list decision models" in json.loads(result.stdout)["error"]["message"]
-
-
-def test_decision_discovery_file_is_a_usage_error(monkeypatch, tmp_path):
-    mock_http(monkeypatch, lambda request: pytest.fail("No HTTP request expected"))
-    discovery = tmp_path / "discovery.json"
-    discovery.write_text("{}")
-
+def test_save_replaces_an_existing_alias_only_with_yes(tmp_path):
+    plan_file = tmp_path / "plan.json"
+    target = tmp_path / "model_config.yaml"
+    target.write_text("models:\n  qwen:\n    adapter: openai-chat\n    model: old\n")
     result = CliRunner().invoke(
         command,
-        [*DECISION_STAGE, "--stage", "routing", "--discovery-file", str(discovery)],
+        [*VLLM, "--no-metadata", "--adapter", "openai-chat", "--as", "qwen", "--stage", "plan"],
     )
-
-    assert result.exit_code == 2
-    assert "--discovery-file" in json.loads(result.stdout)["error"]["message"]
-
-
-def test_decision_interfaces_stage_probes_only_systemone(monkeypatch):
-    requests = []
-
-    def handle(request):
-        requests.append(request)
-        return httpx.Response(
-            200,
-            json={"model": "decision-model", "answers": {"supported": {"noul": 0.7}}},
-        )
-
-    mock_http(monkeypatch, handle)
-
-    result = CliRunner().invoke(command, [*DECISION_STAGE, "--stage", "interfaces"])
-
+    plan_file.write_text(result.stdout)
+    result, report = stage("--stage", "save", "--input", str(plan_file), "--output", str(target))
+    assert result.exit_code == 1
+    assert "--yes" in report["error"]["message"]
+    assert "model: old" in target.read_text()
+    result, report = stage(
+        "--stage", "save", "--input", str(plan_file), "--output", str(target), "--yes"
+    )
     assert result.exit_code == 0, result.output
-    report = json.loads(result.stdout)
-    assert report["data"]["accepted"] == ["systemone"]
-    assert [str(request.url) for request in requests] == ["https://decision.example/v1/systemone"]
+    assert report["data"]["replaced"] is True and report["data"]["untested"] is True
+    assert yaml.safe_load(target.read_text())["models"]["qwen"]["model"] == "qwen3"
 
 
-def test_decision_interfaces_rerun_hint_keeps_systemone(monkeypatch):
-    mock_http(monkeypatch, lambda request: httpx.Response(503))
-
-    result = CliRunner().invoke(command, [*DECISION_STAGE, "--stage", "interfaces"])
-
-    report = json.loads(result.stdout)
-    rerun = json.dumps(report)
-    assert "--api-style systemone" in rerun
-    assert "--output-tokens" not in rerun
-
-
-def test_decision_interfaces_rejects_reasoning_template(monkeypatch):
-    mock_http(monkeypatch, lambda request: pytest.fail("No HTTP request expected"))
-
+def test_save_with_working_dir_writes_the_project_file(tmp_path):
+    plan_file = tmp_path / "plan.json"
     result = CliRunner().invoke(
         command,
-        [*DECISION_STAGE, "--stage", "interfaces", "--reasoning-template", "effort"],
+        [*VLLM, "--no-metadata", "--adapter", "openai-chat", "--as", "q", "--stage", "plan"],
     )
-
-    assert result.exit_code == 2
-    assert "do not apply to --api-style systemone" in json.loads(result.stdout)["error"]["message"]
-
-
-OPENAI_DECISION_STAGE = [
-    "gpt-6-luna",
-    "--endpoint",
-    "https://api.openai.com/v1/decisions",
-    "--api-style",
-    "openai",
-    "--as",
-    "decisions",
-]
-
-
-def test_openai_decision_interfaces_stage_probes_only_openai(monkeypatch):
-    bodies = []
-
-    def handle(request):
-        bodies.append(json.loads(request.content))
-        return httpx.Response(
-            200,
-            json={
-                "model": "gpt-6-luna",
-                "answers": [{"type": "predicate", "name": "supported", "probability": 0.7}],
-            },
-        )
-
-    mock_http(monkeypatch, handle)
-
-    result = CliRunner().invoke(command, [*OPENAI_DECISION_STAGE, "--stage", "interfaces"])
-
+    plan_file.write_text(result.stdout)
+    result, report = stage("--stage", "save", "--input", str(plan_file), "-w", str(tmp_path))
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)["data"]["accepted"] == ["openai"]
-    assert len(bodies) == 1
-    assert bodies[0]["questions"][0]["type"] == "predicate"
+    assert report["data"]["path"] == str(tmp_path / ".nooa" / "model_config.yaml")
 
 
-def test_openai_decision_interfaces_rerun_hint_keeps_openai(monkeypatch):
-    mock_http(monkeypatch, lambda request: httpx.Response(503))
+def test_save_refuses_an_entry_the_loader_refuses(tmp_path):
+    bad = tmp_path / "bad.json"
+    bad.write_text(
+        json.dumps({"data": {"alias": "x", "entry": {"adapter": "openai-chat", "nope": 1}}})
+    )
+    result, report = stage(
+        "--stage", "save", "--input", str(bad), "--output", str(tmp_path / "m.yaml")
+    )
+    assert result.exit_code == 1
+    assert report["error"]["type"] == "ConfigError"
+    assert not (tmp_path / "m.yaml").exists()
 
-    result = CliRunner().invoke(command, [*OPENAI_DECISION_STAGE, "--stage", "interfaces"])
 
-    rerun = json.dumps(json.loads(result.stdout))
-    assert "--api-style openai" in rerun
-    assert "--output-tokens" not in rerun
+def test_prompted_key_is_used_but_never_printed(monkeypatch):
+    monkeypatch.delenv("SERVER_KEY")
+    with chat_endpoint() as bodies:
+        result, report = stage(
+            *VLLM,
+            "--no-metadata",
+            "--adapter",
+            "openai-chat",
+            "--stage",
+            "check",
+            "--probe",
+            "minimal",
+            "--prompt-key",
+            input=KEY + "\n",
+        )
+    assert report["ok"] is True, result.output
+    assert report["data"]["entry"]["api_key_env"] == "SERVER_KEY"
+    assert len(bodies["openai-chat"]) == 1
 
 
-def test_openai_decision_discover_stage_is_a_usage_error(monkeypatch):
-    mock_http(monkeypatch, lambda request: pytest.fail("No HTTP request expected"))
+def test_an_unset_key_variable_is_an_error_before_any_call(monkeypatch):
+    monkeypatch.delenv("SERVER_KEY")
+    with chat_endpoint() as bodies:
+        result, report = stage(
+            *VLLM, "--no-metadata", "--adapter", "openai-chat", "--stage", "check"
+        )
+    assert result.exit_code == 1
+    assert "SERVER_KEY is not set" in report["error"]["message"]
+    assert bodies["openai-chat"] == []
 
-    result = CliRunner().invoke(command, [*OPENAI_DECISION_STAGE, "--stage", "discover"])
 
+def test_model_info_reports_the_listing_facts(monkeypatch):
+    from nooa_cli.commands import _connect_flow as flow
+
+    from nooa.llm.connect import ModelFacts
+
+    def facts(*args, **kwargs):
+        return flow.Facts(ModelFacts(context_window=131072, sources={"context_window": "endpoint"}))
+
+    monkeypatch.setattr(flow, "fetch_facts", facts)
+    result, report = stage(*VLLM, "--stage", "model-info")
+    assert result.exit_code == 0, result.output
+    assert report["data"]["facts"]["context_window"] == 131072
+
+
+def echo_key(body):
+    from tests.llm.connect.chat_server import refuse
+
+    return refuse(401, f"invalid api key {KEY}")
+
+
+def test_a_key_the_endpoint_echoes_is_in_neither_the_report_nor_the_record(tmp_path):
+    record = tmp_path / "checks.json"
+    with chat_endpoint(echo_key):
+        result, report = stage(
+            *VLLM,
+            "--no-metadata",
+            "--adapter",
+            "openai-chat",
+            "--stage",
+            "check",
+            "--save-checks",
+            str(record),
+        )
+    assert result.exit_code == 1
+    assert report["data"]["results"][0]["error"] == "AuthError"
+    assert "invalid api key ***" in report["data"]["results"][0]["detail"]
+    assert KEY not in record.read_text()
+
+
+@pytest.mark.parametrize("stage_name", ["check", "find", "discover"])
+def test_prompt_key_needs_the_variable_the_entry_reads(stage_name):
+    args = ["qwen3", "--endpoint", "https://vllm.example/v1", "--no-metadata"]
+    if stage_name == "discover":
+        args = args[1:3]
+    result = CliRunner().invoke(
+        command, [*args, "--stage", stage_name, "--prompt-key"], input=KEY + "\n"
+    )
     assert result.exit_code == 2
-    assert "do not list decision models" in json.loads(result.stdout)["error"]["message"]
+    assert "--prompt-key with --stage needs --api-key-env NAME" in result.output
+    assert "API key" not in result.output  # refused before the prompt
+
+
+def check_report(tmp_path, *args, handler=None):
+    """A ``--stage check`` report for ``qwen``, written to a file; returns its path."""
+    path = tmp_path / "check.json"
+    with chat_endpoint(handler):
+        result = CliRunner().invoke(
+            command,
+            [
+                *VLLM,
+                "--no-metadata",
+                "--adapter",
+                "openai-chat",
+                "--as",
+                "qwen",
+                "--stage",
+                "check",
+                *args,
+            ],
+        )
+    path.write_text(result.stdout)
+    return path
+
+
+def test_save_refuses_a_failed_check_report_unless_yes(tmp_path):
+    from tests.llm.connect.chat_server import refuse
+
+    target = tmp_path / "model_config.yaml"
+    failed = check_report(tmp_path, handler=lambda body: refuse(400, "model not served"))
+    assert json.loads(failed.read_text())["ok"] is False
+    result, report = stage("--stage", "save", "--input", str(failed), "--output", str(target))
+    assert result.exit_code == 1 and not target.exists()
+    assert "--yes" in report["error"]["message"]
+    result, report = stage(
+        "--stage", "save", "--input", str(failed), "--output", str(target), "--yes"
+    )
+    assert result.exit_code == 0, result.output
+    assert report["data"]["untested"] is False
+    # a report of its data alone is read the same way
+    data_only = tmp_path / "data.json"
+    data_only.write_text(json.dumps(json.loads(failed.read_text())["data"]))
+    result, report = stage(
+        "--stage", "save", "--input", str(data_only), "--output", str(tmp_path / "other.yaml")
+    )
+    assert result.exit_code == 1 and "basic check" in report["error"]["message"]
+
+
+def test_save_of_a_probe_none_report_is_untested(tmp_path):
+    target = tmp_path / "model_config.yaml"
+    unchecked = check_report(tmp_path, "--probe", "none")
+    result, report = stage("--stage", "save", "--input", str(unchecked), "--output", str(target))
+    assert result.exit_code == 0, result.output
+    assert report["data"]["untested"] is True

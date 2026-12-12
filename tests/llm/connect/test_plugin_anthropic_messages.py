@@ -1,0 +1,405 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The anthropic-messages Connect plugin: settings, checks on recorded replies, the written entry."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+import httpx2
+import pytest
+
+from nooa.llm import load_llm
+from nooa.llm.adapters.anthropic_messages import AnthropicMessagesSettings
+from nooa.llm.capabilities import Capabilities
+from nooa.llm.connect import ALIAS_MISSING, Endpoint, ModelFacts, merge_findings, write_entry
+from nooa.llm.connect.plugins.anthropic_messages import AnthropicMessagesConnect, budget_levels
+from nooa.llm.loader import read_llm_config
+from nooa.llm.registry import load_connect_plugin
+from tests.llm.adapters.anthropic_messages_recordings import (
+    error,
+    message,
+    text,
+    thinking,
+    tool_use,
+)
+from tests.llm.connect.plugin_http import run, served, statuses
+
+PLUGIN = AnthropicMessagesConnect()
+IMAGES = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+CITY = json.dumps({"name": "Paris", "country": "France"})
+
+
+def facts(**reasoning: Any) -> ModelFacts:
+    """A Models API record's facts; ``reasoning`` holds its thinking and effort flags."""
+    levels = ()
+    if reasoning.get("effort", {}).get("supported"):
+        levels = tuple(k for k, v in reasoning["effort"].items() if k != "supported" and v)
+    return ModelFacts(
+        context_window=200_000,
+        max_output_tokens=64_000,
+        media=("image", "pdf"),
+        reasoning_levels=levels,
+        reasoning=reasoning,
+    )
+
+
+OPUS = Endpoint(
+    model="claude-opus-4-5",
+    base_url="https://api.anthropic.com",
+    api_key_env="ANTHROPIC_API_KEY",
+    metadata=facts(
+        thinking={"supported": True, "types": {"adaptive": {"supported": True}}},
+        effort={
+            "supported": True,
+            "low": {"supported": True},
+            "medium": {"supported": True},
+            "high": {"supported": True},
+            "max": {"supported": True},
+        },
+    ),
+)
+SONNET = Endpoint(
+    model="claude-sonnet-4",
+    base_url="https://api.anthropic.com",
+    api_key_env="ANTHROPIC_API_KEY",
+    metadata=facts(
+        thinking={
+            "supported": True,
+            "types": {"enabled": {"supported": True}, "adaptive": {"supported": False}},
+        },
+        effort={"supported": False},
+    ),
+)
+GATEWAY = Endpoint(model="claude-x", base_url="https://gateway.example", api_key_env=None)
+
+
+def answer(*blocks: dict[str, Any], **kwargs: Any) -> httpx2.Response:
+    return httpx2.Response(200, json=message(*blocks, **kwargs)["json"])
+
+
+def refuse(text_: str) -> httpx2.Response:
+    body = error(400, "invalid_request_error", text_)
+    return httpx2.Response(body["status"], json=body["json"])
+
+
+def server(
+    *,
+    efforts: tuple[str, ...] = ("low", "medium", "high", "max"),
+    budgets: bool = True,
+    adaptive: bool = True,
+    effort_alone: bool = True,
+    images: tuple[str, ...] = tuple(IMAGES),
+    structured: bool = True,
+) -> Any:
+    """A Messages API server answering by what each body asks for.
+
+    ``effort_alone``: an effort without thinking is answered (without
+    thinking); else it is refused and needs adaptive thinking.
+    """
+
+    def handle(body: dict[str, Any]) -> httpx2.Response:
+        if body.get("tools"):
+            return answer(tool_use(name="record_city", city="Paris"))
+        output = body.get("output_config", {})
+        if "format" in output:
+            if not structured:
+                return refuse("output_config.format: Extra inputs are not permitted")
+            return answer(text(CITY))
+        blocks = [
+            block
+            for item in body["messages"]
+            for block in (item["content"] if isinstance(item["content"], list) else [])
+        ]
+        for block in blocks:
+            if block["type"] == "image":
+                if block["source"]["media_type"] not in images:
+                    return refuse("Could not process image")
+                return answer(text("Red."))
+            if block["type"] == "document":
+                return answer(text("MAPLE"))
+        mode = body.get("thinking", {}).get("type")
+        if mode == "adaptive" and not adaptive:
+            return refuse("thinking.type: adaptive is not supported for this model")
+        if "effort" in output:
+            if output["effort"] not in efforts:
+                return refuse(f"effort {output['effort']} is not supported")
+            if mode != "adaptive":
+                if not effort_alone:
+                    return refuse("effort needs thinking.type: adaptive for this model")
+                return answer(text("391"))
+            return answer(thinking("17 * 23 = 391"), text("391"), thinking_tokens=40)
+        if mode == "enabled":
+            if not budgets:
+                return refuse("thinking is not supported for this model")
+            assert body["thinking"]["budget_tokens"] < body["max_tokens"]
+            return answer(thinking("17 * 23 = 391"), text("391"), thinking_tokens=80)
+        return answer(text("OK"))
+
+    return handle
+
+
+def checked(endpoint: Endpoint, handler: Any, answers: dict[str, Any] | None = None):
+    settings = PLUGIN.settings(endpoint, answers or {})
+    known = PLUGIN.known_capabilities(endpoint, settings)
+    checks = PLUGIN.checks(endpoint, settings, known)
+    with served("anthropic-messages", handler, http=httpx2) as bodies:
+        results = run(PLUGIN, settings, checks)
+    entry = merge_findings(PLUGIN.adapter, settings, known, results)
+    return results, entry, bodies
+
+
+@pytest.fixture(autouse=True)
+def key(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+
+
+def test_the_table_names_the_plugin():
+    assert isinstance(load_connect_plugin("anthropic-messages"), AnthropicMessagesConnect)
+
+
+def test_settings_pass_the_schema():
+    settings = PLUGIN.settings(OPUS, {"max_tokens": 16_000})
+    assert settings == {
+        "model": "claude-opus-4-5",
+        "base_url": "https://api.anthropic.com",
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "max_tokens": 16_000,
+    }
+    AnthropicMessagesSettings(**settings)
+    AnthropicMessagesSettings(**PLUGIN.settings(GATEWAY, {}))
+    assert [q.key for q in PLUGIN.questions(OPUS)] == ["max_tokens"]
+
+
+def test_checks_have_no_json_object_role_audio_or_video():
+    names = [c.name for c in PLUGIN.checks(GATEWAY, PLUGIN.settings(GATEWAY, {}), {})]
+    assert names == [
+        "text",
+        "reasoning:low",
+        "reasoning:low:adaptive",
+        "reasoning:medium",
+        "reasoning:medium:adaptive",
+        "reasoning:high",
+        "reasoning:high:adaptive",
+        "tools",
+        "structured_output:structured_outputs",
+        *[f"media:{t}" for t in IMAGES],
+        "media:application/pdf",
+        "reasoning:low:budget",
+        "reasoning:medium:budget",
+        "reasoning:high:budget",
+    ]
+
+
+def test_levels_follow_the_record():
+    opus = [c.name for c in PLUGIN.checks(OPUS, PLUGIN.settings(OPUS, {}), {})]
+    assert [n for n in opus if n.startswith("reasoning") and n.count(":") == 1] == [
+        "reasoning:low",
+        "reasoning:medium",
+        "reasoning:high",
+        "reasoning:max",
+    ]
+    assert [n for n in opus if n.endswith(":budget")] == [
+        "reasoning:low:budget",
+        "reasoning:medium:budget",
+        "reasoning:high:budget",
+    ]
+    adaptive_only = Endpoint(
+        model="claude-next",
+        metadata=facts(
+            thinking={
+                "supported": True,
+                "types": {"adaptive": {"supported": True}, "enabled": {"supported": False}},
+            }
+        ),
+    )
+    names = [c.name for c in PLUGIN.checks(adaptive_only, {}, {})]
+    assert "reasoning:low" in names and not [n for n in names if n.endswith(":budget")]
+    no_thinking = Endpoint(model="claude-haiku", metadata=facts(thinking={"supported": False}))
+    names = [c.name for c in PLUGIN.checks(no_thinking, {}, {})]
+    assert not [n for n in names if n.startswith("reasoning")]
+
+
+def test_budget_levels_stay_below_the_ceiling():
+    assert budget_levels(8192) == {
+        "low": {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+        "medium": {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+        "high": {"thinking": {"type": "enabled", "budget_tokens": 4096}},
+    }
+    assert list(budget_levels(4096)) == ["low", "high"]
+    assert budget_levels(1024) == {}
+
+
+OPUS_CAPABILITIES = {
+    "context_window": 200_000,
+    "max_output_tokens": 64_000,
+    "tools": True,
+    "media": {
+        **{mime: {"inline": True, "url": False} for mime in IMAGES},
+        "application/pdf": {"inline": True, "url": False},
+    },
+    "reasoning_levels": ["low", "medium", "high"],
+}
+
+
+def efforts_sent(bodies: list[dict[str, Any]]) -> list[tuple[str, str | None]]:
+    return [
+        (b["output_config"]["effort"], b.get("thinking", {}).get("type"))
+        for b in bodies
+        if "effort" in b.get("output_config", {})
+    ]
+
+
+def test_opus_entry_with_effort_alone():
+    results, entry, bodies = checked(OPUS, server(efforts=("low", "medium", "high")))
+    found = statuses(results)
+    assert found["reasoning:max"] == found["reasoning:max:adaptive"] == "failed"
+    assert {found[f"reasoning:{level}:adaptive"] for level in ("low", "medium", "high")} == {
+        "skipped"
+    }
+    assert {s for n, s in found.items() if "reasoning" not in n} == {"passed"}
+    assert entry == {
+        "adapter": "anthropic-messages",
+        "model": "claude-opus-4-5",
+        "base_url": "https://api.anthropic.com",
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "structured_outputs": True,
+        "capabilities": OPUS_CAPABILITIES,
+    }
+    # each effort alone first; adaptive thinking only for the level refused that way
+    assert efforts_sent(bodies) == [
+        ("low", None),
+        ("medium", None),
+        ("high", None),
+        ("max", None),
+        ("max", "adaptive"),
+    ]
+    assert not [b for b in bodies if "thinking" in b and "effort" not in b.get("output_config", {})]
+
+
+def test_opus_entry_with_adaptive_thinking_when_effort_alone_fails():
+    results, entry, bodies = checked(
+        OPUS, server(efforts=("low", "medium", "high"), effort_alone=False)
+    )
+    found = statuses(results)
+    assert {found[f"reasoning:{level}"] for level in ("low", "medium", "high", "max")} == {"failed"}
+    assert [found[f"reasoning:{level}:adaptive"] for level in ("low", "medium", "high")] == [
+        "passed"
+    ] * 3
+    assert entry == {
+        "adapter": "anthropic-messages",
+        "model": "claude-opus-4-5",
+        "base_url": "https://api.anthropic.com",
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "thinking": {"type": "adaptive"},
+        "structured_outputs": True,
+        "capabilities": OPUS_CAPABILITIES,
+    }
+    # the feature checks after it ran with the thinking setting the entry gets
+    features = [b for b in bodies if "effort" not in b.get("output_config", {})][1:]
+    assert features and all(b["thinking"] == {"type": "adaptive"} for b in features)
+
+
+def test_structured_outputs_are_written_only_when_the_endpoint_takes_them():
+    results, entry, _ = checked(OPUS, server(structured=False))
+    assert statuses(results)["structured_output:structured_outputs"] == "failed"
+    assert "structured_outputs" not in entry  # output types are asked for in an instruction
+
+
+def test_sonnet_entry_with_budget_levels():
+    results, entry, bodies = checked(SONNET, server(adaptive=False))
+    assert set(statuses(results).values()) == {"passed"}
+    assert entry["capabilities"]["reasoning_levels"] == ["low", "medium", "high"]
+    assert entry["reasoning_settings"] == budget_levels(8192)
+    assert "thinking" not in entry
+    sent = [b["thinking"]["budget_tokens"] for b in bodies if "thinking" in b]
+    assert sent == [1024, 2048, 4096]
+    assert {b["max_tokens"] for b in bodies if "thinking" in b} == {8192}
+
+
+def test_a_ceiling_the_user_gave_sets_the_budgets():
+    _, entry, _ = checked(SONNET, server(adaptive=False), {"max_tokens": 32_000})
+    assert entry["max_tokens"] == 32_000
+    assert entry["reasoning_settings"]["high"] == {
+        "thinking": {"type": "enabled", "budget_tokens": 16_000}
+    }
+
+
+def test_a_gateway_without_thinking_or_some_images():
+    results, entry, _ = checked(
+        GATEWAY,
+        server(efforts=(), adaptive=False, budgets=False, images=("image/png", "image/jpeg")),
+    )
+    found = statuses(results)
+    assert found["media:image/gif"] == "failed"
+    assert {
+        found[f"reasoning:{level}{mode}"]
+        for level in ("low", "medium", "high")
+        for mode in ("", ":adaptive", ":budget")
+    } == {"failed"}
+    assert list(entry["capabilities"]["media"]) == ["image/png", "image/jpeg", "application/pdf"]
+    assert "reasoning_levels" not in entry["capabilities"]
+    assert "thinking" not in entry
+    assert entry["api_key_env"] is None
+
+
+def test_without_metadata_thinking_budgets_are_the_fallback_for_effort():
+    results, entry, bodies = checked(GATEWAY, server(efforts=(), adaptive=False))
+    found = statuses(results)
+    assert {found[f"reasoning:{level}:budget"] for level in ("low", "medium", "high")} == {"passed"}
+    assert entry["capabilities"]["reasoning_levels"] == ["low", "medium", "high"]
+    assert entry["reasoning_settings"] == budget_levels(8192)
+    assert "thinking" not in entry and "effort" not in entry
+    assert [
+        b["thinking"]["budget_tokens"] for b in bodies if "budget_tokens" in b.get("thinking", {})
+    ] == [1024, 2048, 4096]
+
+
+def test_no_budget_checks_once_an_effort_level_passed():
+    results, entry, bodies = checked(GATEWAY, server(efforts=("high",)))
+    found = statuses(results)
+    assert found["reasoning:high"] == "passed"
+    assert {found[f"reasoning:{level}:budget"] for level in ("low", "medium", "high")} == {
+        "skipped"
+    }
+    assert "reasoning_settings" not in entry
+    assert not [b for b in bodies if "budget_tokens" in b.get("thinking", {})]
+
+
+def test_written_entry_and_every_preference_load(tmp_path):
+    _, entry, _ = checked(SONNET, server(adaptive=False))
+    settings = {k: v for k, v in entry.items() if k != "capabilities"}
+    preferences = PLUGIN.preferences(settings, Capabilities(**entry["capabilities"]))
+    # no effort: the budget levels are sent by their reasoning_settings
+    assert [(p.key, p.default) for p in preferences] == [
+        ("max_tokens", 8192),
+        ("thinking", None),
+        ("cache_ttl", None),
+        ("automatic_cache", False),
+        ("disable_parallel_tool_use", None),
+    ]
+    path = tmp_path / "llm.yaml"
+    asyncio.run(write_entry(path, "sonnet", entry, expected=ALIAS_MISSING, preferences=preferences))
+    text_ = path.read_text()
+    assert "    # max_tokens: 8192" in text_
+    assert read_llm_config(path)["sonnet"] == entry
+    llm = load_llm("sonnet", config=[path], reasoning_level="high")
+    assert llm.reasoning_level == "high"
+
+
+def test_preferences_follow_the_entry():
+    _, entry, _ = checked(OPUS, server())
+    settings = {k: v for k, v in entry.items() if k != "capabilities"}
+    keys = [p.key for p in PLUGIN.preferences(settings, Capabilities(**entry["capabilities"]))]
+    assert "thinking" in keys  # adaptive thinking offered as a preference
+    assert "effort" in keys
+    _, entry, _ = checked(OPUS, server(effort_alone=False))
+    settings = {k: v for k, v in entry.items() if k != "capabilities"}
+    keys = [p.key for p in PLUGIN.preferences(settings, Capabilities(**entry["capabilities"]))]
+    assert "thinking" not in keys  # the entry sets it
+    small = Capabilities(max_output_tokens=4096)
+    prefs = {p.key: p.default for p in PLUGIN.preferences({}, small)}
+    assert prefs["max_tokens"] == 4096
+    assert "effort" not in prefs
