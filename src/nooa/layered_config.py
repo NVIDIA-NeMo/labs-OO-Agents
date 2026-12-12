@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared layered-config discovery for NVIDIA OO Agents.
 
-One mental model for *every* config file the project ships — LLM aliases
-(``llm_config.yaml``), host settings (``settings.yaml``), and secrets
-(``secrets.yaml``). All three live in the same directories, share the
-same precedence rules, and are discovered through the helpers here.
+One mental model for *every* config file the project ships — model
+aliases (``model_config.yaml``, read by ``nooa.llm.loader``; the old
+stack's ``llm_config.yaml`` too), host settings (``settings.yaml``), and
+secrets (``secrets.yaml``). All of them live in the same directories,
+share the same precedence rules, and are discovered through the helpers
+here.
 
 Precedence (low → high, last wins):
 
@@ -15,8 +17,11 @@ Precedence (low → high, last wins):
    (``~/.config/nooa/<filename>``).
 3. **Project** — ``get_project_dir(filename)``
    (``<project-root>/.nooa/<filename>``).
-4. **Env-var path override** — a comma-separated list of YAML paths in
-   the named environment variable (``NEMO_OO_LLM_CONFIG``,
+4. **Above-project paths** — paths a caller supplies as *above_project*
+   (none by default), e.g. the file of the workspace a session works in
+   when that is not the launch project.
+5. **Env-var path override** — a comma-separated list of YAML paths in
+   the named environment variable (``NOOA_MODEL_CONFIG``,
    ``NEMO_OO_SETTINGS``, ``NEMO_OO_SECRETS``). Highest priority so a
    shell session can override files without editing them.
 
@@ -24,7 +29,7 @@ Two entry points:
 
 - :func:`layered_paths` returns the priority-ordered, deduplicated list
   of existing YAML paths (lowest priority first). Use it when a
-  downstream consumer wants the *paths* (e.g. the LLM registry, which
+  downstream consumer wants the *paths* (e.g. the model loader, which
   does its own last-wins merge).
 - :func:`load_layered_yaml` reads those paths and deep-merges them into
   a single dict (last wins; ``null`` deletes a key). Use it for settings
@@ -87,6 +92,7 @@ def layered_paths(
     prepend: Iterable[Path] = (),
     project_dir: Path | None = None,
     include_project: bool = True,
+    above_project: Iterable[Path] = (),
 ) -> list[Path]:
     """Return existing config paths for *filename*, lowest priority first.
 
@@ -106,6 +112,9 @@ def layered_paths(
             served safely by one process.
         include_project: False leaves the project layer out (an untrusted
             workspace, see :mod:`nooa.workspace_trust`).
+        above_project: Paths placed above the project layer and below the
+            env-var layer, in priority order; non-existent entries are
+            dropped.
 
     Only files that exist are returned, each canonicalised via
     :meth:`pathlib.Path.resolve`. Env-var paths that don't exist log a
@@ -142,6 +151,11 @@ def layered_paths(
         project = _resolved_if_exists(project_path)
         if project is not None:
             _push(project)
+
+    for p in above_project:
+        resolved = _resolved_if_exists(p)
+        if resolved is not None:
+            _push(resolved)
 
     if env_var is not None:
         for raw, resolved in _env_paths(env_var):

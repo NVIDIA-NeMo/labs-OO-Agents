@@ -20,7 +20,6 @@ They are read again when a file in the chain is added, removed or changed.
 
 from __future__ import annotations
 
-import os
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -45,24 +44,17 @@ def model_config_files(workspace: Path) -> list[Path]:
     is left out unless the workspace is trusted, and the launch project's
     file unless the launch directory is (``nooa.workspace_trust``).
     """
+    from nooa.layered_config import layered_paths
     from nooa.llm import loader
     from nooa.workspace_trust import is_trusted, launch_project_trusted
 
-    chain = loader.model_config_files(include_project=launch_project_trusted())
     own = workspace_config_file(workspace)
-    if not own.is_file() or not is_trusted(workspace):
-        return chain
-    own = own.resolve()
-    env = {
-        Path(entry.strip()).expanduser().resolve()
-        for entry in os.environ.get(loader.MODEL_CONFIG_ENV, "").split(",")
-        if entry.strip()
-    }
-    if own in env:
-        return chain
-    rest = [path for path in chain if path != own]
-    at = next((index for index, path in enumerate(rest) if path in env), len(rest))
-    return [*rest[:at], own, *rest[at:]]
+    return layered_paths(
+        loader.MODEL_CONFIG_FILE,
+        loader.MODEL_CONFIG_ENV,
+        include_project=launch_project_trusted(),
+        above_project=[own] if is_trusted(workspace) else [],
+    )
 
 
 def _stamp(files: list[Path]) -> tuple[Any, ...]:
