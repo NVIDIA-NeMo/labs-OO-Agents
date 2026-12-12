@@ -81,3 +81,39 @@ async def test_rebuild_after_compaction_sends_one_consistent_request(middleware)
         first, retry = middleware_event_ids
         assert retry != first
         assert retry == agent.runtime._included_event_ids()
+
+
+async def test_the_recorded_system_prompt_is_the_one_middleware_sends():
+    from nooa.llm import Instructions, Output, Text
+    from nooa.llm.testing import fake_llm
+
+    llm = fake_llm(Output(parts=(Text(text="ok"),)))
+
+    class Prompted(Agent, llm=llm):
+        pass
+
+    agent = Prompted()
+    recorded = []
+    agent.event_manager.on("SystemPrompt", lambda event: recorded.append(event.content))
+
+    async def rewrite(ctx, nxt):
+        first, *rest = ctx.request.turns
+        assert isinstance(first, Instructions)
+        turns = (Instructions(text="rewritten by middleware"), *rest)
+        ctx.request = ctx.request.model_copy(update={"turns": turns})
+        return await nxt(ctx)
+
+    agent.event_manager.intercept("llm_call", rewrite)
+
+    async def answer():
+        pass
+
+    lt = _current_llm_var.set(llm)
+    mt = _current_method_var.set(answer)
+    try:
+        await agent.runtime.generate()
+    finally:
+        _current_llm_var.reset(lt)
+        _current_method_var.reset(mt)
+    assert recorded == ["rewritten by middleware"]
+    assert llm.requests[-1].turns[0].text == "rewritten by middleware"

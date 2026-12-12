@@ -256,8 +256,10 @@ async def test_render_borrows_existing_response_without_reading_storage_again(mo
     monkeypatch.setattr(agent.runtime, "_prepare_context", AsyncMock(return_value=blocks))
     read_again = Mock(side_effect=AssertionError("History must not be loaded a second time"))
     monkeypatch.setattr(agent.event_manager, "values", read_again)
-    messages = await agent.runtime._build_messages(type(agent).respond)
-    assert any(message is original for message in messages)
+    from nooa.llm.types import Output
+
+    request = await agent.runtime._build_request(type(agent).respond)
+    assert any(isinstance(turn, Output) for turn in request.turns)
     read_again.assert_not_called()
 
 

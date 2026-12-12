@@ -22,9 +22,9 @@ wraps such a client so it takes that path too:
 - the old client's response event is kept (``stored_turn``), so the stored
   turn is the object the client returned, as before, unless middleware
   replaced the response;
-- ``old_messages`` also gives the OpenAI-shaped trace view of a request that
-  middleware changed, and ``new_tool`` converts an old ``Tool`` that a caller
-  still passes;
+- only for an old client the renderer's messages are formatted a second
+  time, into the old list (``old_formatted_messages``); ``new_tool``
+  converts an old ``Tool`` that a caller still passes;
 - the old client's own errors and metrics hook are found here (``loaded_legacy``
   and the helpers below it), only once the old stack is imported, so the
   runtime itself never imports ``nooa.unifiedllm``.
@@ -51,7 +51,6 @@ from nooa.llm.types import (
     LLMUsage,
     Output,
     Tool,
-    ToolResult,
 )
 
 __all__ = [
@@ -63,6 +62,7 @@ __all__ = [
     "legacy_terminal_errors",
     "loaded_legacy",
     "new_tool",
+    "old_formatted_messages",
     "old_messages",
     "prebuilt_messages",
     "stored_turn",
@@ -92,8 +92,10 @@ _prebuilt_var: ContextVar[tuple[LLMRequest, list[Any]] | None] = ContextVar(
 
 
 @contextmanager
-def prebuilt_messages(request: LLMRequest, messages: list[Any]) -> Iterator[None]:
+def prebuilt_messages(request: LLMRequest, messages: list[Any] | None) -> Iterator[None]:
     """While the runtime sends ``request``, the old client receives ``messages`` for it.
+
+    ``messages`` None (the LLM is not an old client): nothing to do.
 
     ``messages`` is the old message list, stored turns included, so the old
     client receives exactly what it received before, including the stored
@@ -102,6 +104,9 @@ def prebuilt_messages(request: LLMRequest, messages: list[Any]) -> Iterator[None
     prefix) gets the same list plus the converted new turns; any other
     request is converted with ``old_messages``.
     """
+    if messages is None:
+        yield
+        return
     token = _prebuilt_var.set((request, messages))
     try:
         yield
@@ -261,7 +266,7 @@ def old_messages(turns: tuple[Any, ...]) -> list[Any]:
     """The old client's message list for ``turns``."""
     from nooa.llm_types import CacheBoundary as OldBoundary
     from nooa.llm_types import LLMResponse as StoredTurn
-    from nooa.runtime.media_capture import media_to_content_block
+    from nooa.runtime.request_view import turn_messages
 
     out: list[Any] = []
     for turn in turns:
@@ -273,42 +278,21 @@ def old_messages(turns: tuple[Any, ...]) -> list[Any]:
             # A stored turn, as the old client received it: it projects it itself.
             out.append(StoredTurn(parts=turn.parts, replay_scope=turn.replay_scope))
         elif isinstance(turn, Input):
-            pending: list[Any] = []
-            # A tool message carries text only (OpenAI chat), so the media of
-            # the tool results follow them in one user message.
-            tool_media: list[Any] = []
-            for part in turn.parts:
-                if isinstance(part, ToolResult):
-                    if pending:
-                        out.append(_user_message(pending, media_to_content_block))
-                        pending = []
-                    content = part.content
-                    if not isinstance(content, str):
-                        tool_media.extend(c for c in content if not isinstance(c, str))
-                        content = "".join(c for c in content if isinstance(c, str))
-                    out.append(
-                        {"role": "tool", "tool_call_id": part.tool_call_id, "content": content}
-                    )
-                else:
-                    if tool_media:
-                        out.append(_user_message(tool_media, media_to_content_block))
-                        tool_media = []
-                    pending.append(part)
-            if tool_media:
-                out.append(_user_message(tool_media, media_to_content_block))
-            if pending:
-                out.append(_user_message(pending, media_to_content_block))
+            out.extend(turn_messages(turn))
     return out
 
 
-def _user_message(parts: list[Any], to_block: Any) -> dict[str, Any]:
-    texts = [p for p in parts if isinstance(p, str)]
-    media = [p for p in parts if not isinstance(p, str)]
-    if not media:
-        return {"role": "user", "content": "".join(texts)}
-    content: list[dict[str, Any]] = [{"type": "text", "text": "".join(texts)}] if texts else []
-    content.extend(to_block(item) for item in media)
-    return {"role": "user", "content": content}
+def old_formatted_messages(llm: Any, rendered: list[Any]) -> list[Any] | None:
+    """For the bridge to an old client: the old formatter's message list of ``rendered``.
+
+    ``rendered`` is the renderer's neutral message list. None for any other
+    ``LLM``: only an old client needs the second rendering.
+    """
+    if not isinstance(llm, _LegacyClientLLM):
+        return None
+    from nooa.context_blocks.formatter import OpenAIProviderFormatter
+
+    return OpenAIProviderFormatter().format(rendered)
 
 
 def new_tool(tool: Any) -> Tool:

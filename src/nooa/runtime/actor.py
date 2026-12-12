@@ -55,7 +55,7 @@ from nooa.events import (
     SystemPrompt,
 )
 from nooa.llm.errors import ContextExceeded
-from nooa.llm_types import CacheBoundary, LLMResponse, LLMUsage
+from nooa.llm_types import LLMResponse, LLMUsage
 from nooa.runtime.cell_deadline import run_with_deadline
 from nooa.runtime.context_vars import (
     _current_event_format_var,
@@ -177,16 +177,17 @@ def _dynamic_context_trace_snapshot(items: tuple[Any, ...], messages: list[Any])
     return (message.content or "") if blocks else ""
 
 
-def _record_system_prompt(event_manager: Any, messages: list[Any], generation_id: str) -> None:
-    """Record the rendered system prompt for observability consumers (e.g. ATIF).
+def _record_system_prompt(event_manager: Any, turns: tuple[Any, ...], generation_id: str) -> None:
+    """Record the request's system prompt for observability consumers (e.g. ATIF).
 
-    Emits a :class:`SystemPrompt` event carrying ``messages[0].content``.
-    ``record=False`` keeps the snapshot out of the LLM-visible event timeline.
+    Emits a :class:`SystemPrompt` event carrying the leading ``Instructions``
+    turn's text. ``record=False`` keeps the snapshot out of the LLM-visible
+    event timeline.
     """
-    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
-        content = messages[0].get("content", "")
-        if not isinstance(content, str):
-            content = str(content)
+    from nooa.runtime.request_view import system_prompt
+
+    content = system_prompt(turns)
+    if content is not None:
         event_manager.add(
             SystemPrompt(content=content, generation_id=generation_id),
             record=False,
@@ -350,13 +351,12 @@ def _render_capture(stream: Any, capture: "CaptureConfig") -> str:
 
 @dataclasses.dataclass(frozen=True)
 class _BuiltRequest:
-    """One request as the view built it: the messages and what they were built from."""
+    """One request as the view built it: its turns and what they were built from."""
 
-    # The request as the configured provider formatter renders it (OpenAI
-    # shape by default): the trace and hook view of the request.
-    messages: list[dict[str, Any] | LLMResponse | CacheBoundary]
-    # The same request as ``nooa.llm`` turns: what is sent.
+    # The request as ``nooa.llm`` turns: what is sent.
     turns: tuple[Any, ...]
+    # TODO(remove-unifiedllm): the old message list, only for an old client.
+    legacy_messages: list[Any] | None
     # Ids of the events the view placed in this request.
     event_ids: frozenset[str]
     # The trailing context, as recorded on the response for tracing.
@@ -438,6 +438,8 @@ class ActorRuntime:
         self.agent: Any = agent
         # Recoveries from a refused request that packages registered (e.g. media's image limit).
         self._request_recoveries: list[RequestRecovery] = request_recoveries_for(self)
+        # Attachments already counted as media_unsendable (record_unsendable_media).
+        self._unsendable_reported: set[Any] = set()
 
         # Lock for generation serialization (only one LLM generation session at a time)
         self._generation_lock = asyncio.Lock()
@@ -592,17 +594,14 @@ class ActorRuntime:
         """Ask the agent's summarizers to compact the history now; True if one did.
 
         Called once per request when the model refused it as too long for its
-        context window. A summarizer that can compact on demand
-        (``compact_now``) summarizes the older history at once; the request is
-        then rebuilt and sent again. Without such a summarizer there is no
-        recovery and the failure propagates.
+        context window. The agent's summarizers (``SummarizationAgent.install``)
+        compact on demand (``compact_now``): the older history is summarized at
+        once, and the request is rebuilt and sent again. Without a summarizer
+        there is no recovery and the failure propagates.
         """
         for summarizer in getattr(self.agent, "_summarizers", ()) or ():
-            compact = getattr(summarizer, "compact_now", None)
-            if not callable(compact):
-                continue
             try:
-                if await compact():
+                if await summarizer.compact_now():
                     logger.warning(
                         "context window exceeded: %s compacted the history; retrying once",
                         type(summarizer).__name__,
@@ -880,14 +879,10 @@ class ActorRuntime:
             raise RuntimeError("generate() called with no current method context")
 
         from nooa.llm.types import LLMRequest
-        from nooa.runtime._legacy_llm import (
-            legacy_llm,
-            new_tool,
-            old_messages,
-            prebuilt_messages,
-            stored_turn,
-        )
+        from nooa.runtime._legacy_llm import legacy_llm, new_tool, prebuilt_messages, stored_turn
+        from nooa.runtime.media_recovery import record_unsendable_media
         from nooa.runtime.middleware import LLMCallContext
+        from nooa.runtime.request_view import request_messages
         from nooa.runtime.token_usage import acall_counting
 
         # Get the LLM from the context var (set by _execute_with_generation).
@@ -909,7 +904,6 @@ class ActorRuntime:
                 self._current_method,
                 call_args=self._current_call.args if self._current_call else (),
                 call_kwargs=self._current_call.kwargs if self._current_call else {},
-                tools=list(call_tools),
                 llm_client=llm,
             )
 
@@ -921,10 +915,6 @@ class ActorRuntime:
         _gen_hm = get_harness_metrics()
 
         current_generation_id = self._generation_id_stack[-1] if self._generation_id_stack else None
-
-        # Record the system prompt and keep the trailing context captured at
-        # render time (both consumed by the ATIF exporter).
-        _record_system_prompt(self.event_manager, built.messages, current_generation_id or "")
 
         # --- Middleware: llm_call -------------------------------------------
         # record_turn() first so turn_count reflects THIS turn (1-indexed) —
@@ -977,16 +967,24 @@ class ActorRuntime:
             )
 
         async def _core_llm(ctx: LLMCallContext) -> LLMCallContext:
+            # Record the system prompt (for the ATIF exporter) from the request
+            # after middleware: what is recorded is what is sent.
+            _record_system_prompt(
+                self.event_manager, ctx.request.turns, current_generation_id or ""
+            )
+            if built.legacy_messages is None:  # an old client counts this itself
+                record_unsendable_media(
+                    ctx.request.turns,
+                    getattr(ctx.client, "capabilities", None),
+                    self._unsendable_reported,
+                )
             # Tracing hook fires AFTER middleware pre-processing, so it sees the
             # final (possibly modified) request, in the OpenAI-shaped trace view.
-            # TODO(remove-unifiedllm): the OpenAI-shaped view goes with the old clients; the
-            # hook then receives the request's turns.
-            messages = built.messages if ctx.request is sent else old_messages(ctx.request.turns)
             call_before_hook(
                 "on_messages_built",
                 agent=self.agent,
                 method_name=self._current_method.__name__,
-                messages=messages,
+                messages=request_messages(ctx.request.turns),
                 generation_id=current_generation_id or "",
                 context_stats=built.stats,
             )
@@ -1001,7 +999,6 @@ class ActorRuntime:
         async def _rebuild() -> None:
             nonlocal built
             built = await build()
-            _record_system_prompt(self.event_manager, built.messages, current_generation_id or "")
 
         async def _call() -> LLMCallContext:
             nonlocal ctx, sent
@@ -1015,7 +1012,7 @@ class ActorRuntime:
                 event_ids=built.event_ids,
             )
             # TODO(remove-unifiedllm): an old client gets the old message list it got before.
-            with prebuilt_messages(sent, built.messages):
+            with prebuilt_messages(sent, built.legacy_messages):
                 if has_mw:
                     return await em.run_middleware("llm_call", ctx, _core_llm)
                 return await _core_llm(ctx)
@@ -2741,18 +2738,13 @@ class ActorRuntime:
         call_args: tuple[Any, ...] = (),
         call_kwargs: dict[str, Any] | None = None,
         *,
-        tools: list[Any] | None = None,
         llm_client: Any = None,
-    ) -> list[dict[str, Any] | LLMResponse | CacheBoundary]:
-        """Build the messages for one LLM request (see ``_build_request``)."""
-        request = await self._build_request(
-            method,
-            call_args,
-            call_kwargs,
-            tools=tools,
-            llm_client=llm_client,
-        )
-        return request.messages
+    ) -> list[dict[str, Any]]:
+        """One LLM request (see ``_build_request``) as OpenAI-shaped messages (the trace view)."""
+        from nooa.runtime.request_view import request_messages
+
+        request = await self._build_request(method, call_args, call_kwargs, llm_client=llm_client)
+        return request_messages(request.turns)
 
     async def _build_request(
         self,
@@ -2760,18 +2752,15 @@ class ActorRuntime:
         call_args: tuple[Any, ...] = (),
         call_kwargs: dict[str, Any] | None = None,
         *,
-        tools: list[Any] | None = None,
         llm_client: Any = None,
     ) -> _BuiltRequest:
-        """Build one LLM request: its turns, messages and what they were built from.
+        """Build one LLM request: its turns and what they were built from.
 
-        Calls _prepare_context() to gather and resolve all blocks,
-        then render_context() to format them using the agent's configured
-        block and provider formatters; the same rendered messages also become
-        the ``nooa.llm`` turns that are sent.
+        Calls _prepare_context() to gather and resolve all blocks, then
+        render_context() to format them with the agent's block formatter;
+        the rendered messages become the ``nooa.llm`` turns that are sent.
 
-        ``tools`` is accepted for call-site compatibility. This method no
-        longer performs full-payload pre-call token estimation; context stats
+        There is no full-payload pre-call token estimation; context stats
         stay as render_context fallback until provider usage is written after a
         successful call.
 
@@ -2789,9 +2778,8 @@ class ActorRuntime:
         effective_context_limit = tc.max_context_tokens
         ctx_window = limits.context_window
 
-        # Output-token reserve (see docstring). Per-call max_tokens is the
-        # binding constraint when set; otherwise the configured planning
-        # reserve.
+        # Output-token reserve (see docstring): the planning reserve, or the
+        # reply ceiling an old client reports.
         reserved_output = limits.reserved_output_tokens
 
         # Default (unconfigured) context budget: up to half the USABLE window
@@ -2832,7 +2820,6 @@ class ActorRuntime:
                 result = render_context(
                     blocks,
                     block_formatter=self.agent.render_config.block_formatter,
-                    provider_formatter=self.agent.render_config.provider_formatter,
                     context_format=tc.context_block_format,
                     event_format=tc.event_format,
                     event_format_resolver=self._event_format_for_event,
@@ -2876,10 +2863,11 @@ class ActorRuntime:
         # the call. Until then, keep render_context's local estimate as a fallback
         # for diagnostics and context-window error recovery.
         from nooa.context_blocks.formatter import TurnsProviderFormatter
+        from nooa.runtime._legacy_llm import old_formatted_messages
 
         request = _BuiltRequest(
-            messages=result.output,
             turns=TurnsProviderFormatter().format(result.messages),
+            legacy_messages=old_formatted_messages(llm_client, result.messages),
             event_ids=frozenset(item.id for item in blocks if isinstance(item, EventBase)),
             dynamic_context=_dynamic_context_trace_snapshot(tuple(blocks), result.messages),
             stats=result.stats.model_copy(

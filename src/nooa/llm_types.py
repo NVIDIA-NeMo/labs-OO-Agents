@@ -121,6 +121,7 @@ def assistant_message(
     return message
 
 
+# TODO(remove-unifiedllm): only the old stack and its tests use these two names.
 AssistantText = Text
 """The stored name of ``nooa.llm.Text`` (kept until the old client is removed)."""
 

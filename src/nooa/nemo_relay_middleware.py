@@ -54,72 +54,9 @@ from nooa.runtime.middleware import (
     MIDDLEWARE_EXECUTE_PYTHON,
     MIDDLEWARE_LLM_CALL,
 )
+from nooa.runtime.request_view import output_message, turn_messages
 
 _logger = logging.getLogger(__name__)
-
-
-def _output_message(turn: Output) -> dict[str, Any]:
-    """The public OpenAI-shaped message of a model turn; no native data."""
-    from nooa.llm_types import assistant_message
-
-    text = "".join(part.text for part in turn.parts if isinstance(part, Text))
-    reasoning = "".join(part.text for part in turn.parts if isinstance(part, Reasoning))
-    calls = [part for part in turn.parts if isinstance(part, ToolCall)]
-    return assistant_message(text, tool_calls=calls, reasoning=reasoning or None)
-
-
-def _turn_messages(turn: Any) -> list[dict[str, Any]]:
-    """The OpenAI-shaped JSON messages Relay sees for one turn.
-
-    Media become their content blocks; the cache boundary (a hint) is not shown.
-    """
-    from nooa.runtime.media_capture import media_to_content_block
-
-    if isinstance(turn, Instructions):
-        return [{"role": "system", "content": turn.text}]
-    if isinstance(turn, Output):
-        return [_output_message(turn)]
-    if not isinstance(turn, Input):
-        return []
-    messages: list[dict[str, Any]] = []
-    pending: list[Any] = []
-
-    def flush() -> None:
-        if not pending:
-            return
-        if all(isinstance(part, str) for part in pending):
-            messages.append({"role": "user", "content": "".join(pending)})
-        else:
-            blocks = [
-                {"type": "text", "text": part}
-                if isinstance(part, str)
-                else media_to_content_block(part)
-                for part in pending
-            ]
-            messages.append({"role": "user", "content": blocks})
-        pending.clear()
-
-    # A tool message carries text only (OpenAI chat), so the media of the tool
-    # results follow them in one user message (a changed request gets them
-    # back as media of the input, next to the results).
-    tool_media: list[Any] = []
-    for part in turn.parts:
-        if isinstance(part, ToolResult):
-            flush()
-            content = part.content
-            if not isinstance(content, str):
-                tool_media.extend(item for item in content if not isinstance(item, str))
-                content = "".join(item for item in content if isinstance(item, str))
-            messages.append({"role": "tool", "tool_call_id": part.tool_call_id, "content": content})
-        else:
-            if tool_media:
-                pending.extend(tool_media)
-                tool_media.clear()
-                flush()
-            pending.append(part)
-    pending.extend(tool_media)
-    flush()
-    return messages
 
 
 def _project(turns: tuple[Any, ...]) -> tuple[list[dict[str, Any]], list[Any]]:
@@ -127,7 +64,7 @@ def _project(turns: tuple[Any, ...]) -> tuple[list[dict[str, Any]], list[Any]]:
     messages: list[dict[str, Any]] = []
     sources: list[Any] = []
     for turn in turns:
-        for message in _turn_messages(turn):
+        for message in turn_messages(turn):
             messages.append(message)
             sources.append(turn)
     return messages, sources
@@ -209,7 +146,7 @@ def _relay_response(response: LLMResponse, model_name: str = "") -> dict[str, An
     """Project the response as the OpenAI chat completion that Relay's
     ``OpenAIChatCodec`` decodes."""
     choice: dict[str, Any] = {"index": 0, "finish_reason": response.finish_reason}
-    message = _output_message(response.output)
+    message = output_message(response.output)
     if message.get("content") or message.get("tool_calls") or message.get("reasoning_content"):
         choice["message"] = message
     result: dict[str, Any] = {"object": "chat.completion", "choices": [choice]}

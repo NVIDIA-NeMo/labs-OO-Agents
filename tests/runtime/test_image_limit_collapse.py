@@ -338,3 +338,31 @@ def test_a_note_in_place_of_media_counts_as_unsendable_once():
     media = metrics.extension(MediaHarnessMetrics)
     assert media.unsendable_total == 2
     assert media.unsendable_replaced == ["image:image/svg+xml", "image:image/png"]
+
+
+async def test_the_runtime_counts_media_a_nooa_llm_model_gets_a_note_for(monkeypatch):
+    from nooa.llm import Capabilities
+    from nooa.llm.testing import FAKE_CAPABILITIES
+
+    flushed: list[dict] = []
+    real_flush = HarnessMetrics.flush_to_span
+
+    def flush(self):
+        flushed.append(self.to_span_attributes())
+        real_flush(self)
+
+    monkeypatch.setattr(HarnessMetrics, "flush_to_span", flush)
+    blind = FAKE_CAPABILITIES.model_copy(update={"media": Capabilities().media})
+    client = fake_llm(
+        response("show(self.first)", "c1"),
+        response("print('again')", "c2"),  # the image is in this request's history too
+        response("return_result('done')", "c3"),
+        capabilities=blind,
+        strict=False,
+    )
+    agent = ImageAgent(llm=client)
+    agent.first = Image.from_bytes(b"first-png", media_type="image/png")
+    assert await agent.look() == "done"
+    [attrs] = [a for a in flushed if "harness.media.unsendable_replaced.count" in a]
+    assert attrs["harness.media.unsendable_replaced.count"] == 1  # once, not per request
+    assert attrs["harness.media.unsendable_replaced.reasons"] == ["image:image/png"]
