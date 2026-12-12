@@ -381,8 +381,9 @@ async def test_first_summary_request_keeps_the_parents_tool_choice(model):
         await agent.aclose()
 
 
-def cell_reply():
-    return LLMResponse(tool_calls=[python_cell("print(1)")])
+def cell_reply(cached=None, total=1000):
+    usage = None if cached is None else LLMUsage(input_tokens=total, cached_input_tokens=cached)
+    return LLMResponse(tool_calls=[python_cell("print(1)")], usage=usage)
 
 
 def text_reply(text, cached, total=1000):
@@ -402,7 +403,7 @@ def sent_tool_choices(agent):
 
 async def test_a_cached_retry_turns_tool_calls_off_for_later_summaries():
     agent, summarizer, ctx = cached_setup(
-        [cell_reply(), text_reply("first", cached=950), text_reply("second", cached=950)]
+        [cell_reply(cached=990), text_reply("first", cached=950), text_reply("second", cached=950)]
     )
     try:
         await summarize_once(agent, summarizer, ctx)
@@ -419,7 +420,7 @@ async def test_a_cached_retry_turns_tool_calls_off_for_later_summaries():
 
 async def test_an_uncached_retry_keeps_tool_calls_on():
     agent, summarizer, ctx = cached_setup(
-        [cell_reply(), text_reply("first", cached=200), text_reply("second", cached=980)]
+        [cell_reply(cached=990), text_reply("first", cached=200), text_reply("second", cached=980)]
     )
     try:
         await summarize_once(agent, summarizer, ctx)
@@ -435,7 +436,7 @@ async def test_a_low_reading_with_tool_calls_off_switches_back():
     """One odd reading cannot fix the choice for the run: every "none" request is measured."""
     agent, summarizer, ctx = cached_setup(
         [
-            cell_reply(),
+            cell_reply(cached=990),
             text_reply("first", cached=950),
             text_reply("second", cached=100),
             text_reply("third", cached=990),
@@ -448,6 +449,22 @@ async def test_a_low_reading_with_tool_calls_off_switches_back():
         await summarize_once(agent, summarizer, ctx)
         assert summarizer._pending_summary == "third"
         assert sent_tool_choices(agent) == ["auto", "none", "none", "auto"]
+    finally:
+        await agent.aclose()
+
+
+async def test_a_route_that_caches_less_of_every_request_still_turns_tool_calls_off():
+    """GPT-6.2 Sol reads ~78% from cache with tools on or off: the shares are compared, not held to a fixed line."""
+    agent, summarizer, ctx = cached_setup(
+        [cell_reply(cached=780), text_reply("first", cached=790), text_reply("second", cached=770)]
+    )
+    try:
+        await summarize_once(agent, summarizer, ctx)
+        assert summarizer._summary_tools_off is True
+        await summarize_once(agent, summarizer, ctx)
+        assert summarizer._pending_summary == "second"
+        assert summarizer._summary_tools_off is True
+        assert sent_tool_choices(agent) == ["auto", "none", "none"]
     finally:
         await agent.aclose()
 

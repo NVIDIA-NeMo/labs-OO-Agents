@@ -54,9 +54,21 @@ def copy_request_structure(value: Any) -> Any:
 _CODE_TOOL_NAMES = frozenset({"python_cell", "execute_python"})
 # Longest pause, in eligible parent calls, after repeated failed forks.
 _MAX_FORK_PAUSE = 32
-# Share of a tool_choice "none" summary request that must come from the prompt
-# cache before later summaries start with tool calls off.
-_TOOLS_OFF_MIN_CACHE_SHARE = 0.8
+# Largest drop in cache share, from the last tools-on summary request to a
+# tool_choice "none" one, that still counts as "the cache was kept". Compared,
+# not a fixed line: some routes cache a smaller share of every request (#700).
+_TOOLS_OFF_MAX_CACHE_DROP = 0.10
+
+
+def _cache_share(response: Any) -> float | None:
+    """Return the share of this response's input read from the prompt cache; None when nothing was read from it."""
+    usage = getattr(response, "usage", None)
+    total = getattr(usage, "input_tokens", 0) or 0
+    cached = getattr(usage, "cached_input_tokens", 0) or 0
+    # Zero cached tokens cannot be told apart from "no cache counts reported".
+    if not total or not cached:
+        return None
+    return cached / total
 
 
 # Share of the usable input window a summary may use (Paul, #700 thread 15965).
@@ -826,6 +838,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
     _fork_pause: Annotated[int, hidden] = 0
     # Per summarizer (so per session), not persisted: a restored session measures again.
     _summary_tools_off: Annotated[bool, hidden] = False
+    _summary_tools_on_share: Annotated[float | None, hidden] = None
     _automatic_context_budget: Annotated[bool, hidden] = False
     _automatic_context_budget_percent: Annotated[float, hidden] = 0.8
 
@@ -1052,19 +1065,21 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 return response.content
 
             # tool_choice is decided from what the provider reports, not from the
-            # model name. Tools stay on until a retry with tool_choice "none" shows
-            # the provider still served the request from its cache; then later
-            # summaries go straight to "none" and skip the wasted first answer.
-            # Every "none" request is measured again, so one low reading switches
-            # back. A provider that reports no cache counts reads as "cache lost":
-            # tools stay on and a cell answer costs one retry each time. That is
-            # deliberate, not a bug.
+            # model name. Tools stay on until a retry with tool_choice "none" reads
+            # about as much from the cache as the last tools-on request did; then
+            # later summaries go straight to "none" and skip the wasted first
+            # answer. Every "none" request is measured again, so one clearly lower
+            # reading switches back. A provider that reports no cache counts reads
+            # as "cache lost": tools stay on and a cell answer costs one retry each
+            # time. That is deliberate, not a bug.
             first: dict[str, Any] = {}
             if params.get("tools") and self._summary_tools_off:
                 first = {"tool_choice": "none"}
             response, offered_tools = await ask(attempt(first))
             if first:
                 self._note_tools_off_cache(response)
+            elif params.get("tools"):
+                self._summary_tools_on_share = _cache_share(response)
             text = answer(response, offered_tools)
             if not (isinstance(text, str) and text.strip()) and offered_tools:
                 # Same messages and tools; only tool calls are switched off for this
@@ -1116,16 +1131,19 @@ class TokenBudgetSummarizer(SummarizationAgent):
     @hidden
     @no_trace
     def _note_tools_off_cache(self, response: Any) -> None:
-        """Set whether summaries start with tool_choice "none", from this response's cache share."""
-        usage = getattr(response, "usage", None)
-        total = getattr(usage, "input_tokens", 0) or 0
-        cached = getattr(usage, "cached_input_tokens", 0) or 0
-        share = cached / total if total else 0.0
-        self._summary_tools_off = share >= _TOOLS_OFF_MIN_CACHE_SHARE
+        """Set whether summaries start with tool_choice "none": this response's cache share against the last tools-on one."""
+        share = _cache_share(response)
+        reference = self._summary_tools_on_share
+        self._summary_tools_off = (
+            share is not None
+            and reference is not None
+            and share >= reference - _TOOLS_OFF_MAX_CACHE_DROP
+        )
         logger.info(
-            "Summary request with tool_choice none read %.0f%% from cache; next summary "
-            "starts with tool_choice %s",
-            100 * share,
+            "Summary request with tool_choice none read %s from cache (last tools-on "
+            "request: %s); next summary starts with tool_choice %s",
+            "no count" if share is None else f"{100 * share:.0f}%",
+            "no count" if reference is None else f"{100 * reference:.0f}%",
             "none" if self._summary_tools_off else "unchanged",
         )
 
