@@ -255,7 +255,7 @@ async def classify(text: str) -> str:
             """Process {x}."""
             ...
 
-        with pytest.raises(RuntimeError, match="No LLM client"):
+        with pytest.raises(RuntimeError, match="No LLM for standalone function"):
             await fn("test")
 
     def test_stacked_decorators_raise_valueerror(self) -> None:
@@ -584,7 +584,7 @@ class TestStandaloneLLMCascade:
             """Process {x}."""
             ...
 
-        with pytest.raises(RuntimeError, match="No LLM client"):
+        with pytest.raises(RuntimeError, match="No LLM for standalone function"):
             await fn("test")
 
 

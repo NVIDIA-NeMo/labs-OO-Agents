@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from nooa.config.truncation_config import TruncationConfig
     from nooa.context_view import ContextView
     from nooa.decisions import DecisionRequest, DecisionResponse, UnifiedDecisionModel
+    from nooa.llm.requirements import Need, Requirements
     from nooa.runtime.execution_namespace import ExecutionNamespace
     from nooa.runtime.restrictions import RestrictionsConfig
     from nooa.strategies.current_call import CurrentCall
@@ -255,6 +256,16 @@ class GenerationStrategy(ABC, metaclass=AgentMeta):
     def uses_decision_model(self) -> bool:
         """Return whether this strategy prefers the agent's decision model."""
         return False
+
+    @property
+    def llm_requirements(self) -> "Requirements | Need | None":
+        """What this strategy needs from the model it calls, or None.
+
+        Combined with the agent's and the method's ``require=``, so loading
+        or setting a model that lacks it fails before the first call. A
+        strategy that always passes tools returns ``Need.TOOLS``.
+        """
+        return None
 
     @property
     def name(self) -> str:

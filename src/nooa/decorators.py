@@ -21,8 +21,8 @@ if TYPE_CHECKING:
     from nooa.config.truncation_config import TruncationConfig
     from nooa.context_view import ContextView
     from nooa.decisions import UnifiedDecisionModel
+    from nooa.llm import LLM, Need, Requirements
     from nooa.strategies import GenerationStrategy as GenerationStrategyABC
-    from nooa.unifiedllm import UnifiedLLM
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -32,7 +32,8 @@ def strategy(
     strategy_instance: "GenerationStrategyABC | None" = None,
     context: "ScopedContext | dict[str, Any] | None" = None,
     *,
-    llm: "UnifiedLLM | str | Callable[[Any], UnifiedLLM] | None" = None,
+    llm: "LLM | str | Callable[[Any], LLM] | None" = None,
+    require: "Requirements | Need | None" = None,
     decision_model: "UnifiedDecisionModel | str | Callable[[Any], UnifiedDecisionModel] | None" = None,
     truncation: "TruncationConfig | None" = None,
     context_view: "ContextView[Any] | None" = None,
@@ -56,15 +57,23 @@ def strategy(
             The default context views add these blocks after ``self.context`` and skill
             blocks; scoped context applied at call time takes precedence.
         llm: Optional LLM override for this method. One of:
-            - a client compatible with the selected strategy (fixed at import
-              time and shared by every instance of the class)
-            - a registry alias or litellm model string (resolved lazily on the
-              first call per agent instance, then cached on it, so no client
-              is constructed at import time)
-            - a callable taking the agent instance and returning one (resolved
-              on each generation call, so it can vary per instance or per call)
-            Standalone functions may pass a client or an alias string, but not
+            - a loaded ``nooa.llm.LLM`` (fixed at import time and shared by
+              every instance of the class)
+            - a model alias from the LLM config (loaded with
+              ``nooa.llm.load_llm`` on the first call per agent instance, then
+              cached on it, so nothing is loaded at import time)
+            - a callable taking the agent instance and returning an ``LLM``
+              (resolved on each generation call, so it can vary per instance
+              or per call). A strategy that needs other model settings loads
+              its own: ``llm=lambda self: self.precise`` with
+              ``self.precise = load_llm("gpt-5", temperature=0)``.
+            Standalone functions may pass an ``LLM`` or an alias, but not
             a callable — they have no instance for one to bind against.
+        require: What this method's model must support (``Need`` flags or
+            ``Requirements``), checked when the model is taken: an alias is
+            loaded with it, any other LLM is checked against its
+            capabilities. A model that lacks one is a ``ConfigError``.
+            Omitted: the agent's ``require=`` applies.
         decision_model: Optional decision model for a standalone
             ``DecideStrategy`` function or agent method. Accepts a client, a
             configured registry alias, or (for agent methods) a callable that
@@ -181,6 +190,15 @@ def strategy(
 
         # Validate the llm spec now so a bad value points at the @strategy
         # line rather than failing mid-generation.
+        if require is not None:
+            from nooa.llm.requirements import Need as _Need
+            from nooa.llm.requirements import Requirements as _Requirements
+
+            if not isinstance(require, (_Need, _Requirements)):
+                raise TypeError(
+                    f"@strategy(require=...) on '{func.__name__}' must be Need flags or "
+                    f"Requirements, got {type(require).__name__}"
+                )
         if llm is not None:
             from nooa.method_llm import validate_method_llm_spec
 
@@ -202,7 +220,7 @@ def strategy(
         if is_standalone:
             from nooa.standalone import create_standalone_wrapper
 
-            return create_standalone_wrapper(func, strat, llm, decision_model)
+            return create_standalone_wrapper(func, strat, llm, decision_model, require)
 
         from nooa.runtime.method_wrapper import create_agent_method_wrapper
 
@@ -216,6 +234,7 @@ def strategy(
 
         # Attach additional metadata specific to @strategy decorator
         setattr(wrapper, "_plan_llm", llm)  # noqa: B010
+        setattr(wrapper, "_plan_require", require)  # noqa: B010
         setattr(wrapper, "_plan_decision_model", decision_model)  # noqa: B010
         setattr(wrapper, "_strategy_context", final_context)  # noqa: B010
         setattr(wrapper, "_strategy_truncation", truncation)  # noqa: B010
@@ -226,6 +245,7 @@ def strategy(
         setattr(func, "_agent_decorator", "auto")  # noqa: B010
         setattr(func, "_needs_generation", needs_gen)  # noqa: B010
         setattr(func, "_plan_llm", llm)  # noqa: B010
+        setattr(func, "_plan_require", require)  # noqa: B010
         setattr(func, "_plan_decision_model", decision_model)  # noqa: B010
         if strat:
             setattr(func, "_plan_strategy", strat)  # noqa: B010
