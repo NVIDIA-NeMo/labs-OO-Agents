@@ -175,16 +175,22 @@ def _utc_offset(start: dict[str, object]) -> float | None:
     return float(value)
 
 
-_USAGE_SUMS = ", ".join(
-    f"COALESCE(SUM(json_extract(data, '$.usage.{name}')), 0)" for name in USAGE_FIELDS
-)
+def _usage_sum(name: str) -> str:
+    total = f"COALESCE(SUM(json_extract(data, '$.usage.{name}')), 0)"
+    # A value recorded as unknown (JSON null) makes the total unknown (NULL).
+    unknown = f"SUM(json_type(data, '$.usage.{name}') = 'null') > 0"
+    return f"CASE WHEN {unknown} THEN NULL ELSE {total} END"
+
+
+_USAGE_SUMS = ", ".join(_usage_sum(name) for name in USAGE_FIELDS)
 
 
 def _stored_usage(connection: sqlite3.Connection) -> Usage:
     """Usage over the whole session, from its records.
 
     Own totals are the sum of each ``TurnEnded``'s usage; attributed totals
-    the sum of the ``UsageAttributed`` records its children's turns left.
+    the sum of the ``UsageAttributed`` records its children's turns left. A
+    total is ``None`` (unknown) if any record's value is unknown.
     """
     own = connection.execute(
         f"SELECT {_USAGE_SUMS} FROM events WHERE event_type = 'TurnEnded'"
@@ -192,11 +198,13 @@ def _stored_usage(connection: sqlite3.Connection) -> Usage:
     attributed = connection.execute(
         f"SELECT {_USAGE_SUMS} FROM events WHERE event_type = 'UsageAttributed'"
     ).fetchone()
-    values: dict[str, float] = {}
+    values: dict[str, float | None] = {}
     for index, name in enumerate(USAGE_FIELDS):
-        cast = float if name == "cost_usd" else int
-        values[name] = cast(own[index] or 0)
-        values[f"attributed_{name}"] = cast(attributed[index] or 0)
+        kind = float if name == "cost_usd" else int
+        values[name] = None if own[index] is None else kind(own[index])  # None: unknown
+        values[f"attributed_{name}"] = (
+            None if attributed[index] is None else kind(attributed[index])
+        )
     return Usage.model_validate(values)
 
 

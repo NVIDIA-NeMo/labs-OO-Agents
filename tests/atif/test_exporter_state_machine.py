@@ -82,6 +82,8 @@ def _drive_basic_codeact_turn(
     stdout: str = "hello\n",
     is_final_after: bool = True,
     fire_system_prompt: bool = True,
+    cost_usd: float | None = 0.001,
+    usage: dict | None = None,
 ) -> None:
     """Push a complete BeforeTurn → LLMResponse → ToolCallEvent → PythonOutput → AfterTurn sequence.
 
@@ -103,11 +105,12 @@ def _drive_basic_codeact_turn(
     exp.on_llm_response(
         LLMResponse(
             model_name="fake-model",
-            usage={
+            usage=usage
+            or {
                 "prompt_tokens": 100,
                 "completion_tokens": 20,
                 "cached_tokens": 10,
-                "cost_usd": 0.001,
+                "cost_usd": cost_usd,
             },
             tool_calls=[
                 ToolCall(
@@ -399,6 +402,32 @@ class TestMultiTurn:
         assert traj.final_metrics is not None
         assert traj.final_metrics.total_prompt_tokens == 200  # 100 + 100
         assert traj.final_metrics.total_completion_tokens == 40  # 20 + 20
+        assert_atif_normative(traj)
+
+    def test_one_turn_of_unknown_cost_makes_the_total_unknown(self, exporter: AtifExporter) -> None:
+        exporter.on_task(Task(prompt="task"))
+        _drive_basic_codeact_turn(exporter, generation_id="gen-1", is_final_after=False)
+        _drive_basic_codeact_turn(exporter, generation_id="gen-2", cost_usd=None)
+
+        traj = exporter.get_trajectory()
+        assert [s.metrics.cost_usd for s in traj.steps if s.metrics] == [0.001, None]
+        assert traj.final_metrics is not None
+        assert traj.final_metrics.total_cost_usd is None  # never the smaller known sum
+        assert_atif_normative(traj)
+
+    def test_one_turn_of_unknown_tokens_makes_that_total_unknown(
+        self, exporter: AtifExporter
+    ) -> None:
+        exporter.on_task(Task(prompt="task"))
+        _drive_basic_codeact_turn(exporter, generation_id="gen-1", is_final_after=False)
+        unreported = {"input_tokens": None, "output_tokens": 7, "cost_usd": 0.001}
+        _drive_basic_codeact_turn(exporter, generation_id="gen-2", usage=unreported)
+
+        traj = exporter.get_trajectory()
+        assert [s.metrics.prompt_tokens for s in traj.steps if s.metrics] == [100, None]
+        assert traj.final_metrics is not None
+        assert traj.final_metrics.total_prompt_tokens is None  # never the smaller known sum
+        assert traj.final_metrics.total_completion_tokens == 27
         assert_atif_normative(traj)
 
 

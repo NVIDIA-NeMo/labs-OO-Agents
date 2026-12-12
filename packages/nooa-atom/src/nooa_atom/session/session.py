@@ -77,6 +77,7 @@ from nooa_atom.session.items import (
     TurnStartedUpdate,
     Usage,
     UsageChangedUpdate,
+    add_usage,
     question_id,
 )
 from nooa_atom.session.media_items import (
@@ -375,7 +376,8 @@ class Session:
         self.waiting_ends_outcome = False
         self._recording_error: BaseException | None = None
         self._started = False
-        self._usage_before: Usage = self.info.usage.model_copy()
+        # This turn's own usage, summed from zero over its model calls.
+        self._turn_usage: Usage = Usage.zero()
         self._turn_messages: set[str] = set()
         # For the Done fallback (_send_result_message): the open items a person
         # sent (user_messages or steers), and whether any agent message went out
@@ -959,7 +961,7 @@ class Session:
     # ---- turns: the agent's TurnLoop runs them, the Session records them ----
 
     async def _prepare_turn(self) -> None:
-        self._usage_before = self.info.usage.model_copy()
+        self._turn_usage = Usage.zero()
         await self._apply_pending_model()
 
     def _check_reflection(self, kind: str) -> None:
@@ -1127,7 +1129,7 @@ class Session:
         if self._recording_error is None:
             self._admit_leftover_steers()
         # A failed steer delivery retains its buffer/ledger ownership for recovery.
-        usage = _usage_delta(self._usage_before, self.info.usage)
+        usage = self._turn_usage.model_copy()
         data, result_type = _outcome_data(outcome, kind)
         if kind == "need_input":
             # Recorded, so the question keeps its id after a reload.
@@ -1619,12 +1621,14 @@ class Session:
         The addition is recorded (``UsageAttributed``) so a load rebuilds it.
         """
         own = usage.own()
-        if not any(getattr(own, name) for name in USAGE_FIELDS):
+        if not own.has_any():
             return
         totals = self.info.usage
         for name in USAGE_FIELDS:
             attributed = f"attributed_{name}"
-            setattr(totals, attributed, getattr(totals, attributed) + getattr(own, name))
+            setattr(
+                totals, attributed, add_usage(name, getattr(totals, attributed), getattr(own, name))
+            )
         try:
             self.handle.events.add(UsageAttributed(child_id=child_id, usage=own))
         except Exception:
@@ -1637,10 +1641,13 @@ class Session:
         usage = response.usage
         if usage is None:
             return
-        totals = self.info.usage
+        totals, turn = self.info.usage, self._turn_usage
+        # A count the call did not report (None) makes the total unknown.
         for name in USAGE_FIELDS:
-            setattr(totals, name, getattr(totals, name) + (getattr(usage, name, 0) or 0))
-        totals.last_input_tokens = usage.input_tokens or 0
+            value = getattr(usage, name, None)
+            setattr(totals, name, add_usage(name, getattr(totals, name), value))
+            setattr(turn, name, add_usage(name, getattr(turn, name), value))
+        totals.last_input_tokens = usage.input_tokens
         self.handle.update_usage(totals)
         self._emit(UsageChangedUpdate(session_id=self.id, usage=totals.model_copy()))
 
@@ -1752,10 +1759,6 @@ def _explanation(outcome: Any, kind: OutcomeKind) -> str:
     if kind == "cancelled":
         return f"cancelled by {outcome.by}"
     return str(outcome)
-
-
-def _usage_delta(before: Usage, after: Usage) -> Usage:
-    return Usage(**{name: getattr(after, name) - getattr(before, name) for name in USAGE_FIELDS})
 
 
 def turn_method_of(agent: Any, turn_method: str) -> str:

@@ -44,6 +44,7 @@ from nooa_atom.session.items import (
     TitleChangedUpdate,
     TurnEndedUpdate,
     TurnStartedUpdate,
+    Usage,
 )
 from nooa_atom.session.session import Session
 
@@ -66,6 +67,7 @@ class _FakeSession:
         self.id = session_id
         self._agent = agent
         self.info = SessionInfo(id=session_id)
+        self._turn_usage = Usage.zero()
         self.listeners: list[Any] = []
         self.handle = SimpleNamespace(update_usage=lambda usage: None)
         self._emit = self.emit
