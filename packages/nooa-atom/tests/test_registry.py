@@ -547,6 +547,73 @@ async def test_mode_and_model_changes_survive_a_reload(root_options, sessions_di
         await fresh.close_all()
 
 
+class GoneFactory(ModelFactory):
+    """A factory whose ``gone`` alias (and the aliases in ``broken``) no longer load."""
+
+    def __init__(self, scripts=None, *, broken=()):
+        super().__init__(scripts)
+        self.broken = {"gone", *broken}
+
+    def __call__(self, alias, workspace, **settings):
+        if self.resolve(alias, workspace) in self.broken:
+            raise ValueError(f"unknown model alias {alias!r}")
+        return super().__call__(alias, workspace, **settings)
+
+
+async def test_the_default_model_stands_in_for_a_saved_model_that_no_longer_loads(
+    root_options, sessions_dir
+):
+    registry = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=ModelFactory()
+    )
+    try:
+        root = await registry.create(root_options.model_copy(update={"model": "gone"}))
+    finally:
+        await registry.close_all()
+
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir),
+        agent_factory=create_session_agent,
+        llm_factory=GoneFactory({"default-model": [[done("on the default")]]}),
+    )
+    try:
+        loaded = await fresh.load(root.id)
+        assert loaded.info.model == "default-model"
+        notice = loaded.model_notice()
+        assert notice is not None and "'gone'" in notice and "'default-model'" in notice
+        assert "stands in" in notice
+        assert await asyncio.wait_for(loaded.prompt("go"), TIMEOUT) == Done(
+            explanation="on the default"
+        )
+        # The saved alias is kept: a later load tries it again.
+        assert fresh.store.get(root.id).model == "gone"
+    finally:
+        await fresh.close_all()
+
+
+async def test_a_saved_model_that_loads_is_kept_over_the_default(root_options, sessions_dir):
+    registry = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=ModelFactory()
+    )
+    try:
+        root = await registry.create(root_options.model_copy(update={"model": "alias-b"}))
+    finally:
+        await registry.close_all()
+
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir),
+        agent_factory=create_session_agent,
+        llm_factory=GoneFactory({"alias-b": [[done("on b")]]}),
+    )
+    try:
+        loaded = await fresh.load(root.id)
+        assert loaded.info.model == "alias-b"
+        assert loaded.model_notice() is None
+        assert await asyncio.wait_for(loaded.prompt("go"), TIMEOUT) == Done(explanation="on b")
+    finally:
+        await fresh.close_all()
+
+
 async def test_a_saved_model_that_no_longer_loads_opens_the_session_without_it(
     root_options, sessions_dir
 ):
@@ -558,16 +625,11 @@ async def test_a_saved_model_that_no_longer_loads_opens_the_session_without_it(
     finally:
         await registry.close_all()
 
-    class GoneFactory(ModelFactory):
-        def __call__(self, alias, workspace, **settings):
-            if alias == "gone":
-                raise ValueError("unknown model alias 'gone'")
-            return super().__call__(alias, workspace, **settings)
-
     fresh = SessionRegistry(
         SessionStore(sessions_dir),
         agent_factory=create_session_agent,
-        llm_factory=GoneFactory({"alias-b": [[done("on b")]]}),
+        # The default model does not load either: nothing stands in.
+        llm_factory=GoneFactory({"alias-b": [[done("on b")]]}, broken={"default-model"}),
     )
     try:
         loaded = await fresh.load(root.id)  # opens instead of failing

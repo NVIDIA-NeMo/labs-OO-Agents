@@ -357,8 +357,8 @@ class SessionRegistry:
                     model_error = f"{type(exc).__name__}: {exc}"
             if restore:
                 if model_error is None:
-                    loaded_llm, level, model_error, reasoning_notice = self._load_saved_model(
-                        alias, options, handle
+                    loaded_llm, level, model_error, reasoning_notice, alias = (
+                        self._load_saved_model(alias, options, handle)
                     )
             else:
                 loaded_llm = self.llm_factory(alias, options.workspace)
@@ -407,15 +407,20 @@ class SessionRegistry:
 
     def _load_saved_model(
         self, alias: str | None, options: SessionOptions, handle: SessionHandle
-    ) -> tuple[Any, str | None, str | None, str | None]:
+    ) -> tuple[Any, str | None, str | None, str | None, str | None]:
         """Load a saved session's model with its saved reasoning level.
 
-        Returns ``(llm, level, error, notice)``. A level the model no longer
-        accepts falls back to its default (``level`` is then ``None``) and
-        ``notice`` tells the user so (``Session.model_notice``). A
-        model that does not load at all (its alias was removed or changed in
-        the model config) is not an error here: the session opens without a
-        model and ``error`` says why.
+        Returns ``(llm, level, error, notice, alias)``. A saved model that
+        loads is kept. A level the model no longer accepts falls back to its
+        default (``level`` is then ``None``) and ``notice`` tells the user so
+        (``Session.model_notice``). A model that does not load at all (its
+        alias was removed or changed in the model config) is not an error
+        here: the host's default model (the factory's ``resolve(None, ...)``:
+        ``NOOA_MODEL``, else ``atom.default_model``, else the first alias)
+        stands in, ``alias`` names it and ``notice`` says so; the saved
+        alias stays on disk, so a later load tries it again. Without a
+        default that loads the session opens without a model and ``error``
+        says why.
         """
         factory = self.llm_factory
         assert factory is not None
@@ -423,7 +428,13 @@ class SessionRegistry:
         notice = None
         if level:
             try:
-                return factory(alias, options.workspace, reasoning_level=level), level, None, None
+                return (
+                    factory(alias, options.workspace, reasoning_level=level),
+                    level,
+                    None,
+                    None,
+                    alias,
+                )
             except Exception as exc:
                 notice = (
                     f"This session's reasoning level {level!r} could not be loaded with "
@@ -439,15 +450,53 @@ class SessionRegistry:
                     exc_info=True,
                 )
         try:
-            return factory(alias, options.workspace), None, None, notice
+            return factory(alias, options.workspace), None, None, notice, alias
         except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            stand_in = self._stand_in_model(alias, options, handle)
+            if stand_in is not None:
+                default, llm = stand_in
+                notice = (
+                    f"This session's model {alias!r} could not be loaded ({error}); "
+                    f"the default model {default!r} stands in for it. "
+                    "Choose a model for this session to change it."
+                )
+                return llm, None, None, notice, default
             logger.warning(
                 "Session %s: its model %r could not be loaded; it opens without a model",
                 handle.id,
                 alias,
                 exc_info=True,
             )
-            return None, None, f"{type(exc).__name__}: {exc}", None
+            return None, None, error, None, alias
+
+    def _stand_in_model(
+        self, alias: str | None, options: SessionOptions, handle: SessionHandle
+    ) -> tuple[str, Any] | None:
+        """``(default alias, llm)`` for the host's default model, if it differs from ``alias`` and loads."""
+        resolve = getattr(self.llm_factory, "resolve", None)
+        if not callable(resolve) or self.llm_factory is None:
+            return None
+        try:
+            default = resolve(None, options.workspace)
+            if not default or default == alias:
+                return None
+            llm = self.llm_factory(default, options.workspace)
+        except Exception:
+            logger.warning(
+                "Session %s: neither its model %r nor the default model loads",
+                handle.id,
+                alias,
+                exc_info=True,
+            )
+            return None
+        logger.warning(
+            "Session %s: its model %r could not be loaded; the default %r stands in",
+            handle.id,
+            alias,
+            default,
+        )
+        return default, llm
 
     async def _restore(self, agent: Any, options: SessionOptions, handle: SessionHandle) -> Any:
         """Restore the latest snapshot into ``agent``; on failure, a fresh agent.
