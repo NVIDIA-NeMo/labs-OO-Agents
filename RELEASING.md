@@ -47,8 +47,9 @@ The strict gate performs:
    nonempty feedback text, a populated typed analysis, and the expected inventory
    outcome with a finite cost. The quickstart files run unchanged. A failed
    result check, example, dependency install, or timeout blocks the
-   release. The examples use the quickstart helper's NVIDIA inference route and
-   the protected inference key; no internal model adapter is installed.
+   release. The examples load their model from the shipped
+   `examples/quickstart/model_config.yaml` (the NVIDIA inference route) with the
+   protected inference key; no internal model adapter is installed.
 3. Runs the full capability suite for the candidate and previous release, fresh
    and back-to-back: four gate models, three runs, full data, no response cache.
 4. Writes private results, traces, distributions, checksums, a JSON manifest,

@@ -938,6 +938,7 @@ def test_fresh_wheel_quickstarts_isolate_customer_install_and_record_failures(
     monkeypatch.setenv("PYTHONPATH", str(REPO / "src"))
     monkeypatch.setenv("UV_CONSTRAINT", "ambient-constraints.txt")
     monkeypatch.setenv("NEMO_OO_LLM_CONFIG", "ambient-registry.yaml")
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", "ambient-model-config.yaml")
     calls = []
 
     def fake_run(cmd, **kwargs):
@@ -948,6 +949,15 @@ def test_fresh_wheel_quickstarts_isolate_customer_install_and_record_failures(
         env = kwargs["env"]
         live = cmd[-1].endswith(tuple(mr.QUICKSTART_EXAMPLES))
         assert env.get("NVIDIA_INFERENCE_API_KEY") == ("test-inference-key" if live else None)
+        if live:
+            # The examples read their model from the copy of the shipped file.
+            config = Path(env["NOOA_MODEL_CONFIG"])
+            assert config.parent == kwargs["cwd"]
+            assert (
+                config.read_bytes() == (REPO / "examples/quickstart/model_config.yaml").read_bytes()
+            )
+        else:
+            assert "NOOA_MODEL_CONFIG" not in env
         for name in (
             "GH_TOKEN",
             "OPENAI_API_KEY",

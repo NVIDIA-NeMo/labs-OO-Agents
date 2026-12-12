@@ -10,12 +10,18 @@ From a repository checkout:
 
 ```bash
 uv sync
+export NOOA_MODEL_CONFIG=examples/quickstart/model_config.yaml
+export NVIDIA_INFERENCE_API_KEY=...  # the key the shipped entry reads
 uv run python examples/quickstart/01_first_generation_method.py
 ```
 
-Most quickstarts use the model selector in
-[`nooa.util.quickstart`](../src/nooa/util/quickstart.py), which chooses a default
-from the provider credentials in your environment. See the root README's
+Most quickstarts load the model alias `quickstart` through
+[`nooa.util.quickstart`](../src/nooa/util/quickstart.py). Its entry ships in
+[`quickstart/model_config.yaml`](quickstart/model_config.yaml): it uses the
+NVIDIA inference gateway and needs `NVIDIA_INFERENCE_API_KEY`. Everyone has
+access to different models, so edit the entry (or copy it into your own
+`model_config.yaml`) for a model you can use; `NOOA_MODEL_CONFIG` above points
+NOOA at the file. See the root README's
 [Connect a model](../README.md#1-connect-a-model) section when adapting an example.
 The [multimodal quickstart](quickstart/13_multimodal.py) uses a saved alias
 instead: configure `vision` with `nooa connect` and enable image inputs. For local LLM setup, see

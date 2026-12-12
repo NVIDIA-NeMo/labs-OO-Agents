@@ -206,12 +206,17 @@ run `uv run python first_agent.py` in your project. After your final call,
 `await llm.aclose()` releases client resources.
 
 The [checked-in first example](https://github.com/NVIDIA-NeMo/labs-OO-Agents/blob/main/examples/quickstart/01_first_generation_method.py)
-is a separate source-checkout example: it chooses its own client from environment
-credentials and does not automatically use your `my-model` alias. With
-`NVIDIA_API_KEY` set, it uses the public NVIDIA endpoint at
-`integrate.api.nvidia.com` and model `nvidia/nemotron-3.5-super-vl-120b-a12b`.
-Otherwise it selects OpenAI, then the internal NVIDIA inference gateway,
-according to the available credentials.
+is a separate source-checkout example: it loads the alias `quickstart`, not
+your `my-model` alias. The examples ship a small
+[`examples/quickstart/model_config.yaml`](https://github.com/NVIDIA-NeMo/labs-OO-Agents/blob/main/examples/quickstart/model_config.yaml)
+with that entry; it uses the NVIDIA inference gateway and needs
+`NVIDIA_INFERENCE_API_KEY`. Everyone has access to different models, so edit
+the entry for a model you can use, then point NOOA at the file:
+
+```bash
+export NOOA_MODEL_CONFIG=examples/quickstart/model_config.yaml
+uv run python examples/quickstart/01_first_generation_method.py
+```
 
 Rename `analyze_feedback` to `analyze_feedback_briefly` and the output changes — your method name, parameters, and docstring *are* the prompt.
 

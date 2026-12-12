@@ -2,18 +2,31 @@
 # SPDX-License-Identifier: Apache-2.0
 """Executable contract for the custom-context quickstart."""
 
+import asyncio
 import importlib
 import json
 from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 import nooa.agent as agent_module
 import nooa.runtime.method_wrapper as method_wrapper
+from nooa.llm import close_llm_connections
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
-example = importlib.import_module("examples.quickstart.17_custom_context")
+# The example imports the quickstart model from the config file that ships with
+# the examples; a fake key lets it load offline (the tests replace the model).
+with pytest.MonkeyPatch.context() as _env:
+    _env.setenv(
+        "NOOA_MODEL_CONFIG",
+        str(Path(__file__).resolve().parents[2] / "examples/quickstart/model_config.yaml"),
+    )
+    _env.setenv("NVIDIA_INFERENCE_API_KEY", "fake-key")
+    example = importlib.import_module("examples.quickstart.17_custom_context")
+# Loading it cached HTTP connections; close them so other tests start without.
+asyncio.run(close_llm_connections())
 
 
 def _tool_response(name: str, arguments: dict[str, Any], call_id: str) -> LLMResponse:

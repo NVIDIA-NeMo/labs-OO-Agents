@@ -57,7 +57,7 @@ class TestArtwork:
         # Import must be done under patch to avoid module-level side effects
         with (
             patch("dotenv.load_dotenv"),
-            patch("nooa.unifiedllm.registry.get_llm_client"),
+            patch("nooa.llm.load_llm"),
         ):
             from nooa.util import quickstart
 
@@ -84,7 +84,7 @@ class TestArtwork:
         # collapse them.
         with (
             patch("dotenv.load_dotenv"),
-            patch("nooa.unifiedllm.registry.get_llm_client"),
+            patch("nooa.llm.load_llm"),
         ):
             from nooa.util import quickstart
 
@@ -101,7 +101,7 @@ class TestStockHolding:
     def _make(self):
         with (
             patch("dotenv.load_dotenv"),
-            patch("nooa.unifiedllm.registry.get_llm_client"),
+            patch("nooa.llm.load_llm"),
         ):
             from nooa.util import quickstart
 
@@ -122,7 +122,7 @@ class TestJewelry:
     def _make(self):
         with (
             patch("dotenv.load_dotenv"),
-            patch("nooa.unifiedllm.registry.get_llm_client"),
+            patch("nooa.llm.load_llm"),
         ):
             from nooa.util import quickstart
 
@@ -143,7 +143,7 @@ class TestCollectible:
     def _make(self, condition="mint"):
         with (
             patch("dotenv.load_dotenv"),
-            patch("nooa.unifiedllm.registry.get_llm_client"),
+            patch("nooa.llm.load_llm"),
         ):
             from nooa.util import quickstart
 
@@ -177,7 +177,7 @@ class TestAutorun:
     def test_autorun_calls_asyncio_run(self):
         with (
             patch("dotenv.load_dotenv"),
-            patch("nooa.unifiedllm.registry.get_llm_client"),
+            patch("nooa.llm.load_llm"),
         ):
             from nooa.util import quickstart
 
@@ -197,7 +197,7 @@ class TestAutorun:
     def test_autorun_returns_original_function(self):
         with (
             patch("dotenv.load_dotenv"),
-            patch("nooa.unifiedllm.registry.get_llm_client"),
+            patch("nooa.llm.load_llm"),
         ):
             from nooa.util import quickstart
 
@@ -211,7 +211,7 @@ class TestAutorun:
     def test_autorun_prints_example_output(self):
         with (
             patch("dotenv.load_dotenv"),
-            patch("nooa.unifiedllm.registry.get_llm_client"),
+            patch("nooa.llm.load_llm"),
         ):
             from nooa.util import quickstart
 

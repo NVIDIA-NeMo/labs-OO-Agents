@@ -550,13 +550,15 @@ def fresh_wheel_quickstarts(wheel: Path, manifest: ReleaseManifest | None = None
                 PYTHON_DOTENV_DISABLED="1",
                 PYTHONNOUSERSITE="1",
             )
+            # Only the example runs get the key and the examples' model config.
+            live_env = {"NVIDIA_INFERENCE_API_KEY": key}
 
             def command(
                 cmd: list[str], log: str, timeout: int, *, live: bool = False
             ) -> subprocess.CompletedProcess:
                 """Run a bounded smoke command and retain redacted failure output."""
                 try:
-                    child_env = env | {"NVIDIA_INFERENCE_API_KEY": key} if live else env
+                    child_env = env | live_env if live else env
                     proc = run(cmd, cwd=work, env=child_env, check=False, timeout=timeout)
                 except ReleaseError as exc:
                     output = str(exc).replace(key, "[REDACTED]")
@@ -609,6 +611,12 @@ def fresh_wheel_quickstarts(wheel: Path, manifest: ReleaseManifest | None = None
             validator = work / validator_source.name
             shutil.copy2(validator_source, validator)
             result["validator_sha256"] = sha256(validator_source)
+            # The examples load their model from the config file that ships
+            # with them, as a user of a checkout would.
+            model_config_source = REPO / "examples" / "quickstart" / "model_config.yaml"
+            model_config = work / model_config_source.name
+            shutil.copy2(model_config_source, model_config)
+            live_env.update(NOOA_MODEL_CONFIG=str(model_config))
             record()
             for case in result["examples"]:
                 name = case["example"]
