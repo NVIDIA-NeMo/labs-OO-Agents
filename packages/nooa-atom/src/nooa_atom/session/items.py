@@ -352,7 +352,23 @@ USAGE_FIELDS = (
 """A session's own usage fields; each has an ``attributed_`` twin for its children.
 
 The names match ``nooa.llm_types.LLMUsage``, which a model response carries.
+A field is ``None`` when it is unknown (the provider did not report it): a
+total with any unknown part is unknown (use ``add_usage``, not ``+``).
 """
+
+
+def add_usage(name: str, a: Any, b: Any) -> Any:
+    """``a + b`` for the usage field ``name``; an unknown part (``None``) makes the sum unknown."""
+    if a is None or b is None:
+        return None
+    return a + b
+
+
+def sub_usage(name: str, after: Any, before: Any) -> Any:
+    """``after - before`` for the usage field ``name``; unknown if either side is unknown."""
+    if after is None or before is None:
+        return None
+    return after - before
 
 
 class Usage(BaseModel):
@@ -363,40 +379,55 @@ class Usage(BaseModel):
     ``reasoning_tokens`` output tokens spent on reasoning.
     ``last_input_tokens`` is the input of this session's latest model call
     (the context in use); it is not a total, so ``own()`` and
-    ``with_attributed()`` leave it out.
+    ``with_attributed()`` leave it out. A field is ``None`` once a call did
+    not report it: the total is unknown then, never a smaller sum. A cost
+    that was not given is unknown; ``zero()`` is the usage before any call.
     """
 
-    input_tokens: int = 0
-    output_tokens: int = 0
-    cached_input_tokens: int = 0
-    cache_write_input_tokens: int = 0
-    reasoning_tokens: int = 0
-    total_tokens: int = 0
-    cost_usd: float = 0.0
-    attributed_input_tokens: int = 0
-    attributed_output_tokens: int = 0
-    attributed_cached_input_tokens: int = 0
-    attributed_cache_write_input_tokens: int = 0
-    attributed_reasoning_tokens: int = 0
-    attributed_total_tokens: int = 0
-    attributed_cost_usd: float = 0.0
-    last_input_tokens: int = 0
+    input_tokens: int | None = 0
+    output_tokens: int | None = 0
+    cached_input_tokens: int | None = 0
+    cache_write_input_tokens: int | None = 0
+    reasoning_tokens: int | None = 0
+    total_tokens: int | None = 0
+    cost_usd: float | None = None
+    attributed_input_tokens: int | None = 0
+    attributed_output_tokens: int | None = 0
+    attributed_cached_input_tokens: int | None = 0
+    attributed_cache_write_input_tokens: int | None = 0
+    attributed_reasoning_tokens: int | None = 0
+    attributed_total_tokens: int | None = 0
+    attributed_cost_usd: float | None = None
+    last_input_tokens: int | None = 0
+
+    @classmethod
+    def zero(cls) -> "Usage":
+        """No call made yet: every total, the cost included, is a known 0."""
+        return cls(cost_usd=0.0, attributed_cost_usd=0.0)
 
     def own(self) -> "Usage":
         """Only this session's own totals."""
-        return Usage(**{name: getattr(self, name) for name in USAGE_FIELDS})
+        return Usage.zero().model_copy(update={name: getattr(self, name) for name in USAGE_FIELDS})
 
     def with_attributed(self) -> "Usage":
         """Own plus attributed totals, as own totals."""
-        return Usage(
-            **{
-                name: getattr(self, name) + getattr(self, f"attributed_{name}")
+        return Usage.zero().model_copy(
+            update={
+                name: add_usage(name, getattr(self, name), getattr(self, f"attributed_{name}"))
                 for name in USAGE_FIELDS
             }
         )
 
     def has_attributed(self) -> bool:
-        return any(getattr(self, f"attributed_{name}") for name in USAGE_FIELDS)
+        return any(_counted(getattr(self, f"attributed_{name}")) for name in USAGE_FIELDS)
+
+    def has_any(self) -> bool:
+        """Whether any own total is set (an unknown cost counts: a call was made)."""
+        return any(_counted(getattr(self, name)) for name in USAGE_FIELDS)
+
+
+def _counted(value: Any) -> bool:
+    return value is None or bool(value)
 
 
 class SessionInfo(BaseModel):
@@ -429,7 +460,7 @@ class SessionInfo(BaseModel):
     last_active: float = 0.0
     turn_count: int = 0
     reply_count: int = 0
-    usage: Usage = Field(default_factory=Usage)
+    usage: Usage = Field(default_factory=Usage.zero)
     forked_from: str | None = None
     """The session this one was copied from by ``SessionStore.fork``, if any."""
 
@@ -545,7 +576,7 @@ class TurnEndedUpdate(_Update):
     outcome_kind: Literal["done", "need_input", "waiting", "cancelled", "error"]
     outcome: dict[str, Any] = Field(default_factory=dict)
     result_type: str | None = None
-    usage: Usage = Field(default_factory=Usage)
+    usage: Usage = Field(default_factory=Usage.zero)
 
 
 class ItemAdmittedUpdate(_Update):

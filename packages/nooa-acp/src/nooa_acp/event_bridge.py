@@ -98,7 +98,7 @@ class ACPEventBridge:
         # Partial stdout/stderr of a cancelled cell, shown on its card when
         # fail_open_tools closes it.
         self._cancelled_output: dict[str, str] = {}
-        self._cost_usd = 0.0
+        self._cost_usd: float | None = 0.0  # None once a call's cost is unknown
         self._unsubscribers: list[Callable[[], None]] = [
             agent.event_manager.on("AgentMessage", self._on_agent_message),
             agent.event_manager.on("ToolCallEvent", self._on_tool_call),
@@ -288,7 +288,8 @@ class ACPEventBridge:
         usage = event.usage
         if usage is None:
             return
-        self._cost_usd += usage.cost_usd
+        if self._cost_usd is not None:
+            self._cost_usd = None if usage.cost_usd is None else self._cost_usd + usage.cost_usd
         context_window = getattr(self.agent.llm, "context_window", None)
         if context_window is None:
             return
@@ -297,7 +298,10 @@ class ACPEventBridge:
                 session_update="usage_update",
                 used=usage.input_tokens,
                 size=max(context_window, usage.input_tokens),
-                cost=Cost(amount=self._cost_usd, currency="USD"),
+                # An unknown total is left out, never sent as a smaller sum.
+                cost=None
+                if self._cost_usd is None
+                else Cost(amount=self._cost_usd, currency="USD"),
             )
         )
 

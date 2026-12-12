@@ -157,7 +157,7 @@ class TurnEnded(Metadata):
     outcome_kind: str = ""
     explanation: str = ""
     result_json: str = ""
-    usage: Usage = Field(default_factory=Usage)
+    usage: Usage = Field(default_factory=Usage.zero)
 
 
 class ChildDeleted(Metadata):
@@ -204,7 +204,7 @@ class UsageAttributed(Metadata):
     _role: ClassVar[Role] = Role.METADATA
 
     child_id: str = ""
-    usage: Usage = Field(default_factory=Usage)
+    usage: Usage = Field(default_factory=Usage.zero)
 
 
 class SnapshotRestoreFailed(Metadata):

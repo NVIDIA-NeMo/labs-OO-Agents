@@ -77,7 +77,9 @@ from nooa_atom.session.items import (
     TurnStartedUpdate,
     Usage,
     UsageChangedUpdate,
+    add_usage,
     question_id,
+    sub_usage,
 )
 from nooa_atom.session.media_items import (
     MEDIA_MESSAGE_TYPE,
@@ -1606,12 +1608,14 @@ class Session:
         The addition is recorded (``UsageAttributed``) so a load rebuilds it.
         """
         own = usage.own()
-        if not any(getattr(own, name) for name in USAGE_FIELDS):
+        if not own.has_any():
             return
         totals = self.info.usage
         for name in USAGE_FIELDS:
             attributed = f"attributed_{name}"
-            setattr(totals, attributed, getattr(totals, attributed) + getattr(own, name))
+            setattr(
+                totals, attributed, add_usage(name, getattr(totals, attributed), getattr(own, name))
+            )
         try:
             self.handle.events.add(UsageAttributed(child_id=child_id, usage=own))
         except Exception:
@@ -1625,9 +1629,11 @@ class Session:
         if usage is None:
             return
         totals = self.info.usage
+        # A count the call did not report (None) makes the total unknown.
         for name in USAGE_FIELDS:
-            setattr(totals, name, getattr(totals, name) + (getattr(usage, name, 0) or 0))
-        totals.last_input_tokens = usage.input_tokens or 0
+            value = getattr(usage, name, None)
+            setattr(totals, name, add_usage(name, getattr(totals, name), value))
+        totals.last_input_tokens = usage.input_tokens
         self.handle.update_usage(totals)
         self._emit(UsageChangedUpdate(session_id=self.id, usage=totals.model_copy()))
 
@@ -1742,7 +1748,12 @@ def _explanation(outcome: Any, kind: OutcomeKind) -> str:
 
 
 def _usage_delta(before: Usage, after: Usage) -> Usage:
-    return Usage(**{name: getattr(after, name) - getattr(before, name) for name in USAGE_FIELDS})
+    return Usage.zero().model_copy(
+        update={
+            name: sub_usage(name, getattr(after, name), getattr(before, name))
+            for name in USAGE_FIELDS
+        }
+    )
 
 
 def turn_method_of(agent: Any, turn_method: str) -> str:
