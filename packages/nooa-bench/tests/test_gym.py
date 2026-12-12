@@ -2129,6 +2129,96 @@ app.run(transport="streamable-http", host="127.0.0.1", port=int(sys.argv[1]))
 """
 
 
+# An MCP server over stdio that counts the calls one process has answered.
+_COUNTING_STDIO_SERVER = """
+import os
+
+from mcp.server.mcpserver import MCPServer
+
+app = MCPServer("counter", log_level="WARNING")
+calls = 0
+
+
+@app.tool()
+def count(label: str) -> str:
+    global calls
+    calls += 1
+    return f"{label} {calls} {os.environ.get('COUNTER_GREETING', '')}".strip()
+
+
+app.run(transport="stdio")
+"""
+
+
+@pytest.fixture
+def stdio_grant(tmp_path):
+    """A grant for an MCP server the worker starts itself and talks to over its standard streams."""
+    script = tmp_path / "counting_mcp_server.py"
+    script.write_text(_COUNTING_STDIO_SERVER, encoding="utf-8")
+    return {"command": sys.executable, "args": [str(script)], "env": {"COUNTER_GREETING": "hello"}}
+
+
+async def test_a_granted_stdio_mcp_server_is_started_and_keeps_one_session(stdio_grant):
+    from nooa.mcp import close_tool
+
+    servers = await connect_mcp_servers({"task-counter": stdio_grant})
+    try:
+        counter = servers["task_counter"]
+        # One process answers both calls: the session is held, not opened for each call.
+        assert _text(await counter.count(label="a")) == "a 1 hello"
+        assert _text(await counter.count(label="b")) == "b 2 hello"
+    finally:
+        await close_tool(servers["task_counter"])
+
+
+@pytest.mark.parametrize(
+    ("grant", "message"),
+    [
+        ({"command": "x", "url": "http://127.0.0.1:1/mcp"}, "not both"),
+        ({"command": "x", "transport": "sse"}, "transport 'stdio'"),
+        ({"command": ""}, "'command' must be a non-empty string"),
+        ({"command": "x", "args": "--flag"}, "'args' must be a list of strings"),
+        ({"command": "x", "env": {"TOKEN": 1}}, "'env' must map strings to strings"),
+    ],
+)
+async def test_a_malformed_stdio_grant_is_refused_without_quoting_its_values(grant, message):
+    with pytest.raises(ValueError, match=message) as raised:
+        await connect_mcp_servers({"task-counter": grant})
+    assert "http://127.0.0.1" not in str(raised.value) and "--flag" not in str(raised.value)
+
+
+async def test_a_stdio_mcp_server_that_does_not_start_fails_only_when_required(tmp_path):
+    missing = str(tmp_path / "no-such-command")
+    assert await connect_mcp_servers({"gone": {"command": missing, "required": False}}) == {}
+    with pytest.raises(RuntimeError, match="required MCP server 'gone'") as raised:
+        await connect_mcp_servers({"gone": {"command": missing}})
+    assert missing not in str(raised.value)
+
+
+async def test_a_stdio_mcp_grant_is_refused_where_this_process_is_not_the_sandbox(
+    tmp_path, stdio_grant
+):
+    """An embedded caller gives a shell into the sandbox. A server started here would run on the
+    caller's host, with its files and environment: the same hazard as an agent's own shell."""
+    from nooa_bench import gym_worker
+
+    payload = {
+        "task": "x",
+        "agent": "nooa_bench.gym:ShellAgent",
+        "model_url": "http://127.0.0.1:1/v1",
+        "workdir": str(tmp_path),
+        "mcp_servers": {"task-counter": stdio_grant},
+    }
+    with pytest.raises(ValueError, match="started as local commands"):
+        await gym_worker.run_payload(
+            payload,
+            tmp_path / "result.json",
+            run_command=lambda c: asyncio.sleep(0, result="ok"),
+            handle_sigterm=False,
+        )
+    assert not (tmp_path / "result.json").exists()
+
+
 def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

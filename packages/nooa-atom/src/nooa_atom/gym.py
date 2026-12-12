@@ -49,8 +49,9 @@ TURN_METHODS = ("handle_batch", "handle_orchestrate")
 
 logger = logging.getLogger(__name__)
 
-_GRANT_KEYS = frozenset({"url", "headers", "transport", "required"})
-_GRANT_TRANSPORTS = ("streamable-http",)
+_GRANT_KEYS = frozenset({"url", "headers", "transport", "required", "command", "args", "env"})
+# What a grant given by address may speak; a grant given as a command is always stdio.
+_GRANT_TRANSPORTS = ("streamable-http", "sse")
 # Plain names only: connect() takes glob patterns, and the name becomes self.<name>.
 _GRANT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 
@@ -97,29 +98,13 @@ def _parse_mcp_grants(
         unknown = sorted(str(key) for key in set(grant) - _GRANT_KEYS)
         if unknown:
             raise ValueError(f"MCP server {name!r}: unknown keys {unknown}")
-        url = grant.get("url")
-        if not isinstance(url, str) or not _http_url(url):
-            raise ValueError(f"MCP server {name!r}: 'url' must be an http(s) URL")
-        headers = grant.get("headers")
-        if headers is None:
-            headers = {}
-        if not isinstance(headers, Mapping) or not all(
-            isinstance(key, str) and isinstance(value, str) for key, value in headers.items()
-        ):
-            raise ValueError(f"MCP server {name!r}: 'headers' must map strings to strings")
-        # MCPServers resolves ${VAR} from the host environment after approval;
-        # a grant must not pull host secrets into a request to the granted server.
-        if "${" in url or any("${" in key or "${" in value for key, value in headers.items()):
-            raise ValueError(f"MCP server {name!r}: '${{...}}' placeholders are not allowed")
-        transport = grant.get("transport", "streamable-http")
-        if transport not in _GRANT_TRANSPORTS:
-            raise ValueError(f"MCP server {name!r}: 'transport' must be one of {_GRANT_TRANSPORTS}")
         required = grant.get("required", True)
         if not isinstance(required, bool):
             raise ValueError(f"MCP server {name!r}: 'required' must be a bool")
-        definition: dict[str, Any] = {"url": url, "transport": transport}
-        if headers:
-            definition["headers"] = dict(headers)
+        if grant.get("command") is not None:
+            definition = _stdio_definition(name, grant)
+        else:
+            definition = _url_definition(name, grant)
         attribute = name.replace("-", "_")
         if attribute in attributes:
             raise ValueError(
@@ -128,6 +113,69 @@ def _parse_mcp_grants(
         attributes[attribute] = name
         parsed[name] = (definition, required)
     return parsed
+
+
+def _url_definition(name: str, grant: Mapping[str, Any]) -> dict[str, Any]:
+    """A grant given by address: its URL, transport and headers."""
+    if grant.get("args") is not None or grant.get("env") is not None:
+        raise ValueError(f"MCP server {name!r}: 'args' and 'env' belong to a 'command' server")
+    url = grant.get("url")
+    if not isinstance(url, str) or not _http_url(url):
+        raise ValueError(f"MCP server {name!r}: 'url' must be an http(s) URL")
+    headers = grant.get("headers")
+    if headers is None:
+        headers = {}
+    if not isinstance(headers, Mapping) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in headers.items()
+    ):
+        raise ValueError(f"MCP server {name!r}: 'headers' must map strings to strings")
+    # MCPServers resolves ${VAR} from the host environment after approval;
+    # a grant must not pull host secrets into a request to the granted server.
+    if "${" in url or any("${" in key or "${" in value for key, value in headers.items()):
+        raise ValueError(f"MCP server {name!r}: '${{...}}' placeholders are not allowed")
+    transport = grant.get("transport", "streamable-http")
+    if transport not in _GRANT_TRANSPORTS:
+        raise ValueError(f"MCP server {name!r}: 'transport' must be one of {_GRANT_TRANSPORTS}")
+    definition: dict[str, Any] = {"url": url, "transport": transport}
+    if headers:
+        definition["headers"] = dict(headers)
+    return definition
+
+
+def _stdio_definition(name: str, grant: Mapping[str, Any]) -> dict[str, Any]:
+    """A grant given as a command: a server this process starts and talks to over stdio.
+
+    It runs with this process's files and environment. The Gym worker hands such a grant to
+    the harness only where this process is the place the task may act in (the task sandbox).
+    """
+    if grant.get("url") is not None or grant.get("headers") is not None:
+        raise ValueError(f"MCP server {name!r}: give 'url' or 'command', not both")
+    if grant.get("transport", "stdio") != "stdio":
+        raise ValueError(f"MCP server {name!r}: a 'command' server has 'transport' 'stdio'")
+    command = grant["command"]
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError(f"MCP server {name!r}: 'command' must be a non-empty string")
+    arguments = grant.get("args")
+    if arguments is None:
+        arguments = []
+    if not isinstance(arguments, list) or not all(isinstance(item, str) for item in arguments):
+        raise ValueError(f"MCP server {name!r}: 'args' must be a list of strings")
+    environment = grant.get("env")
+    if environment is None:
+        environment = {}
+    if not isinstance(environment, Mapping) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in environment.items()
+    ):
+        raise ValueError(f"MCP server {name!r}: 'env' must map strings to strings")
+    texts = [command, *arguments, *environment, *environment.values()]
+    if any("${" in text for text in texts):
+        raise ValueError(f"MCP server {name!r}: '${{...}}' placeholders are not allowed")
+    definition: dict[str, Any] = {"command": command, "transport": "stdio"}
+    if arguments:
+        definition["args"] = list(arguments)
+    if environment:
+        definition["env"] = dict(environment)
+    return definition
 
 
 async def _connect_mcp_grants(
@@ -161,7 +209,10 @@ async def _connect_mcp_grants(
                 raise MCPGrantError(str(clash)) from None
             servers.register(
                 name,
-                url=definition["url"],
+                url=definition.get("url"),
+                command=definition.get("command"),
+                args=definition.get("args"),
+                env=definition.get("env"),
                 headers=definition.get("headers"),
                 transport=definition["transport"],
             )
