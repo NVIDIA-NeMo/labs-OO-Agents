@@ -402,3 +402,34 @@ def test_summary_instruction_excludes_itself_from_quoted_messages() -> None:
 
     text = _summary_instruction("1", "10", 1000)
     assert "This instruction is not one of those events: do not quote or summarize it." in text
+
+
+@pytest.mark.parametrize("keep", [1, 2, 3, 4])
+def test_the_cut_never_splits_a_tool_call_turn(keep):
+    """A response stays with its tool calls and cell output, so replay still carries the source."""
+    from nooa.context_blocks import ResultStatus
+    from nooa.context_blocks.events import ToolCallEvent
+    from nooa.events import PythonOutput
+    from nooa.llm_types import LLMResponse as ResponseEvent
+
+    agent = Agent(llm=FakeLLMClient())
+    summarizer = TokenBudgetSummarizer.install(
+        agent, config=TokenBudgetConfig(max_tokens=100, preserve_recent=keep)
+    )
+    events = [Message(content="task")]
+    for n in range(2):
+        response = ResponseEvent(content="")
+        events += [
+            response,
+            ToolCallEvent(
+                tool_call_id=f"c{n}", name="python_cell", arguments={}, llm_response_id=response.id
+            ),
+            PythonOutput(
+                tool_call_id=f"c{n}", execution_status=ResultStatus.COMPLETE, execution_count=n
+            ),
+        ]
+    pairs = [(str(i), event) for i, event in enumerate(events)]
+    chosen = {event_id for _, event_id in summarizer._select_source(pairs)}
+    turns = [{e.id for e in events[i : i + 3]} for i in (1, 4)]
+    for turn in turns:
+        assert turn <= chosen or not (turn & chosen)
