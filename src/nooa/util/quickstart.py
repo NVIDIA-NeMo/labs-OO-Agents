@@ -13,42 +13,64 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 from nooa import Agent, hidden, strategy
+from nooa.llm import load_llm
 from nooa.strategies import CodeActStrategy, PredictStrategy
-from nooa.unifiedllm.registry import get_llm_client
 
 # Load environment variables
 load_dotenv(override=True)
 
-# The examples run against any litellm-supported provider. By default they pick
+# The examples run against an OpenAI-compatible endpoint. By default they pick
 # whichever credential you have set (see the README's "API Keys"):
 #   * NVIDIA_API_KEY           -> NVIDIA build.nvidia.com NIM (public), served at
-#                                 integrate.api.nvidia.com (litellm `nvidia_nim/`)
+#                                 integrate.api.nvidia.com
 #   * OPENAI_API_KEY           -> OpenAI (public)
 #   * NVIDIA_INFERENCE_API_KEY -> NVIDIA internal inference gateway
 #                                 (inference-api.nvidia.com; NVIDIA employees)
-# To use a specific model, set MODEL to any litellm name and provide its key,
-# e.g. MODEL = "claude-haiku-4-5" with ANTHROPIC_API_KEY.
-_internal_key = os.getenv("NVIDIA_INFERENCE_API_KEY") or os.getenv("NVIDIA_INTERNAL_API_KEY")
+# To use another model, add it to your model_config.yaml
+# and load it with nooa.llm.load_llm("<alias>").
+_internal_key_env = next(
+    (name for name in ("NVIDIA_INFERENCE_API_KEY", "NVIDIA_INTERNAL_API_KEY") if os.getenv(name)),
+    None,
+)
+# What each model can take (the entry's ``capabilities:``): a missing fact means
+# "not supported", and the examples' CodeAct methods need tools.
+_IMAGE = {"inline": True, "url": True}
+_GPT_5_MINI_CAPABILITIES = {
+    "tools": True,
+    "media": dict.fromkeys(("image/png", "image/jpeg", "image/gif", "image/webp"), _IMAGE),
+    "context_window": 400_000,
+    "max_output_tokens": 128_000,
+}
+# GPT-5 mini answers in a JSON schema when asked (an adapter setting).
+_GPT_5_MINI = {"response_format": "json_schema", "capabilities": _GPT_5_MINI_CAPABILITIES}
 if os.getenv("NVIDIA_API_KEY"):
-    # build.nvidia.com NIM. litellm routes `nvidia_nim/*` to
-    # integrate.api.nvidia.com; it reads the key from NVIDIA_NIM_API_KEY, so
-    # pass NVIDIA_API_KEY (the build.nvidia.com convention) explicitly.
-    MODEL = "nvidia_nim/nvidia/nemotron-3-super-120b-a12b"
-    llm = get_llm_client(MODEL, api_key=os.environ["NVIDIA_API_KEY"])
+    MODEL = "nvidia/nemotron-3-super-120b-a12b"
+    _entry = {
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "api_key_env": "NVIDIA_API_KEY",
+        "capabilities": {"tools": True},
+    }
 elif os.getenv("OPENAI_API_KEY"):
     MODEL = "gpt-5-mini"
-    llm = get_llm_client(MODEL)
-elif _internal_key:
+    _entry = dict(_GPT_5_MINI)
+elif _internal_key_env:
     # NVIDIA-internal inference gateway (OpenAI-compatible).
-    MODEL = "openai/azure/openai/gpt-5-mini"
-    llm = get_llm_client(
-        MODEL, api_base="https://inference-api.nvidia.com/v1", api_key=_internal_key
-    )
+    MODEL = "azure/openai/gpt-5-mini"
+    _entry = {
+        "base_url": "https://inference-api.nvidia.com/v1",
+        "api_key_env": _internal_key_env,
+        **_GPT_5_MINI,
+    }
 else:
-    # No key set — default to OpenAI so the examples raise a clear
+    # No key set: default to OpenAI so the examples raise a clear
     # missing-OPENAI_API_KEY error rather than a confusing one.
     MODEL = "gpt-5-mini"
-    llm = get_llm_client(MODEL)
+    _entry = dict(_GPT_5_MINI)
+
+llm = load_llm(
+    "quickstart",
+    config={"quickstart": {"adapter": "openai-chat", "model": MODEL, **_entry}},
+)
 
 
 # Decorator for running example entry points

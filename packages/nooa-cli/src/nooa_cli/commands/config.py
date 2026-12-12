@@ -4,7 +4,7 @@
 
 Subcommands:
 
-- ``show``   — print the resolved layers for ``llm_config.yaml``,
+- ``show``   — print the resolved layers for ``model_config.yaml``,
                ``settings.yaml``, and ``secrets.yaml`` (secret values
                redacted — only key names shown).
 - ``path``   — print the user-level ``llm_config.yaml`` path.
@@ -14,11 +14,14 @@ project → env-var override); see :mod:`nooa.layered_config`.
 
 The config chain (last wins):
 
-1. User config at ``~/.config/nooa/llm_config.yaml``
+1. User config at ``~/.config/nooa/model_config.yaml``
    (overridable via ``NEMO_OO_USER_DIR``).
-2. Project-local ``.nooa/llm_config.yaml``.
-3. ``NEMO_OO_LLM_CONFIG`` env var — comma-separated YAML paths;
+2. Project-local ``.nooa/model_config.yaml``.
+3. ``NOOA_MODEL_CONFIG`` env var — comma-separated YAML paths;
    the global override, highest priority.
+
+``show`` lists the model config that ``nooa.llm.load_llm`` reads. ``path``
+still prints the old ``llm_config.yaml`` that ``nooa connect`` writes.
 """
 
 import os
@@ -27,18 +30,19 @@ from pathlib import Path
 import click
 
 
-def _user_config_path() -> Path:
-    """Where the registry's user layer reads from."""
+def _user_config_path(name: str = "model_config.yaml") -> Path:
+    """Where the user layer of the config file ``name`` is read from."""
     from nooa.paths import get_user_dir
 
-    return get_user_dir("llm_config.yaml")
+    return get_user_dir(name)
 
 
 def _project_config_path() -> Path:
-    """Where the registry's project-local layer reads from."""
+    """Where the project-local layer of the model config is read from."""
+    from nooa.llm.loader import MODEL_CONFIG_FILE
     from nooa.paths import get_project_dir
 
-    return get_project_dir("llm_config.yaml")
+    return get_project_dir(MODEL_CONFIG_FILE)
 
 
 def _count_aliases(path: Path) -> int | None:
@@ -72,14 +76,14 @@ def show_cmd():
 
     For each candidate layer, output includes a "(deduplicated …)" note
     if the file's resolved path is *also* reachable through a
-    higher-priority layer — :func:`llm_config_chain` keeps only the
-    higher slot, so the lower one isn't actually loaded.
+    higher-priority layer — :func:`nooa.llm.loader.model_config_files` keeps
+    only the higher slot, so the lower one isn't actually loaded.
     """
-    from nooa.llm_config import llm_config_chain
+    from nooa.llm.loader import MODEL_CONFIG_ENV, model_config_files, old_config_hint
 
     # Resolve the chain once up-front so each candidate line below can
     # accurately note whether it survived deduplication.
-    resolved_chain = llm_config_chain()
+    resolved_chain = model_config_files()
     resolved_set = {p.resolve() for p in resolved_chain}
 
     def _dedup_suffix(candidate_path: Path) -> str:
@@ -114,8 +118,8 @@ def show_cmd():
         click.echo("  not present")
 
     # Layer 4 — env var (global override, highest priority)
-    env_val = os.environ.get("NEMO_OO_LLM_CONFIG", "").strip()
-    click.echo("NEMO_OO_LLM_CONFIG (global override):")
+    env_val = os.environ.get(MODEL_CONFIG_ENV, "").strip()
+    click.echo(f"{MODEL_CONFIG_ENV} (global override):")
     if not env_val:
         click.echo("  not set")
     else:
@@ -131,21 +135,30 @@ def show_cmd():
             else:
                 click.echo(f"  {p}  (does not exist)")
 
-    # Total — populate MODELS via the same resolved chain so the count
-    # is consistent with the dedup-annotated layers above.
-    from nooa.unifiedllm import MODELS, reload_registry
+    # Total: the entries of the same resolved chain, so the count is
+    # consistent with the dedup-annotated layers above.
+    from nooa.llm import ConfigError
+    from nooa.llm.loader import read_llm_config
 
-    reload_registry(*resolved_chain)
-    click.echo("")
-    click.echo(f"Total: {len(MODELS)} model aliases registered")
+    try:
+        entries = read_llm_config(resolved_chain)
+    except ConfigError as exc:
+        click.echo("")
+        click.echo(f"Total: unknown ({exc})")
+        entries = {}
+    else:
+        click.echo("")
+        click.echo(f"Total: {len(entries)} model aliases configured")
+    if not entries and (hint := old_config_hint()):
+        click.echo(f"Note: {hint}")
 
-    # Surface which API key env vars the loaded aliases reference, and
+    # Surface which API key env vars the configured aliases name, and
     # whether each is set. This is the "why isn't my key working"
     # diagnostic.
     referenced = {
-        cfg["api_key_env"]
-        for cfg in MODELS.values()
-        if isinstance(cfg, dict) and cfg.get("api_key_env")
+        entry["api_key_env"]
+        for entry in entries.values()
+        if isinstance(entry, dict) and entry.get("api_key_env")
     }
     if referenced:
         click.echo("")
@@ -238,5 +251,5 @@ def _show_layered_file(label: str, filename: str, env_var: str, summarize) -> No
 
 @command.command("path")
 def path_cmd():
-    """Print the user-level ``llm_config.yaml`` path."""
-    click.echo(str(_user_config_path()))
+    """Print the user-level ``llm_config.yaml`` path (the file ``nooa connect`` writes)."""
+    click.echo(str(_user_config_path("llm_config.yaml")))

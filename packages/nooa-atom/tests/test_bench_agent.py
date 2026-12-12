@@ -80,7 +80,7 @@ async def test_a_run_without_a_result_is_a_failure(workspace):
 
 async def test_the_runner_writes_result_trajectory_and_answer(monkeypatch, tmp_path, workspace):
     llm = CellLLM([cell(RESULT, usage=LLMUsage(input_tokens=120, output_tokens=30))])
-    monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda *args, **kwargs: llm)
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: llm)
     monkeypatch.setattr(runner, "LOGS_DIR", tmp_path / "logs")
     monkeypatch.setattr(runner, "ANSWER_FILE", tmp_path / "answer.txt")
 
@@ -101,7 +101,7 @@ async def test_the_runner_writes_result_trajectory_and_answer(monkeypatch, tmp_p
 
 
 async def test_the_runner_reports_a_failed_run(monkeypatch, tmp_path, workspace):
-    monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda *args, **kwargs: CellLLM([]))
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: CellLLM([]))
     monkeypatch.setattr(runner, "LOGS_DIR", tmp_path / "logs")
     monkeypatch.setattr(runner, "ANSWER_FILE", tmp_path / "answer.txt")
 

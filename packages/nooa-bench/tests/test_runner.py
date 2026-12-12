@@ -35,7 +35,7 @@ async def test_circular_debug_value_does_not_prevent_success_or_verifier_answer(
 
     monkeypatch.setattr(runner, "LOGS_DIR", tmp_path)
     monkeypatch.setattr(runner, "_import_agent_class", lambda _: FinishedAgent)
-    monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda *args, **kwargs: FakeLLMClient())
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: FakeLLMClient())
     monkeypatch.setattr(runner, "_write_answer", lambda result: answers.append(result["response"]))
     (tmp_path / "trajectory.json").write_text("[]")
     (tmp_path / "behavior.json").write_text('{"task_id": "previous-task"}')
@@ -68,7 +68,7 @@ async def test_enable_atif_adds_atif_alongside_event_trajectory(monkeypatch, tmp
 
     monkeypatch.setattr(runner, "LOGS_DIR", tmp_path)
     monkeypatch.setattr(runner, "_import_agent_class", lambda _: FinishedAgent)
-    monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda *args, **kwargs: FakeLLMClient())
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: FakeLLMClient())
 
     assert await runner._run("task", "model", "bench", None, enable_atif=True) == 0
 
@@ -106,7 +106,7 @@ async def test_cleanup_failures_preserve_the_original_outcome(
 
         return async_fail if asynchronous else fail
 
-    client = SimpleNamespace(aclose=fail_close("llm", client_async))
+    monkeypatch.setattr("nooa.llm.close_llm_connections", fail_close("llm", client_async))
 
     class FakeAgent:
         def __init__(self, llm):
@@ -121,7 +121,7 @@ async def test_cleanup_failures_preserve_the_original_outcome(
         if outcome == "write_error":
             raise original_error
 
-    monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda *args, **kwargs: client)
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: object())
     monkeypatch.setattr(runner, "_import_agent_class", lambda name: FakeAgent)
     monkeypatch.setattr(runner, "_write_result", write_result)
     for name in ("_write_trajectory", "_write_behavior_report", "_write_answer"):
@@ -135,16 +135,20 @@ async def test_cleanup_failures_preserve_the_original_outcome(
         assert await runner._run("task", "model", "bench", None) == (outcome == "failure")
     assert calls == ["agent", "llm"]
     assert "Agent cleanup failed" in caplog.text
-    assert "Model client cleanup failed" in caplog.text
+    assert "Closing the model connections failed" in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_run_closes_agent_and_llm_when_result_writing_fails(monkeypatch):
+async def test_run_closes_agent_and_connections_when_result_writing_fails(monkeypatch):
     calls: list[str] = []
 
     class FakeLLM:
-        async def aclose(self):
-            calls.append("llm")
+        pass
+
+    async def close_connections():
+        calls.append("llm")
+
+    monkeypatch.setattr("nooa.llm.close_llm_connections", close_connections)
 
     class FakeAgent:
         def __init__(self, llm):
@@ -157,7 +161,7 @@ async def test_run_closes_agent_and_llm_when_result_writing_fails(monkeypatch):
         async def close(self):
             calls.append("agent")
 
-    monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda *args, **kwargs: FakeLLM())
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: FakeLLM())
     monkeypatch.setattr(runner, "_import_agent_class", lambda name: FakeAgent)
     monkeypatch.setattr(
         runner, "_write_result", lambda *args: (_ for _ in ()).throw(OSError("disk"))
@@ -170,18 +174,22 @@ async def test_run_closes_agent_and_llm_when_result_writing_fails(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_run_closes_llm_when_agent_construction_fails(monkeypatch):
+async def test_run_closes_connections_when_agent_construction_fails(monkeypatch):
     calls: list[str] = []
 
     class FakeLLM:
-        async def aclose(self):
-            calls.append("llm")
+        pass
+
+    async def close_connections():
+        calls.append("llm")
+
+    monkeypatch.setattr("nooa.llm.close_llm_connections", close_connections)
 
     class BrokenAgent:
         def __init__(self, llm):
             raise RuntimeError("constructor failed")
 
-    monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda *args, **kwargs: FakeLLM())
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: FakeLLM())
     monkeypatch.setattr(runner, "_import_agent_class", lambda name: BrokenAgent)
 
     with pytest.raises(RuntimeError, match="constructor failed"):
@@ -255,7 +263,7 @@ async def test_runner_executes_delegation_and_preserves_provider_turns(
             ),
         ]
     )
-    monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda *args, **kwargs: llm)
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: llm)
     monkeypatch.setattr(runner, "LOGS_DIR", tmp_path / "logs")
     monkeypatch.setattr(runner, "ANSWER_FILE", tmp_path / "answer.txt")
     assert (
@@ -269,7 +277,7 @@ async def test_runner_executes_delegation_and_preserves_provider_turns(
         == 0
     )
     assert llm.call_count == 3
-    assert llm.close_count == 1  # Worker cleanup must not close the shared client.
+    assert llm.close_count == 0  # No one closes a model; the runner closes the shared connections.
     assert (tmp_path / "answer.txt").read_text() == "true"
     result = json.loads((tmp_path / "logs/result.json").read_text())
     assert result["success"] is True
@@ -336,9 +344,34 @@ async def test_bench_runner_writes_task_result_value(monkeypatch, tmp_path, valu
             )
         ]
     )
-    monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda *args, **kwargs: llm)
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: llm)
     monkeypatch.setattr(runner, "LOGS_DIR", tmp_path / "logs")
     monkeypatch.setattr(runner, "ANSWER_FILE", tmp_path / "answer.txt")
 
     assert await runner._run("Report EXISTS", "fixture-model", "bench", None, str(tmp_path)) == 0
     assert (tmp_path / "answer.txt").read_text() == expected
+
+
+@pytest.mark.parametrize(
+    ("adapter", "field"), [("openai-chat", "base_url"), ("litellm-chat", "api_base")]
+)
+async def test_api_base_replaces_the_endpoint_of_the_model_entry(
+    monkeypatch, tmp_path, adapter, field
+):
+    config = tmp_path / "model_config.yaml"
+    config.write_text(f"models:\n  bench-model:\n    adapter: {adapter}\n    model: m\n")
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", str(config))
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    loads = []
+
+    class StopAfterLoad(Exception):
+        pass
+
+    def load_llm(alias, **settings):
+        loads.append((alias, settings))
+        raise StopAfterLoad
+
+    monkeypatch.setattr("nooa.llm.load_llm", load_llm)
+    with pytest.raises(StopAfterLoad):
+        await runner._run("task", "bench-model", "bench", "http://localhost:8000/v1")
+    assert loads == [("bench-model", {"include_project": True, field: "http://localhost:8000/v1"})]
