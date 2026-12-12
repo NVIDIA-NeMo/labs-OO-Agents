@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """TEMPORARY bridge: an old ``nooa.unifiedllm`` client behind the ``nooa.llm.LLM`` call path.
 
-TODO(remove-unifiedllm): remove this module together with ``nooa.unifiedllm``. Until the
-hosts and agents load ``nooa.llm`` LLMs (the next steps of this change), an
-agent may still hold an old client (``UnifiedLLM``, ``FakeLLMClient`` or any
-object with the old ``acall(messages, tools=, output_model=, **kwargs)``).
+TODO(remove-unifiedllm): remove this module together with ``nooa.unifiedllm``. The hosts
+in this repository (Atom, the CLI, the bench runner) load ``nooa.llm`` LLMs,
+but an agent may still be given an old client (``UnifiedLLM``,
+``FakeLLMClient`` or any object with the old
+``acall(messages, tools=, output_model=, **kwargs)``): the deprecated
+nooa-acp host, the bench gym policy client, user code and examples that call
+``get_llm_client``, and tests that use ``FakeLLMClient``.
 The runtime calls every model through ``LLM.acall(LLMRequest)``; this module
 wraps such a client so it takes that path too:
 
@@ -21,11 +24,15 @@ wraps such a client so it takes that path too:
   replaced the response;
 - ``old_messages`` also gives the OpenAI-shaped trace view of a request that
   middleware changed, and ``new_tool`` converts an old ``Tool`` that a caller
-  still passes.
+  still passes;
+- the old client's own errors and metrics hook are found here (``loaded_legacy``
+  and the helpers below it), only once the old stack is imported, so the
+  runtime itself never imports ``nooa.unifiedllm``.
 """
 
 from __future__ import annotations
 
+import sys
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -48,9 +55,13 @@ from nooa.llm.types import (
 )
 
 __all__ = [
+    "is_admission_queue_full",
     "is_legacy_client",
+    "is_legacy_error",
     "legacy_incomplete",
     "legacy_llm",
+    "legacy_terminal_errors",
+    "loaded_legacy",
     "new_tool",
     "old_messages",
     "prebuilt_messages",
@@ -401,3 +412,36 @@ def _is_context_window_error(exc: BaseException) -> bool:
             return True
         cur = cur.__cause__ or cur.__context__
     return False
+
+
+# --- Old-stack names the runtime still recognizes (TODO(remove-unifiedllm)) ---
+#
+# An old client can still raise its own errors (reasoning replay, admission) and
+# report metrics through its own context variable. The runtime looks these up
+# here, and only in a module that is already imported: when nothing imported
+# ``nooa.unifiedllm`` no old client exists, so none of its errors can occur and
+# the runtime need not load the old stack (and LiteLLM) to check for them.
+
+
+def loaded_legacy(module: str, name: str, default: Any = None) -> Any:
+    """``name`` of the old-stack ``module`` if that module is already imported, else ``default``."""
+    loaded = sys.modules.get(module)
+    return getattr(loaded, name, default) if loaded is not None else default
+
+
+def legacy_terminal_errors() -> tuple[type[BaseException], ...]:
+    """The old client's errors a strategy does not retry (reasoning replay, admission)."""
+    return loaded_legacy("nooa.unifiedllm.errors", "TERMINAL_LLM_ERRORS", ())
+
+
+def is_legacy_error(exc: BaseException, module: str, name: str) -> bool:
+    """True if ``exc`` is the old stack's ``module.name`` exception (only if it is loaded)."""
+    cls = loaded_legacy(module, name)
+    return isinstance(cls, type) and isinstance(exc, cls)
+
+
+def is_admission_queue_full(exc: BaseException | None) -> bool:
+    """True if ``exc`` is the old admission queue's ``AdmissionQueueFullError``."""
+    return exc is not None and is_legacy_error(
+        exc, "nooa.unifiedllm.admission", "AdmissionQueueFullError"
+    )

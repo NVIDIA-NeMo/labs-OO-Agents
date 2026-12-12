@@ -252,16 +252,41 @@ def _patched_get_attributes_from_message_param(
         yield (MessageAttributes.MESSAGE_TOOL_CALL_ID, tool_call_id)
 
 
+def _item_field(value: Any, key: str) -> Any:
+    return value.get(key) if isinstance(value, dict) else getattr(value, key, None)
+
+
+def _responses_reasoning_text(output: list[Any]) -> str | None:
+    """The readable reasoning summaries of a Responses ``output`` as plain text, else None.
+
+    Raises ``RuntimeError`` for a malformed summary list or summary text.
+    """
+    texts: list[str] = []
+    for item in output:
+        if _item_field(item, "type") != "reasoning":
+            continue
+        summary_items = _item_field(item, "summary")
+        if summary_items is None:
+            summary_items = []
+        elif not isinstance(summary_items, list):
+            raise RuntimeError("Malformed Responses reasoning summary.")
+        for summary in summary_items:
+            text = _item_field(summary, "text")
+            if not isinstance(text, str):
+                raise RuntimeError("Malformed Responses reasoning summary text.")
+            if text:
+                texts.append(text)
+    return "\n".join(texts) or None
+
+
 def _patched_get_attributes_from_response_output(result: Any) -> dict[str, Any]:
     """Keep readable Responses summaries on the same OTLP field as Chat reasoning."""
     from openinference.instrumentation.litellm._responses_attributes import (
         _get_attributes_from_response_output,
     )
 
-    from nooa.unifiedllm.replay_state import responses_reasoning_text
-
     attributes = _get_attributes_from_response_output(result)
-    if reasoning := responses_reasoning_text(result.output):
+    if reasoning := _responses_reasoning_text(result.output):
         # Message attributes may be stripped in journal mode. This field remains
         # on the span and contains only visible text, never encrypted state.
         attributes["llm.reasoning_content"] = reasoning

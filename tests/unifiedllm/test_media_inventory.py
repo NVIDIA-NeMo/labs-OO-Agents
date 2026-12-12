@@ -66,6 +66,7 @@ class _Event:
 
 
 def test_image_block_count_counts_only_images_that_are_sent():
+    from nooa.llm import Capabilities, MediaSupport
     from nooa.runtime.media_recovery import image_block_count
 
     png_url = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBO"}}
@@ -73,4 +74,8 @@ def test_image_block_count_counts_only_images_that_are_sent():
     unknown = {"type": "image_url", "image_url": {"url": "data:application/octet-stream;base64,AA"}}
     input_image = {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/"}
     event = _Event([png_url, svg_url, unknown, input_image, PNG, SVG])
-    assert image_block_count(event) == 3
+    assert image_block_count(event) == 5  # capabilities not known: every image counts
+    png_only = Capabilities(media={"image/png": MediaSupport(), "image/jpeg": MediaSupport()})
+    # The SVG data URL gets a note; blocks the runtime does not store as media still count.
+    assert image_block_count(event, png_only) == 4
+    assert image_block_count(event, Capabilities()) == 3  # no images: only those blocks

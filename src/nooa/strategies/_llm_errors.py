@@ -22,9 +22,9 @@ from nooa.llm import (
     ContextExceeded,
     MediaRejected,
 )
-from nooa.unifiedllm import TERMINAL_LLM_ERRORS as _OLD_TERMINAL_LLM_ERRORS
+from nooa.runtime._legacy_llm import legacy_terminal_errors
 
-__all__ = ["TERMINAL_LLM_ERRORS"]
+__all__ = ["TERMINAL_LLM_ERRORS", "terminal_llm_errors"]
 
 TERMINAL_LLM_ERRORS: tuple[type[BaseException], ...] = (
     ContextExceeded,
@@ -32,8 +32,15 @@ TERMINAL_LLM_ERRORS: tuple[type[BaseException], ...] = (
     ConfigError,
     BadRequest,
     MediaRejected,
-    # TODO(remove-unifiedllm): the old client's terminal errors (reasoning replay, admission),
-    # raised while agents still hold an old client.
-    *_OLD_TERMINAL_LLM_ERRORS,
 )
 """Failures a strategy does not retry: it ends the call and re-raises them."""
+
+
+def terminal_llm_errors() -> tuple[type[BaseException], ...]:
+    """``TERMINAL_LLM_ERRORS`` plus the old client's, if the old stack is loaded.
+
+    TODO(remove-unifiedllm): drop this for ``TERMINAL_LLM_ERRORS`` once no agent can hold an
+    old client (its reasoning-replay and admission errors are terminal too).
+    Looked up at each use, so the runtime does not import the old stack itself.
+    """
+    return TERMINAL_LLM_ERRORS + legacy_terminal_errors()

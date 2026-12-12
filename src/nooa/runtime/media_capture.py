@@ -107,8 +107,7 @@ def media_to_content_block(media: Any) -> dict[str, Any]:
     if isinstance(media, Audio):
         # LiteLLM input_audio format: {"type": "input_audio", "input_audio": {"data": base64, "format": "wav"}}
         # OpenAI takes only "wav"/"mp3": audio/mpeg is "mp3", audio/x-wav "wav".
-        # Other formats keep their subtype; the request filter replaces them
-        # (and an Audio.from_url clip, whose data is a URL) with a note.
+        # Other formats keep their subtype.
         from nooa.media_inputs import audio_format_name
 
         fmt = audio_format_name(media.media_type) if media.media_type else "wav"
@@ -205,19 +204,14 @@ def _data_url_type(url: str) -> str:
     return url[5:].split(",", 1)[0].split(";", 1)[0].strip().lower()
 
 
-# Backward-compatible alias
-image_to_content_block = media_to_content_block
-
-
 def show(obj: Any) -> None:
     """Display an image, audio clip, video, or file so you can see/hear it.
 
     Call show() on any Image, Audio, Video, or File object to perceive its contents.
     Also accepts PIL images and matplotlib figures (auto-converted to PNG).
-    If the current model cannot take this kind of media, it is replaced by a
-    short note when the next request is sent. Images should be PNG, JPEG, GIF or
-    WebP (the formats the common model APIs accept); others (such as SVG) are
-    replaced by a note asking for a conversion, and show() says so at once.
+    If the current model cannot take it (its ``capabilities.media`` leave out
+    this kind, media type or transport), every request carries a short note in
+    its place; show() says so at once, and still keeps it in history.
     """
     from nooa.media import Media
 
@@ -238,47 +232,43 @@ def show(obj: Any) -> None:
         if not buf.append(block):
             print(f"[show() limit reached ({buf.max_attachments}), attachment not added]")
             return
-        warning = _unsendable_warning(block)
-        if warning:
-            print(f"[attached: {obj}, but {warning}]")
+        note = unsendable_note(block, _current_capabilities())
+        if note:
+            print(f"[attached: {obj}, but the current model gets this note instead: {note}]")
         else:
             print(f"[shown: {obj}]")
     else:
         print(f"[show() called outside execution context, not captured: {obj}]")
 
 
-def _unsendable_warning(block: dict[str, Any]) -> str:
-    """Why an attached block cannot reach the model, or "" (it may still be refused later).
+def _current_capabilities() -> Any:
+    """The capabilities of the LLM the current agent call uses, or None (no call, old client)."""
+    from nooa.llm import Capabilities
+    from nooa.runtime.actor import _current_llm_var
 
-    Uses the same check as the request filter, which replaces such a block
-    with a note on every request; ``show()`` still keeps the block in history.
-    The audio format check is the strictest route's (OpenAI ``input_audio``);
-    other routes, such as Gemini, may still receive the clip.
+    capabilities = getattr(_current_llm_var.get(), "capabilities", None)
+    return capabilities if isinstance(capabilities, Capabilities) else None
+
+
+def unsendable_note(block: Any, capabilities: Any) -> str | None:
+    """The note a model with ``capabilities`` gets in place of a stored media block, else None.
+
+    The same rule the ``LLM`` class applies to every request (its history
+    rule, based on ``capabilities.media``). None when the block reaches the
+    model as it is, when ``capabilities`` is None (not known), or when the
+    block is not media this runtime stores.
     """
-    from nooa.media_inputs import attachment_kind
-    from nooa.unifiedllm.media_inputs import unsendable_audio, unsendable_image_type
+    # Deliberately the LLM's own private rule, not a copy: what show() warns
+    # about and the images counted toward a request follow the one rule.
+    from nooa.llm._history import _media_note
+    from nooa.media import Media
 
-    kind = attachment_kind(block)
-    if kind == "image":
-        bad = unsendable_image_type(block)
-        if bad:
-            label = {"image/svg+xml": "SVG"}.get(bad, bad)
-            return (
-                f"{label} images cannot be sent to the model; convert it to PNG "
-                "(for example render the SVG) and show that instead"
-            )
-    if kind == "file" and block.get("type") == "image_url":
-        return "its image type is unknown, so it cannot be sent; save it as PNG and show that"
-    if kind == "audio":
-        reason = unsendable_audio(block)
-        if reason == "url":
-            return "audio given as a URL cannot be sent; use Audio.from_file or Audio.from_bytes"
-        if reason:
-            return (
-                f"{reason} audio cannot be sent on OpenAI-style audio routes (WAV and MP3 "
-                "only); convert it to WAV or MP3 unless the model takes it inline"
-            )
-    return ""
+    if capabilities is None:
+        return None
+    media = content_block_to_media(block)
+    if not isinstance(media, Media):
+        return None
+    return _media_note(media, capabilities)
 
 
 def _try_auto_convert(obj: Any) -> dict[str, Any] | None:

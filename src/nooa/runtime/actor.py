@@ -89,13 +89,13 @@ def _harness_metrics_lifecycle(should_trace: bool):
     """
     _hm, _prev_hm = start_harness_metrics() if should_trace else (None, None)
     _llm_cb_token = None
-    if _hm is not None:
-        try:
-            from nooa.unifiedllm.unifiedllm import _llm_metrics_callback
+    # TODO(remove-unifiedllm): the old client reports its metrics through this context
+    # variable; it exists only once the old stack is loaded (an old client).
+    from nooa.runtime._legacy_llm import loaded_legacy
 
-            _llm_cb_token = _llm_metrics_callback.set(_make_llm_metrics_bridge(_hm))
-        except ImportError:
-            pass
+    _llm_metrics_callback = loaded_legacy("nooa.unifiedllm.unifiedllm", "_llm_metrics_callback")
+    if _hm is not None and _llm_metrics_callback is not None:
+        _llm_cb_token = _llm_metrics_callback.set(_make_llm_metrics_bridge(_hm))
     try:
         yield _hm
     finally:
@@ -106,12 +106,7 @@ def _harness_metrics_lifecycle(should_trace: bool):
                 if _prev_hm is not None:
                     restore_harness_metrics(_prev_hm)
         if _llm_cb_token is not None:
-            try:
-                from nooa.unifiedllm.unifiedllm import _llm_metrics_callback
-
-                _llm_metrics_callback.reset(_llm_cb_token)
-            except ImportError:
-                pass
+            _llm_metrics_callback.reset(_llm_cb_token)
 
 
 def _make_llm_metrics_bridge(hm: "HarnessMetrics") -> Callable[[str, Any], None]:
@@ -2847,9 +2842,10 @@ class ActorRuntime:
         except ContextAssemblyError:
             raise
         except Exception as exc:
-            from nooa.unifiedllm.errors import ReasoningReplayError
+            from nooa.runtime._legacy_llm import is_legacy_error
 
-            if isinstance(exc, ReasoningReplayError):
+            # TODO(remove-unifiedllm): the old stack's replay error, raised rendering its turns.
+            if is_legacy_error(exc, "nooa.unifiedllm.errors", "ReasoningReplayError"):
                 raise
             raise ContextAssemblyError(
                 f"Rendering assembled context failed: {type(exc).__name__}: {exc}"
