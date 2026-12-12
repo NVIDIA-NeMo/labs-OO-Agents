@@ -118,7 +118,12 @@ async def test_summary_request_mode_preserves_prefix_or_uses_state(mode):
         if mode != "omits-source":
             messages = agent.llm.acall.call_args.args[0]
             assert messages[:-1] == ctx.messages
-            assert agent.llm.acall.call_args.kwargs == {**params, "output_model": None}
+            # Tools stay listed, so the prefix is the parent's; only calls are off.
+            assert agent.llm.acall.call_args.kwargs == {
+                **params,
+                "output_model": None,
+                "tool_choice": "none",
+            }
             assert len(ctx.messages) == (1 if mode == "rewritten" else 2)
             if mode == "rewritten":
                 assert "fact 0" in str(messages) and "fact 1" in str(messages)
@@ -242,7 +247,10 @@ def test_only_code_tools_and_single_calls_carry_a_final_answer():
 TOOLS = [{"type": "function", "name": "python_cell"}]
 
 
-def cached_setup(replies):
+CLAUDE = "claude-opus-5.5"  # Anthropic: the first summary request keeps the parent's tool_choice
+
+
+def cached_setup(replies, model=None):
     """An over-budget parent request that carries the source, so the summary reuses it."""
     agent = Agent(llm=FakeLLMClient())
     for i in range(3):
@@ -253,7 +261,7 @@ def cached_setup(replies):
     agent.llm.acall = AsyncMock(side_effect=replies)
     ctx = LLMCallContext(
         messages=[{"role": "user", "content": "parent"}],
-        params={"tools": TOOLS, "tool_choice": "auto"},
+        params={"tools": TOOLS, "tool_choice": "auto", **({"model": model} if model else {})},
         client=agent.llm,
         event_ids=all_event_ids(agent),
     )
@@ -289,7 +297,8 @@ async def test_rejected_tool_reply_retries_once_without_tool_calls(retry_reply, 
         [
             LLMResponse(tool_calls=[python_cell("print(states)\nreturn_result('s')")]),
             retry_reply,
-        ]
+        ],
+        CLAUDE,
     )
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
@@ -311,7 +320,8 @@ async def test_empty_or_non_string_final_answer_retries_without_tool_calls(unusa
         [
             LLMResponse(tool_calls=[python_cell(unusable)]),
             LLMResponse(content="retried summary"),
-        ]
+        ],
+        CLAUDE,
     )
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
@@ -325,7 +335,7 @@ async def test_empty_or_non_string_final_answer_retries_without_tool_calls(unusa
 
 async def test_blank_text_reply_with_tools_retries_without_tool_calls():
     agent, summarizer, ctx = cached_setup(
-        [LLMResponse(content="  "), LLMResponse(content="retried summary")]
+        [LLMResponse(content="  "), LLMResponse(content="retried summary")], CLAUDE
     )
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
@@ -355,6 +365,35 @@ async def test_retry_follows_tools_that_middleware_added_and_sees_no_earlier_edi
         assert first.args == second.args  # the retry starts from the unedited request
         assert sum(m.get("content") == "appended" for m in second.args[0]) == 1
         assert second.kwargs["tool_choice"] == "none"
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.parametrize("model", [None, "gpt-6.1-sol", "openai/glm-5.3"])
+async def test_first_summary_request_turns_tool_calls_off_except_on_anthropic(model):
+    agent, summarizer, ctx = cached_setup([LLMResponse(content="the summary")], model)
+    try:
+        await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
+        assert summarizer._pending_summary == "the summary"
+        agent.llm.acall.assert_awaited_once()
+        sent = agent.llm.acall.call_args.kwargs
+        assert sent["tool_choice"] == "none"
+        assert sent["tools"] == TOOLS  # the tool list stays: the cached prefix is reused
+        assert ctx.params["tool_choice"] == "auto"  # parent request untouched
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.parametrize("by", ["model id", "cache markers"])
+async def test_first_summary_request_on_anthropic_keeps_the_parents_tool_choice(by):
+    model = CLAUDE if by == "model id" else "proxy/opus-alias"
+    agent, summarizer, ctx = cached_setup([LLMResponse(content="the summary")], model)
+    if by == "cache markers":
+        agent.llm.cache_breakpoint = "anthropic"
+    try:
+        await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
+        assert summarizer._pending_summary == "the summary"
+        assert agent.llm.acall.call_args.kwargs["tool_choice"] == "auto"
     finally:
         await agent.aclose()
 
@@ -401,7 +440,8 @@ def test_summary_instruction_excludes_itself_from_quoted_messages() -> None:
     from nooa.agents.summarization import _summary_instruction
 
     text = _summary_instruction("1", "10", 1000)
-    assert "This instruction is not one of those events: do not quote or summarize it." in text
+    assert "This request is not one of those events: do not quote or summarize it." in text
+    assert "reply with the checkpoint as plain text, nothing else" in text
 
 
 @pytest.mark.parametrize("keep", [1, 2, 3, 4])

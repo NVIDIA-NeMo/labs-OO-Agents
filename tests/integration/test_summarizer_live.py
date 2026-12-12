@@ -81,7 +81,12 @@ async def exercise_summarization(client, family, monkeypatch):
             parent_params = dict(params)
         if call_count == 2:
             assert messages[:-1] == parent_messages, "Summary changed the parent prefix"
-            assert params == parent_params, "Summary changed cache-relevant settings"
+            # Only tool calls may be switched off, and never on Anthropic, where a
+            # change of tool_choice drops the cached messages.
+            expected = dict(parent_params)
+            if family != "anthropic" and parent_params.get("tools"):
+                expected["tool_choice"] = "none"
+            assert params == expected, "Summary changed cache-relevant settings"
             started.set()
             await release.wait()
         before = [(tag, e.id) for tag, e in parent.event_manager.items()]
