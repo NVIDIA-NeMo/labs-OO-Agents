@@ -96,6 +96,16 @@ def contents(messages):
     return [message["content"] for message in messages]
 
 
+def schema(model):
+    return None if model is None else model.model_json_schema()
+
+
+def tool_schemas(tools):
+    if tools is None:
+        return None
+    return [(tool.name, tool.description, schema(tool.parameters_model)) for tool in tools]
+
+
 @pytest.mark.parametrize("config", [{}, {"summary_instructions": " \n "}])
 async def test_default_cached_request_is_unchanged(config):
     agent, summarizer = install(**config)
@@ -129,8 +139,11 @@ async def test_standalone_request_only_adds_the_instructions(text, added):
     custom = FakeLLMClient([reply(False)])
     await run_summary(custom_agent, custom, cached=False)
     (plain_call,), (custom_call,) = plain.calls, custom.calls
-    assert contents(custom_call.messages) == [*contents(plain_call.messages), *added]
-    assert custom_call.messages[-1]["role"] == "user"
+    extra = [{"role": "user", "content": item} for item in added]
+    assert list(custom_call.messages) == [*plain_call.messages, *extra]
+    assert tool_schemas(custom_call.tools) == tool_schemas(plain_call.tools)
+    assert plain_call.output_model is not None
+    assert schema(custom_call.output_model) == schema(plain_call.output_model)
     sent = {key: value for key, value in custom_call.kwargs.items() if key != "prompt_cache_key"}
     assert sent == {
         key: value for key, value in plain_call.kwargs.items() if key != "prompt_cache_key"

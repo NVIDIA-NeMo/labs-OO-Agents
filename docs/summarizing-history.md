@@ -27,8 +27,10 @@ await agent.aclose()  # at shutdown, before closing the shared model client
    in one of two ways:
    - If the request just sent already contains all of those events (the
      default views always do), the summarizer resends it with one added
-     instruction: "summarize events X to Y". The provider can reuse its cached
-     copy of the request, so this is cheap. Tools in the request are never run.
+     instruction, "summarize events X to Y" (and the text of
+     `summary_instructions` if it is set; see below). The provider can reuse
+     its cached copy of the request, so this is cheap. Tools in the request are
+     never run.
    - Otherwise it sends a separate request to the same model, built from the
      stored events.
 4. **Applying it.** Before the agent's next turn, the summary replaces the
@@ -49,8 +51,8 @@ writing it:
 - `summary_instructions` (default `None`): text added after the built-in
   instruction. Use it for what your task must keep, for example the rules an
   agent has learned and the attempts that failed, or file paths and decisions.
-  The built-in instruction stays, because it names the events to summarize and
-  asks for plain text. The text is sent as one more user message, the last one
+  The built-in instruction stays, because it says what to summarize and how to
+  format the result. The text is sent as one more user message, the last one
   of the summary request. Text that is only whitespace counts as unset.
 
 ```python
