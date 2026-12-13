@@ -718,6 +718,25 @@ async def test_an_unprintable_failure_is_still_counted_and_reported(on_failure):
     await agent.aclose()
 
 
+async def test_raised_error_and_metric_report_the_same_reason():
+    class Changing(Exception):
+        calls = 0
+
+        def __str__(self):
+            Changing.calls += 1
+            return f"call {Changing.calls}"
+
+    agent, summarizer, ctx = setup()
+    summarizer.config = summarizer.config.model_copy(update={"on_failure": "raise"})
+    summarizer.summarize = AsyncMock(side_effect=Changing())
+    with harness_metrics_session() as metrics:
+        with pytest.raises(SummarizationError) as raised:
+            await trigger(agent, ctx)
+    (detail,) = metrics.summary_failure_errors
+    assert str(raised.value).endswith(detail)
+    await agent.aclose()
+
+
 @pytest.mark.parametrize("on_failure", ["warn", "raise"])
 async def test_a_recovered_summary_overflow_names_the_provider_error(caplog, on_failure):
     """The source check after a recovery keeps the provider's error as its cause."""

@@ -835,9 +835,9 @@ class TokenBudgetSummarizer(SummarizationAgent):
             self._failed_summaries = 0
         except Exception as exc:
             logger.warning("Cache-sharing summary failed; history is unchanged", exc_info=True)
-            self._record_summary_failure(exc)
+            reason = self._record_summary_failure(exc)
             if self.config.on_failure == "raise":
-                raise self._summarization_error(exc) from exc
+                raise self._summarization_error(reason) from exc
         finally:
             _in_summary_fork.reset(token)
 
@@ -861,9 +861,9 @@ class TokenBudgetSummarizer(SummarizationAgent):
             self._failed_summaries = 0
         except Exception as exc:
             logger.warning("Summary failed; history is unchanged", exc_info=True)
-            self._record_summary_failure(exc)
+            reason = self._record_summary_failure(exc)
             if self.config.on_failure == "raise":
-                raise self._summarization_error(exc) from exc
+                raise self._summarization_error(reason) from exc
         finally:
             _scoped_blocks_var.reset(scoped_token)
             _decorator_context_var.reset(decorator_token)
@@ -874,16 +874,15 @@ class TokenBudgetSummarizer(SummarizationAgent):
 
     @hidden
     @no_trace
-    def _summarization_error(self, exc: BaseException) -> Exception:
+    def _summarization_error(self, reason: str) -> Exception:
         from nooa.errors import SummarizationError
 
-        return SummarizationError(
-            f"History summary failed; history is unchanged: {_failure_reason(exc)}"
-        )
+        return SummarizationError(f"History summary failed; history is unchanged: {reason}")
 
     @hidden
     @no_trace
-    def _record_summary_failure(self, exc: BaseException) -> None:
+    def _record_summary_failure(self, exc: BaseException) -> str:
+        """Count the failure in metrics, stop after two in a row; return its reason."""
         from nooa.runtime.harness_metrics import get_harness_metrics
 
         self._pending_summary = None
@@ -901,6 +900,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 "Fix the cause before reinstalling.",
                 reason,
             )
+        return reason
 
     @hidden
     @no_trace
