@@ -71,6 +71,36 @@ does not rebind a helper is not rejected by the binding guard.
 This is an accidental-rebinding guard, not a Python security boundary; dynamic
 namespace mutation is outside its contract.
 
+### Renaming the Python tool
+
+The model runs code by calling one tool whose argument is Python source. It is
+named `execute_python` in `CodeActStrategy` and `python_cell` in `CodeActV2`.
+Set `python_tool_name` when a model expects another name, for example a model
+fine-tuned to call a tool named `python`:
+
+```python
+@strategy(CodeActStrategy(config=CodeActConfig(python_tool_name="python")))
+async def investigate(self, question: str) -> str:
+    """Investigate the question."""
+    ...
+```
+
+The tool definition, the strategy prompt, reminders, corrections and error
+messages then use the configured name, and a call to the default name is
+handled like any other unknown tool. Text-only handlers receive the name as
+`TextOnlyResponseContext.python_tool_name`. The name must have 1 to 64
+letters, digits, `_` or `-`, start with a letter or `_`, and differ from
+`return_result`.
+
+Internal names do not change: middleware still intercepts `"execute_python"`,
+and traces keep their attribute names. Tools that read events or stored traces
+without the strategy configuration recognise the Python tool only by its
+default names, so they show a renamed tool as an ordinary tool call: the trace
+explorer, the viewer playground, the ACP event bridges (no "Running Python"
+card) and the `nooa-bench` behavior analyzer. `InteractiveAgent.handle` uses a
+fixed `CodeActStrategy()` whose instructions name `execute_python`; to rename
+the tool there, override `handle` with your own strategy and docstring.
+
 ### Recovering from a text-only CodeAct turn
 
 CodeAct expects every model turn to call `execute_python` or `return_result`,
