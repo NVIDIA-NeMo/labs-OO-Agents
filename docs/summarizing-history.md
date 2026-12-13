@@ -58,7 +58,12 @@ except SummarizationError as error:
 ```
 
 The method call that sent the over-budget request ends with
-`SummarizationError`. Strategies do not retry it. The default,
+`SummarizationError`. Strategies do not retry it, and the runtime's request
+recoveries (for example the context-window recovery) do not handle it. The
+option covers the summary request and the check of its reply. If the
+summarizer cannot prepare the events to summarize (this can happen with a
+custom view), it only logs a warning, sends no summary request and does not
+count a failure. The default,
 `on_failure="warn"`, keeps the behaviour described above.
 `SummarizationConfig(on_failure=...)` sets the same option for interactive
 agents.

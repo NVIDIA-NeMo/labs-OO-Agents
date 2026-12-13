@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from nooa.runtime.restrictions import RestrictionsConfig
     from nooa.unifiedllm.limits import ContextLimits
 
+from nooa.errors import SummarizationError
 from nooa.errors.formatting import rewrite_never_awaited_warnings
 from nooa.events import (
     DecisionCallEnd,
@@ -812,9 +813,9 @@ class ActorRuntime:
         ``recover_context_window(exc)`` archives events and lowers the reply
         budget (False: re-raise). After a recovery the messages are rebuilt and
         the call made again, so each retry is covered by the other recoveries.
-        A terminal error (``TERMINAL_LLM_ERRORS``) is raised without recovery.
+        A ``SummarizationError`` (a failed history summary the caller asked to
+        see) is raised without recovery.
         """
-        from nooa.unifiedllm.errors import TERMINAL_LLM_ERRORS
 
         def context_window(exc: BaseException) -> bool | None:
             return recover_context_window(exc) if _is_context_window_error(exc) else None
@@ -825,7 +826,7 @@ class ActorRuntime:
         while True:
             try:
                 return await call()
-            except TERMINAL_LLM_ERRORS:
+            except SummarizationError:
                 raise
             except Exception as exc:
                 for index, handler in enumerate(handlers):

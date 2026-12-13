@@ -594,6 +594,20 @@ class SummarizationAgent(Agent):
 # =============================================================================
 # Helper Functions
 # =============================================================================
+def _failure_reason(exc: BaseException) -> str:
+    """``exc`` and its causes as one line, for logs, metrics and SummarizationError.
+
+    An exception whose message cannot be formatted is named by its type, so the
+    report of a failure never fails itself.
+    """
+    from nooa.strategies.codeact import exception_chain
+
+    try:
+        return exception_chain(exc)
+    except Exception:
+        return f"{type(exc).__name__} (message could not be formatted)"
+
+
 def context_budget(
     llm: Any,
     percent: float = 0.8,
@@ -648,8 +662,9 @@ class TokenBudgetSummarizer(SummarizationAgent):
     _unsub_llm: Annotated[Callable[[], None] | None, hidden] = None
     _pending_source: Annotated[tuple[tuple[str, str], ...] | None, hidden] = None
     _failed_summaries: Annotated[int, hidden] = 0
-    # The failure of the summary in flight, for on_failure="raise".
-    _summary_error: Annotated[BaseException | None, hidden] = None
+    # The provider error of the summary request in flight, kept only until that
+    # summary ends, so a later check can name it as the cause.
+    _dispatch_error: Annotated[BaseException | None, hidden] = None
     _automatic_context_budget: Annotated[bool, hidden] = False
     _automatic_context_budget_percent: Annotated[float, hidden] = 0.8
 
@@ -670,8 +685,13 @@ class TokenBudgetSummarizer(SummarizationAgent):
 
         tasks = [event.id for event in self.event_manager.values() if isinstance(event, Task)]
         if not tasks:
-            raise RuntimeError("Summary source task is no longer active")
-        ctx = await nxt(ctx)
+            # A recovery of an earlier failed attempt removed the source: name that failure.
+            raise RuntimeError("Summary source task is no longer active") from self._dispatch_error
+        try:
+            ctx = await nxt(ctx)
+        except Exception as exc:
+            self._dispatch_error = exc
+            raise
         active_ids = {event.id for event in self.event_manager.values()}
         if not all(task_id in active_ids for task_id in tasks):
             raise RuntimeError("Summary source task changed during dispatch")
@@ -755,22 +775,14 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 return ctx
         self._pending_source = source
         self._pending_range = (start, end)
-        self._summary_error = None
         if reuse_prefix:
             self._pending_task = asyncio.create_task(self._run_cached_summary(ctx))
         else:
             self._pending_task = asyncio.create_task(self._run_state_summary(text, ctx.client))
         # Match harness compaction on main: pause this invocation, but apply the
         # completed summary only at the next BeforeTurn boundary.
+        # With on_failure="raise", a failed summary task raises SummarizationError here.
         await self._pending_task
-        if self.config.on_failure == "raise" and self._summary_error is not None:
-            from nooa.errors import SummarizationError
-            from nooa.strategies.codeact import exception_chain
-
-            error, self._summary_error = self._summary_error, None
-            raise SummarizationError(
-                f"History summary failed; history is unchanged: {exception_chain(error)}"
-            ) from error
         return ctx
 
     @hidden
@@ -824,6 +836,8 @@ class TokenBudgetSummarizer(SummarizationAgent):
         except Exception as exc:
             logger.warning("Cache-sharing summary failed; history is unchanged", exc_info=True)
             self._record_summary_failure(exc)
+            if self.config.on_failure == "raise":
+                raise self._summarization_error(exc) from exc
         finally:
             _in_summary_fork.reset(token)
 
@@ -838,6 +852,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
         # This is a separate task, not a nested continuation of the parent prompt.
         decorator_token = _decorator_context_var.set(None)
         scoped_token = _scoped_blocks_var.set(None)
+        self._dispatch_error = None
         try:
             summary = await self.summarize(text, self.config.target_chars)
             if not isinstance(summary, str) or not summary.strip():
@@ -847,23 +862,33 @@ class TokenBudgetSummarizer(SummarizationAgent):
         except Exception as exc:
             logger.warning("Summary failed; history is unchanged", exc_info=True)
             self._record_summary_failure(exc)
+            if self.config.on_failure == "raise":
+                raise self._summarization_error(exc) from exc
         finally:
             _scoped_blocks_var.reset(scoped_token)
             _decorator_context_var.reset(decorator_token)
             _in_summary_fork.reset(activity_token)
             self._summary_llm_override.reset(token)
+            self._dispatch_error = None
             self.event_manager.clear()
+
+    @hidden
+    @no_trace
+    def _summarization_error(self, exc: BaseException) -> Exception:
+        from nooa.errors import SummarizationError
+
+        return SummarizationError(
+            f"History summary failed; history is unchanged: {_failure_reason(exc)}"
+        )
 
     @hidden
     @no_trace
     def _record_summary_failure(self, exc: BaseException) -> None:
         from nooa.runtime.harness_metrics import get_harness_metrics
-        from nooa.strategies.codeact import exception_chain
 
         self._pending_summary = None
         self._failed_summaries += 1
-        self._summary_error = exc
-        reason = exception_chain(exc)
+        reason = _failure_reason(exc)
         metrics = get_harness_metrics()
         metrics.summary_failure(reason)
         if self._failed_summaries >= 2 and self._unsub_llm is not None:
