@@ -187,11 +187,13 @@ per-game figures after its `[run] finished` line.
   `result.json`, `turns`), or a ratio whose denominator is 0.
 - Each token field is checked on its own: it counts when the provider's usage
   has it. On the chat completions route, LiteLLM writes 0 for a prompt or
-  completion count that the provider did not send, so there a 0 cannot be told
-  from a missing count. A real request has at least one prompt token and a real
-  reply at least one completion token, so on that route a prompt or completion
-  count of 0 is taken as not reported (`null`); a reply with none of the four
-  fields counts in `llm_calls_without_usage`. The Responses API route keeps a
+  completion count that the provider did not send, so after the client
+  returns, a real 0 there cannot be told from a missing count. On that route a
+  prompt or completion count of 0 is taken as not reported (`null`); a reply
+  with none of the four fields counts in `llm_calls_without_usage`. The cost:
+  a real 0 (for example a filtered reply that generated nothing) is dropped
+  too, and a game whose only completion counts were such zeros leaves the
+  run's pooled `completion_tokens_per_step` together with its steps. The Responses API route keeps a
   missing count missing, so its zeros are kept, and so are cached and reasoning
   zeros.
 - A request that fails is not counted. A reply that the client retries by

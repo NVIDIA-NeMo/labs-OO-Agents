@@ -29,10 +29,12 @@ Fields of ``llm_usage.json``:
 Which fields a response reported: with the provider's raw usage, a field is
 reported when its key is there (``LLMUsage.from_provider``'s keys). On the
 chat completions route, LiteLLM writes 0 for a prompt or completion count
-that the provider did not send, so a 0 there cannot be told from a missing
-count; a real request has at least one prompt token and a real reply at least
-one completion token, so on that route a prompt or completion count of 0 is
-taken as not reported. Zeros on the Responses API route, cached and reasoning
+that the provider did not send, so after the client returns, a real 0 there
+cannot be told from a missing count. On that route a prompt or completion
+count of 0 is taken as not reported. The cost: a real 0 (for example a
+filtered reply that generated nothing) is dropped too, and a game whose only
+completion counts were such zeros leaves the pooled completion tokens per
+step together with its steps. Zeros on the Responses API route, cached and reasoning
 zeros, and explicit zeros of a normalized usage without a raw response (a
 scripted fake) are kept.
 

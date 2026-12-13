@@ -172,7 +172,12 @@ def _chat_client(monkeypatch, replies: list[dict], **retry) -> tuple[CompletionC
     return client, requests
 
 
-def _chat_reply(usage: dict | None, content: str = "ok", reasoning: str | None = None) -> dict:
+def _chat_reply(
+    usage: dict | None,
+    content: str = "ok",
+    reasoning: str | None = None,
+    finish_reason: str = "stop",
+) -> dict:
     message = {"role": "assistant", "content": content}
     if reasoning is not None:
         message["reasoning_content"] = reasoning
@@ -181,7 +186,7 @@ def _chat_reply(usage: dict | None, content: str = "ok", reasoning: str | None =
         "object": "chat.completion",
         "created": 1,
         "model": "test-model",
-        "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
     }
     if usage is not None:
         reply["usage"] = usage
@@ -262,6 +267,27 @@ async def test_chat_partial_usage(tmp_path, monkeypatch, usage, expected):
     assert counts["completion_tokens"] == expected["completion"]
     metrics = lu.game_metrics(turns=1, steps=4, usage=counts)
     assert metrics["completion_tokens_per_step"] == expected["per_step"]
+
+
+@pytest.mark.asyncio
+async def test_a_real_zero_completion_on_the_chat_route_is_dropped_too(tmp_path, monkeypatch):
+    """The trade-off: a filtered reply that generated nothing looks like a missing count."""
+    filtered = _chat_reply(
+        {"prompt_tokens": 7, "completion_tokens": 0, "total_tokens": 7},
+        content="",
+        finish_reason="content_filter",
+    )
+    llm, requests = _chat_client(monkeypatch, [filtered], retry_on_empty_content=True)
+    path = tmp_path / "usage.json"
+    lu.count_llm_usage(llm, path)
+
+    await llm.acall([{"role": "user", "content": "hi"}])
+
+    assert len(requests) == 1
+    counts = _read(path)
+    assert counts["prompt_tokens"] == 7
+    assert counts["completion_tokens"] is None  # the real 0 is not kept
+    assert lu.game_metrics(turns=1, steps=4, usage=counts)["completion_tokens_per_step"] is None
 
 
 @pytest.mark.asyncio
