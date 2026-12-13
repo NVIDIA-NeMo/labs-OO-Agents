@@ -11,6 +11,11 @@ class TokenBudgetConfig(BaseModel):
     Set via: TokenBudgetSummarizer.install(agent, config=TokenBudgetConfig(...))
 
     Request usage triggers compaction of a bounded stored-history prefix.
+
+    ``max_tokens`` is the input-token threshold that triggers a summary. The
+    summary request itself is shaped by ``target_chars`` (the length asked for
+    in the built-in instruction) and ``summary_instructions`` (extra text added
+    after the built-in instruction). See ``docs/summarizing-history.md``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -18,6 +23,12 @@ class TokenBudgetConfig(BaseModel):
     max_tokens: int = 100_000
     preserve_recent: int = 10
     target_chars: int = 1000
+    summary_instructions: str | None = None
+    """Text sent as one more user message after the built-in summary instruction.
+
+    Both request paths send it. Use it for what a summary must keep in your
+    task. ``None`` sends the built-in instruction only.
+    """
 
     def merge_with(self, other: "TokenBudgetConfig") -> "TokenBudgetConfig":
         if not other.model_fields_set:

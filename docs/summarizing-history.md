@@ -39,6 +39,35 @@ If a summary comes back empty, incomplete or fails, history stays unchanged.
 After two failures in a row, the summarizer stops; fix the cause and install it
 again.
 
+## Summary instructions
+
+Two fields of `TokenBudgetConfig` shape the summary request, in both ways of
+writing it:
+
+- `target_chars` (default 1000): the length that the built-in instruction asks
+  for.
+- `summary_instructions` (default `None`): text added after the built-in
+  instruction. Use it for what your task must keep, for example the rules an
+  agent has learned and the attempts that failed, or file paths and decisions.
+  The built-in instruction stays, because it names the events to summarize and
+  asks for plain text. The text is sent as one more user message, the last one
+  of the summary request. Text that is only whitespace counts as unset.
+
+```python
+TokenBudgetSummarizer.install(
+    agent,
+    config=TokenBudgetConfig(
+        max_tokens=80_000,
+        summary_instructions="Keep every rule you have learned and every attempt that failed.",
+    ),
+)
+```
+
+The extra message comes after the reused request's prefix, so a reused request
+can still be served from the provider's cache. `SummarizationConfig`, which
+`install_summarizer` reads, has the same field and passes it to
+`TokenBudgetConfig`.
+
 ## Custom views
 
 The summarizer works on stored history, not on what a view sends, so it works
