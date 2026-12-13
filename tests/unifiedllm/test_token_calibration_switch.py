@@ -150,7 +150,7 @@ async def test_default_counts_the_request_after_each_response(
     monkeypatch, counter_calls, kind, is_async
 ):
     _patch(kind, monkeypatch)
-    with _client(kind) as client:
+    async with _client(kind) as client:
         assert client.token_calibration is True
         await _call(client, is_async)
 
@@ -166,7 +166,7 @@ async def test_default_counts_the_request_after_each_response(
 @pytest.mark.asyncio
 async def test_off_runs_no_tokenizer_after_a_response(monkeypatch, counter_calls, kind, is_async):
     sent = _patch(kind, monkeypatch)
-    with _client(kind, token_calibration=False) as client:
+    async with _client(kind, token_calibration=False) as client:
         assert client.token_calibration is False
         events = await _call(client, is_async)
 
@@ -193,11 +193,12 @@ async def test_per_call_setting_is_rejected(monkeypatch, counter_calls, kind, is
         else {"extra_body": {"token_calibration": False}}
     )
     messages = [{"role": "user", "content": "hello"}]
-    with _client(kind) as client, pytest.raises(ValueError, match="token_calibration"):
-        if is_async:
-            await client.acall(messages, **kwargs)
-        else:
-            client.call(messages, **kwargs)
+    async with _client(kind) as client:
+        with pytest.raises(ValueError, match="token_calibration"):
+            if is_async:
+                await client.acall(messages, **kwargs)
+            else:
+                client.call(messages, **kwargs)
     assert sent == []
     assert counter_calls == []
 
