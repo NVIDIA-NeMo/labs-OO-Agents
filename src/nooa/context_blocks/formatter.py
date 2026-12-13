@@ -359,12 +359,13 @@ def _event_block_projections(
         ):
             executions.setdefault(event.llm_response_id, {})[event.tool_call_id] = event
 
-    # Call event id -> index of the output block marked as that call's result.
-    cell_outputs = {
-        block.event.result_of: index
-        for index, block in enumerate(blocks)
-        if isinstance(block.event, PythonOutput) and block.event.result_of is not None
-    }
+    # Call event id -> index of the first output block marked as that call's result.
+    # An output with images stays a message: a tool message carries text only.
+    cell_outputs: dict[str, int] = {}
+    for index, block in enumerate(blocks):
+        output = block.event
+        if isinstance(output, PythonOutput) and output.result_of and not output.images:
+            cell_outputs.setdefault(output.result_of, index)
     shown_as_result: set[int] = set()
 
     def tool_result(event: ToolCallEvent, position: int) -> RenderedMessage:

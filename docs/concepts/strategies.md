@@ -135,10 +135,10 @@ complete call and result.
 tool-calling layout: the output, with the same `<sys tag="N">` text, is the
 content of the cell's tool message and is not sent again. Turn it on for a model
 fine-tuned on that layout; most general models work the same either way. A cell
-that ran a generation method of the same agent (its receipt was already sent),
-a cell whose output has images (many chat APIs take only text in a tool
-message) and the prefill cells that show the method's inputs keep the default
-layout. The choice is stored on the output event (`PythonOutput.result_of`), so
+that ran a generation method of the same agent (its receipt was already sent)
+and the cells after it in the same model turn, a cell whose output has images
+(many chat APIs take only text in a tool message) and the prefill cells that
+show the method's inputs keep the default layout. The choice is stored on the output event (`PythonOutput.result_of`), so
 a resumed session renders as it was recorded. A custom context view gets this
 layout only when the cell's call and its output are on the same side of the
 view's `CacheBoundary`; the stock views place the boundary after the history.

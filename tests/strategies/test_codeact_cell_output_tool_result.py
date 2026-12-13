@@ -143,6 +143,15 @@ def test_a_call_without_a_turn_takes_its_marked_output_too():
     assert "42" in shape[1][1]
 
 
+def test_a_marked_output_with_images_stays_a_message():
+    """A tool message carries text only, so the images are not dropped."""
+    blocks = _cell("c1", 1, marked=True)
+    blocks[2].event.images = [IMAGE]
+    messages = XMLBlockFormatter().format(blocks)
+    assert [m.role for m in messages] == [Role.ASSISTANT, Role.TOOL, Role.USER]
+    assert messages[1].content == RECEIPT and messages[2].images == [IMAGE]
+
+
 SPLIT = [Role.ASSISTANT, Role.TOOL, Role.USER]
 
 
@@ -200,12 +209,30 @@ def test_no_mark_on_an_output_with_images():
     assert _record(output=_output("c1", images=[IMAGE]))[1].result_of is None
 
 
+@pytest.mark.parametrize("first_marked", [True, False])
+def test_a_later_cell_of_a_turn_is_marked_only_after_marked_outputs(first_marked):
+    """A turn's results are shown together; an earlier output that stayed a message stays first."""
+    manager = EventManager()
+    turn = _turn("c1", "c2")
+    first, second = _call("c1", turn), _call("c2", turn)
+    first_output = _output("c1")
+    first_output.result_of = first.id if first_marked else None
+    for event in (turn, first, first_output):
+        manager.add(event)
+    tag = manager.add(second)
+    strategy_ = CodeActStrategy(config=CodeActConfig(cell_output_as_tool_result=True))
+    strategy_._add_cell_output(SimpleNamespace(event_manager=manager), tag, _output("c2"))
+    assert manager.values()[-1].result_of == (second.id if first_marked else None)
+
+
 # -- Rendered chat requests -----------------------------------------------------
 
 
-def _code(code: str, call_id: str, tool: str) -> LLMResponse:
-    call = ToolCall(id=call_id, name=tool, arguments=json.dumps({"code": code}))
-    return LLMResponse(content="", tool_calls=[call], finish_reason="tool_calls")
+def _code(code: str, call_id: str, tool: str, *more: tuple[str, str]) -> LLMResponse:
+    """A turn that calls the Python tool with ``code``, then with each (code, id) in ``more``."""
+    cells = [(code, call_id), *more]
+    calls = [ToolCall(id=i, name=tool, arguments=json.dumps({"code": c})) for c, i in cells]
+    return LLMResponse(content="", tool_calls=calls, finish_reason="tool_calls")
 
 
 def _requests(llm: FakeLLMClient) -> list[list[dict]]:
@@ -236,34 +263,42 @@ def _agent(llm, strategy_cls, *, on: bool, **config):
 async def test_requests_with_the_option_off_and_on(strategy_cls, tool, on):
     llm = FakeLLMClient(
         [
-            _code("print('first cell')", "c1", tool),
-            _code("raise ValueError('second cell')", "c2", tool),
-            _code("return_result('done')", "c3", tool),
+            _code("print('first cell')", "c1", tool, ("raise ValueError('second')", "c2")),
+            _code("", "c3", tool),  # empty code
+            _code("print('fourth'); return_result(None)", "c4", tool),  # invalid value
+            _code("return 'done'", "c5", tool),  # explicit return completes the call
+            _code("return_result('again')", "c6", tool),
         ]
     )
-    assert await _agent(llm, strategy_cls, on=on)().solve("why?") == "done"
+    agent = _agent(llm, strategy_cls, on=on)()
+    assert await agent.solve("why?") == "done"
+    assert await agent.solve("again?") == "again"  # its request shows the first call's cells
 
     last = _requests(llm)[-1]
-    prefill_id = next(
-        m["tool_call_id"] for m in last if m.get("tool_call_id", "").startswith("prefill_")
-    )
-    # The prefill cell is written by the harness and shows the inputs: it keeps today's layout.
-    assert _tool_text(last, prefill_id) == RECEIPT
-    assert any(f"tool_call_id='{prefill_id}'" in text for text in _user_outputs(last))
-    for call_id, text in (("c1", "first cell"), ("c2", "second cell")):
+    error = "status: error"
+    receipts = {"c1": RECEIPT, "c2": RECEIPT, "c3": error, "c4": error, "c5": RECEIPT}
+    for call_id, receipt in receipts.items():
         in_user = [t for t in _user_outputs(last) if f"tool_call_id='{call_id}'" in t]
         if on:
-            assert text in _tool_text(last, call_id) and not in_user
+            assert f"tool_call_id='{call_id}'" in _tool_text(last, call_id) and not in_user
         else:
-            assert _tool_text(last, call_id) == RECEIPT and text in in_user[0]
+            assert _tool_text(last, call_id) == receipt and len(in_user) == 1
+    # Prefill cells are written by the harness and show the inputs: they keep today's layout.
+    prefill_ids = [m["tool_call_id"] for m in last if m.get("tool_call_id", "")[:8] == "prefill_"]
+    assert len(prefill_ids) == 2
+    for prefill_id in prefill_ids:
+        assert _tool_text(last, prefill_id) == RECEIPT
+        assert any(f"tool_call_id='{prefill_id}'" in text for text in _user_outputs(last))
 
 
 @pytest.mark.parametrize(("strategy_cls", "tool"), STRATEGIES)
-async def test_nested_generation_keeps_the_outer_receipt(strategy_cls, tool):
+@pytest.mark.parametrize("plain_cell_after", [False, True])
+async def test_nested_generation_keeps_the_outer_receipt(strategy_cls, tool, plain_cell_after):
     """The inner method's requests saw the outer receipt, so it stays and requests only grow."""
+    plain = [("1", "o1b")] if plain_cell_after else []
     llm = FakeLLMClient(
         [
-            _code("v = await self.inner()\nprint('outer saw', v)", "o1", tool),
+            _code("v = await self.inner()\nprint('outer saw', v)", "o1", tool, *plain),
             _code("print('inner printed')", "i1", tool),
             _code("return_result('inner value')", "i2", tool),
             _code("print('outer again')", "o2", tool),
@@ -288,13 +323,20 @@ async def test_nested_generation_keeps_the_outer_receipt(strategy_cls, tool):
     requests = _requests(llm)
     last = requests[-1]
     assert _tool_text(last, "o1") == RECEIPT
-    assert any("outer saw" in text for text in _user_outputs(last))
     assert "inner printed" in _tool_text(last, "i1")
     assert "outer again" in _tool_text(last, "o2")
     assert not any("inner printed" in t or "outer again" in t for t in _user_outputs(last))
-    # Each request extends the one before (the system prompt names the running method).
-    for earlier, later in zip(requests, requests[1:], strict=False):
-        assert later[1 : len(earlier)] == earlier[1:]
+    outer_outputs = [t for t in _user_outputs(last) if "tool_call_id='o1" in t]
+    assert "outer saw" in outer_outputs[0]
+    if plain_cell_after:
+        # A later cell of the same turn keeps its receipt, so its output stays after o1's.
+        assert _tool_text(last, "o1b") == RECEIPT
+        assert "tool_call_id='o1b'" in outer_outputs[1]
+    else:
+        # Each request extends the one before (the system prompt names the running method).
+        # (A turn whose cells have not all run is left out of the nested requests.)
+        for earlier, later in zip(requests, requests[1:], strict=False):
+            assert later[1 : len(earlier)] == earlier[1:]
 
 
 @pytest.mark.parametrize(("strategy_cls", "tool"), STRATEGIES)

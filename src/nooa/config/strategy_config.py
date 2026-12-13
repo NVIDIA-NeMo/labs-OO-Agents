@@ -139,8 +139,9 @@ class CodeActConfig(BaseModel):
     # the cell's tool message is a short receipt (normally ``status: accepted``)
     # and the output follows as a separate user message. On: the output is the content of the
     # cell's tool message and is not sent again, the standard tool-calling
-    # layout. A cell that ran a generation method of the same agent, a cell
-    # whose output has images, and prefill cells keep the default layout.
+    # layout. A cell that ran a generation method of the same agent (and the
+    # cells after it in that turn), a cell whose output has images, and prefill
+    # cells keep the default layout.
     cell_output_as_tool_result: bool = False
     restrictions: RestrictionsConfig = RestrictionsConfig()
 

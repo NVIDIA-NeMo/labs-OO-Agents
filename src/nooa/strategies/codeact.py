@@ -2497,24 +2497,36 @@ Standard Python builtins and agent instance (`self`) are available."""
 
         The mark (``result_of``) makes the formatter show the output as the
         tool result of the call recorded under ``call_tag``, in place of the
-        receipt. It is set only if no request has seen the receipt (every event
-        since the call is hidden from the model; a generation method of the
-        same agent that ran in the cell records its turns there) and the output
-        has no images (many chat APIs take only text in a tool message).
-        ``call_tag`` is None for a prefill cell, whose output stays a message.
+        receipt. The results of one turn are shown together right after the
+        turn, so the mark is set only if the output can move there without
+        changing the order of what the model sees: every event recorded since
+        the turn (since the call, for a call without a turn) is hidden from the
+        model or is part of that turn's results (its calls, and outputs already
+        shown as results). A generation method of the same agent that ran in a
+        cell of the turn records its task there, and its receipt was seen; an
+        earlier output of the turn that stayed a message must stay first. An
+        output with images is not marked: many chat APIs take only text in a
+        tool message. ``call_tag`` is None for a prefill cell.
         """
         manager = runtime.event_manager
-        if self.config.cell_output_as_tool_result and call_tag is not None and not output.images:
+        call = manager.get(call_tag) if call_tag is not None else None
+        if self.config.cell_output_as_tool_result and call is not None and not output.images:
             from nooa.context_view import is_model_visible
 
+            turn_id = getattr(call, "llm_response_id", None)
             for tag in reversed(manager.keys()):
                 event = manager.get(tag)
                 if event is None:
                     break
-                if tag == call_tag:
-                    output.result_of = event.id
+                if event.id == turn_id or (turn_id is None and tag == call_tag):
+                    output.result_of = call.id
                     break
-                if is_model_visible(event):
+                in_turn = (
+                    turn_id is not None
+                    and isinstance(event, ToolCallEvent)
+                    and event.llm_response_id == turn_id
+                ) or (isinstance(event, PythonOutput) and event.result_of is not None)
+                if is_model_visible(event) and not in_turn:
                     break
         manager.add(output)
 
