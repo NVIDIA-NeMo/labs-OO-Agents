@@ -14,6 +14,11 @@ TokenBudgetSummarizer.install(
 await agent.aclose()  # at shutdown, before closing the shared model client
 ```
 
+`TokenBudgetConfig` also sets how long a summary may be: `summary_window_fraction`
+(default 0.25) is the share of the model's usable input window one summary may
+use, and `quote_max_chars` (default 4,000) is the length above which a quoted
+user message may be shortened.
+
 ## How it works
 
 1. **Trigger.** After each model response, the summarizer compares the

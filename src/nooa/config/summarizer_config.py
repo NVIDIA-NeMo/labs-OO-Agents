@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Summarizer configuration for TokenBudgetSummarizer and MethodSummarizer."""
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class TokenBudgetConfig(BaseModel):
@@ -18,6 +18,10 @@ class TokenBudgetConfig(BaseModel):
     max_tokens: int = 100_000
     preserve_recent: int = 10
     target_chars: int = 1000
+    # Share of the usable input window one summary may use (#700).
+    summary_window_fraction: float = Field(default=0.25, gt=0, le=1)
+    # A quoted user message longer than this may be shortened in a summary.
+    quote_max_chars: int = Field(default=4000, gt=0)
 
     def merge_with(self, other: "TokenBudgetConfig") -> "TokenBudgetConfig":
         if not other.model_fields_set:

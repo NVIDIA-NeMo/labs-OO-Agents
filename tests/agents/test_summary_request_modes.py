@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -599,3 +599,64 @@ def test_the_cut_never_splits_a_tool_call_turn(keep):
     turns = [{e.id for e in events[i : i + 3]} for i in (1, 4)]
     for turn in turns:
         assert turn <= chosen or not (turn & chosen)
+
+
+async def test_text_beats_a_final_cell_value_when_tool_calls_were_off(caplog):
+    """CodeRabbit #700: return_result("Checkpoint complete.") beside the real text must not replace it."""
+    agent, summarizer, ctx = cached_setup(
+        [
+            LLMResponse(
+                content="## Task and user words\\nthe summary",
+                tool_calls=[python_cell("return_result('Checkpoint complete.')")],
+            )
+        ]
+    )
+    summarizer._summary_tools_off = True
+    try:
+        await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
+        assert summarizer._pending_summary == "## Task and user words\\nthe summary"
+        assert any("tool_choice was none" in r.getMessage() for r in caplog.records)
+        agent.llm.acall.assert_awaited_once()
+    finally:
+        await agent.aclose()
+
+
+async def test_cache_learning_follows_tools_that_middleware_added():
+    """Tools added by middleware count as offered: the share is learned and later summaries start with "none"."""
+    agent, summarizer, ctx = cached_setup(
+        [cell_reply(cached=990), text_reply("first", cached=950), text_reply("second", cached=950)]
+    )
+    ctx.params = {}
+
+    async def add_tools(request, nxt):
+        if summary_fork_active():
+            request.params = {**request.params, "tools": TOOLS}
+        return await nxt(request)
+
+    agent.event_manager.intercept("llm_call", add_tools)
+    try:
+        await summarize_once(agent, summarizer, ctx)
+        assert summarizer._summary_tools_on_share == pytest.approx(0.99)
+        assert summarizer._summary_tools_off is True
+        await summarize_once(agent, summarizer, ctx)
+        assert summarizer._pending_summary == "second"
+        calls = agent.llm.acall.call_args_list
+        assert [c.kwargs.get("tool_choice") for c in calls] == [None, "none", "none"]
+    finally:
+        await agent.aclose()
+
+
+def test_checkpoint_limits_come_from_the_config():
+    from nooa.agents.summarization import _summary_instruction
+
+    agent = Agent(llm=FakeLLMClient())
+    summarizer = TokenBudgetSummarizer.install(
+        agent,
+        config=TokenBudgetConfig(summary_window_fraction=0.5, quote_max_chars=1234),
+    )
+    with patch("nooa.agents.summarization.context_budget", return_value=777) as budget:
+        assert summarizer._summary_budget_tokens(object()) == 777
+    assert budget.call_args.args[1] == 0.5
+    assert "about 1,234 characters" in _summary_instruction("1", "2", 10, 1234)
+    with pytest.raises(ValueError):
+        TokenBudgetConfig(summary_window_fraction=0)

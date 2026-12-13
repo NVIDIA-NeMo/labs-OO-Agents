@@ -163,7 +163,7 @@ async def test_summary_activity_is_task_local_and_resets(outcome):
     entered, release = asyncio.Event(), asyncio.Event()
     after = []
 
-    async def summarize(text, target):
+    async def summarize(text, target, *_):
         assert summary_fork_active()
         entered.set()
         await release.wait()
@@ -200,7 +200,7 @@ async def test_source_is_independent_of_view_and_frozen_before_dispatch():
     entered, release = asyncio.Event(), asyncio.Event()
     seen = []
 
-    async def summarize(text, target):
+    async def summarize(text, target, *_):
         seen.append(text)
         entered.set()
         await release.wait()
