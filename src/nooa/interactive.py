@@ -333,6 +333,8 @@ class SummarizationConfig(BaseModel):
     threshold_fraction: float = Field(default=0.75, gt=0, lt=1)
     preserve_recent: int = 10
     target_chars: int = 4000
+    on_failure: Literal["warn", "raise"] = "warn"
+    """See ``TokenBudgetConfig.on_failure``."""
 
 
 # Default model used when an agent class is defined without an explicit LLM
@@ -421,6 +423,7 @@ def install_summarizer(config: SummarizationConfig, agent: Agent) -> None:
             max_tokens=summarizer_max,
             preserve_recent=config.preserve_recent,
             target_chars=config.target_chars,
+            on_failure=config.on_failure,
         ),
     )
     summarizer._automatic_context_budget = config.max_tokens is None

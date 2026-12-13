@@ -16,6 +16,7 @@ import pytest
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.context_blocks.events import ResultStatus
+from nooa.errors import SummarizationError
 from nooa.events import AfterTurn, PythonOutput
 from nooa.runtime.harness_metrics import HarnessMetrics
 from nooa.strategies.codeact import CodeActStrategy
@@ -44,13 +45,13 @@ ADMISSION_ERRORS = [AdmissionCallCapError, AdmissionTimeoutError, AdmissionUnava
 
 
 def test_terminal_rule_is_reexported_and_includes_application_subclasses():
-    """One public tuple retains the two error families and custom admission policies."""
+    """One public tuple retains the terminal error families and custom admission policies."""
 
     class ApplicationRejection(AdmissionError):
         """An external policy may specialize the public admission error contract."""
 
     assert TERMINAL_LLM_ERRORS is SHARED_TERMINAL_ERRORS
-    assert TERMINAL_LLM_ERRORS == (ReasoningReplayError, AdmissionError)
+    assert TERMINAL_LLM_ERRORS == (ReasoningReplayError, AdmissionError, SummarizationError)
     assert isinstance(ApplicationRejection("application policy"), TERMINAL_LLM_ERRORS)
 
 

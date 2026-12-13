@@ -812,7 +812,9 @@ class ActorRuntime:
         ``recover_context_window(exc)`` archives events and lowers the reply
         budget (False: re-raise). After a recovery the messages are rebuilt and
         the call made again, so each retry is covered by the other recoveries.
+        A terminal error (``TERMINAL_LLM_ERRORS``) is raised without recovery.
         """
+        from nooa.unifiedllm.errors import TERMINAL_LLM_ERRORS
 
         def context_window(exc: BaseException) -> bool | None:
             return recover_context_window(exc) if _is_context_window_error(exc) else None
@@ -823,6 +825,8 @@ class ActorRuntime:
         while True:
             try:
                 return await call()
+            except TERMINAL_LLM_ERRORS:
+                raise
             except Exception as exc:
                 for index, handler in enumerate(handlers):
                     if used[index]:

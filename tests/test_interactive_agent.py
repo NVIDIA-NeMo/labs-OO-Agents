@@ -307,6 +307,12 @@ def test_install_summarizer_attaches(agent):
     summarizers = getattr(agent, "_summarizers", [])
     assert len(summarizers) == 1
     assert summarizers[0].config.max_tokens == 50_000
+    assert summarizers[0].config.on_failure == "warn"
+
+
+def test_install_summarizer_passes_on_failure(agent):
+    install_summarizer(SummarizationConfig(max_tokens=50_000, on_failure="raise"), agent=agent)
+    assert agent._summarizers[0].config.on_failure == "raise"
 
 
 @pytest.mark.parametrize("fraction", [0, -0.1, 1, 1.1])

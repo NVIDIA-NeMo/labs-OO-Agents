@@ -323,6 +323,11 @@ class HarnessMetrics(BaseModel):
     context_limits_events_collapsed: int = 0
     context_limits_tokens_archived: int = 0
 
+    # ── Summarization (history summaries that failed; see TokenBudgetSummarizer) ──
+    summary_failures: int = 0
+    summary_failure_errors: list[str] = Field(default_factory=list)
+    summarizer_disabled: bool = False
+
     # ── Timing (TimingStat tracks count / total / min / max / samples) ──
     # Per-session (typically one sample)
     time_session_init: TimingStat = Field(default_factory=TimingStat)
@@ -653,6 +658,16 @@ class HarnessMetrics(BaseModel):
 
     def record_turn(self) -> None:
         self.turn_count += 1
+
+    # Summarization
+    def summary_failure(self, detail: str) -> None:
+        """Record a failed history summary and its error."""
+        self.summary_failures += 1
+        self._append(self.summary_failure_errors, detail)
+
+    def record_summarizer_disabled(self) -> None:
+        """Record that the summarizer stopped after consecutive failures."""
+        self.summarizer_disabled = True
 
     # ── OTLP export ─────────────────────────────────────────────────
 
@@ -1340,6 +1355,26 @@ _SPAN_SCHEMA: tuple[SchemaEntry, ...] = (
         "Tokens archived",
         "L4 Eviction",
         lambda m: m.context_limits_tokens_archived,
+    ),
+    # Summarization
+    SchemaEntry(
+        "harness.summarization.failures",
+        "Summary failures",
+        "Summarization",
+        lambda m: m.summary_failures,
+    ),
+    SchemaEntry(
+        "harness.summarization.failure_details",
+        "Summary failure details",
+        "Summarization",
+        lambda m: m.summary_failure_errors,
+        True,
+    ),
+    SchemaEntry(
+        "harness.summarization.disabled",
+        "Summarizer disabled",
+        "Summarization",
+        lambda m: m.summarizer_disabled,
     ),
 )
 

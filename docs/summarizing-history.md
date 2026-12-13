@@ -35,9 +35,42 @@ await agent.aclose()  # at shutdown, before closing the shared model client
    events, but only if they have not changed in the meantime. The originals
    are archived, not deleted: `self.events` can still read them.
 
-If a summary comes back empty, incomplete or fails, history stays unchanged.
-After two failures in a row, the summarizer stops; fix the cause and install it
-again.
+## When a summary fails
+
+If a summary comes back empty, incomplete or fails, history stays unchanged
+and the summarizer logs a warning. After two failures in a row, the summarizer
+stops and logs an error with the reason for the last failure. From then on,
+history is no longer summarized and the requests grow until the model rejects
+them. Fix the cause and install the summarizer again.
+
+To stop the agent at the first failed summary, set `on_failure="raise"`:
+
+```python
+from nooa.errors import SummarizationError
+
+TokenBudgetSummarizer.install(
+    agent, config=TokenBudgetConfig(max_tokens=80_000, on_failure="raise")
+)
+try:
+    await agent.run(task)
+except SummarizationError as error:
+    ...  # error.__cause__ is the failed summary request; history is unchanged
+```
+
+The method call that sent the over-budget request ends with
+`SummarizationError`. Strategies do not retry it. The default,
+`on_failure="warn"`, keeps the behaviour described above.
+`SummarizationConfig(on_failure=...)` sets the same option for interactive
+agents.
+
+In both modes, the harness metrics of the method call record the failures as
+span attributes:
+
+| Attribute | Value |
+|-----------|-------|
+| `harness.summarization.failures` | number of failed summaries |
+| `harness.summarization.failure_details` | the error of each failed summary |
+| `harness.summarization.disabled` | `true` when the summarizer stopped after two failures |
 
 ## Custom views
 

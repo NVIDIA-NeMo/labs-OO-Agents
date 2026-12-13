@@ -648,6 +648,8 @@ class TokenBudgetSummarizer(SummarizationAgent):
     _unsub_llm: Annotated[Callable[[], None] | None, hidden] = None
     _pending_source: Annotated[tuple[tuple[str, str], ...] | None, hidden] = None
     _failed_summaries: Annotated[int, hidden] = 0
+    # The failure of the summary in flight, for on_failure="raise".
+    _summary_error: Annotated[BaseException | None, hidden] = None
     _automatic_context_budget: Annotated[bool, hidden] = False
     _automatic_context_budget_percent: Annotated[float, hidden] = 0.8
 
@@ -753,6 +755,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 return ctx
         self._pending_source = source
         self._pending_range = (start, end)
+        self._summary_error = None
         if reuse_prefix:
             self._pending_task = asyncio.create_task(self._run_cached_summary(ctx))
         else:
@@ -760,6 +763,14 @@ class TokenBudgetSummarizer(SummarizationAgent):
         # Match harness compaction on main: pause this invocation, but apply the
         # completed summary only at the next BeforeTurn boundary.
         await self._pending_task
+        if self.config.on_failure == "raise" and self._summary_error is not None:
+            from nooa.errors import SummarizationError
+            from nooa.strategies.codeact import exception_chain
+
+            error, self._summary_error = self._summary_error, None
+            raise SummarizationError(
+                f"History summary failed; history is unchanged: {exception_chain(error)}"
+            ) from error
         return ctx
 
     @hidden
@@ -810,9 +821,9 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 raise ValueError("Summary must be nonempty text")
             self._pending_summary = text
             self._failed_summaries = 0
-        except Exception:
+        except Exception as exc:
             logger.warning("Cache-sharing summary failed; history is unchanged", exc_info=True)
-            self._record_summary_failure()
+            self._record_summary_failure(exc)
         finally:
             _in_summary_fork.reset(token)
 
@@ -833,9 +844,9 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 raise ValueError("Summary must be nonempty text")
             self._pending_summary = summary
             self._failed_summaries = 0
-        except Exception:
+        except Exception as exc:
             logger.warning("Summary failed; history is unchanged", exc_info=True)
-            self._record_summary_failure()
+            self._record_summary_failure(exc)
         finally:
             _scoped_blocks_var.reset(scoped_token)
             _decorator_context_var.reset(decorator_token)
@@ -845,15 +856,25 @@ class TokenBudgetSummarizer(SummarizationAgent):
 
     @hidden
     @no_trace
-    def _record_summary_failure(self) -> None:
+    def _record_summary_failure(self, exc: BaseException) -> None:
+        from nooa.runtime.harness_metrics import get_harness_metrics
+        from nooa.strategies.codeact import exception_chain
+
         self._pending_summary = None
         self._failed_summaries += 1
+        self._summary_error = exc
+        reason = exception_chain(exc)
+        metrics = get_harness_metrics()
+        metrics.summary_failure(reason)
         if self._failed_summaries >= 2 and self._unsub_llm is not None:
             self._unsub_llm()
             self._unsub_llm = None
-            logger.warning(
+            metrics.record_summarizer_disabled()
+            logger.error(
                 "Token-budget summarization disabled after two consecutive failures; "
-                "history is unchanged. Fix the cause before reinstalling."
+                "history is unchanged and is no longer summarized. Last failure: %s. "
+                "Fix the cause before reinstalling.",
+                reason,
             )
 
     @hidden

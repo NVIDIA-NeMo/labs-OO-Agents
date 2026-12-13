@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Summarizer configuration for TokenBudgetSummarizer and MethodSummarizer."""
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict
 
 
@@ -18,6 +20,10 @@ class TokenBudgetConfig(BaseModel):
     max_tokens: int = 100_000
     preserve_recent: int = 10
     target_chars: int = 1000
+    on_failure: Literal["warn", "raise"] = "warn"
+    """What a failed summary does. ``"warn"``: log it and keep the history unchanged
+    (after two failures in a row the summarizer stops). ``"raise"``: also raise
+    ``nooa.errors.SummarizationError`` from the agent's method call."""
 
     def merge_with(self, other: "TokenBudgetConfig") -> "TokenBudgetConfig":
         if not other.model_fields_set:
