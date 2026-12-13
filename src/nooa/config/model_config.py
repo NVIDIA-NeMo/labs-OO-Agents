@@ -54,6 +54,7 @@ class ModelConfig(BaseModel):
     reasoning_levels: dict[str, dict[str, Any]] | None = None
     reasoning_default: str | None = None
     reasoning_level: str | None = None
+    token_calibration: StrictBool = True
 
     @model_validator(mode="after")
     def _validate_structured_output_route(self):
