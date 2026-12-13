@@ -88,6 +88,11 @@ DEFAULTS = {
     "png_scale": 8,  # grid-as-image: off | only | additive
     "reflect_every": 8,
     "allowed_game_overs": -1,
+    # --sandbox drop: each game derives its agent uid from this id range, skipping
+    # ids that belong to a host account or group. Move the range when the host's
+    # accounts (for example from a directory service) fill most of it.
+    "agent_uid_base": 40000,
+    "agent_uid_count": 20000,
     "games": [],
     # Live TUI dashboard (viewer.py). On by default; pass --no-tui for automated runs.
     "no_tui": False,
@@ -390,6 +395,10 @@ class MultiRunner:
                 str(self.cfg["skill"]),
                 "--operation-mode",
                 self.cfg["operation_mode"],
+                "--agent-uid-base",
+                str(self.cfg["agent_uid_base"]),
+                "--agent-uid-count",
+                str(self.cfg["agent_uid_count"]),
             ]
             if self.scorecard_id:
                 cmd += ["--scorecard-id", self.scorecard_id]

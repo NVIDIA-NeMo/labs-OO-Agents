@@ -149,15 +149,29 @@ def parse_args() -> argparse.Namespace:
         "--agent-uid",
         type=int,
         default=0,
-        help="uid to drop the agent to under --sandbox drop; 0 = derive a distinct "
-        "uid per run so concurrent games can't read each other",
+        help="uid to drop the agent to under --sandbox drop; 0 = derive a uid per "
+        "run from the run name. A derived uid skips ids that belong to a host account "
+        "or group; it is not reserved, so concurrent games can share one (give each "
+        "game its own --agent-uid to keep them apart). An explicit uid only warns",
+    )
+    p.add_argument(
+        "--agent-uid-base",
+        type=int,
+        default=40000,
+        help="first id of the range a derived --sandbox drop uid is picked from",
+    )
+    p.add_argument(
+        "--agent-uid-count",
+        type=int,
+        default=20000,
+        help="number of ids in the range a derived --sandbox drop uid is picked from",
     )
     p.add_argument(
         "--sandbox",
         choices=["off", "inproc", "full", "drop"],
         default="drop",
         help="drop (DEFAULT): in-process L1+L2 guards PLUS run the agent as a "
-        "distinct per-run unprivileged uid so the game source + other runs are "
+        "per-run unprivileged uid so the game source and runs under other uids are "
         "unreadable (Docker-friendly, no namespaces; fails closed if setpriv/root "
         "absent); inproc: only the in-process guards; full: L3 OS namespace "
         "sandbox (needs user namespaces — fails closed if absent); off: no guards",
@@ -177,7 +191,13 @@ def parse_args() -> argparse.Namespace:
         reject_cell_sandbox_environment()
     except ValueError as error:
         p.error(str(error))
-    return p.parse_args()
+    args = p.parse_args()
+    # uid 0 is root and 2**32 - 1 means "no id" to setuid, so the range stays between.
+    if args.agent_uid_base < 1 or args.agent_uid_count < 1:
+        p.error("--agent-uid-base and --agent-uid-count must be at least 1")
+    if args.agent_uid_base + args.agent_uid_count - 1 > 2**32 - 2:
+        p.error("--agent-uid-base + --agent-uid-count - 1 must be at most 4294967294")
+    return args
 
 
 def _set_parent_death_signal() -> None:
@@ -207,6 +227,30 @@ def _load_dotenv() -> None:
         os.environ.setdefault(k.strip(), v.strip().strip("\"'"))
 
 
+def _agent_uid(args: argparse.Namespace, run_name: str) -> int:
+    """The uid (and gid) the agent runs as under --sandbox drop.
+
+    --agent-uid 0 derives a per-run id in the --agent-uid-base / --agent-uid-count
+    range; ids that belong to a host account or group are skipped (raises
+    uid_sandbox.NoFreeUidError if none is free). The id is not reserved: concurrent
+    games usually get different ids, but can share one, and then each can read the
+    other's neutral dir. An explicit
+    --agent-uid is used as given: it may be an account made for the agent on
+    purpose, so a clash only prints a warning."""
+    import uid_sandbox
+
+    if not args.agent_uid:
+        return uid_sandbox.derive_uid(run_name, args.agent_uid_base, args.agent_uid_count)
+    owner = uid_sandbox.id_owner(args.agent_uid)
+    if owner:
+        print(
+            f"[run] warning: --agent-uid {args.agent_uid} belongs to {owner} on this "
+            "host; the agent can read and write that account's files",
+            file=sys.stderr,
+        )
+    return args.agent_uid
+
+
 def main() -> int:
     _set_parent_death_signal()  # die with run_multi (covers its SIGKILL)
     _load_dotenv()
@@ -221,6 +265,21 @@ def main() -> int:
     import hashlib
 
     alias = "game-" + hashlib.sha1(f"{ts}{args.variant}{tag}".encode()).hexdigest()[:6]
+
+    # --sandbox drop: check it can run and choose the agent uid before any run
+    # file is made, so a run that cannot start leaves nothing behind.
+    if args.sandbox == "drop":
+        import uid_sandbox
+
+        ok, why = uid_sandbox.available()
+        if not ok:
+            print(f"[run] --sandbox drop unavailable: {why}", file=sys.stderr)
+            return 3
+        try:
+            uid = gid = _agent_uid(args, run_name)
+        except uid_sandbox.NoFreeUidError as e:
+            print(f"[run] --sandbox drop: {e}", file=sys.stderr)
+            return 3
 
     # Neutral work dir: the agent AND the harness run here, so NO path the agent
     # can reach (helper tracebacks, ipc/log paths, trajectory() event files) ever
@@ -315,24 +374,17 @@ def main() -> int:
 
     elif args.sandbox == "drop":
         # Docker-friendly external isolation (no user namespaces; fails closed).
-        # HARD filesystem boundary: the agent runs as a distinct per-run
-        # unprivileged uid, so the game source and every OTHER run are unreadable
-        # by POSIX perms no matter what a generated cell imports. The harness stays
+        # HARD filesystem boundary: the agent runs as a per-run unprivileged uid,
+        # so the game source and every run under another uid are unreadable by
+        # POSIX perms no matter what a generated cell imports (derived uids are
+        # not reserved: two concurrent runs can share one). The harness stays
         # root (it needs the SDK + writes the shared ipc/events). The model gateway
         # is reached DIRECTLY (Responses API + gateway embeddings unchanged);
         # network *misuse from cells* is handled in-process by the B-lite cell
         # guard in solver_agent. Everything the agent touches is the neutral dir.
         import uid_sandbox
 
-        ok, why = uid_sandbox.available()
-        if not ok:
-            print(f"[run] --sandbox drop unavailable: {why}", file=sys.stderr)
-            return 3
-        # uid 0 => derive a distinct per-run uid (40000..59999) so concurrent games
-        # run as different users and cannot read each other's neutral dir.
-        uid = gid = args.agent_uid or (
-            40000 + int(hashlib.sha1(run_name.encode()).hexdigest(), 16) % 20000
-        )
+        # (uid and gid were chosen above, before any run file was made.)
         # Block the game source from the dropped uid (root-owned 0700).
         uid_sandbox.block(
             [DATA_DIR / "environment_files", DATA_DIR / "environment_files_generated"]
@@ -346,7 +398,8 @@ def main() -> int:
         launcher_cmd = uid_sandbox.drop_prefix(uid, gid) + launcher_cmd
         print(
             f"[run] launcher dropped to uid {uid} "
-            "(game source + other runs unreadable; LLM direct; cell guard active)"
+            "(game source + runs under other uids unreadable; LLM direct; "
+            "cell guard active)"
         )
 
     launcher_env = {**os.environ, "PYTHONUNBUFFERED": "1"}
