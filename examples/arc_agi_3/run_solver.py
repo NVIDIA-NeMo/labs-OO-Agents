@@ -536,6 +536,15 @@ def main() -> int:
             f"steps={result.get('total_steps')} "
             f"wall={result.get('wall_time_seconds')}s"
         )
+        from llm_usage import format_game_metrics, game_metrics, read_llm_usage
+
+        try:
+            usage = read_llm_usage(run_dir)
+        except (OSError, ValueError) as e:
+            print(f"[run] llm usage unreadable: {e}")
+            usage = None
+        metrics = game_metrics(result.get("turns"), result.get("total_steps"), usage)
+        print(f"[run] {format_game_metrics(metrics)}")
     else:
         print(
             "[run] harness exited without result.json — check "

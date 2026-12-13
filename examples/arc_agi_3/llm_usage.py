@@ -1,0 +1,256 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Per-game LLM call and token counter for the ARC-AGI-3 example.
+
+The launcher wraps its LLM client with :func:`count_llm_usage`. Each response
+the client returns to the agent process adds to the totals, and the totals are
+written to ``<run_dir>/agent_logs/llm_usage.json`` after every call (a
+temporary file and an atomic rename). The file is always current, so it
+survives the SIGTERM that ends the agent process when the game is over, and it
+needs no trace collector. ``run_multi.py`` and ``run_solver.py`` read it with
+:func:`read_llm_usage` and turn it into per-game figures with
+:func:`game_metrics`.
+
+Fields of ``llm_usage.json``:
+
+- ``llm_calls``: responses the client returned. A failed request is not
+  counted, and neither is a reply that the client itself retried (for example
+  an empty reply under ``RetryConfig(retry_on_empty_content=True)``): only the
+  final reply of such a call counts, with its own usage.
+- ``llm_calls_without_usage``: responses without token usage. LiteLLM reports
+  0 tokens when the provider sends no usage, so a reply with 0 prompt tokens is
+  counted here too (a real reply always has prompt tokens).
+- ``prompt_tokens``, ``cached_prompt_tokens``, ``completion_tokens``,
+  ``reasoning_tokens``: sums over the responses that reported the field;
+  ``null`` when no response reported it (a provider that does not report
+  cached or reasoning tokens gives ``null``, not 0).
+
+Stdlib only at import time: ``run_multi.py`` and ``run_solver.py`` import it.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import os
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+USAGE_FILE = Path("agent_logs") / "llm_usage.json"
+
+TOKEN_FIELDS = (
+    "prompt_tokens",
+    "cached_prompt_tokens",
+    "completion_tokens",
+    "reasoning_tokens",
+)
+COUNT_FIELDS = ("llm_calls", "llm_calls_without_usage", *TOKEN_FIELDS)
+
+# Per-game ratios: (field, numerator, denominator) of a game_metrics() row.
+RATIOS = (
+    ("llm_calls_per_turn", "llm_calls", "turns"),
+    ("llm_calls_per_step", "llm_calls", "steps"),
+    ("completion_tokens_per_step", "completion_tokens", "steps"),
+)
+
+# Raw provider keys per field, as LLMUsage.from_provider reads them.
+_PROMPT_KEYS = ("input_tokens", "prompt_tokens")
+_COMPLETION_KEYS = ("output_tokens", "completion_tokens")
+_CACHED_KEYS = ("cached_input_tokens", "cached_tokens", "cache_read_input_tokens")
+_CACHED_DETAIL_KEYS = ("cached_tokens", "cache_read_input_tokens")
+_PROMPT_DETAILS = ("prompt_tokens_details", "input_tokens_details")
+_COMPLETION_DETAILS = ("completion_tokens_details", "output_tokens_details")
+
+
+def _get(source: Any, key: str) -> Any:
+    if source is None:
+        return None
+    if isinstance(source, dict):
+        return source.get(key)
+    return getattr(source, key, None)
+
+
+def _first(source: Any, keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        value = _get(source, key)
+        if value is not None:
+            return value
+    return None
+
+
+def _reported_fields(response: Any) -> set[str]:
+    """The token fields the provider reported for this response.
+
+    Empty when the response has no usage or 0 prompt tokens (see the module
+    docstring). With the provider's raw usage, each field counts when its raw
+    key is present; without a raw response (a scripted fake), the fields set
+    on the normalized usage decide.
+    """
+    usage = getattr(response, "usage", None)
+    if usage is None or not getattr(usage, "input_tokens", 0):
+        return set()
+    raw = _get(getattr(response, "raw_response", None), "usage")
+    if raw is not None:
+        present = {
+            "prompt_tokens": _first(raw, _PROMPT_KEYS),
+            "completion_tokens": _first(raw, _COMPLETION_KEYS),
+            "cached_prompt_tokens": _first(raw, _CACHED_KEYS)
+            if _first(raw, _CACHED_KEYS) is not None
+            else _first(_first(raw, _PROMPT_DETAILS), _CACHED_DETAIL_KEYS),
+            "reasoning_tokens": _get(raw, "reasoning_tokens")
+            if _get(raw, "reasoning_tokens") is not None
+            else _get(_first(raw, _COMPLETION_DETAILS), "reasoning_tokens"),
+        }
+        return {field for field, value in present.items() if value is not None}
+    explicit = getattr(usage, "model_fields_set", set())
+    fields = {"prompt_tokens"}
+    for field, name in (
+        ("completion_tokens", "output_tokens"),
+        ("cached_prompt_tokens", "cached_input_tokens"),
+        ("reasoning_tokens", "reasoning_tokens"),
+    ):
+        if name in explicit:
+            fields.add(field)
+    return fields
+
+
+class LLMUsageCounter:
+    """Running LLM call and token totals, rewritten to ``path`` after each call.
+
+    A failed write (a full disk, say) never fails the LLM call: the counter
+    warns once on stderr, keeps its totals in memory and writes them with the
+    next call that can.
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self._warned = False
+        self.totals: dict[str, int | None] = {
+            "llm_calls": 0,
+            "llm_calls_without_usage": 0,
+            **dict.fromkeys(TOKEN_FIELDS),
+        }
+        with self._lock:
+            self._write()
+
+    def record(self, response: Any) -> None:
+        """Add one LLM response to the totals and rewrite the file."""
+        usage = getattr(response, "usage", None)
+        reported = _reported_fields(response)
+        values = {
+            "prompt_tokens": getattr(usage, "input_tokens", 0),
+            "cached_prompt_tokens": getattr(usage, "cached_input_tokens", 0),
+            "completion_tokens": getattr(usage, "output_tokens", 0),
+            "reasoning_tokens": getattr(usage, "reasoning_tokens", 0),
+        }
+        with self._lock:
+            self.totals["llm_calls"] += 1
+            if not reported:
+                self.totals["llm_calls_without_usage"] += 1
+            for field in reported:
+                self.totals[field] = (self.totals[field] or 0) + int(values[field] or 0)
+            self._write()
+
+    def _write(self) -> None:
+        tmp = self.path.with_name(f".{self.path.name}.tmp")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(self.totals, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError as exc:
+            if not self._warned:
+                self._warned = True
+                print(
+                    f"[llm_usage] could not write {self.path}: {exc!r}; "
+                    "the totals are kept and written with the next call",
+                    file=sys.stderr,
+                )
+
+
+def count_llm_usage(llm: Any, path: str | Path) -> LLMUsageCounter:
+    """Count every ``call``/``acall`` response of ``llm`` into ``path``.
+
+    Wraps the two methods on this client instance only, so every user of the
+    same object (the agent, its summarizer, the memory skill) is counted.
+    """
+    counter = LLMUsageCounter(path)
+    orig_acall = llm.acall
+    orig_call = llm.call
+
+    @functools.wraps(orig_acall)
+    async def _counted_acall(*args: Any, **kwargs: Any) -> Any:
+        response = await orig_acall(*args, **kwargs)
+        counter.record(response)
+        return response
+
+    @functools.wraps(orig_call)
+    def _counted_call(*args: Any, **kwargs: Any) -> Any:
+        response = orig_call(*args, **kwargs)
+        counter.record(response)
+        return response
+
+    llm.acall = _counted_acall
+    llm.call = _counted_call
+    return counter
+
+
+def read_llm_usage(run_dir: str | Path) -> dict | None:
+    """The run's ``llm_usage.json`` totals, or None when the run has no such file.
+
+    Raises ``ValueError`` when the file is not a JSON object of non-negative
+    integer (or null) counts.
+    """
+    path = Path(run_dir) / USAGE_FILE
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    usage = {}
+    for field in COUNT_FIELDS:
+        value = data.get(field)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            raise ValueError(f"{path}: {field} must be an integer or null, got {value!r}")
+        if value is not None and value < 0:
+            raise ValueError(f"{path}: {field} must not be negative, got {value!r}")
+        usage[field] = value
+    return usage
+
+
+def ratio(num: float | None, den: float | None) -> float | None:
+    """num / den rounded to 3 places; None when either is unknown or den is 0."""
+    if num is None or not den:
+        return None
+    return round(num / den, 3)
+
+
+def game_metrics(turns: int | None, steps: int | None, usage: dict | None) -> dict:
+    """One game's turns, LLM calls, tokens and their ratios (None when unknown)."""
+    usage = usage or {}
+    row: dict[str, Any] = {"turns": turns, **{f: usage.get(f) for f in COUNT_FIELDS}}
+    counts = {**row, "steps": steps}
+    for name, num, den in RATIOS:
+        row[name] = ratio(counts[num], counts[den])
+    return row
+
+
+def format_game_metrics(metrics: dict) -> str:
+    """One line for a game's printed summary; unknown values print as ``n/a``."""
+
+    def show(field: str) -> str:
+        value = metrics.get(field)
+        return "n/a" if value is None else f"{value:,}" if isinstance(value, int) else str(value)
+
+    return (
+        f"turns={show('turns')} llm_calls={show('llm_calls')} "
+        f"prompt_tokens={show('prompt_tokens')} "
+        f"cached_prompt_tokens={show('cached_prompt_tokens')} "
+        f"completion_tokens={show('completion_tokens')} "
+        f"reasoning_tokens={show('reasoning_tokens')} "
+        f"llm_calls/turn={show('llm_calls_per_turn')} "
+        f"llm_calls/step={show('llm_calls_per_step')} "
+        f"completion_tokens/step={show('completion_tokens_per_step')}"
+    )
