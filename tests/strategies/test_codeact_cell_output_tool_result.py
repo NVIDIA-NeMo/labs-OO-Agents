@@ -10,6 +10,7 @@ receipt ``status: accepted`` followed by the output as a user message.
 """
 
 import json
+import sqlite3
 from collections.abc import Mapping
 from types import SimpleNamespace
 
@@ -18,9 +19,15 @@ import pytest
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.context_blocks.events import ToolCallEvent, ToolResult
-from nooa.context_blocks.formatter import MarkdownBlockFormatter, XMLBlockFormatter
+from nooa.context_blocks.formatter import (
+    MarkdownBlockFormatter,
+    OpenAIProviderFormatter,
+    XMLBlockFormatter,
+)
 from nooa.context_blocks.models import BlockMetadata, ResolvedBlock, Role
+from nooa.context_blocks.renderer import render_context
 from nooa.events import DebugTrace, LLMResponse, PythonOutput, ResultStatus, Task
+from nooa.llm_types import CacheBoundary
 from nooa.runtime.event_manager import EventManager
 from nooa.storage import SQLiteStorageManager
 from nooa.strategies.codeact import CodeActStrategy
@@ -134,6 +141,27 @@ def test_a_call_without_a_turn_takes_its_marked_output_too():
     shape = _shape(XMLBlockFormatter().format([_block(call, "1"), _block(output, "2")]))
     assert [role for role, _ in shape] == [Role.ASSISTANT, Role.TOOL]
     assert "42" in shape[1][1]
+
+
+SPLIT = [Role.ASSISTANT, Role.TOOL, Role.USER]
+
+
+@pytest.mark.parametrize(("boundary_at", "roles"), [(2, SPLIT), (3, SPLIT[:2])])
+def test_a_cache_boundary_between_call_and_output_keeps_the_default_layout(boundary_at, roles):
+    """Each side of a view's CacheBoundary is formatted alone; the output is not moved across it."""
+    turn = _turn("c1")
+    call = _call("c1", turn)
+    output = _output("c1")
+    output.result_of = call.id
+    items = [turn, call, output]
+    items.insert(boundary_at, CacheBoundary())
+    rendered = render_context(
+        items, block_formatter=XMLBlockFormatter(), provider_formatter=OpenAIProviderFormatter()
+    )
+    shape = [(m.role, m.content or "") for m in rendered.messages if m.role is not Role.METADATA]
+    assert [role for role, _ in shape] == roles
+    assert (shape[1][1] == RECEIPT) is (roles == SPLIT)
+    assert "42" in shape[-1][1]
 
 
 # -- The strategy sets the mark -------------------------------------------------
@@ -288,7 +316,11 @@ async def test_output_with_an_image_keeps_todays_layout(strategy_cls, tool):
 
 @pytest.mark.parametrize(("first_on", "then_on"), [(True, False), (False, True)])
 async def test_a_stored_session_renders_as_it_was_recorded(tmp_path, first_on, then_on):
-    """The mark is stored with the event: reopening with the other setting changes nothing."""
+    """The mark is stored with the event: reopening with the other setting changes nothing.
+
+    With the option off first, the stored rows lose the ``result_of`` key, as rows
+    written before the field existed.
+    """
     llm = FakeLLMClient(
         [
             _code("print('stored cell')", "s1", "execute_python"),
@@ -303,6 +335,12 @@ async def test_a_stored_session_renders_as_it_was_recorded(tmp_path, first_on, t
         assert await agent.solve("first?") == "first"
     finally:
         storage.close()
+    if not first_on:
+        with sqlite3.connect(path) as conn:
+            conn.execute("UPDATE events SET data = json_remove(data, '$.result_of')")
+            stored = [row[0] for row in conn.execute("SELECT data FROM events")]
+        assert any("stored cell" in data for data in stored)
+        assert not any("result_of" in data for data in stored)
     reopened = SQLiteStorageManager(path)
     try:
         agent = _agent(llm, CodeActStrategy, on=then_on, prefill=None)(storage=reopened)

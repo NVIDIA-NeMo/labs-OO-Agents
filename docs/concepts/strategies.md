@@ -124,10 +124,12 @@ class Investigator(Agent, llm=llm):
 
 ### Where the model sees a cell's output
 
-By default a Python cell's tool message is the fixed receipt `status: accepted`,
-and the cell's output follows as a user message (`<sys tag="N">PythonOutput(...)</sys>`).
-The receipt is written before the cell runs, so a generation method of the same
-agent that the cell calls sees a complete call and result.
+By default a Python cell's tool message is a short receipt, normally
+`status: accepted` (`status: error` when the harness rejects the code or the
+`return_result` value), and the cell's output follows as a user message
+(`<sys tag="N">PythonOutput(...)</sys>`). The receipt is written before the cell
+runs, so a generation method of the same agent that the cell calls sees a
+complete call and result.
 
 `CodeActConfig(cell_output_as_tool_result=True)` gives the standard
 tool-calling layout: the output, with the same `<sys tag="N">` text, is the
@@ -137,7 +139,9 @@ that ran a generation method of the same agent (its receipt was already sent),
 a cell whose output has images (many chat APIs take only text in a tool
 message) and the prefill cells that show the method's inputs keep the default
 layout. The choice is stored on the output event (`PythonOutput.result_of`), so
-a resumed session renders as it was recorded.
+a resumed session renders as it was recorded. A custom context view gets this
+layout only when the cell's call and its output are on the same side of the
+view's `CacheBoundary`; the stock views place the boundary after the history.
 
 ```python
 class Investigator(Agent, llm=llm):
