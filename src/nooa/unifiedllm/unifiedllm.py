@@ -2040,6 +2040,13 @@ class UnifiedLLM(ABC):
                 "cache_breakpoint is a client setting; pass it to the client constructor, "
                 "not call/acall or extra_body"
             )
+        if "token_calibration" in call_config or (
+            isinstance(extra_body, Mapping) and "token_calibration" in extra_body
+        ):
+            raise ValueError(
+                "token_calibration is a client setting; pass it to the client constructor "
+                "or the model's llm_config.yaml entry, not call/acall or extra_body"
+            )
         if isinstance(extra_body, Mapping) and (reserved := {name, "model"} & set(extra_body)):
             fields = ", ".join(repr(field) for field in sorted(reserved))
             raise ValueError(
@@ -2101,7 +2108,8 @@ class UnifiedLLM(ABC):
             text: The text to count tokens for.
 
         Returns:
-            Calibrated number of tokens in the text.
+            Estimated number of tokens in the text, calibrated unless
+            ``token_calibration=False``.
         """
         raw = litellm.token_counter(model=self.model, text=text)
         if not self.token_calibration:
