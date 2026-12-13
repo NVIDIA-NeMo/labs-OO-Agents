@@ -141,8 +141,7 @@ results/arc_agi_3/nemo_solver/<timestamp>_<config-name>/
 ### `summary.json`
 
 `run_multi` writes `summary.json` when the fleet ends. `results` has one row per
-game × variant, and `aggregate` has the run totals over the games that have a
-step count.
+game × variant, and `aggregate` has the run totals.
 
 A *turn* is one harness turn: one batch of game actions played for the agent, or
 one reminder the harness sends when the agent stays silent (see
@@ -164,11 +163,13 @@ Per-game fields:
 | `llm_calls_per_turn`, `llm_calls_per_step`, `completion_tokens_per_step` | ratios of the fields above |
 
 `aggregate` keeps `total_games`, `completed`, `total_levels_completed`,
-`avg_steps_per_game`, `avg_wall_time_per_game` and `avg_rhae_pct`, and adds
-`total_turns`, `total_steps`, `total_llm_calls`, `total_llm_calls_without_usage`,
-`total_prompt_tokens`, `total_cached_prompt_tokens`, `total_completion_tokens`,
-`total_reasoning_tokens`, `avg_turns_per_game` and the three ratios, computed
-from the totals of the games that report both numbers.
+`avg_steps_per_game`, `avg_wall_time_per_game` and `avg_rhae_pct` (over the games
+that have a step count). It adds `total_turns`, `total_steps`, `total_llm_calls`,
+`total_llm_calls_without_usage`, `total_prompt_tokens`,
+`total_cached_prompt_tokens`, `total_completion_tokens` and
+`total_reasoning_tokens`, each summed over every game that reports the field
+(also a game stopped before its first step), `avg_turns_per_game`, and the three
+ratios, computed from the totals of the games that report both numbers.
 
 The calls and tokens come from `agent_logs/llm_usage.json`, which the launcher
 rewrites after each LLM response (`llm_usage.py`). It needs no trace collector,

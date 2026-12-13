@@ -161,6 +161,7 @@ class LLMUsageCounter:
             tmp.write_text(json.dumps(self.totals, indent=2), encoding="utf-8")
             os.replace(tmp, self.path)
         except OSError as exc:
+            tmp.unlink(missing_ok=True)
             if not self._warned:
                 self._warned = True
                 print(
@@ -254,3 +255,12 @@ def format_game_metrics(metrics: dict) -> str:
         f"llm_calls/step={show('llm_calls_per_step')} "
         f"completion_tokens/step={show('completion_tokens_per_step')}"
     )
+
+
+def game_summary_line(run_dir: str | Path, result: dict) -> str:
+    """The printed per-game line for a finished run's ``result.json`` and usage file."""
+    try:
+        usage = read_llm_usage(run_dir)
+    except (OSError, ValueError) as e:
+        return f"llm usage unreadable: {e}"
+    return format_game_metrics(game_metrics(result.get("turns"), result.get("total_steps"), usage))

@@ -29,7 +29,12 @@ import solver_agent as sa  # noqa: E402
 
 from nooa.llm_types import LLMUsage  # noqa: E402
 from nooa.unifiedllm import CompletionClient, FakeLLMClient, RetryConfig  # noqa: E402
-from nooa.unifiedllm.unifiedllm import LLMResponse, ToolCall, _ClientHttp  # noqa: E402
+from nooa.unifiedllm.unifiedllm import (  # noqa: E402
+    LLMResponse,
+    ResponsesClient,
+    ToolCall,
+    _ClientHttp,
+)
 
 
 def _response(usage: dict | None, raw: bool = True, **kwargs) -> LLMResponse:
@@ -247,19 +252,113 @@ async def test_write_failure_never_fails_the_llm_call(tmp_path, monkeypatch, cap
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(lu.os, "replace", full_disk)
-    llm = FakeLLMClient(scripted_responses=[_response(PLAIN), _response(PLAIN)])
+    llm = FakeLLMClient(scripted_responses=[_response(PLAIN)] * 3)
     lu.count_llm_usage(llm, path)  # the first write fails too
     assert (await llm.acall([{"role": "user", "content": "a"}])).content == "ok"
     assert llm.call([{"role": "user", "content": "b"}]).content == "ok"
     assert not path.exists()
+    assert list(tmp_path.iterdir()) == []  # no temporary file left behind
     assert capsys.readouterr().err.count("could not write") == 1
 
     monkeypatch.setattr(lu.os, "replace", real_replace)
-    llm2 = FakeLLMClient(scripted_responses=[_response(PLAIN)])
-    counter = lu.count_llm_usage(llm2, path)
-    counter.totals["llm_calls"] = 2  # what the failed writes kept in memory
-    await llm2.acall([{"role": "user", "content": "c"}])
-    assert _read(path)["llm_calls"] == 3
+    await llm.acall([{"role": "user", "content": "c"}])
+    usage = _read(path)
+    assert usage["llm_calls"] == 3  # the totals kept in memory are written
+    assert usage["prompt_tokens"] == 150
+
+
+def _responses_client(monkeypatch, usage: dict | None) -> ResponsesClient:
+    """A real ResponsesClient (the route the example uses for some models), no network."""
+    reply = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "model": "test-model",
+        "status": "completed",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+            }
+        ],
+    }
+    if usage is not None:
+        reply["usage"] = usage
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=reply))
+    monkeypatch.setattr(
+        _ClientHttp, "_httpx_hardening", staticmethod(lambda: {"transport": transport})
+    )
+    return ResponsesClient(
+        "openai/test-model",
+        api_base="https://gateway.example/v1",
+        api_key="test-key",
+        retry_config=RetryConfig(max_retries=0, rate_limit_extra_retries=0),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        (
+            {
+                "input_tokens": 7,
+                "output_tokens": 2,
+                "total_tokens": 9,
+                "input_tokens_details": {"cached_tokens": 3},
+                "output_tokens_details": {"reasoning_tokens": 1},
+            },
+            {"without": 0, "prompt": 7, "cached": 3, "completion": 2, "reasoning": 1},
+        ),
+        (
+            {"input_tokens": 7, "output_tokens": 2, "total_tokens": 9},
+            {"without": 0, "prompt": 7, "cached": None, "completion": 2, "reasoning": None},
+        ),
+        (
+            None,
+            {"without": 1, "prompt": None, "cached": None, "completion": None, "reasoning": None},
+        ),
+    ],
+)
+async def test_responses_api_usage(tmp_path, monkeypatch, usage, expected):
+    llm = _responses_client(monkeypatch, usage)
+    path = tmp_path / "usage.json"
+    lu.count_llm_usage(llm, path)
+
+    await llm.acall([{"role": "user", "content": "hi"}])
+
+    assert _read(path) == {
+        "llm_calls": 1,
+        "llm_calls_without_usage": expected["without"],
+        "prompt_tokens": expected["prompt"],
+        "cached_prompt_tokens": expected["cached"],
+        "completion_tokens": expected["completion"],
+        "reasoning_tokens": expected["reasoning"],
+    }
+
+
+def test_ratios_are_null_for_zero_turns_or_steps():
+    metrics = lu.game_metrics(turns=0, steps=0, usage=_usage(3, 300, None, 30, None))
+    assert metrics["llm_calls_per_turn"] is None
+    assert metrics["llm_calls_per_step"] is None
+    assert metrics["completion_tokens_per_step"] is None
+
+
+def test_game_summary_line_for_run_solver(tmp_path):
+    """run_solver prints this line after ``[run] finished``."""
+    result = {"turns": 4, "total_steps": 20}
+    assert lu.game_summary_line(tmp_path, result).startswith("turns=4 llm_calls=n/a ")
+    (tmp_path / lu.USAGE_FILE).parent.mkdir(parents=True)
+    (tmp_path / lu.USAGE_FILE).write_text(json.dumps(_usage(8, 4000, 0, 200, 0)))
+    line = lu.game_summary_line(tmp_path, result)
+    assert "llm_calls=8 " in line
+    assert "llm_calls/turn=2.0 " in line
+    assert line.endswith("completion_tokens/step=10.0")
+    (tmp_path / lu.USAGE_FILE).write_text("[1]")
+    assert lu.game_summary_line(tmp_path, result).startswith("llm usage unreadable: ")
 
 
 @pytest.mark.parametrize(
@@ -527,14 +626,58 @@ def test_summary_keeps_other_games_when_one_usage_file_is_malformed(tmp_path):
     assert summary["aggregate"]["total_llm_calls"] == 10
 
 
-def test_run_multi_still_starts_as_a_module():
-    """``python -m examples.arc_agi_3.run_multi`` resolves its imports lazily."""
+RUN_AS_PACKAGE = """
+import json, sys, threading
+from pathlib import Path
+import examples.arc_agi_3.run_multi as rm
+container = Path(sys.argv[1])
+runner = object.__new__(rm.MultiRunner)
+runner.container, runner.items, runner.status = container, [], {}
+runner._lock = threading.Lock()
+runner._sync_once()
+runner._write_summary()
+print(json.loads((container / "summary.json").read_text())["aggregate"]["total_games"])
+"""
+
+
+def test_run_multi_works_when_imported_as_a_package_module(tmp_path):
+    """``python -m examples.arc_agi_3.run_multi`` finds its sibling modules too."""
     repo_root = EXAMPLE_DIR.parents[1]
-    proc = subprocess.run(
+    for cmd in (
         [sys.executable, "-m", "examples.arc_agi_3.run_multi", "--help"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert proc.returncode == 0, proc.stderr
+        [sys.executable, "-c", RUN_AS_PACKAGE, str(tmp_path)],
+    ):
+        proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, timeout=60)
+        assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "0"
+
+
+def test_aggregate_counts_calls_of_a_game_without_a_step_count(tmp_path):
+    runner = _runner(tmp_path)
+    played = _run_dir(tmp_path, "p", _result(steps=10, turns=2), _usage(4, 100, 0, 40, 0))
+    unplayed = _run_dir(tmp_path, "u", None, _usage(5, 200, 0, 50, 0))
+    runner.status["p_memory"] = {"status": "running", "game": "p", "_run_dir": str(played)}
+    runner.status["u_memory"] = {"status": "running", "game": "u", "_run_dir": str(unplayed)}
+
+    runner._sync_once()
+    runner._write_summary()
+    agg = _read(tmp_path / "summary.json")["aggregate"]
+
+    assert agg["completed"] == 1  # existing field: games with a step count
+    assert agg["total_llm_calls"] == 9
+    assert agg["total_prompt_tokens"] == 300
+    assert agg["llm_calls_per_step"] == 0.4  # pooled over games with both numbers
+
+
+def test_malformed_usage_file_drops_earlier_totals(tmp_path):
+    runner = _runner(tmp_path)
+    rd = _run_dir(tmp_path, "g", _result(steps=10, turns=2), _usage(3, 90, 0, 30, 0))
+    runner.status["g_memory"] = {"status": "running", "game": "g", "_run_dir": str(rd)}
+    runner._sync_once()
+    assert runner.status["g_memory"]["llm_usage"]["llm_calls"] == 3
+
+    (rd / lu.USAGE_FILE).write_text("[1]", encoding="utf-8")
+    runner._sync_once()
+
+    assert runner.status["g_memory"]["llm_usage"] is None
+    assert "expected a JSON object" in runner.status["g_memory"]["llm_usage_error"]

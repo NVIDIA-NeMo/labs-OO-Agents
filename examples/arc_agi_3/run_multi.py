@@ -36,6 +36,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(EXAMPLE_DIR))  # sibling modules, also under `python -m`
 RESULTS_ROOT = REPO_ROOT / "results" / "arc_agi_3" / "nemo_solver"
 # Progressive-learning checkout (optional): provides the interactive multi-game
 # TUI (tui_multi_game_viewer.py reuses its reference panels). When absent, the
@@ -337,10 +338,14 @@ class MultiRunner:
                     except (OSError, IndexError, json.JSONDecodeError):
                         pass
                 # LLM calls and tokens so far (also for a game stopped early).
+                # A read error keeps the last good totals; a malformed file drops them.
                 try:
                     info["llm_usage"] = read_llm_usage(rd)
                     info.pop("llm_usage_error", None)
-                except (OSError, ValueError) as e:
+                except OSError as e:
+                    info["llm_usage_error"] = str(e)
+                except ValueError as e:
+                    info["llm_usage"] = None
                     info["llm_usage_error"] = str(e)
         self._write_status()
 
@@ -744,14 +749,15 @@ class MultiRunner:
         scores = [r["rhae_game_pct"] for r in done if r.get("rhae_game_pct") is not None]
         if scores:
             aggregate["avg_rhae_pct"] = round(sum(scores) / len(scores), 2)
-        # Totals over the games that report each field (None when none does);
-        # ratios pool the games that report both of their numbers.
+        # Totals over every game that reports the field (None when none does),
+        # also a game stopped before its first step; ratios pool the games
+        # that report both of their numbers.
         for field in ("turns", "steps", *COUNT_FIELDS):
-            aggregate[f"total_{field}"] = _total(done, field)
-        with_turns = [r for r in done if r["turns"] is not None]
+            aggregate[f"total_{field}"] = _total(results, field)
+        with_turns = [r for r in results if r["turns"] is not None]
         aggregate["avg_turns_per_game"] = ratio(aggregate["total_turns"], len(with_turns))
         for name, num, den in RATIOS:
-            pairs = [r for r in done if r[num] is not None and r[den] is not None]
+            pairs = [r for r in results if r[num] is not None and r[den] is not None]
             aggregate[name] = ratio(_total(pairs, num), _total(pairs, den))
         payload: dict = {
             "container": self.container.name,
