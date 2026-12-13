@@ -4,6 +4,7 @@
 
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
 
 import pytest
@@ -29,11 +30,22 @@ def _text(content: str) -> LLMResponse:
     return LLMResponse(content=content, finish_reason="stop")
 
 
+def _strings(value: Any) -> list[str]:
+    """Every string inside a message, unescaped: contents, tool-call names and arguments."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Mapping):
+        return [text for item in value.values() for text in _strings(item)]
+    if isinstance(value, (list, tuple)):
+        return [text for item in value for text in _strings(item)]
+    return []
+
+
 def _request_text(llm: FakeLLMClient) -> str:
     """Everything the model received: messages, tool names and tool descriptions."""
     parts: list[str] = []
     for call in llm.calls:
-        parts.extend(str(dict(message)) for message in call.messages)
+        parts.extend(_strings(call.messages))
         for tool in call.tools or ():
             parts.extend((tool.name, tool.description or ""))
     return "\n".join(parts)
@@ -162,3 +174,8 @@ def test_merge_with_carries_the_name():
     merged = CodeActConfig(max_iterations=3).merge_with(CodeActConfig(python_tool_name="python"))
     assert merged.python_tool_name == "python"
     assert merged.max_iterations == 3
+
+
+def test_mentions_finds_a_name_at_the_start_of_a_line():
+    assert _mentions("Instructions\nexecute_python(code)", "execute_python")
+    assert not _mentions("python_cell_state()", "python_cell")

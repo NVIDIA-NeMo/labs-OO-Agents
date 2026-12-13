@@ -614,8 +614,8 @@ class InteractiveAgent(Agent, llm=_DEFAULT_LLM):
 
         ## Work ethic
 
-        Do ALL the work before returning. Use as many ``execute_python``
-        calls as needed — explore, implement, test, iterate. A turn that
+        Do ALL the work before returning. Use as many code cells as
+        needed — explore, implement, test, iterate. A turn that
         returns after one or two cells when the task clearly needs more
         is a bug. End the turn only when the request is complete, when you
         need an answer from the person, or when you are waiting on a

@@ -90,16 +90,28 @@ messages then use the configured name, and a call to the default name is
 handled like any other unknown tool. Text-only handlers receive the name as
 `TextOnlyResponseContext.python_tool_name`. The name must have 1 to 64
 letters, digits, `_` or `-`, start with a letter or `_`, and differ from
-`return_result`.
+`return_result`. `InteractiveAgent.handle` accepts a strategy override per call
+(`_strategy=CodeActStrategy(config=...)`), and its instructions name no tool.
+
+The setting applies to the instructions and calls of the method that uses the
+strategy. History recorded earlier keeps the names it was recorded with: when
+one agent runs a method with the default name and then a method with a
+configured name, the second request still shows the earlier calls under the
+default name. Use one name for all methods of an agent, or start from a fresh
+history, when the default name must not appear in a request at all.
 
 Internal names do not change: middleware still intercepts `"execute_python"`,
 and traces keep their attribute names. Tools that read events or stored traces
 without the strategy configuration recognise the Python tool only by its
-default names, so they show a renamed tool as an ordinary tool call: the trace
-explorer, the viewer playground, the ACP event bridges (no "Running Python"
-card) and the `nooa-bench` behavior analyzer. `InteractiveAgent.handle` uses a
-fixed `CodeActStrategy()` whose instructions name `execute_python`; to rename
-the tool there, override `handle` with your own strategy and docstring.
+default names:
+
+- the trace explorer shows a renamed call's arguments as JSON instead of code;
+- the viewer playground replays a request with the tools `execute_python` and
+  `return_result` only, so the renamed tool is missing from the replayed tool
+  list;
+- the ACP event bridges show no "Running Python" card for a renamed call;
+- the `nooa-bench` behavior analyzer does not count renamed calls as Python
+  cells and does not analyse their code.
 
 ### Recovering from a text-only CodeAct turn
 
