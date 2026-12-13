@@ -276,13 +276,22 @@ async def test_requests_with_the_option_off_and_on(strategy_cls, tool, on):
 
     last = _requests(llm)[-1]
     error = "status: error"
-    receipts = {"c1": RECEIPT, "c2": RECEIPT, "c3": error, "c4": error, "c5": RECEIPT}
-    for call_id, receipt in receipts.items():
+    cells = {  # receipt with the option off, and text the cell's output carries
+        "c1": (RECEIPT, ("first cell",)),
+        "c2": (RECEIPT, ("ValueError", "second")),
+        "c3": (error, ("empty code provided",)),
+        "c4": (error, ("fourth", "return_result validation error")),
+        "c5": (RECEIPT, ("done",)),
+    }
+    for call_id, (receipt, payload) in cells.items():
         in_user = [t for t in _user_outputs(last) if f"tool_call_id='{call_id}'" in t]
         if on:
-            assert f"tool_call_id='{call_id}'" in _tool_text(last, call_id) and not in_user
+            shown = _tool_text(last, call_id)
+            assert f"tool_call_id='{call_id}'" in shown and not in_user
         else:
             assert _tool_text(last, call_id) == receipt and len(in_user) == 1
+            shown = in_user[0]
+        assert all(text in shown for text in payload), (call_id, shown)
     # Prefill cells are written by the harness and show the inputs: they keep today's layout.
     prefill_ids = [m["tool_call_id"] for m in last if m.get("tool_call_id", "")[:8] == "prefill_"]
     assert len(prefill_ids) == 2
