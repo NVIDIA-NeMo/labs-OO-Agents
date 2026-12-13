@@ -253,6 +253,8 @@ def _preloaded_names(agent: Any) -> dict[str, Any]:
 
 
 # The hints a failed cell can get; the first that applies is the only one added.
+# Each hint takes (agent, error, formatted, *, python_tool) and returns a hint or None;
+# python_tool is the strategy's model-facing name of the Python cell tool.
 _CELL_ERROR_HINTS = (_mcp_tool_hint, _name_error_hint, _module_not_found_hint)
 
 

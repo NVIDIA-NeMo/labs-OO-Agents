@@ -171,10 +171,27 @@ def test_return_result_is_rejected():
         CodeActConfig(python_tool_name="return_result")
 
 
+@pytest.mark.asyncio
+async def test_codeact_v2_return_result_alias_note_names_the_configured_tool():
+    """A provider ``return_result`` call on the single-tool strategy points at the renamed cell."""
+    script = [
+        _call("return_result", {"result": "not a number"}, "a"),
+        _call("python", {"code": "return_result(7)"}, "b"),
+    ]
+    result, llm = await _run(CodeActV2, CodeActConfig(python_tool_name="python"), script)
+
+    assert result == 7
+    request = _request_text(llm)
+    assert "I ran your call as python code return_result(" in request
+    assert not _mentions(request, "python_cell")
+
+
 def test_merge_with_carries_the_name():
     merged = CodeActConfig(max_iterations=3).merge_with(CodeActConfig(python_tool_name="python"))
     assert merged.python_tool_name == "python"
     assert merged.max_iterations == 3
+    reset = merged.merge_with(CodeActConfig(python_tool_name=None))
+    assert reset.python_tool_name is None
 
 
 def test_request_text_finds_a_name_at_the_start_of_a_line():
