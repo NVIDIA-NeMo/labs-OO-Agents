@@ -5,9 +5,11 @@
 The launcher wraps its LLM client with :func:`count_llm_usage`. Each response
 the client returns to the agent process adds to the totals, and the totals are
 written to ``<run_dir>/agent_logs/llm_usage.json`` after every call (a
-temporary file and an atomic rename). The file is always current, so it
-survives the SIGTERM that ends the agent process when the game is over, and it
-needs no trace collector. ``run_multi.py`` and ``run_solver.py`` read it with
+temporary file and an atomic rename). The file holds the totals as of the last
+successful rename, so the SIGTERM that ends the agent process when the game is
+over loses nothing that was written, and it needs no trace collector. If a
+write fails (a full disk), the totals stay in memory and go out with the next
+write that succeeds; calls after the last successful write are lost. ``run_multi.py`` and ``run_solver.py`` read it with
 :func:`read_llm_usage` and turn it into per-game figures with
 :func:`game_metrics`.
 
@@ -17,13 +19,16 @@ Fields of ``llm_usage.json``:
   counted, and neither is a reply that the client itself retried (for example
   an empty reply under ``RetryConfig(retry_on_empty_content=True)``): only the
   final reply of such a call counts, with its own usage.
-- ``llm_calls_without_usage``: responses without token usage. LiteLLM reports
-  0 tokens when the provider sends no usage, so a reply with 0 prompt tokens is
-  counted here too (a real reply always has prompt tokens).
+- ``llm_calls_without_usage``: responses without token usage. On the chat
+  completions route LiteLLM reports 0 prompt, 0 completion and 0 total tokens
+  when the provider sends no usage, so a reply whose three counts are all 0 is
+  counted here too.
 - ``prompt_tokens``, ``cached_prompt_tokens``, ``completion_tokens``,
-  ``reasoning_tokens``: sums over the responses that reported the field;
-  ``null`` when no response reported it (a provider that does not report
-  cached or reasoning tokens gives ``null``, not 0).
+  ``reasoning_tokens``: sums over the responses that reported the field, each
+  field on its own; ``null`` when no response reported it (a provider that
+  does not report cached or reasoning tokens gives ``null``, not 0). On the
+  chat completions route LiteLLM fills a missing prompt or completion count
+  with 0, so there a partial report gives 0 for the missing count.
 
 Stdlib only at import time: ``run_multi.py`` and ``run_solver.py`` import it.
 """
@@ -83,13 +88,16 @@ def _first(source: Any, keys: tuple[str, ...]) -> Any:
 def _reported_fields(response: Any) -> set[str]:
     """The token fields the provider reported for this response.
 
-    Empty when the response has no usage or 0 prompt tokens (see the module
-    docstring). With the provider's raw usage, each field counts when its raw
-    key is present; without a raw response (a scripted fake), the fields set
-    on the normalized usage decide.
+    Empty when the response has no usage or only zero counts (see the module
+    docstring). Otherwise each field is checked on its own: with the
+    provider's raw usage, a field counts when its raw key is present; without
+    a raw response (a scripted fake), the fields set on the normalized usage
+    decide.
     """
     usage = getattr(response, "usage", None)
-    if usage is None or not getattr(usage, "input_tokens", 0):
+    if usage is None or not any(
+        getattr(usage, name, 0) for name in ("input_tokens", "output_tokens", "total_tokens")
+    ):
         return set()
     raw = _get(getattr(response, "raw_response", None), "usage")
     if raw is not None:
@@ -105,8 +113,9 @@ def _reported_fields(response: Any) -> set[str]:
         }
         return {field for field, value in present.items() if value is not None}
     explicit = getattr(usage, "model_fields_set", set())
-    fields = {"prompt_tokens"}
+    fields = set()
     for field, name in (
+        ("prompt_tokens", "input_tokens"),
         ("completion_tokens", "output_tokens"),
         ("cached_prompt_tokens", "cached_input_tokens"),
         ("reasoning_tokens", "reasoning_tokens"),
@@ -120,8 +129,8 @@ class LLMUsageCounter:
     """Running LLM call and token totals, rewritten to ``path`` after each call.
 
     A failed write (a full disk, say) never fails the LLM call: the counter
-    warns once on stderr, keeps its totals in memory and writes them with the
-    next call that can.
+    warns once on stderr (if stderr can be written), keeps its totals in
+    memory and writes them with the next call that can.
     """
 
     def __init__(self, path: str | Path):
@@ -161,14 +170,20 @@ class LLMUsageCounter:
             tmp.write_text(json.dumps(self.totals, indent=2), encoding="utf-8")
             os.replace(tmp, self.path)
         except OSError as exc:
-            tmp.unlink(missing_ok=True)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass  # the next write replaces or retries it
             if not self._warned:
                 self._warned = True
-                print(
-                    f"[llm_usage] could not write {self.path}: {exc!r}; "
-                    "the totals are kept and written with the next call",
-                    file=sys.stderr,
-                )
+                try:
+                    print(
+                        f"[llm_usage] could not write {self.path}: {exc!r}; "
+                        "the totals are kept and written with the next call",
+                        file=sys.stderr,
+                    )
+                except (OSError, ValueError):
+                    pass  # stderr is on the same full disk, or closed
 
 
 def count_llm_usage(llm: Any, path: str | Path) -> LLMUsageCounter:

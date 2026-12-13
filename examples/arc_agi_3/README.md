@@ -145,8 +145,9 @@ game × variant, and `aggregate` has the run totals.
 
 A *turn* is one harness turn: one batch of game actions played for the agent, or
 one reminder the harness sends when the agent stays silent (see
-`--nudge-after` and `--agent-turn-timeout`). Reminders and forced advances
-therefore add to `turns` and lower both per-turn ratios. A *step* is one game
+`--nudge-after` and `--agent-turn-timeout`). Reminders and the default action
+the harness forces after a long silence therefore add to `turns`: they lower
+`llm_calls_per_turn` and raise `avg_turns_per_game`. A *step* is one game
 action. Under a fixed time or token budget, the score depends on how many turns
 and steps the agent gets and on what each one costs, so the summary reports the
 LLM work per turn and per step.
@@ -156,9 +157,9 @@ Per-game fields:
 | Field | Meaning |
 |---|---|
 | `levels`, `steps`, `outcome`, `wall_time`, `rhae_game_pct` | levels completed, game actions, termination reason, seconds, RHAE % |
-| `turns` | harness turns (from `result.json`; from the last game state for a game stopped before its result) |
+| `turns` | harness turns (from `result.json`, also for runs made before this field was summarized; from the last game state for a game stopped before its result) |
 | `llm_calls` | LLM responses the client returned to the game's agent process |
-| `llm_calls_without_usage` | responses without token usage (including replies with 0 prompt tokens, see below) |
+| `llm_calls_without_usage` | responses without token usage (including replies whose counts are all 0, see below) |
 | `prompt_tokens`, `cached_prompt_tokens`, `completion_tokens`, `reasoning_tokens` | token sums as the provider reports them |
 | `llm_calls_per_turn`, `llm_calls_per_step`, `completion_tokens_per_step` | ratios of the fields above |
 
@@ -172,16 +173,25 @@ that have a step count). It adds `total_turns`, `total_steps`, `total_llm_calls`
 ratios, computed from the totals of the games that report both numbers.
 
 The calls and tokens come from `agent_logs/llm_usage.json`, which the launcher
-rewrites after each LLM response (`llm_usage.py`). It needs no trace collector,
-and it also counts the calls of a game that the fleet stops early. `run_solver`
-prints the same per-game figures after its `[run] finished` line.
+rewrites after each LLM response (`llm_usage.py`) with a temporary file and an
+atomic rename. It needs no trace collector, and it also counts the calls of a
+game that the fleet stops early. The file holds the totals as of the last write
+that succeeded: if writes fail (a full disk), the totals stay in memory for the
+next write, and calls after the last successful write are lost when the game
+ends. A failed write never fails the LLM call. `run_solver` prints the same
+per-game figures after its `[run] finished` line.
 
 - A value is `null` when it is not known: a token field the provider does not
   report (many do not report cached or reasoning tokens), a run without
-  `llm_usage.json`, or a ratio whose denominator is 0.
-- When a provider sends no usage, LiteLLM reports 0 tokens. A real reply always
-  has prompt tokens, so a reply with 0 prompt tokens counts as a call without
-  usage and adds no tokens.
+  `llm_usage.json` (older runs still have `steps`, `total_steps` and, from
+  `result.json`, `turns`), or a ratio whose denominator is 0.
+- Each token field is checked on its own. On the chat completions route,
+  LiteLLM reports 0 prompt, 0 completion and 0 total tokens when the provider
+  sends no usage, so a reply whose three counts are all 0 counts as a call
+  without usage and adds no tokens (an explicit all-zero report looks the same).
+  LiteLLM also fills a missing prompt or completion count with 0 on that route,
+  so a partial report gives 0 for the missing count. The Responses API route
+  keeps a missing count missing (`null`).
 - A request that fails is not counted. A reply that the client retries by
   itself (for example an empty reply with `retry_on_empty_content`) is not
   counted either: only the final reply of that call counts, so the figures can

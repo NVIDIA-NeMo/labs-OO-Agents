@@ -225,6 +225,37 @@ async def test_provider_reply_with_usage_counts_through_the_real_client(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        # Each count on its own: the completion count is kept when the prompt
+        # count is missing (LiteLLM fills the missing prompt count with 0).
+        ({"completion_tokens": 2}, {"without": 0, "prompt": 0, "completion": 2, "per_step": 0.5}),
+        # The documented limit: LiteLLM fills the missing completion count with 0.
+        ({"prompt_tokens": 7}, {"without": 0, "prompt": 7, "completion": 0, "per_step": 0.0}),
+        # All three counts 0 look exactly like "no usage" after LiteLLM.
+        (
+            {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            {"without": 1, "prompt": None, "completion": None, "per_step": None},
+        ),
+    ],
+)
+async def test_chat_partial_usage(tmp_path, monkeypatch, usage, expected):
+    llm, _ = _chat_client(monkeypatch, [_chat_reply(usage)])
+    path = tmp_path / "usage.json"
+    lu.count_llm_usage(llm, path)
+
+    await llm.acall([{"role": "user", "content": "hi"}])
+
+    counts = _read(path)
+    assert counts["llm_calls_without_usage"] == expected["without"]
+    assert counts["prompt_tokens"] == expected["prompt"]
+    assert counts["completion_tokens"] == expected["completion"]
+    metrics = lu.game_metrics(turns=1, steps=4, usage=counts)
+    assert metrics["completion_tokens_per_step"] == expected["per_step"]
+
+
+@pytest.mark.asyncio
 async def test_reply_retried_inside_the_client_is_not_counted(tmp_path, monkeypatch):
     """The boundary: an empty reply that the client retries is invisible to the counter."""
     llm, requests = _chat_client(
@@ -321,6 +352,14 @@ def _responses_client(monkeypatch, usage: dict | None) -> ResponsesClient:
             None,
             {"without": 1, "prompt": None, "cached": None, "completion": None, "reasoning": None},
         ),
+        (
+            {"output_tokens": 2},
+            {"without": 0, "prompt": None, "cached": None, "completion": 2, "reasoning": None},
+        ),
+        (
+            {"input_tokens": 0, "output_tokens": 2, "total_tokens": 2},
+            {"without": 0, "prompt": 0, "cached": None, "completion": 2, "reasoning": None},
+        ),
     ],
 )
 async def test_responses_api_usage(tmp_path, monkeypatch, usage, expected):
@@ -359,6 +398,38 @@ def test_game_summary_line_for_run_solver(tmp_path):
     assert line.endswith("completion_tokens/step=10.0")
     (tmp_path / lu.USAGE_FILE).write_text("[1]")
     assert lu.game_summary_line(tmp_path, result).startswith("llm usage unreadable: ")
+
+
+@pytest.mark.asyncio
+async def test_cleanup_or_warning_failures_never_fail_the_llm_call(tmp_path, monkeypatch):
+    # The parent of the usage file is a regular file: every write fails.
+    (tmp_path / "agent_logs").write_text("not a directory")
+    llm = FakeLLMClient(scripted_responses=[_response(PLAIN)] * 4)
+    counter = lu.count_llm_usage(llm, tmp_path / lu.USAGE_FILE)
+    assert (await llm.acall([{"role": "user", "content": "a"}])).content == "ok"
+
+    # A directory sits at the temporary path, and stderr is on a full disk too.
+    path = tmp_path / "ok" / "usage.json"
+    counter.path = path
+    path.parent.mkdir()
+    (path.parent / ".usage.json.tmp").mkdir()
+
+    class FullStderr:
+        def write(self, _text):
+            raise OSError(28, "No space left on device")
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(lu.sys, "stderr", FullStderr())
+    counter._warned = False
+    assert (await llm.acall([{"role": "user", "content": "b"}])).content == "ok"
+    assert llm.call([{"role": "user", "content": "c"}]).content == "ok"
+    assert counter.totals["llm_calls"] == 3  # kept in memory
+
+    (path.parent / ".usage.json.tmp").rmdir()
+    await llm.acall([{"role": "user", "content": "d"}])
+    assert _read(path)["llm_calls"] == 4
 
 
 @pytest.mark.parametrize(
@@ -681,3 +752,16 @@ def test_malformed_usage_file_drops_earlier_totals(tmp_path):
 
     assert runner.status["g_memory"]["llm_usage"] is None
     assert "expected a JSON object" in runner.status["g_memory"]["llm_usage_error"]
+
+
+def test_aggregate_ratios_are_null_for_zero_turns_and_steps(tmp_path):
+    runner = _runner(tmp_path)
+    rd = _run_dir(tmp_path, "z", _result(steps=0, turns=0), _usage(3, 300, None, 30, None))
+    runner.status["z_memory"] = {"status": "running", "game": "z", "_run_dir": str(rd)}
+    runner._sync_once()
+    runner._write_summary()
+    agg = _read(tmp_path / "summary.json")["aggregate"]
+    assert agg["avg_turns_per_game"] == 0.0
+    assert agg["llm_calls_per_turn"] is None
+    assert agg["llm_calls_per_step"] is None
+    assert agg["completion_tokens_per_step"] is None
