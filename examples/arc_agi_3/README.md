@@ -79,9 +79,10 @@ Notes:
 
 These keys go in a run_multi YAML config (or as the matching `--flag` of
 `run_multi.py`, `run_solver.py` and `launcher.py`). The defaults keep the
-behaviour of earlier versions. A value of the wrong type or below its minimum
-(0 for `request_timeout`, `temperature` and `top_p`; 1 for `context_window` and
-`max_iterations`) stops the run before any game starts.
+behaviour of earlier versions. A value of the wrong type, a value that is not
+finite, or a value below its minimum (0 for `request_timeout`, `temperature` and
+`top_p`; 1 for `context_window` and `max_iterations`) stops the run before any
+game starts.
 
 | Key | Default | Effect |
 |---|---|---|

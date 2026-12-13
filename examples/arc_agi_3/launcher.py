@@ -177,8 +177,10 @@ def add_llm_arguments(p: argparse.ArgumentParser) -> None:
         default=None,
         help="model context window in tokens (default: the model registry value)",
     )
-    p.add_argument("--temperature", type=float, default=None, help="sampling temperature")
-    p.add_argument("--top-p", type=float, default=None, help="nucleus sampling top_p")
+    p.add_argument(
+        "--temperature", type=non_negative_float, default=None, help="sampling temperature"
+    )
+    p.add_argument("--top-p", type=non_negative_float, default=None, help="nucleus sampling top_p")
     p.add_argument(
         "--max-iterations",
         type=positive_int,

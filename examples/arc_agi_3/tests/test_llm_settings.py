@@ -183,6 +183,10 @@ def test_settings_are_forwarded_from_config_to_launcher(tmp_path, monkeypatch):
         "request_timeout: false",
         'temperature: "hot"',
         "top_p: -0.1",
+        "request_timeout: .nan",
+        "request_timeout: .inf",
+        "temperature: .inf",
+        "top_p: .nan",
     ],
 )
 def test_invalid_settings_stop_the_run_before_it_starts(tmp_path, line):
@@ -199,7 +203,13 @@ def test_invalid_settings_stop_the_run_before_it_starts(tmp_path, line):
 @pytest.mark.parametrize(
     "flag, value",
     [("--max-iterations", v) for v in ("0", "-1", "1.5", "x")]
-    + [("--context-window", "0"), ("--request-timeout", "-1"), ("--request-timeout", "x")],
+    + [("--context-window", "0"), ("--request-timeout", "-1"), ("--request-timeout", "x")]
+    + [("--temperature", "-0.2"), ("--top-p", "-0.1")]
+    + [
+        (flag, v)
+        for flag in ("--request-timeout", "--temperature", "--top-p")
+        for v in ("nan", "inf")
+    ],
 )
 def test_command_lines_reject_bad_values(monkeypatch, flag, value):
     """Each entry point refuses the value while parsing, before it starts a process."""
@@ -216,6 +226,21 @@ def test_command_lines_reject_bad_values(monkeypatch, flag, value):
             parse()
     with pytest.raises(SystemExit):
         _launcher_args(monkeypatch, [flag, value])
+
+
+def test_command_lines_accept_zero_sampling(monkeypatch):
+    import run_multi
+    import run_solver
+
+    zero = ["--temperature", "0", "--top-p", "0"]
+    monkeypatch.setattr(sys, "argv", ["run_multi.py", *zero])
+    multi = run_multi.parse_args()
+    assert (multi.temperature, multi.top_p) == (0.0, 0.0)
+    monkeypatch.setattr(sys, "argv", ["run_solver.py", "--game", "g", "--variant", "memory", *zero])
+    forwarded = run_solver.llm_launcher_args(run_solver.parse_args())
+    assert forwarded == ["--temperature", "0.0", "--top-p", "0.0"]
+    args = _launcher_args(monkeypatch, zero)
+    assert (args.temperature, args.top_p) == (0.0, 0.0)
 
 
 def test_command_line_overrides_yaml_and_manifest_records_settings(tmp_path, monkeypatch):

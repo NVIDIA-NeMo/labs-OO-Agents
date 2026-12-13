@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import signal
@@ -142,8 +143,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--request-timeout", type=non_negative_float, default=None)
     p.add_argument("--image-input", action="store_true")
     p.add_argument("--context-window", type=positive_int, default=None)
-    p.add_argument("--temperature", type=float, default=None)
-    p.add_argument("--top-p", type=float, default=None)
+    p.add_argument("--temperature", type=non_negative_float, default=None)
+    p.add_argument("--top-p", type=non_negative_float, default=None)
     p.add_argument("--max-iterations", type=positive_int, default=None)
     p.add_argument("--tag", default="", help="extra tag appended to the run dir name")
     p.add_argument(
@@ -223,10 +224,10 @@ def positive_int(text: str) -> int:
 
 
 def non_negative_float(text: str) -> float:
-    """argparse type for a number of 0 or more."""
+    """argparse type for a finite number of 0 or more."""
     value = float(text)
-    if value < 0:
-        raise argparse.ArgumentTypeError(f"must be 0 or more, not {value}")
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number of 0 or more, not {value}")
     return value
 
 

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import subprocess
@@ -174,9 +175,12 @@ def load_config(path: str | None, args: argparse.Namespace) -> dict:
     ):
         value = cfg[key]
         if value is not None and (
-            isinstance(value, bool) or not isinstance(value, kind) or value < low
+            isinstance(value, bool)
+            or not isinstance(value, kind)
+            or not math.isfinite(value)
+            or value < low
         ):
-            what = "a whole number" if kind is int else "a number"
+            what = "a whole number" if kind is int else "a finite number"
             raise ValueError(f"{key} must be {what} of {low} or more, not {value!r}")
     if not cfg["games"]:
         raise SystemExit("no games specified (config `games:` or --games)")
@@ -232,8 +236,8 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--image-input", dest="image_input", action="store_true")
     p.add_argument("--context-window", dest="context_window", type=positive_int, default=None)
-    p.add_argument("--temperature", type=float, default=None)
-    p.add_argument("--top-p", dest="top_p", type=float, default=None)
+    p.add_argument("--temperature", type=non_negative_float, default=None)
+    p.add_argument("--top-p", dest="top_p", type=non_negative_float, default=None)
     p.add_argument("--max-iterations", dest="max_iterations", type=positive_int, default=None)
     p.add_argument("--name", default=None)
     p.add_argument("--operation-mode", dest="operation_mode", default=None)
