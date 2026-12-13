@@ -143,17 +143,38 @@ def _wait_requires_submission(agent, result, call) -> None:
     )
 
 
-def _arc_cell_config() -> CodeActConfig:
-    """Build in-process cells; whole-agent isolation is configured by the runner."""
+def _arc_cell_config(max_iterations: int | None = None) -> CodeActConfig:
+    """Build in-process cells; whole-agent isolation is configured by the runner.
+
+    ``max_iterations`` caps the CodeAct iterations of one ``handle`` turn (None: no cap).
+    """
     reject_cell_sandbox_environment()
     return CodeActConfig(
         restrictions=_ARC_RESTRICTIONS,
         cell_timeout=60.0,  # Cooperative only; no per-cell hard deadline.
         postconditions=(_wait_requires_submission,),
+        max_iterations=max_iterations,
     )
 
 
 _ARC_CELL_CONFIG = _arc_cell_config()
+
+
+@hidden
+def handle_strategy(max_iterations: int | None) -> CodeActStrategy | None:
+    """The strategy for ``handle`` with its CodeAct iterations per turn capped, or None.
+
+    ``handle`` is decorated with the uncapped config at import time; a runner
+    that caps the iterations passes this as the call-level strategy
+    (``agent.handle(notification, _strategy=...)``), which keeps the method's
+    context view. Retries of a failed LLM request are not iterations.
+    """
+    if max_iterations is None:
+        return None
+    if max_iterations < 1:
+        raise ValueError(f"max_iterations must be 1 or more, not {max_iterations!r}")
+    return CodeActStrategy(config=_arc_cell_config(max_iterations))
+
 
 # ── Cell guard (B-lite): AST-level block of the escape / network / denylist-bypass
 # primitives a generated cell could otherwise use, which a module denylist alone

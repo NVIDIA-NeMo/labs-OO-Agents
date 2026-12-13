@@ -75,6 +75,30 @@ Notes:
   **downloads** them on first use with your `ARC_API_KEY` (the games are ARC
   Prize's, fetched per user — they are not shipped with this example).
 
+### LLM and turn settings
+
+These keys go in a run_multi YAML config (or as the matching `--flag` of
+`run_multi.py`, `run_solver.py` and `launcher.py`). The defaults keep the
+behaviour of earlier versions. A value of the wrong type or below its minimum
+(0 for `request_timeout`, `temperature` and `top_p`; 1 for `context_window` and
+`max_iterations`) stops the run before any game starts.
+
+| Key | Default | Effect |
+|---|---|---|
+| `request_timeout` | `180` | LiteLLM's HTTP timeout in seconds for each LLM request. It limits each wait for the connection and for data; for a reply that is not streamed, that is the wait until the engine starts to answer, and the wait restarts with each chunk received. On expiry the request is abandoned and retried. `0` leaves LiteLLM's default. NOOA's `HttpConfig.request_timeout` (600 s) separately limits the whole of each attempt, so a value above 600 does not give an attempt more than 600 s. Raise it for a slow self-hosted engine with long prompts. |
+| `image_input` | `false` | Lets the model receive images (a YAML `true` or `false`). With `visual: only` or `additive` and this off, NOOA replaces each grid image with a text notice, and the run prints a warning at start. Set it for a model that accepts images. |
+| `context_window` | unset | The model's context window in tokens. Unset, the history summarizer uses the model registry value or NOOA's fallback. |
+| `temperature`, `top_p` | unset | Sampling defaults of the client for every request. Unset values are not sent. LiteLLM drops a value that the model's route does not support: for example, `gpt-5` models with a reasoning effort through the Responses API do not get `temperature`. |
+| `max_iterations` | unset | Cap on CodeAct iterations (model replies) in one agent turn, 1 or more. Retries of a failed LLM request are not counted. At the cap the turn ends with an error; the launcher logs it and waits for the next message (the harness sends a reminder after `nudge_after` seconds without actions). Unset, a turn has no cap. |
+
+`reasoning_effort` (when set) now reaches a chat-completions model that LiteLLM
+does not know as an OpenAI model, for example a self-hosted OpenAI-compatible
+engine or another provider's model behind the `openai/` prefix; earlier versions
+dropped it from those requests. The effort-ladder downshifts then reach it too.
+For an OpenAI model that LiteLLM knows, LiteLLM's own parameter filtering
+applies as before, and without `reasoning_effort` the ladder's downshifts are
+filtered the same way.
+
 ## Run
 
 CodeAct cells run in process. The legacy per-cell OS backend is removed:
@@ -154,8 +178,9 @@ and totals.
 | `configs/offline.yaml` | offline | `memory` + `mdfiles` | a few games, `parallel: 4` — good for local comparison |
 | `configs/competition.yaml` | competition | `memory` | all 25 games, `parallel: 25`, one shared scorecard |
 
-Both feed the grid to the model **visually** (`visual: additive` — the settled
-grid is rendered as a color PNG alongside the hex grid each turn), use an effort
+Both render the grid **visually** (`visual: additive` — the settled grid is
+rendered as a color PNG alongside the hex grid each turn; set `image_input: true`
+so the model receives it), use an effort
 ladder (`reasoning_effort: xhigh`, downshifting to `medium` after 600 s in a
 turn), and never deliberately terminate a game — the harness force-advances a
 default action after prolonged agent silence.
