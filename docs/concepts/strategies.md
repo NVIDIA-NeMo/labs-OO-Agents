@@ -107,8 +107,8 @@ default names:
 
 - the trace explorer shows a renamed call's arguments as JSON instead of code;
 - the viewer playground replays a request with the tools `execute_python` and
-  `return_result` only, so the renamed tool is missing from the replayed tool
-  list;
+  `return_result` (plus `python_cell` when the history calls it), so a renamed
+  tool is missing from the replayed tool list;
 - the ACP event bridges show no "Running Python" card for a renamed call;
 - the `nooa-bench` behavior analyzer does not count renamed calls as Python
   cells and does not analyse their code.

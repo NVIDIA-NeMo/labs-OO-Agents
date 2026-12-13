@@ -5,7 +5,8 @@
 import json
 import re
 from collections.abc import Mapping
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
@@ -176,6 +177,14 @@ def test_merge_with_carries_the_name():
     assert merged.max_iterations == 3
 
 
-def test_mentions_finds_a_name_at_the_start_of_a_line():
-    assert _mentions("Instructions\nexecute_python(code)", "execute_python")
-    assert not _mentions("python_cell_state()", "python_cell")
+def test_request_text_finds_a_name_at_the_start_of_a_line():
+    call = SimpleNamespace(
+        messages=(
+            {"content": "Instructions\nexecute_python(code)"},
+            {"content": [{"type": "text", "text": "Notes\npython_cell_state()"}]},
+        ),
+        tools=(),
+    )
+    text = _request_text(cast(FakeLLMClient, SimpleNamespace(calls=(call,))))
+    assert _mentions(text, "execute_python")
+    assert not _mentions(text, "python_cell")
