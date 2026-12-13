@@ -159,7 +159,7 @@ Per-game fields:
 | `levels`, `steps`, `outcome`, `wall_time`, `rhae_game_pct` | levels completed, game actions, termination reason, seconds, RHAE % |
 | `turns` | harness turns (from `result.json`, also for runs made before this field was summarized; from the last game state for a game stopped before its result) |
 | `llm_calls` | LLM responses the client returned to the game's agent process |
-| `llm_calls_without_usage` | responses without token usage (including replies whose counts are all 0, see below) |
+| `llm_calls_without_usage` | responses that reported none of the four token fields (see below) |
 | `prompt_tokens`, `cached_prompt_tokens`, `completion_tokens`, `reasoning_tokens` | token sums as the provider reports them |
 | `llm_calls_per_turn`, `llm_calls_per_step`, `completion_tokens_per_step` | ratios of the fields above |
 
@@ -185,13 +185,15 @@ per-game figures after its `[run] finished` line.
   report (many do not report cached or reasoning tokens), a run without
   `llm_usage.json` (older runs still have `steps`, `total_steps` and, from
   `result.json`, `turns`), or a ratio whose denominator is 0.
-- Each token field is checked on its own. On the chat completions route,
-  LiteLLM reports 0 prompt, 0 completion and 0 total tokens when the provider
-  sends no usage, so a reply whose three counts are all 0 counts as a call
-  without usage and adds no tokens (an explicit all-zero report looks the same).
-  LiteLLM also fills a missing prompt or completion count with 0 on that route,
-  so a partial report gives 0 for the missing count. The Responses API route
-  keeps a missing count missing (`null`).
+- Each token field is checked on its own: it counts when the provider's usage
+  has it. On the chat completions route, LiteLLM writes 0 for a prompt or
+  completion count that the provider did not send, so there a 0 cannot be told
+  from a missing count. A real request has at least one prompt token and a real
+  reply at least one completion token, so on that route a prompt or completion
+  count of 0 is taken as not reported (`null`); a reply with none of the four
+  fields counts in `llm_calls_without_usage`. The Responses API route keeps a
+  missing count missing, so its zeros are kept, and so are cached and reasoning
+  zeros.
 - A request that fails is not counted. A reply that the client retries by
   itself (for example an empty reply with `retry_on_empty_content`) is not
   counted either: only the final reply of that call counts, so the figures can

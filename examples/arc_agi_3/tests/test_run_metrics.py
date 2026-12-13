@@ -228,15 +228,24 @@ async def test_provider_reply_with_usage_counts_through_the_real_client(tmp_path
 @pytest.mark.parametrize(
     ("usage", "expected"),
     [
-        # Each count on its own: the completion count is kept when the prompt
-        # count is missing (LiteLLM fills the missing prompt count with 0).
-        ({"completion_tokens": 2}, {"without": 0, "prompt": 0, "completion": 2, "per_step": 0.5}),
-        # The documented limit: LiteLLM fills the missing completion count with 0.
-        ({"prompt_tokens": 7}, {"without": 0, "prompt": 7, "completion": 0, "per_step": 0.0}),
-        # All three counts 0 look exactly like "no usage" after LiteLLM.
+        # LiteLLM writes 0 for a count the provider did not send; on the chat
+        # route a 0 prompt or completion count is taken as not reported.
+        (
+            {"completion_tokens": 2},
+            {"without": 0, "prompt": None, "completion": 2, "per_step": 0.5},
+        ),
+        ({"prompt_tokens": 7}, {"without": 0, "prompt": 7, "completion": None, "per_step": None}),
+        (
+            {"total_tokens": 10},
+            {"without": 1, "prompt": None, "completion": None, "per_step": None},
+        ),
         (
             {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             {"without": 1, "prompt": None, "completion": None, "per_step": None},
+        ),
+        (
+            {"prompt_tokens": 6, "completion_tokens": 8, "total_tokens": 14},
+            {"without": 0, "prompt": 6, "completion": 8, "per_step": 2.0},
         ),
     ],
 )
@@ -253,6 +262,42 @@ async def test_chat_partial_usage(tmp_path, monkeypatch, usage, expected):
     assert counts["completion_tokens"] == expected["completion"]
     metrics = lu.game_metrics(turns=1, steps=4, usage=counts)
     assert metrics["completion_tokens_per_step"] == expected["per_step"]
+
+
+@pytest.mark.asyncio
+async def test_pooled_ratio_skips_a_game_whose_completion_count_is_unknown(tmp_path, monkeypatch):
+    """Two games of 4 steps: prompt count only, then 6 prompt + 8 completion -> 8 / 4 = 2.0."""
+    runner = _runner(tmp_path)
+    for name, usage in (
+        ("a", {"prompt_tokens": 7}),
+        ("b", {"prompt_tokens": 6, "completion_tokens": 8, "total_tokens": 14}),
+    ):
+        llm, _ = _chat_client(monkeypatch, [_chat_reply(usage)])
+        rd = _run_dir(tmp_path, name, _result(steps=4, turns=1), None)
+        lu.count_llm_usage(llm, rd / lu.USAGE_FILE)
+        await llm.acall([{"role": "user", "content": "hi"}])
+        runner.status[f"{name}_memory"] = {"status": "running", "game": name, "_run_dir": str(rd)}
+
+    runner._sync_once()
+    runner._write_summary()
+    summary = _read(tmp_path / "summary.json")
+    rows = {r["game_id"]: r for r in summary["results"]}
+
+    assert rows["a"]["completion_tokens"] is None
+    assert rows["a"]["completion_tokens_per_step"] is None
+    assert rows["b"]["completion_tokens_per_step"] == 2.0
+    assert summary["aggregate"]["total_completion_tokens"] == 8
+    assert summary["aggregate"]["completion_tokens_per_step"] == 2.0
+    assert summary["aggregate"]["total_prompt_tokens"] == 13
+
+
+def test_explicit_zeros_of_a_normalized_usage_are_kept(tmp_path):
+    counter = lu.LLMUsageCounter(tmp_path / "usage.json")
+    counter.record(_response(LLMUsage(output_tokens=0), raw=False))
+    usage = _read(tmp_path / "usage.json")
+    assert usage["llm_calls_without_usage"] == 0
+    assert usage["completion_tokens"] == 0
+    assert usage["prompt_tokens"] is None
 
 
 @pytest.mark.asyncio
@@ -359,6 +404,23 @@ def _responses_client(monkeypatch, usage: dict | None) -> ResponsesClient:
         (
             {"input_tokens": 0, "output_tokens": 2, "total_tokens": 2},
             {"without": 0, "prompt": 0, "cached": None, "completion": 2, "reasoning": None},
+        ),
+        # The Responses route keeps a missing count missing, so its zeros are real.
+        (
+            {"output_tokens": 0},
+            {"without": 0, "prompt": None, "cached": None, "completion": 0, "reasoning": None},
+        ),
+        (
+            {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            {"without": 0, "prompt": 0, "cached": None, "completion": 0, "reasoning": None},
+        ),
+        (
+            {"output_tokens_details": {"reasoning_tokens": 3}},
+            {"without": 0, "prompt": None, "cached": None, "completion": None, "reasoning": 3},
+        ),
+        (
+            {"input_tokens_details": {"cached_tokens": 5}},
+            {"without": 0, "prompt": None, "cached": 5, "completion": None, "reasoning": None},
         ),
     ],
 )

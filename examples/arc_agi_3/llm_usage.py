@@ -9,9 +9,9 @@ temporary file and an atomic rename). The file holds the totals as of the last
 successful rename, so the SIGTERM that ends the agent process when the game is
 over loses nothing that was written, and it needs no trace collector. If a
 write fails (a full disk), the totals stay in memory and go out with the next
-write that succeeds; calls after the last successful write are lost. ``run_multi.py`` and ``run_solver.py`` read it with
-:func:`read_llm_usage` and turn it into per-game figures with
-:func:`game_metrics`.
+write that succeeds; calls after the last successful write are lost.
+``run_multi.py`` and ``run_solver.py`` read it with :func:`read_llm_usage` and
+turn it into per-game figures with :func:`game_metrics`.
 
 Fields of ``llm_usage.json``:
 
@@ -19,16 +19,22 @@ Fields of ``llm_usage.json``:
   counted, and neither is a reply that the client itself retried (for example
   an empty reply under ``RetryConfig(retry_on_empty_content=True)``): only the
   final reply of such a call counts, with its own usage.
-- ``llm_calls_without_usage``: responses without token usage. On the chat
-  completions route LiteLLM reports 0 prompt, 0 completion and 0 total tokens
-  when the provider sends no usage, so a reply whose three counts are all 0 is
-  counted here too.
+- ``llm_calls_without_usage``: responses that reported none of the four
+  token fields below.
 - ``prompt_tokens``, ``cached_prompt_tokens``, ``completion_tokens``,
   ``reasoning_tokens``: sums over the responses that reported the field, each
   field on its own; ``null`` when no response reported it (a provider that
-  does not report cached or reasoning tokens gives ``null``, not 0). On the
-  chat completions route LiteLLM fills a missing prompt or completion count
-  with 0, so there a partial report gives 0 for the missing count.
+  does not report cached or reasoning tokens gives ``null``, not 0).
+
+Which fields a response reported: with the provider's raw usage, a field is
+reported when its key is there (``LLMUsage.from_provider``'s keys). On the
+chat completions route, LiteLLM writes 0 for a prompt or completion count
+that the provider did not send, so a 0 there cannot be told from a missing
+count; a real request has at least one prompt token and a real reply at least
+one completion token, so on that route a prompt or completion count of 0 is
+taken as not reported. Zeros on the Responses API route, cached and reasoning
+zeros, and explicit zeros of a normalized usage without a raw response (a
+scripted fake) are kept.
 
 Stdlib only at import time: ``run_multi.py`` and ``run_solver.py`` import it.
 """
@@ -86,43 +92,42 @@ def _first(source: Any, keys: tuple[str, ...]) -> Any:
 
 
 def _reported_fields(response: Any) -> set[str]:
-    """The token fields the provider reported for this response.
-
-    Empty when the response has no usage or only zero counts (see the module
-    docstring). Otherwise each field is checked on its own: with the
-    provider's raw usage, a field counts when its raw key is present; without
-    a raw response (a scripted fake), the fields set on the normalized usage
-    decide.
-    """
+    """The token fields the provider reported for this response (see the module docstring)."""
     usage = getattr(response, "usage", None)
-    if usage is None or not any(
-        getattr(usage, name, 0) for name in ("input_tokens", "output_tokens", "total_tokens")
-    ):
+    if usage is None:
         return set()
     raw = _get(getattr(response, "raw_response", None), "usage")
-    if raw is not None:
-        present = {
-            "prompt_tokens": _first(raw, _PROMPT_KEYS),
-            "completion_tokens": _first(raw, _COMPLETION_KEYS),
-            "cached_prompt_tokens": _first(raw, _CACHED_KEYS)
-            if _first(raw, _CACHED_KEYS) is not None
-            else _first(_first(raw, _PROMPT_DETAILS), _CACHED_DETAIL_KEYS),
-            "reasoning_tokens": _get(raw, "reasoning_tokens")
-            if _get(raw, "reasoning_tokens") is not None
-            else _get(_first(raw, _COMPLETION_DETAILS), "reasoning_tokens"),
+    if raw is None:
+        # A normalized usage without a raw response: its explicitly set fields.
+        explicit = getattr(usage, "model_fields_set", set())
+        return {
+            field
+            for field, name in (
+                ("prompt_tokens", "input_tokens"),
+                ("completion_tokens", "output_tokens"),
+                ("cached_prompt_tokens", "cached_input_tokens"),
+                ("reasoning_tokens", "reasoning_tokens"),
+            )
+            if name in explicit
         }
-        return {field for field, value in present.items() if value is not None}
-    explicit = getattr(usage, "model_fields_set", set())
-    fields = set()
-    for field, name in (
-        ("prompt_tokens", "input_tokens"),
-        ("completion_tokens", "output_tokens"),
-        ("cached_prompt_tokens", "cached_input_tokens"),
-        ("reasoning_tokens", "reasoning_tokens"),
-    ):
-        if name in explicit:
-            fields.add(field)
-    return fields
+    cached = _first(raw, _CACHED_KEYS)
+    reasoning = _get(raw, "reasoning_tokens")
+    present = {
+        "prompt_tokens": _first(raw, _PROMPT_KEYS),
+        "completion_tokens": _first(raw, _COMPLETION_KEYS),
+        "cached_prompt_tokens": cached
+        if cached is not None
+        else _first(_first(raw, _PROMPT_DETAILS), _CACHED_DETAIL_KEYS),
+        "reasoning_tokens": reasoning
+        if reasoning is not None
+        else _get(_first(raw, _COMPLETION_DETAILS), "reasoning_tokens"),
+    }
+    if _get(raw, "prompt_tokens") is not None or _get(raw, "completion_tokens") is not None:
+        # Chat completions route: LiteLLM's 0 for a count the provider did not send.
+        for field in ("prompt_tokens", "completion_tokens"):
+            if not present[field]:
+                present[field] = None
+    return {field for field, value in present.items() if value is not None}
 
 
 class LLMUsageCounter:
