@@ -64,7 +64,7 @@ with hidden:
     from nooa.tools.shell_tools import FileWrite, Match
     from nooa_atom.agent import work_shell
     from nooa_atom.agent.base import _ATOM_VIEW, AtomAgentBase, session_title_request  # noqa: F401
-    from nooa_atom.agent.conditions import PERSON_NAMES, require_result
+    from nooa_atom.agent.conditions import PERSON_NAMES
     from nooa_atom.agent.done_reflection import (
         CurrentCallPredictView,
         DoneReflectionPlan,
@@ -279,11 +279,19 @@ class AtomCodeAct(CodeActV2):
             folder = owner.overflow_dir()
             if folder is not None:
                 tokens.append((capture_overflow, capture_overflow.set(folder)))
+        contract = _turn_contract(runtime.agent, call)
+        if contract is not None:
+            # A role's turns return what its contract says: a delegated role
+            # finishes with a TaskResult, so return_result validates against
+            # that union and the strategy's hints name it.
+            call.return_type = contract.return_type
         try:
             result = await super().execute(runtime, call)
         finally:
             for var, token in reversed(tokens):
                 var.reset(token)
+        if isinstance(result, TaskResult):
+            result = finished(result)
         if (
             call.method_name == "handle"
             and runtime.agent._done_reflection
@@ -483,13 +491,14 @@ def require_settled_work(agent: Any, result: Any, call: Any) -> None:
     Idle resources (an open shell or kept subagent with nothing in flight)
     may stay; the session closes them.
     """
-    if not isinstance(result, Done):
+    if not isinstance(result, (Done, TaskResult)):
         return
     live = [job.name for job in agent.jobs.running() if _active(job)]
     if live:
         names = ", ".join(repr(name) for name in live)
+        finished = type(result).__name__
         raise InvariantError(
-            f"Done while work still runs: {names}. Await it, cancel it "
+            f"{finished} while work still runs: {names}. Await it, cancel it "
             "(await self.jobs.get(name).cancel()), or return Waiting(on=[...]) until it "
             "delivers. Idle shells and subagents may stay open."
         )
@@ -512,6 +521,29 @@ _ONE_TURN_METHOD: Annotated[str, hidden] = (
 
 
 @hidden
+def _turn_contract(agent: Any, call: Any) -> Any:
+    """The ``TurnContract`` of a ``handle`` turn of an ``AtomAgent``; None for other calls."""
+    if call.method_name != "handle" or not isinstance(agent, AtomAgent):
+        return None
+    return contract_for(getattr(agent, "_turn_policy", "interactive"))
+
+
+@hidden
+def finished(result: TaskResult) -> Done:
+    """The ``Done`` a delegated turn's caller receives for the ``TaskResult`` it returned.
+
+    The model returns the ``TaskResult`` itself; its caller (a parent, the
+    session, a gym harness) reads ``done.result`` as before. The status line is
+    the report's first line, else the solution description's.
+    """
+    lines = (result.report or result.solution_description).strip().splitlines()
+    status = lines[0].strip() if lines else ""
+    if len(status) > 200:
+        status = status[:199] + "…"
+    return Done(explanation=status or "Task finished.", result=result)
+
+
+@hidden
 def require_role(agent: Any, result: Any, call: Any) -> None:
     """The postconditions of the agent's role (``agent._turn_policy``), set by the host.
 
@@ -519,19 +551,17 @@ def require_role(agent: Any, result: Any, call: Any) -> None:
     which checks apply:
 
     - interactive: ``Waiting.on`` names only work that will deliver.
-    - unattended, orchestrator: no ``NeedInput``; ``Done`` carries a result
-      and leaves no running work; ``Waiting`` only on work that will deliver.
-    - child: ``Done`` carries a ``TaskResult``; a one-shot child may not ask
-      (its session port says so); no running work left at ``Done``;
-      ``Waiting`` only on work that will deliver.
+    - unattended, orchestrator: no ``NeedInput``; the turn finishes with a
+      ``TaskResult`` (its return type, set by ``AtomCodeAct``) and leaves no
+      running work; ``Waiting`` only on work that will deliver.
+    - child: the same, and a one-shot child may not ask (its session port
+      says so).
     """
     contract = contract_for(getattr(agent, "_turn_policy", "interactive"))
     if isinstance(result, NeedInput) and not contract.can_ask:
         raise InvariantError(_NO_ONE_TO_ASK)
     if contract.report == "task_result":
-        require_task_result(agent, result, call)
-    elif contract.report == "result":
-        require_result(agent, result, call)
+        require_task_result(agent, result, call)  # a one-shot child may not ask
     _check_waiting(agent, result, fix=contract.waiting_fix)
     if contract.settle_work:
         require_settled_work(agent, result, call)

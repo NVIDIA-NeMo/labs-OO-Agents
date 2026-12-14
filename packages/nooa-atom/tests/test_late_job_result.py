@@ -28,8 +28,8 @@ job = self.jobs.launch(_review(), name="review")
 while job.status != "done":
     await asyncio.sleep(0.01)
 print(job.result)
-return_result(Done(explanation="solved", result=TaskResult(
-    solution_description="s", evidence="e", how_to_verify="h", report="r")))
+return_result(TaskResult(
+    solution_description="s", evidence="e", how_to_verify="h", report="r"))
 """
 
 LATE_DONE = "return_result(Done(explanation='late turn'))"
@@ -72,7 +72,7 @@ async def test_a_job_delivered_after_done_leaves_the_done_and_json_events(tmp_pa
     run = await asyncio.wait_for(run_task(options, "Review and finish"), TIMEOUT)
 
     assert run.stopped is None
-    assert run.done is not None and run.done.explanation == "solved"
+    assert run.done is not None and run.done.explanation == "r"  # the report's first line
     assert run.result is not None and run.result.report == "r"
     # What the OV Gym runner (atom_main.py) writes to events.jsonl:
     for event in run.events:
@@ -87,6 +87,6 @@ async def test_no_turn_starts_after_the_root_is_done(tmp_path):
 
     run = await asyncio.wait_for(run_task(options, "Review and finish"), TIMEOUT)
 
-    assert run.done is not None and run.done.explanation == "solved"
+    assert run.done is not None and run.done.explanation == "r"  # the report's first line
     assert run.turns == 1  # the job's queued delivery did not start a late turn
     assert not any(type(event).__name__ == "TurnCancelled" for event in run.events)

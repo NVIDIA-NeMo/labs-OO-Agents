@@ -27,10 +27,7 @@ from nooa_atom.session.store import SessionStore
 from nooa.unifiedllm import FakeLLMClient
 
 ATOM = "nooa_atom.agent:AtomAgent"
-RESULT = (
-    "return_result(Done(explanation='x', result=TaskResult("
-    "solution_description='a', evidence='b', how_to_verify='c')))"
-)
+RESULT = "return_result(TaskResult(solution_description='a', evidence='b', how_to_verify='c'))"
 
 # (spec, turn method): (system prompt chars, all message chars)
 # Measured after PR 0, then raised on tree/4-router: the state block names the

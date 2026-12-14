@@ -142,6 +142,22 @@ def work_result(explanation: str = "done", report: str = "") -> str:
     )
 
 
+def task_done(report: str = "", **kwargs: Any) -> LLMResponse:
+    """A cell that ends a delegated ``AtomAgent`` turn (child, batch, orchestrator) with a ``TaskResult``.
+
+    ``work_done`` is the ``AtomAgentBase`` form (``Done`` carrying the ``TaskResult``).
+    """
+    return cell(task_result(report), **kwargs)
+
+
+def task_result(report: str = "") -> str:
+    """The ``return_result(...)`` line of a delegated ``AtomAgent`` turn: the ``TaskResult`` itself."""
+    return (
+        "return_result(TaskResult(solution_description='s', evidence='e', "
+        f"how_to_verify='v', report={report!r}))"
+    )
+
+
 def ask(question: str, **kwargs: Any) -> LLMResponse:
     """A cell that ends the turn with a ``NeedInput`` question."""
     return cell(f"return_result(NeedInput(question={question!r}))", **kwargs)

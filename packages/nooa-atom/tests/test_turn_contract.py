@@ -32,7 +32,29 @@ def test_every_policy_has_a_contract_and_instructions():
     assert set(CONTRACTS) == {"interactive", "unattended", "orchestrator", "child"}
     for policy, contract in CONTRACTS.items():
         assert ROLE_INSTRUCTIONS[policy] == contract.instructions
-        assert Done in contract.returns and Waiting in contract.returns
+        assert Waiting in contract.returns
+
+
+def test_done_or_task_result_never_both():
+    """An interactive turn finishes with Done; a delegated one with TaskResult only."""
+    assert CONTRACTS["interactive"].return_type == Done | NeedInput | Waiting
+    for policy in ("unattended", "orchestrator", "child"):
+        contract = CONTRACTS[policy]
+        assert TaskResult in contract.returns and Done not in contract.returns
+        assert contract.finish_name == "TaskResult"
+
+
+def test_finished_wraps_the_task_result_for_callers():
+    result = TaskResult(
+        solution_description="long\ntext",
+        evidence="e",
+        how_to_verify="v",
+        report="Fixed it.\nMore.",
+    )
+    done = agent_module.finished(result)
+    assert done == Done(explanation="Fixed it.", result=result)
+    bare = TaskResult(solution_description=" ", evidence="e", how_to_verify="v")
+    assert agent_module.finished(bare).explanation == "Task finished."
 
 
 def test_unknown_policy_raises():
@@ -46,27 +68,29 @@ def test_only_interactive_and_child_may_ask():
 
 def test_hints_name_the_contract_finish_form():
     assert CONTRACTS["child"].finish in agent_module._CHILD_ASKS
-    with pytest.raises(InvariantError, match="must end with Done"):
-        require_result(None, Done(explanation="x"), None)
+    assert "return TaskResult" in agent_module._NO_ONE_TO_ASK
     for policy in ("unattended", "orchestrator", "child"):
-        assert "Done(explanation=..., result=TaskResult(" in CONTRACTS[policy].instructions
+        assert "return_result(TaskResult(solution_description=" in CONTRACTS[policy].instructions
+        assert "Done(" not in CONTRACTS[policy].instructions
+
+
+def test_legacy_batch_methods_still_name_done():
+    """AtomAgentBase.handle_batch returns Done, so its require_result says so."""
+    with pytest.raises(InvariantError, match=r"must end with Done\(explanation=\.\.\., result="):
+        require_result(None, Done(explanation="x"), None)
 
 
 @pytest.mark.parametrize("policy", ["unattended", "orchestrator"])
-def test_unattended_roles_reject_questions_and_bare_done(policy, no_running_work):
+def test_unattended_roles_reject_questions(policy, no_running_work):
     agent = _Agent(policy)
     with pytest.raises(InvariantError, match="Nobody can answer"):
         agent_module.require_role(agent, NeedInput(question="?"), None)
-    with pytest.raises(InvariantError, match="must end with Done"):
-        agent_module.require_role(agent, Done(explanation="x"), None)
-    agent_module.require_role(agent, Done(explanation="x", result=_task_result()), None)
+    agent_module.require_role(agent, _task_result(), None)
 
 
-def test_child_needs_a_task_result(no_running_work):
+def test_child_may_ask_and_finishes_with_a_task_result(no_running_work):
     agent = _Agent("child")
-    with pytest.raises(InvariantError, match="worker turn must end"):
-        agent_module.require_role(agent, Done(explanation="x", result="text"), None)
-    agent_module.require_role(agent, Done(explanation="x", result=_task_result()), None)
+    agent_module.require_role(agent, _task_result(), None)
     agent_module.require_role(agent, NeedInput(question="?"), None)
 
 

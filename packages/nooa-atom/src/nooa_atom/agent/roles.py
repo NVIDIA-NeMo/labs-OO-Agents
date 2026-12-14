@@ -14,9 +14,11 @@ records the same ``turn_method``, so it resumes with the same role.
 """
 
 from dataclasses import dataclass
-from typing import Literal
+from functools import reduce
+from operator import or_
+from typing import Any, Literal
 
-from nooa.interactive import Done, NeedInput, Waiting
+from nooa.interactive import Done, NeedInput, TaskResult, Waiting
 
 TurnPolicy = Literal["interactive", "unattended", "orchestrator", "child"]
 
@@ -28,7 +30,7 @@ POLICY_BY_TURN_METHOD: dict[str, TurnPolicy] = {
 }
 """The policy each ``turn_method`` selection means for an Atom agent."""
 
-Report = Literal["none", "result", "task_result"]
+Report = Literal["none", "task_result"]
 
 
 @dataclass(frozen=True)
@@ -41,15 +43,18 @@ class TurnContract:
     """
 
     returns: tuple[type, ...]
-    """The result types the turn may return; ``NeedInput`` in it means the turn may ask."""
+    """The result types the turn may return; ``NeedInput`` in it means the turn may ask.
+
+    A delegated role finishes with a ``TaskResult`` (not ``Done``); the agent
+    hands its caller ``Done(result=task_result)`` (``finished``)."""
     report: Report
-    """What a finished turn carries: nothing, any ``result``, or a ``TaskResult``."""
+    """What a finished turn carries: nothing, or a ``TaskResult``."""
     settle_work: bool
     """A finished turn leaves no running jobs (idle shells and subagents may stay)."""
     finish: str
-    """The finished-turn form the hints name, e.g. ``Done(explanation=..., result=TaskResult(...))``."""
+    """The finished-turn form the hints name, e.g. ``Done(message=...)`` or ``TaskResult(...)``."""
     finish_name: str
-    """The finished-turn type as the hints name it, e.g. ``Done``."""
+    """The finished-turn type as the hints name it: ``Done`` or ``TaskResult``."""
     waiting_fix: str
     """The hint after a ``Waiting`` on something that will not deliver."""
     instructions: str
@@ -60,13 +65,15 @@ class TurnContract:
         """Whether the turn may return ``NeedInput``."""
         return NeedInput in self.returns
 
+    @property
+    def return_type(self) -> Any:
+        """``returns`` as one union: the type ``return_result`` validates a turn's value against."""
+        return reduce(or_, self.returns)
 
-_REPORT = (
-    "Done(explanation=..., result=TaskResult(solution_description=..., evidence=..., "
-    "how_to_verify=..., report=...))"
-)
+
+_REPORT = "TaskResult(solution_description=..., evidence=..., how_to_verify=..., report=...)"
 """The full finished-turn form the delegated roles' instructions spell out."""
-_REPORT_SHORT = "Done(explanation=..., result=TaskResult(...))"
+_REPORT_SHORT = "TaskResult(...)"
 _SETTLE = (
     "First await or cancel your running jobs; idle shells and subagents may stay. "
     "Leave the tree clean."
@@ -75,10 +82,10 @@ _SETTLE = (
 _UNATTENDED = (
     "Nobody can answer questions, and self.message() reaches nobody: the result is what gets "
     'read. The task is notification["user_messages"]; its data is '
-    f'notification.get("context", []). End with {_REPORT}, also when blocked (say what '
+    f'notification.get("context", []). End with return_result({_REPORT}), also when blocked (say what '
     f"blocked you). {_SETTLE}"
 )
-_UNATTENDED_WAITING_FIX = "Launch or send the work first, or finish with Done."
+_UNATTENDED_WAITING_FIX = "Launch or send the work first, or finish with TaskResult."
 
 _INTERACTIVE = TurnContract(
     returns=(Done, NeedInput, Waiting),
@@ -102,11 +109,11 @@ _INTERACTIVE = TurnContract(
 )
 
 _UNATTENDED_CONTRACT = TurnContract(
-    returns=(Done, Waiting),
-    report="result",
+    returns=(TaskResult, Waiting),
+    report="task_result",
     settle_work=True,
     finish=_REPORT_SHORT,
-    finish_name="Done",
+    finish_name="TaskResult",
     waiting_fix=_UNATTENDED_WAITING_FIX,
     instructions="You work on one task unattended. " + _UNATTENDED,
 )
@@ -115,11 +122,11 @@ CONTRACTS: dict[TurnPolicy, TurnContract] = {
     "interactive": _INTERACTIVE,
     "unattended": _UNATTENDED_CONTRACT,
     "orchestrator": TurnContract(
-        returns=(Done, Waiting),
-        report="result",
+        returns=(TaskResult, Waiting),
+        report="task_result",
         settle_work=True,
         finish=_REPORT_SHORT,
-        finish_name="Done",
+        finish_name="TaskResult",
         waiting_fix=_UNATTENDED_WAITING_FIX,
         instructions=(
             "You orchestrate one task unattended: you own the result and subagents do the "
@@ -130,18 +137,18 @@ CONTRACTS: dict[TurnPolicy, TurnContract] = {
         ),
     ),
     "child": TurnContract(
-        returns=(Done, NeedInput, Waiting),
+        returns=(TaskResult, NeedInput, Waiting),
         report="task_result",
         settle_work=True,
         finish=_REPORT_SHORT,
-        finish_name="Done",
+        finish_name="TaskResult",
         waiting_fix=_UNATTENDED_WAITING_FIX,
         instructions=(
             "You are a child session working for a parent agent, not for the user: everything "
             "you send goes to your parent. Your parent's brief, a follow-up "
             'or an answer is in notification["user_messages"]; its first line says whether you '
             "may ask (NeedInput). Your parent reads only your result: end with "
-            f"{_REPORT}, also when blocked (say what blocked you). self.message() reaches your "
+            f"return_result({_REPORT}), also when blocked (say what blocked you). self.message() reaches your "
             "parent as a short note (cut at 1,000 chars): no routine progress notes. " + _SETTLE
         ),
     ),

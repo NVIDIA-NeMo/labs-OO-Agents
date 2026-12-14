@@ -11,7 +11,6 @@ from nooa.interactive import (  # noqa: F401  (re-exported)
     require_task_result,
 )
 from nooa.strategy_validation import InvariantError
-from nooa_atom.agent.roles import CONTRACTS
 
 
 def require_result(agent: Any, result: Any, call: Any) -> None:
@@ -25,7 +24,7 @@ def require_result(agent: Any, result: Any, call: Any) -> None:
     """
     if isinstance(result, Done) and result.result is None:
         raise InvariantError(
-            f"An unattended turn must end with {CONTRACTS['unattended'].finish}: "
+            "An unattended turn must end with Done(explanation=..., result=TaskResult(...)): "
             "set solution_description, evidence and how_to_verify, and put the full "
             "report in report. self.message() is no substitute here; the result is "
             "what the requester reads."
