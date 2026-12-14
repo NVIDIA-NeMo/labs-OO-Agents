@@ -661,9 +661,17 @@ class HarnessMetrics(BaseModel):
 
     # Summarization
     def summary_failure(self, detail: str) -> None:
-        """Record a failed history summary and its error."""
+        """Record a failed history summary and its error.
+
+        A long ``detail`` keeps its start and its end (the innermost cause).
+        """
+        from nooa.snapshot import cut, render_output
+
         self.summary_failures += 1
-        self._append(self.summary_failure_errors, detail)
+        half = _MAX_STRING_CHARS // 2
+        bounded = cut(detail, head=half, tail=half)
+        note = "The whole error is in the summarizer's warning log."
+        self._append_item(self.summary_failure_errors, render_output(bounded, note=note))
 
     def record_summarizer_disabled(self) -> None:
         """Record that the summarizer stopped after consecutive failures."""

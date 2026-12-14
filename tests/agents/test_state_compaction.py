@@ -737,6 +737,25 @@ async def test_raised_error_and_metric_report_the_same_reason():
     await agent.aclose()
 
 
+async def test_a_long_failure_detail_keeps_its_root_cause(caplog):
+    """The metric keeps the end of a long chain, where the provider's error is."""
+    agent, summarizer, ctx = setup()
+    root = ValueError("provider says: the root cause")
+    try:
+        raise RuntimeError("wrapper " + "x" * 2000) from root
+    except RuntimeError as exc:
+        summarizer.summarize = AsyncMock(side_effect=exc)
+    with harness_metrics_session() as metrics:
+        await trigger(agent, ctx)
+    (detail,) = metrics.summary_failure_errors
+    assert detail.startswith("RuntimeError: wrapper")
+    assert detail.endswith("ValueError: provider says: the root cause")
+    assert "chars omitted" in detail
+    assert len(detail) < 700
+    assert "provider says: the root cause" in caplog.text
+    await agent.aclose()
+
+
 @pytest.mark.parametrize("on_failure", ["warn", "raise"])
 async def test_a_recovered_summary_overflow_names_the_provider_error(caplog, on_failure):
     """The source check after a recovery keeps the provider's error as its cause."""

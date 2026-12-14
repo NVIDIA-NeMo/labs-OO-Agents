@@ -74,7 +74,7 @@ span attributes:
 | Attribute | Value |
 |-----------|-------|
 | `harness.summarization.failures` | number of failed summaries |
-| `harness.summarization.failure_details` | the error of each failed summary |
+| `harness.summarization.failure_details` | the error chain of each failed summary; a long one keeps its start and its end (the innermost cause), and the warning log has it whole |
 | `harness.summarization.disabled` | `true` when the summarizer stopped after two failures |
 
 ## Custom views
