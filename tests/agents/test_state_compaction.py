@@ -784,6 +784,51 @@ async def test_a_long_failure_detail_keeps_its_root_cause(caplog):
 
 
 @pytest.mark.parametrize("on_failure", ["warn", "raise"])
+async def test_a_failed_tools_off_retry_is_one_failure_with_its_own_cause(on_failure):
+    """A cached summary retried with tool_choice "none" fails once, with the retry's error."""
+    agent = Agent(llm=FakeLLMClient())
+    for i in range(3):
+        agent.event_manager.add(Message(content=str(i)))
+    summarizer = TokenBudgetSummarizer.install(
+        agent,
+        config=TokenBudgetConfig(max_tokens=1, preserve_recent=1, on_failure=on_failure),
+    )
+    work_cell = LLMResponse(
+        tool_calls=[
+            ToolCall(id="c", name="python_cell", arguments=json.dumps({"code": "print(states)"}))
+        ]
+    )
+    agent.llm.acall = AsyncMock(side_effect=[work_cell, TimeoutError("retry timed out")])
+    ctx = LLMCallContext(
+        messages=[{"role": "user", "content": "parent"}],
+        params={"tools": [{"type": "function", "name": "python_cell"}], "tool_choice": "auto"},
+        client=agent.llm,
+        event_ids=frozenset(event.id for event in agent.event_manager.values()),
+    )
+
+    async def dispatch(request):
+        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=100))
+        return request
+
+    try:
+        with harness_metrics_session() as metrics:
+            if on_failure == "raise":
+                with pytest.raises(SummarizationError, match="retry timed out") as raised:
+                    await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+                assert isinstance(raised.value.__cause__, TimeoutError)
+            else:
+                await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+        assert agent.llm.acall.await_count == 2
+        assert agent.llm.acall.call_args_list[1].kwargs["tool_choice"] == "none"
+        assert metrics.summary_failures == 1
+        assert metrics.summary_failure_errors == ["TimeoutError: retry timed out"]
+        assert summarizer._pending_summary is None
+        assert agent.event_manager.keys() == ["1", "2", "3"]
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.parametrize("on_failure", ["warn", "raise"])
 async def test_a_recovered_summary_overflow_names_the_provider_error(caplog, on_failure):
     """The source check after a recovery keeps the provider's error as its cause."""
     agent, summarizer, ctx = setup()
