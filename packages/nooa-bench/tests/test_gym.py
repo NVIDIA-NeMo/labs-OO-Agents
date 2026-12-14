@@ -2187,6 +2187,24 @@ async def test_a_malformed_stdio_grant_is_refused_without_quoting_its_values(gra
     assert "http://127.0.0.1" not in str(raised.value) and "--flag" not in str(raised.value)
 
 
+async def test_a_malformed_grant_is_refused_before_any_server_is_connected(
+    monkeypatch, stdio_grant
+):
+    """A refused grant after a good one must not leave the good one's server running."""
+    from nooa.mcp import MCPManager
+
+    started = []
+
+    async def create_stdio_server(name, command, **kwargs):
+        started.append(name)
+        raise AssertionError("no server may be started when a later grant is refused")
+
+    monkeypatch.setattr(MCPManager, "create_stdio_server", create_stdio_server)
+    with pytest.raises(ValueError, match="'command' must be a non-empty string"):
+        await connect_mcp_servers({"good": stdio_grant, "bad": {"command": ""}})
+    assert started == []
+
+
 async def test_a_stdio_mcp_server_that_does_not_start_fails_only_when_required(tmp_path):
     missing = str(tmp_path / "no-such-command")
     assert await connect_mcp_servers({"gone": {"command": missing, "required": False}}) == {}

@@ -771,6 +771,11 @@ async def connect_mcp_servers(
 
     connected: dict[str, Any] = {}
     owners: dict[str, str] = {}
+    # Check every grant before connecting any: a grant refused here must not leave an earlier
+    # server connected with nobody to release it.
+    plan: list[
+        tuple[str, str, Mapping[str, Any], tuple[str, list[str], dict[str, str] | None] | None]
+    ] = []
     for name, grant in grants.items():
         if not isinstance(name, str) or not _MCP_SERVER_NAME.fullmatch(name):
             raise ValueError(f"invalid MCP server name {name!r}: use letters, digits, '_' or '-'")
@@ -789,6 +794,8 @@ async def connect_mcp_servers(
             not isinstance(url, str) or not url.startswith(("http://", "https://"))
         ):
             raise ValueError(f"MCP server {name!r}: 'url' must be an http(s) URL")
+        plan.append((name, attr, grant, stdio))
+    for name, attr, grant, stdio in plan:
         try:
             if stdio is not None:
                 command, arguments, environment = stdio
@@ -798,7 +805,7 @@ async def connect_mcp_servers(
             else:
                 server = await MCPManager.create_url_server(
                     name,
-                    url,
+                    grant["url"],
                     headers=dict(grant.get("headers") or {}),
                     transport=grant.get("transport", "streamable-http"),
                     # A grant is used with the identity Gym supplied and no other. With the
