@@ -12,10 +12,11 @@ class TokenBudgetConfig(BaseModel):
 
     Request usage triggers compaction of a bounded stored-history prefix.
 
-    ``max_tokens`` is the input-token threshold that triggers a summary. The
-    summary request itself is shaped by ``target_chars`` (the length asked for
-    in the built-in instruction) and ``summary_instructions`` (extra text added
-    after the built-in instruction). See ``docs/summarizing-history.md``.
+    ``max_tokens`` is the input-token threshold that triggers a summary.
+    ``summary_window_fraction`` (or ``target_chars`` when the model's window is
+    unknown) sets the length that the built-in instruction allows, and
+    ``summary_instructions`` is extra text added after the built-in
+    instruction. See ``docs/summarizing-history.md``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")

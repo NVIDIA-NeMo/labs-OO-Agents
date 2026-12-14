@@ -63,17 +63,15 @@ on up to 32. A successful summary resets it.
 
 ## Summary instructions
 
-Two fields of `TokenBudgetConfig` shape the summary request, in both ways of
-writing it:
-
-- `target_chars` (default 1000): the length that the built-in instruction asks
-  for.
-- `summary_instructions` (default `None`): text added after the built-in
-  instruction. Use it for what your task must keep, for example the rules an
-  agent has learned and the attempts that failed, or file paths and decisions.
-  The built-in instruction stays, because it says what to summarize and how to
-  format the result. The text is sent as one more user message, the last one
-  of the summary request. Text that is only whitespace counts as unset.
+`summary_instructions` in `TokenBudgetConfig` (default `None`) is text added
+after the built-in instruction, in both ways of writing the summary. Use it for
+what your task must keep, for example the rules an agent has learned and the
+attempts that failed, or file paths and decisions. The built-in instruction
+stays, because it says what to summarize, how to format the result and how long
+it may be (see `summary_window_fraction` at the top of this page). The text is
+sent as one more user message, the last one of the summary request; the retry
+with `tool_choice="none"` sends it too. Text that is only whitespace counts as
+unset.
 
 ```python
 TokenBudgetSummarizer.install(

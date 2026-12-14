@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """``summary_instructions`` reaches both summary request paths and changes nothing else."""
 
+import inspect
 import json
 import re
 from unittest.mock import AsyncMock
@@ -11,44 +12,34 @@ import pytest
 
 from nooa import Agent
 from nooa.agents import TokenBudgetSummarizer
+from nooa.agents.summarization import _summary_instruction
 from nooa.config.summarizer_config import TokenBudgetConfig
 from nooa.events import Message
 from nooa.interactive import SummarizationConfig, apply_model_limits, install_summarizer
 from nooa.runtime.middleware import LLMCallContext
-from nooa.unifiedllm import CompletionClient, FakeLLMClient, LLMResponse, LLMUsage, ResponsesClient
+from nooa.unifiedllm import (
+    CompletionClient,
+    FakeLLMClient,
+    LLMResponse,
+    LLMUsage,
+    ResponsesClient,
+    ToolCall,
+)
 from nooa.unifiedllm.unifiedllm import _ClientHttp
 from tests.integration.test_cache_resume_live import _render
 
-BUILT_IN_CACHED_INSTRUCTION = (
-    "Summarize only events 1 through 3 in approximately 1000 characters. "
-    "Other events are context only. "
-    "Preserve decisions, exact values, constraints, outcomes and pending work. "
-    "Return the memory summary as text, not an answer to the original task. "
-    "Do not execute tools or code."
+# The standalone path's task: TokenBudgetSummarizer.summarize's docstring, as Predict sends it.
+BUILT_IN_STANDALONE_TASK = "# Your task\n" + re.sub(
+    r"(?m)^ +", "", inspect.cleandoc(TokenBudgetSummarizer.summarize.__doc__ or "")
 )
-BUILT_IN_STANDALONE_TASK = """# Your task
-Summarize the `history_markdown` parameter into approximately 1000 characters.
-
-Structure your summary as:
-
-**Summary:**
-
-**Topics:** [2-4 bullet points]
-
-**Outcomes:** [Decisions, conclusions - preserve exact numbers/terms]
-
-**State:** [Current status, pending items]
-
-KEEP: Decisions, numbers, technical terms, conclusions
-COMPRESS: Discussions (themes only), Q&A (essence only)
-OMIT: Greetings, process details, resolved errors
-
-Target length: ~1000 characters
-"""
 CUSTOM = "Keep every rule learned so far and every attempt that failed."
 PARENT_MESSAGES = [{"role": "user", "content": "PARENT PROMPT"}]
 PARENT_PARAMS = {"prompt_cache_key": "parent-shard", "temperature": 0.5}
 PARENT_REPLY = LLMResponse(content="parent", usage=LLMUsage(input_tokens=1000))
+TOOLS = [{"type": "function", "name": "python_cell"}]
+WORK_CELL = LLMResponse(
+    tool_calls=[ToolCall(id="c", name="python_cell", arguments=json.dumps({"code": "print(1)"}))]
+)
 
 
 def install(**config):
@@ -61,14 +52,16 @@ def install(**config):
     return agent, summarizer
 
 
-async def run_summary(agent, client, *, cached, parent_calls_client=False, messages=None):
+async def run_summary(
+    agent, client, *, cached, parent_calls_client=False, messages=None, params=PARENT_PARAMS
+):
     """Send one over-budget parent request; the summary reuses it only when ``cached``."""
     ctx = LLMCallContext(
         agent=agent,
         runtime=agent.runtime,
         client=client,
         messages=list(PARENT_MESSAGES if messages is None else messages),
-        params=dict(PARENT_PARAMS),
+        params=dict(params),
         event_ids=(
             frozenset(event.id for event in agent.event_manager.values()) if cached else frozenset()
         ),
@@ -92,6 +85,12 @@ def reply(cached, text="summary"):
     return LLMResponse(content=text if cached else f'{{"value":"{text}"}}')
 
 
+def built_in_cached_instruction(summarizer, client, params=PARENT_PARAMS):
+    """The built-in instruction of a reused request for events 1 to 3, with its token budget."""
+    budget = summarizer._summary_budget_tokens(client, params)
+    return _summary_instruction("1", "3", budget, summarizer.config.quote_max_chars)
+
+
 def contents(messages):
     return [message["content"] for message in messages]
 
@@ -113,7 +112,8 @@ async def test_default_cached_request_is_unchanged(config):
     client.acall = AsyncMock(wraps=client.acall)
     await run_summary(agent, client, cached=True)
     messages = client.acall.call_args.args[0]
-    assert messages == [*PARENT_MESSAGES, {"role": "user", "content": BUILT_IN_CACHED_INSTRUCTION}]
+    built_in = built_in_cached_instruction(summarizer, client)
+    assert messages == [*PARENT_MESSAGES, {"role": "user", "content": built_in}]
     assert client.acall.call_args.kwargs == {**PARENT_PARAMS, "output_model": None}
     assert summarizer._pending_summary == "summary"
     await agent.aclose()
@@ -160,7 +160,7 @@ async def test_custom_instructions_follow_the_built_in_cached_instruction():
     await run_summary(agent, client, cached=True)
     assert client.acall.call_args.args[0] == [
         *PARENT_MESSAGES,
-        {"role": "user", "content": BUILT_IN_CACHED_INSTRUCTION},
+        {"role": "user", "content": built_in_cached_instruction(summarizer, client)},
         {"role": "user", "content": CUSTOM},
     ]
     assert client.acall.call_args.kwargs == {**PARENT_PARAMS, "output_model": None}
@@ -189,6 +189,36 @@ async def test_instructions_are_sent_once_in_each_request_of_a_retry():
     assert [contents(call.messages).count(CUSTOM) for call in client.calls] == [1, 1]
     assert summarizer._pending_summary == "summary"
     await agent.aclose()
+
+
+@pytest.mark.parametrize("tools_off", [False, True])
+async def test_each_reused_request_of_a_summary_has_the_instructions_once(tools_off):
+    """A work-cell answer is asked again with tool_choice "none"; once that kept the cache,
+    summaries start with it. Every such request ends with the same two instructions."""
+    agent, summarizer = install(summary_instructions=CUSTOM)
+    summarizer._summary_tools_off = tools_off
+    replies = [reply(True)] if tools_off else [WORK_CELL, reply(True)]
+    client = FakeLLMClient()
+    client.acall = AsyncMock(side_effect=replies)
+    params = {**PARENT_PARAMS, "tools": TOOLS, "tool_choice": "auto"}
+    await run_summary(agent, client, cached=True, params=params)
+    expected = [
+        *PARENT_MESSAGES,
+        {"role": "user", "content": built_in_cached_instruction(summarizer, client, params)},
+        {"role": "user", "content": CUSTOM},
+    ]
+    calls = client.acall.call_args_list
+    assert [call.args[0] for call in calls] == [expected] * len(replies)
+    assert [call.kwargs["tool_choice"] for call in calls] == (
+        ["none"] if tools_off else ["auto", "none"]
+    )
+    assert summarizer._pending_summary == "summary"
+    await agent.aclose()
+
+
+def text_of(content):
+    """The text of one message's content: a string, or a list of text parts."""
+    return content if isinstance(content, str) else "".join(part["text"] for part in content)
 
 
 def mock_transport(monkeypatch, respond):
@@ -302,8 +332,10 @@ async def test_reused_request_on_the_wire_keeps_the_parent_prefix(family, monkey
     else:
         sent, added = sent[:-2], sent[-2:]
     assert sent == parent[key]
-    first, second = (json.dumps(part) for part in added)
-    assert BUILT_IN_CACHED_INSTRUCTION in first and CUSTOM in second
+    added_texts = [
+        part["text"] if family == "anthropic" else text_of(part["content"]) for part in added
+    ]
+    assert added_texts == [built_in_cached_instruction(summarizer, client), CUSTOM]
     if family == "openai":
         assert summary["prompt_cache_key"] == "parent-shard"
     if family == "anthropic":
