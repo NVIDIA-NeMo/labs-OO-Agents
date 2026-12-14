@@ -110,3 +110,25 @@ def test_compiled_callable_renders_as_function_in_shared_pipeline():
         assert result.splitlines()[0] == "def hypot(...):"
         assert "builtin_function_or_method" not in result
     assert "class Public:" in multi
+
+
+class CuratedHolder:
+    """A class whose registered extractor is its whole document."""
+
+    detail: resolve_detail_type()
+
+
+def test_a_registered_extractor_is_the_label_contract_for_instances():
+    # The extractor's class must not be re-extracted automatically to find
+    # which labels are its own: that resolves the annotation string, and the
+    # resolver raises.
+    def extract(obj):
+        info = TypeInfo("CuratedHolder", None, [], [], "Curated.")
+        return (info, {}) if not isinstance(obj, type) else info
+
+    register_type_info_extractor(CuratedHolder)(extract)
+    try:
+        text = doc(CuratedHolder())
+    finally:
+        unregister_type_info_extractor(CuratedHolder)
+    assert "CuratedHolder" in text

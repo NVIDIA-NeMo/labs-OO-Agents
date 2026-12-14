@@ -120,6 +120,22 @@ def normalize_subject(obj: Any) -> DocumentSubject:
     return DocumentSubject(obj, info, values, type(obj))
 
 
+def _contract_labels(cls: type) -> dict[str, str]:
+    """Field name -> type label from ``cls``'s own contract; ``{}`` when there is none to read.
+
+    With a registered extractor, the extractor is the document: its labels stay
+    display text, and ``cls`` is not extracted automatically (that would resolve
+    annotation strings the extractor exists to avoid, and run it twice).
+    """
+    if get_type_info_extractor(cls) is not None:
+        return {}
+    try:
+        contract = extract_type_info(cls, _skip_protocol=True, _include_hidden=True)
+    except Exception:
+        return {}
+    return {field.name: field.type for field in contract.fields}
+
+
 def reference_seeds(subject: DocumentSubject) -> list[type]:
     """Return visible declared and runtime reference types for a subject."""
     obj, info = subject.obj, subject.info
@@ -133,10 +149,7 @@ def reference_seeds(subject: DocumentSubject) -> list[type]:
         # labels the class's own contract produced are evaluated.
         label_fields = None
         if subject.values is not None:
-            contract = extract_type_info(
-                subject.represented_type, _skip_protocol=True, _include_hidden=True
-            )
-            labels = {field.name: field.type for field in contract.fields}
+            labels = _contract_labels(subject.represented_type)
             label_fields = {
                 field.name for field in info.fields if labels.get(field.name) == field.type
             }
