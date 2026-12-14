@@ -6,12 +6,6 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
-- A client whose model LiteLLM cannot map to a provider (for example an alias
-  served by an OpenAI-compatible gateway) no longer prints LiteLLM's
-  "Provider List: https://docs.litellm.ai/docs/providers" banner when NOOA
-  looks up its model metadata. With no `context_window` configured, that
-  lookup runs on every turn, so the banner repeated throughout the log. The
-  lookup still returns `None` for such a model.
 - Gym episodes (`nooa_bench.gym`): an applied history summary names the model call it came
   from also when the summarizer read the text from a tool call (a `return_result` call or
   a code cell that returns a string literal). Before, such a summary was recorded with no
