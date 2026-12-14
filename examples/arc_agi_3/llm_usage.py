@@ -239,9 +239,14 @@ def read_llm_usage(run_dir: str | Path) -> dict | None:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return None
-    with os.fdopen(fd, "rb") as f:
+    try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"{path}: not a regular file")
+        f = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)  # fdopen does not close it when it fails (a directory)
+        raise
+    with f:
         raw = f.read(MAX_USAGE_FILE_BYTES + 1)
     if len(raw) > MAX_USAGE_FILE_BYTES:
         raise ValueError(f"{path}: larger than {MAX_USAGE_FILE_BYTES} bytes")

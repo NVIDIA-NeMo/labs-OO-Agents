@@ -946,3 +946,28 @@ def test_a_turn_that_is_not_a_count_is_unknown(tmp_path):
     assert row["llm_calls_per_step"] == 0.4
     assert summary["aggregate"]["total_turns"] is None
     assert summary["aggregate"]["avg_turns_per_game"] is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a directory cannot be opened as a file")
+def test_a_directory_at_the_usage_path_leaks_no_file_descriptor(tmp_path, monkeypatch):
+    (tmp_path / lu.USAGE_FILE).mkdir(parents=True)
+    opened, closed = [], []
+    real_open, real_close = os.open, os.close
+
+    def tracked_open(*args, **kwargs):
+        opened.append(real_open(*args, **kwargs))
+        return opened[-1]
+
+    def tracked_close(fd):
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(lu.os, "open", tracked_open)
+    monkeypatch.setattr(lu.os, "close", tracked_close)
+
+    for _ in range(3):
+        with pytest.raises(ValueError, match="not a regular file"):
+            lu.read_llm_usage(tmp_path)
+
+    assert len(opened) == 3
+    assert closed == opened
