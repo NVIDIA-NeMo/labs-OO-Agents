@@ -316,3 +316,39 @@ def test_a_list_that_fails_to_iterate_becomes_one_marker():
     out = doc(Broken([1]))
 
     assert "<unavailable: ImportError: No module named 'missing'>" in out
+
+
+def test_instance_page_reports_a_placeholder_stored_on_the_instance():
+    class Mesh:
+        """A mesh."""
+
+        backend: object
+
+        def __init__(self) -> None:
+            self.backend = _MissingEverything(ImportError("No module named 'shapely'"))
+
+    out = doc(Mesh())
+
+    assert "backend" in out
+    assert "<unavailable: ImportError: No module named 'shapely'>" in out
+
+
+def test_field_annotation_naming_a_placeholder_keeps_the_class_page(monkeypatch):
+    import sys
+
+    module = types.ModuleType("fake_mesh_types")
+    module.Foo = _MissingEverything(ImportError("No module named 'shapely'"))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    class Mesh:
+        """A mesh."""
+
+        bad: Missing  # noqa: F821 - cannot resolve, so the raw string annotations stay
+        item: Foo  # noqa: F821
+
+    Mesh.__module__ = module.__name__
+
+    out = doc(Mesh)
+
+    assert "item" in out
+    assert "bad" in out

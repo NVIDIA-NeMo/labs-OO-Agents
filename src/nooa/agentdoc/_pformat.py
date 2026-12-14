@@ -85,9 +85,12 @@ def _resolve_field_type_by_name(type_name: str, context_obj: type | None) -> typ
     except (ImportError, Exception):
         _mod_ns = {}
     for ns in (vars(context_obj), _mod_ns):
-        candidate = ns.get(type_name)
-        if isinstance(candidate, type):
-            return candidate
+        try:
+            candidate = ns.get(type_name)
+            if isinstance(candidate, type):
+                return candidate
+        except Exception:  # noqa: BLE001 - a missing-dependency placeholder raises on any access
+            continue
     return None
 
 
@@ -404,6 +407,19 @@ def _pformat_to_str(
         _indent=_indent,
     )
     return stream.getvalue()
+
+
+def _inspectable_or_unavailable(value: Any) -> Any:
+    """``value``, or an ``_UnavailableRef`` when even ``value.__class__`` raises.
+
+    A missing-dependency placeholder (e.g. trimesh's ``ExceptionWrapper``)
+    raises on any attribute access, so later ``isinstance`` checks would fail.
+    """
+    try:
+        _ = value.__class__
+    except Exception as exc:  # noqa: BLE001 - a missing-dependency placeholder
+        return _UnavailableRef(_unavailable(exc))
+    return value
 
 
 def _instance_dict(obj: Any) -> dict[str, Any] | None:
@@ -1011,7 +1027,7 @@ def _extract_instance_values(obj: Any, type_info: TypeInfo) -> dict[str, Any]:
             continue
         # Read from __dict__ first (instance data, always safe).
         if field.name in obj_dict:
-            values[field.name] = obj_dict[field.name]
+            values[field.name] = _inspectable_or_unavailable(obj_dict[field.name])
         elif field.name in _slots:
             # A subclass may replace an inherited slot with an arbitrary
             # descriptor. Only invoke the concrete member descriptor found by
