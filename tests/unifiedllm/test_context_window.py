@@ -86,9 +86,12 @@ def test_overlapping_quiet_lookups_restore_the_setting_once(monkeypatch):
     first, second = _quiet_litellm_lookup(), _quiet_litellm_lookup()
     first.__enter__()
     second.__enter__()
-    first.__exit__(None, None, None)
-    assert litellm.suppress_debug_info is True
-    second.__exit__(None, None, None)
+    try:
+        first.__exit__(None, None, None)
+        assert litellm.suppress_debug_info is True
+    finally:
+        # Exit both even if the assertion fails, so the guard's depth is reset.
+        second.__exit__(None, None, None)
     assert litellm.suppress_debug_info is False
 
 
