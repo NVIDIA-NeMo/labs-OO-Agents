@@ -163,7 +163,7 @@ async def test_summary_activity_is_task_local_and_resets(outcome):
     entered, release = asyncio.Event(), asyncio.Event()
     after = []
 
-    async def summarize(text, target):
+    async def summarize(text, target, *_):
         assert summary_fork_active()
         entered.set()
         await release.wait()
@@ -200,7 +200,7 @@ async def test_source_is_independent_of_view_and_frozen_before_dispatch():
     entered, release = asyncio.Event(), asyncio.Event()
     seen = []
 
-    async def summarize(text, target):
+    async def summarize(text, target, *_):
         seen.append(text)
         entered.set()
         await release.wait()
@@ -558,7 +558,7 @@ async def test_call_filtering_view_keeps_the_summary_of_its_history():
 
 
 @pytest.mark.parametrize("outcomes", [["", ""], ["", "summary", ""]])
-async def test_consecutive_failures_disable_compaction_and_success_resets(outcomes):
+async def test_consecutive_failures_pause_compaction_and_success_resets(outcomes, caplog):
     agent, summarizer, ctx = setup()
     summarizer.summarize = AsyncMock(side_effect=outcomes)
     for _ in outcomes:
@@ -566,7 +566,31 @@ async def test_consecutive_failures_disable_compaction_and_success_resets(outcom
         await trigger(agent, ctx)
         await summarizer._pending_task
         summarizer._apply_pending_summary()
-    assert (summarizer._unsub_llm is None) is (outcomes == ["", ""])
+    paused = outcomes == ["", ""]
+    assert summarizer._unsub_llm is not None  # never uninstalled
+    assert summarizer._fork_pause == (2 if paused else 0)
+    assert ("paused for 2 eligible calls" in caplog.text) is paused
+    await agent.aclose()
+
+
+async def test_failed_summaries_pause_then_resume_with_growing_pause(caplog):
+    agent, summarizer, ctx = setup()
+    summarizer.summarize = AsyncMock(side_effect=["", "", "", "ok"])
+    summarized = []
+    for _ in range(10):
+        before = summarizer.summarize.await_count
+        agent.event_manager.add(Message(content="new work"))
+        await trigger(agent, ctx)
+        summarized.append(summarizer.summarize.await_count > before)
+        if summarizer._pending_summary == "ok":
+            break
+        if summarizer._pending_task is not None:
+            summarizer._apply_pending_summary()
+    # Fail, fail, pause 2, fail, pause 4, then a successful summary.
+    assert summarized == [True, True, False, False, True, False, False, False, False, True]
+    assert summarizer._failed_summaries == 0
+    assert summarizer._unsub_llm is not None
+    assert "paused for 4 eligible calls" in caplog.text
     await agent.aclose()
 
 

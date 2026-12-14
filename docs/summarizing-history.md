@@ -14,6 +14,15 @@ TokenBudgetSummarizer.install(
 await agent.aclose()  # at shutdown, before closing the shared model client
 ```
 
+`TokenBudgetConfig` also sets how long a summary may be: `summary_window_fraction`
+(default 0.25) is the share of the model's usable input window one summary may
+use, and `quote_max_chars` (default 4,000) is the length above which a quoted
+user message may be shortened. The fraction is an upper bound on purpose, with no
+fixed cap: a checkpoint quotes user messages word for word, and on a long task in
+a large window those quotes can be long. `target_chars` is only used when the
+model's window is unknown (about four characters per token); when the window is
+known, the fraction supersedes it.
+
 ## How it works
 
 1. **Trigger.** After each model response, the summarizer compares the
@@ -37,9 +46,20 @@ await agent.aclose()  # at shutdown, before closing the shared model client
    events, but only if they have not changed in the meantime. The originals
    are archived, not deleted: `self.events` can still read them.
 
+The summary can be plain text, one `return_result` call holding a nonempty
+string, or, for CodeAct v2 agents such as Atom, one `python_cell` (or
+`execute_python`) call whose code is only `return_result(Done(message="..."))`
+or `return_result("...")` with a string literal. Such calls are parsed as data,
+never executed. If the summary that reuses the parent request answers with any
+other tool call, or its result is not a nonempty string, it is asked once more
+with the same messages and tools but `tool_choice="none"`. That retry changes
+the request, so the provider may not reuse its cached copy.
+
 If a summary comes back empty, incomplete or fails, history stays unchanged.
-After two failures in a row, the summarizer stops; fix the cause and install it
-again.
+After two failures in a row, automatic summaries pause, with a warning, to
+avoid paying again and again for unusable summaries. The pause counts calls
+that would have been summarized: 2 after the second failure, then 4, 8 and so
+on up to 32. A successful summary resets it.
 
 ## Summary instructions
 
