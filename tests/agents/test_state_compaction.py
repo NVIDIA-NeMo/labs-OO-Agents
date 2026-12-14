@@ -165,7 +165,7 @@ async def test_summary_activity_is_task_local_and_resets(outcome):
     entered, release = asyncio.Event(), asyncio.Event()
     after = []
 
-    async def summarize(text, target):
+    async def summarize(text, target, *_):
         assert summary_fork_active()
         entered.set()
         await release.wait()
@@ -202,7 +202,7 @@ async def test_source_is_independent_of_view_and_frozen_before_dispatch():
     entered, release = asyncio.Event(), asyncio.Event()
     seen = []
 
-    async def summarize(text, target):
+    async def summarize(text, target, *_):
         seen.append(text)
         entered.set()
         await release.wait()
@@ -560,7 +560,7 @@ async def test_call_filtering_view_keeps_the_summary_of_its_history():
 
 
 @pytest.mark.parametrize("outcomes", [["", ""], ["", "summary", ""]])
-async def test_consecutive_failures_disable_compaction_and_success_resets(outcomes):
+async def test_consecutive_failures_pause_compaction_and_success_resets(outcomes, caplog):
     agent, summarizer, ctx = setup()
     summarizer.summarize = AsyncMock(side_effect=outcomes)
     for _ in outcomes:
@@ -568,7 +568,31 @@ async def test_consecutive_failures_disable_compaction_and_success_resets(outcom
         await trigger(agent, ctx)
         await summarizer._pending_task
         summarizer._apply_pending_summary()
-    assert (summarizer._unsub_llm is None) is (outcomes == ["", ""])
+    paused = outcomes == ["", ""]
+    assert summarizer._unsub_llm is not None  # never uninstalled
+    assert summarizer._fork_pause == (2 if paused else 0)
+    assert ("paused for 2 eligible calls" in caplog.text) is paused
+    await agent.aclose()
+
+
+async def test_failed_summaries_pause_then_resume_with_growing_pause(caplog):
+    agent, summarizer, ctx = setup()
+    summarizer.summarize = AsyncMock(side_effect=["", "", "", "ok"])
+    summarized = []
+    for _ in range(10):
+        before = summarizer.summarize.await_count
+        agent.event_manager.add(Message(content="new work"))
+        await trigger(agent, ctx)
+        summarized.append(summarizer.summarize.await_count > before)
+        if summarizer._pending_summary == "ok":
+            break
+        if summarizer._pending_task is not None:
+            summarizer._apply_pending_summary()
+    # Fail, fail, pause 2, fail, pause 4, then a successful summary.
+    assert summarized == [True, True, False, False, True, False, False, False, False, True]
+    assert summarizer._failed_summaries == 0
+    assert summarizer._unsub_llm is not None
+    assert "paused for 4 eligible calls" in caplog.text
     await agent.aclose()
 
 
@@ -677,28 +701,31 @@ async def test_one_summary_failure_is_counted_and_keeps_compaction(caplog):
     assert agent.event_manager.keys()[: len(keys)] == keys
     assert metrics.summary_failures == 1
     assert metrics.summary_failure_errors == ["RuntimeError: transport failed"]
-    assert not metrics.summarizer_disabled
+    assert metrics.summary_pauses == 0
     assert summarizer._unsub_llm is not None
-    assert not [record for record in caplog.records if record.levelname == "ERROR"]
+    assert summarizer._fork_pause == 0
+    assert "paused" not in caplog.text
     await agent.aclose()
 
 
 @pytest.mark.parametrize("on_failure", ["warn", "raise"])
-async def test_disabled_summarizer_is_an_error_with_its_last_cause_and_a_metric(caplog, on_failure):
+async def test_a_pause_names_its_last_cause_and_is_a_metric(caplog, on_failure):
     agent, summarizer, ctx = setup()
     errors = [RuntimeError("first failure"), TimeoutError("second failure")]
     metrics = await fail_summaries(agent, summarizer, ctx, errors, on_failure)
-    assert summarizer._unsub_llm is None
+    assert summarizer._unsub_llm is not None
+    assert summarizer._fork_pause == 2
     attributes = metrics.to_span_attributes()
     assert attributes["harness.summarization.failures"] == 2
     assert attributes["harness.summarization.failure_details"] == [
         "RuntimeError: first failure",
         "TimeoutError: second failure",
     ]
-    assert attributes["harness.summarization.disabled"] is True
-    (record,) = [record for record in caplog.records if record.levelname == "ERROR"]
-    assert "disabled after two consecutive failures" in record.getMessage()
-    assert "TimeoutError: second failure" in record.getMessage()
+    assert attributes["harness.summarization.pauses"] == 1
+    (record,) = [record for record in caplog.records if "paused" in record.getMessage()]
+    assert record.levelname == "WARNING"
+    assert "paused for 2 eligible calls after 2 consecutive failures" in record.getMessage()
+    assert "Last failure: TimeoutError: second failure" in record.getMessage()
     await agent.aclose()
 
 
@@ -714,7 +741,7 @@ async def test_an_unprintable_failure_is_still_counted_and_reported(on_failure):
     )
     assert metrics.summary_failures == 2
     assert metrics.summary_failure_errors[0] == "Unprintable (message could not be formatted)"
-    assert metrics.summarizer_disabled
+    assert metrics.summary_pauses == 1
     await agent.aclose()
 
 
@@ -872,7 +899,7 @@ async def test_codeact_caller_sees_a_failed_summary_only_in_raise_mode(on_failur
 
     class SummaryOverflowClient(FakeLLMClient):
         async def acall(self, messages, **kwargs):
-            if "Summarize only events" in str(messages[-1]):
+            if "Write a context checkpoint" in str(messages[-1]):
                 raise ValueError("context length exceeded: 2048 tokens > 1024 maximum")
             return await super().acall(messages, **kwargs)
 

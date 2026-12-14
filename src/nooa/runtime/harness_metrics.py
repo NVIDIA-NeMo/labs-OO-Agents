@@ -326,7 +326,7 @@ class HarnessMetrics(BaseModel):
     # ── Summarization (history summaries that failed; see TokenBudgetSummarizer) ──
     summary_failures: int = 0
     summary_failure_errors: list[str] = Field(default_factory=list)
-    summarizer_disabled: bool = False
+    summary_pauses: int = 0
 
     # ── Timing (TimingStat tracks count / total / min / max / samples) ──
     # Per-session (typically one sample)
@@ -673,9 +673,9 @@ class HarnessMetrics(BaseModel):
         note = "The whole error is in the summarizer's warning log."
         self._append_item(self.summary_failure_errors, render_output(bounded, note=note))
 
-    def record_summarizer_disabled(self) -> None:
-        """Record that the summarizer stopped after consecutive failures."""
-        self.summarizer_disabled = True
+    def record_summary_pause(self) -> None:
+        """Record that summarizing paused after consecutive failures."""
+        self.summary_pauses += 1
 
     # ── OTLP export ─────────────────────────────────────────────────
 
@@ -1379,10 +1379,10 @@ _SPAN_SCHEMA: tuple[SchemaEntry, ...] = (
         True,
     ),
     SchemaEntry(
-        "harness.summarization.disabled",
-        "Summarizer disabled",
+        "harness.summarization.pauses",
+        "Summary pauses",
         "Summarization",
-        lambda m: m.summarizer_disabled,
+        lambda m: m.summary_pauses,
     ),
 )
 

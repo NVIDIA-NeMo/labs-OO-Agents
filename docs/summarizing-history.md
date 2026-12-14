@@ -14,6 +14,15 @@ TokenBudgetSummarizer.install(
 await agent.aclose()  # at shutdown, before closing the shared model client
 ```
 
+`TokenBudgetConfig` also sets how long a summary may be: `summary_window_fraction`
+(default 0.25) is the share of the model's usable input window one summary may
+use, and `quote_max_chars` (default 4,000) is the length above which a quoted
+user message may be shortened. The fraction is an upper bound on purpose, with no
+fixed cap: a checkpoint quotes user messages word for word, and on a long task in
+a large window those quotes can be long. `target_chars` is only used when the
+model's window is unknown (about four characters per token); when the window is
+known, the fraction supersedes it.
+
 ## How it works
 
 1. **Trigger.** After each model response, the summarizer compares the
@@ -35,13 +44,24 @@ await agent.aclose()  # at shutdown, before closing the shared model client
    events, but only if they have not changed in the meantime. The originals
    are archived, not deleted: `self.events` can still read them.
 
+The summary can be plain text, one `return_result` call holding a nonempty
+string, or, for CodeAct v2 agents such as Atom, one `python_cell` (or
+`execute_python`) call whose code is only `return_result(Done(message="..."))`
+or `return_result("...")` with a string literal. Such calls are parsed as data,
+never executed. If the summary that reuses the parent request answers with any
+other tool call, or its result is not a nonempty string, it is asked once more
+with the same messages and tools but `tool_choice="none"`. That retry changes
+the request, so the provider may not reuse its cached copy.
+
 ## When a summary fails
 
 If a summary comes back empty, incomplete or fails, history stays unchanged
-and the summarizer logs a warning. After two failures in a row, the summarizer
-stops and logs an error with the reason for the last failure. From then on,
-history is no longer summarized and the requests grow until the model rejects
-them. Fix the cause and install the summarizer again.
+and the summarizer logs a warning.
+After two failures in a row, automatic summaries pause, with a warning, to
+avoid paying again and again for unusable summaries. The pause counts calls
+that would have been summarized: 2 after the second failure, then 4, 8 and so
+on up to 32. A successful summary resets it. The pause warning names the
+reason for the last failure.
 
 To stop the agent at the first failed summary, set `on_failure="raise"`:
 
@@ -60,7 +80,9 @@ except SummarizationError as error:
 The method call that sent the over-budget request ends with
 `SummarizationError`. Strategies do not retry it, and the runtime's request
 recoveries (for example the context-window recovery) do not handle it. The
-option covers the summary request and the check of its reply. If the
+option covers the summary request and the check of its reply, including the
+retry with `tool_choice="none"`: a summary counts as failed only when its last
+attempt fails. If the
 summarizer cannot prepare the events to summarize (this can happen with a
 custom view), it only logs a warning, sends no summary request and does not
 count a failure. The default,
@@ -75,7 +97,7 @@ span attributes:
 |-----------|-------|
 | `harness.summarization.failures` | number of failed summaries |
 | `harness.summarization.failure_details` | the error chain of each failed summary; a long one keeps its start and its end (the innermost cause), and the warning log has it whole |
-| `harness.summarization.disabled` | `true` when the summarizer stopped after two failures |
+| `harness.summarization.pauses` | number of times summaries paused after two or more failures in a row |
 
 ## Custom views
 

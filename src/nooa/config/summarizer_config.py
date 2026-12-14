@@ -4,7 +4,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class TokenBudgetConfig(BaseModel):
@@ -20,9 +20,13 @@ class TokenBudgetConfig(BaseModel):
     max_tokens: int = 100_000
     preserve_recent: int = 10
     target_chars: int = 1000
+    # Share of the usable input window one summary may use (#700).
+    summary_window_fraction: float = Field(default=0.25, gt=0, le=1)
+    # A quoted user message longer than this may be shortened in a summary.
+    quote_max_chars: int = Field(default=4000, gt=0)
     on_failure: Literal["warn", "raise"] = "warn"
     """What a failed summary does. ``"warn"``: log it and keep the history unchanged
-    (after two failures in a row the summarizer stops). ``"raise"``: also raise
+    (after two failures in a row summarizing pauses). ``"raise"``: also raise
     ``nooa.errors.SummarizationError`` from the agent's method call."""
 
     def merge_with(self, other: "TokenBudgetConfig") -> "TokenBudgetConfig":
