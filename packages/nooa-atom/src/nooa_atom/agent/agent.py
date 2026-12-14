@@ -73,7 +73,7 @@ with hidden:
     from nooa_atom.agent.metrics import atom_metrics
     from nooa_atom.agent.preload import Preload, normalize_preload, resolve_preload
     from nooa_atom.agent.reflection_gate import _ReflectionGate
-    from nooa_atom.agent.roles import TurnPolicy
+    from nooa_atom.agent.roles import CONTRACTS, TurnPolicy, contract_for
 
 __all__ = ["AtomAgent", "Files"]
 
@@ -467,13 +467,13 @@ def _check_waiting(agent: Any, result: Any, *, fix: str) -> None:
 @hidden
 def require_deliverable_wait(agent: Any, result: Any, call: Any) -> None:
     """Interactive turns: ``Waiting.on`` names only work that will deliver."""
-    _check_waiting(agent, result, fix="If the work is done, return Done; to ask, NeedInput.")
+    _check_waiting(agent, result, fix=CONTRACTS["interactive"].waiting_fix)
 
 
 @hidden
 def require_deliverable_wait_unattended(agent: Any, result: Any, call: Any) -> None:
     """Unattended turns: the same check, with the unattended fix."""
-    _check_waiting(agent, result, fix="Launch or send the work first, or finish with Done.")
+    _check_waiting(agent, result, fix=CONTRACTS["unattended"].waiting_fix)
 
 
 @hidden
@@ -498,11 +498,12 @@ def require_settled_work(agent: Any, result: Any, call: Any) -> None:
 _CHILD_ASKS: Annotated[str, hidden] = (
     "If you need input, return NeedInput(question=...): your parent answers with send "
     "(a one-shot task cannot ask: decide and say so in the report). If you are done, "
-    "return Done(explanation=..., result=TaskResult(...))."
+    f"return {CONTRACTS['child'].finish}."
 )
 _NO_ONE_TO_ASK: Annotated[str, hidden] = (
     "Nobody can answer questions in an unattended task: decide, state your assumptions in the "
-    "TaskResult report, and return Done (or Waiting while launched work runs)."
+    f"TaskResult report, and return {CONTRACTS['unattended'].finish_name} (or Waiting while "
+    "launched work runs)."
 )
 _ONE_TURN_METHOD: Annotated[str, hidden] = (
     "AtomAgent has one turn method, handle(); the session's turn_method selects its role "
@@ -514,6 +515,9 @@ _ONE_TURN_METHOD: Annotated[str, hidden] = (
 def require_role(agent: Any, result: Any, call: Any) -> None:
     """The postconditions of the agent's role (``agent._turn_policy``), set by the host.
 
+    Each role's ``TurnContract`` (``nooa_atom.agent.roles.CONTRACTS``) says
+    which checks apply:
+
     - interactive: ``Waiting.on`` names only work that will deliver.
     - unattended, orchestrator: no ``NeedInput``; ``Done`` carries a result
       and leaves no running work; ``Waiting`` only on work that will deliver.
@@ -521,18 +525,16 @@ def require_role(agent: Any, result: Any, call: Any) -> None:
       (its session port says so); no running work left at ``Done``;
       ``Waiting`` only on work that will deliver.
     """
-    policy = getattr(agent, "_turn_policy", "interactive")
-    if policy == "interactive":
-        require_deliverable_wait(agent, result, call)
-        return
-    if policy == "child":
+    contract = contract_for(getattr(agent, "_turn_policy", "interactive"))
+    if isinstance(result, NeedInput) and not contract.can_ask:
+        raise InvariantError(_NO_ONE_TO_ASK)
+    if contract.report == "task_result":
         require_task_result(agent, result, call)
-    else:
-        if isinstance(result, NeedInput):
-            raise InvariantError(_NO_ONE_TO_ASK)
+    elif contract.report == "result":
         require_result(agent, result, call)
-    require_deliverable_wait_unattended(agent, result, call)
-    require_settled_work(agent, result, call)
+    _check_waiting(agent, result, fix=contract.waiting_fix)
+    if contract.settle_work:
+        require_settled_work(agent, result, call)
 
 
 @hidden
@@ -767,8 +769,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
         # its timers are ``self.jobs.after/every``; tails are ``tail -F`` in a Shell.
         super().__init__(*args, producers=False, **kwargs)
         self._reflection_gate = reflection_gate
-        if policy not in ("interactive", "unattended", "orchestrator", "child"):
-            raise ValueError(f"unknown policy {policy!r}")
+        contract_for(policy)  # an unknown policy raises ValueError
         self._turn_policy = policy
         if policy == "child":
             # A parent's answer to NeedInput comes as a new turn; only notes
