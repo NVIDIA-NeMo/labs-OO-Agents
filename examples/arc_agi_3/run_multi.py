@@ -338,9 +338,13 @@ class MultiRunner:
                     except (OSError, IndexError, json.JSONDecodeError):
                         pass
                 # LLM calls and tokens so far (also for a game stopped early).
-                # A read error keeps the last good totals; a malformed file drops them.
+                # A read error, or a file that is gone (run_solver removes the live
+                # agent_logs link before it copies the folder back), keeps the last
+                # good totals; a malformed file drops them.
                 try:
-                    info["llm_usage"] = read_llm_usage(rd)
+                    usage = read_llm_usage(rd)
+                    if usage is not None or "llm_usage" not in info:
+                        info["llm_usage"] = usage
                     info.pop("llm_usage_error", None)
                 except OSError as e:
                     info["llm_usage_error"] = str(e)

@@ -179,7 +179,11 @@ game that the fleet stops early. The file holds the totals as of the last write
 that succeeded: if writes fail (a full disk), the totals stay in memory for the
 next write, and calls after the last successful write are lost when the game
 ends. A failed write never fails the LLM call. `run_solver` prints the same
-per-game figures after its `[run] finished` line.
+per-game figures after its `[run] finished` line. When `run_multi` cannot read
+the file or finds it gone (at game end `run_solver` copies `agent_logs` back),
+it keeps the totals it read before. A malformed file (not a JSON object of
+integer counts from 0 to below 2**63) makes the game's LLM figures `null`; the
+other games are summarized as usual.
 
 - A value is `null` when it is not known: a token field the provider does not
   report (many do not report cached or reasoning tokens), a run without

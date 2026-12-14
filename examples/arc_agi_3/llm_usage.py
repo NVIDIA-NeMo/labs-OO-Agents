@@ -62,6 +62,8 @@ TOKEN_FIELDS = (
 COUNT_FIELDS = ("llm_calls", "llm_calls_without_usage", *TOKEN_FIELDS)
 
 # Per-game ratios: (field, numerator, denominator) of a game_metrics() row.
+# Upper bound of a valid count; it keeps the summary's ratios within float range.
+MAX_COUNT = 2**63
 RATIOS = (
     ("llm_calls_per_turn", "llm_calls", "turns"),
     ("llm_calls_per_step", "llm_calls", "steps"),
@@ -224,12 +226,15 @@ def read_llm_usage(run_dir: str | Path) -> dict | None:
     """The run's ``llm_usage.json`` totals, or None when the run has no such file.
 
     Raises ``ValueError`` when the file is not a JSON object of non-negative
-    integer (or null) counts.
+    integer (or null) counts below 2**63.
     """
     path = Path(run_dir) / USAGE_FILE
     if not path.exists():
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except RecursionError as e:  # nested deeper than the decoder allows
+        raise ValueError(f"{path}: JSON nested too deeply") from e
     if not isinstance(data, dict):
         raise ValueError(f"{path}: expected a JSON object")
     usage = {}
@@ -237,8 +242,8 @@ def read_llm_usage(run_dir: str | Path) -> dict | None:
         value = data.get(field)
         if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
             raise ValueError(f"{path}: {field} must be an integer or null, got {value!r}")
-        if value is not None and value < 0:
-            raise ValueError(f"{path}: {field} must not be negative, got {value!r}")
+        if value is not None and not 0 <= value < MAX_COUNT:
+            raise ValueError(f"{path}: {field} must be in [0, 2**63), got {value!r}")
         usage[field] = value
     return usage
 
@@ -269,6 +274,7 @@ def format_game_metrics(metrics: dict) -> str:
 
     return (
         f"turns={show('turns')} llm_calls={show('llm_calls')} "
+        f"llm_calls_without_usage={show('llm_calls_without_usage')} "
         f"prompt_tokens={show('prompt_tokens')} "
         f"cached_prompt_tokens={show('cached_prompt_tokens')} "
         f"completion_tokens={show('completion_tokens')} "

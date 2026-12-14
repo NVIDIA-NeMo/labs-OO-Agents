@@ -481,7 +481,7 @@ def test_game_summary_line_for_run_solver(tmp_path):
     (tmp_path / lu.USAGE_FILE).parent.mkdir(parents=True)
     (tmp_path / lu.USAGE_FILE).write_text(json.dumps(_usage(8, 4000, 0, 200, 0)))
     line = lu.game_summary_line(tmp_path, result)
-    assert "llm_calls=8 " in line
+    assert "llm_calls=8 llm_calls_without_usage=0 " in line
     assert "llm_calls/turn=2.0 " in line
     assert line.endswith("completion_tokens/step=10.0")
     (tmp_path / lu.USAGE_FILE).write_text("[1]")
@@ -522,7 +522,16 @@ async def test_cleanup_or_warning_failures_never_fail_the_llm_call(tmp_path, mon
 
 @pytest.mark.parametrize(
     "content",
-    [b"[1]", b'{"llm_calls": "12"}', b'{"llm_calls": -1}', b'{"llm_calls": true}', b"\xff\xfe"],
+    [
+        b"[1]",
+        b'{"llm_calls": "12"}',
+        b'{"llm_calls": -1}',
+        b'{"llm_calls": true}',
+        b"\xff\xfe",
+        b"[" * 100_000 + b"]" * 100_000,  # deeper than the JSON decoder allows
+        b'{"llm_calls": 9223372036854775808}',  # 2**63
+    ],
+    ids=["list", "string", "negative", "bool", "not-utf8", "nested-too-deep", "too-large"],
 )
 def test_read_llm_usage_rejects_a_malformed_file(tmp_path, content):
     (tmp_path / lu.USAGE_FILE).parent.mkdir(parents=True)
@@ -533,7 +542,7 @@ def test_read_llm_usage_rejects_a_malformed_file(tmp_path, content):
 
 def test_format_game_metrics_prints_unknown_values_as_na():
     line = lu.format_game_metrics(lu.game_metrics(turns=5, steps=40, usage=None))
-    assert line.startswith("turns=5 llm_calls=n/a ")
+    assert line.startswith("turns=5 llm_calls=n/a llm_calls_without_usage=n/a ")
     assert "completion_tokens/step=n/a" in line
     full = lu.game_metrics(turns=5, steps=40, usage=_usage(10, 9000, None, 2000, None))
     assert "llm_calls/turn=2.0 " in lu.format_game_metrics(full)
@@ -853,3 +862,38 @@ def test_aggregate_ratios_are_null_for_zero_turns_and_steps(tmp_path):
     assert agg["llm_calls_per_turn"] is None
     assert agg["llm_calls_per_step"] is None
     assert agg["completion_tokens_per_step"] is None
+
+
+def test_summary_survives_a_huge_count_in_one_usage_file(tmp_path):
+    """A count too large for a float ratio makes that game's figures null, not the run fail."""
+    runner = _runner(tmp_path)
+    good = _run_dir(tmp_path, "good", _result(steps=10, turns=2), _usage(4, 100, 0, 40, 0))
+    huge = _run_dir(tmp_path, "huge", _result(steps=10, turns=2), None)
+    (huge / lu.USAGE_FILE).parent.mkdir(parents=True)
+    (huge / lu.USAGE_FILE).write_text('{"llm_calls": ' + "9" * 400 + "}", encoding="utf-8")
+    runner.status["good_memory"] = {"status": "running", "game": "good", "_run_dir": str(good)}
+    runner.status["huge_memory"] = {"status": "running", "game": "huge", "_run_dir": str(huge)}
+
+    runner._sync_once()
+    runner._write_summary()
+    summary = _read(tmp_path / "summary.json")
+    rows = {r["game_id"]: r for r in summary["results"]}
+
+    assert rows["huge"]["llm_calls"] is None
+    assert rows["huge"]["steps"] == 10
+    assert summary["aggregate"]["total_llm_calls"] == 4
+    assert summary["aggregate"]["llm_calls_per_step"] == 0.4
+
+
+def test_usage_file_gone_during_copy_back_keeps_earlier_totals(tmp_path):
+    """run_solver removes the live agent_logs link before it copies the folder back."""
+    runner = _runner(tmp_path)
+    rd = _run_dir(tmp_path, "g", _result(steps=10, turns=2), _usage(3, 90, 0, 30, 0))
+    runner.status["g_memory"] = {"status": "running", "game": "g", "_run_dir": str(rd)}
+    runner._sync_once()
+
+    (rd / lu.USAGE_FILE).unlink()
+    runner._sync_once()
+    runner._write_summary()
+
+    assert _read(tmp_path / "summary.json")["results"][0]["llm_calls"] == 3
