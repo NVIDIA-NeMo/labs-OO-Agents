@@ -702,6 +702,12 @@ logger = logging.getLogger(__name__)
 
 # How long a failed call waits for its session's holder to report why the session ended.
 _OWNER_REPORT_SECONDS = 2.0
+# While a session is open and no call is in flight, it is pinged this often: the traffic keeps an
+# idle stream alive (the SDK's SSE transport ends one after 5 minutes without an event), and a ping
+# that fails or times out (``_PING_SECONDS``) ends the session, so that the next call opens a new
+# one before it is sent. A server's error answer to a ping (it may not know ``ping``) keeps it.
+KEEPALIVE_SECONDS = 60.0
+_PING_SECONDS = 10.0
 # How long a close waits at least for a session to close before it cancels the teardown
 # (``_close_seconds``).
 _CLOSE_SECONDS = 5.0
@@ -750,7 +756,9 @@ class MCPCallOutcomeUnknown(ConnectionError, RuntimeError):
             details += "; it may still be running, and the session goes on"
         super().__init__(
             f"MCP server {server!r}: the call to {tool!r} failed ({details}); its outcome is "
-            "unknown, so it was not repeated. Check whether it took effect before calling it again."
+            "unknown, so it was not repeated. The server is probably still reachable: the next "
+            "call opens a new session if this one ended. Check whether it took effect before "
+            "calling it again."
         )
         if isinstance(cause, BaseException):
             self.__cause__ = cause
@@ -821,6 +829,8 @@ class Session(Protocol):
     """The part of the MCP SDK's ``ClientSession`` a session owner uses."""
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any: ...
+
+    async def send_ping(self) -> Any: ...
 
 
 class Client(Protocol):
@@ -1422,18 +1432,38 @@ def _started(task: asyncio.Task[_Outcome]) -> bool:
     return inspect.getcoroutinestate(task.get_coro()) != inspect.CORO_CREATED
 
 
-async def _stopped_or_failed(stop: asyncio.Event, session: Any) -> BaseException | None:
-    """Wait until stopped, or until the session's client reports that it ended."""
+async def _stopped_or_failed(conn: _Conn, session: Session) -> BaseException | None:
+    """Wait until stopped (None), or until the session ended: its client reported it, or a ping
+    sent every ``KEEPALIVE_SECONDS`` while no call is in flight on it failed."""
+    stopping = asyncio.ensure_future(conn.stop.wait())
     failed = _session_failure(session)
-    if failed is None:
-        await stop.wait()
-        return None
-    stopping = asyncio.ensure_future(stop.wait())
+    ended = {stopping} if failed is None else {stopping, failed}
     try:
-        await asyncio.wait({stopping, failed}, return_when=asyncio.FIRST_COMPLETED)
+        while not any(future.done() for future in ended):
+            await asyncio.wait(
+                ended, timeout=KEEPALIVE_SECONDS, return_when=asyncio.FIRST_COMPLETED
+            )
+            if conn.calls or any(future.done() for future in ended):
+                continue
+            ping = asyncio.ensure_future(_ping(session))
+            await asyncio.wait(ended | {ping}, return_when=asyncio.FIRST_COMPLETED)
+            if ping.done() and (error := ping.result()) is not None:
+                return error
+            ping.cancel()  # stopped or failed meanwhile
     finally:
         stopping.cancel()
     return _failed_with(session)
+
+
+async def _ping(session: Session) -> BaseException | None:
+    """Ping ``session``: None when the server answered, an error answer too; else why not."""
+    try:
+        await asyncio.wait_for(session.send_ping(), _PING_SECONDS)
+    except MCPError as exc:
+        return exc if _closed(exc) or exc.error.code == REQUEST_TIMEOUT else None
+    except Exception as exc:  # the transport failed, or no answer came in time
+        return exc
+    return None
 
 
 # --- the owner's tasks: a session's and a call attempt's; they report, they change no state ---
@@ -1446,7 +1476,7 @@ async def _hold(conn: _Conn, opened: Callable[[Session], None]) -> BaseException
     try:
         async with conn.client.connect_to_server() as session:
             opened(session)
-            failure = await _stopped_or_failed(conn.stop, session)
+            failure = await _stopped_or_failed(conn, session)
             if failure is not None:
                 raise failure  # the client saw it end where the SDK tells nobody
             stopped = True
