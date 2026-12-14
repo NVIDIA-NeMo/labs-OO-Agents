@@ -46,6 +46,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import stat
 import sys
 import threading
 from pathlib import Path
@@ -61,9 +62,12 @@ TOKEN_FIELDS = (
 )
 COUNT_FIELDS = ("llm_calls", "llm_calls_without_usage", *TOKEN_FIELDS)
 
-# Per-game ratios: (field, numerator, denominator) of a game_metrics() row.
 # Upper bound of a valid count; it keeps the summary's ratios within float range.
 MAX_COUNT = 2**63
+# Largest usage file read_llm_usage reads; the real file is under 1 KiB.
+MAX_USAGE_FILE_BYTES = 64 * 1024
+
+# Per-game ratios: (field, numerator, denominator) of a game_metrics() row.
 RATIOS = (
     ("llm_calls_per_turn", "llm_calls", "turns"),
     ("llm_calls_per_step", "llm_calls", "steps"),
@@ -225,14 +229,24 @@ def count_llm_usage(llm: Any, path: str | Path) -> LLMUsageCounter:
 def read_llm_usage(run_dir: str | Path) -> dict | None:
     """The run's ``llm_usage.json`` totals, or None when the run has no such file.
 
-    Raises ``ValueError`` when the file is not a JSON object of non-negative
-    integer (or null) counts below 2**63.
+    Raises ``ValueError`` when the file is not a regular file of at most
+    ``MAX_USAGE_FILE_BYTES`` holding a JSON object of non-negative integer (or
+    null) counts below 2**63. The agent process can write this path, so the
+    read never waits: a FIFO or device there is rejected without a read.
     """
     path = Path(run_dir) / USAGE_FILE
-    if not path.exists():
-        return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path}: not a regular file")
+        raw = f.read(MAX_USAGE_FILE_BYTES + 1)
+    if len(raw) > MAX_USAGE_FILE_BYTES:
+        raise ValueError(f"{path}: larger than {MAX_USAGE_FILE_BYTES} bytes")
+    try:
+        data = json.loads(raw.decode("utf-8"))
     except RecursionError as e:  # nested deeper than the decoder allows
         raise ValueError(f"{path}: JSON nested too deeply") from e
     if not isinstance(data, dict):
@@ -248,6 +262,13 @@ def read_llm_usage(run_dir: str | Path) -> dict | None:
     return usage
 
 
+def as_count(value: Any) -> int | None:
+    """``value`` when it is an integer in [0, MAX_COUNT), else None (unknown)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value < MAX_COUNT else None
+
+
 def ratio(num: float | None, den: float | None) -> float | None:
     """num / den rounded to 3 places; None when either is unknown or den is 0."""
     if num is None or not den:
@@ -258,8 +279,10 @@ def ratio(num: float | None, den: float | None) -> float | None:
 def game_metrics(turns: int | None, steps: int | None, usage: dict | None) -> dict:
     """One game's turns, LLM calls, tokens and their ratios (None when unknown)."""
     usage = usage or {}
-    row: dict[str, Any] = {"turns": turns, **{f: usage.get(f) for f in COUNT_FIELDS}}
-    counts = {**row, "steps": steps}
+    # turns and steps come from files the game's processes write: a value that
+    # is not a count is unknown, so it cannot break the ratios or the totals.
+    row: dict[str, Any] = {"turns": as_count(turns), **{f: usage.get(f) for f in COUNT_FIELDS}}
+    counts = {**row, "steps": as_count(steps)}
     for name, num, den in RATIOS:
         row[name] = ratio(counts[num], counts[den])
     return row

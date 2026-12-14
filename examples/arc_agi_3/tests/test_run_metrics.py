@@ -11,6 +11,7 @@ run totals. Token fields that the provider does not report stay ``null``.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -897,3 +898,51 @@ def test_usage_file_gone_during_copy_back_keeps_earlier_totals(tmp_path):
     runner._write_summary()
 
     assert _read(tmp_path / "summary.json")["results"][0]["llm_calls"] == 3
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX named pipes")
+def test_a_fifo_at_the_usage_path_does_not_block_the_fleet(tmp_path):
+    """The agent can write agent_logs/; a FIFO with no writer there must not hang run_multi."""
+    runner = _runner(tmp_path)
+    rd = _run_dir(tmp_path, "f", _result(steps=10, turns=2), None)
+    (rd / lu.USAGE_FILE).parent.mkdir(parents=True)
+    os.mkfifo(rd / lu.USAGE_FILE)
+    runner.status["f_memory"] = {"status": "running", "game": "f", "_run_dir": str(rd)}
+
+    sync = threading.Thread(target=runner._sync_once, daemon=True)
+    sync.start()
+    sync.join(timeout=10)
+
+    assert not sync.is_alive(), "the read of the usage file blocked"
+    assert runner.status["f_memory"]["llm_usage"] is None
+    assert "not a regular file" in runner.status["f_memory"]["llm_usage_error"]
+
+
+def test_read_llm_usage_rejects_an_oversized_file(tmp_path):
+    (tmp_path / lu.USAGE_FILE).parent.mkdir(parents=True)
+    (tmp_path / lu.USAGE_FILE).write_text(
+        '{"llm_calls": 1' + " " * lu.MAX_USAGE_FILE_BYTES + "}", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="larger than"):
+        lu.read_llm_usage(tmp_path)
+
+
+def test_a_turn_that_is_not_a_count_is_unknown(tmp_path):
+    """The live state file can carry any JSON; a bad turn must not stop the summary."""
+    runner = _runner(tmp_path)
+    rd = _run_dir(tmp_path, "t", None, _usage(12, 900, 0, 300, 0))
+    (rd / "ipc" / "states.jsonl").write_text(
+        json.dumps({"turn": "six", "step": 30, "levels_completed": 0}) + "\n", encoding="utf-8"
+    )
+    runner.status["t_memory"] = {"status": "running", "game": "t", "_run_dir": str(rd)}
+
+    runner._sync_once()
+    runner._write_summary()
+    summary = _read(tmp_path / "summary.json")
+    (row,) = summary["results"]
+
+    assert row["turns"] is None
+    assert row["llm_calls_per_turn"] is None
+    assert row["llm_calls_per_step"] == 0.4
+    assert summary["aggregate"]["total_turns"] is None
+    assert summary["aggregate"]["avg_turns_per_game"] is None
