@@ -112,6 +112,12 @@ default names:
   `return_result` (plus `python_cell` when the history calls it), so a renamed
   tool is missing from the replayed tool list;
 - the ACP event bridges show no "Running Python" card for a renamed call;
+- the ACP event bridges open a "Running Python" card for a call under a
+  default name that the strategy rejects as an unknown tool, and the card
+  stays open after the model retries under the configured name, until a turn
+  fails or is cancelled or the session closes (this also happens without a
+  rename, for a `python_cell` call under `CodeActStrategy` or an
+  `execute_python` call under `CodeActV2`);
 - the `nooa-bench` behavior analyzer does not count renamed calls as Python
   cells and does not analyse their code.
 
