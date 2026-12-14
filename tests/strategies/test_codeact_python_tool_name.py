@@ -133,24 +133,35 @@ async def test_default_name_is_unknown_once_renamed(strategy_type):
 
 
 @pytest.mark.asyncio
-async def test_text_only_handler_receives_the_configured_name():
+@pytest.mark.parametrize("strategy_type", [CodeActStrategy, CodeActV2])
+@pytest.mark.parametrize("configured", [None, "cell"])
+async def test_text_only_handler_receives_the_tool_name(strategy_type, configured):
     seen: list[str] = []
 
-    class Recording(CodeActStrategy):
+    class Recording(strategy_type):
         def __init__(self, config: CodeActConfig) -> None:
+            super().__init__(config=config)
+            own_handler = self.on_text_only
+
             def handler(context: TextOnlyResponseContext):
                 seen.append(context.python_tool_name)
-                from nooa.strategies.codeact import retry_text_only_response
+                return own_handler(context)
 
-                return retry_text_only_response(context)
+            self.on_text_only = handler
 
-            super().__init__(config=config, on_text_only=handler)
-
-    script = [_text("thinking"), _call("cell", {"code": "return_result(3)"}, "a")]
-    result, _ = await _run(Recording, CodeActConfig(python_tool_name="cell"), script)
+    name = configured or DEFAULT_NAMES[strategy_type]
+    script = [_text("thinking"), _call(name, {"code": "return_result(3)"}, "a")]
+    result, _ = await _run(Recording, CodeActConfig(python_tool_name=configured), script)
 
     assert result == 3
-    assert seen == ["cell"]
+    assert seen == [name]
+
+
+def test_text_only_context_requires_the_tool_name():
+    with pytest.raises(TypeError, match="python_tool_name"):
+        TextOnlyResponseContext(  # type: ignore[call-arg]
+            response=_text("thinking"), content="thinking", call=cast(Any, None), return_type=int
+        )
 
 
 @pytest.mark.parametrize("name", ["python", "run_code", "_cell", "Py-2", "a" * 64])

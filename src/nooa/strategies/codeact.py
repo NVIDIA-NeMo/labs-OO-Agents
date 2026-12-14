@@ -215,8 +215,9 @@ class TextOnlyResponseContext:
     content: str
     call: "CurrentCall"
     return_type: Any
-    # Model-facing name of the strategy's Python cell tool.
-    python_tool_name: str = "execute_python"
+    # Model-facing name of the strategy's Python cell tool. The strategy
+    # always sets it; code that builds a context itself must pass it.
+    python_tool_name: str
 
 
 @dataclass(frozen=True)

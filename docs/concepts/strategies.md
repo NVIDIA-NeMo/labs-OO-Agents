@@ -88,7 +88,9 @@ async def investigate(self, question: str) -> str:
 The tool definition, the strategy prompt, reminders, corrections and error
 messages then use the configured name, and a call to the default name is
 handled like any other unknown tool. Text-only handlers receive the name as
-`TextOnlyResponseContext.python_tool_name`. The name must have 1 to 64
+`TextOnlyResponseContext.python_tool_name`. The strategy always sets this
+field; code that builds a `TextOnlyResponseContext` itself, for example a test
+of a handler, must pass the name. The name must have 1 to 64
 letters, digits, `_` or `-`, start with a letter or `_`, and differ from
 `return_result`. `InteractiveAgent.handle` accepts a strategy override per call
 (`_strategy=CodeActStrategy(config=...)`), and its instructions name no tool.
@@ -112,6 +114,10 @@ default names:
 - the ACP event bridges show no "Running Python" card for a renamed call;
 - the `nooa-bench` behavior analyzer does not count renamed calls as Python
   cells and does not analyse their code.
+
+Recording the configured name on `ToolCallEvent` and in traces, so that these
+readers recognise a renamed tool, is tracked in
+[issue #789](https://github.com/NVIDIA-NeMo/labs-OO-Agents/issues/789).
 
 ### Recovering from a text-only CodeAct turn
 
