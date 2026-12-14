@@ -56,6 +56,7 @@ from nooa.llm import (
     LLMRequest,
     LLMResponse,
     OutputLimit,
+    RetrySettings,
     Tool,
     ToolCall,
     load_llm,
@@ -292,6 +293,8 @@ _MEDIA_KINDS = frozenset(_MEDIA_TYPES)
 # `reasoning_level`, the others go to its `reasoning` request field as they are.
 _REASONING_KEYS = frozenset({"effort", "summary", "context", "mode"})
 
+_SESSION_AFFINITY_HEADER = "x-session-affinity"
+
 
 class _RecordingClient(LLM):
     """The Gym policy model: an ``LLM`` on the gym-responses adapter, with wire capture.
@@ -307,7 +310,15 @@ class _RecordingClient(LLM):
     cut off at ``max_output_tokens`` while calling tools. Per HTTP request (httpx event hooks):
     the ``x-session-id`` header naming the invocation, the policy check of the body about to be
     dispatched, and the record of the request and its response exactly as sent and received.
-    Retries are the ``LLM`` class's; each attempt is one request and one record.
+    Retries are off unless ``max_retries`` asks for them (the ``LLM`` class's, for server
+    errors, timeouts and rate limits alike); each attempt is one request and one record, and
+    only an answered attempt spends the budget.
+
+    The client has one prompt cache key, ``nooa-`` and 32 hex digits, made when it is built:
+    one key per LLM object, so every request of the rollout (root agent and child sessions
+    alike) carries it as ``prompt_cache_key``, and the adapter sends it as the
+    ``x-session-affinity`` header too (a routing hint that keeps the rollout on the worker
+    holding its prefix) unless Gym's own headers set that header.
     """
 
     def __init__(
@@ -325,6 +336,7 @@ class _RecordingClient(LLM):
         media_inputs: tuple[str, ...] = (),
         sampling: Mapping[str, Any] | None = None,
         prompt_cache_options: Mapping[str, Any] | None = None,
+        max_retries: int = 0,
     ) -> None:
         unknown_media = sorted(set(media_inputs) - _MEDIA_KINDS)
         if unknown_media:
@@ -348,6 +360,10 @@ class _RecordingClient(LLM):
             fields["reasoning_level"] = effort
         if reasoning:
             fields["reasoning"] = reasoning
+        # One prompt cache key for the client (one per rollout), sent by the adapter in the body
+        # and in the x-session-affinity header; Gym's own headers win, including its
+        # Authorization header if it sends one (else the adapter sends a placeholder).
+        cache_key = f"nooa-{uuid4().hex}"
         # Media the policy takes reach it; everything else is replaced by a short note in the
         # request (the LLM class's history rule). Gym's request schema requires `detail` on
         # input_image, which the adapter always sets ("auto" unless the image names one).
@@ -374,9 +390,9 @@ class _RecordingClient(LLM):
             "model": model_name,
             "base_url": base_url,
             "timeout": timeout,
-            # Gym's own headers win, including its Authorization header if it sends one
-            # (else the adapter sends a placeholder).
             "default_headers": dict(headers or {}),
+            "cache_key_header": _SESSION_AFFINITY_HEADER,
+            "prompt_cache_key": cache_key,
             "replay_reasoning": replay_reasoning,
             "http_clients": register_http_clients(self),
             "capabilities": capabilities,
@@ -387,7 +403,13 @@ class _RecordingClient(LLM):
         # the harness asks for it explicitly.
         if prompt_cache_options is not None:
             entry["prompt_cache_options"] = dict(prompt_cache_options)
-        self._llm = load_llm("gym-policy", config={"gym-policy": entry})
+        self._llm = load_llm(
+            "gym-policy",
+            config={"gym-policy": entry},
+            # A Gym rollout is graded on what the policy did, and its model server counts each
+            # request; a retried request is a second call the rollout did not ask for.
+            retry=RetrySettings(max_retries=max_retries, rate_limit_extra_retries=0),
+        )
         # This object is the LLM the agent is given: it sends every call through the loaded
         # one, after the checks below (budget, policy, cut-off tool calls).
         super().__init__(
@@ -1491,6 +1513,7 @@ async def run_gym_episode(
     replay_reasoning: bool = False,
     media_inputs: tuple[str, ...] = (),
     sampling: Mapping[str, Any] | None = None,
+    max_retries: int = 0,
     tools: list[TaskTool] | None = None,
     bind_tools: ToolBinder = bind_gym_tools,
     interrupt: Callable[[], str | None] | None = None,
@@ -1512,6 +1535,9 @@ async def run_gym_episode(
     ``sampling`` holds the request fields sent on every policy call: ``temperature``, ``top_p``,
     ``max_output_tokens`` and ``reasoning`` (for example ``{"effort": "high"}``). A run that
     declares them does not depend on what the endpoint does when a field is absent.
+    ``max_retries`` is how often a model request that failed with a server error, a timeout
+    or a rate limit is sent again; by default never. Every attempt is recorded; only an
+    answered one spends the policy call budget.
     ``interrupt`` is consulted when this coroutine is cancelled. It returns the stop reason
     the episode should finish with (the worker answers ``timeout_exceeded`` only after the
     sandbox supervisor's SIGTERM) or ``None`` to let the cancellation propagate, which is
@@ -1540,6 +1566,7 @@ async def run_gym_episode(
         replay_reasoning=replay_reasoning,
         media_inputs=media_inputs,
         sampling=sampling,
+        max_retries=max_retries,
     )
     stop_reason, error, return_value = "completed", None, None
     interrupted = "the agent was stopped before it finished"

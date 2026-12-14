@@ -19,7 +19,10 @@ sent, which differs from what ``openai-responses`` sends:
   them into the prompt as text).
 - An ``output_type`` is a strict ``json_schema`` text format where the schema
   allows strict mode.
-- No ``prompt_cache_key`` field.
+- ``prompt_cache_key`` is sent with every request, and the key is also sent in
+  the ``cache_key_header`` HTTP header (``x-session-affinity`` by default, a
+  routing hint that keeps the rollout on the worker that holds its prefix),
+  unless ``default_headers`` already set that header.
 - The server does not check the API key: without an ``Authorization`` header
   in ``default_headers`` a placeholder is sent.
 
@@ -196,6 +199,16 @@ class GymResponsesSettings(StandardSettings, GymRequestFields):
     base_url: str = Field(min_length=1, description="The rollout's Responses URL, up to /v1")
     timeout: float = Field(default=600.0, gt=0, description="Seconds per request")
     default_headers: dict[str, str] = Field(default_factory=dict)
+    cache_key_header: str | None = Field(
+        default="x-session-affinity",
+        min_length=1,
+        description="HTTP header that also carries the prompt cache key; None: not sent",
+    )
+    prompt_cache_key: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Groups requests for prompt caching; unset, each adapter makes its own",
+    )
     reasoning_settings: dict[str, GymRequestFields] = Field(
         default_factory=dict,
         description="Request fields to send per reasoning level, instead of reasoning.effort",
@@ -239,10 +252,14 @@ class GymResponsesAdapter:
         self.settings = settings
         self.capabilities = capabilities
         self.max_output_tokens = settings.max_output_tokens  # the ceiling sent, as it is
+        self._prompt_cache_key = settings.prompt_cache_key or f"nooa-{uuid.uuid4().hex}"
         headers = dict(settings.default_headers)
         names = {name.lower() for name in headers}
         if "authorization" not in names:
             headers["Authorization"] = _PLACEHOLDER_AUTHORIZATION
+        header = settings.cache_key_header
+        if header is not None and header.lower() not in names:
+            headers[header] = self._prompt_cache_key
         options: dict[str, Any] = {
             "api_key": "no-key",  # the Authorization header above replaces it
             "base_url": settings.base_url,
@@ -332,6 +349,7 @@ class GymResponsesAdapter:
                 "text": text_format,
                 "reasoning": {"effort": effort} if effort is not None else None,
                 "max_output_tokens": settings.max_output_tokens,
+                "prompt_cache_key": self._prompt_cache_key,
             },
         )
         return body
