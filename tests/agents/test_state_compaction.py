@@ -19,7 +19,8 @@ from nooa.errors import SummarizationError
 from nooa.events import Message
 from nooa.runtime.harness_metrics import HarnessMetrics, harness_metrics_session
 from nooa.runtime.middleware import LLMCallContext
-from nooa.strategies import PredictStrategy
+from nooa.strategies import CodeActStrategy, PredictStrategy
+from nooa.strategies.pure_python import PurePythonStrategy
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage, ToolCall
 
 
@@ -934,6 +935,68 @@ async def test_raise_mode_ends_the_request_with_a_summarization_error():
     summarizer._apply_pending_summary()
     assert agent.event_manager.keys() == ["1", "2", "3", "4"]
     await agent.aclose()
+
+
+@pytest.mark.parametrize("outer_strategy", ["codeact", "pure_python"])
+async def test_a_failed_summary_in_a_nested_call_reaches_the_outer_caller(outer_strategy):
+    """A nested call's SummarizationError is cell feedback, as any terminal error in a cell
+    is; the outer call's next over-budget request fails its own summary and ends there."""
+
+    class SummaryOverflowClient(FakeLLMClient):
+        async def acall(self, messages, **kwargs):
+            if "Write a context checkpoint" in str(messages[-1]):
+                raise ValueError("context length exceeded: 2048 tokens > 1024 maximum")
+            return await super().acall(messages, **kwargs)
+
+    def python(code, call_id, tokens):
+        return LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCall(id=call_id, name="execute_python", arguments=json.dumps({"code": code}))
+            ],
+            finish_reason="tool_calls",
+            usage=LLMUsage(input_tokens=tokens),
+        )
+
+    def outer_reply(code, call_id, tokens):
+        if outer_strategy == "codeact":
+            return python(code, call_id, tokens)
+        return LLMResponse(content=code, usage=LLMUsage(input_tokens=tokens))
+
+    client = SummaryOverflowClient(
+        [
+            outer_reply("r = await self.inner('q')", "c1", tokens=10),  # under budget
+            python("return_result('x')", "c2", tokens=1000),  # inner, over budget
+            outer_reply("return_result('done')", "c3", tokens=1000),  # over budget
+            outer_reply("return_result('never')", "c4", tokens=10),
+        ],
+        strict_exhaustion=True,
+    )
+
+    class Solver(Agent, llm=client):
+        @strategy(PurePythonStrategy() if outer_strategy == "pure_python" else CodeActStrategy())
+        async def outer(self, problem: str) -> str:
+            """Solve."""
+            ...
+
+        async def inner(self, question: str) -> str:
+            """Answer."""
+            ...
+
+    agent = Solver()
+    for i in range(4):
+        agent.event_manager.add(Message(content=f"STORED FACT {i}"))
+    TokenBudgetSummarizer.install(
+        agent, config=TokenBudgetConfig(max_tokens=100, preserve_recent=1, on_failure="raise")
+    )
+    try:
+        with pytest.raises(SummarizationError, match="context length exceeded"):
+            await agent.outer("PROBLEM")
+        assert len(client.calls) == 3  # outer, inner, outer: no request after the failure
+        # The outer's second request carried the nested failure back as cell feedback.
+        assert "SummarizationError" in str(client.calls[2].messages)
+    finally:
+        await agent.aclose()
 
 
 @pytest.mark.parametrize("on_failure", ["warn", "raise"])
