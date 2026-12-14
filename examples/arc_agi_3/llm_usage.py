@@ -43,6 +43,7 @@ Stdlib only at import time: ``run_multi.py`` and ``run_solver.py`` import it.
 
 from __future__ import annotations
 
+import errno
 import functools
 import json
 import os
@@ -232,13 +233,19 @@ def read_llm_usage(run_dir: str | Path) -> dict | None:
     Raises ``ValueError`` when the file is not a regular file of at most
     ``MAX_USAGE_FILE_BYTES`` holding a JSON object of non-negative integer (or
     null) counts below 2**63. The agent process can write this path, so the
-    read never waits: a FIFO or device there is rejected without a read.
+    read never waits (a FIFO or device there is rejected without a read) and
+    never follows a symbolic link there (it could point at another game's file).
     """
     path = Path(run_dir) / USAGE_FILE
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(path, flags)
     except FileNotFoundError:
         return None
+    except OSError as e:
+        if e.errno == errno.ELOOP:  # O_NOFOLLOW refused a symbolic link
+            raise ValueError(f"{path}: a symbolic link, not the counter's file") from e
+        raise
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"{path}: not a regular file")

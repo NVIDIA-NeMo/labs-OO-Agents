@@ -184,6 +184,7 @@ the file or finds it gone (at game end `run_solver` copies `agent_logs` back),
 it keeps the totals it read before. A malformed file (not a regular file of
 at most 64 KiB holding a JSON object of integer counts from 0 to below 2**63)
 makes the game's LLM figures `null`; the other games are summarized as usual.
+A symbolic link at the usage path is not followed and counts as malformed.
 A `turns` or `steps` value that is not such a count is taken as unknown.
 
 - A value is `null` when it is not known: a token field the provider does not

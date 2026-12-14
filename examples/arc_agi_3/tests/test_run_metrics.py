@@ -971,3 +971,15 @@ def test_a_directory_at_the_usage_path_leaks_no_file_descriptor(tmp_path, monkey
 
     assert len(opened) == 3
     assert closed == opened
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="needs O_NOFOLLOW")
+def test_a_symlink_at_the_usage_path_is_not_followed(tmp_path):
+    """The agent could point its usage path at another game's file."""
+    other = _run_dir(tmp_path, "other", _result(steps=10, turns=2), _usage(7, 70, 0, 7, 0))
+    rd = _run_dir(tmp_path, "s", _result(steps=10, turns=2), None)
+    (rd / lu.USAGE_FILE).parent.mkdir(parents=True)
+    (rd / lu.USAGE_FILE).symlink_to(other / lu.USAGE_FILE)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        lu.read_llm_usage(rd)
