@@ -499,7 +499,7 @@ async def test_openai_growing_history_cache_checkpoint_rollover(monkeypatch):
     """Six gated calls check cache reads/delta writes across the 80-endpoint window.
 
     Counts are eligible history messages; the fixed several-thousand-token
-    instructions remain in the Responses instructions field. Responses are not
+    instructions go first in input as a developer message. Responses are not
     appended: only inert ~512-token user chunks grow the stable history.
     """
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
@@ -540,13 +540,15 @@ async def test_openai_growing_history_cache_checkpoint_rollover(monkeypatch):
             assert len(requests) < len(phases), "unexpected retry or extra provider request"
             phase, count = phases[len(requests)]
             body = json.loads(request.content)
-            wire = body["input"]
+            developer, *wire = body["input"]
+            assert developer["role"] == "developer"
+            assert experiment in developer["content"][0]["text"]
+            assert "instructions" not in body
             assert len(wire) == count + 1, "history or standalone live suffix changed shape"
             assert body["prompt_cache_options"] == {"mode": "explicit"}
             assert body["prompt_cache_key"] == prompt_cache_key
             assert body["max_output_tokens"] == 128
             assert body["reasoning"]["effort"] == "medium"
-            assert experiment in body["instructions"]
             assert "nooa_cache_boundary" not in json.dumps(body)
             marked = []
             for index, message in enumerate(wire):

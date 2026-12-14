@@ -1297,6 +1297,19 @@ def _token_counter_messages(
     return view
 
 
+def _instructions_as_developer_item(api_params: dict[str, Any], instructions: str | None) -> None:
+    """Put the system prompt first in ``input`` as a developer message (in place).
+
+    The top-level ``instructions`` field is not used: from GPT-6.2 on, OpenAI
+    appends it after ``input``, outside the prompt cache, and bills it at the
+    uncached rate on every request. A leading developer message is cached on
+    every model. https://developers.openai.com/api/docs/guides/prompt-caching
+    """
+    if instructions:
+        developer = {"role": "developer", "content": [wrap_responses_text(instructions)]}
+        api_params["input"] = [developer, *api_params["input"]]
+
+
 def _update_token_calibration(
     model: str,
     messages: Sequence[dict[str, Any] | LLMResponse | CacheBoundary],
@@ -3673,7 +3686,8 @@ class ResponsesClient(UnifiedLLM):
         Sync version: Call LLM and parse response.
 
         Accepts public message dictionaries and LLMResponse objects. Stored turns
-        are projected here; only leading system messages become `instructions`.
+        are projected here; only leading system messages become the leading
+        developer message.
         """
         call_config = self._prepare_call_config(kwargs)
         self._validate_request_config("input", call_config)
@@ -3702,8 +3716,7 @@ class ResponsesClient(UnifiedLLM):
         if openai_explicit:
             enable_openai_explicit_cache(api_params)
 
-        if instructions:
-            api_params["instructions"] = instructions
+        _instructions_as_developer_item(api_params, instructions)
 
         if "base_url" in api_params:
             api_params["api_base"] = api_params.pop("base_url")
@@ -3752,7 +3765,7 @@ class ResponsesClient(UnifiedLLM):
                 input_messages,
                 usage,
                 tools=api_params.get("tools"),
-                instructions=api_params.get("instructions"),
+                instructions=instructions,
             )
 
         return self._response_from_output(
@@ -3770,7 +3783,8 @@ class ResponsesClient(UnifiedLLM):
         Async version: Call LLM and parse response.
 
         Accepts public message dictionaries and LLMResponse objects. Stored turns
-        are projected here; only leading system messages become `instructions`.
+        are projected here; only leading system messages become the leading
+        developer message.
         """
         call_config = self._prepare_call_config(kwargs)
         self._validate_request_config("input", call_config)
@@ -3799,8 +3813,7 @@ class ResponsesClient(UnifiedLLM):
         if openai_explicit:
             enable_openai_explicit_cache(api_params)
 
-        if instructions:
-            api_params["instructions"] = instructions
+        _instructions_as_developer_item(api_params, instructions)
 
         if "base_url" in api_params:
             api_params["api_base"] = api_params.pop("base_url")
@@ -3855,7 +3868,7 @@ class ResponsesClient(UnifiedLLM):
                 input_messages,
                 usage,
                 tools=api_params.get("tools"),
-                instructions=api_params.get("instructions"),
+                instructions=instructions,
             )
 
         return self._response_from_output(
