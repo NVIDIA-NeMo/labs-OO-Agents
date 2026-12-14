@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""ARC-AGI-3 single-agent solver built on the normal nemo-oo TUI agent.
+"""ARC-AGI-3 single-agent solver built on the normal nooa interactive agent.
 
 One agent (no team) plays an ARC-AGI-3 game through a file-IPC harness:
 
@@ -33,7 +33,7 @@ from types import SimpleNamespace
 
 import numpy as np  # noqa: F401
 
-from nooa import hidden, strategy
+from nooa import CodeActView, Context, hidden, strategy
 from nooa.interactive import Done, InteractiveAgent, Waiting  # noqa: F401
 from nooa.media import Image  # visual grid input (show()n to the LLM)
 from nooa.runtime import show  # CodeAct builtin — attach an image to the turn
@@ -41,10 +41,10 @@ from nooa.runtime import show  # CodeAct builtin — attach an image to the turn
 with hidden:
     import importlib.util
     import io
-    import os  # module-level only (hidden from cells; cells' os access stays blocked)
     import time
     from typing import Annotated
 
+    from cell_config import reject_cell_sandbox_environment
     from PIL import Image as _PILImage  # PNG rendering only
 
     from nooa.agentdoc import pformat, spec
@@ -55,7 +55,6 @@ with hidden:
         DEFAULT_BLOCKED_MODULES,
         RestrictionsConfig,
     )
-    from nooa.runtime.sandbox import SandboxConfig
     from nooa.skill_registry import SkillRegistry
     from nooa.storage.markers import nosnapshot
     from nooa.strategies import CodeActStrategy
@@ -145,37 +144,12 @@ def _wait_requires_submission(agent, result, call) -> None:
 
 
 def _arc_cell_config() -> CodeActConfig:
-    """Build the per-cell CodeAct config, optionally with the OS sandbox backend.
-
-    Default keeps the historical in-process backend: ``cell_timeout`` is advisory
-    and the module denylist plus the external uid-drop are the guardrails. Enable
-    the per-cell OS sandbox — where ``cell_timeout`` becomes a *hard* kill and the
-    filesystem / network / memory / CPU limits are kernel-enforced (Landlock +
-    seccomp + rlimits) — via ``run_solver.py --sandbox-cells`` (or a run_multi
-    ``sandbox:`` config block), which set the ``ARC_SANDBOX_*`` env this reads. The
-    cell's ``self.*`` tool calls broker back to this live agent, so it needs no
-    network of its own.
-    """
-    base = {
-        "restrictions": _ARC_RESTRICTIONS,
-        "cell_timeout": 60.0,
-        "postconditions": (_wait_requires_submission,),
-    }
-    if os.environ.get("ARC_SANDBOX_CELLS") != "1":
-        return CodeActConfig(**base)
-    workspace = os.environ.get("ARC_SANDBOX_WORKSPACE") or os.getcwd()
+    """Build in-process cells; whole-agent isolation is configured by the runner."""
+    reject_cell_sandbox_environment()
     return CodeActConfig(
-        **base,
-        execution_backend="sandbox",
-        sandbox=SandboxConfig(
-            workspace=workspace,
-            network=False,
-            max_memory_mb=int(os.environ.get("ARC_SANDBOX_MEM_MB", "4096")),
-            max_cpu_seconds=int(os.environ.get("ARC_SANDBOX_CPU_S", "90")),
-            # Fail open in the example so a host lacking Landlock/seccomp still runs;
-            # production callers should keep the default require=True.
-            require=os.environ.get("ARC_SANDBOX_REQUIRE", "0") == "1",
-        ),
+        restrictions=_ARC_RESTRICTIONS,
+        cell_timeout=60.0,  # Cooperative only; no per-cell hard deadline.
+        postconditions=(_wait_requires_submission,),
     )
 
 
@@ -196,7 +170,6 @@ _CELL_BANNED_ATTRS = frozenset(
         "web",
         "mcp",
         "skill_writing",
-        "tui_config",
         # denylist-bypass gadgets
         "__subclasses__",
         "__bases__",
@@ -326,8 +299,8 @@ def _redact(text: str, reps: list[tuple[str, str]]) -> str:
 
 
 # L1 guard (isolation plan §L1): helper modules are importlib-loaded, so their
-# module-level code runs OUTSIDE the CodeAct cell sandbox — the one in-process
-# path that could `import urllib`/`open(...)` a game-source file. Restrict helper
+# module-level code runs outside CodeAct's AST checks and could attempt
+# `import urllib`/`open(...)` on a game-source file. Restrict helper
 # source to pure computation: only these imports, no file/network/process/dunder.
 _HELPER_IMPORT_ALLOW = frozenset(
     {
@@ -638,12 +611,12 @@ class ArcSolverBase(InteractiveAgent):
 
         self.h = SimpleNamespace()
 
-        # Defense in depth: the framework renders the <state> block as
+        # Defense in depth: the default view renders the <state> block as
         # pformat(self, ...), which bypasses the cell-output redaction above — a
         # value repr (e.g. a loaded module's path, a stray Path) can re-expose the
-        # run-dir path (game code + benchmark). Override the protected block with a
-        # redacted renderer so ANY such leak is scrubbed, not just today's known one.
-        self.context_manager.set_dynamic_protected("state", "self._render_state()")
+        # run-dir path (game code + benchmark). handle() turns that block off and
+        # this redacted renderer takes its place, so ANY such leak is scrubbed.
+        self.context["state"] = Context(expr="self._render_state()")
 
         # Harness states arrive on their own queue: tail the JSONL file the
         # harness appends to, so every new state wakes the dispatcher.
@@ -664,7 +637,7 @@ class ArcSolverBase(InteractiveAgent):
         install_summarizer(SummarizationConfig(), agent=self)
 
         if skill_path is not None:
-            self.context["arc_skill"] = Path(skill_path).read_text()
+            self.context["arc_skill"] = Path(skill_path).read_text(encoding="utf-8")
         self.context.set_dynamic("arc_game", "self.format_game_context()")
 
         # Step reasoning_effort down the ladder as a turn runs long (wraps
@@ -673,7 +646,7 @@ class ArcSolverBase(InteractiveAgent):
 
         # tail() starts at end-of-file — the harness must not write state 0
         # before the tail producer above is attached. This marker releases it.
-        (self.ipc_dir / "agent_ready").write_text(str(time.time()))
+        (self.ipc_dir / "agent_ready").write_text(str(time.time()), encoding="utf-8")
 
     @hidden
     def _install_effort_ladder(self) -> None:
@@ -723,7 +696,7 @@ class ArcSolverBase(InteractiveAgent):
 
     @hidden
     def _latest_state(self) -> dict | None:
-        lines = self._states_path.read_text().strip().splitlines()
+        lines = self._states_path.read_text(encoding="utf-8").strip().splitlines()
         for line in reversed(lines):
             line = line.strip()
             if line:
@@ -732,7 +705,7 @@ class ArcSolverBase(InteractiveAgent):
 
     @hidden
     def _last_submitted_turn(self) -> int | None:
-        lines = self._actions_path.read_text().strip().splitlines()
+        lines = self._actions_path.read_text(encoding="utf-8").strip().splitlines()
         for line in reversed(lines):
             line = line.strip()
             if line:
@@ -775,7 +748,7 @@ class ArcSolverBase(InteractiveAgent):
                 ]
 
             if events_path.exists():
-                for line in events_path.read_text().splitlines():
+                for line in events_path.read_text(encoding="utf-8").splitlines():
                     line = line.strip()
                     if not line:
                         continue
@@ -801,7 +774,7 @@ class ArcSolverBase(InteractiveAgent):
                         entries.append(entry)
         else:
             entries = []
-            for line in self._states_path.read_text().splitlines():
+            for line in self._states_path.read_text(encoding="utf-8").splitlines():
                 line = line.strip()
                 if not line:
                     continue
@@ -977,7 +950,7 @@ class ArcSolverBase(InteractiveAgent):
         err = _check_helper_ast(source)
         if err is not None:
             return f"REJECTED: {err}"
-        (self.helpers_dir / filename).write_text(source)
+        (self.helpers_dir / filename).write_text(source, encoding="utf-8")
         return f"wrote helpers/{filename} ({len(source)} chars). Call load_helpers() to use it."
 
     def read_helper(self, filename: str) -> str:
@@ -985,7 +958,7 @@ class ArcSolverBase(InteractiveAgent):
         p = self.helpers_dir / filename
         if not _HELPER_NAME.match(filename) or not p.exists():
             return f"no such helper: {filename!r} (have: {[q.name for q in self.helpers_dir.glob('*.py')]})"
-        return p.read_text()
+        return p.read_text(encoding="utf-8")
 
     def load_helpers(self) -> str:
         """(Re)load every ``helpers/*.py`` module into ``self.h.<module_name>``.
@@ -995,7 +968,7 @@ class ArcSolverBase(InteractiveAgent):
         for f in sorted(self.helpers_dir.glob("*.py")):
             # Re-check before executing: a seeded/older helper could predate the
             # write-time guard, so importing it unchecked would reopen the hole.
-            err = _check_helper_ast(f.read_text())
+            err = _check_helper_ast(f.read_text(encoding="utf-8"))
             if err is not None:
                 report.append(f"{f.name}: BLOCKED — {err}")
                 continue
@@ -1014,7 +987,7 @@ class ArcSolverBase(InteractiveAgent):
     # ----------------------------------------------------------------- turn
 
     @hidden
-    @strategy(CodeActStrategy(config=_ARC_CELL_CONFIG))
+    @strategy(CodeActStrategy(config=_ARC_CELL_CONFIG), context_view=CodeActView(state=False))
     async def handle(self, notification: dict[str, list]) -> Done | Waiting:
         """One interactive-grid-game solving turn. Follow the <arc_skill> context block.
 
@@ -1155,7 +1128,11 @@ class MdArcSolverAgent(ArcSolverBase):
         if not _NOTE_NAME.match(name):
             return f"REJECTED: name {name!r} must match [a-z0-9_-]+.md"
         p = self.knowledge_dir / name
-        return p.read_text() if p.exists() else f"(no file {name} yet — have {self.list_notes()})"
+        return (
+            p.read_text(encoding="utf-8")
+            if p.exists()
+            else f"(no file {name} yet — have {self.list_notes()})"
+        )
 
     def append_notes(self, name: str, content: str) -> str:
         """Append an entry to a knowledge file (created if missing)."""
@@ -1170,5 +1147,5 @@ class MdArcSolverAgent(ArcSolverBase):
         """Overwrite a knowledge file — use when curating/consolidating."""
         if not _NOTE_NAME.match(name):
             return f"REJECTED: name {name!r} must match [a-z0-9_-]+.md"
-        (self.knowledge_dir / name).write_text(content)
+        (self.knowledge_dir / name).write_text(content, encoding="utf-8")
         return f"wrote {name} ({len(content)} chars)"

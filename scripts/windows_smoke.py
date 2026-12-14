@@ -101,7 +101,9 @@ def _real_windows_checks() -> None:
         assert save.returncode == 0, save.stdout.decode(errors="replace") + save.stderr.decode(
             errors="replace"
         )
-        assert "fake" in yaml.safe_load(out.read_text())["models"], out.read_text()
+        assert "fake" in yaml.safe_load(out.read_text(encoding="utf-8"))["models"], out.read_text(
+            encoding="utf-8"
+        )
     print("redirected output: real `nooa connect` saved model 'fake'")
 
 
@@ -188,17 +190,10 @@ def main() -> None:
 
             asyncio.run(first())
 
-        def _sandbox() -> None:
-            from nooa.runtime.sandbox.config import SandboxConfig
-            from nooa.runtime.sandbox.executor import SandboxedExecutor
-
-            SandboxedExecutor(Adder(), SandboxConfig(), cell_timeout=5)
-
         for name, fn in {
             "sqlite": _sqlite,
             "bash": _bash,
             "monitor": _monitor,
-            "sandbox": _sandbox,
         }.items():
             try:
                 fn()
@@ -229,7 +224,9 @@ def main() -> None:
                     out = Path(tmp) / "llm_config.yaml"
                     res = CliRunner().invoke(connect_command, [*CONNECT_ARGS, "--output", str(out)])
                     assert res.exit_code == 0, (res.exit_code, res.output)
-                    assert "fake" in yaml.safe_load(out.read_text())["models"], out.read_text()
+                    assert "fake" in yaml.safe_load(out.read_text(encoding="utf-8"))["models"], (
+                        out.read_text(encoding="utf-8")
+                    )
                 print("connect: saved model 'fake' (filelock on Windows)")
 
         from nooa.storage import SQLiteStorageManager

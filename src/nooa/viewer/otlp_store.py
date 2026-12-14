@@ -20,8 +20,12 @@ import os
 import sqlite3
 import threading
 import time
+import weakref
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +57,38 @@ _db: sqlite3.Connection | None = None  # used only by init_db() for schema setup
 _read_tls = threading.local()
 _write_tls = threading.local()
 
+# Every open read connection _get_db() has made, on any thread, so close_db()
+# can release them all. Route threads outlive lifespan shutdown, so their
+# thread-local connections (and file handles) would otherwise stay open.
+# A connection leaves this set when its thread exits (see _ReadOwner), so
+# anyio retiring idle workers does not pile up connections until shutdown.
+_read_conns: set[sqlite3.Connection] = set()
+# Reentrant: a _ReadOwner finalizer can run on a thread that holds the lock.
+_read_conns_lock = threading.RLock()
+# Bumped by close_db(). A thread whose connection is from an older generation
+# was closed underneath it and opens a fresh one on its next _get_db().
+_read_generation = 0
+
+
+class _ReadOwner:
+    """Held only by one thread's ``_read_tls``; freed when that thread exits.
+
+    A ``weakref.finalize`` on it closes the thread's read connection and drops
+    it from ``_read_conns``. A strong reference in the set alone would keep
+    the connection open after its worker thread is gone.
+    """
+
+    __slots__ = ("__weakref__",)
+
+
+def _release_read_conn(conn: sqlite3.Connection) -> None:
+    with _read_conns_lock:
+        _read_conns.discard(conn)
+    try:
+        conn.close()
+    except Exception:
+        log.debug("Failed to close read connection", exc_info=True)
+
 
 def _get_db() -> sqlite3.Connection:
     """Return (or lazily open) a per-thread connection for route handler threads.
@@ -63,13 +99,34 @@ def _get_db() -> sqlite3.Connection:
     """
     if _db is None:
         raise RuntimeError("Database not initialized. Call init_db() first.")
-    if not hasattr(_read_tls, "conn"):
-        _read_tls.conn = sqlite3.connect(str(DB_PATH), timeout=30)
-        _read_tls.conn.execute("PRAGMA journal_mode=WAL")
-        _read_tls.conn.execute("PRAGMA synchronous=NORMAL")
-        _read_tls.conn.execute("PRAGMA busy_timeout=30000")
-        _read_tls.conn.row_factory = sqlite3.Row
-    return _read_tls.conn
+    conn = getattr(_read_tls, "conn", None)
+    # (connection, generation) of the last connection this function opened
+    # here. Compared by identity so a connection set by hand (tests) is kept.
+    opened = getattr(_read_tls, "opened", None)
+    stale = opened is not None and opened[0] is conn and opened[1] != _read_generation
+    if conn is None or stale:
+        # Still used by this thread only. check_same_thread=False exists so
+        # close_db() can close it from the shutdown thread.
+        conn = sqlite3.connect(str(DB_PATH), timeout=30, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.row_factory = sqlite3.Row
+        owner = _ReadOwner()
+        weakref.finalize(owner, _release_read_conn, conn)
+        # Read the generation under the lock close_db() bumps it under: either
+        # close_db()'s snapshot includes this connection, or this connection
+        # belongs to the new generation. A connection opened as close_db()
+        # runs at shutdown is then released when its thread exits.
+        with _read_conns_lock:
+            _read_conns.add(conn)
+            generation = _read_generation
+        _read_tls.conn = conn
+        _read_tls.opened = (conn, generation)
+        # Replacing a stale owner fires its finalizer, which releases the
+        # old connection (already closed by close_db(); close() is idempotent).
+        _read_tls.owner = owner
+    return conn
 
 
 def _get_write_db() -> sqlite3.Connection:
@@ -238,6 +295,32 @@ def _check_writable(path: Path) -> None:
         probe.close()
 
 
+def close_db() -> None:
+    """Close the schema connection and every thread's read connection. Idempotent.
+
+    Call it only when no route handler is mid-query (lifespan shutdown, or
+    init_db() before re-pointing at a new file).
+    """
+    global _db, _read_generation
+    # Bump and snapshot together under the lock, so a thread that reads after
+    # this opens a new connection instead of reusing one closed below.
+    with _read_conns_lock:
+        _read_generation += 1
+        conns = list(_read_conns)
+        _read_conns.clear()
+    for conn in conns:
+        try:
+            conn.close()
+        except Exception:
+            log.debug("Failed to close read connection", exc_info=True)
+    if _db is not None:
+        try:
+            _db.close()
+        except Exception:
+            log.debug("Failed to close schema connection", exc_info=True)
+        _db = None
+
+
 def init_db() -> int:
     """Create tables and return the number of existing sessions.
 
@@ -249,6 +332,10 @@ def init_db() -> int:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     _check_writable(DB_PATH)
+
+    # Close the previous schema connection and every thread's read connection,
+    # so none keeps a handle on the old DB file or keeps reading from it.
+    close_db()
 
     # Reset any existing thread-local read connection so _get_db() opens a
     # fresh one pointing at the new DB_PATH (important in tests where each
@@ -1239,10 +1326,82 @@ def _flatten_msg_to_attrs(msg: dict[str, Any], prefix: str) -> list[dict[str, An
     return attrs
 
 
+def _media_content_attrs(
+    image_hashes: list[Any],
+    blocks: dict[str, str],
+    prefix: str,
+    media_url: Callable[[str], str] | None,
+) -> list[dict[str, Any]]:
+    """Flatten a message's ``show()`` media to OpenInference ``contents`` attrs.
+
+    One ``{prefix}.contents.{k}.message_content.*`` group per block that is a
+    known media block: ``type`` (image/audio/video/file), ``media.hash``,
+    ``media.mime_type``, optional ``media.filename``, and the URL as
+    ``image.image.url`` (images, the OpenInference key) or ``media.url``.
+
+    With *media_url* (the UI path) inline payloads become a reference URL
+    built from the block hash, so span listings stay small and the browser
+    fetches each blob from the media endpoint. Without it (the export path)
+    the original data URL is inlined so a download round-trips.
+    """
+    from nooa.tracing._media_parts import describe_media_block, media_data_url
+
+    def _str(key: str, val: str) -> dict[str, Any]:
+        return {"key": key, "value": {"stringValue": val}}
+
+    out: list[dict[str, Any]] = []
+    k = 0
+    for h in image_hashes:
+        if not isinstance(h, str) or h not in blocks:
+            continue
+        desc = describe_media_block(_resolve_image(blocks[h]))
+        if desc is None:
+            continue
+        if "url" in desc or media_url is None:
+            url = media_data_url(desc)
+        else:
+            url = media_url(h)
+        if not url:
+            continue
+        cp = f"{prefix}.contents.{k}.message_content"
+        out.append(_str(f"{cp}.type", desc["kind"]))
+        out.append(_str(f"{cp}.media.hash", h))
+        out.append(_str(f"{cp}.media.mime_type", desc.get("mime_type", "")))
+        if desc.get("filename"):
+            out.append(_str(f"{cp}.media.filename", desc["filename"]))
+        if desc["kind"] == "image":
+            out.append(_str(f"{cp}.image.image.url", url))
+        else:
+            out.append(_str(f"{cp}.media.url", url))
+        k += 1
+    return out
+
+
+def media_ref_url(session_id: str, block_hash: str) -> str:
+    """Viewer URL that serves one stored media block (see ``/api/trace/media``)."""
+    return "/api/trace/media?" + urlencode({"session_id": session_id, "hash": block_hash})
+
+
+def get_media_block(session_id: str, block_hash: str) -> str | None:
+    """Return one stored journal block, or None if this session has no such block."""
+    db = _get_db()
+    try:
+        row = db.execute(
+            "SELECT content FROM msg_blocks WHERE session_id = ? AND hash = ?",
+            (session_id, block_hash),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return None
+        raise
+    return row["content"] if row else None
+
+
 def _augment_span_attrs(
     attrs: list[dict[str, Any]],
     call: dict[str, Any],
     blocks: dict[str, str] | None = None,
+    media_url: Callable[[str], str] | None = None,
 ) -> list[dict[str, Any]]:
     """Augment LLM message attrs with journal-reconstructed content.
 
@@ -1257,6 +1416,10 @@ def _augment_span_attrs(
     the no-sideband fallback path) the original ``llm.input_messages.N.*``
     attrs at indices the journal didn't cover are preserved -- a
     truncated journal must not erase content the span already had.
+
+    ``show()`` media (``image_hashes``) become ``message.contents.*`` attrs;
+    *media_url* maps a block hash to a reference URL (see
+    :func:`_media_content_attrs`).
     """
     blocks = blocks or {}
     call_id = call.get("call_id", "<unknown>")
@@ -1275,7 +1438,11 @@ def _augment_span_attrs(
                 )
                 continue
             resolved = _resolve_message(msg, blocks)
-            out.extend(_flatten_msg_to_attrs(resolved, f"{prefix}.{idx}.message"))
+            msg_prefix = f"{prefix}.{idx}.message"
+            out.extend(_flatten_msg_to_attrs(resolved, msg_prefix))
+            image_hashes = msg.get("image_hashes")
+            if isinstance(image_hashes, list) and image_hashes:
+                out.extend(_media_content_attrs(image_hashes, blocks, msg_prefix, media_url))
             covered.add(idx)
             idx += 1
         return out, covered
@@ -1310,7 +1477,70 @@ def _augment_span_attrs(
     return kept + in_attrs + out_attrs
 
 
-def reconstruct_full_spans(session_id: str) -> list[dict[str, Any]]:
+NEW_INPUT_ATTR = "nooa.viewer.new"
+"""Per-input-message flag: the message was not in the previous call of its generation."""
+
+
+def _input_identities(skeleton: list[Any]) -> list[set[str]]:
+    """Identify each input message by its block keys, or by its content when unkeyed.
+
+    Context blocks keep their key on every request while each event gets a
+    fresh one, so a key unseen in the previous call is new input even when
+    the content of a repeated block changed.
+    """
+    identities: list[set[str]] = []
+    for msg in skeleton:
+        if not msg:
+            continue  # mirrors the dense re-indexing in _augment_span_attrs
+        keys = {
+            f"key:{part['key']}"
+            for part in msg.get("parts") or []
+            if isinstance(part, dict) and part.get("key")
+        }
+        identities.append(keys or {"msg:" + json.dumps(msg, sort_keys=True, default=str)})
+    return identities
+
+
+def _new_input_attrs(spans: list[dict[str, Any]], journal_by_span: dict[str, Any]) -> None:
+    """Flag input messages that first appear in each LLM call of a generation.
+
+    Calls are compared with the previous call under the same nearest
+    ``generation`` span. The first call of a generation has nothing to
+    compare against and gets no flags.
+    """
+    by_id = {span.get("spanId"): span for span in spans}
+
+    def group_of(span: dict[str, Any]) -> str | None:
+        parent_id = span.get("parentSpanId")
+        parent = by_id.get(parent_id)
+        while parent is not None:
+            if parent.get("name") == "generation":
+                return parent.get("spanId")
+            parent = by_id.get(parent.get("parentSpanId"))
+        return parent_id
+
+    previous: dict[str | None, set[str]] = {}
+    for span in spans:  # ordered by start time
+        call = journal_by_span.get(span.get("spanId") or "")
+        if call is None:
+            continue
+        group = group_of(span)
+        identities = _input_identities(list(call.get("input_skeleton") or []))
+        seen = previous.get(group)
+        if seen is not None:
+            span["attributes"] = span.get("attributes", []) + [
+                {
+                    "key": f"llm.input_messages.{i}.message.{NEW_INPUT_ATTR}",
+                    "value": {"boolValue": not identity <= seen},
+                }
+                for i, identity in enumerate(identities)
+            ]
+        previous[group] = set().union(*identities)
+
+
+def reconstruct_full_spans(
+    session_id: str, *, mark_new_inputs: bool = False, inline_media: bool = True
+) -> list[dict[str, Any]]:
     """Return OTLP spans for *session_id* with journal-reconstructed messages.
 
     The single read-side helper that resolves the journal sideband
@@ -1322,6 +1552,12 @@ def reconstruct_full_spans(session_id: str) -> list[dict[str, Any]]:
     ``export_session_otlp`` (download path) so they always agree on what
     a session "is" -- the on-the-wire compression of the journal protocol
     is a strictly internal concern.
+
+    ``mark_new_inputs`` adds the viewer-only :data:`NEW_INPUT_ATTR` flags.
+    Downloads leave it off so they match a JSONL export.
+    ``inline_media=False`` (the UI path) replaces inline ``show()`` media
+    payloads with :func:`media_ref_url` references; the default inlines the
+    original data URLs (export).
     """
     db = _get_db()
     exists = db.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
@@ -1354,8 +1590,15 @@ def reconstruct_full_spans(session_id: str) -> list[dict[str, Any]]:
             for a in attrs
         )
         if is_llm:
-            span["attributes"] = _augment_span_attrs(attrs, journal_by_span[span_id], blocks)
+            span["attributes"] = _augment_span_attrs(
+                attrs,
+                journal_by_span[span_id],
+                blocks,
+                media_url=None if inline_media else partial(media_ref_url, session_id),
+            )
 
+    if mark_new_inputs:
+        _new_input_attrs(spans, journal_by_span)
     return spans
 
 
@@ -1406,7 +1649,8 @@ def get_session_spans(session_id: str, augment: bool = True) -> list[dict[str, A
 
     With ``augment=True`` (default), LLM spans receive
     journal-reconstructed ``llm.input_messages.*`` /
-    ``llm.output_messages.*`` attributes via :func:`reconstruct_full_spans`.
+    ``llm.output_messages.*`` attributes via :func:`reconstruct_full_spans`,
+    plus the viewer's new-input flags.
     Pass ``augment=False`` to see the raw stored shape (debugging only;
     consumers should never rely on the stripped form leaking through).
     """
@@ -1427,7 +1671,7 @@ def get_session_spans(session_id: str, augment: bool = True) -> list[dict[str, A
             spans.append(span)
         return spans
 
-    return reconstruct_full_spans(session_id)
+    return reconstruct_full_spans(session_id, mark_new_inputs=True, inline_media=False)
 
 
 def export_session_otlp(session_id: str) -> list[dict[str, Any]]:
@@ -1748,7 +1992,9 @@ def ingest_journal_messages(items: list[dict[str, Any]]) -> dict[str, Any]:
     return {"stored": 0}
 
 
-def ingest_journal_blocks(session_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+def ingest_journal_blocks(
+    session_id: str, items: list[dict[str, Any]], *, commit: bool = True
+) -> dict[str, Any]:
     """Persist a batch of content-addressed blocks for *session_id*.
 
     Each item is ``{"hash": "<sha256:...>", "content": "<utf-8 string>"}``.
@@ -1774,7 +2020,8 @@ def ingest_journal_blocks(session_id: str, items: list[dict[str, Any]]) -> dict[
         "INSERT OR IGNORE INTO msg_blocks (session_id, hash, content) VALUES (?, ?, ?)",
         rows,
     )
-    db.commit()
+    if commit:
+        db.commit()
     return {"stored": len(rows)}
 
 
@@ -1797,7 +2044,7 @@ def get_session_blocks(session_id: str) -> dict[str, str]:
     return {r["hash"]: r["content"] for r in rows}
 
 
-def ingest_journal_call(call: dict[str, Any]) -> dict[str, Any]:
+def ingest_journal_call(call: dict[str, Any], *, commit: bool = True) -> dict[str, Any]:
     """Upsert a single LLM call record.
 
     Expected keys: ``call_id``, ``session_id``, ``model``, ``ts_start``,
@@ -1861,7 +2108,8 @@ def ingest_journal_call(call: dict[str, Any]) -> dict[str, Any]:
         f"VALUES ({', '.join('?' * len(columns))})",
         values,
     )
-    db.commit()
+    if commit:
+        db.commit()
     elapsed_ms = (_time.monotonic() - t0) * 1000
     if elapsed_ms > 200:
         log.warning(
@@ -1870,6 +2118,34 @@ def ingest_journal_call(call: dict[str, Any]) -> dict[str, Any]:
             call.get("call_id", "?"),
         )
     return {"ok": True}
+
+
+def ingest_session_with_journal(body: dict, journals: list[dict[str, Any]]) -> dict[str, Any]:
+    """Publish a complete imported trace atomically on the writer executor.
+
+    Reject cross-session journal call collisions, including collisions with
+    native calls, before replacing any records. All failures roll back so an
+    interrupted import can retry without holding a SQLite write lock.
+    """
+    db = _get_write_db()
+    try:
+        for journal in journals:
+            if journal["type"] == "blocks":
+                ingest_journal_blocks(journal["session_id"], journal["blocks"], commit=False)
+            else:
+                call = journal["call"]
+                existing = db.execute(
+                    "SELECT session_id FROM llm_calls WHERE call_id = ?", (call["call_id"],)
+                ).fetchone()
+                if existing and existing["session_id"] != call["session_id"]:
+                    raise ValueError("Imported journal call belongs to another session")
+                ingest_journal_call(call, commit=False)
+        result = _ingest_one(body, db)
+        db.commit()
+        return result
+    except BaseException:
+        db.rollback()
+        raise
 
 
 def get_session_calls(session_id: str) -> list[dict[str, Any]]:

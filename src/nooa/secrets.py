@@ -42,18 +42,20 @@ _SECRETS_FILENAME = "secrets.yaml"
 _SECRETS_ENV_VAR = "NEMO_OO_SECRETS"
 
 
-def load_secrets_into_env() -> list[str]:
+def load_secrets_into_env(*, include_project: bool = True) -> list[str]:
     """Load layered ``secrets.yaml`` and push its ``env:`` map into ``os.environ``.
 
     A variable already present in ``os.environ`` is left unchanged, so the
     process or shell value wins. Entries with a null value are skipped, and a
-    non-mapping ``env:`` is logged and ignored.
+    non-mapping ``env:`` is logged and ignored. ``include_project=False``
+    skips the project layer (interactive hosts pass
+    ``nooa.workspace_trust.launch_project_trusted()``).
 
     Returns:
         The names of the variables this call set (those that were missing),
         for diagnostics. Safe to call several times.
     """
-    merged = load_layered_yaml(_SECRETS_FILENAME, _SECRETS_ENV_VAR)
+    merged = load_layered_yaml(_SECRETS_FILENAME, _SECRETS_ENV_VAR, include_project=include_project)
     env_map = merged.get("env")
     if env_map is None:
         return []
@@ -114,7 +116,7 @@ def _write_secret_env(path, name: str, value: str, *, create_only=False) -> byte
     if not isinstance(value, str) or not value:
         raise ValueError("Secret value cannot be empty")
     path = Path(path).resolve()
-    original = path.read_text() if path.exists() else None
+    original = path.read_text(encoding="utf-8") if path.exists() else None
     try:
         with path.open() as source:
             data = yaml.safe_load(source) or {}
@@ -143,7 +145,7 @@ def _write_secret_env(path, name: str, value: str, *, create_only=False) -> byte
             stream.flush()
             os.fsync(stream.fileno())
         owned = temporary.read_bytes()
-        if (path.read_text() if path.exists() else None) != original:
+        if (path.read_text(encoding="utf-8") if path.exists() else None) != original:
             raise ValueError(f"Secrets file {path} changed during write; retry after reloading")
         os.replace(temporary, path)
         return owned

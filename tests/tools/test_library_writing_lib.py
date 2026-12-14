@@ -28,10 +28,10 @@ class _FakeShell:
         from nooa.tools._results import EditResult
 
         p = Path(path)
-        content = p.read_text()
+        content = p.read_text(encoding="utf-8")
         if content.count(old_str) != 1:
             return EditResult(path=path, diff="", success=False, error="not unique")
-        p.write_text(content.replace(old_str, new_str, 1))
+        p.write_text(content.replace(old_str, new_str, 1), encoding="utf-8")
         return EditResult(path=path, diff=f"-{old_str}\n+{new_str}", success=True)
 
     async def grep(self, pattern, path=".", **kwargs):
@@ -351,6 +351,28 @@ async def test_run_tests_passes(tmp_path: Path):
     )
     output = await libs.run_tests("rt_math")
     assert "passed" in output.lower(), output
+
+
+@pytest.mark.asyncio
+async def test_run_tests_uses_a_given_shell_and_then_requires_no_shell_skill(tmp_path: Path):
+    class _NoShellAgent:
+        runtime = SimpleNamespace()
+
+    class _RecordingShell:
+        def __init__(self) -> None:
+            self.commands: list[str] = []
+
+        async def run(self, cmd: str, timeout: float = 30) -> str:
+            self.commands.append(cmd)
+            return "1 passed"
+
+    shell = _RecordingShell()
+    libs = SkillWriting(_NoShellAgent(), path=tmp_path, shell=shell)
+    assert libs.requires == ()
+    assert SkillWriting.requires == ("nemo.shell",)
+    await libs.create("rt_given", DESCRIPTION)
+    assert await libs.run_tests("rt_given") == "1 passed"
+    assert len(shell.commands) == 1 and "pytest" in shell.commands[0]
 
 
 @pytest.mark.asyncio

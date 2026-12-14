@@ -8,7 +8,7 @@ Stdlib-only — run with any python:
 
 What it does:
 1. creates ``results/arc_agi_3/nemo_solver/<ts>_<game>_<variant>/`` (+ ipc/),
-2. starts launcher.py as a headless subprocess (no TUI / tmux required),
+2. starts launcher.py as a headless subprocess (no tmux required),
 3. starts harness.py in this venv (the `arc` extra provides the arcade SDK),
 4. waits for the harness to finish and prints the result summary.
 """
@@ -162,30 +162,21 @@ def parse_args() -> argparse.Namespace:
         "absent); inproc: only the in-process guards; full: L3 OS namespace "
         "sandbox (needs user namespaces — fails closed if absent); off: no guards",
     )
-    # Per-cell OS sandbox (execution_backend="sandbox") for the CodeAct cells. This
-    # is ORTHOGONAL to --sandbox above (which isolates the whole agent process): it
-    # runs each generated cell in a guarded worker with a hard cell_timeout kill plus
-    # kernel-enforced memory/CPU/filesystem/network limits. Configured here (or via a
-    # run_multi `sandbox:` config block) rather than a hand-exported env var; the
-    # legacy ARC_SANDBOX_* env vars still work when these flags are absent.
-    p.add_argument(
+    from cell_config import REMOVED_CELL_SANDBOX, reject_cell_sandbox_environment
+
+    removed_flags = (
         "--sandbox-cells",
-        action="store_true",
-        help="run each CodeAct cell in a guarded worker process (hard cell_timeout, "
-        "memory/CPU caps, Landlock FS confinement, seccomp network block)",
-    )
-    p.add_argument(
         "--sandbox-workspace",
-        default=None,
-        help="writable workspace for sandboxed cells (default: the agent cwd)",
-    )
-    p.add_argument("--sandbox-mem-mb", type=int, default=4096, help="per-cell memory cap (MiB)")
-    p.add_argument("--sandbox-cpu-s", type=int, default=90, help="per-cell CPU-time cap (seconds)")
-    p.add_argument(
+        "--sandbox-mem-mb",
+        "--sandbox-cpu-s",
         "--sandbox-require",
-        action="store_true",
-        help="fail closed if Landlock/seccomp can't be enforced on this host",
     )
+    if any(arg.split("=", 1)[0] in removed_flags for arg in sys.argv[1:]):
+        p.error(REMOVED_CELL_SANDBOX)
+    try:
+        reject_cell_sandbox_environment()
+    except ValueError as error:
+        p.error(str(error))
     return p.parse_args()
 
 
@@ -208,7 +199,7 @@ def _load_dotenv() -> None:
     f = REPO_ROOT / ".env"
     if not f.exists():
         return
-    for line in f.read_text().splitlines():
+    for line in f.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -362,20 +353,8 @@ def main() -> int:
     otlp = os.environ.get("OTLP_ENDPOINT", "")
     if otlp:
         launcher_env["OTLP_ENDPOINT"] = otlp
-    # Translate the per-cell sandbox flags into the ARC_SANDBOX_* env the agent
-    # reads at import (solver_agent._arc_cell_config). Flags win over any inherited
-    # env; when no flag is given the inherited env (legacy path) passes through.
-    if args.sandbox_cells:
-        launcher_env["ARC_SANDBOX_CELLS"] = "1"
-        launcher_env["ARC_SANDBOX_MEM_MB"] = str(args.sandbox_mem_mb)
-        launcher_env["ARC_SANDBOX_CPU_S"] = str(args.sandbox_cpu_s)
-        if args.sandbox_workspace:
-            launcher_env["ARC_SANDBOX_WORKSPACE"] = args.sandbox_workspace
-        if args.sandbox_require:
-            launcher_env["ARC_SANDBOX_REQUIRE"] = "1"
-
     launcher_err = None  # opened here so the finally below can always close it safely
-    launcher_err = open(run_dir / "launcher.err", "w")
+    launcher_err = open(run_dir / "launcher.err", "w", encoding="utf-8")
     launcher = subprocess.Popen(
         launcher_cmd,
         cwd=str(REPO_ROOT),
@@ -391,7 +370,7 @@ def main() -> int:
     if args.reasoning_effort:
         llm_uri = f"{llm_uri}#{args.reasoning_effort}"
     if not llm_uri and (REPO_ROOT / ".env").exists():
-        for line in (REPO_ROOT / ".env").read_text().splitlines():
+        for line in (REPO_ROOT / ".env").read_text(encoding="utf-8").splitlines():
             if line.startswith("ARC_LLM_MODEL="):
                 llm_uri = line.split("=", 1)[1].strip()
                 break
@@ -550,7 +529,7 @@ def main() -> int:
 
     result_path = run_dir / "result.json"
     if result_path.exists():
-        result = json.loads(result_path.read_text())
+        result = json.loads(result_path.read_text(encoding="utf-8"))
         print(
             f"[run] finished: termination={result.get('termination_reason')} "
             f"levels={result.get('levels_completed')} "

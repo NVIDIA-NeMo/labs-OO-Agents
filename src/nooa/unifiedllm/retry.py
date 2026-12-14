@@ -16,6 +16,7 @@ from typing import Any, TypeVar
 
 from nooa.unifiedllm.admission import AdmissionError
 from nooa.unifiedllm.errors import EmptyContentError
+from nooa.unifiedllm.media_inputs import _http_status, rejected_media_kinds, sent_media_kinds
 from nooa.unifiedllm.retry_config import RetryConfig
 
 logger = logging.getLogger(__name__)
@@ -156,6 +157,19 @@ def _is_retryable_error(error: Exception, config: RetryConfig) -> tuple[bool, bo
     # Check for empty content error (if enabled)
     if isinstance(error, EmptyContentError) and config.retry_on_empty_content:
         return True, False
+
+    # A provider refusing an attachment fails the same way every time, also as
+    # HTTP 500 (the NVIDIA Inference Hub sends "Unsupported image format:
+    # svg+xml" and Bedrock "Could not process image" as 500): the client's
+    # media recovery replaces the attachment with a note instead. The same
+    # narrow predicate decides both; a plain 5xx stays retryable. A 5xx counts
+    # only if the request sent media of the refused kind (``sent_media_kinds``,
+    # set by the client): "Failed to load the PDF" on a text-only request is
+    # the server's problem and is retried.
+    kinds = rejected_media_kinds(error)
+    status = _http_status(error)
+    if kinds and (status is None or status < 500 or kinds & sent_media_kinds.get()):
+        return False, False
 
     # Inspect structured status data before falling back to message heuristics.
     # LiteLLM and OpenAI APIStatusError subclasses expose ``.status_code``

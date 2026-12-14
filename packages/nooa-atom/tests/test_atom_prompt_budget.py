@@ -211,11 +211,13 @@ RESULT = (
 # new messages until it ends." bullet (2026-11-10, Shell deadline handover):
 # handle system / total 22,541 / 23,874 -> 22,597 / 23,930 (only handle's role).
 LIMITS = {
-    (ATOM, "handle"): (22_700, 24_000),
-    (ATOM, "handle_batch"): (22_500, 23_900),
-    (ATOM, "handle_work"): (22_700, 24_100),
-    (ATOM, "handle_orchestrate"): (22_800, 24_200),
+    (ATOM, "handle"): (22_700, 24_200),
+    (ATOM, "handle_batch"): (22_500, 24_100),
+    (ATOM, "handle_work"): (22_700, 24_300),
+    (ATOM, "handle_orchestrate"): (22_800, 24_400),
 }
+# Total limits raised by 200 on 2026-11-26 for the live-context snapshot note that
+# opens the trailing <context> message under the default ``append`` policy.
 # The bench guard's system-prompt ceiling; every agent stays under it.
 # Raised from 20,000 for the Done(message=...) guidance (2026-10-29, see above),
 # then from 21,200 to 22,600 for self.jobs.after/every/tail (2026-10-30), and
@@ -239,11 +241,14 @@ LIVE_NAMES_LINE = (
 # Raised to 3,250 for the #517 Shell snippet (2026-11-03, user decision): the first
 # sentence shows both forms, wait (sh.run) and background (self.jobs.launch);
 # descriptions 3,136 -> 3,198.
-TOOL_DESCRIPTION_CHAR_LIMIT = 3_250
+# Raised to 3,310 for the helper-docstring sentence (2026-11-30, user decision):
+# Atom lost helper contracts across summaries (w32q1, hl1); descriptions -> 3,273.
+TOOL_DESCRIPTION_CHAR_LIMIT = 3_310
 TOOL_SCHEMA_JSON_CHAR_LIMIT = 100
 # Raised to 3,350 with the description limit (2026-10-31; JSON 3,087 -> 3,331).
 # Raised to 3,450 with it (2026-11-03; JSON 3,331 -> 3,395).
-TOOL_PAYLOAD_JSON_CHAR_LIMIT = 3_450
+# Raised to 3,530 with it (2026-11-30; JSON -> 3,471).
+TOOL_PAYLOAD_JSON_CHAR_LIMIT = 3_530
 
 
 @pytest.fixture(autouse=True)

@@ -2,36 +2,150 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import asyncio
+import copy
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from importlib.metadata import version as distribution_version
 from typing import Any, Literal, override
 
-import httpx
+import httpx2
 from mcp import (
     ClientSession,
     StdioServerParameters,
     stdio_client,
 )
 from mcp.client.sse import sse_client
-from mcp.client.streamable_http import streamable_http_client
+from mcp.client.streamable_http import MCP_SESSION_ID, streamable_http_client
 
 # Establishing the connection is not a tool call, so it keeps its own short budget.
 # Matches the connect timeout the MCP SDK's own SSE transport defaults to.
 CONNECT_TIMEOUT_SECONDS = 5.0
+# The SDK leaves a timed-out call's POST open. Unbounded, a server stuck for good hangs every later
+# call with no limit and fills the connection pool; at the call timeout + this grace, a slow call
+# costs neither its sibling nor the session unless its POST hangs a full minute past its timeout.
+STUCK_REQUEST_GRACE_SECONDS = 60.0
 
-# MCP 1.x accepts ``timedelta`` while MCP 2.x accepts numeric seconds. Keep
-# NOOA's public timeout API stable and adapt only at the SDK boundary.
-_MCP_READ_TIMEOUT_USES_FLOAT = int(distribution_version("mcp").split(".", 1)[0]) >= 2
+
+class SessionExpired(ConnectionError):
+    """The server no longer knows a stateful session: it answered a POST that carried its
+    ``Mcp-Session-Id`` with HTTP 404 (``SessionWatch``)."""
 
 
-def _session_read_timeout(timeout: timedelta) -> Any:
-    """Return the timeout representation expected by the installed MCP SDK."""
-    if _MCP_READ_TIMEOUT_USES_FLOAT:
-        return timeout.total_seconds()
-    return timeout
+class SessionWatch:
+    """Marks a streamable-HTTP session dead where the SDK would keep using it.
+
+    The SDK reports a failed POST to its call itself (a JSON-RPC error body as it is, a 404 as
+    "Session terminated", any other HTTP error as "Server returned an error response"), but it
+    keeps the session open. Two answers mean that every later call on it fails the same way, so
+    the session must be replaced (``MCPTool`` then opens a new one):
+
+    - HTTP 404 to a POST that carried the server's ``Mcp-Session-Id``: the server forgot the
+      session (``SessionExpired``). A stateless server issues no ID; its 404 answers that request
+      alone.
+    - HTTP 401 to a POST of a client without an ``httpx2.Auth``: its token is no longer good, and
+      only a new session (whose opening is refused, which refreshes the token) gets a new one.
+      With an ``httpx2.Auth`` (the SDK's OAuth provider) the 401 is that flow's to handle.
+
+    ``watch(client)`` adds one response event hook to the session's ``httpx2.AsyncClient``;
+    ``attach`` puts on the SDK session what ``MCPTool`` reads: ``nooa_failed``, a future whose
+    result is the error that ended the session. ``session_id`` is the server's ``Mcp-Session-Id``,
+    which the SDK's transport does not hand out.
+    """
+
+    def __init__(self) -> None:
+        self.failed: asyncio.Future[BaseException] = asyncio.get_running_loop().create_future()
+        self.session_id: str | None = None
+
+    def fail(self, exc: BaseException) -> None:
+        """Report that the session ended with ``exc``; the first report counts."""
+        if not self.failed.done():
+            self.failed.set_result(exc)
+
+    def failure(self) -> BaseException | None:
+        """The error the session ended with, once it did."""
+        return self.failed.result() if self.failed.done() else None
+
+    def watch(self, client: httpx2.AsyncClient) -> httpx2.AsyncClient:
+        """Show the watch each answer ``client`` gets (a public httpx2 response event hook)."""
+        authorizes = client.auth is not None
+
+        async def seen(response: httpx2.Response) -> None:
+            request = response.request
+            if response.is_success and response.headers.get(MCP_SESSION_ID):
+                self.session_id = response.headers[MCP_SESSION_ID]
+            if request.method != "POST":
+                return
+            if response.status_code == httpx2.codes.UNAUTHORIZED and not authorizes:
+                self.fail(
+                    httpx2.HTTPStatusError(
+                        f"HTTP 401 {response.reason_phrase} from {request.url}",
+                        request=request,
+                        response=response,
+                    )
+                )
+            elif response.status_code == httpx2.codes.NOT_FOUND and request.headers.get(
+                MCP_SESSION_ID
+            ):
+                self.fail(
+                    SessionExpired(
+                        "the MCP server no longer knows the session: it answered a message the "
+                        "client sent with HTTP 404"
+                    )
+                )
+
+        client.event_hooks["response"].append(seen)
+        return client
+
+    def attach(self, session: Any) -> None:
+        session.nooa_failed = self.failed
+
+
+@asynccontextmanager
+async def open_watched_session(
+    url: str,
+    watch: SessionWatch,
+    make_session: Callable[[Any, Any], ClientSession],
+    *,
+    headers: dict[str, str] | None,
+    call_timeout: float,
+    auth: httpx2.Auth | None = None,
+) -> AsyncGenerator[ClientSession, None]:
+    """Open a streamable-HTTP session that ``watch`` watches; yield the SDK's session once open.
+
+    ``make_session(read, write)`` makes the SDK's session over the transport's streams. Its
+    httpx2 client waits ``CONNECT_TIMEOUT_SECONDS`` to connect and reads for ``call_timeout`` +
+    ``STUCK_REQUEST_GRACE_SECONDS``: the SDK's request timeout is a call's clock, and the read
+    timeout (which ends the whole transport) only a stuck server's. An opening the watch saw refused with HTTP 401 raises
+    that ``httpx2.HTTPStatusError`` (the SDK reports it as "Server returned an error response"),
+    so that the token can be refreshed.
+    """
+    http_client = watch.watch(
+        httpx2.AsyncClient(
+            headers=headers or None,
+            timeout=httpx2.Timeout(
+                None,
+                connect=CONNECT_TIMEOUT_SECONDS,
+                read=call_timeout + STUCK_REQUEST_GRACE_SECONDS,
+            ),
+            auth=auth,
+        )
+    )
+    async with (
+        http_client,
+        streamable_http_client(url=url, http_client=http_client) as (read, write),
+        make_session(read, write) as session,
+    ):
+        try:
+            await session.initialize()
+        except Exception as exc:
+            failure = watch.failure()
+            if failure is None:
+                raise
+            raise failure from exc
+        watch.attach(session)
+        yield session
 
 
 class MCPBaseClient(ABC):
@@ -86,6 +200,10 @@ class MCPSSEClient(MCPBaseClient):
         headers: Optional custom HTTP headers to include in requests (e.g., for authentication)
     """
 
+    # The SDK's SSE transport reports a refused POST (an HTTP 401 or 500) to nobody: it only ends
+    # its writer. The call waits for its timeout, the next call fails at once ("Connection
+    # closed"), and the one after opens a new session.
+
     def __init__(
         self,
         url: str,
@@ -126,10 +244,10 @@ class MCPSSEClient(MCPBaseClient):
         """Establish a session with an MCP SSE server within an async context.
 
         Raises:
-            httpx.ConnectError: If connection to server fails (network error, DNS failure)
-            httpx.TimeoutException: If connection times out
-            httpx.HTTPStatusError: If server returns HTTP error (e.g., 401, 500)
-            RuntimeError: If session initialization fails (MCP protocol error)
+            httpx2.ConnectError: If connection to server fails (network error, DNS failure)
+            httpx2.TimeoutException: If connection times out
+            httpx2.HTTPStatusError: If server returns HTTP error (e.g., 401, 500)
+            MCPError: If the server answers ``initialize`` with an error, or it times out
         """
         async with (
             sse_client(
@@ -139,7 +257,7 @@ class MCPSSEClient(MCPBaseClient):
             ClientSession(
                 read,
                 write,
-                read_timeout_seconds=_session_read_timeout(self._tool_call_timeout),
+                read_timeout_seconds=self._tool_call_timeout.total_seconds(),
             ) as session,
         ):
             await session.initialize()
@@ -220,7 +338,7 @@ class MCPStdioClient(MCPBaseClient):
             ClientSession(
                 read,
                 write,
-                read_timeout_seconds=_session_read_timeout(self._tool_call_timeout),
+                read_timeout_seconds=self._tool_call_timeout.total_seconds(),
             ) as session,
         ):
             await session.initialize()
@@ -245,8 +363,9 @@ class MCPStreamableHTTPClient(MCPBaseClient):
         super().__init__(tool_call_timeout=tool_call_timeout)
         self._url = url
         self._headers = headers or {}
-        # Callback to retrieve MCP session ID from the transport layer
-        self._get_mcp_session_id: Callable[[], str | None] | None = None
+        # The watches of the sessions open now, oldest first (a retired session may still drain
+        # its calls while the next one is open): ``mcp_session_id`` reads the newest.
+        self._watches: list[SessionWatch] = []
 
     @property
     def transport(self) -> Literal["sse", "stdio", "streamable-http"]:
@@ -280,11 +399,21 @@ class MCPStreamableHTTPClient(MCPBaseClient):
         which can be used for correlating backend sessions with MCP server sessions.
 
         Returns:
-            The MCP session ID string, or None if not connected or not available.
+            The MCP session ID string of the newest open session, or None if not connected or
+            not available.
         """
-        if self._get_mcp_session_id is not None:
-            return self._get_mcp_session_id()
-        return None
+        return self._watches[-1].session_id if self._watches else None
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> MCPStreamableHTTPClient:
+        # A copy has the configuration, not the open sessions: their watches hold futures of
+        # the loop they run on, which cannot be copied, and belong to this client's sessions.
+        clone = object.__new__(type(self))
+        memo[id(self)] = clone
+        for key, value in self.__dict__.items():
+            if key != "_watches":
+                setattr(clone, key, copy.deepcopy(value, memo))
+        clone._watches = []
+        return clone
 
     @asynccontextmanager
     @override
@@ -292,44 +421,28 @@ class MCPStreamableHTTPClient(MCPBaseClient):
         """Establish a session with an MCP server via streamable-http within an async context.
 
         Raises:
-            httpx.ConnectError: If connection to server fails (network error, DNS failure)
-            httpx.TimeoutException: If connection times out
-            httpx.HTTPStatusError: If server returns HTTP error (e.g., 401 Unauthorized, 500)
-            RuntimeError: If session initialization fails (MCP protocol error)
+            httpx2.ConnectError: If connection to server fails (network error, DNS failure)
+            httpx2.TimeoutException: If connection times out
+            httpx2.HTTPStatusError: If the server refuses the opening with HTTP 401
+            MCPError: If the server answers ``initialize`` with an error (an HTTP error other
+                than 401 reads "Server returned an error response"), or it times out
         """
-        # Create httpx client with custom headers.
-        # streamable_http_client expects a pre-configured httpx.AsyncClient, so this
-        # client's timeouts are the only ones that apply: the transport has no timeout
-        # arguments of its own to fall back on. Reading the response has to be allowed
-        # to take as long as a tool call may take, or a slow tool's reply arrives on a
-        # stream httpx already abandoned and the caller waits forever.
-        http_client = httpx.AsyncClient(
-            headers=self._headers if self._headers else None,
-            timeout=httpx.Timeout(
-                self._tool_call_timeout.total_seconds(),
-                connect=CONNECT_TIMEOUT_SECONDS,
-            ),
-        )
-
+        seconds = self._tool_call_timeout.total_seconds()
+        watch = SessionWatch()
+        # The SDK's transport keeps the session ID to itself; the watch reads its header.
+        self._watches.append(watch)
         try:
-            async with (
-                http_client,
-                streamable_http_client(url=self._url, http_client=http_client) as transport_streams,
-            ):
-                read, write = transport_streams[:2]
-                get_session_id = transport_streams[2] if len(transport_streams) > 2 else None
-                # Store the session ID callback for later retrieval
-                self._get_mcp_session_id = get_session_id
-                async with ClientSession(
-                    read,
-                    write,
-                    read_timeout_seconds=_session_read_timeout(self._tool_call_timeout),
-                ) as session:
-                    await session.initialize()
-                    yield session
+            async with open_watched_session(
+                self._url,
+                watch,
+                lambda read, write: ClientSession(read, write, read_timeout_seconds=seconds),
+                headers=self._headers,
+                call_timeout=seconds,
+            ) as session:
+                yield session
         finally:
-            # Clear the session ID callback when disconnected
-            self._get_mcp_session_id = None
+            # A session that closes takes only its own ID away, not a newer session's.
+            self._watches.remove(watch)
 
 
 def create_mcp_client(

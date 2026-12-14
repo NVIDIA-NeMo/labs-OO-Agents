@@ -28,6 +28,7 @@ from nooa.decisions.client import (
     InvalidDecisionResponseError,
     ScoreAnswer,
 )
+from nooa.errors import ProviderRefusalError
 
 if TYPE_CHECKING:
     from nooa.unifiedllm.unifiedllm import UnifiedLLM
@@ -80,6 +81,8 @@ class LLMDecisionModel(DecisionModel):
         Raises:
             ValueError: If the request has image attachments.
             InvalidDecisionResponseError: If no reply matches the response schema.
+            ProviderRefusalError: If the provider refuses the request; it is
+                not retried.
         """
         if request.attachments:
             raise ValueError(
@@ -110,6 +113,15 @@ class LLMDecisionModel(DecisionModel):
                 # that as an invalid reply. Other client errors propagate.
                 error = exc
                 continue
+            if getattr(response, "refused", False) is True:
+                # Retrying is refused again, and text sent with a refusal is
+                # not an answer even when it matches the schema.
+                reason = response.provider_finish_reason
+                raise ProviderRefusalError(
+                    f"Chat model {self.model!r} refused the decision request "
+                    f"(finish reason {reason!r}).",
+                    provider_finish_reason=reason,
+                )
             try:
                 parsed = _parse_reply(response, output_model)
             except (ValidationError, ValueError) as exc:

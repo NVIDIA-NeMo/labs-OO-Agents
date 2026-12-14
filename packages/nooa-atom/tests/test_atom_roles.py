@@ -264,7 +264,7 @@ async def test_workspace_is_static_and_only_names_a_distinct_search_root(tmp_pat
         assert agent.context["workspace_state"] == initial
         from nooa_atom.tools.repo_tools import RepoTools
 
-        agent.repo = RepoTools(root=tmp_path / "other", session=agent.shell.session)
+        agent.repo = RepoTools(root=tmp_path / "other", session=agent._workspace_shell.session)
         agent._install_context()
         assert "Repository root:" in agent.context["workspace_state"]
         assert str(tmp_path / "other") in agent.context["workspace_state"]
@@ -294,7 +294,7 @@ async def test_workspace_shell_and_python_paths_remain_independent(tmp_path, mon
         async with Shell(workspace) as shell:
             await shell.run("cd sub")
             assert (await shell.run("cat marker")).stdout == "shell"
-            assert Path("marker").read_text() == "python"
+            assert Path("marker").read_text(encoding="utf-8") == "python"
             assert (await agent.files.read("marker")).text == "workspace"
         assert "Python paths use cell cwd, not Shell cwd." in agent.context["workspace_state"]
     finally:
