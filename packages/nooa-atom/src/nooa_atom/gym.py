@@ -194,19 +194,36 @@ async def _connect_mcp_grants(
     servers = getattr(getattr(session._agent, "skills", None), "mcp", None)
     if servers is None:
         raise MCPGrantError("the Atom session has no MCP servers to connect granted servers to")
+    # Check every name before connecting any server: a required grant refused for its name must
+    # not come after an earlier grant's command has already run.
+    refused: dict[str, str] = {}
+    for name in grants:
+        # A name the workspace already configures (or a server already connected) is not the
+        # grant: refuse it rather than shadow or disconnect that server.
+        if name in servers.discovered() or name in servers.connected():
+            refused[name] = f"the name {name!r} is already used by a configured MCP server"
+            continue
+        try:
+            # Refuses a name the agent already uses (self.skills, self.llm, ...); its message
+            # carries names only.
+            servers._validate_attach_name(name)
+        except ValueError as clash:
+            refused[name] = str(clash)
+    for name, reason in refused.items():
+        if grants[name][1]:
+            raise MCPGrantError(
+                f"required MCP server {name!r} granted to this rollout did not connect: {reason}"
+            )
+        logger.warning(
+            "Optional MCP server %r granted to this rollout did not connect: %s; continuing",
+            name,
+            reason,
+        )
     for name, (definition, required) in grants.items():
+        if name in refused:
+            continue
         registered = False
         try:
-            # A name the workspace already configures (or a server already connected)
-            # is not the grant: refuse it rather than shadow or disconnect that server.
-            if name in servers.discovered() or name in servers.connected():
-                raise MCPGrantError(f"the name {name!r} is already used by a configured MCP server")
-            try:
-                # Refuses a name the agent already uses (self.skills, self.llm, ...);
-                # its message carries names only.
-                servers._validate_attach_name(name)
-            except ValueError as clash:
-                raise MCPGrantError(str(clash)) from None
             servers.register(
                 name,
                 url=definition.get("url"),

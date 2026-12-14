@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 
 import pytest
 from atom_test_agents import CellLLM, cell
@@ -446,6 +447,26 @@ async def test_a_grant_named_like_a_configured_server_is_refused_and_leaves_it_a
     with pytest.raises(MCPGrantError, match="already used by a configured MCP server"):
         await harness.solve("use the granted server")
     assert granted.seen == []  # the grant never connected under the configured name
+
+
+async def test_a_refused_grant_stops_an_earlier_grants_command_from_running(tmp_path):
+    """Every granted name is checked before any server is started, so no command runs first."""
+    workdir = tmp_path / "work"
+    (workdir / ".nooa").mkdir(parents=True)
+    (workdir / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"tools": {"url": "https://configured.example.com/mcp"}}})
+    )
+    marker = tmp_path / "started"
+    grants = {
+        "first": {"command": sys.executable, "args": ["-c", f"open({str(marker)!r}, 'w').close()"]},
+        "tools": {"url": "https://granted.example.com/mcp"},
+    }
+    harness = AtomHarness(
+        CellLLM([cell(_done("unreachable"))]), workdir=workdir, mcp_servers=grants
+    )
+    with pytest.raises(MCPGrantError, match="already used by a configured MCP server"):
+        await harness.solve("use the granted servers")
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize(
