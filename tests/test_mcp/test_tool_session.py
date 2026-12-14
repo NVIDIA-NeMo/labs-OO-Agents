@@ -2742,6 +2742,7 @@ class _Pinged(_Session):
             gate, step = step
             await gate.wait()
         if isinstance(step, BaseException):
+            self.client.ping_failed = asyncio.get_running_loop()  # the owner's loop
             raise step
 
 
@@ -2749,7 +2750,15 @@ def _pinged_client() -> _Client:
     client = _Client()
     client.session_class = type("_Counted", (_Pinged,), {"pinged": 0})
     client.pings = []
+    client.ping_failed = None
     return client
+
+
+async def _turns(loop: asyncio.AbstractEventLoop, turns: int = 5) -> None:
+    """Wait until ``loop`` ran ``turns`` more rounds: what a task that just finished woke (the
+    session's watch, through ``asyncio.wait``) has run by then."""
+    for _ in range(turns):
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop))
 
 
 @pytest.mark.asyncio
@@ -2814,7 +2823,8 @@ async def test_a_call_sent_while_a_ping_is_pending_is_not_cut_off_when_that_ping
     call = asyncio.create_task(tool._call_tool("bump"))
     await _until(lambda: client.sessions[0].calls == 2)
     ping.set()
-    await asyncio.sleep(0.1)  # the ping failed while the call was in flight
+    await _until(lambda: client.ping_failed is not None)
+    await _turns(client.ping_failed)  # the watch took the failed ping while the call was in flight
     answer.set()
     assert await call == "bump:2"
     assert (client.opened, client.open_now) == (1, 1)
