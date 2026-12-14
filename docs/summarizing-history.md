@@ -79,7 +79,10 @@ except SummarizationError as error:
 
 The method call that sent the over-budget request ends with
 `SummarizationError`. Strategies do not retry it, and the runtime's request
-recoveries (for example the context-window recovery) do not handle it. The
+recoveries (for example the context-window recovery) do not handle it. When
+that method was called from a cell of another method, the cell gets the error
+like any other exception; the outer method ends with `SummarizationError` at
+its own next request over the budget. The
 option covers the summary request and the check of its reply, including the
 retry with `tool_choice="none"`: a summary counts as failed only when its last
 attempt fails. If the
