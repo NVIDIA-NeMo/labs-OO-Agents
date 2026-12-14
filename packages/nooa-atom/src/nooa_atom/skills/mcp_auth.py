@@ -10,10 +10,13 @@ answers 401. This module supplies the three pieces it asks for:
   ``~/.config/nooa/mcp_oauth.json`` (readable by the user only), one entry
   per server URL.
 - ``PastedSignIn`` is the redirect and callback handler pair. It never opens
-  a browser or listens on a port, because a sandbox cannot receive a
-  loopback callback. It keeps the sign-in link for the host to show; the
-  person opens it, signs in, and pastes the address the browser was sent to
-  (it fails to load; only its ``code`` and ``state`` matter).
+  a browser. It keeps the sign-in link for the host to show; the person
+  opens it, signs in, and pastes the address the browser was sent to (it
+  fails to load; only its ``code`` and ``state`` matter).
+- ``LoopbackCallback`` catches that address instead when the host's client
+  opens the link on this machine (ACP URL elicitation): a one-off listener
+  on ``127.0.0.1:<ephemeral port>/callback`` that hands it to
+  ``PastedSignIn.complete``.
 - ``AuthorizedHTTPClient`` is a core ``MCPBaseClient`` whose HTTP requests
   go through the provider.
 """
@@ -22,14 +25,17 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import hmac
+import html
 import json
+import logging
 import os
 import re
 import tempfile
 import threading
 import time
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from datetime import timedelta
 from pathlib import Path
@@ -59,11 +65,14 @@ from mcp.shared.auth import (
 )
 from mcp.shared.exceptions import MCPError
 from mcp.types import REQUEST_TIMEOUT
+from pydantic import AnyUrl
 
 from nooa._platform import require_posix
 from nooa.mcp import MCPBaseClient
 from nooa.mcp.client import SessionWatch, open_watched_session
 from nooa.paths import get_user_dir
+
+logger = logging.getLogger(__name__)
 
 # Where the browser is sent after sign-in. Nothing listens there: the person
 # copies the address from the browser. Some gateways reject 127.0.0.1.
@@ -321,12 +330,23 @@ class FileTokenStorage:
                 # An older SDK model must not erase the native issuer when
                 # round-tripping the very same registration.
                 fields["client_info"]["issuer"] = previous_issuer
+            if isinstance(previous, dict) and previous.get("client_id") != client_info.client_id:
+                # A new registration (use_redirect_uri dropped the old one):
+                # the old client's tokens must not be refreshed with its id.
+                fields.update(tokens=None, expires_at=None)
             if isinstance(tokens, dict) and tokens.get("refresh_token") and not entry.get("issuer"):
                 # SDK step-up may persist a registration before new tokens.
                 # Derive this binding from the same locked snapshot we update.
                 if previous_issuer:
                     fields["issuer"] = previous_issuer
             self._update_locked(**fields)
+
+
+def same_state(expected: str | None, state: str | None) -> bool:
+    """Whether a callback's ``state`` is the waiting sign-in's (constant time, any text)."""
+    if not expected or not state:
+        return False
+    return hmac.compare_digest(expected.encode(), state.encode())
 
 
 class SignInTimeoutError(TimeoutError):
@@ -399,10 +419,31 @@ class PastedSignIn:
         self.url_ready = _ThreadSafeEvent()
         self._timeout = timeout
         self._waiting = False
+        # The loopback listener catching this sign-in's redirect, if any.
+        self.listener: LoopbackCallback | None = None
+        # A URL-mode sign-in was tried for this handler pair (only its first one).
+        self.url_mode_tried = False
         self._budgets: dict[asyncio.Timeout, float] = {}
         self._pasted: concurrent.futures.Future[tuple[str, str | None, str | None]] = (
             concurrent.futures.Future()
         )
+
+    @property
+    def state(self) -> str | None:
+        """The ``state`` of the last sign-in's link (its redirect carries it back), or ``None``.
+
+        Kept once the address came back (``answered``) and after the sign-in
+        succeeded, so a later paste of that address is still recognised;
+        ``None`` once it was cancelled or timed out.
+        """
+        if self.url is None:
+            return None
+        return parse_qs(urlsplit(self.url).query).get("state", [None])[0]
+
+    @property
+    def answered(self) -> bool:
+        """Whether the current flow got its address (or ended): ``complete`` would refuse it."""
+        return self._pasted.done()
 
     async def redirect(self, url: str) -> None:
         # One handler pair serves every sign-in of the client's lifetime (a
@@ -430,9 +471,11 @@ class PastedSignIn:
             return AuthorizationCodeResult(code=code, state=state, iss=issuer)
         except TimeoutError:
             self.cancel()
+            minutes = self._timeout / 60
+            waited = f"{minutes:g} minutes" if minutes >= 1 else f"{self._timeout:g} seconds"
             raise SignInTimeoutError(
-                f"The sign-in was not completed within {self._timeout:g} seconds; "
-                "connect again to start a new one."
+                f"the sign-in was not finished within {waited}; approve or connect the "
+                "server again for a new sign-in link"
             ) from None
         except asyncio.CancelledError:
             self.cancel()
@@ -440,6 +483,7 @@ class PastedSignIn:
         finally:
             self._waiting = False
             self.url_ready.clear()
+            self._close_listener()
             for budget, remaining in self._budgets.items():
                 if not budget.expired():
                     budget.reschedule(loop.time() + remaining)
@@ -462,6 +506,16 @@ class PastedSignIn:
         """Invalidate a callback belonging to a stopped or expired connection."""
         self._pasted.cancel()
         self.url = None
+        self._close_listener()
+
+    def _close_listener(self) -> None:
+        if self.listener is not None:
+            self.listener.close()
+
+    def fail(self, error: BaseException) -> None:
+        """End a waiting callback with ``error`` (the browser came back without a code)."""
+        if not self._pasted.done():
+            self._pasted.set_exception(error)
 
     def complete(self, pasted: str) -> None:
         """Take the pasted redirect address; ``ValueError`` if it holds no code."""
@@ -497,6 +551,117 @@ class PastedSignIn:
             ) from None
 
 
+_PAGE = """<!doctype html>
+<html><head><meta charset="utf-8"><title>{title}</title></head>
+<body style="font-family: sans-serif; margin: 3em"><p>{text}</p></body></html>
+"""
+# How long the listener waits for one request's head (a stalled connection).
+_REQUEST_HEAD_SECONDS = 10.0
+
+
+class LoopbackCallback:
+    """A one-off listener on ``127.0.0.1:<ephemeral port>/callback`` for one sign-in.
+
+    ``start`` binds it and sets ``redirect_uri``. The first ``GET /callback``
+    whose ``state`` is the waiting sign-in's goes to ``signin.complete`` (the
+    SDK checks it again and exchanges the code); the browser gets a short page,
+    and the listener closes. Any other request gets "not found" and the
+    listener keeps waiting. A matching address without a code, or with an
+    ``error``, fails the sign-in. ``PastedSignIn`` also closes it when its sign-in ends
+    (completed, cancelled or timed out). Neither the address nor its code is
+    logged.
+    """
+
+    def __init__(self, signin: PastedSignIn, server_name: str) -> None:
+        self._signin = signin
+        self._server_name = server_name
+        self._server: asyncio.Server | None = None
+        self._closed = False
+        self.redirect_uri: str | None = None
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    async def start(self) -> str:
+        """Bind the listener; return its redirect address. ``OSError`` if it cannot bind."""
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        port = self._server.sockets[0].getsockname()[1]
+        self.redirect_uri = f"http://127.0.0.1:{port}/callback"
+        self._signin.listener = self
+        return self.redirect_uri
+
+    def close(self) -> None:
+        """Stop listening (repeatable); a request being answered still gets its page."""
+        self._closed = True
+        if self._server is not None:
+            self._server.close()
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            try:
+                async with asyncio.timeout(_REQUEST_HEAD_SECONDS):
+                    line = await reader.readline()
+                    for _ in range(100):  # the headers; nothing in them matters
+                        header = await reader.readline()
+                        if header in (b"\r\n", b"\n", b""):
+                            break
+            except (TimeoutError, ValueError, ConnectionError):
+                return
+            parts = line.decode("latin-1").split()
+            if self._closed or len(parts) < 2 or parts[0] != "GET":
+                await self._reply(writer, 404, "Not found", "Nothing is waiting here.")
+                return
+            target = urlsplit(parts[1])
+            state = parse_qs(target.query).get("state", [None])[0]
+            # Only the waiting sign-in's own redirect may end it: another
+            # local process reaching the port must not.
+            if target.path != "/callback" or not same_state(self._signin.state, state):
+                await self._reply(writer, 404, "Not found", "Nothing is waiting here.")
+                return
+            self.close()
+            name = html.escape(self._server_name)
+            try:
+                self._signin.complete(f"{self.redirect_uri}?{target.query}")
+            except ValueError as exc:
+                self._signin.fail(exc)
+                await self._reply(
+                    writer,
+                    400,
+                    "Sign-in failed",
+                    f"Signing in to {name} did not work: {html.escape(str(exc))}",
+                )
+                return
+            # The SDK still checks the response and exchanges the code.
+            await self._reply(
+                writer,
+                200,
+                "Sign-in response received",
+                f"Sign-in response for {name} received. Return to the client for the result.",
+            )
+        except Exception:  # a broken browser connection must not end the sign-in task
+            logger.debug("The sign-in callback listener could not answer a request")
+        finally:
+            writer.close()
+
+    @staticmethod
+    async def _reply(writer: asyncio.StreamWriter, status: int, title: str, text: str) -> None:
+        body = _PAGE.format(title=title, text=text).encode()
+        reason = {200: "OK", 400: "Bad Request", 404: "Not Found"}[status]
+        writer.write(
+            (
+                f"HTTP/1.1 {status} {reason}\r\n"
+                "Content-Type: text/html; charset=utf-8\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Cache-Control: no-store\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode()
+            + body
+        )
+        with suppress(ConnectionError):
+            await writer.drain()
+
+
 class RefreshMetadataAbsent(OAuthFlowError):
     """PRM candidates are genuinely absent; validated same-origin manual auth is safe.
 
@@ -514,6 +679,34 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
     uses SDK parsers/resource validation and never sends credentials. A refresh
     requires discovered metadata, never the SDK's resource-origin /token guess.
     """
+
+    # Awaited right before the SDK starts a sign-in (a 401, or a 403 asking
+    # for more scope): the host may pick that sign-in's redirect address with
+    # ``use_redirect_uri``. ``None``: the redirect address stays as it is.
+    before_sign_in: Callable[[], Awaitable[None]] | None = None
+
+    def use_redirect_uri(self, redirect_uri: str) -> None:
+        """Send the next sign-in's browser to ``redirect_uri``.
+
+        The authorization link and the token exchange both read the client
+        metadata, so they use the same address. A stored registration that
+        does not list it is dropped, so the SDK registers the client again
+        (not done for a client ID configured in advance).
+        """
+        self.context.client_metadata.redirect_uris = [AnyUrl(redirect_uri)]
+        storage = self.context.storage
+        if isinstance(storage, FileTokenStorage):
+            storage.redirect_uri = redirect_uri
+        client = self.context.client_info
+        if client is None or (
+            isinstance(storage, FileTokenStorage)
+            and storage._client_id is not None
+            and client.client_id == storage._client_id
+        ):
+            return
+        registered = {str(uri) for uri in client.redirect_uris or ()}
+        if str(AnyUrl(redirect_uri)) not in registered:
+            self.context.client_info = None
 
     async def _initialize(self) -> None:
         storage = self.context.storage
@@ -948,6 +1141,20 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                     asm_urls.clear()
                 else:
                     await self._guard_full_discovery(pending, response, prm_urls, asm_urls)
+                if (
+                    pending is request
+                    and self.before_sign_in is not None
+                    and (
+                        response.status_code == 401
+                        or (
+                            response.status_code == 403
+                            and oauth_utils.extract_field_from_www_auth(response, "error")
+                            == "insufficient_scope"
+                        )
+                    )
+                ):
+                    # The SDK registers (if needed) and builds the link next.
+                    await self.before_sign_in()
                 # Failed refresh or a repeated 401 goes to the SDK's manual flow.
                 pending = await flow.asend(response)
                 if pending is request and not self.context.current_tokens:
@@ -968,7 +1175,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
 
 def oauth_provider(
     signin: PastedSignIn, storage: FileTokenStorage, *, scope: str | None = None
-) -> OAuthClientProvider:
+) -> DiscoveringOAuthClientProvider:
     """The SDK provider for ``storage.server_url``, signing in through ``signin``."""
     metadata = OAuthClientMetadata(
         client_name="NOOA",

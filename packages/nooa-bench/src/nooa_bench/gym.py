@@ -22,6 +22,7 @@ its own binder.
 
 from __future__ import annotations
 
+import ast as _ast
 import asyncio
 import functools
 import inspect
@@ -195,6 +196,44 @@ def _response_text(response: dict[str, Any] | None) -> str:
                 str(c.get("text", "")) for c in item.get("content") or [] if isinstance(c, dict)
             ]
     return "".join(parts)
+
+
+def _answer_strings(response: dict[str, Any] | None) -> list[str]:
+    """Every text a reply could carry an answer in: its message text, and the strings in its tool calls.
+
+    A model may answer a summary request through a tool call: a ``return_result`` call, or a code
+    cell that returns a string literal. The arguments' own strings are listed, and for an
+    argument that is Python source, its string literals. Nothing is run.
+    """
+    found = [_response_text(response)]
+
+    def collect(value: Any) -> None:
+        if isinstance(value, str):
+            found.append(value)
+            try:
+                tree = _ast.parse(value)
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                return
+            found.extend(
+                node.value
+                for node in _ast.walk(tree)
+                if isinstance(node, _ast.Constant) and isinstance(node.value, str)
+            )
+        elif isinstance(value, dict):
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    for item in (response or {}).get("output") or []:
+        if not (isinstance(item, dict) and item.get("type") == "function_call"):
+            continue
+        try:
+            collect(json.loads(item.get("arguments") or "null"))
+        except (ValueError, RecursionError):
+            continue
+    return found
 
 
 class _PolicySlot:
@@ -684,8 +723,12 @@ async def connect_mcp_servers(
 
     For agents that have no way of their own to take MCP servers. An agent whose constructor
     names ``mcp_servers`` (Atom's harness) is handed the grants instead; see the worker.
+
+    Each tool keeps one session open from its first call. The caller closes the tools when the
+    episode ends (``nooa.mcp.close_tool`` or ``release_tool``); when this function raises, it
+    has released the ones it had connected.
     """
-    from nooa.mcp import MCPManager
+    from nooa.mcp import MCPManager, release_tool
 
     connected: dict[str, Any] = {}
     owners: dict[str, str] = {}
@@ -710,17 +753,19 @@ async def connect_mcp_servers(
                 url,
                 headers=dict(grant.get("headers") or {}),
                 transport=grant.get("transport", "streamable-http"),
+                # A grant is used with the identity Gym supplied and no other. With the OAuth
+                # cache, NOOA's MCP tool answers a 401 by looking for a token in this process's
+                # cache and retrying with it; for a grant that would be a call under a
+                # different principal. Without it the tool reports the 401.
+                use_oauth_cache=False,
             )
-            # A grant is used with the identity Gym supplied and no other. NOOA's MCP tool
-            # answers a 401 by looking for a token in this process's OAuth cache and retrying
-            # with it; for a grant that would be a call under a different principal. Without
-            # its refresh context the tool reports the 401.
-            server._refresh_ctx = {}
             connected[attr] = server
         except Exception as error:
             # The message may quote the URL or a header: name the server and the error type only.
             reason = type(error).__name__
             if grant.get("required", True):
+                for earlier in connected.values():
+                    release_tool(earlier)  # nobody else will: the caller gets no tools
                 raise RuntimeError(
                     f"required MCP server {name!r} granted to this rollout did not connect: {reason}"
                 ) from None
@@ -943,7 +988,8 @@ class _ToolHooks:
                     and call.invocation_id == invocation_id
                     and response_id
                     and str(response_id) not in linked
-                    and text in _response_text(call.response)
+                    # In its message text, or in a tool call the summarizer read the text from.
+                    and any(text in answer for answer in _answer_strings(call.response))
                 ):
                     helper = str(response_id)
                     break

@@ -1776,6 +1776,71 @@ def test_a_summarizers_collapse_names_its_helper_call_once():
     ]
 
 
+def _cell_reply(code: str, *, response_id: str, tool: str = "python_cell", key: str = "code"):
+    """A summary request the model answered through a tool call, as the capture records it."""
+    call = {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": tool,
+        "arguments": json.dumps({key: code}),
+    }
+    return ModelCallRecord(
+        invocation_id="root",
+        request={"input": []},
+        response={"id": response_id, "output": [{"type": "reasoning", "summary": []}, call]},
+        status_code=200,
+        purpose="compaction",
+    )
+
+
+# What a model wrote in a summary turn: the text assigned to a name, then returned in a record.
+_CELL_SUMMARY = """1. Task and user words, verbatim, newest first
+
+User, event 7: "Implement the PR requirements in /app. Don't edit tests."
+2. Done so far: edited `src/user/email.js`; `npx eslint` passed."""
+_SUMMARY_CELL = (
+    f'checkpoint = """{_CELL_SUMMARY}"""\n'
+    "return_result(Done(message=checkpoint, explanation='Checkpoint recorded', "
+    "result=TaskResult(solution_description='Memory summary only', report='')))"
+)
+
+
+def test_a_summary_read_from_a_code_cell_names_its_helper_call():
+    """A summarizer may take the text from a cell that returns a string literal. The applied
+    summary still names the call it came from, so that call is not left over as a failed one."""
+    calls = [
+        # A look-up in a summary turn: refused by the summarizer, and never a summary's source.
+        _cell_reply("print(self.events['7'])", response_id="resp_lookup"),
+        _cell_reply(_SUMMARY_CELL, response_id="resp_cell"),
+        _cell_reply(
+            "the text of a direct answer",
+            response_id="resp_direct",
+            tool="return_result",
+            key="result",
+        ),
+    ]
+    agent, hooks = _watched_agent(calls)
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[0], _CELL_SUMMARY)
+    agent.event_manager.collapse(tags[1], tags[1], "the text of a direct answer")
+    assert [(c.trigger, c.helper_response_id) for c in hooks.compactions] == [
+        ("automatic", "resp_cell"),
+        ("automatic", "resp_direct"),
+    ]
+
+
+def test_arguments_that_are_not_json_or_not_python_never_break_the_link():
+    broken = _cell_reply("x", response_id="resp_broken")
+    broken.response["output"][1]["arguments"] = "{not json"
+    unparsable = _cell_reply('summary = """never closed', response_id="resp_unparsable")
+    agent, hooks = _watched_agent(
+        [broken, unparsable, _summary_reply("a summary", response_id="resp_text")]
+    )
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[0], "a summary")
+    assert [c.helper_response_id for c in hooks.compactions] == ["resp_text"]
+
+
 def test_an_agent_is_watched_once_and_released_on_close():
     agent, hooks = _watched_agent()
     hooks._watch(agent)  # a second call from before_agent_call must not double-subscribe
@@ -2141,7 +2206,7 @@ async def test_a_granted_mcp_server_never_falls_back_to_this_process_s_oauth_cac
 
     monkeypatch.setattr(oauth, "handle_mcp_oauth", never)
     servers = await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}})
-    assert servers["docs"]._refresh_ctx == {}
+    # Built with `use_oauth_cache=False`: the tool has nothing to refresh a token with.
     assert await servers["docs"]._refresh_access_token() is None
 
 
@@ -2363,6 +2428,64 @@ async def test_worker_connects_mcp_grants_for_an_agent_that_does_not(tmp_path, m
     )
     assert episode.return_value == "docs has worker"
     assert {t["name"] for t in log[0]["body"]["tools"]} == {"shell", "mcp__docs__lookup"}
+
+
+async def test_the_worker_closes_the_mcp_servers_it_connected(tmp_path, mcp_urls, monkeypatch):
+    """A granted tool keeps a session open for its calls. A caller that runs several episodes in
+    one process must not collect them: the worker closes them when the episode ends."""
+    from nooa_bench import gym_worker
+
+    import nooa.mcp
+
+    released: list[str] = []
+    release = nooa.mcp.release_tool
+
+    def recording_release(tool):
+        released.append(tool._server_name)
+        release(tool)
+
+    monkeypatch.setattr(nooa.mcp, "release_tool", recording_release)
+    monkeypatch.setattr(gym_worker, "_import", lambda name: ServerReporter)
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    try:
+        episode = await gym_worker.run_payload(
+            {
+                "task": "say hi",
+                "agent": "test_gym:ServerReporter",
+                "turn_method": "report",
+                "model_url": f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+                "workdir": str(tmp_path),
+                "mcp_servers": {"docs": {"url": mcp_urls["docs"]}},
+            },
+            tmp_path / "result.json",
+            run_command=lambda c: asyncio.sleep(0, result="ok"),
+            handle_sigterm=False,
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.return_value == "docs has worker"
+    assert released == ["docs"]
+
+
+async def test_a_failed_required_grant_releases_the_servers_already_connected(
+    mcp_urls, monkeypatch
+):
+    import nooa.mcp
+
+    released: list[str] = []
+    release = nooa.mcp.release_tool
+
+    def recording_release(tool):
+        released.append(tool._server_name)
+        release(tool)
+
+    monkeypatch.setattr(nooa.mcp, "release_tool", recording_release)
+    dead = f"http://127.0.0.1:{_free_port()}/mcp"
+    with pytest.raises(RuntimeError, match="required MCP server 'gone'"):
+        await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}, "gone": {"url": dead}})
+    assert released == ["docs"]
 
 
 # --- media the task itself carries ---------------------------------------------------------------

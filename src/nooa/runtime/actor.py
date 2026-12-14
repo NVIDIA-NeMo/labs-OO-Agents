@@ -1424,7 +1424,6 @@ class ActorRuntime:
         tool_call_id: str | None = None,
         execution_count: int = 1,
         restrictions: "RestrictionsConfig | None" = None,
-        sandbox_executor: Any = None,
         execution_namespace: ExecutionNamespace | None = None,
         framework_bindings: dict[str, Any] | None = None,
     ) -> "ExecutionResult":
@@ -1437,24 +1436,20 @@ class ActorRuntime:
             wrap_in_function: If True, return the value of a final expression (REPL
                 style). A cell always runs as an async body: top-level ``await``
                 and ``return`` work either way.
-            timeout: Maximum execution time in seconds (default 30s). None to disable.
+            timeout: Cooperative timeout in seconds (default 90s). None to disable.
+                Cannot terminate synchronous blocking code.
             tool_call_id: LLM's tool call ID for trace correlation (OpenAI format).
             execution_count: Execution number for Jupyter-style "Cell In[N]" filename.
             restrictions: Code execution restrictions (blocked modules/calls).
                 None uses defaults from RestrictionsConfig().
-            sandbox_executor: When set (a ``SandboxedExecutor``), the cell runs in the
-                guarded worker process instead of in-process. The surrounding
-                middleware pipeline, before/after_code_execution hooks and events
-                still run here on the parent, so the sandbox composes with them.
             execution_namespace: The namespace the cell runs in (its globals
-                persist across the call's cells). None (in-process): a fresh
-                namespace for this one cell. The sandbox backend takes none; its
-                worker owns the namespace.
+                persist across the call's cells). None: a fresh
+                namespace for this one cell.
 
         Returns:
             ExecutionResult with stdout, error, defined_methods, and optionally returned_value.
         """
-        if execution_namespace is None and sandbox_executor is None:
+        if execution_namespace is None:
             # One in-process engine: a direct call without a namespace runs in
             # a fresh one (pass a namespace to keep the names a cell binds).
             execution_namespace = ExecutionNamespace(reserved=RUNTIME_NAMES)
@@ -1471,9 +1466,6 @@ class ActorRuntime:
                     execution_namespace=execution_namespace,
                     framework_bindings=framework_bindings,
                 )
-        if execution_namespace is not None and sandbox_executor is not None:
-            raise ValueError("A sandbox cell runs in its worker's namespace, not an owned one")
-
         # --- Middleware: execute_python --------------------------------------
         em = self.event_manager
         mid = em._middleware_id
@@ -1490,7 +1482,6 @@ class ActorRuntime:
                 "tool_call_id": tool_call_id,
                 "execution_count": execution_count,
                 "restrictions": restrictions,
-                "sandbox_executor": sandbox_executor,
                 "execution_namespace": execution_namespace,
                 "framework_bindings": framework_bindings,
             }
@@ -1554,6 +1545,22 @@ class ActorRuntime:
         stderr_buffer: Any = None
         media_buffer: Any = None
         capture_scope: Any = None
+
+        def _frozen_output() -> dict[str, Any]:
+            """Freeze the capture scope, then read this cell's captured output.
+
+            The single place a result's output is taken: ``finish()`` runs
+            first so no late (descendant) write can land after the read.
+            The scope's ``__exit__`` in the ``finally`` below closes it.
+            """
+            if capture_scope is not None:
+                capture_scope.finish()
+            return {
+                "stdout": _render_capture(stdout_buffer, truncation_config.capture),
+                "stderr": _render_capture(stderr_buffer, truncation_config.capture),
+                "images": media_buffer.blocks if media_buffer is not None else [],
+            }
+
         # Set parent agent context for LLM inheritance by subagents
         parent_token = _parent_agent_var.set(self.agent)
         try:
@@ -1565,9 +1572,8 @@ class ActorRuntime:
 
             exec_globals = filter_mro_module_globals(type(self.agent))
 
-            # The names every cell sees (core, media, strategies...): one registry,
-            # shared with the sandbox worker. NOTE: stdout/stderr capture is
-            # installed below by CaptureScope (runtime/capture_scope.py).
+            # The names every cell sees (core, media, strategies...): one registry.
+            # CaptureScope installs stdout/stderr capture below.
             from nooa.runtime.namespace_providers import cell_namespace_names
 
             core_globals = {"self": self.agent, "asyncio": asyncio, **cell_namespace_names()}
@@ -1598,7 +1604,6 @@ class ActorRuntime:
                 exec_globals, effective_restrictions.blocked_modules
             )
 
-            # In-process only (the sandbox worker seeds its own namespace).
             if execution_namespace is not None:
                 if framework_bindings is not None:
                     execution_namespace.update_framework(
@@ -1687,24 +1692,6 @@ class ActorRuntime:
                         result = ExecutionResult(stdout="", error=e, defined_methods={})
                         return result
 
-            # Sandbox backend: delegate the exec to the guarded worker AFTER the
-            # shared cleanup + validation above (so restrictions/cell-guard parity
-            # holds), while the middleware pipeline, before/after hooks and events
-            # still wrap the cell on the parent. The worker owns the namespace,
-            # stdout capture and wrapper, so we skip the in-process exec below.
-            if sandbox_executor is not None:
-                # Bind ``result``: the finally block below finalizes its stderr
-                # (never-awaited warning rewrite) for every backend.
-                result = cast(
-                    ExecutionResult,
-                    await sandbox_executor.run_cell(code, execution_count=execution_count),
-                )
-                from nooa.agentdoc._format_observation import record_truncation
-
-                for reason in result.truncation_reasons:
-                    record_truncation(reason)
-                return result
-
             # Set up stdout/stderr capture BEFORE ast.parse/compile so that
             # SyntaxWarnings (e.g. invalid escape sequences in LLM-generated code)
             # and RuntimeWarnings are captured into the execution result instead of
@@ -1778,21 +1765,6 @@ class ActorRuntime:
                         get_harness_metrics().implicit_return()
 
             returned_value = _NO_RETURN
-
-            def _frozen_output() -> dict[str, Any]:
-                """Freeze the capture scope, then read this cell's captured output.
-
-                The single place a result's output is taken: ``finish()`` runs
-                first so no late (descendant) write can land after the read.
-                The scope's ``__exit__`` in the ``finally`` below closes it.
-                """
-                if capture_scope is not None:
-                    capture_scope.finish()
-                return {
-                    "stdout": _render_capture(stdout_buffer, truncation_config.capture),
-                    "stderr": _render_capture(stderr_buffer, truncation_config.capture),
-                    "images": media_buffer.blocks if media_buffer is not None else [],
-                }
 
             try:
                 from nooa.runtime.async_safety import agent_async_safety_context
@@ -1913,8 +1885,7 @@ class ActorRuntime:
                 capture_scope.__exit__(None, None, None)
             # Reset parent agent context
             _parent_agent_var.reset(parent_token)
-            # The one place a cell's stderr is finalized, for every backend
-            # (in-process and sandbox) and every outcome, including the partial
+            # The one place a cell's stderr is finalized for every outcome, including the partial
             # result this frame appended for a cancelled cell.
             partial_results = getattr(execution_exception, "execution_results", None) or []
             for finished in (result, *partial_results[-1:]):

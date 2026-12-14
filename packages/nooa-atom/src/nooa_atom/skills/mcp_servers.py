@@ -21,6 +21,18 @@ HTTP servers that need OAuth sign in through the MCP SDK's provider
 until the person pastes the address the browser ended on
 (``/mcp auth <name> <address>``, which calls ``complete_sign_in``). Tokens
 are stored per user, so later connections need no sign-in.
+
+A host whose client opens links on this machine (ACP URL elicitation)
+installs ``set_url_sign_in(handler)``. Every sign-in is then told to
+``handler(name, url, paste)`` (the client shows the link; ``paste``: as
+``MCPSignInRequired.paste``) and
+``MCPSignInRequired.via_url`` is set so callers show a short line instead of
+the paste instructions. A server without a configured ``oauth_client_id`` or
+``oauth_redirect_uri`` signs in through a one-off loopback listener
+(``mcp_auth.LoopbackCallback``, redirect ``http://127.0.0.1:<port>/callback``)
+that catches the browser's return; for the others, or if the listener cannot
+bind, ``MCPSignInRequired.paste`` is set and the pasted address finishes it.
+``wait_sign_in`` waits for a sign-in and ``cancel_sign_in`` stops it.
 """
 
 from __future__ import annotations
@@ -33,12 +45,14 @@ import json
 import keyword
 import logging
 import os
+import re
 import textwrap
 import weakref
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import parse_qs, urlsplit
 
 import httpx2
 from mcp.shared.exceptions import MCPError
@@ -50,9 +64,11 @@ from nooa_atom.skills.mcp_auth import (
     DEFAULT_REDIRECT_URI,
     AuthorizedHTTPClient,
     FileTokenStorage,
+    LoopbackCallback,
     PastedSignIn,
     SignInTimeoutError,
     oauth_provider,
+    same_state,
 )
 from nooa_atom.workspace.mcp_approval import (
     MCPApprovalRequest,
@@ -67,8 +83,6 @@ from nooa_atom.workspace.mcp_approval import (
 logger = logging.getLogger(__name__)
 
 _ALLOWED_CONNECT_KWARGS = {"tool_call_timeout"}
-# How long /mcp auth waits for the token exchange and tool listing to finish.
-_FINISH_SIGN_IN_SECONDS = 60.0
 
 State = Literal["available", "active", "connected", "needs-auth", "failed"]
 
@@ -87,22 +101,106 @@ def attr_name(name: str) -> str:
     return name.replace("-", "_").replace(" ", "_")
 
 
+ALLOWED_NAME_TEXT = (
+    "letters, digits, spaces, '-' and '_', not starting with a digit or '_', "
+    "one separator at a time"
+)
+
+
+def name_problem(name: str) -> str | None:
+    """Why ``name`` cannot become ``self.<attr>``, in plain words (``None``: it can)."""
+    attr = attr_name(name)
+    if (
+        attr.isidentifier()
+        and not keyword.iskeyword(attr)
+        and not attr.startswith("_")
+        and "__" not in attr
+    ):
+        return None
+    bad = sorted({ch for ch in name if not (ch.isalnum() or ch in " -_")})
+    if bad:
+        return "it contains " + ", ".join(repr(ch) for ch in bad)
+    if not name or name[0].isdigit() or attr.startswith("_"):
+        return "it starts with a digit or '_'"
+    if "__" in attr:
+        # Tool-calling hosts name a tool mcp__<server>__<tool>: it must read one way.
+        return "it has two of ' ', '-' and '_' in a row"
+    return "it is a reserved word"
+
+
+def suggest_name(name: str) -> str:
+    """A usable server name close to ``name``: other characters become spaces."""
+    safe = re.sub(r"[^0-9A-Za-z _-]+", " ", name)
+    # One separator at a time: "a  b", "a--b" and "a _b" all mean self.a__b.
+    safe = re.sub(r"[ _-]{2,}", lambda run: " " if " " in run.group() else run.group()[0], safe)
+    safe = safe.strip(" -_")
+    if not safe:
+        return "mcp-server"
+    if safe[0].isdigit():
+        safe = "mcp " + safe
+    if keyword.iskeyword(attr_name(safe)):
+        safe += " server"
+    return safe
+
+
+def name_problem_text(name: str) -> str | None:
+    """The person-facing note for an unusable server name, with a suggested one."""
+    problem = name_problem(name)
+    if problem is None:
+        return None
+    return (
+        f"MCP server name {_safe_display(name)!r} can't be used: {problem}. "
+        f"Allowed: {ALLOWED_NAME_TEXT}. Rename it, for example to {suggest_name(name)!r}."
+    )
+
+
 def tool_names(tool: Any) -> list[str]:
     """The tool methods of a connected server's tool object."""
     return sorted(getattr(type(tool), "_tool_method_names", ()) or ())
 
 
 class MCPSignInRequired(RuntimeError):
-    """A server needs the person to sign in; ``url`` is the sign-in link."""
+    """A server needs the person to sign in; ``url`` is the sign-in link.
 
-    def __init__(self, name: str, url: str) -> None:
+    ``via_url``: the host's client was handed the link (URL elicitation).
+    ``paste``: no loopback listener catches the redirect (a server with a
+    fixed client id or redirect address), so the person pastes the address.
+    """
+
+    def __init__(self, name: str, url: str, *, via_url: bool = False, paste: bool = False) -> None:
         self.name = name
         self.url = url
-        super().__init__(
-            f"MCP server {name!r} needs a sign-in. Open this link, sign in, then copy the "
-            f"address the browser ends on (the page may fail to load) and run:\n"
-            f"  /mcp auth {name} <address>\n\nSign-in link:\n{url}"
-        )
+        self.via_url = via_url
+        self.paste = paste
+        if via_url:
+            # The client shows the link (and, for a form, the address box) itself.
+            text = f"MCP server {name!r} needs a sign-in."
+        else:
+            text = paste_sign_in_text(name, url, paste)
+        super().__init__(text)
+
+
+# The line every sign-in prompt ends with: a pasted address finishes the sign-in.
+PASTE_HINT = "If the page doesn't load after you sign in, copy its address and paste it here."
+# The same without a listener (``MCPSignInRequired.paste``): only the paste finishes it.
+PASTE_REQUIRED_HINT = "After you sign in, copy the address the browser ended on and paste it here."
+
+
+def paste_hint(paste: bool) -> str:
+    """The paste line of a sign-in prompt; ``paste``: nothing catches the browser's return."""
+    return PASTE_REQUIRED_HINT if paste else PASTE_HINT
+
+
+def paste_sign_in_text(name: str, url: str, paste: bool = False) -> str:
+    """The instructions for a sign-in the person finishes by pasting the address.
+
+    The pasted address alone finishes it (``MCPServers.pasted_sign_in``);
+    ``/mcp auth NAME ADDRESS`` still works too.
+    """
+    return (
+        f"MCP server {name!r} needs a sign-in. Open this link and sign in. {paste_hint(paste)}"
+        f"\n\nSign-in link:\n{url}"
+    )
 
 
 def _redacted_failure(exc: BaseException) -> str:
@@ -126,6 +224,25 @@ def _redacted_failure(exc: BaseException) -> str:
             if linked is not None:
                 pending.append(linked)
     return ", ".join(dict.fromkeys(parts)) or type(exc).__name__
+
+
+def pasted_callback(text: str) -> tuple[str, str] | None:
+    """``(code, state)`` when ``text`` is only a redirect address carrying both, else ``None``."""
+    value = text.strip()
+    if not value or any(ch.isspace() for ch in value):
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    query = parse_qs(parts.query)
+    code = query.get("code", [""])[0]
+    state = query.get("state", [""])[0]
+    if not code or not state:
+        return None
+    return code, state
 
 
 def _connection_error(
@@ -228,11 +345,32 @@ class MCPServers:
         self._trusted: dict[str, str] = {}
         # Granted names whose saved same-named entry was already reported as ignored.
         self._grant_overrides_warned: set[str] = set()
+        # Told (name, link, paste) of a sign-in its client opens (set_url_sign_in).
+        self._url_sign_in: Callable[[str, str, bool], None] | None = None
+        # Servers whose sign-in a pasted address finished (pasted_sign_in).
+        self._pasted_names: set[str] = set()
+        # Unusable server names already told about (refresh_settings).
+        self._told_name_problems: set[str] = set()
 
     def bind(self, agent: Any, notify: Callable[[str], None] | None = None) -> None:
         """Set the agent that gets ``self.<server>``, and where notices for it go."""
         self.agent = agent
         self._notify = notify
+
+    def set_url_sign_in(self, handler: Callable[[str, str, bool], None] | None) -> None:
+        """Hand sign-ins to the host's client: ``handler(name, url, paste)`` (``None``: paste).
+
+        ``paste``: no live loopback listener catches the browser's return, so
+        the person pastes the address it ended on.
+
+        Every sign-in uses it; ``handler`` is called before ``connect`` raises
+        ``MCPSignInRequired(via_url=True)``. Only servers without
+        ``oauth_client_id`` and ``oauth_redirect_uri`` get the loopback
+        listener; for the others the pasted address finishes the sign-in.
+        The host follows the sign-in with ``wait_sign_in`` and stops it with
+        ``cancel_sign_in``.
+        """
+        self._url_sign_in = handler
 
     def config_path(self) -> Path:
         """The workspace settings.yaml where servers are saved."""
@@ -304,7 +442,22 @@ class MCPServers:
         # soon as the saved settings contain it.
         self._registered_server_names.difference_update(fresh)
         self._settings_server_names = set(fresh)
+        for name in sorted(fresh):
+            text = name_problem_text(name)
+            told = self._told_name_problems
+            if text is not None and name not in told and self._notify is not None:
+                told.add(name)
+                self._tell(text)
         return sorted(fresh)
+
+    def name_problems(self) -> dict[str, str]:
+        """Each configured server whose name can't be used, with the note why."""
+        problems: dict[str, str] = {}
+        for name in self.discovered():
+            text = name_problem_text(name)
+            if text is not None:
+                problems[name] = text
+        return problems
 
     def adopt(self, name: str, definition: dict[str, Any]) -> None:
         """Use ``definition`` for ``name`` as saved, without treating it as a change."""
@@ -598,10 +751,24 @@ class MCPServers:
             raise _forgotten_while_connecting(name)
         if not opening.done():
             self._signins[name] = pending
+            # A paste marker belongs to one sign-in: a new one starts unmarked.
+            self._pasted_names.discard(name)
             opening.add_done_callback(
                 lambda task: self._signed_in(name, request, environment, task)
             )
-            raise MCPSignInRequired(name, signin.url or "")
+            url = signin.url or ""
+            handler = self._url_sign_in
+            # The client shows the link either way; without a listener (a fixed
+            # client id or redirect address) the pasted address finishes it.
+            paste = signin.listener is None or signin.listener.closed
+            via_url = handler is not None
+            if via_url:
+                try:
+                    handler(name, url, paste)
+                except Exception:
+                    logger.warning("The host could not take the sign-in of %r", name, exc_info=True)
+                    via_url = False
+            raise MCPSignInRequired(name, url, via_url=via_url, paste=paste)
         try:
             return opening.result()
         except Exception as exc:
@@ -688,9 +855,12 @@ class MCPServers:
             client_id=config.get("oauth_client_id"),
             redirect_uri=config.get("oauth_redirect_uri") or DEFAULT_REDIRECT_URI,
         )
+        provider = oauth_provider(signin, storage, scope=config.get("oauth_scope"))
+        if not config.get("oauth_client_id") and not config.get("oauth_redirect_uri"):
+            provider.before_sign_in = lambda: self._choose_redirect(name, signin, provider)
         client = AuthorizedHTTPClient(
             url,
-            provider=oauth_provider(signin, storage, scope=config.get("oauth_scope")),
+            provider=provider,
             signin=signin,
             headers=headers,
             transport=transport,
@@ -714,6 +884,33 @@ class MCPServers:
             await client.aclose()
             self._oauth_clients.pop(client, None)
             raise
+
+    async def _choose_redirect(self, name: str, signin: PastedSignIn, provider: Any) -> None:
+        """Pick a starting sign-in's redirect address: the loopback listener or the default.
+
+        URL mode needs the host's handler, the connection still opening
+        (a later sign-in of a connected client has nobody to show it to) and
+        a listener that binds; only a handler pair's first sign-in tries it.
+        Not in a remote session (SSH, a sandbox): the browser could not reach
+        the listener, so the person pastes the address (``paste``), the form.
+        """
+        from nooa.mcp.oauth import remote_session
+
+        redirect = DEFAULT_REDIRECT_URI
+        opening = self._opening.get(name)
+        if (
+            self._url_sign_in is not None
+            and not remote_session()
+            and not signin.url_mode_tried
+            and opening is not None
+            and opening.signin is signin
+        ):
+            signin.url_mode_tried = True
+            try:
+                redirect = await LoopbackCallback(signin, name).start()
+            except OSError:
+                logger.warning("No loopback listener for the sign-in of %r; paste it", name)
+        provider.use_redirect_uri(redirect)
 
     def _signed_in(
         self,
@@ -787,15 +984,90 @@ class MCPServers:
                 f"No sign-in is waiting for MCP server {name!r}; connect it first "
                 f"(/mcp approve {name})."
             )
-        pending.signin.complete(pasted)
-        try:
-            await asyncio.wait_for(asyncio.shield(pending.task), _FINISH_SIGN_IN_SECONDS)
-        except Exception:
-            pass
+        if not pending.signin.answered:  # else the listener took it: wait for its outcome
+            pending.signin.complete(pasted)
+        # Only an accepted (or already taken) address: a refused one raised above and
+        # must not hide a later outcome.
+        self._pasted_names.add(name)
+        # Until it ends (its steps have their own deadlines); wait, not shield: a
+        # cancelled caller leaves the connection running.
+        await asyncio.wait({pending.task})
+        await asyncio.sleep(0)  # let the task's completion callback run first
+        return self._sign_in_outcome(name)
+
+    def _sign_in_outcome(self, name: str) -> str:
         if name in self._connected:
             tools = ", ".join(self.tool_names(name)) or "none"
             return f"Signed in; MCP server {name!r} is connected (tools: {tools})."
         raise RuntimeError(self._errors.get(name) or f"MCP server {name!r} did not connect")
+
+    def pasted_sign_in_name(self, text: str) -> str | None:
+        """The server whose sign-in ``text`` (a bare redirect address) belongs to.
+
+        ``text`` must be only a URL with a ``code`` and a ``state`` equal to
+        the link ``state`` of a waiting sign-in, one whose address the
+        listener already took, or one that connected; anything else gives ``None``.
+        """
+        callback = pasted_callback(text)
+        if callback is None:
+            return None
+        _code, state = callback
+        for name, pending in self._signins.items():
+            if same_state(pending.signin.state, state):
+                return name
+        # A finished sign-in's address (its code already used) is still a credential.
+        for client, (name, _url) in self._oauth_clients.items():
+            if same_state(client._signin.state, state):
+                return name
+        return None
+
+    async def pasted_sign_in(self, text: str) -> str | None:
+        """Finish a waiting sign-in with a pasted redirect address; return the outcome text.
+
+        ``None`` (nothing done) unless ``pasted_sign_in_name`` matches ``text``.
+        The outcome is the connected line or why the sign-in failed; the
+        address itself is never logged or returned.
+        """
+        name = self.pasted_sign_in_name(text)
+        if name is None:
+            return None
+        try:
+            if name not in self._signins:  # it finished already
+                return self._sign_in_outcome(name)
+            return await self.complete_sign_in(name, text.strip())
+        except (ValueError, RuntimeError) as exc:
+            return f"MCP server {name!r} did not connect after the sign-in: {exc}"
+
+    def finished_by_paste(self, name: str) -> bool:
+        """Whether the last sign-in of ``name`` was finished by a pasted address (read once)."""
+        if name in self._pasted_names:
+            self._pasted_names.discard(name)
+            return True
+        return False
+
+    async def wait_sign_in(self, name: str) -> str:
+        """Wait until the sign-in of ``name`` ends; return the connected line.
+
+        Raises ``RuntimeError`` with the reason when it did not connect
+        (failed, timed out or cancelled). Returns at once when no sign-in waits.
+        """
+        pending = self._signins.get(name)
+        if pending is not None:
+            # wait, not shield: a cancelled sign-in must not cancel this waiter.
+            await asyncio.wait({pending.task})
+            await asyncio.sleep(0)  # let the task's completion callback run first
+        return self._sign_in_outcome(name)
+
+    async def cancel_sign_in(self, name: str) -> bool:
+        """Stop the waiting sign-in of ``name``; False when none waits."""
+        pending = self._signins.pop(name, None)
+        if pending is None:
+            return False
+        self._errors[name] = "Sign-in cancelled."  # before a wait_sign_in waiter wakes
+        pending.signin.cancel()
+        pending.task.cancel()
+        await asyncio.gather(pending.task, return_exceptions=True)
+        return True
 
     def _auth_cache_url(self, name: str) -> str:
         """Exact configured HTTP URL; resolve placeholders only under existing approval."""
@@ -1113,8 +1385,9 @@ class MCPServers:
     def _validate_attach_name(self, name: str) -> None:
         """Refuse unusable names and collisions before any transport starts."""
         attr = attr_name(name)
-        if not attr.isidentifier() or keyword.iskeyword(attr) or attr.startswith("_"):
-            raise ValueError(f"MCP server name {name!r} does not map to a safe agent attribute")
+        problem = name_problem_text(name)
+        if problem is not None:
+            raise ValueError(problem)
         for connected_name in self._connected:
             if connected_name != name and attr_name(connected_name) == attr:
                 raise ValueError(

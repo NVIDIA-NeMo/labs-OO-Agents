@@ -6,19 +6,19 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
-- Every core config model resolves through `nooa.config.effective()` (#698):
-  `CodeActConfig`, `PredictConfig`, `ReflexionConfig`, `TokenBudgetConfig`,
-  `MethodSummarizerConfig`, `ExecutionConfig` and nooa-memory's `MemoryConfig`
-  take class / instance `configs=[...]` and method `@strategy(configs=[...])`
-  overrides with the method > instance > class > defaults precedence and
-  owner scoping of `TruncationConfig`. A strategy's own `config=` (and
-  `MemoryManager.install(config=...)`) is the most specific level, merged over
-  them; `strategy.config` returns the config in force. `execution=` is the
-  class-level `ExecutionConfig` entry and is now inherited by subclasses.
-  Each model's `merge_with()` is a deprecated wrapper (`DeprecationWarning`)
-  over `nooa.config.merge_config()`; `MemoryConfig.merge_with(**kw)` keeps its
-  top-level replacement rule until it is removed.
-
+- Gym episodes (`nooa_bench.gym`): an applied history summary names the model call it came
+  from also when the summarizer read the text from a tool call (a `return_result` call or
+  a code cell that returns a string literal). Before, such a summary was recorded with no
+  source and its call was left over, so Gym reported it as a failed compaction.
+- Removed the legacy CodeAct OS sandbox backend and `nooa.runtime.sandbox`.
+  Legacy backend/config and ARC per-cell isolation requests now fail explicitly.
+  In-process cell timeouts are cooperative, without hard per-cell deadlines or
+  kernel limits. Whole-agent/container and OpenShell isolation remain available;
+  see [migration details](docs/codeact-sandbox-removal.md).
+- Gym worker (`nooa_bench`): MCP servers Gym grants a rollout are connected with
+  `use_oauth_cache=False` (#740), and the worker closes the ones it connected when the
+  episode ends. `connect_mcp_servers` releases the servers it had connected when a
+  required one fails.
 - Gym episodes (`nooa_bench.gym`): the stored output items and conversation now keep the
   policy's reasoning between tool calls. Each earlier call's `reasoning` items are placed
   right before the tool call that followed them in that response (matched on `call_id`),
@@ -286,6 +286,18 @@ to follow semantic versioning.
   `adopt_host_trust`; nothing is written to the user's settings. A grant whose
   name the workspace already configures is refused, and granted servers never
   fall back to a cached OAuth token on a 401.
+- nooa-atom's `/mcp approve NAME` approves in one step: it shows the
+  server's review and asks the person Approve/Cancel. Yes approves exactly
+  the reviewed configuration (a config changed meanwhile is refused with
+  the usual mismatch message) and connects, like `/mcp approve NAME CODE`,
+  which still works. Over ACP the question is a `session/request_permission`
+  (Approve = `allow_once`, Cancel = `reject_once`) with the review as the
+  tool call's content; a client that fails the request gets today's review
+  with the `/mcp approve NAME CODE` line. A command's question reaches hosts
+  as `CommandResult.confirm` (`CommandConfirm`) and is answered with
+  `Session.answer_command(id, yes)`; controls build it with `ControlConfirm`.
+  The agent never sees it.
+
 - A shell call (`ShellTools.run`, `BashSession.run`/`run_stream`) cancelled
   while its command runs, for example by a cell timeout, no longer breaks the
   shell. Before, every later command returned empty output, and the first one
@@ -440,6 +452,15 @@ to follow semantic versioning.
   `usage.prompt_tokens_details.cached_tokens` and reasoning tokens at
   `usage.completion_tokens_details.reasoning_tokens`, and a zero `cost_usd`
   is left out.
+- The NeMo Relay middleware ends a failed code cell's tool call as an error,
+  so its OpenTelemetry `execute_tool` span has status `ERROR`, `error.type`
+  `internal_error` and an `exception` event with the error's class. The
+  status description holds only the error message. Failed cells used to end
+  `OK` with no error. Breaking for Relay tool execution intercepts and the
+  ATIF exporter. The failed call now raises, so an intercept that retries on
+  errors runs the cell again. Relay records no result for the call, so a
+  failed cell's stdout is no longer in the span, and the ATIF trajectory has
+  no observation for it.
 - **Behaviour change:** the live `<context>` (state, todo status, context usage,
   `set_dynamic` blocks) is now **appended to the history at least every 5 turns**
   (exactly every 5 when nothing is archived) instead of being regenerated on
