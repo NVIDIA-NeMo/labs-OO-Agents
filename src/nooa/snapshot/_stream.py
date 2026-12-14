@@ -51,7 +51,7 @@ class TextStream:
     - ``overflow_bytes`` (default ``None``: the folder's ``file_bytes``):
       the cap of this stream's file, at most the folder's ``file_bytes``.
 
-    Methods: ``write(data)``, ``snapshot()``, ``close()``.
+    Methods: ``write(data)``, ``flush()``, ``snapshot()``, ``close()``.
     A ``TextStream`` is also a context manager that closes on exit.
 
     Guarantees:
@@ -299,6 +299,13 @@ class TextStream:
             reason="max_length",
             full=self._full(True),
         )
+
+    def flush(self) -> None:
+        """Nothing to do: memory is current and the overflow file has no buffer.
+
+        Here so the stream can be the ``file`` of ``print`` and ``traceback``
+        functions, which call ``flush`` when asked to (``print(..., flush=True)``).
+        """
 
     def snapshot(self) -> Text:
         """The whole stream so far, as a ``Text``; once closed, the final one.
