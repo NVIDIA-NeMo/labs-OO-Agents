@@ -31,12 +31,50 @@ class ControlTable:
 
 
 @dataclass(frozen=True)
+class ControlConfirm:
+    """A yes/no question for the person, answered by the host that ran the control.
+
+    A host that can ask shows ``review``, asks ``question`` (``title`` is a
+    short heading) and returns ``await answer(yes)``. A host that cannot
+    shows ``content``: ``fallback``, the text that tells the person how to
+    go on without the question. The answer reaches only the host, never the
+    agent: controls are slash commands for the person.
+    """
+
+    review: str
+    question: str
+    title: str
+    fallback: str
+    on_yes: Callable[[], Awaitable[ControlResult]] = field(repr=False, compare=False)
+    command: str = ""
+    declined: str = "Not approved."
+
+    @property
+    def content(self) -> str:
+        return self.fallback
+
+    async def answer(self, yes: bool) -> ControlResult:
+        """Run the confirmed action for Yes; No or a dismissed question changes nothing."""
+        if not yes:
+            return ControlResult.ok(ControlMessage(self.declined, "info"))
+        try:
+            return await self.on_yes()
+        except Exception as exc:
+            return ControlResult.err(f"/{self.command} failed: {exc}")
+
+
+@dataclass(frozen=True)
 class ControlResult:
     success: bool
-    outputs: tuple[ControlMessage | ControlTable, ...]
+    outputs: tuple[ControlMessage | ControlTable | ControlConfirm, ...]
+
+    @property
+    def confirm(self) -> ControlConfirm | None:
+        """The question this result asks the person, if any."""
+        return next((o for o in self.outputs if isinstance(o, ControlConfirm)), None)
 
     @classmethod
-    def ok(cls, *outputs: ControlMessage | ControlTable) -> ControlResult:
+    def ok(cls, *outputs: ControlMessage | ControlTable | ControlConfirm) -> ControlResult:
         return cls(True, outputs)
 
     @classmethod
@@ -347,22 +385,24 @@ class MCPControl(BehaviorControl):
         return False, f"Usage: /mcp {self.usage}"
 
     async def execute(self, args: list[str]) -> ControlResult:
-        from nooa_atom.skills.mcp_servers import MCPSignInRequired
-
-        from .mcp_approval import _safe_display
+        from .mcp_approval import _safe_display, unknown_server_message
 
         servers = getattr(getattr(self.agent, "skills", None), "mcp", None)
         if servers is None:
             return ControlResult.err("This agent has no MCP servers.")
         servers.refresh_settings()
+        problems = servers.name_problems()
         if not args or args[0] == "status":
             rows = []
             for name in servers.discovered():
-                try:
-                    approval = "approved" if servers.is_approved(name) else "approval required"
-                except ValueError:
-                    # One bad server config must not blank out the status of the others.
-                    approval = "invalid configuration"
+                if name in problems:
+                    approval = "unusable name"
+                else:
+                    try:
+                        approval = "approved" if servers.is_approved(name) else "approval required"
+                    except ValueError:
+                        # One bad server config must not blank out the status of the others.
+                        approval = "invalid configuration"
                 rows.append([_safe_display(name), approval, servers.state(name)])
             return ControlResult.ok(
                 ControlTable(
@@ -370,8 +410,16 @@ class MCPControl(BehaviorControl):
                 ),
                 # The person also sees each server's endpoint and transport.
                 ControlMessage(servers.details()),
+                *(ControlMessage(text, "warning") for text in problems.values()),
             )
         name = args[1]
+        configured = servers.discovered()
+        if name not in configured and args[0] in ("approve", "forget-auth"):
+            # revoke may clear approvals of a server no longer configured, and
+            # auth may finish a sign-in that is already waiting.
+            return ControlResult.err(unknown_server_message(name, configured))
+        if name in problems and args[0] in ("approve", "auth"):
+            return ControlResult.err(problems[name])
         # Connection APIs accept globs; these commands name one exact definition.
         pattern = "".join({"[": "[[]", "*": "[*]", "?": "[?]"}.get(c, c) for c in name)
         if args[0] == "forget-auth":
@@ -388,23 +436,67 @@ class MCPControl(BehaviorControl):
             )
         if args[0] == "revoke":
             # Revoke before disconnect so a transport failure cannot retain permission.
-            servers.revoke(name)
+            revoked = servers.revoke(name)
             await servers.disconnect([pattern])
+            if not revoked and name not in configured:
+                return ControlResult.err(unknown_server_message(name, configured))
             return ControlResult.ok(
                 ControlMessage(f"Revoked approvals for {_safe_display(name)}.", "success")
             )
         if args[0] == "auth":
-            message = await servers.complete_sign_in(name, args[2])
+            try:
+                message = await servers.complete_sign_in(name, args[2])
+            except ValueError:
+                if name not in configured:
+                    return ControlResult.err(unknown_server_message(name, configured))
+                raise
             return ControlResult.ok(ControlMessage(message, "success"))
         if len(args) == 2:
-            return ControlResult.ok(ControlMessage(servers.approval_request(name).review_text()))
-        servers.approve(name, args[2])
+            request = servers.approval_request(name)
+
+            async def approve_shown() -> ControlResult:
+                # Exactly the reviewed definition: a changed config fails
+                # the fingerprint check in approve().
+                servers.refresh_settings()
+                return await self._approve_and_connect(servers, name, request.fingerprint, pattern)
+
+            return ControlResult.ok(
+                ControlConfirm(
+                    review=request.review_text(with_command=False),
+                    question=f"Approve and connect to MCP server {_safe_display(name)!r}?",
+                    title=f"Approve MCP server {_safe_display(name)!r}?",
+                    fallback=request.review_text(),
+                    on_yes=approve_shown,
+                    command=self.name,
+                )
+            )
+        return await self._approve_and_connect(servers, name, args[2], pattern)
+
+    @staticmethod
+    async def _approve_and_connect(
+        servers: Any, name: str, confirmation: str, pattern: str
+    ) -> ControlResult:
+        from nooa_atom.skills.mcp_servers import MCPSignInRequired
+
+        from .mcp_approval import _safe_display
+
+        servers.approve(name, confirmation)
         try:
             await servers.connect([pattern])
         except MCPSignInRequired as needed:
             return ControlResult.ok(
                 ControlMessage(f"Approved {_safe_display(name)}.", "success"),
                 ControlMessage(str(needed)),
+            )
+        if name not in servers.discovered():
+            # Removed from the config after approve(): connect() found nothing.
+            return ControlResult.ok(
+                ControlMessage(f"Approved {_safe_display(name)}.", "success"),
+                ControlMessage(
+                    f"MCP server {_safe_display(name)!r} is no longer configured, "
+                    "so nothing connected.",
+                    "warning",
+                ),
             )
         return ControlResult.ok(
             ControlMessage(f"Approved and connected to {_safe_display(name)}.", "success")
@@ -505,11 +597,35 @@ def _usage_lines(usage: Any) -> list[str]:
     return lines
 
 
+class TrustControl(BehaviorControl):
+    """Trust this folder: load its code skills and, from the next session, its model settings."""
+
+    @property
+    def name(self) -> str:
+        return "trust"
+
+    @classmethod
+    def help_text(cls) -> dict[str, str]:
+        return {"/trust": cls.__doc__ or ""}
+
+    def validate_args(self, args: list[str]) -> tuple[bool, str | None]:
+        if args:
+            return False, "Usage: /trust"
+        return True, None
+
+    async def execute(self, args: list[str]) -> ControlResult:
+        trust_folder = getattr(self.agent, "_trust_folder", None)
+        if not callable(trust_folder):
+            return ControlResult.err("This agent cannot change workspace trust.")
+        return ControlResult.ok(ControlMessage(trust_folder(), "success"))
+
+
 CONTROL_TYPES = {
     "skills": SkillsControl,
     "mcp": MCPControl,
     "trace-url": TraceUrlControl,
     "usage": UsageControl,
+    "trust": TrustControl,
 }
 
 
@@ -531,7 +647,7 @@ class ControlCommand:
 def behavior_commands(
     agent: Any, config: Any, *, workspace: Path, command_registry: Any
 ) -> list[ControlCommand]:
-    """The ``/skills``, ``/mcp``, ``/trace-url`` and ``/usage`` controls, as plain commands."""
+    """The ``/skills``, ``/mcp``, ``/trace-url``, ``/usage`` and ``/trust`` controls, as plain commands."""
     result = []
     for control_type in CONTROL_TYPES.values():
         control = control_type(
@@ -549,6 +665,7 @@ def behavior_commands(
                     "mcp": MCPControl.usage,
                     "trace-url": "",
                     "usage": "",
+                    "trust": "",
                 }[control.name],
                 invoke=control.invoke,
             )

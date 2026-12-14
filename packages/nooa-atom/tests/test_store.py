@@ -3,7 +3,9 @@
 """SessionStore: durable session files, their metadata and listing."""
 
 import json
+import shutil
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -33,6 +35,33 @@ def test_sessions_live_in_the_workspace_by_default(tmp_path):
     store = SessionStore(sessions_root(tmp_path))
     with store.create(workspace=str(tmp_path)) as handle:
         assert handle.path.parent == tmp_path / ".nooa" / "sessions"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_a_workspace_session_store_stays_out_of_git(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    store = SessionStore(sessions_root(tmp_path))
+    with store.create(workspace=str(tmp_path)):
+        pass
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert status.stdout == ""
+
+
+def test_opening_a_session_writes_a_missing_ignore_file(tmp_path):
+    store = SessionStore(sessions_root(tmp_path))
+    with store.create(workspace=str(tmp_path)) as handle:
+        session_id = handle.id
+    ignore = store.root / ".gitignore"
+    ignore.unlink()
+    with store.open(session_id):
+        pass
+    assert ignore.read_text(encoding="utf-8").splitlines()[-1] == "*"
 
 
 def test_nooa_sessions_dir_names_one_shared_directory(tmp_path, monkeypatch):
@@ -95,7 +124,7 @@ def test_records_written_before_the_tree_fields_still_load(sessions_dir):
         "id": "e1",
         "metadata": {},
         "timestamp": "2026-09-01T10:00:00",
-        "origin": "tui",
+        "origin": "acp",
         "model": "old-model",
         "agent": "old:Agent",
         "working_directory": "/work/old",
@@ -111,12 +140,12 @@ def test_records_written_before_the_tree_fields_still_load(sessions_dir):
     assert (info.model, info.agent, info.host, info.workspace) == (
         "old-model",
         "old:Agent",
-        "tui",
+        "acp",
         "/work/old",
     )
     assert (info.parent_id, info.depth, info.name, info.retained) == (None, 0, None, False)
     with store.open(session_id) as handle:
-        assert handle.info.host == "tui"
+        assert handle.info.host == "acp"
 
 
 def test_open_of_a_deleted_session_raises_and_creates_no_file(sessions_dir):
@@ -291,12 +320,6 @@ def test_create_records_the_workspace_as_a_resolved_absolute_path(tmp_path, monk
     assert store.get(handle.id).workspace == str(workspace.resolve())
 
 
-def _claim(store, session_id, pid):
-    claim_dir = store.path_for(session_id).with_suffix(".active")
-    claim_dir.mkdir()
-    (claim_dir / "owner-abc.json").write_text(json.dumps({"token": "abc", "pid": pid}))
-
-
 def _dead_pid():
     import subprocess
     import sys
@@ -304,38 +327,6 @@ def _dead_pid():
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait()
     return proc.pid  # finished and reaped: no such process
-
-
-def test_a_tui_claim_with_a_live_process_marks_the_session_active(tmp_path):
-    """The TUI claims a session through <id>.active/owner-*.json, not the file lock."""
-    import os
-
-    from nooa_atom.session.store import SessionStore
-
-    from nooa.storage.sqlite import SessionAlreadyActiveError
-
-    store = SessionStore(tmp_path / "sessions")
-    with store.create(workspace=str(tmp_path)) as handle:
-        pass
-    assert store.is_active(handle.id) is False
-    _claim(store, handle.id, os.getpid())
-    assert store.is_active(handle.id) is True
-    assert store.claim_owner(handle.id) == os.getpid()
-    with pytest.raises(SessionAlreadyActiveError) as excinfo:
-        store.open(handle.id)
-    assert excinfo.value.owner_pid == os.getpid()
-
-
-def test_a_tui_claim_whose_process_is_gone_does_not_block(tmp_path):
-    from nooa_atom.session.store import SessionStore
-
-    store = SessionStore(tmp_path / "sessions")
-    with store.create(workspace=str(tmp_path)) as handle:
-        pass
-    _claim(store, handle.id, _dead_pid())
-    assert store.is_active(handle.id) is False
-    with store.open(handle.id):
-        pass
 
 
 def test_the_lock_file_names_the_owner_and_is_blank_after_a_clean_close(tmp_path):

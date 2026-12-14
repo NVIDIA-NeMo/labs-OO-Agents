@@ -248,7 +248,10 @@ class TestExistingEventsStillWork:
             ).event_type
             == "PythonOutput"
         )
-        assert Summary(summary_tag="1..2", replaced_range=(1, 2)).event_type == "Summary"
+        assert (
+            Summary(source_call_ids=[], summary_tag="1..2", replaced_range=(1, 2)).event_type
+            == "Summary"
+        )
         assert (
             BeforeTurn(method_name="m", strategy="s", generation_id="g", turn_number=1).event_type
             == "BeforeTurn"
@@ -259,11 +262,6 @@ class TestExistingEventsStillWork:
             ).event_type
             == "AfterTurn"
         )
-
-    def test_rich_output_event(self):
-        from nooa.tools.web_publisher import RichOutput
-
-        assert RichOutput().event_type == "RichOutput"
 
     def test_core_events_in_registry(self):
         """All core event types should be in the global registry."""
