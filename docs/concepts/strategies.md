@@ -154,6 +154,11 @@ resumed session renders as it was recorded. A custom context view gets this
 layout only when the cell's call and its output are on the same side of the
 view's `CacheBoundary`; the stock views place the boundary after the history.
 
+With `MarkdownBlockFormatter`, a cell output shown as a tool message still
+starts with the `### User Message` heading.
+[Issue #691](https://github.com/NVIDIA-NeMo/labs-OO-Agents/issues/691) tracks
+this.
+
 ```python
 class Investigator(Agent, llm=llm):
     @strategy(CodeActStrategy(config=CodeActConfig(cell_output_as_tool_result=True)))
