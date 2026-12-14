@@ -6,11 +6,103 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
-- Connect: `connect.openrouter_entry(record)` returns the entry Connect saves
-  for an OpenRouter catalogue record, without test calls, and
-  `connect.saved_entry(entry)` the form `write()` saves (normalised, without
-  `provenance`); `write()` uses it. `connect.catalogue()` takes `timeout=`
-  and `outputs=` (defaults unchanged: 30 seconds, `"text,decisions"`).
+- Gym episodes (`nooa_bench.gym`): an applied history summary names the model call it came
+  from also when the summarizer read the text from a tool call (a `return_result` call or
+  a code cell that returns a string literal). Before, such a summary was recorded with no
+  source and its call was left over, so Gym reported it as a failed compaction.
+- Removed the legacy CodeAct OS sandbox backend and `nooa.runtime.sandbox`.
+  Legacy backend/config and ARC per-cell isolation requests now fail explicitly.
+  In-process cell timeouts are cooperative, without hard per-cell deadlines or
+  kernel limits. Whole-agent/container and OpenShell isolation remain available;
+  see [migration details](docs/codeact-sandbox-removal.md).
+- Gym worker (`nooa_bench`): MCP servers Gym grants a rollout are connected with
+  `use_oauth_cache=False` (#740), and the worker closes the ones it connected when the
+  episode ends. `connect_mcp_servers` releases the servers it had connected when a
+  required one fails.
+- Gym episodes (`nooa_bench.gym`): the stored output items and conversation now keep the
+  policy's reasoning between tool calls. Each earlier call's `reasoning` items are placed
+  right before the tool call that followed them in that response (matched on `call_id`),
+  where before only a run with `replay_reasoning` on carried them. Reasoning the request
+  already holds is not doubled. Reasoning the policy produced before a reply with no tool
+  call is not kept. Readers of traces and training data will see extra `reasoning` items.
+- Gym worker (`nooa_bench.gym_worker`): two changes to what the worker reads and writes.
+  - The worker writes the episode so far after every model call, without the
+    request bodies, under the stop reason `checkpoint`. A worker that is killed
+    without warning (SIGKILL, or the kernel ending it for memory) still leaves
+    the work so far in its result file. A `checkpoint` result is not a finished
+    episode. A worker that ends by its own code without a final result removes
+    it, so SIGINT, an internal cancellation or a crash leave no result, as
+    before. `run_gym_episode` takes `checkpoint=` for callers of their own.
+  - The payload may name its `payload_version` (now 1). The worker refuses a
+    version it does not read, so a Gym agent and a NOOA that do not match fail
+    at once and say why, and the result's `runtime` names the version written.
+- Dependencies (#740): `nooa[mcp]` needs `mcp>=2.3,<2.4` and `httpx2>=2.10`
+  (mcp 1.x is no longer supported); `nooa.mcp` and nooa-atom's sign-in raise
+  `httpx2` errors and the SDK's `MCPError` (was `McpError`).
+- Behaviour change (#740): an `MCPTool` keeps one session instead of one per
+  call, so per-session server state (a browser page, a stdio process) survives
+  between calls. The session, the client and its token refresh belong to the
+  tool's owner. The owner runs on a daemon thread of its own (`mcp-<server>`)
+  and takes every call and close from one inbox, in order, from any event loop
+  or thread. Shallow copies of a tool share it.
+  `await nooa.mcp.close_tool(tool)` (also `forget_tool`) closes the tool for
+  good and waits until nothing of it runs. `nooa.mcp.release_tool(tool)` does
+  the same without waiting (its `retire=` flag is gone: every close retires).
+  SSE keeps one session too: the SDK's SSE transport reports a refused POST
+  (401, 500) to nobody, so that call fails at its timeout, the next one at
+  once ("Connection closed"), and the one after opens a new session.
+  Fire and forget: the owner sends a call once its session is open and never
+  sends it again. (nooa-atom's OAuth provider may resend the same POST once
+  after the server refused that very POST with 401 and the token refreshed:
+  a refused request did not run.) A failed opening sends nothing
+  (`nooa.mcp.tool.MCPCallNotSent`); a 401 while opening refreshes the token
+  once for all waiting calls, and a second 401 (or a failed refresh) is
+  `MCPCallNotSent` with the re-authentication hint. Any
+  failure after sending, a 401 included, is `MCPCallOutcomeUnknown` ("... its
+  outcome is unknown, so it was not repeated. Check whether it took effect
+  before calling it again."). The one exception: after an HTTP 404 for a
+  session the server forgot, a call to a tool the server marked read-only
+  (`readOnlyHint`) is resent once on a new session.
+  The next call opens a new session when the last one broke. That happens on
+  a transport error, on the SDK's own "Connection closed" (code -32000, those
+  exact words), on HTTP 404 to a POST that carried the server's `Mcp-Session-Id`, and on HTTP
+  401 when the client has no `httpx2.Auth`
+  (`nooa.mcp.client.SessionWatch`, one httpx2 response hook). Every other
+  call in flight on a session that ended fails with its outcome unknown. A
+  server's own JSON-RPC error answer keeps the session, and so does a call's
+  timeout: it fails that call alone ("... it may still be running, and the
+  session goes on ...", outcome unknown).
+  Any other HTTP failure is reported by the SDK, in its words. A 429 or a 503
+  to a call reads "Server returned an error response", without the status
+  (previously "refused the request with HTTP 429"). So does an HTTP error to
+  `initialize` (`SessionOpenRefused` and `SessionOpenFailed` are gone; the call
+  is `MCPCallNotSent`). Any other HTTP error to a notification, or to the
+  client's reply to a server's request (all but the 404 and 401 above), is
+  ignored; a call that waits on that reply fails at its timeout. A request
+  that cannot connect ends the transport,
+  and the other calls in flight on it fail with their outcome unknown. The
+  SDK's call timeout is a call's clock; the session's httpx2 client reads for
+  the call timeout + 60 s (an httpx2 read timeout of one POST ends the whole
+  transport), so a slow call costs neither its sibling nor the session unless
+  its POST hangs a full minute past its timeout. The close cancels a DELETE that is still hanging after the
+  close's bound.
+  In nooa-atom, forgetting a sign-in disconnects that URL in every view of
+  the agent tree.
+  Known limits:
+  - HTTP: a server stuck for good loses its session after about the call
+    timeout + 60 s (the read timeout), and the next call opens a new one.
+    stdio: each later call waits its full timeout; the session is kept.
+  - SSE: the SDK sends a session's POSTs one at a time. A legacy server that
+    holds one POST's HTTP answer makes later calls on that session wait until
+    it answers (they then succeed) or about 300 s pass (the SDK's SSE read
+    timeout: they then fail with their outcome unknown, and the next call opens
+    a new session), whichever comes first.
+  - The OAuth provider's lock serializes JSON replies.
+  - When the event stream's GET fails, the server's own messages are lost.
+  - A call sent on a session that had died unnoticed (a killed stdio server)
+    fails with its outcome unknown, though it never reached the server.
+  - At interpreter exit no session is closed: a stdio server ends on stdin
+    EOF, and an HTTP session gets no DELETE (the server expires it).
 - `BashSession.close()` now kills the processes that a cancelled timeout
   escalation still owed a SIGKILL, also with `keep_background_on_close`.
   Before, only the next command killed them, so closing the session left
@@ -194,6 +286,18 @@ to follow semantic versioning.
   `adopt_host_trust`; nothing is written to the user's settings. A grant whose
   name the workspace already configures is refused, and granted servers never
   fall back to a cached OAuth token on a 401.
+- nooa-atom's `/mcp approve NAME` approves in one step: it shows the
+  server's review and asks the person Approve/Cancel. Yes approves exactly
+  the reviewed configuration (a config changed meanwhile is refused with
+  the usual mismatch message) and connects, like `/mcp approve NAME CODE`,
+  which still works. Over ACP the question is a `session/request_permission`
+  (Approve = `allow_once`, Cancel = `reject_once`) with the review as the
+  tool call's content; a client that fails the request gets today's review
+  with the `/mcp approve NAME CODE` line. A command's question reaches hosts
+  as `CommandResult.confirm` (`CommandConfirm`) and is answered with
+  `Session.answer_command(id, yes)`; controls build it with `ControlConfirm`.
+  The agent never sees it.
+
 - A shell call (`ShellTools.run`, `BashSession.run`/`run_stream`) cancelled
   while its command runs, for example by a cell timeout, no longer breaks the
   shell. Before, every later command returned empty output, and the first one
@@ -348,6 +452,15 @@ to follow semantic versioning.
   `usage.prompt_tokens_details.cached_tokens` and reasoning tokens at
   `usage.completion_tokens_details.reasoning_tokens`, and a zero `cost_usd`
   is left out.
+- The NeMo Relay middleware ends a failed code cell's tool call as an error,
+  so its OpenTelemetry `execute_tool` span has status `ERROR`, `error.type`
+  `internal_error` and an `exception` event with the error's class. The
+  status description holds only the error message. Failed cells used to end
+  `OK` with no error. Breaking for Relay tool execution intercepts and the
+  ATIF exporter. The failed call now raises, so an intercept that retries on
+  errors runs the cell again. Relay records no result for the call, so a
+  failed cell's stdout is no longer in the span, and the ATIF trajectory has
+  no observation for it.
 - **Behaviour change:** the live `<context>` (state, todo status, context usage,
   `set_dynamic` blocks) is now **appended to the history at least every 5 turns**
   (exactly every 5 when nothing is archived) instead of being regenerated on

@@ -932,6 +932,144 @@ async def test_an_interrupted_episode_propagates_the_cancellation_by_default():
         await task
 
 
+async def test_the_episode_is_checkpointed_after_every_task_tool_call():
+    """A tool can change the Resources server's cookies. The checkpoint taken when the call ends
+    holds them, so a worker killed during the next model request still leaves them behind."""
+    from nooa.unifiedllm import Tool
+
+    cookies = {"sid": "start"}
+
+    async def login() -> str:
+        cookies["sid"] = "after-login"
+        return "ok"
+
+    async def broken() -> str:
+        cookies["sid"] = "after-broken"
+        raise RuntimeError("tool failed")
+
+    bound: list[Tool] = []
+    seen: list[dict[str, str]] = []
+
+    async def turn(agent):
+        assert await bound[0].callable() == "ok"
+        with pytest.raises(RuntimeError, match="tool failed"):
+            await bound[1].callable()
+        return "done"
+
+    def failing_checkpoint(item) -> None:
+        seen.append(dict(item.resource_cookies))
+        raise OSError("disk full")  # a failed save never fails the tool call
+
+    episode = await run_gym_episode(
+        lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+        turn,
+        model_url="http://127.0.0.1:1/v1",
+        resource_cookies=cookies,
+        tools=[
+            Tool(name="login", description="Log in.", callable=login),
+            Tool(name="broken", description="Fail.", callable=broken),
+        ],
+        bind_tools=lambda agent, tools: bound.extend(tools),
+        checkpoint=failing_checkpoint,
+    )
+    assert episode.stop_reason == "completed", episode.error
+    assert seen == [{"sid": "after-login"}, {"sid": "after-broken"}]
+    assert [tool.name for tool in bound] == ["login", "broken"]
+
+
+async def test_the_episode_is_checkpointed_after_every_model_call():
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    # Read at the time of the call: the episode's records are the live lists of the run.
+    seen: list[tuple[str, int, object]] = []
+    try:
+        episode = await run_gym_episode(
+            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda agent: agent.solve("say hi"),
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            checkpoint=lambda item: seen.append(
+                (item.stop_reason, len(item.model_calls), item.return_value)
+            ),
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "completed"
+    # One checkpoint for each model call, holding the calls made so far, and never a finished episode.
+    assert seen == [("checkpoint", n, None) for n in range(1, len(episode.model_calls) + 1)]
+
+
+async def test_a_worker_killed_without_warning_leaves_the_work_so_far(tmp_path):
+    """SIGKILL cannot be handled. The result file then holds the last checkpoint, which says so."""
+    import os
+    import signal
+    import sys
+
+    log: list[dict] = []
+    release = asyncio.Event()
+    server, task, port = await _serve(_stalling_app(log, release))
+    inputs, result = tmp_path / "input.json", tmp_path / "result.json"
+    inputs.write_text(
+        json.dumps(
+            {
+                "task": "say hi",
+                "agent": "nooa_bench.gym:ShellAgent",
+                "model_url": f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+                "workdir": str(tmp_path),
+                "payload_version": 1,
+            }
+        )
+    )
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "nooa_bench.gym_worker",
+        str(inputs),
+        str(result),
+        env=dict(os.environ),
+    )
+    try:
+        await _wait_for(lambda: len(log) == 2 and result.exists(), timeout=60)
+        process.send_signal(signal.SIGKILL)
+        async with asyncio.timeout(10):
+            assert await process.wait() == -signal.SIGKILL
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        release.set()
+        server.should_exit = True
+        await task
+    episode = GymEpisode.from_json(result.read_text())
+    assert (
+        episode.stop_reason == "checkpoint"
+        and "ended before it wrote a final result" in episode.error
+    )
+    assert len(episode.model_calls) == 1 and episode.model_calls[0].request == {}  # lean: no bodies
+    assert episode.runtime["payload_version"] == "1"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+async def test_a_payload_of_another_version_is_refused(tmp_path):
+    from nooa_bench import gym_worker
+
+    # 2 is another version; True and 1.0 compare equal to 1 in Python and still do not name it.
+    for version in (2, True, 1.0, "1", None):
+        with pytest.raises(ValueError, match="payload version 1, but the payload says"):
+            await gym_worker.run_payload(
+                {
+                    "task": "x",
+                    "agent": "nooa_bench.gym:ShellAgent",
+                    "model_url": "http://127.0.0.1:1/v1",
+                    "workdir": str(tmp_path),
+                    "payload_version": version,
+                },
+                tmp_path / "result.json",
+                handle_sigterm=False,
+            )
+    assert not (tmp_path / "result.json").exists()
+
+
 async def test_worker_checkpoints_its_episode_on_sigterm(tmp_path):
     """The sandbox supervisor sends SIGTERM at the agent's time budget and waits a short grace
     period; the worker must leave result.json behind so Gym grades the sandbox state."""
@@ -978,6 +1116,139 @@ async def test_worker_checkpoints_its_episode_on_sigterm(tmp_path):
     assert episode.runtime["stop_signal"] == "SIGTERM"
     assert [r.status_code for r in episode.model_calls] == [200, None]
     assert episode.runtime["python"] == sys.executable
+
+
+async def test_a_call_that_ends_after_the_stop_does_not_replace_the_deadline_result(
+    tmp_path, monkeypatch
+):
+    """SIGTERM writes the deadline result first and then cancels the run. A task tool call that
+    the cancellation ends must not save over that result on its way out."""
+    import os
+    import signal
+
+    from nooa_bench import gym_worker
+
+    started = asyncio.Event()
+
+    async def stalled_post(self, url, json=None, headers=None):
+        started.set()
+        await asyncio.Event().wait()  # until the run is cancelled
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", stalled_post)
+    bound: list = []
+
+    class ToolUser(ShellAgent):
+        async def use_tool(self, task: str) -> str:
+            return await bound[0].callable()
+
+    imports = {"tests:ToolUser": ToolUser, "tests:bind": lambda agent, tools: bound.extend(tools)}
+    original_import = gym_worker._import
+    monkeypatch.setattr(
+        gym_worker, "_import", lambda name: imports.get(name) or original_import(name)
+    )
+    written: list[tuple[str, str | None]] = []
+    original_to_json = GymEpisode.to_json
+
+    def recording_to_json(self, **kwargs):
+        written.append((self.stop_reason, self.runtime.get("teardown")))
+        return original_to_json(self, **kwargs)
+
+    monkeypatch.setattr(GymEpisode, "to_json", recording_to_json)
+    result = tmp_path / "result.json"
+    run = asyncio.create_task(
+        gym_worker.run_payload(
+            {
+                "task": "use the tool",
+                "agent": "tests:ToolUser",
+                "turn_method": "use_tool",
+                "tool_binding": "tests:bind",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                "tools": [{"type": "function", "name": "wait", "description": "Wait."}],
+                "tool_access": {"base_url": "http://127.0.0.1:1", "headers": {}, "cookies": {}},
+            },
+            result,
+            handle_sigterm=True,
+        )
+    )
+    async with asyncio.timeout(30):
+        await started.wait()
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.gather(run, return_exceptions=True)
+    # The deadline save, then the final write as the run wound down: no save from the tool call
+    # that the cancellation ended (it would show as a `checkpoint` that the stop relabelled).
+    assert written and all(stop == "timeout_exceeded" for stop, _ in written)
+    assert not any((teardown or "").startswith("checkpoint") for _, teardown in written)
+    assert GymEpisode.from_json(result.read_text()).stop_reason == "timeout_exceeded"
+
+
+async def test_an_old_checkpoint_is_not_kept_when_the_stop_could_not_save(tmp_path, monkeypatch):
+    """A stop keeps the result it wrote itself. When neither the deadline save nor the final write
+    succeeds, the worker ends with no result: an earlier checkpoint is not the stop's result."""
+    import os
+    import signal
+    from pathlib import Path
+
+    from nooa_bench import gym_worker
+
+    stalled = asyncio.Event()
+    posts: list[str] = []
+
+    async def post(self, url, json=None, headers=None):
+        posts.append(url)
+        if len(posts) == 1:
+            return httpx.Response(200, json={"ok": True}, request=httpx.Request("POST", url))
+        stalled.set()
+        await asyncio.Event().wait()  # until the run is cancelled
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    bound: list = []
+
+    class ToolUser(ShellAgent):
+        async def use_tool(self, task: str) -> str:
+            await bound[0].callable()  # ends, and leaves a checkpoint
+            return await bound[0].callable()  # stalls until the stop
+
+    imports = {"tests:ToolUser": ToolUser, "tests:bind": lambda agent, tools: bound.extend(tools)}
+    original_import = gym_worker._import
+    monkeypatch.setattr(
+        gym_worker, "_import", lambda name: imports.get(name) or original_import(name)
+    )
+    result = tmp_path / "result.json"
+    original_replace = Path.replace
+    saves: list[str] = []
+
+    def replace_once(self, target):
+        if saves:
+            raise OSError("disk full")
+        saves.append("checkpoint")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", replace_once)
+    run = asyncio.create_task(
+        gym_worker.run_payload(
+            {
+                "task": "use the tool",
+                "agent": "tests:ToolUser",
+                "turn_method": "use_tool",
+                "tool_binding": "tests:bind",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                "tools": [{"type": "function", "name": "wait", "description": "Wait."}],
+                "tool_access": {"base_url": "http://127.0.0.1:1", "headers": {}, "cookies": {}},
+            },
+            result,
+            handle_sigterm=True,
+        )
+    )
+    async with asyncio.timeout(30):
+        await stalled.wait()
+        assert GymEpisode.from_json(result.read_text()).stop_reason == "checkpoint"
+        os.kill(os.getpid(), signal.SIGTERM)
+        [outcome] = await asyncio.gather(run, return_exceptions=True)
+    assert isinstance(outcome, OSError)
+    assert not result.exists()
+    assert not list(tmp_path.glob(".*.tmp"))
 
 
 async def test_an_interrupt_that_declines_lets_the_cancellation_propagate():
@@ -1505,6 +1776,71 @@ def test_a_summarizers_collapse_names_its_helper_call_once():
     ]
 
 
+def _cell_reply(code: str, *, response_id: str, tool: str = "python_cell", key: str = "code"):
+    """A summary request the model answered through a tool call, as the capture records it."""
+    call = {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": tool,
+        "arguments": json.dumps({key: code}),
+    }
+    return ModelCallRecord(
+        invocation_id="root",
+        request={"input": []},
+        response={"id": response_id, "output": [{"type": "reasoning", "summary": []}, call]},
+        status_code=200,
+        purpose="compaction",
+    )
+
+
+# What a model wrote in a summary turn: the text assigned to a name, then returned in a record.
+_CELL_SUMMARY = """1. Task and user words, verbatim, newest first
+
+User, event 7: "Implement the PR requirements in /app. Don't edit tests."
+2. Done so far: edited `src/user/email.js`; `npx eslint` passed."""
+_SUMMARY_CELL = (
+    f'checkpoint = """{_CELL_SUMMARY}"""\n'
+    "return_result(Done(message=checkpoint, explanation='Checkpoint recorded', "
+    "result=TaskResult(solution_description='Memory summary only', report='')))"
+)
+
+
+def test_a_summary_read_from_a_code_cell_names_its_helper_call():
+    """A summarizer may take the text from a cell that returns a string literal. The applied
+    summary still names the call it came from, so that call is not left over as a failed one."""
+    calls = [
+        # A look-up in a summary turn: refused by the summarizer, and never a summary's source.
+        _cell_reply("print(self.events['7'])", response_id="resp_lookup"),
+        _cell_reply(_SUMMARY_CELL, response_id="resp_cell"),
+        _cell_reply(
+            "the text of a direct answer",
+            response_id="resp_direct",
+            tool="return_result",
+            key="result",
+        ),
+    ]
+    agent, hooks = _watched_agent(calls)
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[0], _CELL_SUMMARY)
+    agent.event_manager.collapse(tags[1], tags[1], "the text of a direct answer")
+    assert [(c.trigger, c.helper_response_id) for c in hooks.compactions] == [
+        ("automatic", "resp_cell"),
+        ("automatic", "resp_direct"),
+    ]
+
+
+def test_arguments_that_are_not_json_or_not_python_never_break_the_link():
+    broken = _cell_reply("x", response_id="resp_broken")
+    broken.response["output"][1]["arguments"] = "{not json"
+    unparsable = _cell_reply('summary = """never closed', response_id="resp_unparsable")
+    agent, hooks = _watched_agent(
+        [broken, unparsable, _summary_reply("a summary", response_id="resp_text")]
+    )
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[0], "a summary")
+    assert [c.helper_response_id for c in hooks.compactions] == ["resp_text"]
+
+
 def test_an_agent_is_watched_once_and_released_on_close():
     agent, hooks = _watched_agent()
     hooks._watch(agent)  # a second call from before_agent_call must not double-subscribe
@@ -1538,6 +1874,159 @@ def test_the_conversation_keeps_tool_calls_a_summary_collapsed():
     output_items, conversation, _ = _terminal(records)
     assert [call, result] == conversation[:2] == output_items[:2]
     assert conversation[-1] == final[0]
+
+
+def _thought(id, text="thinking"):
+    return {"type": "reasoning", "id": id, "summary": [{"type": "summary_text", "text": text}]}
+
+
+def _call(call_id):
+    return {"type": "function_call", "call_id": call_id, "name": "shell", "arguments": "{}"}
+
+
+def _result(call_id):
+    return {"type": "function_call_output", "call_id": call_id, "output": "ok"}
+
+
+_FINAL = [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}]
+_TASK = {"role": "user", "content": "task"}
+
+
+def test_reasoning_before_a_tool_call_is_kept_in_the_stored_record():
+    r1 = _thought("rs1")
+    records = [
+        _record([_TASK], [r1, _call("c1")], invocation="root"),
+        _record([_TASK, _call("c1"), _result("c1")], _FINAL, invocation="root"),
+    ]
+    output_items, conversation, _ = _terminal(records)
+    assert output_items[:3] == [r1, _call("c1"), _result("c1")]
+    assert conversation[1:4] == [r1, _call("c1"), _result("c1")]
+
+
+def test_two_tool_calls_after_one_piece_of_reasoning_share_it():
+    r1 = _thought("rs1")
+    history = [_TASK, _call("c1"), _call("c2"), _result("c1"), _result("c2")]
+    records = [
+        _record([_TASK], [r1, _call("c1"), _call("c2")], invocation="root"),
+        _record(history, _FINAL, invocation="root"),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert output_items[:3] == [r1, _call("c1"), _call("c2")]
+    assert output_items.count(r1) == 1
+
+
+def test_a_tool_call_without_reasoning_gets_none():
+    r2 = _thought("rs2")
+    records = [
+        _record([_TASK], [_call("c1")], invocation="root"),
+        _record([_TASK, _call("c1"), _result("c1")], [r2, _call("c2")], invocation="root"),
+        _record(
+            [_TASK, _call("c1"), _result("c1"), _call("c2"), _result("c2")],
+            _FINAL,
+            invocation="root",
+        ),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert output_items[:5] == [_call("c1"), _result("c1"), r2, _call("c2"), _result("c2")]
+
+
+def test_reasoning_the_last_request_already_holds_is_not_doubled():
+    r1 = _thought("rs1")
+    records = [
+        _record([_TASK], [r1, _call("c1")], invocation="root"),
+        _record([_TASK, r1, _call("c1"), _result("c1")], _FINAL, invocation="root"),
+    ]
+    output_items, conversation, _ = _terminal(records)
+    assert sum(item == r1 for item in output_items) == 1
+    assert sum(item == r1 for item in conversation) == 1
+
+
+def test_replayed_reasoning_carried_only_by_an_earlier_request_is_not_doubled():
+    r1 = _thought("rs1")
+    records = [
+        _record([_TASK], [r1, _call("c1")], invocation="root"),
+        _record([_TASK, r1, _call("c1"), _result("c1")], [_call("c2")], invocation="root"),
+        # A summary replaced the first exchange in the last request.
+        _record([{"role": "user", "content": "summary"}, _call("c2")], _FINAL, invocation="root"),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert sum(item == r1 for item in output_items) == 1
+    assert output_items.index(r1) < output_items.index(_call("c1"))
+
+
+def test_reasoning_survives_a_summary_that_shortened_the_history():
+    r1, r2 = _thought("rs1"), _thought("rs2")
+    records = [
+        _record([_TASK], [r1, _call("c1")], invocation="root"),
+        _record([_TASK, _call("c1"), _result("c1")], [r2, _call("c2")], invocation="root"),
+        _record(
+            [_TASK, _call("c1"), _result("c1"), _call("c2"), _result("c2")],
+            [_call("c3")],
+            invocation="root",
+        ),
+        # The summary replaced both exchanges: the last request holds neither call.
+        _record([{"role": "user", "content": "summary"}, _call("c3")], _FINAL, invocation="root"),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert output_items[:5] == [r1, _call("c1"), _result("c1"), r2, _call("c2")]
+
+
+def test_identical_reasoning_without_an_id_is_kept_for_each_call():
+    t = {"type": "reasoning", "summary": []}
+    records = [
+        _record([_TASK], [t, _call("c1")], invocation="root"),
+        _record([_TASK, _call("c1"), _result("c1")], [t, _call("c2")], invocation="root"),
+        _record(
+            [_TASK, _call("c1"), _result("c1"), _call("c2"), _result("c2")],
+            _FINAL,
+            invocation="root",
+        ),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert output_items[:6] == [t, _call("c1"), _result("c1"), t, _call("c2"), _result("c2")]
+
+
+def test_a_malformed_earlier_response_never_stops_the_record_being_built():
+    bad_call = {"type": "function_call", "call_id": ["not", "hashable"], "name": "shell"}
+    records = [
+        _record([_TASK], [_thought("rs1"), bad_call], invocation="root"),
+        ModelCallRecord(
+            invocation_id="root",
+            request={"input": [_TASK]},
+            response={"id": "r2", "output": "not a list"},
+            status_code=200,
+        ),
+        _record([_TASK], _FINAL, invocation="root"),
+    ]
+    records.insert(
+        1,
+        ModelCallRecord(
+            invocation_id="root", request={"input": [_TASK]}, response=[{"x": 1}], status_code=200
+        ),
+    )
+    output_items, _, terminal = _terminal(records)
+    assert output_items == _FINAL
+    assert terminal == "resp"
+
+
+def test_reasoning_with_no_tool_call_after_it_is_not_invented_into_the_history():
+    records = [
+        _record([_TASK], [_thought("rs1")], invocation="root"),
+        _record([_TASK], _FINAL, invocation="root"),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert output_items == _FINAL
+
+
+def test_a_childs_reasoning_never_enters_the_roots_record():
+    kid = _thought("kid")
+    records = [
+        _record([_TASK], [_call("c1")], invocation="root"),
+        _record([{"role": "user", "content": "sub"}], [kid, _call("k1")], invocation="child"),
+        _record([_TASK, _call("c1"), _result("c1")], _FINAL, invocation="root"),
+    ]
+    output_items, _, _ = _terminal(records)
+    assert kid not in output_items
 
 
 def test_episode_json_round_trip_keeps_compactions():
@@ -1625,9 +2114,9 @@ def test_a_result_without_requests_keeps_everything_else():
 _NAMED_MCP_SERVER = """
 import sys
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-app = FastMCP(sys.argv[2], host="127.0.0.1", port=int(sys.argv[1]), log_level="WARNING")
+app = MCPServer(sys.argv[2], log_level="WARNING")
 
 
 @app.tool()
@@ -1636,7 +2125,7 @@ def lookup(key: str) -> str:
     return f"{sys.argv[2]} has {key}"
 
 
-app.run(transport="streamable-http")
+app.run(transport="streamable-http", host="127.0.0.1", port=int(sys.argv[1]))
 """
 
 
@@ -1717,8 +2206,8 @@ async def test_a_granted_mcp_server_never_falls_back_to_this_process_s_oauth_cac
 
     monkeypatch.setattr(oauth, "handle_mcp_oauth", never)
     servers = await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}})
-    assert servers["docs"]._refresh_ctx == {}
-    assert await servers["docs"]._refresh_access_token() is False
+    # Built with `use_oauth_cache=False`: the tool has nothing to refresh a token with.
+    assert await servers["docs"]._refresh_access_token() is None
 
 
 async def test_a_tool_loop_calls_a_granted_mcp_tool(mcp_urls):
@@ -1939,6 +2428,64 @@ async def test_worker_connects_mcp_grants_for_an_agent_that_does_not(tmp_path, m
     )
     assert episode.return_value == "docs has worker"
     assert {t["name"] for t in log[0]["body"]["tools"]} == {"shell", "mcp__docs__lookup"}
+
+
+async def test_the_worker_closes_the_mcp_servers_it_connected(tmp_path, mcp_urls, monkeypatch):
+    """A granted tool keeps a session open for its calls. A caller that runs several episodes in
+    one process must not collect them: the worker closes them when the episode ends."""
+    from nooa_bench import gym_worker
+
+    import nooa.mcp
+
+    released: list[str] = []
+    release = nooa.mcp.release_tool
+
+    def recording_release(tool):
+        released.append(tool._server_name)
+        release(tool)
+
+    monkeypatch.setattr(nooa.mcp, "release_tool", recording_release)
+    monkeypatch.setattr(gym_worker, "_import", lambda name: ServerReporter)
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    try:
+        episode = await gym_worker.run_payload(
+            {
+                "task": "say hi",
+                "agent": "test_gym:ServerReporter",
+                "turn_method": "report",
+                "model_url": f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+                "workdir": str(tmp_path),
+                "mcp_servers": {"docs": {"url": mcp_urls["docs"]}},
+            },
+            tmp_path / "result.json",
+            run_command=lambda c: asyncio.sleep(0, result="ok"),
+            handle_sigterm=False,
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.return_value == "docs has worker"
+    assert released == ["docs"]
+
+
+async def test_a_failed_required_grant_releases_the_servers_already_connected(
+    mcp_urls, monkeypatch
+):
+    import nooa.mcp
+
+    released: list[str] = []
+    release = nooa.mcp.release_tool
+
+    def recording_release(tool):
+        released.append(tool._server_name)
+        release(tool)
+
+    monkeypatch.setattr(nooa.mcp, "release_tool", recording_release)
+    dead = f"http://127.0.0.1:{_free_port()}/mcp"
+    with pytest.raises(RuntimeError, match="required MCP server 'gone'"):
+        await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}, "gone": {"url": dead}})
+    assert released == ["docs"]
 
 
 # --- media the task itself carries ---------------------------------------------------------------

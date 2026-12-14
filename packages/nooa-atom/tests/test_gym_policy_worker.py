@@ -894,6 +894,61 @@ async def test_a_delegated_worker_is_told_that_it_does_not_have_the_tasks_tools(
     assert notice in bodies[1]
 
 
+async def test_a_checkpoint_never_touches_the_policy_receipt(tmp_path, wire, monkeypatch):
+    """Checkpoints are optional saves in the middle of a run. They must not read, write or judge the
+    policy's receipt: a failed save there would otherwise turn a passing rollout into a failed one."""
+    import inspect
+
+    from nooa_atom.benchmark_policy import BenchmarkPolicyGuard
+    from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import run_gym_episode
+
+    monkeypatch.chdir(tmp_path)
+    during_checkpoint: list[str] = []
+    original = BenchmarkPolicyGuard.write
+
+    def counted(self, *args, **kwargs):
+        # The checkpoint is taken by a lambda in `run_gym_episode` that closes over `checkpoint`.
+        if any("checkpoint" in frame.frame.f_code.co_freevars for frame in inspect.stack()):
+            during_checkpoint.append("write")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(BenchmarkPolicyGuard, "write", counted)
+    seen: list[dict] = []
+
+    def checkpoint(episode):
+        seen.append(dict(episode.runtime) | {"stop": episode.stop_reason})
+        raise OSError("disk full")  # a failed save: logged, and nothing else
+
+    scripts, calls, _ = wire
+    scripts.extend(["print('working')", DONE])
+    path = tmp_path / "output.json.atom-policy.json"
+    episode = await run_gym_episode(
+        lambda llm: AtomHarness(
+            llm,
+            workdir=str(tmp_path),
+            sessions_dir=str(tmp_path / "sessions"),
+            benchmark_policy=POLICY,
+            experimental_done_reflection=False,
+            benchmark_allow_session_titles=False,
+            benchmark_policy_path=str(path),
+        ),
+        lambda agent: agent.solve("print a line, then finish"),
+        model_url="http://policy.invalid/v1",
+        policy_required=True,
+        policy_path=path,
+        checkpoint=checkpoint,
+    )
+    assert episode.stop_reason == "completed", episode.error
+    assert episode.runtime["benchmark_policy_verdict"] == "pass"
+    assert len(seen) == len(calls) == 2
+    # A checkpoint says a policy applies and carries no verdict of its own.
+    assert all(item["stop"] == "checkpoint" for item in seen)
+    assert all(item["benchmark_policy_required"] == "true" for item in seen)
+    assert all("benchmark_policy_verdict" not in item for item in seen)
+    assert during_checkpoint == []
+
+
 async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
     tmp_path, wire, monkeypatch
 ):

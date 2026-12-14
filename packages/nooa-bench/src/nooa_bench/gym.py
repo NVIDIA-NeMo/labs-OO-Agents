@@ -22,7 +22,9 @@ its own binder.
 
 from __future__ import annotations
 
+import ast as _ast
 import asyncio
+import functools
 import inspect
 import json
 import keyword
@@ -196,6 +198,44 @@ def _response_text(response: dict[str, Any] | None) -> str:
     return "".join(parts)
 
 
+def _answer_strings(response: dict[str, Any] | None) -> list[str]:
+    """Every text a reply could carry an answer in: its message text, and the strings in its tool calls.
+
+    A model may answer a summary request through a tool call: a ``return_result`` call, or a code
+    cell that returns a string literal. The arguments' own strings are listed, and for an
+    argument that is Python source, its string literals. Nothing is run.
+    """
+    found = [_response_text(response)]
+
+    def collect(value: Any) -> None:
+        if isinstance(value, str):
+            found.append(value)
+            try:
+                tree = _ast.parse(value)
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                return
+            found.extend(
+                node.value
+                for node in _ast.walk(tree)
+                if isinstance(node, _ast.Constant) and isinstance(node.value, str)
+            )
+        elif isinstance(value, dict):
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    for item in (response or {}).get("output") or []:
+        if not (isinstance(item, dict) and item.get("type") == "function_call"):
+            continue
+        try:
+            collect(json.loads(item.get("arguments") or "null"))
+        except (ValueError, RecursionError):
+            continue
+    return found
+
+
 class _PolicySlot:
     """One admitted ``acall``: counts against the budget until a response under 400 lands."""
 
@@ -244,6 +284,8 @@ class _RecordingClient(ResponsesClient):
         self._slot_of: dict[int, _PolicySlot] = {}
         self._episode_policy_guard: Any = None
         self._required_episode_policy: Any = None
+        # Called after every completed model call, so the episode runner can checkpoint.
+        self._after_call: Callable[[], None] | None = None
         self._http.httpx_async.event_hooks = {
             "request": [self._on_request],
             "response": [self._on_response],
@@ -338,6 +380,11 @@ class _RecordingClient(ResponsesClient):
             record.response = response.json()
         except ValueError:
             record.response = {"_raw": response.text}
+        if self._after_call is not None:
+            try:
+                self._after_call()
+            except Exception:  # a checkpoint that cannot be written must not fail the model call
+                logger.warning("The episode checkpoint could not be written", exc_info=True)
 
     async def acall(
         self, messages: Any, tools: Any = None, output_model: Any = None, **kwargs: Any
@@ -454,6 +501,24 @@ def resource_tools(
             )
         )
     return tools
+
+
+def _checkpointed(tool: Tool, checkpoint: Callable[[], None]) -> Tool:
+    """``tool``, taking a checkpoint when a call to it ends, whether it returned or raised."""
+    inner = tool.callable
+
+    @functools.wraps(inner)
+    async def call(*args: Any, **arguments: Any) -> Any:
+        try:
+            result = inner(*args, **arguments)
+            return await result if inspect.isawaitable(result) else result
+        finally:
+            try:
+                checkpoint()
+            except Exception:  # a checkpoint that cannot be written must not fail the tool call
+                logger.warning("The episode checkpoint could not be written", exc_info=True)
+
+    return replace(tool, callable=call)
 
 
 def _skill_method(tool: Tool) -> Callable[..., Awaitable[Any]]:
@@ -658,8 +723,12 @@ async def connect_mcp_servers(
 
     For agents that have no way of their own to take MCP servers. An agent whose constructor
     names ``mcp_servers`` (Atom's harness) is handed the grants instead; see the worker.
+
+    Each tool keeps one session open from its first call. The caller closes the tools when the
+    episode ends (``nooa.mcp.close_tool`` or ``release_tool``); when this function raises, it
+    has released the ones it had connected.
     """
-    from nooa.mcp import MCPManager
+    from nooa.mcp import MCPManager, release_tool
 
     connected: dict[str, Any] = {}
     owners: dict[str, str] = {}
@@ -684,17 +753,19 @@ async def connect_mcp_servers(
                 url,
                 headers=dict(grant.get("headers") or {}),
                 transport=grant.get("transport", "streamable-http"),
+                # A grant is used with the identity Gym supplied and no other. With the OAuth
+                # cache, NOOA's MCP tool answers a 401 by looking for a token in this process's
+                # cache and retrying with it; for a grant that would be a call under a
+                # different principal. Without it the tool reports the 401.
+                use_oauth_cache=False,
             )
-            # A grant is used with the identity Gym supplied and no other. NOOA's MCP tool
-            # answers a 401 by looking for a token in this process's OAuth cache and retrying
-            # with it; for a grant that would be a call under a different principal. Without
-            # its refresh context the tool reports the 401.
-            server._refresh_ctx = {}
             connected[attr] = server
         except Exception as error:
             # The message may quote the URL or a header: name the server and the error type only.
             reason = type(error).__name__
             if grant.get("required", True):
+                for earlier in connected.values():
+                    release_tool(earlier)  # nobody else will: the caller gets no tools
                 raise RuntimeError(
                     f"required MCP server {name!r} granted to this rollout did not connect: {reason}"
                 ) from None
@@ -917,7 +988,8 @@ class _ToolHooks:
                     and call.invocation_id == invocation_id
                     and response_id
                     and str(response_id) not in linked
-                    and text in _response_text(call.response)
+                    # In its message text, or in a tool call the summarizer read the text from.
+                    and any(text in answer for answer in _answer_strings(call.response))
                 ):
                     helper = str(response_id)
                     break
@@ -1110,12 +1182,66 @@ def _terminal(
         if isinstance(record.request.get("input"), list)
     ]
     history = _with_cell_outputs([*collapsed, *history], seen)
+    history = _with_reasoning(
+        history, [r for r in done if r is not last and r.invocation_id == last.invocation_id]
+    )
     output = list(last.response.get("output") or [])
     # Response output holds typed items only: policy-authored items and tool
     # outputs. Role messages (the task, rendered context) stay in the conversation.
     typed = [item for item in history if isinstance(item, dict) and item.get("type")]
     response_id = last.response.get("id")
     return [*typed, *output], [*history, *output], str(response_id) if response_id else None
+
+
+def _is_tool_call(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and str(item.get("type", "")).endswith("_call")
+        and isinstance(item.get("call_id"), str)
+        and bool(item["call_id"])
+    )
+
+
+def _with_reasoning(history: list[dict], earlier: list[ModelCallRecord]) -> list[dict]:
+    """Put back the reasoning the policy produced before each of its earlier tool calls.
+
+    A request's input carries reasoning only when ``replay_reasoning`` is on, so the stored
+    history of an ordinary run has tool calls with none of the thinking that led to them. Each
+    earlier call's response still holds it: place every reasoning item right before the tool
+    call it preceded in that response, matched on ``call_id``. Reasoning the history already
+    holds (replayed, or carried by an earlier request) is not added twice, and reasoning whose
+    tool call the history no longer holds, or that no tool call followed, is left out.
+    """
+    held = {_item_key(item) for item in history if _is_reasoning(item)}
+    before: dict[str, list[dict]] = {}
+    for record in earlier:
+        pending: list[dict] = []
+        response = record.response
+        output = response.get("output") if isinstance(response, dict) else None
+        for item in output if isinstance(output, list) else []:
+            if _is_reasoning(item):
+                pending.append(item)
+            elif _is_tool_call(item):
+                fresh = [r for r in pending if _item_key(r) not in held]
+                before.setdefault(item["call_id"], []).extend(fresh)
+                pending = []
+    if not before:
+        return history
+    merged: list[dict] = []
+    for item in history:
+        if _is_tool_call(item):
+            merged.extend(before.pop(item["call_id"], []))
+        merged.append(item)
+    return merged
+
+
+def _is_reasoning(item: Any) -> bool:
+    return isinstance(item, dict) and item.get("type") == "reasoning"
+
+
+def _item_key(item: dict) -> str:
+    # A reasoning item's id is stable across a replay; fall back to its whole content.
+    return str(item.get("id") or json.dumps(item, sort_keys=True, default=str))
 
 
 _CELL_OUTPUT = re.compile(r"PythonOutput\(tool_call_id='([^']+)',")
@@ -1212,6 +1338,7 @@ async def run_gym_episode(
     bind_tools: ToolBinder = bind_gym_tools,
     interrupt: Callable[[], str | None] | None = None,
     snapshot: Callable[[Callable[[str], GymEpisode]], None] | None = None,
+    checkpoint: Callable[[GymEpisode], None] | None = None,
     policy_required: bool = False,
     policy_path: str | Path | None = None,
 ) -> GymEpisode:
@@ -1235,6 +1362,10 @@ async def run_gym_episode(
     far under a given stop reason. A caller that must checkpoint on a deadline (the worker,
     inside the supervisor's TERM grace) renders and writes it synchronously, before the
     cancelled agent's own cleanup gets to run.
+    ``checkpoint`` is called after every completed model call with the episode so far, under
+    the stop reason ``checkpoint``. A caller that writes it down (the worker) leaves the work
+    so far behind even if the process is killed without warning. Such an episode is not a
+    finished one: whoever reads it decides what the end of the process means.
     """
     model_calls: list[ModelCallRecord] = []
     tool_calls: list[ToolCallRecord] = []
@@ -1260,7 +1391,9 @@ async def run_gym_episode(
     required = policy_required
     gap_receipt: dict[str, Any] | None = None
 
-    def render(stop: str, *, error: str | None = None, return_value: Any = None) -> GymEpisode:
+    def render(
+        stop: str, *, error: str | None = None, return_value: Any = None, verdict: bool = True
+    ) -> GymEpisode:
         output_items, conversation, terminal_response_id = _terminal(model_calls)
         # A finished run's last tool calls ran, but no later request carried their outputs.
         answered = {
@@ -1297,7 +1430,13 @@ async def run_gym_episode(
             compactions=compactions,
         )
         nonlocal gap_receipt
-        if required or client._required_episode_policy is not None:
+        policy = required or client._required_episode_policy is not None
+        if policy and not verdict:
+            # A checkpoint in the middle of the run: the policy's receipt is not read, written or
+            # judged for it, so a checkpoint can never change the rollout's verdict. The episode
+            # only says that a policy applies and that it carries no verdict.
+            episode.runtime.update(benchmark_policy_required="true")
+        elif policy:
             guard = client._required_episode_policy
             if guard is None:
                 if gap_receipt is None:
@@ -1342,6 +1481,18 @@ async def run_gym_episode(
 
     if snapshot is not None:
         snapshot(lambda stop: render(stop, error=interrupted))
+    if checkpoint is not None:
+        client._after_call = lambda: checkpoint(
+            render(
+                "checkpoint",
+                error="the worker ended before it wrote a final result",
+                verdict=False,
+            )
+        )
+        # Also after every task tool call: a tool can change the Resources server's cookies,
+        # and a worker killed during the next model request must leave those behind, or the
+        # verifier would not reach the session the tools acted on.
+        tools = [_checkpointed(tool, client._after_call) for tool in tools or ()]
     try:
         agent = agent_factory(client)
         try:

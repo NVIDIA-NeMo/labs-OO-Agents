@@ -35,6 +35,11 @@ The framework already shows the LLM every argument: the method signature accompa
 - **Everything visible by default.** Module-level and agent-level names are visible to the LLM (in `doc(self)` and exec_globals). Hide explicitly with `@hidden`, `Annotated[T, hidden]`, or `with hidden:`.
 - **Generator methods are hand-written, never generated.** A method containing `yield` is traced like any other, but generation strategies commit one final result and do not define a stream protocol. Writing both `yield` and a `...` generation marker raises `TypeError`; applying `@strategy` to a deterministic generator also raises with instructions to remove the decorator. See [Generator methods](#generator-methods).
 
+### Pull Requests
+
+- **Title = changelog entry.** Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `<type>(<scope>): <description>` (`feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `style`, `revert`; `!` before the colon for a breaking change). Write it for users.
+- **Never edit `CHANGELOG.md` in a PR.** It is written from PR titles at release; editing it makes every other open PR conflict. CI checks both (see `CONTRIBUTING.md`).
+
 ### Visibility
 
 Single rule (Python-style): **visible by default, hide explicitly.**

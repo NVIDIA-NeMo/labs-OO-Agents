@@ -15,6 +15,7 @@ import inspect
 import json
 import logging
 import time
+import uuid
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
@@ -56,6 +57,7 @@ from nooa_atom.session.items import (
     AgentEventUpdate,
     CancelledUpdate,
     ClosedUpdate,
+    CommandConfirm,
     CommandInfo,
     CommandResult,
     CommandsChangedUpdate,
@@ -98,6 +100,11 @@ Outcome = Done | NeedInput | Waiting | TurnCancelledOutcome
 
 _FINISHED_KEPT = 256
 """How many finished items' outcomes ``outcome()`` still answers."""
+
+PASTED_SIGN_IN_MEDIA_NOTE = (
+    "The attachments sent with the sign-in address were not sent on; send them again."
+)
+"""Added to a pasted sign-in's outcome when the prompt also had attachments."""
 
 OutcomeKind = Literal["done", "need_input", "waiting", "cancelled", "error"]
 _MODES = ("auto", "ask")
@@ -335,6 +342,9 @@ class Session:
         self.llm_in_use: Callable[[Any], bool] = llm_in_use or (lambda _llm: False)
         self._llm_factory = llm_factory
         self._pending_model: tuple[str, Any] | None = None  # (alias, built client)
+        # Questions commands asked the person (CommandResult.confirm), by id,
+        # until the host answers them with answer_command().
+        self._command_confirms: dict[str, Any] = {}
         self._listeners: list[Callable[[SessionEvent], None]] = []
         # Per channel, (item, item_id) in put order: channels hold raw
         # objects, so this is how an item keeps its identity until consumed.
@@ -484,6 +494,7 @@ class Session:
             return
         if self._close_task is None:
             self._closing = True
+            self._command_confirms.clear()
             self._agent.turns.pause()
             self._close_task = asyncio.ensure_future(self._close())
         await asyncio.shield(self._close_task)
@@ -758,6 +769,11 @@ class Session:
         resolves it. A cancelled turn resolves it with
         ``TurnCancelledOutcome``; a failed turn raises ``TurnFailedError``.
         """
+        signed_in = await self.take_pasted_sign_in(text)
+        if signed_in is not None:
+            if media:
+                signed_in += f"\n\n{PASTED_SIGN_IN_MEDIA_NOTE}"
+            return Done(explanation="MCP sign-in finished from a pasted address", message=signed_in)
         receipt = self.send_message(text, media=media, source=source)
         return await self.outcome(receipt.item_id)
 
@@ -780,6 +796,25 @@ class Session:
         # medium over the size bound is refused here, before anything is recorded or queued.
         item = as_data(parts[0] if len(parts) == 1 else parts)
         return self.admit(item, channel="user_messages", source=source)
+
+    async def take_pasted_sign_in(self, text: str) -> str | None:
+        """Finish a waiting MCP sign-in when ``text`` is just its redirect address.
+
+        Hosts call this on a person's prompt before admitting it (``prompt``
+        does). ``text`` must be only a URL with a ``code`` and the ``state``
+        of a waiting sign-in (``MCPServers.pasted_sign_in``); then the
+        sign-in is finished and the outcome text returned for the host to
+        show. The text is not admitted, recorded or logged: its code is a
+        credential, so it never reaches the model or the transcript.
+        ``None``: not such an address (or no sign-in waits); admit it as usual.
+        ``SessionClosedError`` once the session is closing.
+        """
+        self._ensure_open()
+        servers = self.mcp_servers()
+        take = getattr(servers, "pasted_sign_in", None)
+        if not callable(take):
+            return None
+        return await take(text)
 
     def outcome(self, item_id: str) -> Awaitable[Outcome]:
         """Wait for the outcome of the turn that consumes an admitted item.
@@ -1238,6 +1273,14 @@ class Session:
             return []
         return [str(warning) for warning in await hook()]
 
+    def mcp_servers(self) -> Any:
+        """The agent's configured MCP servers (``skills.mcp``), or ``None``.
+
+        A host uses it to install host-side hooks such as
+        ``MCPServers.set_url_sign_in``.
+        """
+        return getattr(getattr(self._agent, "skills", None), "mcp", None)
+
     async def inherit_tools(self, parent: "Session") -> list[str]:
         """Share ``parent``'s connected tools with this child; return warnings.
 
@@ -1327,6 +1370,40 @@ class Session:
             text=str(text) if text is not None else str(result),
             output_to_agent=bool(getattr(result, "output_to_agent", False)),
             data=data,
+            confirm=self._command_confirm(value),
+        )
+
+    def _command_confirm(self, value: Any) -> CommandConfirm | None:
+        """Keep a control's yes/no question here and hand the host its data."""
+        from nooa_atom.workspace.controls import ControlResult
+
+        confirm = value.confirm if isinstance(value, ControlResult) else None
+        # A closing session dropped its questions (close): no new one to answer.
+        if confirm is None or self.closing:
+            return None
+        confirm_id = uuid.uuid4().hex
+        self._command_confirms[confirm_id] = confirm
+        return CommandConfirm(
+            id=confirm_id, title=confirm.title, question=confirm.question, review=confirm.review
+        )
+
+    async def answer_command(self, confirm_id: str, yes: bool) -> CommandResult:
+        """Answer a command's question (``CommandResult.confirm``); each is answered once.
+
+        Only hosts call this, for the person: the agent never sees the
+        question. ``KeyError`` if the id is unknown or already answered;
+        ``SessionClosedError`` once the session is closing (``close`` drops
+        the questions). ``failed``: the action ran and failed.
+        """
+        from nooa_atom.workspace.controls import ControlResult
+
+        self._ensure_open()
+        confirm = self._command_confirms.pop(confirm_id)
+        result = await confirm.answer(yes)
+        return CommandResult(
+            text=str(result),
+            confirm=self._command_confirm(result),
+            failed=isinstance(result, ControlResult) and not result.success,
         )
 
     # ---- title, mode, usage -----------------------------------------
