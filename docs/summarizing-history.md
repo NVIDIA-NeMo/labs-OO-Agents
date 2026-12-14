@@ -17,7 +17,11 @@ await agent.aclose()  # at shutdown, before closing the shared model client
 `TokenBudgetConfig` also sets how long a summary may be: `summary_window_fraction`
 (default 0.25) is the share of the model's usable input window one summary may
 use, and `quote_max_chars` (default 4,000) is the length above which a quoted
-user message may be shortened.
+user message may be shortened. The fraction is an upper bound on purpose, with no
+fixed cap: a checkpoint quotes user messages word for word, and on a long task in
+a large window those quotes can be long. `target_chars` is only used when the
+model's window is unknown (about four characters per token); when the window is
+known, the fraction supersedes it.
 
 ## How it works
 

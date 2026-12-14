@@ -191,7 +191,9 @@ def python_cell(code):
         ("s = 'long'\nreturn_result(Done(explanation='e', result=TaskResult(report=s)))", "long"),
         ("s = 'long'\nreturn_result(Done(message='', result=TaskResult(report=s)))", "long"),
         ("s = 'long'\nreturn_result(s)", "long"),
-        ("s = 'long'\nreturn_result(Done(message='m', result=TaskResult(report=s)))", "m"),
+        ("s = 'long'\nreturn_result(Done(message='m', result=TaskResult(report=s)))", "long"),
+        ("return_result(Done(message='done', explanation='a much longer status line'))", "done"),
+        ("s = 'ab'\nreturn_result(Done(message='cd', result=TaskResult(report=s)))", None),
         ("s = 'a'\nt = 'b'\nreturn_result(Done(result=TaskResult(report=s, evidence=t)))", None),
         ("s = 'a'\ns = 'b'\nreturn_result(Done(message=s))", None),
         ("s = f'{x}'\nreturn_result(Done(message=s))", None),
@@ -269,13 +271,16 @@ async def parent_dispatch(request):
     return request
 
 
+LONG = "Task and user words: ... " + "kept detail; " * 20
+
+
 async def test_codeact_v2_done_reply_becomes_the_summary_in_one_call():
     agent, summarizer, ctx = cached_setup(
-        [LLMResponse(tool_calls=[python_cell("return_result(Done(message='''the summary'''))")])]
+        [LLMResponse(tool_calls=[python_cell(f"return_result(Done(message='''{LONG}'''))")])]
     )
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
-        assert summarizer._pending_summary == "the summary"
+        assert summarizer._pending_summary == LONG
         agent.llm.acall.assert_awaited_once()
     finally:
         await agent.aclose()
@@ -660,3 +665,53 @@ def test_checkpoint_limits_come_from_the_config():
     assert "about 1,234 characters" in _summary_instruction("1", "2", 10, 1234)
     with pytest.raises(ValueError):
         TokenBudgetConfig(summary_window_fraction=0)
+
+
+@pytest.mark.parametrize(
+    "short",
+    ["return_result('Checkpoint complete.')", "return_result(Done(message='Done.'))"],
+)
+async def test_a_short_cell_answer_is_a_completion_signal_and_retries(short):
+    """A one-line final value is not a checkpoint: it must not archive the events behind it."""
+    agent, summarizer, ctx = cached_setup(
+        [
+            LLMResponse(tool_calls=[python_cell(short)]),
+            LLMResponse(content="retried summary"),
+        ],
+        CLAUDE,
+    )
+    try:
+        await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
+        assert summarizer._pending_summary == "retried summary"
+        assert sent_tool_choices(agent) == ["auto", "none"]
+    finally:
+        await agent.aclose()
+
+
+async def test_a_tools_on_reply_without_cache_counts_keeps_the_last_share():
+    agent, summarizer, ctx = cached_setup(
+        [
+            text_reply("first", cached=990),
+            LLMResponse(content="second", usage=LLMUsage(input_tokens=1000)),
+        ]
+    )
+    try:
+        await summarize_once(agent, summarizer, ctx)
+        assert summarizer._summary_tools_on_share == pytest.approx(0.99)
+        await summarize_once(agent, summarizer, ctx)
+        assert summarizer._pending_summary == "second"
+        assert summarizer._summary_tools_on_share == pytest.approx(0.99)
+    finally:
+        await agent.aclose()
+
+
+def test_only_the_state_path_uses_the_checkpoint_prompt():
+    """MethodSummarizer keeps the topic summary; TokenBudgetSummarizer writes checkpoints."""
+    from nooa.agents.summarization import MethodSummarizer, SummarizationAgent
+
+    base = SummarizationAgent.summarize.__doc__ or ""
+    checkpoint = TokenBudgetSummarizer.summarize.__doc__ or ""
+    assert MethodSummarizer.summarize.__doc__ == base
+    assert "context checkpoint" not in base and "{target_chars}" in base
+    assert "context checkpoint" in checkpoint
+    assert "{" not in checkpoint  # parameters are named, not templated
