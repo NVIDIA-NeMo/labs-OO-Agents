@@ -3156,8 +3156,10 @@ class CompletionClient(UnifiedLLM):
                 usage, count the request again with the local tokenizer and keep the
                 ratio to the reported prompt tokens, which ``count_tokens`` applies.
                 ``False`` skips that count (CPU time in the calling thread for large
-                requests) and ``count_tokens`` returns the uncalibrated count. Use
-                ``False`` when you do not use ``count_tokens`` estimates.
+                requests) and ``count_tokens`` returns the uncalibrated count, as
+                before the first response. ``SummarizationAgent`` sizes its input
+                with ``count_tokens`` of this client, so with ``False`` that cap
+                uses the uncalibrated count.
             **config: Additional configuration passed to litellm (api_key, api_base, etc.)
         """
         if cache_breakpoint not in {None, "auto", "anthropic"}:
@@ -3650,8 +3652,10 @@ class ResponsesClient(UnifiedLLM):
                 usage, count the request again with the local tokenizer and keep the
                 ratio to the reported prompt tokens, which ``count_tokens`` applies.
                 ``False`` skips that count (CPU time in the calling thread for large
-                requests) and ``count_tokens`` returns the uncalibrated count. Use
-                ``False`` when you do not use ``count_tokens`` estimates.
+                requests) and ``count_tokens`` returns the uncalibrated count, as
+                before the first response. ``SummarizationAgent`` sizes its input
+                with ``count_tokens`` of this client, so with ``False`` that cap
+                uses the uncalibrated count.
             **config: Additional configuration passed to litellm (api_key, api_base, etc.)
         """
         if cache_breakpoint not in {None, "auto", "openai"}:

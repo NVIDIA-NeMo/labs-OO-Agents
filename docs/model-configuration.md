@@ -35,7 +35,7 @@ models:
 | `max_tokens` | The reply limit per request, including reasoning. Use what you need, not the model's maximum. Connect suggests a published recommendation or 32,768, adjusted to known limits. |
 | `context_window` | Optional. The model's context window, if documented. |
 | `media_inputs` | Optional. Which media the model can receive. See [below](#explicit-media-inputs-migration). |
-| `token_calibration` | Optional, default `true`. After each response, NOOA counts the request again with a local tokenizer to correct the estimates of `count_tokens()`. Set `false` to skip this CPU work for large requests when you do not use those estimates. |
+| `token_calibration` | Optional, default `true`. After each response, NOOA counts the request again with a local tokenizer to correct the estimates of `count_tokens()`. The summarizer uses these estimates to fit its input into the model's context window. Set `false` to skip this CPU work for large requests; `count_tokens()` then returns the uncorrected count, as before the first response. |
 
 Pick `model_name` and `client_type` by the endpoint's API:
 
