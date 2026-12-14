@@ -38,12 +38,72 @@ with _hidden:
     from nooa import Agent, Context, no_trace, strategy
     from nooa.agentdoc import doc, spec
     from nooa.config import CodeActConfig, LoopGuardConfig
+    from nooa.context_blocks import BlockMetadata, Role
+    from nooa.context_view import Block
+    from nooa.default_context_view import CodeActV2View
     from nooa.interactive import SummarizationConfig, install_summarizer
+    from nooa.media import Media
     from nooa.strategies import CodeActV2
+    from nooa.strategies.prefill import InspectInputsPrefill
     from nooa.unifiedllm import FakeLLMClient
 
     # The task text is rendered in full; other inputs keep the default bounds.
     _TaskDescription = Annotated[str, spec(max_string=None)]
+
+    class _BenchView(CodeActV2View):
+        """CodeActV2's view with concise class docs and no state or cell-state inventory.
+
+        The namespace context stays; the duplicated state blocks are dropped.
+        """
+
+        async def view_blocks(self, owner: Any, call: Any) -> tuple[Block, ...]:
+            blocks = await super().view_blocks(owner, call)
+            return tuple(
+                _concise_interface(owner) if block.key == "self" else block
+                for block in blocks
+                if block.key not in {"state", "python_cell_state"}
+            )
+
+    class _AttachmentsPrefill(InspectInputsPrefill):
+        """Input inspection that also shows the media a task brings in ``supplied_context``.
+
+        A Gym task's images arrive as a list in ``supplied_context``. The cell prints the inputs
+        as ``InspectInputsPrefill`` does, then shows each medium of that list, so the model sees
+        the images with the task. Nothing else is searched, and a call without such media gets
+        the same cell as before.
+        """
+
+        def get_code(self, call: Any, config: Any = None) -> str | None:
+            code = super().get_code(call, config)
+            supplied = call.kwargs.get("supplied_context")
+            if not code or not isinstance(supplied, (list, tuple)):
+                return code
+            shows = [
+                f"show(supplied_context[{index}])"
+                for index, item in enumerate(supplied)
+                if isinstance(item, Media)
+            ]
+            if not shows:
+                return code
+            lines = code.split("\n")
+            after = next(
+                (
+                    i + 1
+                    for i, line in enumerate(lines)
+                    if line.startswith("pprint(supplied_context,")
+                ),
+                len(lines),
+            )
+            return "\n".join([*lines[:after], *shows, *lines[after:]])
+
+    def _concise_interface(owner: Any) -> Block:
+        return Block(
+            key="self",
+            content=doc(type(owner), concise=True),
+            role=Role.SYSTEM,
+            metadata=BlockMetadata(expr="doc(type(self), concise=True)", static=True),
+        )
+
 
 if TYPE_CHECKING:
     from nooa.unifiedllm import UnifiedLLM
@@ -59,13 +119,15 @@ _OPTIONAL_TESTBED_ACTIVATE = (
 )
 
 _SOLVE_STRATEGY = CodeActV2(
-    config=CodeActConfig(max_retries=10, cell_timeout=1800.0, loop_guard=LoopGuardConfig())
+    config=CodeActConfig(
+        max_retries=10,
+        cell_timeout=1800.0,
+        loop_guard=LoopGuardConfig(),
+        prefill=_AttachmentsPrefill(),
+    )
 )
+_SOLVE_VIEW = _BenchView()
 _SOLVE_CONTEXT = {
-    "state": None,
-    "execution_context": None,
-    "python_cell_state": None,
-    "self": Context(expr="doc(type(self), concise=True)", prefix=True),
     # Method inputs remain live even if their prefill events are summarized.
     # Honor description's unbounded string spec while keeping other inputs bounded.
     "task": Context(
@@ -238,6 +300,7 @@ class BenchAgent(
     @strategy(
         _SOLVE_STRATEGY,
         context=_SOLVE_CONTEXT,
+        context_view=_SOLVE_VIEW,
     )
     async def _solve_task(
         self,

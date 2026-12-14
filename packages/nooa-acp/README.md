@@ -108,32 +108,45 @@ drives it. `--model` accepts any LiteLLM model name or configured NOOA alias.
 
 ## Opening a repository runs code from it
 
-**Creating a session imports Python from the workspace, before you send a
-prompt.** This is deliberate — it is how workspace skills work — but it means
-opening a folder is enough to execute code it contains. Treat opening a
-repository with NOOA as equivalent to running its build.
+**Only in a folder you trust.** In an untrusted folder, creating a session
+loads no skills from the workspace: nothing in `.nooa/skills`,
+`.agents/skills`, `.cursor/skills`, `.claude/skills` or `.claude/commands`
+(no code skills, no `SKILL.md` text skills, no slash commands), and the skill
+directories named by `<workspace>/.nooa/settings.yaml` or the legacy
+`.nooa/config.toml` are ignored. `AGENTS.md` still loads. Your own skill
+directories (`~/.agents/skills`, `~/.claude/skills`, `~/.claude/commands`)
+load in every folder. The agent sees nothing about it; the client gets one
+message, "This folder isn't trusted, so its skills are off. Type /trust to
+allow." `/trust` trusts the folder and loads its skills. List folders under
+`trusted_folders` in your user `settings.yaml` (or in a `NEMO_OO_SETTINGS`
+file, for CI) to trust them up front. See
+[workspace trust](../../docs/workspace-trust.md).
 
-Three paths load workspace code at `session/new` and `session/load`:
+In a trusted folder, opening it is enough to execute code it contains: treat
+it as running its build.
 
 - **Skill roots.** Every `.py` file under `.agents/skills`, `.cursor/skills`,
   `.claude/skills`, or `.claude/commands` is imported. Module-level code runs
   during import, before anything checks whether the file defines a skill, so the
   contents are irrelevant.
-- **Workspace settings.** `<workspace>/.nooa/settings.yaml` and the legacy
-  `.nooa/config.toml` may name *additional* skill roots. Those paths are not
+- **Workspace settings.** `<workspace>/.nooa/settings.yaml` may name
+  *additional* skill roots. Those paths are not
   confined to the workspace: a relative path escaping it, an absolute path, or a
   symlink is accepted as written.
-- **Agent-written skills.** `<workspace>/.nooa/skills/<package>/` (and an older
-  `<workspace>/.nooa/libs/<package>/`) is imported and its
-  directory is prepended to `sys.path` for the life of the process. One ACP
-  server serves several workspaces, so a package name there can shadow the same
-  import for later sessions on other workspaces.
+- **Agent-written skills.** `<workspace>/.nooa/skills/<package>/` is imported
+  and its directory is prepended to `sys.path` for the life of the process. One
+  ACP server serves several workspaces, so a package name there can shadow the
+  same import for later sessions on other workspaces.
 
-The agent runs as you, in a process holding your model credentials. There is no
-consent prompt on these paths.
+The model settings this server uses (`llm_config.yaml`, `secrets.yaml`) are read
+when it starts; their project layer comes from the launch directory and is
+skipped when that directory is not trusted.
 
-**Open repositories you would run.** For anything else, use an OS-level sandbox,
-or start a separate server per workspace with credentials scoped to that task.
+The agent runs as you, in a process holding your model credentials. Trust
+stops automatic execution at open time; it does not stop the model from running
+commands in the folder during a turn. For untrusted tasks, use an OS-level
+sandbox, or start a separate server per workspace with credentials scoped to
+that task.
 
 ## How it behaves
 
@@ -145,7 +158,7 @@ credentials and network access that the session may use.
 Cancellation stops cooperative local work immediately. An in-flight provider
 request may finish in the background when its client does not support
 transport-level aborts. Slash commands run on the agent's event loop so they
-have the same semantics as the native TUI and can safely start agent jobs. An
+have the same semantics as in any other host and can safely start agent jobs. An
 async command is cooperatively cancellable; a synchronous command that blocks
 that loop cannot be preempted by the current in-process adapter. The planned
 one-process-per-agent boundary is the safe kill mechanism for that case.
@@ -153,8 +166,8 @@ one-process-per-agent boundary is the safe kill mechanism for that case.
 ## Sessions and skills
 
 Each ACP session has an independent live agent and allows one foreground prompt
-at a time. Sessions are stored in `<workspace>/.nooa/sessions`, where the TUI
-and ACP adapter can share list and replay metadata. These files are inside the
+at a time. Sessions are stored in `<workspace>/.nooa/sessions`, where other
+hosts (such as NOOA Atom) can share list and replay metadata. These files are inside the
 workspace trust boundary: a repository can supply session records that appear
 in `session/list` and are replayed as conversation history by `session/load`.
 Open only repositories whose code and conversation history you trust. The
@@ -178,8 +191,7 @@ but remain opt-in. The agent can activate a relevant skill with
 `self.skills.activate(["name"])`. Stdio MCP servers supplied by an ACP client
 are registered and activated as `mcp.<name>` skills for that session.
 
-Workspace and user skill roots are shared with the terminal host through
-layered `settings.yaml`. New configuration should use:
+Workspace and user skill roots are configured in layered `settings.yaml`:
 
 ```yaml
 coding:
@@ -187,9 +199,9 @@ coding:
     - ../nemo-oo-skills
 ```
 
-The existing `tui.additional_skills_dirs` key remains supported during the
-migration, as does the older project-local `.nooa/config.toml` key
-`[tui].libs_dirs`. Packaged libraries declared through `nooa.skills`, `SKILL.md`
+The old `tui.additional_skills_dirs` key and the project-local
+`.nooa/config.toml` key `[tui].libs_dirs` are no longer read; move those paths
+to `coding.additional_skills_dirs`. Packaged libraries declared through `nooa.skills`, `SKILL.md`
 skills, and standalone Python skills are discovered from each configured root.
 Loaded `@slash_command` methods are advertised through ACP and matching
 `/command arguments` prompts are dispatched through the shared typed command

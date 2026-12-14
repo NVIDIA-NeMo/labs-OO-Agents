@@ -413,7 +413,8 @@ def test_an_unreadable_field_reason_yields_to_the_objects_own_limit() -> None:
     whole = capture(Partly())
     assert [name for name, _ in whole.fields] == ["text", "count"]  # type: ignore[union-attr]
     assert whole.reason == "unreadable"
-    assert capture(Partly(), Limits(max_nodes=4)).reason == "unreadable"
+    # max_nodes=20: room for the class namespaces, charged to max_nodes.
+    assert capture(Partly(), Limits(max_nodes=20)).reason == "unreadable"
     cut = capture(Partly(), Limits(max_chars=20))
     assert isinstance(cut, Object) and [name for name, _ in cut.fields] == ["text"]
     assert cut.reason == "max_length"  # the builder's own limit wins over the omission
@@ -598,21 +599,40 @@ def test_dataclass_hints_that_fail_are_retried_by_the_next_capture(monkeypatch) 
 
 
 class _Unhashable(type):
+    """A class that fails when hashed or compared, once ``armed`` is set.
+
+    Not armed while the class is being defined: ``@dataclass`` itself compares
+    the class on some Python versions (3.12.3: ``inspect.signature`` runs
+    ``cls in (type, object)``), and that is not the code under test.
+    """
+
+    armed = False
+
     def __hash__(cls) -> int:
-        raise RuntimeError("class hashed")
+        if _Unhashable.armed:
+            raise RuntimeError("class hashed")
+        return id(cls)
 
     def __eq__(cls, other: object) -> bool:
-        raise RuntimeError("class compared")
+        if _Unhashable.armed:
+            raise RuntimeError("class compared")
+        return cls is other
 
 
-def test_dataclass_hint_cache_never_hashes_or_compares_the_class() -> None:
+def test_dataclass_hint_cache_never_hashes_or_compares_the_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     @dataclass
     class Guarded(metaclass=_Unhashable):
         token: Annotated[str, hidden] = "s3cret"
         name: str = "n"
 
+    instance = Guarded()
+    monkeypatch.setattr(_Unhashable, "armed", True)
+    with pytest.raises(RuntimeError, match="class hashed"):
+        hash(Guarded)  # the guard is live for the captures below
     for _ in range(2):
-        snapshot = capture(Guarded())
+        snapshot = capture(instance)
         assert isinstance(snapshot, Object) and snapshot.complete
         assert [name for name, _ in snapshot.fields] == ["name"]
 
@@ -894,7 +914,8 @@ def test_array_like_obeys_max_items_and_nodes(registry) -> None:
     assert isinstance(snapshot, Sequence)
     assert render_python(snapshot) == "Animal(len=1000000, [:3]=[0, 1, 2])"
 
-    starved = capture(Animal("a"), Limits(max_nodes=5))
+    # Starved after the class namespaces (charged to max_nodes) are read.
+    starved = capture(Animal("a"), Limits(max_nodes=20))
     assert isinstance(starved, Sequence) and starved.reason == "max_nodes"
 
 
@@ -921,9 +942,12 @@ class _Node:
 
 
 def _node_depth(node: Any) -> int:
+    """Nesting below ``node``: through an ``Object``'s fields and a ``Sequence``'s or ``Mapping``'s head and tail."""
     children = [child for _, child in getattr(node, "fields", ())]
-    children += list(getattr(node, "items", ()))
-    children = [child[1] if isinstance(child, tuple) else child for child in children]
+    for part in ("head", "tail"):
+        kept = getattr(node, part, ())
+        if isinstance(kept, tuple):  # a Text's head and tail are str / bytes
+            children += [child[1] if isinstance(child, tuple) else child for child in kept]
     return max([0] + [1 + _node_depth(child) for child in children])
 
 

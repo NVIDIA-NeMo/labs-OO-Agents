@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from nooa.runtime.hooks import InstrumentationHooks
+
 POLICY = "no_reflection_no_titles_v1"
 SCHEMA = "nooa.atom.benchmark_policy.v1"
 _session_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -56,8 +58,12 @@ def _config(options: Any) -> dict[str, Any]:
     }
 
 
-class BenchmarkPolicyGuard:
-    """One episode's fail-closed coverage/attempt latch and owned JSON receipt."""
+class BenchmarkPolicyGuard(InstrumentationHooks):
+    """One episode's fail-closed coverage/attempt latch and owned JSON receipt.
+
+    It is composed into the agent's instrumentation hooks but only uses ``before_agent_call``;
+    every other hook is the protocol's no-op, so composed dispatch never fails on it.
+    """
 
     MAX_SESSIONS = 64
     MAX_INVOCATIONS = 4096
@@ -74,6 +80,8 @@ class BenchmarkPolicyGuard:
         self.invocations: dict[str, dict[str, Any]] = {}
         self.published_ids: set[str] = set()
         self.violations: list[dict[str, Any]] = []
+        # Model calls refused only because their session was closing; not violations.
+        self.closing_refusals = 0
         self.failed = False
         self._lock = threading.RLock()
         self._writing = False
@@ -85,6 +93,9 @@ class BenchmarkPolicyGuard:
         self._unsubscribe: list[Any] = []
         self._client: Any = None
         self._last_receipt: dict[str, Any] | None = None
+        # Harness inputs that change what the rollout loads (workspace trust, granted MCP
+        # server names); recorded so two runs that differ in them can be told apart.
+        self.inputs: dict[str, Any] = {}
         # Never accept/reuse an old artifact as evidence for this episode.
         with self.path.open("x", encoding="utf-8") as stream:
             stream.write(json.dumps(self.snapshot()))
@@ -100,6 +111,12 @@ class BenchmarkPolicyGuard:
             raise
         self.namespace = "session"
         self.write()
+
+    def record_inputs(self, **values: Any) -> None:
+        """Record harness inputs in the receipt (JSON values; never credentials)."""
+        with self._lock:
+            self.inputs.update(values)
+            self.write()
 
     def violate(
         self, code: str, *, session_id=None, method=None, invocation_id=None, attempt_id=None
@@ -243,12 +260,12 @@ class BenchmarkPolicyGuard:
                     invocation_id=call_id,
                     attempt_id=call_id,
                 )
-            self.check_session(
-                session,
-                require_ready=bool(
-                    getattr(getattr(type(ctx.agent), method, None), "_needs_generation", False)
-                ),
+            generates = bool(
+                getattr(getattr(type(ctx.agent), method, None), "_needs_generation", False)
             )
+            self.check_session(session, require_ready=generates)
+            if generates:
+                self.refuse_closing(session)  # after the forbidden methods above
             if self.failed:
                 raise BenchmarkPolicyViolation("benchmark policy violation already latched")
             return await nxt(ctx)
@@ -308,8 +325,22 @@ class BenchmarkPolicyGuard:
             self.refuse("middleware_missing", session_id=sid)
         if self.identity(session) != entry["initial"]:
             self.refuse("identity_or_title_mutation", session_id=sid)
-        if require_ready and (not entry["ready"] or _session_id.get() != sid or session.closing):
+        if require_ready and (not entry["ready"] or _session_id.get() != sid):
             self.refuse("session_not_ready_in_loop_context", session_id=sid)
+
+    def refuse_closing(self, session) -> None:
+        """Refuse a model call from a session that is being closed, without a violation.
+
+        A cancelled background job, or a session closed at a time limit, can reach one more
+        model call before its task stops. The call is not made, so no inference happens. That
+        is the end of a session, not a breach of the policy: it must not fail an episode whose
+        other sessions kept to it. Callers check what the policy forbids first, so a forbidden
+        call from a closing session is still recorded.
+        """
+        if session.closing:
+            # Not in the receipt. The harness reads it to keep an errored episode's records.
+            self.closing_refusals += 1
+            raise BenchmarkPolicyViolation("model call refused: the session is closing")
 
     def ready(self, session) -> None:
         self.check_session(session, require_ready=False)
@@ -373,7 +404,7 @@ class BenchmarkPolicyGuard:
                 attempt_id=call_id,
             )
 
-    def check_model(self, invocation_id, output_model=None, *, count=True) -> None:
+    def check_model(self, invocation_id, output_model=None, *, count=True, closing=True) -> None:
         from nooa.runtime.actor import _current_call_var
 
         sid = _session_id.get()
@@ -397,24 +428,32 @@ class BenchmarkPolicyGuard:
             )
         if self.failed:
             raise BenchmarkPolicyViolation("benchmark policy violation already latched")
+        row = None
         if invocation_id is not None:
             row = self.invocations.get(invocation_id)
             if row is None or row["session_id"] != sid:
                 self.refuse(
                     "model_invocation_uncovered", session_id=sid, invocation_id=invocation_id
                 )
-            if count:
-                row["model_attempts"] += 1
+        # Last: every check that can record a violation has run. ``check_dispatch`` has one
+        # more of its own and refuses a closing session itself.
+        if closing:
+            self.refuse_closing(entry["session"])
+        if row is not None and count:
+            row["model_attempts"] += 1
 
     def check_dispatch(self, invocation_id, request) -> None:
-        self.check_model(invocation_id, count=False)
+        self.check_model(invocation_id, count=False, closing=False)
         row = self.invocations[invocation_id]
-        row["http_dispatches"] += 1
         text = request.get("text")
         format_ = text.get("format") if isinstance(text, dict) else None
         forbidden = _SCHEMAS.get(format_.get("name")) if isinstance(format_, dict) else None
         if forbidden:
+            row["http_dispatches"] += 1
             self.refuse(forbidden, session_id=row["session_id"], invocation_id=invocation_id)
+        # A request refused for a closing session is not sent, so it is not counted.
+        self.refuse_closing(self.sessions[row["session_id"]]["session"])
+        row["http_dispatches"] += 1
 
     def bind_client(self, client) -> None:
         self._client = client
@@ -473,6 +512,7 @@ class BenchmarkPolicyGuard:
                 "verdict": "fail" if self.failed else "pass" if self.finalized else "incomplete",
                 "outcome": self.outcome,
                 "namespace": self.namespace,
+                "inputs": dict(self.inputs),
                 "sessions": sessions,
                 "invocations": list(self.invocations.values()),
                 "violations": list(self.violations),

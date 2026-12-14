@@ -3,6 +3,7 @@
 """Offline review regressions: transient refreshes and session-owned cancellation."""
 
 import asyncio
+import concurrent.futures
 import json
 import os
 import threading
@@ -11,22 +12,23 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import anyio
-import httpx
+import httpx2
 import pytest
 import test_mcp_auth as auth_fixtures
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from mcp.shared.auth import OAuthClientInformationFull, OAuthMetadata, OAuthToken
-from mcp.shared.exceptions import McpError
 from nooa_atom.skills import mcp_auth
 from nooa_atom.skills.mcp_auth import (
     AuthorizedHTTPClient,
     FileTokenStorage,
     PastedSignIn,
     SignInTimeoutError,
+    _ThreadSafeEvent,
     oauth_provider,
 )
 
-from nooa.mcp.tool import MCPTool, _flatten_exceptions
+from nooa.mcp import client as mcp_client
+from nooa.mcp.tool import MCPCallOutcomeUnknown, MCPTool, _flatten_exceptions, forget_tool
 
 
 async def seeded_provider(tmp_path):
@@ -79,9 +81,9 @@ async def test_transient_refresh_preserves_exact_cache_and_clears_memory(tmp_pat
     storage, provider = await seeded_provider(tmp_path)
     before = storage.path.read_bytes()
     response = (
-        httpx.Response(status, json=payload)
+        httpx2.Response(status, json=payload)
         if isinstance(payload, dict)
-        else httpx.Response(status, text=payload)
+        else httpx2.Response(status, text=payload)
     )
     assert not await provider._handle_refresh_response(response)
     assert storage.path.read_bytes() == before
@@ -95,7 +97,8 @@ async def test_close_drains_session_without_cancelling_direct_tool_caller(
 ):
     storage, provider = await seeded_provider(tmp_path)
     client = AuthorizedHTTPClient(storage.server_url, provider=provider, signin=PastedSignIn())
-    entered, blocked, exited = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    # Thread-safe: a tool's session runs on its owner's thread (``_SessionOwner``).
+    entered, blocked, exited = _ThreadSafeEvent(), _ThreadSafeEvent(), _ThreadSafeEvent()
     owners = []
 
     class Session:
@@ -140,6 +143,10 @@ async def test_close_drains_session_without_cancelling_direct_tool_caller(
     calling = asyncio.create_task(caller())
     try:
         await asyncio.wait_for(blocked.wait(), 2)
+        if during != "body":
+            # A tool's session belongs to its owner, which stops it (``forget_auth`` does this
+            # before it closes the client).
+            await asyncio.wait_for(forget_tool(tool), 2)
         await asyncio.wait_for(client.aclose(), 2)
         assert exited.is_set()
         release_body.set()
@@ -179,7 +186,7 @@ async def test_genuine_refresh_rejection_invalidates_only_snapshot(tmp_path, sta
                 )
             )
         saved = storage._entry()
-    result = await provider._handle_refresh_response(httpx.Response(status, json={"error": error}))
+    result = await provider._handle_refresh_response(httpx2.Response(status, json={"error": error}))
     assert result is winner
     if winner:
         assert storage._entry() == saved
@@ -200,7 +207,7 @@ async def test_transient_refresh_never_rewrites_concurrent_winner(tmp_path, stat
         expires_at=12345,
     )
     saved = storage.path.read_bytes()
-    assert not await provider._handle_refresh_response(httpx.Response(status, json={}))
+    assert not await provider._handle_refresh_response(httpx2.Response(status, json={}))
     assert storage.path.read_bytes() == saved
     assert provider.context.current_tokens is None
 
@@ -216,9 +223,9 @@ async def test_network_refresh_failure_preserves_disk_and_does_not_retry(tmp_pat
     def respond(request):
         nonlocal posts
         if str(request.url) == storage.server_url:
-            return httpx.Response(401)
+            return httpx2.Response(401)
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "resource": storage.server_url,
@@ -227,8 +234,8 @@ async def test_network_refresh_failure_preserves_disk_and_does_not_retry(tmp_pat
             )
         if request.method == "POST":
             posts += 1
-            raise httpx.ConnectError("synthetic network failure", request=request)
-        return httpx.Response(
+            raise httpx2.ConnectError("synthetic network failure", request=request)
+        return httpx2.Response(
             200,
             json={
                 "issuer": "https://issuer.example/",
@@ -237,8 +244,8 @@ async def test_network_refresh_failure_preserves_disk_and_does_not_retry(tmp_pat
             },
         )
 
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as client:
-        with pytest.raises(httpx.ConnectError):
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as client:
+        with pytest.raises(httpx2.ConnectError):
             await client.get(storage.server_url)
     assert posts == 1
     assert storage.path.read_bytes() == before
@@ -282,12 +289,11 @@ async def test_many_session_owners_and_parallel_calls_drain_without_caller_cance
     monkeypatch.setattr(client, "_connect_transport", transport)
 
     async def caller():
-        async with client.connect_to_server() as session:
-            errors = await asyncio.gather(
-                session.call_tool("a", {}), session.call_tool("b", {}), return_exceptions=True
-            )
-            assert all(isinstance(error, RuntimeError) for error in errors)
-            assert asyncio.current_task().cancelling() == 0
+        # Forgetting the sign-in closes the session under its holder: a connection error.
+        with pytest.raises(ConnectionError, match="authentication was forgotten"):
+            async with client.connect_to_server() as session:
+                await asyncio.gather(session.call_tool("a", {}), session.call_tool("b", {}))
+        assert asyncio.current_task().cancelling() == 0
         return "continued"
 
     callers = [asyncio.create_task(caller()) for _ in range(3)]
@@ -354,11 +360,12 @@ async def test_session_opening_and_caller_cleanup_are_owned(tmp_path, monkeypatc
             assert calling.cancelling() == 1
         else:
             await asyncio.wait_for(client.aclose(), 2)
-            with pytest.raises(RuntimeError, match="closed while opening"):
+            with pytest.raises(ConnectionError, match="closed while opening"):
                 await asyncio.wait_for(calling, 2)
             assert calling.cancelling() == 0
     assert exited.is_set()
-    assert all(task.done() for task in owners)
+    # The caller's task holds the session itself (no owner task of the client's own).
+    assert all(task.done() or task is asyncio.current_task() for task in owners)
     assert not client._sessions
     await client.aclose()
 
@@ -404,8 +411,8 @@ async def test_real_sdk_transport_tool_close_keeps_host_turn_running(tmp_path, m
     entered = asyncio.Event()
     release = threading.Event()
     owners = []
-    original_call = FastMCP.call_tool
-    original_transport = mcp_auth.streamable_http_client
+    original_call = MCPServer.call_tool
+    original_transport = mcp_client.streamable_http_client
 
     async def slow_call(self, *args, **kwargs):
         loop.call_soon_threadsafe(entered.set)
@@ -423,9 +430,9 @@ async def test_real_sdk_transport_tool_close_keeps_host_turn_running(tmp_path, m
         finally:
             assert asyncio.current_task() is owner
 
-    # FastMCP binds its handler during construction, before the fake starts.
-    monkeypatch.setattr(FastMCP, "call_tool", slow_call)
-    monkeypatch.setattr(mcp_auth, "streamable_http_client", transport)
+    # MCPServer binds its handler during construction, before the fake starts.
+    monkeypatch.setattr(MCPServer, "call_tool", slow_call)
+    monkeypatch.setattr(mcp_client, "streamable_http_client", transport)
     for name in auth_fixtures._PROXY_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     server = auth_fixtures.FakeOAuthServer().start()
@@ -438,13 +445,14 @@ async def test_real_sdk_transport_tool_close_keeps_host_turn_running(tmp_path, m
         tool = MCPTool(client, "synthetic")
 
         async def turn():
-            with pytest.raises((RuntimeError, McpError)):
+            with pytest.raises(ConnectionError, match="its outcome is unknown"):
                 await tool._invoke("echo", {"text": "synthetic"})
             assert asyncio.current_task().cancelling() == 0
             return "host continued"
 
         calling = asyncio.create_task(turn())
         await asyncio.wait_for(entered.wait(), 5)
+        await asyncio.wait_for(forget_tool(tool), 5)  # the owner stops the tool's session
         await asyncio.wait_for(client.aclose(), 5)
         assert await asyncio.wait_for(calling, 2) == "host continued"
         assert all(task is not calling and task.done() for task in owners)
@@ -472,8 +480,11 @@ async def test_real_sdk_pending_callback_cleanup_does_not_cancel_host(server, tm
             await tool._invoke("echo", {"text": "synthetic"})
         except Exception as error:
             if stop == "expire":
+                # The opening waited for the sign-in: the call was not sent (its cause says why).
+                assert "was not sent" in str(error)
                 assert any(
-                    isinstance(leaf, SignInTimeoutError) for leaf in _flatten_exceptions(error)
+                    isinstance(leaf, SignInTimeoutError)
+                    for leaf in _flatten_exceptions(error.__cause__ or error)
                 )
             assert asyncio.current_task().cancelling() == 0
             return "host continued"
@@ -487,6 +498,13 @@ async def test_real_sdk_pending_callback_cleanup_does_not_cancel_host(server, tm
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(calling, 2)
             assert calling.cancelling() == 1  # Only explicit caller cancellation does this.
+
+            # The cancelled caller returns at once; the opening stops in the background.
+            async def opening_stopped():
+                while client._sessions or provider.context.lock.locked():
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(opening_stopped(), 2)
         else:
             if stop == "close":
                 await asyncio.wait_for(client.aclose(), 5)
@@ -517,8 +535,8 @@ async def test_owner_close_during_sdk_discovery_preserves_cache_and_host(tmp_pat
     @asynccontextmanager
     async def transport():
         async with anyio.create_task_group():
-            async with httpx.AsyncClient(
-                auth=provider, transport=httpx.MockTransport(respond)
+            async with httpx2.AsyncClient(
+                auth=provider, transport=httpx2.MockTransport(respond)
             ) as http:
                 await http.get(storage.server_url)
                 yield None
@@ -526,7 +544,7 @@ async def test_owner_close_during_sdk_discovery_preserves_cache_and_host(tmp_pat
     monkeypatch.setattr(client, "_connect_transport", transport)
 
     async def turn():
-        with pytest.raises(RuntimeError, match="closed while opening"):
+        with pytest.raises(ConnectionError, match="closed while opening"):
             async with client.connect_to_server():
                 pass
         return asyncio.current_task().cancelling()
@@ -590,9 +608,10 @@ async def test_cancelling_close_waiter_does_not_recancel_owner_cleanup(tmp_path,
     body_release = asyncio.Event()
 
     async def caller():
-        async with client.connect_to_server():
-            opened.set()
-            await body_release.wait()
+        with pytest.raises(ConnectionError, match="authentication was forgotten"):
+            async with client.connect_to_server():
+                opened.set()
+                await body_release.wait()
         assert asyncio.current_task().cancelling() == 0
 
     calling = asyncio.create_task(caller())
@@ -621,25 +640,25 @@ async def test_cancelling_close_waiter_does_not_recancel_owner_cleanup(tmp_path,
         await client.aclose()
 
 
-@pytest.mark.parametrize("status", [401, 503])
+@pytest.mark.parametrize("status", [401, 429, 503])
 @pytest.mark.parametrize("invoke", ["_invoke", "_call_tool"])
 async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, status, invoke):
     # Exercise the production SDK streamable transport and ClientSession, with
     # a deterministic HTTP failure only after initialize has yielded a session.
     secret = "synthetic-query-must-not-appear"
     url = f"https://resource.example/mcp?state={secret}"
-    client = AuthorizedHTTPClient(url, provider=httpx.Auth(), signin=PastedSignIn())
-    original_client = httpx.AsyncClient
+    client = AuthorizedHTTPClient(url, provider=httpx2.Auth(), signin=PastedSignIn())
+    original_client = httpx2.AsyncClient
     calls = 0
     refreshes = 0
 
     def respond(request):
         nonlocal calls
         if request.method == "GET":
-            return httpx.Response(405)
+            return httpx2.Response(405)
         payload = json.loads(request.content)
         if payload["method"] == "initialize":
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "jsonrpc": "2.0",
@@ -653,15 +672,21 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
             )
         if payload["method"] == "tools/call":
             calls += 1
-            return httpx.Response(status, json={"error": "synthetic"})
-        return httpx.Response(202)
+            return httpx2.Response(status, json={"error": "synthetic"})
+        if payload["method"] == "tools/list":
+            # The SDK may list the tools after a call's reply; ``echo`` is listed.
+            tool = {"name": "echo", "inputSchema": {"type": "object"}}
+            return httpx2.Response(
+                200, json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": [tool]}}
+            )
+        return httpx2.Response(202)
 
     def mock_client(*args, **kwargs):
         return original_client(
-            *args, **kwargs, transport=httpx.MockTransport(respond), trust_env=False
+            *args, **kwargs, transport=httpx2.MockTransport(respond), trust_env=False
         )
 
-    monkeypatch.setattr(mcp_auth.httpx, "AsyncClient", mock_client)
+    monkeypatch.setattr(mcp_auth.httpx2, "AsyncClient", mock_client)
     tool = MCPTool(client, "synthetic", refresh_ctx={"synthetic": True})
 
     async def refresh():
@@ -671,56 +696,18 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
 
     monkeypatch.setattr(tool, "_refresh_access_token", refresh)
     try:
-        if invoke == "_invoke":
-            with pytest.raises(ExceptionGroup) as caught:
-                await asyncio.wait_for(tool._invoke("echo", {}), 2)
-            leaves = _flatten_exceptions(caught.value)
-            assert any(
-                isinstance(leaf, httpx.HTTPStatusError) and leaf.response.status_code == status
-                for leaf in leaves
-            )
-        else:
-            with pytest.raises(RuntimeError) as caught:
-                await asyncio.wait_for(tool._call_tool("echo", {}), 2)
-            assert f"HTTP {status}" in str(caught.value)
-            assert secret not in str(caught.value)
-            assert refreshes == (1 if status == 401 else 0)
-        assert calls == 1
+        # The SDK answers the call ("Server returned an error response"); with an httpx2.Auth a
+        # 401 is that flow's to handle. The call's outcome is unknown, it is not sent again, and
+        # the session goes on.
+        call = tool._invoke if invoke == "_invoke" else tool._call_tool
+        with pytest.raises(MCPCallOutcomeUnknown) as caught:
+            await asyncio.wait_for(call("echo", {}), 2)
+        assert "Server returned an error response" in str(caught.value)
+        assert secret not in str(caught.value)
+        assert refreshes == 0 and calls == 1
         assert asyncio.current_task().cancelling() == 0
-        assert not client._sessions
-        await asyncio.sleep(0)  # Host continuation, not a canceled turn task.
     finally:
         await asyncio.wait_for(client.aclose(), 2)
-
-
-@pytest.mark.parametrize("cancel", ["raise", "self_cancel"])
-async def test_independently_cancelled_rpc_completes_without_owner_failure(
-    tmp_path, monkeypatch, cancel
-):
-    storage, provider = await seeded_provider(tmp_path)
-    client = AuthorizedHTTPClient(storage.server_url, provider=provider, signin=PastedSignIn())
-
-    class Session:
-        async def call_tool(self, name, args):
-            if name == "cancel":
-                if cancel == "self_cancel":
-                    asyncio.current_task().cancel()
-                    await asyncio.sleep(0)
-                raise asyncio.CancelledError
-            return "still usable"
-
-    @asynccontextmanager
-    async def transport():
-        async with anyio.create_task_group():
-            yield Session()
-
-    monkeypatch.setattr(client, "_connect_transport", transport)
-    async with client.connect_to_server() as session:
-        with pytest.raises(RuntimeError, match="request was cancelled"):
-            await asyncio.wait_for(session.call_tool("cancel", {}), 2)
-        assert await asyncio.wait_for(session.call_tool("normal", {}), 2) == "still usable"
-        assert asyncio.current_task().cancelling() == 0
-    assert not client._sessions
 
 
 @pytest.mark.parametrize("expired", [False, True])
@@ -739,10 +726,10 @@ async def test_cancelled_refresh_lock_waiter_cannot_mutate_holder(tmp_path, expi
         if str(request.url) == storage.server_url:
             if request.headers.get("authorization") == "Bearer synthetic-new":
                 fresh_requests += 1
-                return httpx.Response(200)
-            return httpx.Response(401)
+                return httpx2.Response(200)
+            return httpx2.Response(401)
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "resource": storage.server_url,
@@ -753,7 +740,7 @@ async def test_cancelled_refresh_lock_waiter_cannot_mutate_holder(tmp_path, expi
             posts += 1
             entered.set()
             await release.wait()
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "access_token": "synthetic-new",
@@ -763,7 +750,7 @@ async def test_cancelled_refresh_lock_waiter_cannot_mutate_holder(tmp_path, expi
                     "expires_in": 900,
                 },
             )
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={
                 "issuer": "https://issuer.example/",
@@ -772,7 +759,7 @@ async def test_cancelled_refresh_lock_waiter_cannot_mutate_holder(tmp_path, expi
             },
         )
 
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as http:
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as http:
         holder = asyncio.create_task(http.get(storage.server_url))
         waiter = None
         try:
@@ -824,7 +811,7 @@ async def test_refresh_owner_cancel_during_response_body_clears_memory_only(tmp_
     before = storage.path.read_bytes()
     entered = asyncio.Event()
 
-    class PendingBody(httpx.AsyncByteStream):
+    class PendingBody(httpx2.AsyncByteStream):
         async def __aiter__(self):
             entered.set()
             await asyncio.Event().wait()
@@ -832,7 +819,7 @@ async def test_refresh_owner_cancel_during_response_body_clears_memory_only(tmp_
 
     def respond(request):
         if "oauth-protected-resource" in request.url.path:
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "resource": storage.server_url,
@@ -840,8 +827,8 @@ async def test_refresh_owner_cancel_during_response_body_clears_memory_only(tmp_
                 },
             )
         if request.method == "POST":
-            return httpx.Response(200, stream=PendingBody())
-        return httpx.Response(
+            return httpx2.Response(200, stream=PendingBody())
+        return httpx2.Response(
             200,
             json={
                 "issuer": "https://issuer.example/",
@@ -850,7 +837,7 @@ async def test_refresh_owner_cancel_during_response_body_clears_memory_only(tmp_
             },
         )
 
-    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(respond)) as http:
+    async with httpx2.AsyncClient(auth=provider, transport=httpx2.MockTransport(respond)) as http:
         holder = asyncio.create_task(http.get(storage.server_url))
         try:
             await asyncio.wait_for(entered.wait(), 2)
@@ -866,3 +853,131 @@ async def test_refresh_owner_cancel_during_response_body_clears_memory_only(tmp_
         finally:
             holder.cancel()
             await asyncio.gather(holder, return_exceptions=True)
+
+
+def _synthetic_server(monkeypatch, tools, on_call):
+    """Answer the sign-in client's streamable-HTTP requests; ``on_call`` answers tools/call."""
+    original_client = httpx2.AsyncClient
+
+    async def respond(request):
+        if request.method != "POST":
+            return httpx2.Response(405)
+        payload = json.loads(request.content)
+        method = payload.get("method")
+        if method == "initialize":
+            result = {
+                "protocolVersion": payload["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "synthetic", "version": "1"},
+            }
+        elif method == "tools/list":
+            result = {
+                "tools": [{"name": name, "inputSchema": {"type": "object"}} for name in tools]
+            }
+        elif method == "tools/call":
+            return await on_call(payload)
+        else:
+            return httpx2.Response(202)
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+    def mock_client(*args, **kwargs):
+        return original_client(
+            *args, **kwargs, transport=httpx2.MockTransport(respond), trust_env=False
+        )
+
+    monkeypatch.setattr(mcp_auth.httpx2, "AsyncClient", mock_client)
+
+
+def _text_reply(payload, text):
+    result = {"content": [{"type": "text", "text": text}]}
+    return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+
+@pytest.mark.parametrize("status", [401, 500])
+async def test_a_signed_in_call_refused_with_an_http_error_fails_alone(monkeypatch, status):
+    # A 500 to one call ended the session and failed the call in flight beside it. A 401 under
+    # an httpx2.Auth is that flow's to handle: the same.
+    release = _ThreadSafeEvent()  # set here, awaited on the owner's thread
+    ran: list[str] = []
+
+    async def on_call(payload):
+        name = payload["params"]["name"]
+        ran.append(name)
+        if name == "slow":
+            await release.wait()
+            return _text_reply(payload, "done")
+        return httpx2.Response(status, json={"error": "synthetic"})
+
+    _synthetic_server(monkeypatch, ["slow", "boom"], on_call)
+    client = AuthorizedHTTPClient(
+        "https://resource.example/mcp", provider=httpx2.Auth(), signin=PastedSignIn()
+    )
+    tool = MCPTool(client, "synthetic")
+    try:
+        slow = asyncio.create_task(tool._call_tool("slow", {}))
+        for _ in range(200):
+            if ran:
+                break
+            await asyncio.sleep(0.01)
+        # The call may have run: its outcome is unknown, and the session goes on.
+        with pytest.raises(
+            RuntimeError, match="Server returned an error response.*its outcome is unknown"
+        ):
+            await asyncio.wait_for(tool._call_tool("boom", {}), 5)
+        release.set()
+        assert "done" in str(await asyncio.wait_for(slow, 5))
+        assert ran == ["slow", "boom"]  # neither was sent again
+    finally:
+        release.set()
+        await asyncio.wait_for(client.aclose(), 5)
+
+
+class _BrokenBody(httpx2.AsyncByteStream):
+    async def __aiter__(self):
+        yield b": "
+        raise httpx2.RemoteProtocolError("peer closed connection without sending complete body")
+
+
+@pytest.mark.parametrize("content_type", ["text/event-stream", "application/json"])
+async def test_a_signed_in_call_whose_reply_breaks_off_fails_at_once(monkeypatch, content_type):
+    # mcp 1.x dropped a failure after the reply's headers; the call waited for its read timeout.
+    ran: list[str] = []
+
+    async def on_call(payload):
+        ran.append(payload["params"]["name"])
+        return httpx2.Response(200, headers={"content-type": content_type}, stream=_BrokenBody())
+
+    _synthetic_server(monkeypatch, ["echo"], on_call)
+    client = AuthorizedHTTPClient(
+        "https://resource.example/mcp", provider=httpx2.Auth(), signin=PastedSignIn()
+    )
+    tool = MCPTool(client, "synthetic")
+    try:
+        reply_lost = (
+            "(SSE stream ended without a response|Connection closed|RemoteProtocolError)"
+            ".*its outcome is unknown"
+        )
+        with pytest.raises(RuntimeError, match=reply_lost):
+            await asyncio.wait_for(tool._call_tool("echo", {}), 5)  # the read timeout is 60 s
+        assert ran == ["echo"]  # not sent again
+    finally:
+        await asyncio.wait_for(client.aclose(), 5)
+
+
+async def test_a_paste_completes_the_flow_that_passed_its_check(monkeypatch):
+    # A new flow replaced ``_pasted`` while the address was parsed: the old flow's code went to
+    # the new flow, which could no longer take its own paste.
+    signin = PastedSignIn()
+    await signin.redirect("https://issuer.example/authorize?flow=a")
+    first = signin._pasted
+    parse = mcp_auth.parse_qs
+
+    def parse_while_a_new_flow_starts(query):
+        signin.cancel()  # the owner stops flow A ...
+        signin._pasted = concurrent.futures.Future()  # ... and flow B starts (``redirect``)
+        return parse(query)
+
+    monkeypatch.setattr(mcp_auth, "parse_qs", parse_while_a_new_flow_starts)
+    with pytest.raises(ValueError, match="no longer waiting"):
+        signin.complete("http://localhost/callback?code=a-code&state=s")
+    assert first.cancelled() and not signin._pasted.done()

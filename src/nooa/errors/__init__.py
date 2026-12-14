@@ -36,6 +36,18 @@ class GenerationError(NemoOOAgentsError):
     pass
 
 
+class ProviderRefusalError(GenerationError):
+    """The model provider refused or filtered the request (e.g. ``content_filter``).
+
+    Resending the same history is refused again; the conversation history has
+    to change before the session can continue.
+    """
+
+    def __init__(self, message: str, provider_finish_reason: str | None = None) -> None:
+        super().__init__(message)
+        self.provider_finish_reason = provider_finish_reason
+
+
 class GenerationAborted(GenerationError):
     """Generation was explicitly aborted by the agent (via task.abort() in generated code)."""
 

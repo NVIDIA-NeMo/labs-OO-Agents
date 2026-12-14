@@ -22,6 +22,7 @@ from nooa import (
     strategy,
 )
 from nooa.decisions.client import InvalidDecisionResponseError
+from nooa.errors import ProviderRefusalError
 from nooa.events import DecisionRecord
 from nooa.unifiedllm import AssistantText, FakeLLMClient, LLMResponse
 
@@ -286,3 +287,23 @@ async def test_unrelated_acall_errors_propagate_without_retry(error: Exception) 
     with pytest.raises(type(error), match=str(error)):
         await agent.urgent("The API is down")
     assert llm.attempts == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ['{"result": true}', "I can't help with that."])
+async def test_refused_reply_raises_without_retry(content: str) -> None:
+    # Schema-valid text sent with a refusal is still not an answer.
+    refused = LLMResponse(
+        parts=(AssistantText(text=content),),
+        finish_reason="error",
+        provider_finish_reason="content_filter",
+    )
+    llm = FakeLLMClient([refused, _reply('{"result": true}')])
+    llm.model = "chat-model"
+
+    agent = _UrgentRouter(decision_model=DecisionModel.from_llm(llm))
+
+    with pytest.raises(ProviderRefusalError, match="refused the decision request") as info:
+        await agent.urgent("The API is down")
+    assert info.value.provider_finish_reason == "content_filter"
+    assert llm.call_count == 1

@@ -17,6 +17,7 @@ from typing import Literal
 
 from nooa.paths import get_project_dir
 from nooa.runtime.event_manager import EventManager
+from nooa.storage.git_ignore import SESSIONS_GITIGNORE, ignore_in_git
 from nooa.storage.sqlite import SQLiteStorageManager, delete_sqlite_database
 from nooa_cli.sessions.events import (
     SESSION_EVENT_TYPES,
@@ -27,10 +28,10 @@ from nooa_cli.sessions.events import (
 
 logger = logging.getLogger(__name__)
 
-_START_EVENT_TYPES = frozenset(("SessionStarted", "TUISessionStart"))
-_TITLE_EVENT_TYPES = frozenset(("SessionTitleUpdated", "TUISessionRename"))
-_USER_EVENT_TYPES = frozenset(("SessionUserMessage", "TUIUserInput"))
-_AGENT_EVENT_TYPES = frozenset(("AgentMessage", "TUIAgentMessage"))
+_START_EVENT_TYPES = frozenset(("SessionStarted",))
+_TITLE_EVENT_TYPES = frozenset(("SessionTitleUpdated",))
+_USER_EVENT_TYPES = frozenset(("SessionUserMessage",))
+_AGENT_EVENT_TYPES = frozenset(("AgentMessage",))
 _TURN_EVENT_TYPES = _USER_EVENT_TYPES | _AGENT_EVENT_TYPES
 
 
@@ -165,8 +166,13 @@ class SessionStore:
     :class:`SessionHandle` for writes.
     """
 
+    GITIGNORE = SESSIONS_GITIGNORE
+
     def __init__(self, root: str | Path | None = None) -> None:
         self.root = Path(root) if root is not None else get_project_dir("sessions")
+
+    def _ignore_in_git(self) -> None:
+        ignore_in_git(self.root)
 
     def path_for(self, session_id: str) -> Path:
         session_id = self._validate_id(session_id)
@@ -184,6 +190,7 @@ class SessionStore:
     ) -> SessionHandle:
         session_id = self._validate_id(session_id or str(uuid.uuid4()))
         self.root.mkdir(parents=True, exist_ok=True)
+        self._ignore_in_git()
         path = self.path_for(session_id)
         if path.exists():
             raise FileExistsError(f"Session {session_id!r} already exists")
@@ -223,6 +230,7 @@ class SessionStore:
         info = self._read_info(path)
         if info is None:
             raise SessionNotFoundError(f"Session {session_id!r} was not found or is invalid")
+        self._ignore_in_git()
         storage = SQLiteStorageManager(path, check_same_thread=check_same_thread)
         return SessionHandle(self, storage, info)
 
@@ -298,19 +306,19 @@ class SessionStore:
             try:
                 start_row = connection.execute(
                     "SELECT event_type, data FROM events "
-                    "WHERE event_type IN (?, ?) ORDER BY insertion_order LIMIT 1",
+                    "WHERE event_type IN (?) ORDER BY insertion_order LIMIT 1",
                     tuple(_START_EVENT_TYPES),
                 ).fetchone()
                 if start_row is None:
                     return None
 
                 title_rows = connection.execute(
-                    "SELECT data FROM events WHERE event_type IN (?, ?) ORDER BY insertion_order",
+                    "SELECT data FROM events WHERE event_type IN (?) ORDER BY insertion_order",
                     tuple(_TITLE_EVENT_TYPES),
                 ).fetchall()
                 turn_count = int(
                     connection.execute(
-                        "SELECT COUNT(*) FROM events WHERE event_type IN (?, ?)",
+                        "SELECT COUNT(*) FROM events WHERE event_type IN (?)",
                         tuple(_USER_EVENT_TYPES),
                     ).fetchone()[0]
                 )
@@ -326,7 +334,6 @@ class SessionStore:
         start = self._decode_data(start_row[1], path)
         if start is None:
             return None
-        start_event_type = str(start_row[0])
         started_at = self._timestamp(start, fallback=fallback)
         last_active = fallback
         if last_row is not None:
@@ -355,15 +362,7 @@ class SessionStore:
             working_directory=str(start.get("working_directory", start.get("working_dir", ""))),
             title=title,
             title_is_user_set=title_is_user_set,
-            origin=str(
-                start.get(
-                    "origin",
-                    start.get(
-                        "host",
-                        "tui" if start_event_type == "TUISessionStart" else "",
-                    ),
-                )
-            ),
+            origin=str(start.get("origin", start.get("host", ""))),
         )
 
     @staticmethod
