@@ -2719,7 +2719,8 @@ async def test_a_legacy_sse_stream_dropped_while_idle_is_replaced_before_the_nex
         process.kill()  # the stream drops; the server is back at once on the same address
         process.wait()
         process = _start_http(script, port, "-")
-        await asyncio.sleep(1.0)  # idle: the reader saw the stream end
+        owner = _owner(tool)
+        await _until(lambda: owner._conn is None, 15)  # idle: a ping found the old session gone
         assert _number(await asyncio.wait_for(tool._call_tool("bump"), 10)) == 1
     finally:
         await close_tool(tool)
@@ -2737,6 +2738,9 @@ class _Pinged(_Session):
         step = self.client.pings.pop(0) if getattr(self.client, "pings", None) else None
         if step == "hang":
             await asyncio.Event().wait()
+        if isinstance(step, tuple):  # (gate, error): fail once the gate opens
+            gate, step = step
+            await gate.wait()
         if isinstance(step, BaseException):
             raise step
 
@@ -2793,6 +2797,27 @@ async def test_a_failed_ping_ends_the_session_and_the_next_call_opens_a_new_one_
     await _until(lambda: client.open_now == 0)  # the owner let the session go
     assert await tool._call_tool("bump") == "bump:1"  # sent on a new session only
     assert client.opened == 2 and client.sessions[0].calls == 1
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_call_sent_while_a_ping_is_pending_is_not_cut_off_when_that_ping_fails(monkeypatch):
+    # The call's own result decides: a failed ping ends only a session that stayed idle.
+    monkeypatch.setattr(tool_module, "KEEPALIVE_SECONDS", 0.02)
+    client = _pinged_client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    ping, answer = _Gate(), _Gate()
+    client.pings.append((ping, MCPError(CONNECTION_CLOSED, "Connection closed")))
+    await _until(lambda: not client.pings)  # the ping is pending
+    client.script.append(answer)
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: client.sessions[0].calls == 2)
+    ping.set()
+    await asyncio.sleep(0.1)  # the ping failed while the call was in flight
+    answer.set()
+    assert await call == "bump:2"
+    assert (client.opened, client.open_now) == (1, 1)
     await close_tool(tool)
 
 

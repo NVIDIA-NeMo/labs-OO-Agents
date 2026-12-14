@@ -1434,10 +1434,11 @@ def _started(task: asyncio.Task[_Outcome]) -> bool:
 
 async def _stopped_or_failed(conn: _Conn, session: Session) -> BaseException | None:
     """Wait until stopped (None), or until the session ended: its client reported it, or a ping
-    sent every ``KEEPALIVE_SECONDS`` while no call is in flight on it failed."""
+    sent every ``KEEPALIVE_SECONDS`` while no call is in flight on it failed while it stayed idle."""
     stopping = asyncio.ensure_future(conn.stop.wait())
     failed = _session_failure(session)
     ended = {stopping} if failed is None else {stopping, failed}
+    ping: asyncio.Future[BaseException | None] | None = None
     try:
         while not any(future.done() for future in ended):
             await asyncio.wait(
@@ -1447,11 +1448,15 @@ async def _stopped_or_failed(conn: _Conn, session: Session) -> BaseException | N
                 continue
             ping = asyncio.ensure_future(_ping(session))
             await asyncio.wait(ended | {ping}, return_when=asyncio.FIRST_COMPLETED)
-            if ping.done() and (error := ping.result()) is not None:
+            # A call admitted meanwhile decides by its own result: a failed ping ends only an idle
+            # session, so that call is not cut off with its outcome unknown.
+            if ping.done() and not conn.calls and (error := ping.result()) is not None:
                 return error
-            ping.cancel()  # stopped or failed meanwhile
     finally:
         stopping.cancel()
+        if ping is not None:  # stopped or failed meanwhile, or this wait was cancelled
+            ping.cancel()
+            await _settled(ping)  # nothing of the ping runs once the session is left
     return _failed_with(session)
 
 
