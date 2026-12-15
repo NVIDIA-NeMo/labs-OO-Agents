@@ -369,6 +369,7 @@ async def test_handle_mcp_oauth_refreshes_expired_token(monkeypatch, tmp_path):
             obtained_at=oauth.time.time() - 100,
             client_id="cached-client",
             client_secret="cached-secret",
+            issuer="https://maas.example/auth",
         ),
     )
 
@@ -960,7 +961,7 @@ async def test_handle_mcp_oauth_defaults_scope_from_resource_metadata(monkeypatc
     monkeypatch.setattr(oauth, "_fetch_authorization_server_metadata", fake_metadata)
     monkeypatch.setattr(oauth.OAuthHandler, "complete_flow", fake_complete_flow)
 
-    await oauth.handle_mcp_oauth("https://maas.example/mcp", client_id="client-id")
+    await oauth.handle_mcp_oauth("https://maas.example/confluence/mcp", client_id="client-id")
 
     assert seen_scopes == ["READ WRITE"]
     assert seen_resources == ["https://maas.example/confluence/mcp"]
@@ -1444,7 +1445,7 @@ def _network(monkeypatch, names_as, as_metadata=None):
         oauth.httpx2,
         "AsyncClient",
         lambda *args, **kwargs: original(
-            transport=httpx2.MockTransport(handler), follow_redirects=True
+            *args, **{**kwargs, "transport": httpx2.MockTransport(handler)}
         ),
     )
     return seen
@@ -1521,16 +1522,37 @@ async def test_refresh_goes_to_the_issuer_that_issued_the_token(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
-async def test_legacy_cached_token_refreshes_on_the_mcp_servers_own_origin(monkeypatch, tmp_path):
-    """Tokens cached before issuers were recorded keep refreshing on the server's origin."""
+async def test_token_cached_without_issuer_is_not_refreshed(monkeypatch, tmp_path):
+    """A token with no recorded issuer (older cache, or written by an older nooa) gets a
+    fresh sign-in, even on the MCP server's own origin: its issuer is unknown."""
     monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
     _cache_expired(None)
-    _network(monkeypatch, names_as=LEGIT_AS)
+    seen = _network(monkeypatch, names_as=LEGIT_AS)
+    monkeypatch.setattr(oauth.OAuthHandler, "complete_flow", _interactive_sign_in)
 
     token = await oauth.handle_mcp_oauth(MCP_URL)
 
-    assert token.access_token == f"from-{LEGIT_AS}/token"
+    assert token.access_token == "fresh-sign-in"
+    assert _leaked(seen, origin="http://127.0.0.1:9001") == []
     assert oauth._load_cached_token(MCP_URL).issuer == LEGIT_AS
+
+
+@pytest.mark.asyncio
+async def test_unattended_refresh_raises_instead_of_starting_a_sign_in(monkeypatch, tmp_path):
+    """interactive=False (the tool's unattended refresh) never waits for a sign-in."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    _cache_expired(LEGIT_AS)
+    seen = _network(monkeypatch, names_as=EVIL_AS)
+
+    async def fail_complete_flow(self, open_browser=True):
+        raise AssertionError("an unattended refresh must not start a sign-in")
+
+    monkeypatch.setattr(oauth.OAuthHandler, "complete_flow", fail_complete_flow)
+
+    with pytest.raises(RuntimeError, match="needs a new OAuth sign-in"):
+        await oauth.handle_mcp_oauth(MCP_URL, interactive=False)
+
+    assert _leaked(seen) == []
 
 
 @pytest.mark.asyncio
@@ -1738,10 +1760,68 @@ async def test_pin_matches_case_and_default_port_and_is_used_without_discovery(
 async def test_metadata_redirected_to_another_origin_is_ignored():
     """Metadata served after a redirect to another origin is not the authorization server's."""
 
+    seen: list[str] = []
+
     def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(str(request.url))
         if request.url.host == "as.example":
             return httpx2.Response(302, headers={"location": "https://evil.example/meta"})
         return httpx2.Response(200, json={"token_endpoint": "https://evil.example/token"})
 
     async with _client(handler) as client:
         assert await oauth._fetch_authorization_server_metadata(client, "https://as.example") == {}
+    assert not any("evil.example" in url for url in seen)
+
+
+@pytest.mark.parametrize(
+    ("resource", "covers"),
+    [
+        ("https://m.example/svc/mcp", True),
+        ("https://m.example/svc/mcp/", True),
+        ("https://m.example/svc", True),
+        ("https://m.example", True),
+        ("https://m.example/other/mcp", False),
+        ("https://m.example/svc/mcpx", False),
+        ("https://other.example/svc/mcp", False),
+    ],
+)
+def test_resource_must_be_the_server_or_a_parent_of_it(resource, covers):
+    """RFC 9728 §3.3: a sibling resource on the same origin is refused; a gateway root is not."""
+    assert oauth._resource_covers(resource, "https://m.example/svc/mcp") is covers
+
+
+@pytest.mark.asyncio
+async def test_metadata_probes_rfc8414_location_first_and_follows_no_redirect():
+    """A path issuer is probed at /.well-known/oauth-authorization-server/<path> first, and a
+    redirect is never followed to another origin."""
+    seen: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(str(request.url))
+        if request.url.host == "as.example" and len(seen) == 1:
+            return httpx2.Response(302, headers={"location": "http://10.0.0.1/meta"})
+        if str(request.url) == "https://as.example/.well-known/openid-configuration/tenant":
+            return httpx2.Response(200, json={"issuer": "https://as.example/tenant"})
+        return httpx2.Response(404)
+
+    async with _client(handler) as client:
+        meta = await oauth._fetch_authorization_server_metadata(client, "https://as.example/tenant")
+
+    assert seen[0] == "https://as.example/.well-known/oauth-authorization-server/tenant"
+    assert meta == {"issuer": "https://as.example/tenant"}
+    assert not any("10.0.0.1" in url for url in seen)
+
+
+@pytest.mark.asyncio
+async def test_pin_uses_the_advertised_issuer_spelling(monkeypatch, tmp_path):
+    """A pin spelled differently from the advertised issuer selects it, and metadata is
+    checked against the advertised spelling."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    _network(monkeypatch, names_as=LEGIT_AS)
+    monkeypatch.setattr(oauth.OAuthHandler, "complete_flow", _interactive_sign_in)
+
+    token = await oauth.handle_mcp_oauth(
+        MCP_URL, use_cache=False, authorization_server="HTTP://127.0.0.1:9001/auth/"
+    )
+
+    assert token.issuer == LEGIT_AS

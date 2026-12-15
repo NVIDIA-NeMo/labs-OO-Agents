@@ -943,17 +943,28 @@ async def _resource_metadata_pointer(client: httpx2.AsyncClient, server_url: str
 async def _fetch_authorization_server_metadata(
     client: httpx2.AsyncClient, auth_server: str
 ) -> dict[str, Any]:
-    """Fetch RFC 8414 authorization-server metadata for ``auth_server``."""
-    for suffix in (
-        "/.well-known/oauth-authorization-server",
-        "/.well-known/openid-configuration",
-    ):
+    """Fetch RFC 8414 authorization-server metadata for ``auth_server``.
+
+    Probes the RFC 8414 §3.1 location (well-known segment before the issuer's
+    path) first, then OpenID Connect discovery, then the legacy appended forms.
+    Redirects are not followed, so no probe leaves ``auth_server``.
+    """
+    parsed = urlparse(auth_server)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    path = parsed.path.rstrip("/")
+    urls = [f"{origin}/.well-known/oauth-authorization-server{path}"]
+    if path:
+        urls.append(f"{origin}/.well-known/openid-configuration{path}")
+    urls += [
+        f"{auth_server}/.well-known/openid-configuration",
+        f"{auth_server}/.well-known/oauth-authorization-server",
+    ]
+    for url in dict.fromkeys(urls):
         try:
-            response = await client.get(auth_server + suffix, timeout=5.0)
+            response = await client.get(url, timeout=5.0, follow_redirects=False)
         except Exception:
             continue
-        # A redirect to another origin would let that origin supply the metadata.
-        if response.status_code == 200 and _origin(str(response.url)) == _origin(auth_server):
+        if response.status_code == 200:
             try:
                 return response.json()
             except Exception:
@@ -996,6 +1007,15 @@ def _same_server(a: str, b: str) -> bool:
         and _origin(a) == _origin(b)
         and (urlparse(a).path.rstrip("/") == urlparse(b).path.rstrip("/"))
     )
+
+
+def _resource_covers(resource: str, server_url: str) -> bool:
+    """True if ``resource`` is ``server_url`` or a path parent of it on the same origin."""
+    if _origin(resource) == "" or _origin(resource) != _origin(server_url):
+        return False
+    parent = urlparse(resource).path.rstrip("/")
+    path = urlparse(server_url).path.rstrip("/")
+    return path == parent or path.startswith(parent + "/")
 
 
 def _check_authorization_server(auth_server: str, metadata: dict[str, Any]) -> None:
@@ -1143,6 +1163,7 @@ async def handle_mcp_oauth(
     use_cache: bool = True,
     timeout: float | None = None,
     authorization_server: str | None = None,
+    interactive: bool = True,
 ) -> OAuthToken:
     """Handle OAuth flow for MCP server, reusing a cached token when possible.
 
@@ -1168,6 +1189,8 @@ async def handle_mcp_oauth(
         authorization_server: The issuer ``client_secret`` belongs to. A configured
             secret is sent only to this authorization server (default: one on the MCP
             server's own origin); discovery naming another one is refused.
+        interactive: False for unattended refresh: raise at once instead of starting
+            a sign-in when no cached token can be used or refreshed.
 
     Credentials stay with the authorization server they belong to: a cached
     refresh token and client secret go only to the issuer that issued them, and
@@ -1191,12 +1214,13 @@ async def handle_mcp_oauth(
         resource_metadata = await _fetch_protected_resource_metadata(client, server_url)
         advertised_resource = resource_metadata.get("resource")
         if isinstance(advertised_resource, str) and advertised_resource:
-            # RFC 9728 §3.3: the metadata describes this server. A token for a
-            # resource on another origin would be handed to this server.
-            if _origin(advertised_resource) != _origin(server_url):
+            # RFC 9728 §3.3: the metadata describes this server, so a token for
+            # another resource would be handed to it. Like the MCP SDK, accept the
+            # server URL or a parent of it on the same origin (a gateway root).
+            if not _resource_covers(advertised_resource, server_url):
                 raise RuntimeError(
                     f"MCP server {server_url!r} claims to be resource {advertised_resource!r} "
-                    "on another origin (RFC 9728 §3.3); refusing to authorize for it."
+                    "(RFC 9728 §3.3); refusing to authorize for it."
                 )
             resource = advertised_resource
         if scope is None:
@@ -1217,12 +1241,14 @@ async def handle_mcp_oauth(
                 raise RuntimeError("OAuth discovery returned malformed authorization_servers.")
             named = [s.rstrip("/") for s in authorization_servers]
             pinned = authorization_server.rstrip("/") if authorization_server else None
-            if pinned and not any(_same_server(pinned, s) for s in named):
+            matching = [s for s in named if _same_server(pinned, s)] if pinned else named
+            if not matching:
                 raise RuntimeError(
                     f"MCP server {server_url!r} names OAuth authorization server(s) "
                     f"{named!r}, not the configured {pinned!r}; refusing to use them."
                 )
-            auth_server = pinned or named[0]
+            # The advertised spelling is the issuer identifier metadata must match.
+            auth_server = matching[0]
             if client_secret and not pinned and _origin(auth_server) != _origin(server_url):
                 raise RuntimeError(
                     f"MCP server {server_url!r} names OAuth authorization server "
@@ -1247,19 +1273,10 @@ async def handle_mcp_oauth(
             return cached
         refresh_client_id = client_id or (cached.client_id if cached else None)
         # A refresh token and client secret go only to the issuer that issued them:
-        # a server now naming another authorization server gets a fresh sign-in.
-        # A token cached before issuers were recorded is trusted only on the MCP
-        # server's own origin. Accepted risk: if that origin is compromised it can
-        # collect such a token even when another origin issued it. Re-saving the
-        # token after this refresh records its issuer, which closes the window.
-        same_issuer = bool(
-            cached
-            and auth_server
-            and (
-                cached.issuer == auth_server
-                or (cached.issuer is None and _origin(auth_server) == _origin(server_url))
-            )
-        )
+        # a server now naming another authorization server, or a token cached
+        # without its issuer (before this was recorded, or by an older nooa),
+        # gets a fresh sign-in.
+        same_issuer = bool(cached and auth_server and cached.issuer == auth_server)
         if cached and same_issuer and cached.refresh_token and token_endpoint and refresh_client_id:
             refreshed = await _refresh_access_token(
                 token_endpoint,
@@ -1273,6 +1290,12 @@ async def handle_mcp_oauth(
                 logger.info("Refreshed MCP OAuth token from cache")
                 _save_cached_token(server_url, refreshed)
                 return refreshed
+
+    if not interactive:
+        raise RuntimeError(
+            f"MCP server {server_url!r} needs a new OAuth sign-in: no cached token "
+            "could be used or refreshed."
+        )
 
     final_client_id = client_id
     final_client_secret = client_secret

@@ -1775,6 +1775,7 @@ class MCPTool:
                 open_browser=False,  # unattended refresh — never launch a browser
                 manual=False,
                 use_cache=True,
+                interactive=False,  # no sign-in nobody can answer; reconnect does that
             )
             headers = dict(ctx.get("headers") or {})
             headers["Authorization"] = f"{token.token_type} {token.access_token}"
