@@ -192,13 +192,17 @@ class Agent(metaclass=AgentMeta):
         if context is not None:
             cls._agent_context_blocks = context  # type: ignore[attr-defined]
         if configs is not None or execution is not None:
+            from pydantic import BaseModel
+
             from nooa.config.effective import config_overrides
 
             # Only this class's own overrides; _resolve_configs merges them
             # along the MRO, base classes first. ``execution=`` is the
             # ExecutionConfig entry of configs= (naming both is an error).
-            class_configs = list(configs or [])
-            if execution is not None:
+            # A single model is one config, not an iterable of its fields.
+            class_configs = [configs] if isinstance(configs, BaseModel) else list(configs or [])
+            # An empty execution=ExecutionConfig() overrides nothing.
+            if execution is not None and execution.model_fields_set:
                 class_configs.append(execution)
             cls._agent_configs = config_overrides(class_configs, f"class {cls.__name__}")  # type: ignore[attr-defined]
 

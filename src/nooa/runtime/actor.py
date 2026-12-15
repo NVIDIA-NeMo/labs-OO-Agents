@@ -2720,7 +2720,13 @@ class ActorRuntime:
         )
         own_config = getattr(strategy, "_config", None)
         if isinstance(own_config, BaseModel) and own_config.model_fields_set:
-            resolved_configs = layer_configs(resolved_configs, {type(own_config): own_config})
+            if type(own_config) in resolved_configs:
+                resolved_configs = layer_configs(resolved_configs, {type(own_config): own_config})
+            else:
+                # No level above sets this type: the strategy's own config is
+                # the config in force. Building the model's defaults to merge
+                # over would fail for a model with required fields.
+                resolved_configs = {**resolved_configs, type(own_config): own_config}
 
         # Mark that we're in a generation session
         # This allows nested ellipsis method calls to execute inline without deadlocking

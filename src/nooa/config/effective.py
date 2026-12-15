@@ -271,11 +271,25 @@ def effective[ConfigT: BaseModel](
     base = _effective(config_type, agent)
     if override is None or not override.model_fields_set:
         return base
-    if base is default_config(config_type):
+    if base is default_config(config_type) and not _sets_a_sub_model_partially(base, override):
         # Nothing set above the defaults: the override is the config in force
         # (its unset fields hold the defaults), the same object it always was.
         return override
     return merge_config(base, override)
+
+
+def _sets_a_sub_model_partially(base: BaseModel, override: BaseModel) -> bool:
+    """Whether ``override`` sets a sub-model field that :func:`merge_config` merges field by field.
+
+    Such a sub-model's unset fields hold its own model's defaults, not the ones
+    the enclosing default holds (``TruncationConfig().event_format`` is not
+    ``FormatConfig()``), so only the merge keeps the enclosing defaults.
+    """
+    return any(
+        isinstance(value := getattr(override, name), BaseModel)
+        and type(value) is type(getattr(base, name))
+        for name in override.model_fields_set
+    )
 
 
 def _effective[ConfigT: BaseModel](config_type: type[ConfigT], agent: Any) -> ConfigT:

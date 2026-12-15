@@ -140,7 +140,11 @@ class MemoryManager:
         self.agent = agent
         # install(config=...) over the agent's own MemoryConfig (method >
         # instance > class configs=[MemoryConfig(...)]) over the defaults.
-        # Resolved once: the engines below are built from it.
+        # Resolved once: the engines below are built from it. Reader-facing
+        # limits (spontaneous recall) are re-resolved when applied, see
+        # _reader_config().
+        self._config_override = config
+        self._installed_base = effective(MemoryConfig, agent)
         self.config = effective(MemoryConfig, agent, override=config)
         # Writer identity for shared stores: explicit config wins (interactive
         # hosts pass their stable per-agent key; "" writes to the shared
@@ -630,11 +634,25 @@ class MemoryManager:
     # ------------------------------------------------------------------
     # spontaneous association (pre-turn injection)
     # ------------------------------------------------------------------
+    def _reader_config(self) -> MemoryConfig:
+        """The MemoryConfig in force now, for the limits applied while rendering recall.
+
+        The engines keep the installation-time ``self.config``. When the
+        agent-level or method-level MemoryConfig still is the one seen at
+        installation, that is ``self.config`` too (a host may have replaced
+        it); otherwise (a generated call with its own ``configs=``) the
+        current level is resolved again under ``install(config=...)``.
+        """
+        if effective(MemoryConfig, self.agent) is self._installed_base:
+            return self.config
+        return effective(MemoryConfig, self.agent, override=self._config_override)
+
     def recall_for_context(self) -> str:
         """Derive a query from agent state and format recalled memories."""
-        if not self.config.enabled or not self.config.spontaneous.enabled:
+        sp = self._reader_config().spontaneous
+        if not self.config.enabled or not sp.enabled:
             return ""
-        queries = derive_queries(self.agent, self.config.spontaneous)
+        queries = derive_queries(self.agent, sp)
         return self._format_recall(queries)
 
     @staticmethod
@@ -671,8 +689,9 @@ class MemoryManager:
         self._last_injected_ids = []
         if not queries:
             return ""
-        sp = self.config.spontaneous
-        k = sp.top_k or self.config.retrieval.top_k
+        cfg = self._reader_config()
+        sp = cfg.spontaneous
+        k = sp.top_k or cfg.retrieval.top_k
         seen: dict[str, Memory] = {}
         for q in queries:
             for m in self.retrieval.recall(q, k=k, touch=False, owner=self.role):
@@ -715,7 +734,7 @@ class MemoryManager:
             if offsets[line_index] + len(self._identity_marker(memory)) <= visible_end
         ]
         self._last_injected_ids = [m.id for m in injected]
-        if self.config.observability.log_injections:
+        if cfg.observability.log_injections:
             # Logged WITHOUT touching: injection stays invisible to ACT-R.
             for m in injected:
                 m.log_access(self._access("injected"), cap=self.config.observability.access_log_cap)
@@ -727,7 +746,7 @@ class MemoryManager:
         self._last_query_hash = None
 
     def _on_before_turn(self, event: object) -> None:
-        sp = self.config.spontaneous
+        sp = self._reader_config().spontaneous
         if not self.config.enabled or not sp.enabled:
             return
         if sp.inject_cadence == "per_task" and self._primed:

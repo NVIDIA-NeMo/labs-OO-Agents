@@ -125,24 +125,56 @@ class SummarizationAgent(Agent):
 
     @config.setter
     def config(self, value: Any) -> None:
-        # Replaces the instance level whole (the automatic context budget and
-        # tests set it); the method level of a running call is unaffected.
+        # Replaces the instance level (the automatic context budget and tests
+        # set it): the fields ``value`` sets win over the class level, which
+        # keeps the rest. The method level of a running call is unaffected.
         if self._config_type is None:
             # The base class has no config model: keep whatever it is given.
             self._untyped_config = value
             return
         if not isinstance(value, self._config_type):
             raise TypeError(f"config must be a {self._config_type.__name__}, got {value!r}")
-        self._configs = {**self._configs, self._config_type: value}
+        self._configs = {**self._configs, self._config_type: self._over_class_level(value)}
 
-    def _with_config(self, kwargs: dict[str, Any]) -> dict[str, Any]:
-        """``kwargs`` with ``config=`` moved into the instance ``configs=`` (Agent.__init__)."""
-        config = kwargs.pop("config", None)
+    def _over_class_level(self, value: BaseModel) -> BaseModel:
+        """``value`` merged over this class's ``configs=`` entry for ``_config_type``."""
+        from nooa.config.effective import merge_config
+
+        assert self._config_type is not None
+        class_level = self._resolve_configs(None).get(self._config_type)
+        if class_level is None:
+            return value
+        if not value.model_fields_set:
+            return class_level
+        if type(value) is self._config_type:
+            return merge_config(class_level, value)
+        # A subclass of the config model keeps its type: fill in only the
+        # class-level fields it leaves unset.
+        return value.model_copy(
+            update={
+                name: getattr(class_level, name)
+                for name in class_level.model_fields_set - value.model_fields_set
+            }
+        )
+
+    def _with_config(self, kwargs: dict[str, Any]) -> tuple[dict[str, Any], BaseModel | None]:
+        """``kwargs`` with ``config=`` moved into the instance ``configs=`` (Agent.__init__).
+
+        Also returns a config to assign once the agent is built: one that is not
+        exactly ``_config_type`` (a subclass of it) goes through the ``config``
+        setter, which stores it under ``_config_type`` (``configs=`` would key
+        it by its own type, which the ``config`` getter never reads).
+        """
+        if "config" not in kwargs:
+            return kwargs, None  # keep a config a subclass set before super().__init__()
+        config = kwargs.pop("config")
         if self._config_type is None:
             self.config = config
+        elif config is not None and type(config) is not self._config_type:
+            return kwargs, config
         elif config is not None and config.model_fields_set:
             kwargs["configs"] = [*(kwargs.get("configs") or []), config]
-        return kwargs
+        return kwargs, None
 
     @classmethod
     def install(cls, agent: Agent, **kwargs: Any) -> "SummarizationAgent":
@@ -194,7 +226,7 @@ class SummarizationAgent(Agent):
             contextvars.ContextVar(f"summary_llm_override_{id(self)}", default=None)
         )
 
-        kwargs = self._with_config(kwargs)
+        kwargs, config_after_init = self._with_config(kwargs)
 
         # Extract annotated class attributes from kwargs (max_tokens, preserve_recent, etc.)
         # Skip descriptors (e.g. Agent's ``llm`` property): they are not summarizer
@@ -207,6 +239,8 @@ class SummarizationAgent(Agent):
                 setattr(self, name, kwargs.pop(name))
 
         super().__init__(**kwargs)
+        if config_after_init is not None:
+            self.config = config_after_init  # type-checked by the setter
 
         # Background task state
         self._pending_task: asyncio.Task[Any] | None = None

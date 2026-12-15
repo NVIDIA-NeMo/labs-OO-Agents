@@ -244,9 +244,9 @@ async def test_a_summarizer_reads_its_own_levels_not_its_parents():
         assert (configured.config.max_tokens, configured.config.preserve_recent) == (500, 3)
         assert configured.config is effective(TokenBudgetConfig, configured)
 
-        # Setting config replaces the instance level whole.
+        # Setting config replaces the instance level; the class level stays under it.
         configured.config = TokenBudgetConfig(target_chars=9)
-        assert configured.config == TokenBudgetConfig(target_chars=9)
+        assert configured.config == TokenBudgetConfig(target_chars=9, preserve_recent=3)
 
         method = MethodSummarizer.install(host, config=MethodSummarizerConfig(min_events=5))
         assert method.config.min_events == 5

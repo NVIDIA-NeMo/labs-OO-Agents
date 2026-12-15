@@ -183,3 +183,24 @@ def test_bracket_inside_memory_id_does_not_end_identity_marker(setup, monkeypatc
     _budget(manager, len(header) + len(marker))
     manager._format_recall(["deployment"])
     assert manager._last_injected_ids == [odd.id]
+
+
+def test_budget_of_a_level_set_after_install_applies_when_rendering(setup):
+    """A MemoryConfig level that changes after install (a generated call's own
+    configs=, here the method-level context variable) sets the budget used when
+    recall is rendered; install(config=...) still wins for the fields it sets."""
+    from nooa.config.effective import _current_configs_var
+
+    _, manager, first, second = setup
+    token = _current_configs_var.set(
+        {MemoryConfig: MemoryConfig(spontaneous=SpontaneousConfig(context_char_budget=80))}
+    )
+    try:
+        text = manager._format_recall(["deployment"])
+    finally:
+        _current_configs_var.reset(token)
+    assert second.id not in text
+    assert manager._last_injected_ids == [first.id]
+    # Back outside that level: the installation-time budget applies again.
+    full = _expected_text(manager, [first, second])
+    assert manager._format_recall(["deployment"]) == full

@@ -199,6 +199,16 @@ def create_agent_method_wrapper(
             # Enforce max nesting depth before pushing the new call ID
             execution_config = getattr(self, "_execution_config", None)
             if execution_config is not None:
+                # The callee's own @strategy(configs=[ExecutionConfig(...)]) is
+                # its method level: its context is not installed yet, so merge
+                # it here (method > instance > class > defaults).
+                method_execution = (getattr(original_func, "_strategy_configs", None) or {}).get(
+                    type(execution_config)
+                )
+                if method_execution is not None and method_execution.model_fields_set:
+                    from nooa.config.effective import merge_config
+
+                    execution_config = merge_config(execution_config, method_execution)
                 current_depth = len(_get_agent_call_stack())
                 if current_depth >= execution_config.max_nesting_depth:
                     raise RuntimeError(
