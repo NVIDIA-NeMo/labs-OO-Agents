@@ -702,6 +702,48 @@ async def test_shutdown_keeps_closing_after_one_resource_fails_to_close():
 
 
 @pytest.mark.asyncio
+async def test_shutdown_cancelled_part_way_is_finished_by_the_next_call():
+    """The entry point calls shutdown() again after it cancelled a solve() that was closing."""
+
+    class CloseableShell:
+        closed = 0
+
+        async def close(self):
+            self.closed += 1
+
+    class StalledShell(CloseableShell):
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.stalled = True
+
+        async def close(self):
+            self.started.set()
+            if self.stalled:
+                await asyncio.Event().wait()
+            self.closed += 1
+
+    first, stalled, last = CloseableShell(), StalledShell(), CloseableShell()
+    agent = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+    agent.shell = first
+    agent._worker_agents = [
+        SimpleNamespace(shell=stalled, llm=None),
+        SimpleNamespace(shell=last, llm=None),
+    ]
+
+    closing = asyncio.create_task(agent.shutdown())
+    await stalled.started.wait()
+    closing.cancel()
+    await asyncio.gather(closing, return_exceptions=True)
+    assert (first.closed, stalled.closed, last.closed) == (1, 0, 0)
+
+    stalled.stalled = False
+    await agent.shutdown()
+    await agent.shutdown()
+
+    assert (first.closed, stalled.closed, last.closed) == (1, 1, 1)
+
+
+@pytest.mark.asyncio
 async def test_shutdown_closes_the_root_shell_when_no_portfolio_was_created():
     class CloseableShell:
         closed = 0
