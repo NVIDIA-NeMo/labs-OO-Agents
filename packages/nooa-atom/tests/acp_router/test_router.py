@@ -347,6 +347,19 @@ async def test_authenticate_with_a_model_source_method_is_answered_by_the_router
     assert harness.spawned == []
 
 
+async def test_authenticate_goes_to_the_worker_of_the_last_used_session(harness):
+    # The worker takes the terminal method's result and switches its sessions.
+    await harness.initialize()
+    first = await harness.new_session()
+    second = await harness.new_session()
+    await harness.call("session/prompt", {"sessionId": second, "prompt": []})
+    await harness.call("session/prompt", {"sessionId": first, "prompt": []})
+    frame = await harness.call("authenticate", {"methodId": "nooa-connect"})
+    assert frame.message["result"] == {}
+    assert "authenticate" in harness.workers[1].methods()
+    assert "authenticate" not in harness.workers[2].methods()
+
+
 async def test_session_list_is_answered_from_the_store_without_a_worker(harness):
     listed = _stored(harness, turns=1)
     _stored(harness)  # no messages: not listed
