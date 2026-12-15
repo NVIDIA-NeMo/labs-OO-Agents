@@ -508,8 +508,11 @@ of OpenRouter's public text-model list with one key, as
   asks for the key (hidden input; with a key already set up it offers to keep
   it), checks it with one request to OpenRouter's `/key` endpoint (no model
   call), saves it as `OPENROUTER_API_KEY` in the user `secrets.yaml` (as
-  `nooa connect` does) and switches the session to
-  `openrouter/anthropic/claude-sonnet-4.5` (or the first listed model).
+  `nooa connect` does). It then offers OpenRouter's text models in a
+  searchable list, with `openrouter/anthropic/claude-sonnet-4.5` (or the first
+  listed model) as the default. The model you select is saved in the user
+  `llm_config.yaml` (it asks before it replaces an existing entry of that
+  alias), and the session switches to it.
 - **The models need the key:** without `OPENROUTER_API_KEY` in the
   environment or in NOOA's `secrets.yaml`, the source lists no models.
 - **Configuration:** each entry is what `nooa connect --provider openrouter`
