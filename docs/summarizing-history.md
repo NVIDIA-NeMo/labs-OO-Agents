@@ -36,8 +36,10 @@ known, the fraction supersedes it.
    in one of two ways:
    - If the request just sent already contains all of those events (the
      default views always do), the summarizer resends it with one added
-     instruction: "summarize events X to Y". The provider can reuse its cached
-     copy of the request, so this is cheap. Tools in the request are never run.
+     instruction, "summarize events X to Y" (and the text of
+     `summary_instructions` if it is set; see below). The provider can reuse
+     its cached copy of the request, so this is cheap. Tools in the request are
+     never run.
    - Otherwise it sends a separate request to the same model, built from the
      stored events.
 4. **Applying it.** Before the agent's next turn, the summary replaces the
@@ -101,6 +103,33 @@ span attributes:
 | `harness.summarization.failures` | number of failed summaries |
 | `harness.summarization.failure_details` | the error chain of each failed summary; a long one keeps its start and its end (the innermost cause), and the warning log has it whole |
 | `harness.summarization.pauses` | number of times summaries paused after two or more failures in a row |
+
+## Summary instructions
+
+`summary_instructions` in `TokenBudgetConfig` (default `None`) is text added
+after the built-in instruction, in both ways of writing the summary. Use it for
+what your task must keep, for example the rules an agent has learned and the
+attempts that failed, or file paths and decisions. The built-in instruction
+stays, because it says what to summarize, how to format the result and how long
+it may be (see `summary_window_fraction` at the top of this page). The text is
+sent as one more user message, the last one of the summary request; the retry
+with `tool_choice="none"` sends it too. Text that is only whitespace counts as
+unset.
+
+```python
+TokenBudgetSummarizer.install(
+    agent,
+    config=TokenBudgetConfig(
+        max_tokens=80_000,
+        summary_instructions="Keep every rule you have learned and every attempt that failed.",
+    ),
+)
+```
+
+The extra message comes after the reused request's prefix, so a reused request
+can still be served from the provider's cache. `SummarizationConfig`, which
+`install_summarizer` reads, has the same field and passes it to
+`TokenBudgetConfig`.
 
 ## Custom views
 

@@ -326,6 +326,9 @@ class SummarizationConfig(BaseModel):
     ``max_tokens=None`` uses ``threshold_fraction`` of the usable input window
     (model window minus the effective reply reserve), resolved for each completed
     request. Set an explicit integer to pin a threshold across model switches.
+
+    ``summary_instructions`` passes through to ``TokenBudgetConfig``: text added
+    after the built-in summary instruction. It is unset by default.
     """
 
     policy: Literal["token_budget", "none"] = "token_budget"
@@ -335,6 +338,7 @@ class SummarizationConfig(BaseModel):
     target_chars: int = 4000
     on_failure: Literal["warn", "raise"] = "warn"
     """See ``TokenBudgetConfig.on_failure``."""
+    summary_instructions: str | None = None
 
 
 # Default model used when an agent class is defined without an explicit LLM
@@ -424,6 +428,7 @@ def install_summarizer(config: SummarizationConfig, agent: Agent) -> None:
             preserve_recent=config.preserve_recent,
             target_chars=config.target_chars,
             on_failure=config.on_failure,
+            summary_instructions=config.summary_instructions,
         ),
     )
     summarizer._automatic_context_budget = config.max_tokens is None

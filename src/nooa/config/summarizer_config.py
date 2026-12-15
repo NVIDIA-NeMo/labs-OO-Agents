@@ -13,6 +13,12 @@ class TokenBudgetConfig(BaseModel):
     Set via: TokenBudgetSummarizer.install(agent, config=TokenBudgetConfig(...))
 
     Request usage triggers compaction of a bounded stored-history prefix.
+
+    ``max_tokens`` is the input-token threshold that triggers a summary.
+    ``summary_window_fraction`` (or ``target_chars`` when the model's window is
+    unknown) sets the length that the built-in instruction allows, and
+    ``summary_instructions`` is extra text added after the built-in
+    instruction. See ``docs/summarizing-history.md``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -28,6 +34,12 @@ class TokenBudgetConfig(BaseModel):
     """What a failed summary does. ``"warn"``: log it and keep the history unchanged
     (after two failures in a row summarizing pauses). ``"raise"``: also raise
     ``nooa.errors.SummarizationError`` from the agent's method call."""
+    summary_instructions: str | None = None
+    """Text sent as one more user message after the built-in summary instruction.
+
+    Both request paths send it. Use it for what a summary must keep in your
+    task. ``None`` sends the built-in instruction only.
+    """
 
     def merge_with(self, other: "TokenBudgetConfig") -> "TokenBudgetConfig":
         if not other.model_fields_set:
