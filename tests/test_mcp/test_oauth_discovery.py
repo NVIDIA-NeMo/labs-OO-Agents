@@ -1590,7 +1590,7 @@ async def test_configured_secret_goes_to_the_pinned_authorization_server(monkeyp
         client_id="legit-client",
         client_secret=CANARY_SECRET,
         use_cache=False,
-        authorization_server=EVIL_AS + "/",
+        authorization_server=EVIL_AS + "/",  # a root issuer's trailing slash is optional
     )
 
     assert token.access_token == f"from-{EVIL_AS}/token"
@@ -1742,7 +1742,10 @@ async def test_pin_matches_case_and_default_port_and_is_used_without_discovery(
     """A pin matches its server in any case or with an explicit default port; with no
     authorization_servers advertised, the pin is the authorization server."""
     monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
-    assert oauth._same_server("https://AS.example:443/x/", "https://as.example/x")
+    assert oauth._same_server("https://AS.example:443/x", "https://as.example/x")
+    assert oauth._same_server("https://AS.example:443/", "https://as.example")
+    assert not oauth._same_server("https://as.example/x/", "https://as.example/x")
+    assert not oauth._same_server("https://as.example/t;trusted", "https://as.example/t;attacker")
     assert not oauth._same_server("https://as.example/x", "https://as.example/y")
     seen = _network(monkeypatch, names_as=LEGIT_AS)
 
@@ -1827,7 +1830,7 @@ async def test_pin_uses_the_advertised_issuer_spelling(monkeypatch, tmp_path):
     monkeypatch.setattr(oauth.OAuthHandler, "complete_flow", _interactive_sign_in)
 
     token = await oauth.handle_mcp_oauth(
-        MCP_URL, use_cache=False, authorization_server="HTTP://127.0.0.1:9001/auth/"
+        MCP_URL, use_cache=False, authorization_server="HTTP://127.0.0.1:9001/auth"
     )
 
     assert token.issuer == LEGIT_AS
@@ -1905,3 +1908,28 @@ async def test_unattended_refresh_still_uses_client_credentials(monkeypatch, tmp
     assert token.access_token == f"from-{LEGIT_AS}/token"
     assert token.issuer == LEGIT_AS
     assert any(str(r.url) == f"{LEGIT_AS}/register" for r in seen)
+
+
+def test_path_parameters_name_the_resource():
+    """A resource differing only in ``;`` path parameters (a tenant) does not cover the server."""
+    server = "https://m.example/mcp;tenant=alpha"
+    assert oauth._resource_covers("https://m.example/mcp;tenant=alpha", server)
+    assert not oauth._resource_covers("https://m.example/mcp;tenant=beta", server)
+
+
+@pytest.mark.asyncio
+async def test_pin_refuses_an_issuer_differing_only_in_path_parameters(monkeypatch, tmp_path):
+    """The pin decides who gets the secret: ``/t;attacker`` is not the pinned ``/t;trusted``."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    seen = _network(monkeypatch, names_as="https://as.example/t;attacker")
+
+    with pytest.raises(RuntimeError, match="not the configured"):
+        await oauth.handle_mcp_oauth(
+            MCP_URL,
+            client_id="cid",
+            client_secret=CANARY_SECRET,
+            use_cache=False,
+            authorization_server="https://as.example/t;trusted",
+        )
+
+    assert not any("as.example" in str(r.url) for r in seen)

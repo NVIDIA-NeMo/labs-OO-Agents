@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
 
 import httpx2
 
@@ -1004,13 +1004,18 @@ def _origin(url: str) -> str:
     return f"{parsed.scheme}://{host}:{port}"
 
 
+def _full_path(url: str) -> str:
+    """The URL's path including ``;`` parameters (``urlparse`` splits those off)."""
+    return urlsplit(url).path
+
+
 def _same_server(a: str, b: str) -> bool:
-    """True if ``a`` and ``b`` name the same server: same origin and path (no trailing slash)."""
-    return (
-        _origin(a) != ""
-        and _origin(a) == _origin(b)
-        and (urlparse(a).path.rstrip("/") == urlparse(b).path.rstrip("/"))
-    )
+    """True if ``a`` and ``b`` are the same issuer: same origin (case and default port
+    normalized) and the exact same path, parameters included; only a root's "/" is optional."""
+    if _origin(a) == "" or _origin(a) != _origin(b):
+        return False
+    pa, pb = _full_path(a), _full_path(b)
+    return pa == pb or (pa in ("", "/") and pb in ("", "/"))
 
 
 def _resource_covers(resource: str, server_url: str) -> bool:
@@ -1020,8 +1025,10 @@ def _resource_covers(resource: str, server_url: str) -> bool:
     query = urlparse(resource).query
     if query and query != urlparse(server_url).query:
         return False  # the query names the resource (e.g. a tenant)
-    parent = urlparse(resource).path.rstrip("/")
-    path = urlparse(server_url).path.rstrip("/")
+    # Path parameters (";tenant=...") are part of the path here, so a resource
+    # differing only in them is neither the server nor a parent of it.
+    parent = _full_path(resource).rstrip("/")
+    path = _full_path(server_url).rstrip("/")
     return path == parent or path.startswith(parent + "/")
 
 
