@@ -45,6 +45,24 @@ jobs:
       - name: Unit tests (no live API calls)
         run: uv run pytest -q -m "not integration and not stress"
 
+  # Separate from `test` so a broken community tool does not block NOOA changes.
+  community:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Sync
+        run: uv sync --all-extras --no-extra sandbox
+      # `python -m` puts the repository root on sys.path, so tests import
+      # `community.<name>`. Exit code 5 means no tests were collected.
+      - name: Community tests (no live API calls)
+        run: uv run python -m pytest -q community -m "not integration and not stress" || [ $? -eq 5 ]
+
   python-313-error-compat:
     runs-on: ubuntu-latest
     permissions:

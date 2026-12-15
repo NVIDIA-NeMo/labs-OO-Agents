@@ -302,6 +302,8 @@ uv run pyright               # type check
 
 See [CONTRIBUTING.md](https://github.com/NVIDIA-NeMo/labs-OO-Agents/blob/main/CONTRIBUTING.md) for the full workflow.
 
+Built a report, analysis or other tool on top of NOOA that others could use? Contribute it to [`community/`](https://github.com/NVIDIA-NeMo/labs-OO-Agents/blob/main/community/README.md).
+
 ## Citation
 
 If you use NVIDIA-labs Object Oriented Agents in your research, please cite:

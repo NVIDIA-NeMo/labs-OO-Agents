@@ -86,6 +86,15 @@ in the history.
 For substantial features, open an issue first to discuss the design before investing
 in a large PR.
 
+## Community contributions
+
+NOOA exposes the data (traces, events and the public API that reads them). Tools that
+derive something from that data, such as reports, aggregates or project-specific
+analyses, go in [`community/`](community/README.md), not in `src/nooa`. Each
+contribution has its own directory, uses only NOOA's public API, and has its tests run
+by a separate CI job. See [`community/README.md`](community/README.md) for the layout
+and rules.
+
 ## Platform support
 
 nooa supports Linux and macOS, and Windows through WSL 2. Native Windows is not supported: `import nooa` stops with an error pointing to WSL 2 unless `NOOA_SKIP_PLATFORM_CHECK=1` is set. With that override, the pure-Python core and `nooa connect` are kept working and tested in CI; nothing else is, and we do not accept changes that port POSIX-only features to native Windows. When you add code that needs POSIX (`fcntl`, `resource`, `termios`, POSIX signals, `os.killpg`, `start_new_session`, `pass_fds`, `/bin/bash`, fork):
