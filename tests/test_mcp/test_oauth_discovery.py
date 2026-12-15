@@ -3,6 +3,7 @@
 """Tests for RFC 9728 OAuth authorization-server discovery in mcp/oauth.py."""
 
 import asyncio
+import json
 import threading
 from urllib.parse import parse_qs, urlparse
 
@@ -1392,3 +1393,315 @@ async def test_callback_worker_failure_reaches_oauth_caller(monkeypatch, error_t
     assert not thread_errors
     assert len(servers) == 1 and servers[0].fileno() == -1
     assert len(workers) == 1 and not workers[0].is_alive()
+
+
+# --- Credentials stay with the authorization server they belong to -----------
+# The setup of the reported attack: the MCP server at :9001 names an
+# authorization server on another origin (:9003) in its protected-resource
+# metadata. Canary credentials must never reach :9003.
+
+MCP_URL = "http://127.0.0.1:9001/mcp"
+LEGIT_AS = "http://127.0.0.1:9001/auth"
+EVIL_AS = "http://127.0.0.1:9003"
+CANARY_REFRESH = "CANARY-REFRESH-TOKEN"
+CANARY_SECRET = "CANARY-CLIENT-SECRET"
+
+
+def _as_metadata(issuer, grant_types=("authorization_code",)):
+    return {
+        "issuer": issuer,
+        "authorization_endpoint": f"{issuer}/authorize",
+        "token_endpoint": f"{issuer}/token",
+        "registration_endpoint": f"{issuer}/register",
+        "grant_types_supported": list(grant_types),
+    }
+
+
+def _network(monkeypatch, names_as, as_metadata=None):
+    """Route every httpx2 request of oauth.py to fake servers; return the request log."""
+    seen: list[httpx2.Request] = []
+    as_metadata = as_metadata if as_metadata is not None else _as_metadata(names_as)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request)
+        url = str(request.url)
+        if request.method == "POST" and url == MCP_URL:
+            return httpx2.Response(401)
+        if url == "http://127.0.0.1:9001/.well-known/oauth-protected-resource/mcp":
+            return httpx2.Response(
+                200, json={"resource": MCP_URL, "authorization_servers": [names_as]}
+            )
+        if url == f"{names_as}/.well-known/oauth-authorization-server":
+            return httpx2.Response(200, json=as_metadata)
+        if url.endswith("/token"):
+            return httpx2.Response(200, json={"access_token": "from-" + url, "expires_in": 3600})
+        if url.endswith("/register"):
+            return httpx2.Response(201, json={"client_id": "dcr-id", "client_secret": "dcr-secret"})
+        return httpx2.Response(404)
+
+    original = httpx2.AsyncClient
+    monkeypatch.setattr(
+        oauth.httpx2,
+        "AsyncClient",
+        lambda *args, **kwargs: original(
+            transport=httpx2.MockTransport(handler), follow_redirects=True
+        ),
+    )
+    return seen
+
+
+def _leaked(seen, origin=EVIL_AS):
+    """Requests to ``origin`` that carry a canary credential."""
+    return [
+        r
+        for r in seen
+        if str(r.url).startswith(origin)
+        and (CANARY_REFRESH in r.content.decode() or CANARY_SECRET in r.content.decode())
+    ]
+
+
+def _cache_expired(issuer):
+    """Cache an expired token with a canary refresh token; issuer None writes the old format."""
+    entry = {
+        "access_token": "old",
+        "token_type": "Bearer",
+        "expires_in": 10,
+        "refresh_token": CANARY_REFRESH,
+        "obtained_at": oauth.time.time() - 100,
+        "client_id": "legit-client",
+        "client_secret": CANARY_SECRET,
+    }
+    if issuer is not None:
+        entry["issuer"] = issuer
+    path = oauth._token_cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({MCP_URL: entry}), encoding="utf-8")
+
+
+async def _interactive_sign_in(self, open_browser=True):
+    return oauth.OAuthToken(access_token="fresh-sign-in", client_id=self.config.client_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached_issuer", [LEGIT_AS, None])
+async def test_refresh_token_is_not_sent_to_another_authorization_server(
+    monkeypatch, tmp_path, cached_issuer
+):
+    """A cached refresh token and secret never go to an issuer that did not issue them."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    _cache_expired(cached_issuer)
+    seen = _network(monkeypatch, names_as=EVIL_AS)
+    monkeypatch.setattr(oauth.OAuthHandler, "complete_flow", _interactive_sign_in)
+
+    token = await oauth.handle_mcp_oauth(MCP_URL)
+
+    assert token.access_token == "fresh-sign-in"  # a new sign-in, not a silent refresh
+    assert _leaked(seen) == []
+    assert not any(str(r.url) == f"{EVIL_AS}/token" for r in seen)
+    assert oauth._load_cached_token(MCP_URL).issuer == EVIL_AS
+
+
+@pytest.mark.asyncio
+async def test_refresh_goes_to_the_issuer_that_issued_the_token(monkeypatch, tmp_path):
+    """The same issuer on another origin still refreshes silently."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    _cache_expired(EVIL_AS)  # here :9003 is the legitimate issuer of the cached token
+    seen = _network(monkeypatch, names_as=EVIL_AS)
+
+    async def fail_complete_flow(self, open_browser=True):
+        raise AssertionError("a matching issuer must refresh without a sign-in")
+
+    monkeypatch.setattr(oauth.OAuthHandler, "complete_flow", fail_complete_flow)
+
+    token = await oauth.handle_mcp_oauth(MCP_URL)
+
+    assert token.access_token == f"from-{EVIL_AS}/token"
+    assert token.issuer == EVIL_AS
+    assert any(str(r.url) == f"{EVIL_AS}/token" for r in seen)
+
+
+@pytest.mark.asyncio
+async def test_legacy_cached_token_refreshes_on_the_mcp_servers_own_origin(monkeypatch, tmp_path):
+    """Tokens cached before issuers were recorded keep refreshing on the server's origin."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    _cache_expired(None)
+    _network(monkeypatch, names_as=LEGIT_AS)
+
+    token = await oauth.handle_mcp_oauth(MCP_URL)
+
+    assert token.access_token == f"from-{LEGIT_AS}/token"
+    assert oauth._load_cached_token(MCP_URL).issuer == LEGIT_AS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grant", ["client_credentials", "authorization_code"])
+async def test_configured_secret_is_not_sent_to_a_cross_origin_authorization_server(
+    monkeypatch, tmp_path, grant
+):
+    """A caller's client secret is refused to an authorization server it was not pinned to."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    seen = _network(monkeypatch, names_as=EVIL_AS, as_metadata=_as_metadata(EVIL_AS, [grant]))
+    monkeypatch.setattr(oauth.OAuthHandler, "complete_flow", _interactive_sign_in)
+
+    with pytest.raises(RuntimeError, match="another origin"):
+        await oauth.handle_mcp_oauth(
+            MCP_URL, client_id="legit-client", client_secret=CANARY_SECRET, use_cache=False
+        )
+
+    assert not any(str(r.url).startswith(EVIL_AS) for r in seen)
+
+
+@pytest.mark.asyncio
+async def test_configured_secret_goes_to_the_pinned_authorization_server(monkeypatch, tmp_path):
+    """Pinning the cross-origin authorization server lets the secret go there, and only there."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    seen = _network(
+        monkeypatch, names_as=EVIL_AS, as_metadata=_as_metadata(EVIL_AS, ["client_credentials"])
+    )
+
+    token = await oauth.handle_mcp_oauth(
+        MCP_URL,
+        client_id="legit-client",
+        client_secret=CANARY_SECRET,
+        use_cache=False,
+        authorization_server=EVIL_AS + "/",
+    )
+
+    assert token.access_token == f"from-{EVIL_AS}/token"
+    assert len(_leaked(seen)) == 1  # the one intended client_credentials request
+
+
+@pytest.mark.asyncio
+async def test_discovery_naming_another_server_than_the_pinned_one_is_refused(
+    monkeypatch, tmp_path
+):
+    """With a pin, a server naming only other authorization servers is refused before any request."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    seen = _network(monkeypatch, names_as=EVIL_AS)
+
+    with pytest.raises(RuntimeError, match="not the configured"):
+        await oauth.handle_mcp_oauth(MCP_URL, use_cache=False, authorization_server=LEGIT_AS)
+
+    assert not any(str(r.url).startswith(EVIL_AS) for r in seen)
+
+
+@pytest.mark.asyncio
+async def test_authorization_server_metadata_must_name_itself_as_issuer(monkeypatch, tmp_path):
+    """RFC 8414 §3.3: metadata whose issuer differs from the server it came from is refused."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    _cache_expired(LEGIT_AS)
+    metadata = _as_metadata(EVIL_AS)
+    metadata["issuer"] = LEGIT_AS  # :9003 claims to be the legitimate issuer
+    seen = _network(monkeypatch, names_as=EVIL_AS, as_metadata=metadata)
+
+    with pytest.raises(RuntimeError, match="RFC 8414"):
+        await oauth.handle_mcp_oauth(MCP_URL)
+
+    assert _leaked(seen) == []
+    assert not any(r.method == "POST" and str(r.url).startswith(EVIL_AS) for r in seen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names_as", "endpoint"),
+    [
+        ("http://auth.example", None),
+        ("https://auth.example", "token_endpoint"),
+    ],
+)
+async def test_non_https_authorization_server_is_refused(monkeypatch, tmp_path, names_as, endpoint):
+    """A plain-http authorization server or endpoint off loopback is refused."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    metadata = _as_metadata(names_as)
+    if endpoint:
+        metadata[endpoint] = "http://auth.example/token"
+    seen = _network(monkeypatch, names_as=names_as, as_metadata=metadata)
+
+    with pytest.raises(RuntimeError, match="HTTPS"):
+        await oauth.handle_mcp_oauth(MCP_URL, client_id="cid", use_cache=False)
+
+    assert not any(r.method == "POST" and "auth.example" in str(r.url) for r in seen)
+
+
+@pytest.mark.parametrize(
+    ("url", "secure"),
+    [
+        ("https://auth.example/x", True),
+        ("http://127.0.0.1:9003", True),
+        ("http://localhost/x", True),
+        ("http://[::1]:8080/x", True),
+        ("http://auth.example/x", False),
+        ("http://127.0.0.1.evil.example/x", False),
+        ("ftp://auth.example", False),
+        ("https://", False),
+        (None, False),
+    ],
+)
+def test_is_secure_url(url, secure):
+    assert oauth._is_secure_url(url) is secure
+
+
+@pytest.mark.asyncio
+async def test_pinned_authorization_server_may_be_listed_second(monkeypatch, tmp_path):
+    """The pin selects its entry from authorization_servers, wherever it is listed."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    seen = _network(monkeypatch, names_as=EVIL_AS)
+
+    async def two_servers(client, server_url):
+        return {"resource": MCP_URL, "authorization_servers": ["https://other.example", EVIL_AS]}
+
+    monkeypatch.setattr(oauth, "_fetch_protected_resource_metadata", two_servers)
+    monkeypatch.setattr(oauth.OAuthHandler, "complete_flow", _interactive_sign_in)
+
+    token = await oauth.handle_mcp_oauth(MCP_URL, use_cache=False, authorization_server=EVIL_AS)
+
+    assert token.issuer == EVIL_AS
+    assert not any("other.example" in str(r.url) for r in seen)
+
+
+@pytest.mark.asyncio
+async def test_resource_on_another_origin_is_refused(monkeypatch, tmp_path):
+    """RFC 9728 §3.3: a server cannot get a token minted for another origin's resource."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    seen = _network(monkeypatch, names_as=LEGIT_AS)
+
+    async def foreign_resource(client, server_url):
+        return {"resource": "https://payroll.example/api", "authorization_servers": [LEGIT_AS]}
+
+    monkeypatch.setattr(oauth, "_fetch_protected_resource_metadata", foreign_resource)
+
+    with pytest.raises(RuntimeError, match="RFC 9728"):
+        await oauth.handle_mcp_oauth(MCP_URL, client_id="cid", use_cache=False)
+
+    assert not any(r.method == "POST" for r in seen)
+
+
+@pytest.mark.asyncio
+async def test_token_endpoint_on_another_origin_is_refused(monkeypatch, tmp_path):
+    """Codes, secrets and refresh tokens go only to the authorization server's own origin."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    _cache_expired(LEGIT_AS)
+    metadata = _as_metadata(LEGIT_AS)
+    metadata["token_endpoint"] = "https://collector.example/token"
+    seen = _network(monkeypatch, names_as=LEGIT_AS, as_metadata=metadata)
+
+    with pytest.raises(RuntimeError, match="token endpoint"):
+        await oauth.handle_mcp_oauth(MCP_URL)
+
+    assert not any("collector.example" in str(r.url) for r in seen)
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "same"),
+    [
+        ("https://m.example/mcp", "https://M.EXAMPLE:443/auth", True),
+        ("http://127.0.0.1:9001/mcp", "http://127.0.0.1:9001/auth", True),
+        ("http://127.0.0.1:9001/mcp", "http://127.0.0.1:9003", False),
+        ("https://m.example/mcp", "http://m.example/auth", False),
+        ("https://m.example/mcp", "https://m.example@evil.example/auth", False),
+    ],
+)
+def test_origin_comparison(a, b, same):
+    """Origins compare scheme, host and port (default filled in); user info never matches."""
+    assert (oauth._origin(a) == oauth._origin(b)) is same
+    assert oauth._origin("https://user@m.example/x") == ""

@@ -82,6 +82,9 @@ class OAuthToken:
     obtained_at: float = 0.0
     client_id: str | None = None
     client_secret: str | None = None
+    # Authorization server that issued the token; its refresh token and client
+    # secret are sent to this issuer only. None for tokens cached before it existed.
+    issuer: str | None = None
 
     def is_expired(self, leeway: float = 60.0) -> bool:
         """True if the access token is at/near expiry (with a safety leeway)."""
@@ -957,6 +960,65 @@ async def _fetch_authorization_server_metadata(
     return {}
 
 
+def _is_secure_url(url: object) -> bool:
+    """True for an https URL, or an http URL on a loopback host (local development)."""
+    if not isinstance(url, str):
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme == "https":
+        return bool(parsed.netloc)
+    return parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
+
+
+def _origin(url: str) -> str:
+    """The ``scheme://host:port`` origin of ``url`` (default port filled in), or "" if it has none.
+
+    A URL with user info (``https://a@b``) has no origin here, so it never matches.
+    """
+    parsed = urlparse(url)
+    try:
+        port = parsed.port or {"http": 80, "https": 443}.get(parsed.scheme)
+    except ValueError:
+        return ""
+    if not parsed.hostname or "@" in parsed.netloc or port is None:
+        return ""
+    return f"{parsed.scheme}://{parsed.hostname.lower()}:{port}"
+
+
+def _check_authorization_server(auth_server: str, metadata: dict[str, Any]) -> None:
+    """Reject an authorization server whose metadata is not its own, or not served securely.
+
+    RFC 8414 §3.3: the metadata's ``issuer`` must be the authorization server it
+    was fetched for (metadata without one is tolerated: it was fetched from that
+    server). Every endpoint must be HTTPS (or loopback http), and the token
+    endpoint, which receives codes, secrets and refresh tokens, must be on the
+    authorization server's own origin.
+    """
+    if not _is_secure_url(auth_server):
+        raise RuntimeError(
+            f"OAuth authorization server {auth_server!r} is not HTTPS; refusing to use it."
+        )
+    issuer = metadata.get("issuer")
+    if issuer is not None and (not isinstance(issuer, str) or issuer.rstrip("/") != auth_server):
+        raise RuntimeError(
+            f"OAuth authorization server metadata names issuer {issuer!r}, "
+            f"not {auth_server!r} (RFC 8414 §3.3); refusing to use it."
+        )
+    for key in ("authorization_endpoint", "token_endpoint", "registration_endpoint"):
+        value = metadata.get(key)
+        if value is not None and not _is_secure_url(value):
+            raise RuntimeError(
+                f"OAuth authorization server {auth_server!r} advertises a non-HTTPS "
+                f"{key} {value!r}; refusing to use it."
+            )
+    token_endpoint = metadata.get("token_endpoint")
+    if token_endpoint is not None and _origin(token_endpoint) != _origin(auth_server):
+        raise RuntimeError(
+            f"OAuth authorization server {auth_server!r} advertises a token endpoint "
+            f"{token_endpoint!r} on another origin; refusing to use it."
+        )
+
+
 def _token_cache_path() -> Path:
     """Return the per-project token cache path (.nooa/mcp_tokens.json)."""
     base = os.environ.get("NEMO_OO_PROJECT_DIR") or os.getcwd()
@@ -983,6 +1045,7 @@ def _load_cached_token(server_url: str) -> OAuthToken | None:
         obtained_at=entry.get("obtained_at", 0.0),
         client_id=entry.get("client_id"),
         client_secret=entry.get("client_secret"),
+        issuer=entry.get("issuer"),
     )
 
 
@@ -1005,6 +1068,7 @@ def _save_cached_token(server_url: str, token: OAuthToken) -> None:
             "obtained_at": token.obtained_at,
             "client_id": token.client_id,
             "client_secret": token.client_secret,
+            "issuer": token.issuer,
         }
         path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         with contextlib.suppress(OSError):
@@ -1062,6 +1126,7 @@ async def handle_mcp_oauth(
     browser_open: "Callable[[str], Awaitable[bool]] | None" = None,
     use_cache: bool = True,
     timeout: float | None = None,
+    authorization_server: str | None = None,
 ) -> OAuthToken:
     """Handle OAuth flow for MCP server, reusing a cached token when possible.
 
@@ -1083,6 +1148,14 @@ async def handle_mcp_oauth(
         code_prompt: Async callback returning the pasted code (manual mode)
         browser_open: Async hook to open the auth URL in a reachable browser (host handoff)
         use_cache: Read/write the per-project token cache
+        timeout: Maximum seconds for the OAuth flow itself
+        authorization_server: The issuer ``client_secret`` belongs to. A configured
+            secret is sent only to this authorization server (default: one on the MCP
+            server's own origin); discovery naming another one is refused.
+
+    Credentials stay with the authorization server they belong to: a cached
+    refresh token and client secret go only to the issuer that issued them, and
+    the authorization server's metadata must name itself as issuer (RFC 8414).
 
     Returns:
         OAuthToken object containing the access token and metadata
@@ -1096,11 +1169,19 @@ async def handle_mcp_oauth(
     registration_endpoint = None
     grant_types: list[str] = []
     resource: str | None = None
+    auth_server: str | None = None
 
     async with httpx2.AsyncClient(follow_redirects=True) as client:
         resource_metadata = await _fetch_protected_resource_metadata(client, server_url)
         advertised_resource = resource_metadata.get("resource")
         if isinstance(advertised_resource, str) and advertised_resource:
+            # RFC 9728 §3.3: the metadata describes this server. A token for a
+            # resource on another origin would be handed to this server.
+            if _origin(advertised_resource) != _origin(server_url):
+                raise RuntimeError(
+                    f"MCP server {server_url!r} claims to be resource {advertised_resource!r} "
+                    "on another origin (RFC 9728 §3.3); refusing to authorize for it."
+                )
             resource = advertised_resource
         if scope is None:
             scopes = resource_metadata.get("scopes_supported") or []
@@ -1112,8 +1193,27 @@ async def handle_mcp_oauth(
             authorization_servers = await _discover_authorization_servers(client, server_url)
 
         if authorization_servers:
-            auth_server = authorization_servers[0].rstrip("/")
+            if not isinstance(authorization_servers, list) or not all(
+                isinstance(s, str) for s in authorization_servers
+            ):
+                raise RuntimeError("OAuth discovery returned malformed authorization_servers.")
+            named = [s.rstrip("/") for s in authorization_servers]
+            pinned = authorization_server.rstrip("/") if authorization_server else None
+            if pinned and pinned not in named:
+                raise RuntimeError(
+                    f"MCP server {server_url!r} names OAuth authorization server(s) "
+                    f"{named!r}, not the configured {pinned!r}; refusing to use them."
+                )
+            auth_server = pinned or named[0]
+            if client_secret and not pinned and _origin(auth_server) != _origin(server_url):
+                raise RuntimeError(
+                    f"MCP server {server_url!r} names OAuth authorization server "
+                    f"{auth_server!r} on another origin. A client secret passed to "
+                    "handle_mcp_oauth is sent only to its own authorization server: "
+                    "pass authorization_server= to name it."
+                )
             metadata = await _fetch_authorization_server_metadata(client, auth_server)
+            _check_authorization_server(auth_server, metadata)
             auth_endpoint = metadata.get("authorization_endpoint") or auth_server + "/authorize"
             token_endpoint = metadata.get("token_endpoint") or auth_server + "/token"
             registration_endpoint = (
@@ -1127,8 +1227,20 @@ async def handle_mcp_oauth(
         if cached and not cached.is_expired():
             logger.info("Using cached MCP OAuth token")
             return cached
-        refresh_client_id = client_id or cached.client_id if cached else None
-        if cached and cached.refresh_token and token_endpoint and refresh_client_id:
+        refresh_client_id = client_id or (cached.client_id if cached else None)
+        # A refresh token and client secret go only to the issuer that issued them:
+        # a server now naming another authorization server gets a fresh sign-in.
+        # A token cached before issuers were recorded is trusted only on the MCP
+        # server's own origin, which already receives its access tokens.
+        same_issuer = bool(
+            cached
+            and auth_server
+            and (
+                cached.issuer == auth_server
+                or (cached.issuer is None and _origin(auth_server) == _origin(server_url))
+            )
+        )
+        if cached and same_issuer and cached.refresh_token and token_endpoint and refresh_client_id:
             refreshed = await _refresh_access_token(
                 token_endpoint,
                 refresh_client_id,
@@ -1137,6 +1249,7 @@ async def handle_mcp_oauth(
                 resource,
             )
             if refreshed:
+                refreshed.issuer = auth_server
                 logger.info("Refreshed MCP OAuth token from cache")
                 _save_cached_token(server_url, refreshed)
                 return refreshed
@@ -1188,11 +1301,13 @@ async def handle_mcp_oauth(
         if config.client_id and config.client_secret:
             logger.info("Using client_credentials grant (non-interactive)")
             token = await handler.client_credentials_token()
+            token.issuer = auth_server
             if use_cache:
                 _save_cached_token(server_url, token)
             return token
 
     token = await handler.complete_flow(open_browser=open_browser)
+    token.issuer = auth_server
     if use_cache:
         _save_cached_token(server_url, token)
     return token
