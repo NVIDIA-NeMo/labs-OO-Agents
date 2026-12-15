@@ -491,6 +491,28 @@ class TestFailedPayloadIsNotPartiallyWritten:
         counts = {s["id"]: s["span_count"] for s in store.list_sessions()}
         assert counts["sess-1"] == len(store.get_session_spans("sess-1"))
 
+    def test_batch_commits_once_and_skips_only_the_failed_payload(self, monkeypatch):
+        bad = _make_body(session_id="sess-bad")
+        bad["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["kind"] = {"unbindable": True}
+        db = store._get_write_db()
+        in_transaction_after_each = []
+        real_ingest_one_atomic = store._ingest_one_atomic
+
+        def ingest_and_record(body, conn):
+            try:
+                return real_ingest_one_atomic(body, conn)
+            finally:
+                in_transaction_after_each.append(conn.in_transaction)
+
+        monkeypatch.setattr(store, "_ingest_one_atomic", ingest_and_record)
+        store.ingest_batch_write(
+            [_make_body(session_id="sess-1"), bad, _make_body(session_id="sess-2")]
+        )
+
+        assert in_transaction_after_each == [True, True, True]
+        assert not db.in_transaction
+        assert {s["id"] for s in store.list_sessions()} == {"sess-1", "sess-2"}
+
 
 # ---------------------------------------------------------------------------
 # ingest — re-ingest (session merge)
