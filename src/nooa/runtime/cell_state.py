@@ -152,31 +152,44 @@ def pack_value(value: Any) -> bytes:
         raise NotPlainData(str(exc)) from exc
 
 
+_LEAVE = object()  # over_size(): marks where a container's items end
+
+
 def over_size(value: Any, cap: int) -> bool:
     """Whether plain data in ``value`` surely packs to more than ``cap`` bytes.
 
     A bounded walk that checks ``len()`` before it descends, so a huge value is
     refused without building its msgpack copy. It counts a lower bound (one byte
     per item, the length of each ``str``/``bytes``), so ``False`` still needs the
-    real size check after packing.
+    real size check after packing. Every pending item costs at least one byte, so
+    the pending stack never holds more than ``cap`` items. A container that holds
+    itself is not plain data: the walk stops there and leaves the refusal to packing.
     """
     budget = cap
-    stack = [value]
+    stack: list[Any] = [value]
+    open_ids: set[int] = set()  # containers on the current path, to spot cycles
     while stack:
         item = stack.pop()
+        if item is _LEAVE:
+            open_ids.discard(stack.pop())
+            continue
         budget -= 1
         kind = type(item)
         if kind is str or kind is bytes:
             budget -= len(item)
-        elif kind in (list, tuple, set, frozenset):
-            if len(item) > budget:
+        elif kind in (list, tuple, set, frozenset, dict):
+            size = len(item) * (2 if kind is dict else 1)
+            if len(stack) - 2 * len(open_ids) + size > budget:
                 return True
-            stack.extend(item)
-        elif kind is dict:
-            if 2 * len(item) > budget:
-                return True
-            stack.extend(item.keys())
-            stack.extend(item.values())
+            if id(item) in open_ids:
+                return False
+            open_ids.add(id(item))
+            stack.extend((id(item), _LEAVE))
+            if kind is dict:
+                stack.extend(item.keys())
+                stack.extend(item.values())
+            else:
+                stack.extend(item)
         if budget < 0:
             return True
     return False

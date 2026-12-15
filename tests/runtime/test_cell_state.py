@@ -351,6 +351,26 @@ async def test_an_oversized_value_is_refused_before_it_is_packed(monkeypatch):
     assert not cell_state.over_size({"a": [1, (2, 3)], "b": "xy"}, 64)
 
 
+def test_a_self_referencing_fan_out_is_refused_without_growing_the_walk():
+    ring: list = []
+    ring.extend([ring] * 1000)
+    assert not cell_state.over_size(ring, 10**9)  # a cycle: left to packing to refuse
+    wide = [[1] * 1000] * 1000  # shared, not cyclic: packs a million items
+    assert cell_state.over_size(wide, 10_000)
+    deep: list = [1]
+    for _ in range(30):
+        deep = [deep]
+    assert not cell_state.over_size(deep, 64)
+
+
+async def test_a_cyclic_value_is_skipped_not_saved():
+    ns = namespace()
+    await fill(ns, "ring = []\nring.extend([ring] * 1000)\nsmall = [1, 2]")
+    saved = cell_state.capture(ns, max_variable_bytes=2000)
+    assert set(saved["values"]) == {"small"}
+    assert "ring" in {entry["name"] for entry in saved["skipped"]}
+
+
 def test_deeply_nested_sources_fail_only_their_name():
     deep = "def deep():\n    return " + "+".join(["1"] * 200_000)  # RecursionError in ast
     snapshot = {
