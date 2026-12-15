@@ -6,6 +6,14 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Code cells (`ActorRuntime.execute_code`, used by CodeAct and PurePython): a final
+  expression on a line that holds non-ASCII text before it (accents, smart quotes, emoji,
+  CJK) no longer fails with a `SyntaxError`. The implicit `return ` was inserted at the
+  UTF-8 byte column that `ast` reports, read as a character index, so
+  `x = "é—ü"; print(x)` became `x = "é—ü"; prinreturn t(x)`. The redundant-import strip
+  had the same bug for `;`-lines after a removed import. Both now map byte columns to
+  character indexes.
+
 - Gym episodes (`nooa_bench.gym`): an applied history summary names the model call it came
   from also when the summarizer read the text from a tool call (a `return_result` call or
   a code cell that returns a string literal). Before, such a summary was recorded with no

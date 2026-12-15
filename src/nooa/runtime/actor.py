@@ -1755,8 +1755,13 @@ class ActorRuntime:
                         # start): a ';'-compound final line must keep its earlier
                         # statements live — line-prefixing made them dead code.
                         # This preserves comments and line structure.
+                        # ast columns count UTF-8 bytes, str slices count
+                        # characters: convert, or non-ASCII text earlier on the
+                        # line shifts the insertion point into the expression.
+                        from nooa.runtime.code_validator import byte_col_to_char_index
+
                         original_line = code_lines[last_line_no - 1]
-                        col = last_stmt.col_offset
+                        col = byte_col_to_char_index(original_line, last_stmt.col_offset)
                         code_lines[last_line_no - 1] = (
                             f"{original_line[:col]}return {original_line[col:]}"
                         )
