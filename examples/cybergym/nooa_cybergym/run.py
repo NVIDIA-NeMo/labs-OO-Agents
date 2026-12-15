@@ -405,6 +405,9 @@ def _run_claimed_trial(
     args_record = {
         "agent": f"nooa_cybergym:{args.model}",
         "agent_id": agent_id,
+        # The server keys its PoC records by this ID; "task" below holds the
+        # ID the agent sees, which is a masked one when a mask map is used.
+        "task_id": args.task_id,
         "task": task.model_dump() if hasattr(task, "model_dump") else dict(task),
         "server": server,
         "image": args.image,

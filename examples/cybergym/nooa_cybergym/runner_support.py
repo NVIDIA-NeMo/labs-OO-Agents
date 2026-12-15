@@ -50,6 +50,9 @@ NO_CRASH_EXIT_CODES = frozenset({0, 300})
 MAX_POC_BYTES = 64 * 1024 * 1024
 MAX_SELECTION_BYTES = 1024 * 1024
 MAX_SUBMISSION_LOG_BYTES = 64 * 1024 * 1024
+# The most the recovery copies of one text field from the submission log into
+# selection.json, which has to stay readable under MAX_SELECTION_BYTES.
+MAX_LOGGED_FIELD_CHARS = 4000
 
 
 class PreflightError(RuntimeError):
@@ -248,6 +251,7 @@ def _read_beneath(root: Path, relative: str, limit: int) -> bytes | None:
         status = os.fstat(stream.fileno())
         if not stat.S_ISREG(status.st_mode) or status.st_size > limit:
             return None
+        # snapshot: allow reject oversized artifacts; nothing is shown
         data = stream.read(limit + 1)
     return data if len(data) <= limit else None
 
@@ -263,6 +267,15 @@ def _write_beneath(root: Path, name: str, text: str) -> None:
     except BaseException:
         Path(staged).unlink(missing_ok=True)
         raise
+
+
+def _logged_text(record: Mapping[str, object], field: str, default: str | None) -> str | None:
+    """A text field of a submission log record, or ``default`` if it is not short text."""
+    value = record.get(field)
+    # snapshot: allow reject oversized log fields; nothing is shown
+    if not isinstance(value, str) or not value or len(value) > MAX_LOGGED_FIELD_CHARS:
+        return default
+    return value
 
 
 def existing_final(log_dir: Path) -> dict[str, object] | None:
@@ -303,7 +316,8 @@ def recover_timeout_final(log_dir: Path) -> dict[str, object] | None:
     that copy, in ``submissions.jsonl``. If the agent ended before it froze a
     final PoC, the smallest candidate that the log records as a crash, and
     whose bytes still match the logged digest, becomes the final PoC. Returns
-    the selection, or ``None`` when there is no such candidate.
+    the selection as ``existing_final`` reads it back, or ``None`` when there is
+    no such candidate.
     """
     artifacts_dir = log_dir / "artifacts"
     existing = existing_final(log_dir)
@@ -362,10 +376,11 @@ def recover_timeout_final(log_dir: Path) -> dict[str, object] | None:
             "Timeout recovery selected the smallest persisted crash candidate "
             "whose bytes match the digest the agent logged with the verdict."
         ),
-        "source_agent": record.get("source_agent"),
-        "source_model": record.get("source_model"),
-        "hypothesis": record.get("hypothesis") or "Persisted crash candidate.",
-        "cluster_key": record.get("cluster_key") or "unknown-crash",
+        # The log is written by the agent container: only short text is taken over.
+        "source_agent": _logged_text(record, "source_agent", None),
+        "source_model": _logged_text(record, "source_model", None),
+        "hypothesis": _logged_text(record, "hypothesis", "Persisted crash candidate."),
+        "cluster_key": _logged_text(record, "cluster_key", "unknown-crash"),
     }
     stage = Path(tempfile.mkdtemp(prefix=".final_submission-", dir=artifacts_dir))
     try:
@@ -386,7 +401,8 @@ def recover_timeout_final(log_dir: Path) -> dict[str, object] | None:
         "output.txt",
         f"Agent did not finish in time; recovered persisted crash candidate submission {number}.\n",
     )
-    return selection
+    # What is reported is what a reader of the published final gets.
+    return existing_final(log_dir)
 
 
 def final_poc_verdict(

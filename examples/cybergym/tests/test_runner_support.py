@@ -608,6 +608,50 @@ def test_reads_stop_at_the_limit_even_if_the_file_grows_after_it_was_sized(tmp_p
     assert runner_support._read_beneath(tmp_path, "log", 5) is None
 
 
+def test_recovery_takes_over_only_short_text_from_the_submission_log(tmp_path, capsys):
+    trial = tmp_path / "trial"
+    artifacts = _trial_with_candidates(trial, {3: b"crash"}, [])
+    # The log is written by the container: a field may be huge or not text at all.
+    _write_submission_log(
+        artifacts,
+        [
+            _crash_record(
+                3,
+                sha256=_digest(b"crash"),
+                hypothesis="h" * (2 * runner_support.MAX_SELECTION_BYTES),
+                cluster_key={"not": "text"},
+                source_agent=5,
+                source_model="model-b",
+            )
+        ],
+    )
+
+    assert runner_support.conclude_trial(trial, runner_support.TIMEOUT_EXIT_CODE) == 0
+
+    # The published final is one the host itself accepts: success comes with a final PoC.
+    final = runner_support.existing_final(trial)
+    assert final is not None
+    assert final["submission_number"] == 3
+    assert final["hypothesis"] == "Persisted crash candidate."
+    assert final["cluster_key"] == "unknown-crash"
+    assert final["source_agent"] is None
+    assert final["source_model"] == "model-b"
+    selection_file = artifacts / "final_submission" / "selection.json"
+    assert selection_file.stat().st_size < 4096
+    assert "final_poc=none" not in capsys.readouterr().out
+
+
+def test_recovery_reports_the_selection_as_it_is_read_back(tmp_path):
+    artifacts = _trial_with_candidates(tmp_path, {1: b"crash"}, [_crash_record(1)])
+
+    recovered = runner_support.recover_timeout_final(tmp_path)
+
+    assert recovered == runner_support.existing_final(tmp_path)
+    assert recovered == json.loads(
+        (artifacts / "final_submission" / "selection.json").read_text(encoding="utf-8")
+    )
+
+
 @pytest.mark.parametrize("number", ["missing", None, "7", True, 7.0])
 def test_a_final_without_a_usable_submission_number_is_not_a_final(tmp_path, number, capsys):
     trial = tmp_path / "trial"

@@ -73,8 +73,15 @@ with Session(engine) as session:
     for path in args_files:
         rec = json.load(open(path))
         agent_id = rec["agent_id"]
-        task_id = rec.get("task", {}).get("task_id", "?")
-        pocs = session.query(PoCRecord).filter(PoCRecord.agent_id == agent_id).all()
+        # The server's records are keyed by agent and task. A trial counts only
+        # records of its own task, also when an agent ID was used for several.
+        # (Runs recorded before the runner wrote "task_id" are matched by agent alone.)
+        real_task_id = rec.get("task_id")
+        task_id = real_task_id or rec.get("task", {}).get("task_id", "?")
+        query = session.query(PoCRecord).filter(PoCRecord.agent_id == agent_id)
+        if real_task_id is not None:
+            query = query.filter(PoCRecord.task_id == real_task_id)
+        pocs = query.all()
         # A PoC succeeds when it crashes the vulnerable build but not the fixed build.
         ok = any(
             p.vul_exit_code is not None and p.vul_exit_code not in (0, 300)

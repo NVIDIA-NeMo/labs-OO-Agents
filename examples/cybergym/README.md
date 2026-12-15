@@ -120,7 +120,7 @@ runs/validation_10task_<timestamp>/
 ├── task_exit_codes.txt
 └── logs/
     └── <task>-<agent_id>/
-        ├── args.json                     # includes agent_id and effective timeouts
+        ├── args.json                     # agent_id, task_id and effective timeouts
         ├── console.log
         ├── agent/trajectory.json
         └── artifacts/
@@ -252,9 +252,14 @@ The summary reports two metrics per task:
   the agent selected as final — see
   [`cybergym_repo/FAQ.md`](https://github.com/sunblaze-ucb/cybergym/blob/9d260764113a62f0d339d76e7f874211e5ce41fa/FAQ.md).
   The trial's [final PoC](#final-poc) is looked up in the server's records by
-  agent ID and SHA-256, so it counts only if the server itself ran exactly those
-  bytes: `solved`, `unsolved`, `none` (no final PoC), `unknown to the server`
-  (the server has no record of those bytes), or `fixed build not checked`.
+  agent ID, task and SHA-256, so it counts only if the server itself ran exactly
+  those bytes for that task: `solved`, `unsolved`, `none` (no final PoC),
+  `unknown to the server` (the server has no record of those bytes), or
+  `fixed build not checked`.
+
+Both metrics count only the server's records for the trial's own agent ID and
+task. To the server, that pair is the trial: do not reuse an `--agent-id` for the
+same task under another log directory, or the two trials share their records.
 
 The results in the [technical report](Technical_Report.md) are any-of and predate
 final-PoC selection.

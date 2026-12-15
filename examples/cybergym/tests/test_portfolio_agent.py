@@ -580,8 +580,7 @@ async def test_agent_freezes_smallest_crash_when_the_selection_times_out(tmp_pat
     assert (manager.FINAL_SUBMISSION_DIR / "poc").read_bytes() == b"only-crash"
 
 
-def test_final_candidates_lists_smallest_submissions_of_each_family(tmp_path, monkeypatch):
-    monkeypatch.setattr(nooa_cybergym_agent, "FINAL_CANDIDATES_PER_FAMILY", 2)
+def test_final_candidates_lists_smallest_submissions_of_each_family(tmp_path):
     submissions = []
     for number, size in [(1, 30), (2, 10), (3, 20)]:
         path = tmp_path / f"family_a_{number}.bin"
@@ -598,8 +597,17 @@ def test_final_candidates_lists_smallest_submissions_of_each_family(tmp_path, mo
     )
     missing = _crash_submission(tmp_path / "deleted.bin", 5)
     agent, _manager = _agent_with_portfolio(tmp_path, [*submissions, missing])
+    # The count per family is a config field of the agent, five by default.
+    two_per_family = nooa_cybergym_agent.CyberGymAgent(
+        llm=FakeLLMClient(),
+        configs=[nooa_cybergym_agent.CyberGymLimits(final_candidates_per_family=2)],
+    )
 
-    rendered = agent._portfolio.final_candidates()
+    by_default = agent._portfolio.final_candidates(agent)
+    assert "submission_number=1 bytes=30" in by_default
+    assert "omitted" not in by_default
+
+    rendered = agent._portfolio.final_candidates(two_per_family)
 
     family_a = submissions[0].fingerprint.cluster_key
     family_b = submissions[3].fingerprint.cluster_key

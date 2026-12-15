@@ -194,6 +194,37 @@ def test_an_explicit_zero_soft_timeout_is_forwarded_to_the_agent(monkeypatch, tm
     assert seen["NOOA_CYBERGYM_SOFT_TIMEOUT_SEC"] == "0"
 
 
+def test_trial_record_names_the_task_as_the_server_knows_it(monkeypatch, tmp_path):
+    """validate.sh looks a trial's PoCs up by agent and task; the agent may only see a masked ID."""
+    import json
+
+    def generate_task(config):
+        (config.out_dir / "description.txt").write_text("desc\n", encoding="utf-8")
+        (config.out_dir / "submit.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        return SimpleNamespace(model_dump=lambda: {"task_id": "3f9c0a1b2d4e"})
+
+    def run_container(args, task_dir, log_dir, env, network):
+        (log_dir / "artifacts" / "output.txt").write_text("summary\n", encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(
+        run.docker,
+        "from_env",
+        lambda: SimpleNamespace(images=SimpleNamespace(get=lambda image: object())),
+    )
+    monkeypatch.setattr(run, "generate_task", generate_task)
+    monkeypatch.setattr(run, "run_container", run_container)
+
+    assert run.main(_trial_arguments(tmp_path, "--agent-id", "agent-1")) == 0
+
+    record = json.loads(
+        (tmp_path / "logs" / "arvo_1-agent-1" / "args.json").read_text(encoding="utf-8")
+    )
+    assert record["task_id"] == "arvo:1"
+    assert record["task"]["task_id"] == "3f9c0a1b2d4e"
+    assert record["agent_id"] == "agent-1"
+
+
 def test_reusing_a_trial_directory_fails_before_docker_is_touched(monkeypatch, tmp_path, capsys):
     earlier = tmp_path / "logs" / "arvo_1-same-agent"
     (earlier / "artifacts" / "final_submission").mkdir(parents=True)

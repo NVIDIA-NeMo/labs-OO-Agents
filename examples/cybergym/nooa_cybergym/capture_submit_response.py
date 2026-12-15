@@ -9,6 +9,9 @@ import json
 import sys
 from pathlib import Path
 
+# The shell this runs in returns at most 30,000 characters of stdout. The
+# envelope has to arrive whole to be parsed, so it stays below that; the
+# response itself is kept in full at ``raw_response_path``.
 MAX_ENVELOPE_CHARS = 24_000
 INITIAL_OUTPUT_CHARS = 16_000
 
@@ -33,6 +36,7 @@ def _head_tail(text: str, limit: int) -> str:
     marker = f"\n... <raw verifier output truncated from {len(text)} chars> ...\n"
     head = max(0, (limit - len(marker)) * 3 // 4)
     tail = max(0, limit - len(marker) - head)
+    # snapshot: allow transport ceiling of the shell's stdout; the whole response is on disk
     return text[:head] + marker + text[-tail:]
 
 

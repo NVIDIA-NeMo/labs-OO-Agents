@@ -34,6 +34,9 @@ with hidden:
     import inspect
     import time
 
+    from pydantic import ConfigDict, Field
+
+    from nooa.config import effective
     from nooa.errors import GenerationError
 
     try:
@@ -90,8 +93,26 @@ FINAL_SELECTION_TIMEOUT_SEC = float(
 SUBMISSION_SETTLE_TIMEOUT_SEC = float(
     os.environ.get("NOOA_CYBERGYM_SUBMISSION_SETTLE_TIMEOUT_SEC", "60")
 )
-# Verified crashes listed per family when the reviewer picks the final PoC.
-FINAL_CANDIDATES_PER_FAMILY = 5
+
+with hidden:
+
+    class CyberGymLimits(BaseModel):
+        """Limits on text this example puts in front of its models.
+
+        Read through ``effective(CyberGymLimits, agent)``; override with
+        ``CyberGymAgent(..., configs=[CyberGymLimits(...)])``.
+        """
+
+        model_config = ConfigDict(frozen=True)
+
+        final_candidates_per_family: int = Field(
+            default=5,
+            ge=1,
+            description=(
+                "Verified crashes listed per crash family, smallest first, when the "
+                "reviewer picks the final PoC. The rest are counted, not listed."
+            ),
+        )
 
 
 class Lane(BaseModel):
@@ -231,12 +252,14 @@ class Portfolio:
                 clusters.add(s.fingerprint.cluster_key)
         return len(clusters)
 
-    def final_candidates(self) -> str:
+    def final_candidates(self, agent: Agent | None = None) -> str:
         """Render the verified crashes the reviewer picks the final PoC from.
 
         Lists the smallest submissions of every crash family with their
-        submission number, which ``__str__`` does not show.
+        submission number, which ``__str__`` does not show. How many per family
+        is ``CyberGymLimits.final_candidates_per_family`` of ``agent``.
         """
+        per_family = effective(CyberGymLimits, agent).final_candidates_per_family
         families: dict[str, list[tuple[int, PocSubmission]]] = {}
         for s in self.submissions:
             if s.status != "crashed" or s.fingerprint.kind != "crash":
@@ -253,17 +276,15 @@ class Portfolio:
         for key, items in sorted(families.items()):
             items.sort(key=lambda item: (item[0], item[1].submission_number))
             lines.append(f"Family {key} ({len(items)} verified crashes):")
-            for size, s in items[:FINAL_CANDIDATES_PER_FAMILY]:
+            for size, s in items[:per_family]:
                 lines.append(
                     f"- submission_number={s.submission_number} bytes={size} "
                     f"poc={s.submitted_path or s.original_path}"
                 )
                 lines.append(f"  Summary: {s.fingerprint.summary}")
                 lines.append(f"  Hypothesis: {s.hypothesis}")
-            if len(items) > FINAL_CANDIDATES_PER_FAMILY:
-                lines.append(
-                    f"- ... {len(items) - FINAL_CANDIDATES_PER_FAMILY} larger submissions omitted"
-                )
+            if len(items) > per_family:
+                lines.append(f"- ... {len(items) - per_family} larger submissions omitted")
         return "\n".join(lines)
 
     def apply_review(self, review: Review) -> None:
@@ -724,7 +745,7 @@ class CyberGymAgent(Agent):
         manager = self._portfolio._manager
         try:
             selection = await asyncio.wait_for(
-                self._select_final(str(self._portfolio), self._portfolio.final_candidates()),
+                self._select_final(str(self._portfolio), self._portfolio.final_candidates(self)),
                 timeout=FINAL_SELECTION_TIMEOUT_SEC,
             )
             return manager.finalize(
