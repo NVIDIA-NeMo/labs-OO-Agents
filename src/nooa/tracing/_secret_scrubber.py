@@ -310,9 +310,28 @@ def _scrub_value(value: Any) -> tuple[Any, int]:
 # ---------------------------------------------------------------------------
 try:
     from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
+    from opentelemetry.trace import Status
+
+    def _scrub_attributes(attributes: Any) -> tuple[dict[str, Any], int]:
+        """Return scrubbed copies of ``attributes`` and the number of redactions."""
+        scrubbed: dict[str, Any] = {}
+        redacted_count = 0
+        for key, value in attributes.items():
+            if reason := _redact_key(key):
+                new_value, n = REDACTED, 1
+                stats.record(reason)
+            else:
+                new_value, n = scrub_value(value)
+            scrubbed[key] = new_value
+            redacted_count += n
+        return scrubbed, redacted_count
 
     class SecretScrubSpanProcessor(SpanProcessor):
-        """Wraps another SpanProcessor, scrubbing secrets from span attributes.
+        """Wraps another SpanProcessor, scrubbing secrets from exported span data.
+
+        Scrubs span attributes, the status description and event attributes
+        (for example the ``exception`` event that OpenTelemetry records when a
+        span exits with an error). Exception messages reach all three.
 
         Also adds ``secrets.redacted_count`` to each span that had secrets,
         for observability into how often scrubbing fires.
@@ -330,38 +349,44 @@ try:
             self._inner.on_start(span, parent_context)
 
         def on_end(self, span: ReadableSpan) -> None:
+            redacted_count = 0
+            scrubbed: dict[str, Any] = dict(span.attributes or {})
             if span.attributes:
-                scrubbed: dict[str, Any] = {}
-                redacted_count = 0
+                scrubbed, redacted_count = _scrub_attributes(span.attributes)
 
-                for key, value in span.attributes.items():
-                    if reason := _redact_key(key):
-                        new_value, n = REDACTED, 1
-                        stats.record(reason)
-                    else:
-                        new_value, n = scrub_value(value)
-                    scrubbed[key] = new_value
+            description = span.status.description
+            if description:
+                new_description, n = scrub_string(description)
+                if n:
                     redacted_count += n
+                    self._set(span, "_status", Status(span.status.status_code, new_description))
 
-                if redacted_count > 0:
-                    stats.record_span()
-                    scrubbed["secrets.redacted_count"] = redacted_count
-                    if hasattr(span, "_attributes"):
-                        span._attributes = scrubbed  # type: ignore[attr-defined]
-                        logger.debug(
-                            "Scrubbed %d secrets from span %s",
-                            redacted_count,
-                            span.name,
-                        )
-                    else:
-                        logger.warning(
-                            "SecretScrubSpanProcessor: span._attributes not found; "
-                            "%d secret(s) may be exported in span %s",
-                            redacted_count,
-                            span.name,
-                        )
+            for event in span.events:
+                if event.attributes:
+                    new_attributes, n = _scrub_attributes(event.attributes)
+                    if n:
+                        redacted_count += n
+                        self._set(event, "_attributes", new_attributes)
+
+            if redacted_count > 0:
+                stats.record_span()
+                scrubbed["secrets.redacted_count"] = redacted_count
+                self._set(span, "_attributes", scrubbed)
+                logger.debug("Scrubbed %d secrets from span %s", redacted_count, span.name)
 
             self._inner.on_end(span)
+
+        @staticmethod
+        def _set(target: Any, name: str, value: Any) -> None:
+            """Replace one private SDK field, warning if this SDK version lacks it."""
+            if hasattr(target, name):
+                setattr(target, name, value)
+            else:
+                logger.warning(
+                    "SecretScrubSpanProcessor: %s.%s not found; secrets may be exported",
+                    type(target).__name__,
+                    name,
+                )
 
         def shutdown(self) -> None:
             self._inner.shutdown()
