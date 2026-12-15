@@ -37,6 +37,25 @@ class DynamicContextBlock(BaseModel):
     expr: str
 
 
+# ``import nooa`` used to load these modules eagerly; with lazy exports a fresh
+# process may not have loaded them yet, and ``deserialize()`` never imports a
+# module (a snapshot must not choose what runs). Their classes (PromptData,
+# Threshold, Instructions, Decision, Media, ...) were always restorable, so
+# restore loads this fixed, code-owned list first. Snapshot data never adds to
+# it. ``nooa.strategies`` and ``nooa.llm_config`` were lazy before and stay so.
+_NOT_PRELOADED = frozenset({"nooa.strategies", "nooa.llm_config"})
+
+
+def _load_core_value_types() -> None:
+    """Import the nooa modules ``import nooa`` used to load, so their classes restore."""
+    import importlib
+
+    import nooa
+
+    for module_name in sorted(set(getattr(nooa, "_LAZY", {}).values()) - _NOT_PRELOADED):
+        importlib.import_module(module_name)
+
+
 class AgentSnapshot(BaseModel):
     """Intermediate representation of serializable agent state.
 
@@ -79,10 +98,7 @@ class AgentSnapshot(BaseModel):
         all_allowlist: set[str] = set()
 
         context_blocks: list[StaticContextBlock | DynamicContextBlock] = []
-        protected = agent.context_manager.protected_keys
-        for key, value in agent.context_manager._raw_items():
-            if key in protected:
-                continue  # Framework blocks are recreated by __init__
+        for key, value in agent.context_manager.declarations():
             if isinstance(value, DynamicContext):
                 context_blocks.append(DynamicContextBlock(key=key, expr=value.expr))
             else:
@@ -132,7 +148,7 @@ class AgentSnapshot(BaseModel):
             type_allowlist=all_allowlist,
         )
 
-    def restore(self, agent: Any) -> None:
+    def restore(self, agent: Any) -> dict[str, str]:
         """Restore this snapshot's state into an agent, mutating it in place.
 
         Note: this performs additive restoration — it does not clear
@@ -144,6 +160,17 @@ class AgentSnapshot(BaseModel):
         Args:
             agent: A freshly constructed Agent instance to restore into.
 
+        An attribute or static context block that fails to deserialize is
+        skipped with a warning; the others are still restored. Last, if the agent has a callable
+        ``after_restore`` (``InteractiveAgent`` and its subclasses), it runs
+        once, so every restore path repairs what did not survive the restart;
+        hosts do not call it again.
+
+        Returns:
+            Skipped attributes (keyed by name) and static context blocks
+            (keyed by ``"context:<key>"``), mapped to a short reason
+            (``"<ExceptionType>: <message>"``). Empty when everything restored.
+
         Raises:
             SerializationError: If the snapshot version doesn't match.
         """
@@ -152,29 +179,49 @@ class AgentSnapshot(BaseModel):
                 f"Snapshot version mismatch: expected {SNAPSHOT_VERSION}, got {self.version}"
             )
 
+        _load_core_value_types()
+        skipped: dict[str, str] = {}
         for block in self.context:
-            # ``from_agent`` skips protected (framework) keys, so snapshots
-            # produced by this codebase never carry them and the
-            # ``is_protected`` branches below are unreachable for round-tripped
-            # data. They are kept deliberately as defensive handling for
-            # externally-supplied snapshot JSON — hand-edited or legacy
-            # payloads that may still contain protected keys — so such keys are
-            # restored via the protected setters rather than corrupting state.
-            is_protected = block.key in agent.context_manager.protected_keys
             if isinstance(block, DynamicContextBlock):
-                if is_protected:
-                    agent.context_manager.set_dynamic_protected(block.key, block.expr)
-                else:
-                    agent.context_manager.set_dynamic(block.key, block.expr)
+                agent.context_manager.set_dynamic(block.key, block.expr)
             else:
-                value = deserialize(block.value, self.type_allowlist)
-                if is_protected:
-                    agent.context_manager.set_static_protected(block.key, value)
-                else:
-                    agent.context_manager[block.key] = value
+                try:
+                    value = deserialize(block.value, self.type_allowlist)
+                except Exception as exc:
+                    # Like an attribute below: a block whose value cannot be
+                    # restored (e.g. a class from a package not imported yet,
+                    # refused by ``_import_class``) is skipped, not fatal.
+                    logger.warning(
+                        "Snapshot: skipping non-restorable context block %r: %s",
+                        block.key,
+                        exc,
+                        exc_info=True,
+                    )
+                    skipped[f"context:{block.key}"] = f"{type(exc).__name__}: {exc}"
+                    continue
+                agent.context_manager[block.key] = value
 
         if self.disabled_context:
             agent.context_manager.disable(*self.disabled_context)
 
         for attr_name, attr_value in self.attributes.items():
-            setattr(agent, attr_name, deserialize(attr_value, self.type_allowlist))
+            try:
+                value = deserialize(attr_value, self.type_allowlist)
+            except Exception as exc:
+                # Mirror ``from_agent``: one unrestorable attribute (e.g. nested
+                # deeper than ``MAX_SNAPSHOT_DEPTH`` in an older checkpoint, a
+                # schema-drifted model, or a failing ``__restore_snapshot__``)
+                # must not abort the whole restore. Skip it and warn.
+                logger.warning(
+                    "Snapshot: skipping non-restorable attribute %r: %s",
+                    attr_name,
+                    exc,
+                    exc_info=True,
+                )
+                skipped[attr_name] = f"{type(exc).__name__}: {exc}"
+                continue
+            setattr(agent, attr_name, value)
+        after_restore = getattr(agent, "after_restore", None)
+        if callable(after_restore):
+            after_restore()
+        return skipped

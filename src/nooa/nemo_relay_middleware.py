@@ -39,6 +39,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
+from nooa.llm_types import CacheBoundary, LLMResponse
 from nooa.runtime.middleware import (
     MIDDLEWARE_AGENT_CALL,
     MIDDLEWARE_EXECUTE_PYTHON,
@@ -46,6 +47,46 @@ from nooa.runtime.middleware import (
 )
 
 _logger = logging.getLogger(__name__)
+
+
+def _reconcile_messages(originals, public):
+    """Only unchanged JSON entries at the same position recover their turn.
+
+    Insertions/deletions conservatively demote shifted turns to portable dicts.
+    No native fields cross the relay's JSON boundary.
+    """
+    return [
+        originals[index]
+        if index < len(originals)
+        and isinstance(originals[index], (LLMResponse, CacheBoundary))
+        and message == originals[index].public_message()
+        else message
+        for index, message in enumerate(public)
+    ]
+
+
+def _relay_response(response: LLMResponse, model_name: str = "") -> dict[str, Any]:
+    """Project the response as the OpenAI chat completion that Relay's
+    ``OpenAIChatCodec`` decodes."""
+    choice: dict[str, Any] = {"index": 0, "finish_reason": response.finish_reason}
+    if response.content or response.tool_calls or response.reasoning:
+        choice["message"] = response.public_message()
+    result: dict[str, Any] = {"object": "chat.completion", "choices": [choice]}
+    if model := response.model_name or model_name:
+        result["model"] = model
+    if response.usage is not None:
+        result["usage"] = {
+            "prompt_tokens": response.usage.input_tokens,
+            "completion_tokens": response.usage.output_tokens,
+            "total_tokens": response.usage.total_tokens,
+            "prompt_tokens_details": {"cached_tokens": response.usage.cached_input_tokens},
+            "completion_tokens_details": {"reasoning_tokens": response.usage.reasoning_tokens},
+            "cache_creation_input_tokens": response.usage.cache_write_input_tokens,
+        }
+        if response.usage.cost_usd:
+            result["usage"]["cost_usd"] = response.usage.cost_usd
+    return result
+
 
 if TYPE_CHECKING:
     from nooa.runtime.event_manager import EventManager
@@ -113,7 +154,7 @@ _PROPAGATABLE_LLM_PARAMS: frozenset[str] = frozenset(
 )
 
 # Tool execution args that NeMo Relay intercepts may modify.
-_PROPAGATABLE_TOOL_PARAMS: frozenset[str] = frozenset({"tool_call_id", "timeout"})
+_PROPAGATABLE_TOOL_PARAMS: frozenset[str] = frozenset({"timeout"})
 
 
 def _extract_model_name(agent: Any) -> str:
@@ -150,7 +191,11 @@ async def nemo_relay_llm_middleware(
         for k, v in ctx.params.items()
         if k not in _SENSITIVE_KEYS and k not in _NON_SERIALIZABLE_KEYS
     }
-    safe_params["messages"] = ctx.messages
+    original_messages = list(ctx.messages)
+    safe_params["messages"] = [
+        dict(message) if isinstance(message, (LLMResponse, CacheBoundary)) else message
+        for message in original_messages
+    ]
     # Tools are excluded via _NON_SERIALIZABLE_KEYS.  Do NOT re-add them:
     # including a "tools" key in request.content triggers an AttributeError
     # ('dict' object has no attribute 'name') inside NeMo Relay's native pipeline.
@@ -171,7 +216,7 @@ async def nemo_relay_llm_middleware(
             intercepted = req.content
             intercepted_msgs = intercepted.get("messages")
             if intercepted_msgs is not None:
-                ctx.messages = intercepted_msgs
+                ctx.messages = _reconcile_messages(original_messages, intercepted_msgs)
             # Propagate any supported param changes from the intercept.
             for key in _PROPAGATABLE_LLM_PARAMS:
                 if key in intercepted:
@@ -182,31 +227,21 @@ async def nemo_relay_llm_middleware(
         resp = captured_ctx.response
         if resp is None:
             return {}
-        # Prefer the raw litellm ModelResponse (Pydantic) — gives NeMo Relay the
-        # full OpenAI-style structure matching what the old hooks-based
-        # integration returned via captured_response.model_dump(mode="json").
-        raw = getattr(resp, "raw_response", None)
-        if raw is not None and hasattr(raw, "model_dump"):
-            return raw.model_dump(mode="json")
-        # Pydantic response (e.g. passed directly)
-        if hasattr(resp, "model_dump"):
-            return resp.model_dump(mode="json")  # type: ignore[union-attr]
-        # Fallback: manual serialization from unifiedllm.LLMResponse dataclass.
-        if hasattr(resp, "assistant_message"):
-            result: dict[str, Any] = {"message": resp.assistant_message}
-            if resp.usage:
-                result["usage"] = resp.usage
-            if resp.finish_reason:
-                result["finish_reason"] = resp.finish_reason
-            return result
-        return {}
+        return _relay_response(resp, model_name)
 
     # Note: nemo_relay.llm.execute() returns the pre-guardrail response.
     # Sanitize-response guardrails transform data for NeMo Relay internals
     # (ATIF export, event subscribers) but the caller always receives
     # the original response.  Conditional-execution guardrails that
     # reject raise GuardrailRejected, which propagates naturally.
-    await nemo_relay.llm.execute(model_name, request, _wrapper, model_name=model_name)  # type: ignore[union-attr]
+    # No request codec: with one, Relay rejects intercepts that change request.content.
+    await nemo_relay.llm.execute(  # type: ignore[union-attr]
+        model_name,
+        request,
+        _wrapper,
+        model_name=model_name,
+        response_codec=nemo_relay.codecs.OpenAIChatCodec(),  # type: ignore[union-attr]
+    )
 
     if captured_ctx is not None:
         return captured_ctx
@@ -217,6 +252,29 @@ async def nemo_relay_llm_middleware(
         "NeMo Relay guardrail blocked the LLM call — the request was rejected "
         "before reaching the LLM. Check your NeMo Relay guardrail configuration."
     )
+
+
+# Relay 0.9 re-raises a tool callback's exception as a new RuntimeError with this
+# message and no cause, and wraps it the same way in each tool execution intercept
+# it passes through.
+_RELAY_RERAISE = "internal error: {}: {}"
+_RELAY_WRAP = _RELAY_RERAISE.format("RuntimeError", "")
+
+
+def _is_relay_reraise(error: Exception, reraise: str) -> bool:
+    text = str(error)
+    while text != reraise and text.startswith(_RELAY_WRAP):
+        text = text.removeprefix(_RELAY_WRAP)
+    return text == reraise
+
+
+def _error_message(error: BaseException) -> str:
+    try:
+        message = str(error)
+    except Exception:
+        message = "<exception str() failed>"
+    # Relay replaces lone surrogates, so its re-raise would no longer match.
+    return message.encode(errors="backslashreplace").decode()
 
 
 async def nemo_relay_tool_middleware(
@@ -238,9 +296,10 @@ async def nemo_relay_tool_middleware(
     codec = nemo_relay.typed.BestEffortAnyCodec()  # type: ignore[union-attr]
 
     captured_ctx: ExecutePythonContext | None = None
+    reraise: str | None = None
 
     async def _wrapper(inner_args: Any) -> Any:
-        nonlocal captured_ctx
+        nonlocal captured_ctx, reraise
         # Apply request intercept modifications back to ctx.
         # NeMo Relay tool request intercepts can transform args (e.g. rewrite code,
         # modify timeout).  The modified args are passed here as `inner_args`;
@@ -255,7 +314,12 @@ async def nemo_relay_tool_middleware(
         captured_ctx = await nxt(ctx)
         result = captured_ctx.result
         if result is None:
-            return codec.to_json(None)
+            return nemo_relay.ToolExecutionResult(codec.to_json(None))  # type: ignore[union-attr]
+        if result.error is not None:
+            # Relay ends the span as an error only if this callback raises.
+            name, message = type(result.error).__name__, _error_message(result.error)
+            reraise = _RELAY_RERAISE.format(name, message)
+            raise type(name, (Exception,), {})(message)
 
         # Extract meaningful return value (returned_value > signal > stdout)
         from nooa.events import _NO_RETURN
@@ -272,14 +336,24 @@ async def nemo_relay_tool_middleware(
             else:
                 rv = getattr(result, "stdout", None) or None
 
-        return codec.to_json(rv)
+        return nemo_relay.ToolExecutionResult(codec.to_json(rv))  # type: ignore[union-attr]
 
     # Note: nemo_relay.tools.execute() returns the pre-guardrail result.
     # Sanitize-response guardrails transform data for NeMo Relay internals
     # (ATIF export, event subscribers) but the caller always receives
     # the original result.  Conditional-execution guardrails that reject
     # raise GuardrailRejected, which propagates naturally.
-    await nemo_relay.tools.execute("execute_python", args, _wrapper)  # type: ignore[union-attr]
+    # Only a model's call id: NOOA's own prefill cells (``prefill_*``) answer no call.
+    call_id = ctx.params.get("tool_call_id")
+    if isinstance(call_id, str) and call_id.startswith("prefill_"):
+        call_id = None
+    try:
+        await nemo_relay.tools.execute(  # type: ignore[union-attr]
+            "execute_python", args, _wrapper, tool_call_id=call_id
+        )
+    except Exception as error:
+        if reraise is None or not _is_relay_reraise(error, reraise):
+            raise
 
     if captured_ctx is not None:
         return captured_ctx

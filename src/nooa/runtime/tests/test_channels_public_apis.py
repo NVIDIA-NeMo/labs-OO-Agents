@@ -2,18 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the public core APIs added for issue #318.
 
-These accessors replace TUI reads of ``Channel``/``QueueManager``
+These accessors replace host reads of ``Channel``/``QueueManager``
 private members. Each test asserts the public API reproduces the exact
-behaviour the TUI previously reimplemented inline.
+behaviour hosts previously reimplemented inline.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 
 import pytest
 
 from nooa.runtime.channels import Channel, QueueManager
+from nooa.runtime.event_manager import EventManager
 
 # ---------------------------------------------------------------------------
 # Channel.drain
@@ -110,7 +112,7 @@ async def test_running_handles_filters_by_state():
 def test_notify_callback_fires_before_race_pair_exists():
     """The host callback must fire even on the first put, when the internal
     notify pair has not been created yet (race() has never run). This is the
-    behaviour the TUI monkey-patch relied on to start the dispatcher."""
+    behaviour a host's monkey-patch relied on to start the dispatcher."""
     qm = QueueManager()
     q = qm.queue("q")
     calls: list[int] = []
@@ -147,3 +149,103 @@ def test_notify_callback_none_clears():
     qm.set_notify_callback(None)
     q.put("x")
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# ChannelItemConsumed / ChannelItemsDiscarded, published through event_manager
+# ---------------------------------------------------------------------------
+
+
+def _watched(
+    name: str = "q", *, on_get: Callable[[object], None] | None = None
+) -> tuple[QueueManager, Channel[object], list[tuple[str, object]]]:
+    """A queue channel on a real EventManager, and the channel events it publishes."""
+    manager = EventManager()
+    seen: list[tuple[str, object]] = []
+    manager.on("ChannelItemConsumed", lambda e: seen.append(("consumed", e.item)))
+    manager.on("ChannelItemsDiscarded", lambda e: seen.append(("discarded", e.items)))
+    qm = QueueManager(event_manager=manager)
+    return qm, qm.queue(name, on_get=on_get), seen
+
+
+async def test_consumed_items_are_published_once_each():
+    qm, q, seen = _watched()
+    for item in ("a", "b", "c"):
+        q.put(item)
+    assert await q.get() == "a"
+    assert q.drain() == ["b", "c"]
+    q.put("d")
+    assert await qm.race() == [("q", "d")]
+    assert seen == [("consumed", "a"), ("consumed", "b"), ("consumed", "c"), ("consumed", "d")]
+
+
+def test_items_dropped_without_a_consumer_are_published():
+    qm, q, seen = _watched()
+    for item in ("a", "b", "c"):
+        q.put(item)
+    q.put("e")
+    assert q.flush() == 4
+    q.put("f")
+    q.clear()
+    q.flush()  # nothing left: nothing published
+    q.put("g")
+    qm.remove_channel("q")
+    assert seen == [
+        ("discarded", ["a", "b", "c", "e"]),
+        ("discarded", ["f"]),
+        ("discarded", ["g"]),
+    ]
+
+
+def test_channel_events_are_never_recorded_and_subscriber_errors_are_contained():
+    qm, q, _seen = _watched()
+    manager = qm._event_manager
+
+    def boom(_event: object) -> None:
+        raise RuntimeError("subscriber failed")
+
+    manager.on("ChannelItemsDiscarded", boom)
+    before = len(manager.all_events())
+    q.put("a")
+    assert q.drain() == ["a"]
+    q.put("b")
+    assert q.flush() == 1
+    assert len(manager.all_events()) == before
+
+
+def test_a_channel_without_an_event_manager_publishes_nothing():
+    q: Channel[str] = Channel("q", "queue")
+    q.put("a")
+    assert q.drain() == ["a"]
+    q.put("b")
+    assert q.flush() == 1
+
+
+# ---------------------------------------------------------------------------
+# Channel.remove
+# ---------------------------------------------------------------------------
+
+
+def test_remove_withdraws_one_item_by_identity_and_publishes_nothing():
+    got: list[object] = []
+    _qm, q, seen = _watched(on_get=got.append)
+    first, second, equal_not_same = ["a"], ["b"], ["a"]
+    q.put(first)
+    q.put(second)
+    q.put(first)
+
+    assert q.remove(equal_not_same) is False  # equality is not enough
+    assert q.remove(first) is True  # the head occurrence goes first
+    assert q.snapshot() == [second, first]
+    assert q.snapshot()[1] is first
+    assert q.remove(first) is True
+    assert q.remove(first) is False
+    assert q.snapshot() == [second]
+    # A withdraw is neither a consume nor a discard.
+    assert got == []
+    assert seen == []
+
+
+def test_remove_on_event_channel_returns_false():
+    q: Channel[str] = Channel("e", "event")
+    assert q.remove("x") is False

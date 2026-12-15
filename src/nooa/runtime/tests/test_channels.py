@@ -13,6 +13,7 @@ events. Event-mode channels are tested separately where they need an
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import pytest
 
@@ -138,15 +139,10 @@ async def test_cancelled_get_late_result_stays_before_put_before_cancel_unwinds(
 # ---------------------------------------------------------------------------
 
 
-def test_pop_last_and_snapshot():
+def test_snapshot():
     q: Channel[str] = Channel("q", "queue")
-    assert q.pop_last() is None
     q.put("a")
     q.put("b")
-    q.put("c")
-    assert q.snapshot() == ["a", "b", "c"]
-    # pop_last removes the tail.
-    assert q.pop_last() == "c"
     assert q.snapshot() == ["a", "b"]
     # Snapshot is a copy — mutating it doesn't affect the queue.
     snap = q.snapshot()
@@ -188,7 +184,7 @@ async def test_reader_get_times_out_with_actionable_error():
 
     message = str(exc_info.value)
     assert "Timed out after 0.01s waiting for queue 'user_messages'" in message
-    assert "WAIT/NEED_INPUT" in message
+    assert "Waiting/NeedInput" in message
     assert not q.has_waiters()
 
 
@@ -217,7 +213,7 @@ async def test_reader_get_timeout_none_preserves_indefinite_wait():
 @pytest.mark.asyncio
 async def test_on_get_fires_on_slow_path_backlog_drain():
     """When the item was already on the deque, ``get()`` fires ``on_get``
-    before returning. The TUI relies on this for the mid-turn dequeue
+    before returning. A host relies on this for the mid-turn dequeue
     case where the agent's ``await self.user_messages.get()`` drains
     a message that was typed while the agent was busy."""
     seen: list[str] = []
@@ -290,19 +286,6 @@ async def test_on_get_hook_exception_is_swallowed_and_item_still_returned():
     assert got == "payload"
 
 
-@pytest.mark.asyncio
-async def test_set_on_get_late_binds():
-    """Session installs its ``_on_user_message`` hook AFTER the agent
-    has already created its ``_user_messages_in`` queue, so late
-    binding must work."""
-    seen: list[str] = []
-    q: Channel[str] = Channel("user_messages", "queue")  # no hook yet
-    q.set_on_get(seen.append)
-    q.put("x")
-    await q.get()
-    assert seen == ["x"]
-
-
 # ---------------------------------------------------------------------------
 # status() — pending-count + preview rendering on the queue itself
 # ---------------------------------------------------------------------------
@@ -313,46 +296,26 @@ def test_status_empty_queue_returns_empty_string():
     assert q.status() == ""
 
 
-def test_status_includes_name_count_and_numbered_previews():
-    q: Channel[str] = Channel("user_messages", "queue")
-    q.put("first")
-    q.put("second")
-    status = q.status()
-    lines = status.splitlines()
-    assert lines[0] == "user_messages: 2 pending"
-    assert lines[1] == "  1. first"
-    assert lines[2] == "  2. second"
+def test_status_is_the_unread_count_without_content():
+    q: Channel[Any] = Channel("user_messages", "queue")
+    q.put("first\nsecret")
+    q.put({"id": 42})
+    assert q.status() == "user_messages: 2 unread"
 
 
-def test_status_flattens_newlines_and_clips_overlong_items():
-    q: Channel[str] = Channel("user_messages", "queue")
-    q.put("line1\nline2\nline3")
-    q.put("x" * 200)
-    status = q.status(max_items=3, max_chars=30)
-    # No raw newline inside preview content (only between lines).
-    preview_lines = status.splitlines()[1:]
-    for line in preview_lines:
-        # Strip "  N. " prefix; remaining content has no embedded \n.
-        assert "\n" not in line
-        assert len(line) <= len("  N. ") + 30
-    assert "↵" in status
+def test_status_names_distinct_senders_capped_at_max_items():
+    class From:
+        def __init__(self, sender: str) -> None:
+            self.sender = sender
 
+        def status_source(self) -> str:
+            return self.sender
 
-def test_status_overflow_summary_when_more_than_max_items():
-    q: Channel[int] = Channel("jobs", "queue")
-    for i in range(7):
-        q.put(i)
-    status = q.status(max_items=3)
-    assert "jobs: 7 pending" in status
-    assert "… 4 more" in status
-
-
-def test_status_previews_non_string_items_via_pformat():
-    q: Channel[dict] = Channel("jobs", "queue")
-    q.put({"id": 42, "kind": "build"})
-    status = q.status()
-    assert "jobs: 1 pending" in status
-    assert "'id': 42" in status
+    q: Channel[Any] = Channel("jobs", "queue")
+    for i in (1, 2, 1, 3, 4):
+        q.put(From(f"/root/j{i}"))
+    assert q.status(max_items=2) == "jobs: 5 unread (from /root/j1, /root/j2, +2 more)"
+    assert q.status(max_chars=5) == "jobs: 5 unread (from /roo…, /roo…, /roo…, +1 more)"
 
 
 def test_output_queue_status_delegates_to_input_queue():

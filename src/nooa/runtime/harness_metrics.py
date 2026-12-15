@@ -22,13 +22,14 @@ it returns a no-op singleton, so call sites never need an ``if`` guard.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, ClassVar, NamedTuple
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr, model_serializer
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,123 @@ class SchemaEntry(NamedTuple):
     is_detail: bool = False
 
 
+# ── Extensions (counters a package adds) ────────────────────────────
+
+
+class HarnessMetricsExtension(BaseModel):
+    """Counters a package adds to :class:`HarnessMetrics`, with their span attributes.
+
+    Subclass it under a namespace (``namespace: ClassVar[str] = "mypkg"`` in
+    the class body: a lowercase identifier; a class keyword can't be used, as
+    pydantic's metaclass owns ``namespace``), with the fields and recorder
+    methods, set ``span_schema`` and register the class with
+    :func:`register_harness_metrics_extension`.
+
+    ``span_schema`` entries carry short keys (``"poke.count"``); the span key is
+    ``harness.<namespace>.<short key>`` (see :func:`extension_span_key`), and
+    their ``value_fn`` receives the extension instance, not the HarnessMetrics.
+
+    Record with ``get_harness_metrics().mypkg.my_counter()`` (registered
+    extensions) or ``get_harness_metrics().extension(MyMetrics)``: a session
+    creates the extension on first use, so agents that never record one carry
+    none of its fields, and outside a session the call is a no-op.
+    """
+
+    namespace: ClassVar[str] = ""
+    span_schema: ClassVar[tuple[SchemaEntry, ...]] = ()
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        namespace = cls.namespace
+        if not namespace:
+            raise TypeError(
+                f"{cls.__name__} needs a namespace: set "
+                f'namespace: ClassVar[str] = "<name>" in its class body'
+            )
+        if not isinstance(namespace, str) or not _NAMESPACE_RE.fullmatch(namespace):
+            raise ValueError(
+                f"{cls.__name__} namespace {namespace!r} must be a lowercase identifier "
+                "(letters, digits, '_'; no dots or slashes)"
+            )
+
+    def _append(self, lst: list[str], value: str, limit: int = _MAX_STRING_CHARS) -> None:
+        """Append ``value`` truncated to ``limit`` unless ``lst`` is full."""
+        if len(lst) < _MAX_LIST_ITEMS:
+            lst.append(_truncate(value, limit))
+
+    def _append_item(self, lst: list[Any], item: Any) -> None:
+        """Append ``item`` unless ``lst`` is full (no truncation: records, ints)."""
+        if len(lst) < _MAX_LIST_ITEMS:
+            lst.append(item)
+
+
+_NAMESPACE_RE = re.compile(r"[a-z][a-z0-9_]*")
+
+
+def extension_span_key(namespace: str, short_key: str) -> str:
+    """The span attribute key of an extension entry: ``harness.<namespace>.<short_key>``.
+
+    The one place extension keys are built, so no extension can drift from it.
+    """
+    return f"harness.{namespace}.{short_key}"
+
+
+# Registered extension classes by namespace, in registration order (drives get_span_schema()).
+_EXTENSIONS: dict[str, type[HarnessMetricsExtension]] = {}
+
+
+def register_harness_metrics_extension[E: HarnessMetricsExtension](cls: type[E]) -> type[E]:
+    """Register an extension: ``get_harness_metrics().<namespace>`` and :func:`get_span_schema`.
+
+    Usable as a class decorator; registering the same class again is a no-op.
+    Raises ``ValueError`` if another class already claims its namespace, if the
+    namespace would shadow a :class:`HarnessMetrics` attribute, or if its
+    ``span_schema`` has a full ``harness.`` key or a short key twice.
+    """
+    namespace = cls.namespace
+    owner = _EXTENSIONS.get(namespace)
+    if owner is cls:
+        return cls
+    if owner is not None:
+        raise ValueError(
+            f"harness metrics namespace {namespace!r} is claimed by both "
+            f"{owner.__module__}.{owner.__qualname__} and {cls.__module__}.{cls.__qualname__}"
+        )
+    if hasattr(HarnessMetrics, namespace) or namespace in HarnessMetrics.model_fields:
+        raise ValueError(
+            f"{cls.__name__} namespace {namespace!r} shadows a HarnessMetrics attribute"
+        )
+    keys = [entry.key for entry in cls.span_schema]
+    bad = sorted({key for key in keys if key.startswith("harness.") or keys.count(key) > 1})
+    if bad:
+        raise ValueError(
+            f"{cls.__name__} span_schema keys must be short (no 'harness.' prefix, "
+            f"which is built from the namespace) and unique: {bad}"
+        )
+    _EXTENSIONS[namespace] = cls
+    return cls
+
+
+# unifiedllm metric events a package records, by event name (see register_llm_metric_event).
+_LLM_METRIC_EVENTS: dict[str, Callable[[HarnessMetrics, Any], None]] = {}
+
+
+def register_llm_metric_event(event: str, handler: Callable[[HarnessMetrics, Any], None]) -> None:
+    """Record unifiedllm metric event ``event`` with ``handler(metrics, detail)``.
+
+    unifiedllm reports events by name through a callback (it does not import the
+    runtime); the session's bridge passes the core events to :class:`HarnessMetrics`
+    and every other event to the handler registered here, typically one that
+    records on the package's extension. Registering ``event`` again replaces it.
+    """
+    _LLM_METRIC_EVENTS[event] = handler
+
+
+def llm_metric_event_handler(event: str) -> Callable[[HarnessMetrics, Any], None] | None:
+    """The handler registered for unifiedllm metric ``event``, or None."""
+    return _LLM_METRIC_EVENTS.get(event)
+
+
 # ── HarnessMetrics ──────────────────────────────────────────────────
 
 
@@ -122,8 +240,13 @@ class HarnessMetrics(BaseModel):
     stop_to_return_result_count: int = 0
     stop_to_return_result_previews: list[str] = Field(default_factory=list)
     text_only_loop_aborts_count: int = 0
-    content_prepended_as_comment_count: int = 0
+    loop_guard_nudges_count: int = 0
+    loop_guard_stops_count: int = 0
+    tool_call_skipped_count: int = 0
+    text_only_tool_markup_count: int = 0
     empty_response_count: int = 0
+    length_continuation_count: int = 0
+    length_continuation_models: list[str] = Field(default_factory=list)
     gpt4o_double_quote_fix_count: int = 0
     gpt4o_double_quote_fix_previews: list[str] = Field(default_factory=list)
     variable_refs_resolved: list[str] = Field(default_factory=list)
@@ -137,6 +260,11 @@ class HarnessMetrics(BaseModel):
     # ── Return Value Handling ──
     explicit_return_auto_completed: int = 0
     implicit_return_transformed: int = 0
+    # return_result(value=x) read as return_result(x) (in a cell or as a provider tool call)
+    return_result_keyword_aliases: list[str] = Field(default_factory=list)
+    # Invalid return_result values sent back as a retryable cell error; the error type
+    return_result_invalid_retries: list[str] = Field(default_factory=list)
+    return_result_tool_aliases: int = 0  # provider return_result calls taken as the cell builtin
 
     # ── Error Recovery ──
     validation_errors: list[ErrorRecord] = Field(default_factory=list)
@@ -157,6 +285,17 @@ class HarnessMetrics(BaseModel):
     json_nested_extraction: int = 0
     json_double_decoded: int = 0
 
+    # ── LLM Admission (from unifiedllm via callback) ──
+    llm_queue_admissions: int = 0
+    llm_queue_queued: int = 0
+    llm_queue_call_cap_rejections: int = 0
+    llm_queue_full_rejections: int = 0
+    llm_queue_timeouts: int = 0
+    llm_queue_cancellations: int = 0
+    llm_queue_unavailable_errors: int = 0
+    llm_queue_max_depth: int = 0
+    llm_queue_wait: TimingStat = Field(default_factory=TimingStat)
+
     # ── Code Execution ──
     exec_python_total: int = 0
     exec_python_success: int = 0
@@ -168,6 +307,8 @@ class HarnessMetrics(BaseModel):
     shell_deaths: list[ErrorRecord] = Field(default_factory=list)
     repo_failures: list[ErrorRecord] = Field(default_factory=list)
     tool_avoidance: list[str] = Field(default_factory=list)
+    # LLM-facing queue reads that timed out mid-cell (channel name)
+    queue_read_timeouts: list[str] = Field(default_factory=list)
 
     # ── Code Validation ──
     missing_awaits_detected: list[str] = Field(default_factory=list)
@@ -195,15 +336,43 @@ class HarnessMetrics(BaseModel):
     time_tracing_overhead: TimingStat = Field(default_factory=TimingStat)
     turn_count: int = 0
 
+    # Package extensions (HarnessMetricsExtension), created on first use
+    _extensions: dict[type[HarnessMetricsExtension], HarnessMetricsExtension] = PrivateAttr(
+        default_factory=dict
+    )
+
+    def extension[E: HarnessMetricsExtension](self, cls: type[E]) -> E:
+        """This session's instance of extension ``cls``, created on first use."""
+        ext = self._extensions.get(cls)
+        if ext is None:
+            ext = self._extensions[cls] = cls()
+        return ext  # type: ignore[return-value]
+
+    def __getattr__(self, name: str) -> Any:
+        # get_harness_metrics().<namespace>: a registered extension's instance
+        cls = _EXTENSIONS.get(name)
+        if cls is not None:
+            return self.extension(cls)
+        return super().__getattr__(name)  # type: ignore[misc]
+
+    @model_serializer(mode="wrap")
+    def _dump_with_extensions(self, handler: Any) -> dict[str, Any]:
+        """Core fields, plus each extension used as ``{namespace: {...}}``."""
+        data = handler(self)
+        for cls, ext in self._extensions.items():
+            data[cls.namespace] = ext.model_dump()
+        return data
+
     # ── Helpers ──────────────────────────────────────────────────────
 
     def _append(self, lst: list[str], value: str, limit: int = _MAX_STRING_CHARS) -> None:
         if len(lst) < _MAX_LIST_ITEMS:
             lst.append(_truncate(value, limit))
 
-    def _append_error(self, lst: list[ErrorRecord], rec: ErrorRecord) -> None:
+    def _append_item(self, lst: list[Any], item: Any) -> None:
+        """Append ``item`` unless ``lst`` is full (no truncation: records, ints)."""
         if len(lst) < _MAX_LIST_ITEMS:
-            lst.append(rec)
+            lst.append(item)
 
     # ── Convenience record methods ──────────────────────────────────
     # Method names follow a consistent pattern: match the field name
@@ -240,11 +409,26 @@ class HarnessMetrics(BaseModel):
     def text_only_loop_abort(self) -> None:
         self.text_only_loop_aborts_count += 1
 
-    def content_prepended_as_comment(self) -> None:
-        self.content_prepended_as_comment_count += 1
+    def loop_guard_nudge(self) -> None:
+        self.loop_guard_nudges_count += 1
+
+    def loop_guard_stop(self) -> None:
+        self.loop_guard_stops_count += 1
+
+    def tool_call_skipped(self, count: int = 1) -> None:
+        """Record calls of a response not run because an earlier one failed or finished."""
+        self.tool_call_skipped_count += count
+
+    def text_only_tool_markup(self) -> None:
+        """Record a text-only reply that contained a tool call written as text."""
+        self.text_only_tool_markup_count += 1
 
     def empty_response(self) -> None:
         self.empty_response_count += 1
+
+    def length_continuation(self, model_name: str = "") -> None:
+        self.length_continuation_count += 1
+        self._append(self.length_continuation_models, model_name or "unknown")
 
     def gpt4o_double_quote_fix(self, original_preview: str = "") -> None:
         self.gpt4o_double_quote_fix_count += 1
@@ -276,9 +460,21 @@ class HarnessMetrics(BaseModel):
     def implicit_return(self) -> None:
         self.implicit_return_transformed += 1
 
+    def return_result_keyword_alias(self, keyword: str) -> None:
+        """return_result(value=x) was read as return_result(x)."""
+        self._append(self.return_result_keyword_aliases, keyword)
+
+    def return_result_invalid(self, error_type: str) -> None:
+        """An invalid return_result value went back to the model as a retryable error."""
+        self._append(self.return_result_invalid_retries, error_type)
+
+    def queue_read_timeout(self, channel: str) -> None:
+        """A cell's ``await self.<channel>.get()`` timed out with nothing queued."""
+        self._append(self.queue_read_timeouts, channel)
+
     # Error Recovery
     def validation_error(self, error_type: str, message: str) -> None:
-        self._append_error(
+        self._append_item(
             self.validation_errors,
             ErrorRecord(error_type=_truncate(error_type), message=_truncate(message)),
         )
@@ -322,6 +518,34 @@ class HarnessMetrics(BaseModel):
     def record_json_double_decoded(self) -> None:
         self.json_double_decoded += 1
 
+    # LLM admission (dispatched from unifiedllm callback)
+    def record_llm_queue(self, detail: Any) -> None:
+        """Accumulate admission outcomes, keeping rejected attempts out of admissions."""
+        if not isinstance(detail, dict):
+            return
+        outcome = detail.get("outcome")
+        if outcome in ("immediate", "admitted_after_wait"):
+            self.llm_queue_admissions += 1
+        elif outcome == "call_cap":
+            self.llm_queue_call_cap_rejections += 1
+        elif outcome == "queue_full":
+            self.llm_queue_full_rejections += 1
+        elif outcome == "timeout":
+            self.llm_queue_timeouts += 1
+        elif outcome == "cancelled":
+            self.llm_queue_cancellations += 1
+        elif outcome == "unavailable":
+            self.llm_queue_unavailable_errors += 1
+
+        if detail.get("queued") is True:
+            self.llm_queue_queued += 1
+        queue_depth = detail.get("queue_depth")
+        if isinstance(queue_depth, int) and not isinstance(queue_depth, bool):
+            self.llm_queue_max_depth = max(self.llm_queue_max_depth, queue_depth)
+        wait_s = detail.get("wait_s")
+        if isinstance(wait_s, int | float) and not isinstance(wait_s, bool):
+            self.llm_queue_wait.record(float(wait_s))
+
     # Code Execution
     def exec_python(self, *, success: bool) -> None:
         self.exec_python_total += 1
@@ -331,7 +555,7 @@ class HarnessMetrics(BaseModel):
     def exec_error(
         self, error_type: str, message: str, turn: int = 0, code_preview: str = ""
     ) -> None:
-        self._append_error(
+        self._append_item(
             self.exec_errors,
             ErrorRecord(
                 error_type=_truncate(error_type),
@@ -348,7 +572,7 @@ class HarnessMetrics(BaseModel):
 
     def shell_failure(self, tool_method: str, message: str, code_preview: str = "") -> None:
         """Record a shell tool failure (non-zero exit, timeout, file not found, etc.)."""
-        self._append_error(
+        self._append_item(
             self.shell_failures,
             ErrorRecord(
                 error_type=_truncate(tool_method),
@@ -359,7 +583,7 @@ class HarnessMetrics(BaseModel):
 
     def shell_death(self, context: str, diagnostics: str) -> None:
         """Record a bash process death event with diagnostics."""
-        self._append_error(
+        self._append_item(
             self.shell_deaths,
             ErrorRecord(
                 error_type=_truncate(context),
@@ -369,7 +593,7 @@ class HarnessMetrics(BaseModel):
 
     def repo_failure(self, tool_method: str, message: str, code_preview: str = "") -> None:
         """Record a repo tool failure (file not found, no results, timeout, etc.)."""
-        self._append_error(
+        self._append_item(
             self.repo_failures,
             ErrorRecord(
                 error_type=_truncate(tool_method),
@@ -389,6 +613,10 @@ class HarnessMetrics(BaseModel):
     # Code Validation
     def missing_await(self, method_name: str) -> None:
         self._append(self.missing_awaits_detected, method_name)
+
+    def return_result_tool_alias(self) -> None:
+        """A provider-tool ``return_result(value=...)`` call was taken as the cell builtin."""
+        self.return_result_tool_aliases += 1
 
     def infinite_loop(self) -> None:
         self.infinite_loops_detected += 1
@@ -438,6 +666,11 @@ class HarnessMetrics(BaseModel):
             value = entry.value_fn(self)
             if value:
                 attrs[entry.key] = value
+        for cls, ext in self._extensions.items():
+            for entry in cls.span_schema:
+                value = entry.value_fn(ext)
+                if value:
+                    attrs[extension_span_key(cls.namespace, entry.key)] = value
         return attrs
 
     def flush_to_span(self) -> None:
@@ -595,16 +828,47 @@ _SPAN_SCHEMA: tuple[SchemaEntry, ...] = (
         lambda m: m.text_only_loop_aborts_count,
     ),
     SchemaEntry(
-        "harness.content_prepended_as_comment.count",
-        "Content prepended as comment",
+        "harness.loop_guard_nudges.count",
+        "Loop-guard warnings",
         "Response Format Fixups",
-        lambda m: m.content_prepended_as_comment_count,
+        lambda m: m.loop_guard_nudges_count,
+    ),
+    SchemaEntry(
+        "harness.loop_guard_stops.count",
+        "Loop-guard stops",
+        "Response Format Fixups",
+        lambda m: m.loop_guard_stops_count,
+    ),
+    SchemaEntry(
+        "harness.tool_call_skipped.count",
+        "Tool calls not run after an earlier call failed or finished",
+        "Response Format Fixups",
+        lambda m: m.tool_call_skipped_count,
+    ),
+    SchemaEntry(
+        "harness.text_only_tool_markup.count",
+        "Text-only replies with a tool call written as text",
+        "Response Format Fixups",
+        lambda m: m.text_only_tool_markup_count,
     ),
     SchemaEntry(
         "harness.empty_response.count",
         "Empty responses",
         "Response Format Fixups",
         lambda m: m.empty_response_count,
+    ),
+    SchemaEntry(
+        "harness.length_continuation.count",
+        "Length continuations",
+        "Response Format Fixups",
+        lambda m: m.length_continuation_count,
+    ),
+    SchemaEntry(
+        "harness.length_continuation.models",
+        "Length continuation models",
+        "Response Format Fixups",
+        lambda m: m.length_continuation_models,
+        True,
     ),
     SchemaEntry(
         "harness.gpt4o_double_quote_fix.count",
@@ -690,6 +954,45 @@ _SPAN_SCHEMA: tuple[SchemaEntry, ...] = (
         "Implicit return transformed",
         "Return Value Handling",
         lambda m: m.implicit_return_transformed,
+    ),
+    SchemaEntry(
+        "harness.return_result_keyword_alias.count",
+        "return_result(value=x) read as return_result(x)",
+        "Return Value Handling",
+        lambda m: len(m.return_result_keyword_aliases),
+    ),
+    SchemaEntry(
+        "harness.return_result_keyword_alias.keywords",
+        "return_result alias keywords",
+        "Return Value Handling",
+        lambda m: m.return_result_keyword_aliases,
+        True,
+    ),
+    SchemaEntry(
+        "harness.return_result_invalid.count",
+        "Invalid return_result values offered a retry",
+        "Return Value Handling",
+        lambda m: len(m.return_result_invalid_retries),
+    ),
+    SchemaEntry(
+        "harness.return_result_invalid.types",
+        "Invalid return_result error types",
+        "Return Value Handling",
+        lambda m: m.return_result_invalid_retries,
+        True,
+    ),
+    SchemaEntry(
+        "harness.queue_read_timeout.count",
+        "Queue reads timed out mid-cell",
+        "Tool Usage",
+        lambda m: len(m.queue_read_timeouts),
+    ),
+    SchemaEntry(
+        "harness.queue_read_timeout.channels",
+        "Timed-out queue channels",
+        "Tool Usage",
+        lambda m: m.queue_read_timeouts,
+        True,
     ),
     # Error Recovery
     SchemaEntry(
@@ -799,6 +1102,61 @@ _SPAN_SCHEMA: tuple[SchemaEntry, ...] = (
         "JSON double-decoded",
         "JSON Cleanup",
         lambda m: m.json_double_decoded,
+    ),
+    # LLM Admission
+    SchemaEntry(
+        "harness.llm_queue.admissions",
+        "Admitted provider attempts",
+        "LLM Admission",
+        lambda m: m.llm_queue_admissions,
+    ),
+    SchemaEntry(
+        "harness.llm_queue.queued",
+        "Queued provider attempts",
+        "LLM Admission",
+        lambda m: m.llm_queue_queued,
+    ),
+    SchemaEntry(
+        "harness.llm_queue.call_cap_rejections",
+        "Admission call-cap rejections",
+        "LLM Admission",
+        lambda m: m.llm_queue_call_cap_rejections,
+    ),
+    SchemaEntry(
+        "harness.llm_queue.full_rejections",
+        "Admission queue-full rejections",
+        "LLM Admission",
+        lambda m: m.llm_queue_full_rejections,
+    ),
+    SchemaEntry(
+        "harness.llm_queue.timeouts",
+        "Admission timeouts",
+        "LLM Admission",
+        lambda m: m.llm_queue_timeouts,
+    ),
+    SchemaEntry(
+        "harness.llm_queue.cancellations",
+        "Admission cancellations",
+        "LLM Admission",
+        lambda m: m.llm_queue_cancellations,
+    ),
+    SchemaEntry(
+        "harness.llm_queue.unavailable_errors",
+        "Admission unavailable errors",
+        "LLM Admission",
+        lambda m: m.llm_queue_unavailable_errors,
+    ),
+    SchemaEntry(
+        "harness.llm_queue.max_depth",
+        "Maximum admission queue depth",
+        "LLM Admission",
+        lambda m: m.llm_queue_max_depth,
+    ),
+    *_timing_schema_entries(
+        "harness.llm_queue.wait",
+        "Admission queue wait",
+        "LLM Admission",
+        lambda m: m.llm_queue_wait,
     ),
     # Code Execution
     SchemaEntry(
@@ -918,6 +1276,12 @@ _SPAN_SCHEMA: tuple[SchemaEntry, ...] = (
         True,
     ),
     SchemaEntry(
+        "harness.return_result_tool_alias.count",
+        "Provider return_result calls taken as the cell builtin",
+        "Return Value Handling",
+        lambda m: m.return_result_tool_aliases,
+    ),
+    SchemaEntry(
         "harness.infinite_loops_detected",
         "Infinite loops detected",
         "Code Validation",
@@ -984,8 +1348,24 @@ def get_span_schema() -> tuple[SchemaEntry, ...]:
     """Public accessor for the span attribute schema.
 
     Used by trace_explorer to drive display without importing internals.
+    Includes the entries of registered extensions (see
+    :func:`register_harness_metrics_extension`) under their full
+    ``harness.<namespace>.<short key>`` keys, whose ``value_fn`` takes a
+    HarnessMetrics like the core entries.
     """
-    return _SPAN_SCHEMA
+    if not _EXTENSIONS:
+        return _SPAN_SCHEMA
+    return _SPAN_SCHEMA + tuple(
+        SchemaEntry(
+            extension_span_key(cls.namespace, entry.key),
+            entry.label,
+            entry.category,
+            lambda m, c=cls, f=entry.value_fn: f(m.extension(c)),
+            entry.is_detail,
+        )
+        for cls in _EXTENSIONS.values()
+        for entry in cls.span_schema
+    )
 
 
 # ── Null object (no-op outside generation sessions) ─────────────────
@@ -1015,10 +1395,19 @@ class _NullMetrics:
     def __getattr__(self, name: str) -> Any:
         if name == "timer":
             return _noop_timer
+        if name == "extension":
+            return _null_extension
+        if name in _EXTENSIONS:
+            return _NULL_METRICS  # get_harness_metrics().<namespace>.recorder(): no-op
         return _noop
 
 
 _NULL_METRICS = _NullMetrics()
+
+
+def _null_extension(_cls: Any) -> _NullMetrics:
+    """``extension(cls)`` outside a session: a no-op recorder too."""
+    return _NULL_METRICS
 
 
 # ── ContextVar lifecycle ────────────────────────────────────────────

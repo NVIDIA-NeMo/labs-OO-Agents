@@ -23,6 +23,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from functools import cached_property
 from typing import Any
 
 from nooa.agent import Agent
@@ -55,6 +56,11 @@ from nooa_memory.tracing_bridge import current_trace_ref, install_tracing_bridge
 logger = logging.getLogger(__name__)
 # Dedicated logger for memory-usage monitoring/debug (raise to DEBUG to trace ops).
 mem_logger = logging.getLogger("nooa_memory")
+
+# Longest title/content an injected line keeps once the block is over budget.
+_HEAD_MAX_CHARS = 160
+_RECALLED_HEADER = "## Recalled memories (associative)"
+_TODOS_HEADER = "## Open todos"
 
 # Salience/importance defaults per auto-written event type.
 _EVENT_SALIENCE: dict[str, tuple[float, float]] = {
@@ -137,32 +143,15 @@ class MemoryManager:
     ) -> None:
         self.agent = agent
         self.config = config or MemoryConfig()
-        # Writer identity for shared stores: explicit config wins (hosts like
-        # the TUI pass their stable per-agent key; "" writes to the shared
+        # Writer identity for shared stores: explicit config wins (interactive
+        # hosts pass their stable per-agent key; "" writes to the shared
         # namespace); the honest library default is the agent's class name.
         self.owner = self.config.owner if self.config.owner is not None else type(agent).__name__
-        self.embedder = embedder or get_embedder(self.config.embedding)
-        self.store = self._make_store(agent)
-        self.retrieval = RetrievalEngine(
-            self.store,
-            self.embedder,
-            self.config.retrieval,
-            access_log_cap=self.config.observability.access_log_cap,
-        )
-        # Engines consolidate at ROLE scope: instance scope would fragment
-        # knowledge per session (and reflection must fold across instances).
-        self.reflection_engine = ReflectionEngine(
-            self.store,
-            self.embedder,
-            self.config.reflection,
-            self.config.forget,
-            owner=self.role,
-        )
-        self.forgetting = ForgettingEngine(self.store, self.config.forget, owner=self.role)
+        self._provided_embedder = embedder
         self._reasoner = reasoner
         self._reconciler = reconciler
         self.stats = MemoryStats()
-        # Set by hosts (TUI session id, bench run id); lands on AccessRecords.
+        # Set by hosts (session id, bench run id); lands on AccessRecords.
         self.session_ref: str | None = None
         self._last_injected_ids: list[str] = []
 
@@ -174,9 +163,50 @@ class MemoryManager:
         self._last_query_hash: int | None = None
         self._primed = False
 
+        if self.config.enabled:
+            # Keep enabled installs eager, including backend validation.
+            _ = self.retrieval, self.reflection_engine, self.forgetting
         self._install_hooks()
 
+    @cached_property
+    def embedder(self) -> Embedder:
+        """Reuse the supplied embedder or construct the configured backend on first use."""
+        return self._provided_embedder or get_embedder(self.config.embedding)
+
+    @cached_property
+    def store(self) -> MemoryStore:
+        """Open the configured memory database once, only when storage is needed."""
+        return self._make_store(self.agent)
+
+    @cached_property
+    def retrieval(self) -> RetrievalEngine:
+        """Build the recall engine against this manager's shared store and embedder."""
+        return RetrievalEngine(
+            self.store,
+            self.embedder,
+            self.config.retrieval,
+            access_log_cap=self.config.observability.access_log_cap,
+        )
+
+    @cached_property
+    def reflection_engine(self) -> ReflectionEngine:
+        """Initialize role-scoped reflection lazily, sharing the manager's resources."""
+        # Engines consolidate at ROLE scope, folding knowledge across instances.
+        return ReflectionEngine(
+            self.store,
+            self.embedder,
+            self.config.reflection,
+            self.config.forget,
+            owner=self.role,
+        )
+
+    @cached_property
+    def forgetting(self) -> ForgettingEngine:
+        """Initialize role-scoped forgetting against the cached memory store."""
+        return ForgettingEngine(self.store, self.config.forget, owner=self.role)
+
     def _make_store(self, agent: Agent) -> MemoryStore:
+        """Open explicit or agent-default storage using the configured embedding dimension."""
         path = self.config.path or self._default_path(agent)
         return MemoryStore(path, vector_config=self.config.vector, embedding_dim=self.embedder.dim)
 
@@ -244,7 +274,10 @@ class MemoryManager:
             if not task.done():
                 task.cancel()
         self._pending.clear()
-        self.store.close()
+        # Uninstalling an unused disabled manager must not initialize its store.
+        store = self.__dict__.get("store")
+        if store is not None:
+            store.close()
         if getattr(self.agent, "_memory", None) is self:
             del self.agent._memory  # type: ignore[attr-defined]
 
@@ -403,14 +436,16 @@ class MemoryManager:
         status: str | None = None,
         references: list[str] | None = None,
     ) -> bool:
-        """Refine an existing memory in place (re-embeds if content changed)."""
+        """Refine a memory, refreshing derived metadata and changed embedding input."""
         m = self._find(memory_id)
         if m is None:
             return False
         self._assert_writable(m)
-        content_changed = content is not None and content != m.content
-        if content is not None:
-            m.content = content
+        embedding_before = m.embedding_text()
+        if content is not None and content != m.content:
+            # Reuse the schema's derivation rules without losing record history.
+            data = m.model_dump(exclude={"size_chars", "token_len", "sentence_count"})
+            m = Memory.model_validate({**data, "content": content})
         if importance is not None:
             m.importance = max(0.0, min(10.0, importance))
         if type is not None:
@@ -434,7 +469,7 @@ class MemoryManager:
             reinforce=False,
             cap=self.config.observability.access_log_cap,
         )
-        if content_changed:
+        if m.embedding_text() != embedding_before:
             self.store.add(m, self.embedder.embed(m.embedding_text()))  # re-embed + replace
         else:
             self.store.save(m)
@@ -603,10 +638,23 @@ class MemoryManager:
         queries = derive_queries(self.agent, self.config.spontaneous)
         return self._format_recall(queries)
 
-    def _memory_lines(self, m: Memory) -> list[str]:
-        head = (m.title or m.content).replace("\n", " ").strip()
+    @staticmethod
+    def _identity_marker(m: Memory) -> str:
         tag = f"{m.type.value}:{m.status}" if m.type is MemoryType.TODO else m.type.value
-        lines = [f"- [{tag}#{m.id[:8]}] {head}"]
+        return f"- [{tag}#{m.id[:8]}]"
+
+    def _head_line(self, m: Memory, limit: int | None = None) -> str:
+        """Render the marker and head, shortening the head to ``limit`` chars."""
+        marker = self._identity_marker(m)
+        head = (m.title or m.content).replace("\n", " ").strip()
+        if limit is None or len(head) <= limit:
+            return f"{marker} {head}"
+        if limit < 2:
+            return marker
+        return f"{marker} {head[: limit - 1].rstrip()}…"
+
+    def _memory_lines(self, m: Memory) -> list[str]:
+        lines = [self._head_line(m)]
         # References resolve fresh against live state (pass-by-reference).
         for ref in m.references[:4]:
             resolved = resolve(self.agent, self.store, ref)
@@ -625,6 +673,13 @@ class MemoryManager:
         return todos[:k]
 
     def _format_recall(self, queries: list[str]) -> str:
+        """Render recall within the budget and account for the memories it kept.
+
+        A block that fits is rendered whole. One that does not is packed record
+        by record (see ``_pack_section``), so a ``[type#id]`` marker is never cut
+        and only memories whose marker is in the result count as injected.
+        """
+        self._last_injected_ids = []
         if not queries:
             return ""
         sp = self.config.spontaneous
@@ -636,33 +691,90 @@ class MemoryManager:
                     continue  # todos are reachable via explicit recall/search only
                 seen.setdefault(m.id, m)
         shown = list(seen.values())[:k]
-        lines: list[str] = []
-        if shown:
-            lines.append("## Recalled memories (associative)")
-            for m in shown:
-                lines.extend(self._memory_lines(m))
-        extra: list[Memory] = []
-        if sp.inject_open_todos == "always":
-            listed = {m.id for m in shown}
-            extra = [t for t in self._open_todos(sp.open_todos_k) if t.id not in listed]
-            if extra:
-                lines.append("## Open todos")
-                for t in extra:
-                    lines.extend(self._memory_lines(t))
-        if not lines:
-            self._last_injected_ids = []
+        selected = self._open_todos(sp.open_todos_k) if sp.inject_open_todos == "always" else []
+        listed = {m.id for m in shown}
+        extra = [t for t in selected if t.id not in listed]
+        recalled = [(m, self._memory_lines(m)) for m in shown]
+        todos = [(t, self._memory_lines(t)) for t in extra]
+        text = self._render_block(recalled, todos)
+        budget = sp.context_char_budget
+        if len(text) > budget:
+            # A selected todo that recall also returned joins the "always" section
+            # here, so a less important todo cannot take its room.
+            records = {m.id: (m, block) for m, block in recalled + todos}
+            todos = [records[t.id] for t in selected]
+            recalled = [(m, block) for m, block in recalled if m.id not in {t.id for t in selected}]
+            # The "always" section claims budget first so prospective memory
+            # survives long associative hits; it still renders last.
+            todos = self._pack_section(_TODOS_HEADER, todos, budget)
+            todo_chars = len(self._render_block([], todos))
+            recalled = self._pack_section(
+                _RECALLED_HEADER, recalled, budget - todo_chars - 1 if todos else budget
+            )
+            # Regrow only once both sections are packed, so a long todo's head
+            # cannot take the room an associative record needs to stay in.
+            spare = budget - len(self._render_block(recalled, todos))
+            self._grow_heads(recalled, self._grow_heads(todos, spare))
+            text = self._render_block(recalled, todos)
+        if not text:
             return ""
-        injected = shown + extra
+        injected = [m for m, _ in recalled + todos]
         self._last_injected_ids = [m.id for m in injected]
         if self.config.observability.log_injections:
             # Logged WITHOUT touching: injection stays invisible to ACT-R.
             for m in injected:
                 m.log_access(self._access("injected"), cap=self.config.observability.access_log_cap)
                 self.store.save(m)
-        text = "\n".join(lines)
-        if len(text) > sp.context_char_budget:
-            text = text[: sp.context_char_budget].rstrip() + " …"
         return text
+
+    @staticmethod
+    def _render_block(
+        recalled: list[tuple[Memory, list[str]]], todos: list[tuple[Memory, list[str]]]
+    ) -> str:
+        """Join the non-empty sections; the "always" todos render last."""
+        lines: list[str] = []
+        for header, blocks in ((_RECALLED_HEADER, recalled), (_TODOS_HEADER, todos)):
+            if blocks:
+                lines += [header, *(ln for _, block in blocks for ln in block)]
+        return "\n".join(lines)
+
+    def _pack_section(
+        self, header: str, blocks: list[tuple[Memory, list[str]]], budget: int
+    ) -> list[tuple[Memory, list[str]]]:
+        """Return the section's records that fit, in order, within ``budget`` chars.
+
+        Heads start capped so one long record cannot crowd out the rest. A record
+        that does not fit falls back to the head alone, cut to the room left, then
+        its bare marker, and is otherwise left out. ``_grow_heads`` then gives any
+        spare budget back. The full text stays reachable through ``recall``.
+        """
+        kept: list[tuple[Memory, list[str]]] = []
+        used = len(header)
+        for m, block in blocks:
+            room = budget - used - 1  # the newline before this record
+            lines = [self._head_line(m, _HEAD_MAX_CHARS), *block[1:]]
+            if len("\n".join(lines)) > room:
+                head_room = room - len(self._identity_marker(m)) - 1
+                lines = [self._head_line(m, min(_HEAD_MAX_CHARS, head_room))]
+            if len("\n".join(lines)) > room:
+                continue
+            kept.append((m, lines))
+            used += len("\n".join(lines)) + 1
+        return kept
+
+    def _grow_heads(self, blocks: list[tuple[Memory, list[str]]], spare: int) -> int:
+        """Spend ``spare`` chars restoring kept heads in order; return what is left.
+
+        This only lengthens heads, so markers stay whole, the kept records do not
+        change, and references that were dropped stay dropped.
+        """
+        for m, lines in blocks:
+            head_room = len(lines[0]) + spare - len(self._identity_marker(m)) - 1
+            grown = self._head_line(m, head_room)
+            if len(grown) > len(lines[0]):
+                spare -= len(grown) - len(lines[0])
+                lines[0] = grown
+        return spare
 
     def _on_task(self, event: object) -> None:
         self._primed = False
@@ -691,12 +803,14 @@ class MemoryManager:
             self.stats.injected_chars += len(text)
             self._emit(
                 MemoryInjected(
-                    n_memories=text.count("\n- "),
+                    n_memories=len(self._last_injected_ids),
                     chars=len(text),
                     memory_ids=list(self._last_injected_ids),
                 )
             )
-            mem_logger.debug("memory.inject %d chars (%d memories)", len(text), text.count("\n- "))
+            mem_logger.debug(
+                "memory.inject %d chars (%d memories)", len(text), len(self._last_injected_ids)
+            )
         elif key in cm:
             del cm[key]
         self._last_query_hash = qhash

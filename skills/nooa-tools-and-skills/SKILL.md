@@ -6,6 +6,10 @@ compatibility: nooa package; [mcp] extra for MCP
 
 # Tools, Skills, and Integrations
 
+For model onboarding or diagnostics, use
+[nooa-connect](../nooa-connect/SKILL.md), the canonical permission-first headless
+guide. Adding tools/skills does not authorize model checks or registry writes.
+
 ## Methods are the tools
 
 There is no tool-registration abstraction: **any visible method or attribute on `self` is callable from CodeAct-generated code**, with `doc(self)` telling the LLM what exists. Mix deterministic helpers (SW1) with generation methods (SW3):
@@ -36,13 +40,14 @@ class DevAgent(Agent, llm=llm):
         self.todos = TodoManager()                # t = self.todos.add("step", deps=[...]); self.todos.done(t.id)
 ```
 
-`ShellTools` is the one shell/file tool (it replaced the removed `BashTool`/`FileTool`). One persistent bash session — `cd`, `export`, and cwd survive across calls — and four methods:
+`ShellTools` is the one shell/file tool (it replaced the removed `BashTool`/`FileTool`). One persistent bash session — `cd`, `export`, and cwd survive across calls — and five methods:
 
 ```python
 r = await shell.run("grep -rn 'def foo' src/")   # ShellResult: str subclass; .stdout/.stderr/.returncode/.success
 await shell.run("python -", stdin=script)        # pass payloads via stdin= instead of quoting heredocs
 region = await shell.read("f.py", lines=(10, 25))  # view a file region -> Match
 await shell.replace(r.matches[0], new_code)      # edit at a Match anchor (pure grep/rg results carry .matches)
+await shell.replace("f.py", old, new)           # edit by unique substring (old must occur once)
 await shell.write_file("out.py", content)        # create/overwrite
 ```
 
@@ -69,7 +74,8 @@ class MyAgent(Agent, llm=llm):
 ```
 
 - Agents see a `# Skills` block (one-liner per skill) in their execution context and call `doc(self.<skill>)` for the full guide.
-- `TextSkill` exposes `read_file(path)` and `await run_script(name, *args)` for files/scripts bundled with the SKILL.md.
+- `TextSkill(path=...)` returns a `TextSkill` (a generated subclass whose docstring comes from `SKILL.md`). `files: list[SkillFile]` lists packaged files using skill-root-relative paths, and `shell: ShellTools` starts in the skill root; like any `ShellTools`, it keeps its directory between calls (use `skill.source_dir / file.path` after a `cd`) and does not restrict paths to the skill root. A `TextSkill` you construct yourself needs `await skill.detach()` to close its shell.
+- Read bundled files with `await skill.shell.read(file.path)` and run scripts with `await skill.shell.run("python3 scripts/task.py")`. The old `read_file()` / `run_script()` helpers are intentionally absent; all file and process behavior goes through ShellTools.
 - SKILL.md frontmatter: required `name`, `description`; optional `compatibility`, `metadata`, `user-invocable`, `allowed-tools` — Claude-Code-compatible format.
 - `SkillRegistry(agent)` supports explicit `register(...)` / `activate(...)`
   and bulk `discover_skills_dirs(...)`. Register model-facing `TextSkill`
@@ -105,7 +111,17 @@ class ConfluenceAgent(Agent, llm=llm):
 MCP tools appear alongside regular methods — the LLM calls them like any other attribute. Servers are configured in `.mcp.json` (VS Code/Claude Code format). Transports: stdio, SSE, streamable-http; OAuth supported (`nooa.mcp.OAuthConfig`).
 
 Each returned `MCPTool` owns a client/connection. Treat it as stateful and keep
-it per agent instance, just like `ShellTools`.
+it per agent instance, just like `ShellTools`. Over stdio and streamable HTTP
+it keeps one session with its server open from its first call, whichever event
+loop or thread the calls come from (the session belongs to the tool's owner,
+which runs on a thread of its own), so the server's per-session state (a
+browser page, a stdio process) lasts across calls. Over SSE it opens a new session for each call: no server-session
+state carries over from one call to the next. Close it with
+`await nooa.mcp.close_tool(tool)` (for good); a tool that is dropped closes its session too.
+Calls are fire and forget: a call is never sent twice. One whose session could not open
+fails "was not sent"; one that failed after it was sent fails "its outcome is unknown, so it
+was not repeated": check whether it took effect before calling it again. Only a tool the
+server marks read-only (`readOnlyHint`) is resent, once, when the server lost its session (HTTP 404).
 
 Agent documentation parses `__init__` and infers direct constructor assignments
 such as `self.shell = ShellTools(...)` or `self.frontend = TextSkill(...)`.
@@ -121,8 +137,12 @@ the resulting URL, header, argument, or environment value directly to
 
 ## Multimodal media
 
+To configure a route or test its media permissions, get the user's permission
+and follow [nooa-connect](../nooa-connect/SKILL.md). It is the complete headless
+Connect guide for agents; use an existing configured route for the code below.
+
 ```python
-from nooa import Image, Audio, Video, File
+from nooa.media import Image, Audio, Video, File
 
 class MediaAgent(Agent, llm=llm):
     async def describe(self, image: Image) -> str:
@@ -133,7 +153,13 @@ img = Image.from_file("photo.png")     # also .from_bytes(media_type=...), .from
 await MediaAgent().describe(img)
 ```
 
-Only works with multimodal-capable models — text-only models error when handed media. See `examples/quickstart/12_multimodal.py`.
+Set the model's `media_inputs` to the formats your provider accepts, such as
+`[image, pdf]`. Formats left out are replaced with text notices in requests.
+
+Predict and default CodeAct attach direct media arguments. While CodeAct runs,
+use `show(obj)` for media created by generated code or tools. Outside execution,
+`show()` prints a not-captured notice. `File` supports PDFs with MIME type
+`application/pdf`. See [nooa-media](../nooa-media/SKILL.md) for examples and limits.
 
 ## Pitfalls
 

@@ -12,6 +12,17 @@ from nooa.skill import Skill, get_slash_commands, slash_command
 from nooa.unifiedllm import FakeLLMClient
 
 
+async def test_close_awaits_background_components_before_closing_shared_client(tmp_path):
+    from unittest.mock import AsyncMock
+
+    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    calls = []
+    agent.event_manager.on_close(AsyncMock(side_effect=lambda: calls.append("component")))
+    agent.llm.aclose = AsyncMock(side_effect=lambda: calls.append("client"))
+    await agent.close()
+    assert calls == ["component", "client"]
+
+
 def test_agent_instructions_follow_repository_hierarchy(tmp_path):
     (tmp_path / ".git").mkdir()
     nested = tmp_path / "packages" / "example"
@@ -108,12 +119,12 @@ async def test_library_directory_can_be_scoped_by_the_host(tmp_path):
 
     SkillWriting puts it on sys.path and imports from it, so a shared one
     leaks agent-authored code between concurrent sessions. The default is
-    unchanged for single-workspace hosts like the TUI.
+    unchanged for single-workspace hosts.
     """
     libs_dir = tmp_path / "scoped" / "libs"
     agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path, libs_dir=libs_dir)
     try:
-        assert agent.libs._path == libs_dir
+        assert agent.skill_writing._path == libs_dir
     finally:
         await agent.close()
 
@@ -173,10 +184,13 @@ def test_repository_instructions_are_read_boundedly(tmp_path, monkeypatch):
         return stream
 
     monkeypatch.setattr(Path, "open", spying_open)
-    monkeypatch.setattr(instructions, "_MAX_INSTRUCTION_FILE_CHARS", 100)
+    from nooa_cli.coding.limits import CodingLimits
+
     (tmp_path / "AGENTS.md").write_text("x" * 10_000)
 
-    rendered = instructions.render_agent_instructions(tmp_path)
+    rendered = instructions.render_agent_instructions(
+        tmp_path, CodingLimits(instructions_file_chars=100)
+    )
 
     # Positive sizes only: an unbounded .read() records -1, which satisfies
     # any `<= limit` assertion and made this test pass against the very
@@ -214,5 +228,54 @@ async def test_a_directly_assigned_protected_attribute_is_still_protected(tmp_pa
 
         # Re-binding the same object under its owning name is still allowed.
         agent.skills.register("nemo.shell", shell)
+    finally:
+        await agent.close()
+
+
+async def test_summarization_status_reports_installed_token_budget(tmp_path):
+    from nooa.interactive import SummarizationConfig
+
+    agent = CodingAgent(
+        llm=FakeLLMClient(),
+        cwd=tmp_path,
+        summarization=SummarizationConfig(threshold_fraction=0.60),
+    )
+    try:
+        summarizer = agent._summarizers[0]
+        status = agent.get_summarization_status()
+
+        assert status["has_summarizer"] is True
+        assert status["policy"] == "token_budget"
+        assert status["max_tokens"] == summarizer.config.max_tokens
+        assert status["threshold_fraction"] == 0.60
+        assert status["preserve_recent"] == summarizer.config.preserve_recent
+        assert status["compaction_pending"] is False
+        assert status["compaction_ready"] is False
+    finally:
+        await agent.close()
+
+
+async def test_summarization_status_reports_disabled_policy(tmp_path):
+    from nooa.interactive import SummarizationConfig
+
+    agent = CodingAgent(
+        llm=FakeLLMClient(),
+        cwd=tmp_path,
+        summarization=SummarizationConfig(policy="none"),
+    )
+    try:
+        assert agent.get_summarization_status() == {
+            "active_events": 0,
+            "summary_count": 0,
+            "summary_tags": [],
+            "has_summarizer": False,
+            "policy": "none",
+            "current_tokens": 0,
+            "max_tokens": 0,
+            "threshold_fraction": None,
+            "preserve_recent": 0,
+            "compaction_pending": False,
+            "compaction_ready": False,
+        }
     finally:
         await agent.close()

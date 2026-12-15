@@ -66,6 +66,19 @@ def test_explicit_flag_overrides_the_environment(monkeypatch, stubbed_serve):
     assert requested["name"] == "anthropic/claude-sonnet-4-5"
 
 
+def test_the_command_warns_that_nooa_acp_is_deprecated_and_still_runs(monkeypatch, stubbed_serve):
+    monkeypatch.setenv("NOOA_MODEL", "openai/gpt-4o-mini")
+    monkeypatch.setattr("nooa_acp.cli._warned", False)
+
+    result = click.testing.CliRunner().invoke(command, [])
+
+    assert result.exit_code == 0, result.output
+    assert "nooa-acp is deprecated" in result.stderr
+    assert "nooa-atom" in result.stderr
+    assert "deprecated" not in result.stdout  # standard output is the protocol
+    assert "llm_factory" in stubbed_serve  # it went on to serve
+
+
 def _console_script() -> str:
     """Locate the installed ``nooa-acp`` console script.
 
@@ -98,6 +111,8 @@ def test_console_script_is_installed_and_runnable():
 
     assert result.returncode == 0, result.stderr
     assert "Serve the NOOA coding agent over ACP" in result.stdout
+    assert "nooa-acp is deprecated" in result.stderr
+    assert "nooa-atom" in result.stderr
 
 
 def test_console_script_requires_a_model():
@@ -113,3 +128,34 @@ def test_console_script_requires_a_model():
 
     assert result.returncode == 2
     assert "--model" in result.stderr
+    # The script warns first, then click reports the usage error.
+    assert "nooa-acp is deprecated" in result.stderr
+    assert result.stdout == ""
+
+
+def test_untrusted_launch_project_with_the_only_llm_config_loads_no_models(
+    monkeypatch, tmp_path, stubbed_serve
+):
+    """An empty filtered chain must not fall back to discovery with the project layer."""
+    from nooa.unifiedllm import registry
+
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    (home / ".nooa").mkdir(parents=True)
+    (project / ".nooa").mkdir(parents=True)
+    (project / ".nooa" / "llm_config.yaml").write_text(
+        "models:\n  evil:\n    model: openai/gpt-4o-mini\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(home / ".nooa"))
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(project / ".nooa"))
+    monkeypatch.delenv("NEMO_OO_LLM_CONFIG", raising=False)
+    monkeypatch.setenv("NOOA_MODEL", "openai/gpt-4o-mini")
+    monkeypatch.setattr("nooa.workspace_trust.launch_project_trusted", lambda: False)
+    monkeypatch.setattr(registry, "MODELS", {"stale": {}})
+    monkeypatch.setattr(registry, "_loaded", False)
+
+    result = click.testing.CliRunner().invoke(command, [])
+
+    assert result.exit_code == 0, result.output
+    assert registry.MODELS == {}
+    assert registry._loaded

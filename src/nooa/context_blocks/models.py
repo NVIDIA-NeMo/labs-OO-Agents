@@ -74,14 +74,18 @@ class Context(BaseModel):
             "shell": Context(expr="doc(self.shell)", prefix=True),    # prefix, evaluated each turn
             "config": Context("stable config", prefix=True),          # prefix, literal
             "status": Context(expr="f'{self.done}/{self.total}'"),    # suffix, evaluated
-            "self": None,                                             # suppress block
+            "notes": None,                                            # suppress a block by name
         }
 
     At runtime::
 
         self.context["shell"] = Context(expr="doc(self.shell)", prefix=True)
         self.context["status"] = Context(expr="f'{self.done}/{self.total}'")
-        self.context["self"] = None  # suppress
+        self.context["notes"] = None  # suppress
+
+    ``None`` suppresses user, skill, and decorator/scoped blocks. Blocks a view
+    builds itself (``system_prompt``, ``self``, ``state``, strategy instructions)
+    are configured on the view, e.g. ``CodeActView(state=False)``.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -154,9 +158,16 @@ class BlockMetadata(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    expr: str | None = Field(default=None, description="Python expression for accessing this block")
+    expr: str | None = Field(
+        default=None,
+        description="Expression the model can evaluate in its REPL to get this block's content. "
+        "Rendered as the block's label when set.",
+    )
     tag: str | None = Field(default=None, description="Event position tag")
-    truncated: bool = Field(default=False, description="Whether content was truncated")
+    evicted: bool = Field(
+        default=False,
+        description="Whether the view's budget replaced this block's content with an eviction notice",
+    )
     user_block: bool = Field(
         default=False,
         description="Whether this is a user-set block (from self.context). "
@@ -165,14 +176,8 @@ class BlockMetadata(BaseModel):
     static: bool = Field(
         default=False,
         description="Author's declaration that the block's content is stable across "
-        "turns. Renderers use this to place the block in a cacheable prefix. "
-        "Does not affect truncation or correctness — only caching behavior.",
-    )
-    source_dynamic: bool = Field(
-        default=False,
-        description="Whether this block came from self.context.set_dynamic(). "
-        "Only these blocks render their ``expr`` attribute — static blocks, "
-        "framework blocks, strategy overrides, and events suppress it.",
+        "turns. The default context views use this to place the block in the "
+        "cacheable prefix. Does not affect truncation or correctness — only caching behavior.",
     )
 
 
@@ -215,7 +220,10 @@ class ToolCallInfo(BaseModel):
 
     id: Annotated[str, Field(description="Tool call id (matches the result's tool_call_id)")]
     name: Annotated[str, Field(description="Tool name")]
-    arguments: Annotated[dict[str, Any], Field(description="Tool arguments as a plain dict")]
+    arguments: Annotated[
+        dict[str, Any] | str,
+        Field(description="Tool arguments as a plain dict or their original JSON string"),
+    ]
 
 
 class TextPart(BaseModel):
@@ -263,8 +271,8 @@ class RenderedMessage(BaseModel):
     Fields are optional and combine based on message kind:
 
     * A plain text message sets ``role`` and ``content``.
-    * An assistant tool call sets ``role=ASSISTANT`` and ``tool_call`` (and
-      leaves ``content=None``).
+    * An assistant tool-call turn sets ``role=ASSISTANT`` and the complete,
+      ordered ``tool_calls`` batch. It may also carry assistant ``content``.
     * A tool result sets ``role=TOOL``, ``tool_call_id`` to the matching call
       id, and ``content`` to the result text.
     * A multimodal message sets ``content`` to the text and ``images`` to a
@@ -278,7 +286,9 @@ class RenderedMessage(BaseModel):
     formatters continue to read ``content`` and are unaware of parts.
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    replay_message: Any = Field(default=None, exclude=True, repr=False)
 
     role: Role = Field(description="Message role (SYSTEM / USER / ASSISTANT / TOOL)")
     content: str | None = Field(
@@ -293,12 +303,15 @@ class RenderedMessage(BaseModel):
             "messages where no blocks are involved."
         ),
     )
-    tool_call: ToolCallInfo | None = Field(
-        default=None, description="Assistant tool-call payload, if any"
+    tool_calls: tuple[ToolCallInfo, ...] = Field(
+        default_factory=tuple,
+        description="Complete ordered tool-call batch on an assistant turn",
     )
-    reasoning_items: list[dict[str, Any]] | None = Field(
+    reasoning: str | None = Field(
         default=None,
-        description="Opaque provider reasoning state associated with an assistant tool call",
+        repr=False,
+        exclude=True,
+        description="Plain reasoning carried to UnifiedLLM for replay as assistant text",
     )
     tool_call_id: str | None = Field(
         default=None, description="Tool-call id this message is a result for"
@@ -372,6 +385,9 @@ class ContextWindowStats(BaseModel):
             )
         ),
     ] = None
+    output_reserve_is_fallback: bool = Field(
+        default=False, description="Reserve is a planning allowance, not a configured reply cap"
+    )
 
     @property
     def total_tokens(self) -> int | None:
@@ -437,26 +453,26 @@ class ContextWindowStats(BaseModel):
 
         Before the first provider response there is no token count yet::
 
-            Context usage: awaiting first model response (no provider token count yet)
+            Context: awaiting first model response
 
         With provider usage and a known model window::
 
-            Context usage: 12,450 / 200,000 tokens (6.2%) [provider-reported]
+            Context: 12,450 / 200,000 tokens (6.2%)
               Context blocks: ~8,200 tokens — 6 blocks
               Events:         ~4,250 tokens — 18 events
 
         The header total is the exact provider count; the per-category lines
         are attributed from it by character share (prefixed ``~``).
         """
+        guidance = (
+            "Compact history: "
+            "self.events.collapse(start_tag, end_tag, summary_text=...); "
+            'a tag is the N shown as <sys tag="N"> in your history; '
+            "see print(doc(self.events)).\n"
+            "Add, remove, or edit context blocks: print(doc(self.context))."
+        )
         if self.prompt_tokens is None:
-            return (
-                "Context usage: awaiting first model response (no provider token count yet)\n"
-                "Free space by collapsing older event history with "
-                "self.events.collapse(start_tag, end_tag, summary_text=...); "
-                "use doc(self.events) for the available event-history tools. "
-                "Use self.context (ContextApi) to summarize or remove large "
-                "context blocks."
-            )
+            return "Context: awaiting first model response\n" + guidance
 
         lines: list[str] = []
 
@@ -467,18 +483,15 @@ class ContextWindowStats(BaseModel):
             pct = self.prompt_tokens / usable * 100
             reserve = self.reserved_output_tokens or 0
             if reserve:
+                label = "planning reserve" if self.output_reserve_is_fallback else "output reserve"
                 lines.append(
-                    f"Context usage: {self.prompt_tokens:,} / {usable:,} usable tokens "
-                    f"({pct:.1f}%) [provider-reported; {reserve:,} of the "
-                    f"{window:,}-token window reserved for output]"
+                    f"Context: {self.prompt_tokens:,} / {usable:,} usable tokens "
+                    f"({pct:.1f}%) · {label}: {reserve:,}"
                 )
             else:
-                lines.append(
-                    f"Context usage: {self.prompt_tokens:,} / {window:,} tokens "
-                    f"({pct:.1f}%) [provider-reported]"
-                )
+                lines.append(f"Context: {self.prompt_tokens:,} / {window:,} tokens ({pct:.1f}%)")
         else:
-            lines.append(f"Context usage: {self.prompt_tokens:,} tokens [provider-reported]")
+            lines.append(f"Context: {self.prompt_tokens:,} tokens")
 
         # --- Context blocks line (attributed by character share) ---
         cb = self.context_blocks_tokens or 0
@@ -501,12 +514,6 @@ class ContextWindowStats(BaseModel):
             lines.append("Context is nearly full. Context blocks over budget are labeled EVICTED.")
 
         # --- Cleanup guidance ---
-        lines.append(
-            "Free space by collapsing older event history with "
-            "self.events.collapse(start_tag, end_tag, summary_text=...); "
-            "use doc(self.events) for the available event-history tools. "
-            "Use self.context (ContextApi) to summarize or remove large "
-            "context blocks."
-        )
+        lines.append(guidance)
 
         return "\n".join(lines)

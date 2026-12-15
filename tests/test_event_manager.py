@@ -2,11 +2,26 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for EventManager clean API."""
 
+import re
+
 import pytest
 
-from nooa.events import Error, Feedback, LLMOutput, Task
+from nooa.events import Error, Feedback, LLMResponse, Task
 from nooa.runtime.event_backend import InMemoryBackend, _tag_max_num
 from nooa.runtime.event_manager import EventManager
+
+
+@pytest.mark.parametrize("text", ["hello", "line one\nline two", "'quoted'"])
+def test_regex_search_preserves_scalar_text(text):
+    class _SearchableTask(Task):
+        def searchable_fields(self):
+            return {"prompt": self.prompt}
+
+    manager = EventManager()
+    event = _SearchableTask(prompt=text)
+    manager.add(event)
+    assert manager._get_searchable_text(event) == text
+    assert manager.filter(query="^" + re.escape(text) + "$", regex=True) == [event]
 
 
 def _format_events_for_test(events: list, *, last_n: int | None = None) -> list[dict]:
@@ -49,7 +64,7 @@ def test_basic_conversation_flow():
     hm.add(Task(prompt="Write a function to add two numbers"))
 
     # Add LLM response
-    hm.add(LLMOutput(content="I'll write that for you"))
+    hm.add(LLMResponse(content="I'll write that for you"))
 
     # Convert to OpenAI format via formatter
     messages = _format_events_for_test(hm.values())
@@ -69,13 +84,13 @@ def test_error_feedback_flow():
     hm.add(Task(prompt="Generate code"))
 
     # Assistant response (with error)
-    hm.add(LLMOutput(content="def foo(): syntax error"))
+    hm.add(LLMResponse(content="def foo(): syntax error"))
 
     # Error feedback
     hm.add(Error(content="SyntaxError: invalid syntax"))
 
     # Retry response
-    hm.add(LLMOutput(content="def foo(): pass"))
+    hm.add(LLMResponse(content="def foo(): pass"))
 
     messages = _format_events_for_test(hm.values())
     assert len(messages) == 4
@@ -91,7 +106,7 @@ def test_execution_feedback_flow():
     hm.add(Task(prompt="Solve the problem"))
 
     # Assistant code
-    hm.add(LLMOutput(content="print('exploring')"))
+    hm.add(LLMResponse(content="print('exploring')"))
 
     # Execution feedback
     hm.add(Feedback(content="Output:\n```\nexploring\n```\nDefine `solve` to complete."))
@@ -138,7 +153,7 @@ def test_len():
     hm.add(Task(prompt="One"))
     assert len(hm) == 1
 
-    hm.add(LLMOutput(content="Two"))
+    hm.add(LLMResponse(content="Two"))
     assert len(hm) == 2
 
 
@@ -279,7 +294,7 @@ def test_filter_by_query_basic():
     hm = EventManager()
     hm.add(Task(prompt="Find the database schema"))
     hm.add(Task(prompt="Query the user table"))
-    hm.add(LLMOutput(content="Here is the schema information"))
+    hm.add(LLMResponse(content="Here is the schema information"))
 
     # Filter for "schema" should return 2 events
     results = hm.filter(query="schema")
@@ -1017,7 +1032,7 @@ def test_set_backend_preserves_subscribers():
 
     Regression for the silent-preview bug — when ``/clear`` swapped the
     agent's storage, the old EventManager went away with it and any
-    handler subscribed at startup (e.g. the TUI's AgentEventRenderer)
+    handler subscribed at startup (e.g. a host's event renderer)
     pointed at a dead manager. The structural fix moves backend swap
     onto a stable EventManager so subscribers keep firing across the
     swap.
@@ -1066,7 +1081,7 @@ def test_set_backend_resets_tag_allocation_to_new_backend():
 def test_multiple_managers_share_backend_without_tag_collision():
     """Two EventManagers writing through the same backend never reuse a tag.
 
-    This is the invariant that lets the TUI's SessionManager keep a
+    This is the invariant that lets a host's SessionManager keep a
     light EventManager bound to the storage backend while the agent
     uses its own stable EventManager — both safe because tag allocation
     lives on the backend.

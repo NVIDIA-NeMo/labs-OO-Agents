@@ -9,13 +9,34 @@ The design follows "Type Names are Prompts" - the LLM sees `EventsApi` as
 a database-like interface for querying past interactions.
 """
 
-from typing import TYPE_CHECKING
+import re
+from collections.abc import Collection
+from typing import TYPE_CHECKING, Protocol
 
 from nooa.events import EventBase
 from nooa.skill import Skill
 
 if TYPE_CHECKING:
-    from nooa.agent import Agent
+    from nooa.runtime.event_manager import EventManager
+
+    class _EventOwner(Protocol):
+        event_manager: "EventManager"
+
+
+_TAG_RE = re.compile(r"\d+(?:\.\.\d+)?")
+_TAG_HELP = (
+    'A tag is the number N from <sys tag="N"> in the transcript, e.g. "22", or a '
+    'summary range such as "2..40" (span and call ids are not tags). '
+    "List active tags with self.events.keys()."
+)
+
+
+def _normalize_tag(name: str, tag: str) -> str:
+    """Return ``tag`` stripped, or raise if it is not a number or ``N..M`` range."""
+    text = tag.strip()
+    if _TAG_RE.fullmatch(text):
+        return text
+    raise ValueError(f"Invalid {name} {tag!r}. {_TAG_HELP}")
 
 
 class EventsApi(Skill):
@@ -61,20 +82,19 @@ class EventsApi(Skill):
         tasks = events.query(type="Task", query="summarise")
 
     Context compaction:
-        When context grows too large, use events to summarize or collapse
-        old history. The summarizer does this automatically at token budget
-        thresholds, but you can also compact manually:
+        Keep context small by collapsing completed work into concise summaries.
+        Preserve key findings, decisions, unresolved issues, and references:
 
         events.query(limit=20)       # inspect what's taking space
-        # Summarization happens at the runtime level — old events get
-        # replaced by summary events with range tags like "1..22".
+        events.collapse("1", "22", "Key findings and remaining work...")
+        # Old events are replaced by summary events with range tags like "1..22".
         # After compaction, access originals via summary.children_tags.
 
     Load this library:
         doc(self.events)
     """
 
-    def __init__(self, agent: "Agent"):
+    def __init__(self, agent: "_EventOwner"):
         self._manager = agent.event_manager
 
     def query(
@@ -82,6 +102,7 @@ class EventsApi(Skill):
         *,
         type: str | None = None,
         call_id: str | None = None,
+        related_call_ids: Collection[str] | None = None,
         execution_status: str | None = None,
         query: str | None = None,
         regex: bool = False,
@@ -94,7 +115,9 @@ class EventsApi(Skill):
 
         Args:
             type: Event type filter (e.g., "Task", "PythonOutput", "ToolCallEvent")
-            call_id: Call ID filter (matches metadata.call_id)
+            call_id: Exact originating call ID.
+            related_call_ids: Match any represented call ID, including mixed-call summaries.
+                None disables this filter; an empty collection matches nothing.
             execution_status: PythonOutput status filter (e.g. "error" or "complete")
             query: Text search (case-insensitive substring, or regex if regex=True)
             regex: If True, treat query as regex pattern
@@ -115,6 +138,7 @@ class EventsApi(Skill):
         return self._manager.filter(
             type=type,
             call_id=call_id,
+            related_call_ids=related_call_ids,
             execution_status=execution_status,
             query=query,
             regex=regex,
@@ -201,16 +225,25 @@ class EventsApi(Skill):
         """
         return self._manager.get(key) is not None
 
-    def collapse(self, start_tag: str, end_tag: str, summary_text: str | None = None) -> str:
-        """Archive a range of events into a single Summary marker.
+    def collapse(
+        self, start_tag: str | int, end_tag: str | int, summary_text: str | None = None
+    ) -> str:
+        """Archive a range of events into one Summary marker. Synchronous: do not await.
 
         Replaces tags start_tag..end_tag with one summary tag.
         Original events remain accessible by their individual tags.
+        A tag is the number N shown as <sys tag="N"> in the transcript (e.g. "22"),
+        or a summary range such as "2..10"; span or call ids are not tags.
+        Integers are accepted if they identify existing events (including
+        archived ones). List the active tags with events.keys().
 
         Args:
             start_tag: First tag to collapse (inclusive), e.g. "2".
             end_tag: Last tag to collapse (inclusive), e.g. "40".
-            summary_text: Optional summary. None = truncation (no text).
+            summary_text: Optional summary. None = truncation (no text) for a new
+                summary. Re-collapsing an active summary's exact range preserves
+                its text when omitted or None; a string replaces its text.
+                Pass an empty string to clear an active summary's text.
 
         Returns:
             The summary tag, e.g. "2..40".
@@ -220,7 +253,24 @@ class EventsApi(Skill):
             events.collapse("2", "40", "User discussed X")   # summarize
             summary = events[events.collapse("2", "40")]     # get the Summary event
         """
-        return self._manager.collapse(start_tag, end_tag, summary_text)
+        tags: list[str] = []
+        for name, tag in (("start_tag", start_tag), ("end_tag", end_tag)):
+            if type(tag) is int:
+                tag = str(tag)
+                if self._manager.get(tag) is None:
+                    raise ValueError(
+                        f"{name} does not identify an existing event: {tag!r}. {_TAG_HELP}"
+                    )
+            elif isinstance(tag, str):
+                tag = _normalize_tag(name, tag)
+            else:
+                raise TypeError(
+                    f"{name} must be a string tag or an integer event tag, got "
+                    f"{type(tag).__name__}. {_TAG_HELP}"
+                )
+            tags.append(tag)
+
+        return self._manager.collapse(tags[0], tags[1], summary_text)
 
     def keys(self) -> list[str]:
         """Return the list of active event tags in chronological order.

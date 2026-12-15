@@ -25,11 +25,13 @@ from pydantic import ValidationError as PydanticValidationError
 
 from nooa.agentdoc import pformat
 from nooa.agentdoc.visibility import is_hidden_field
-from nooa.context_blocks import DynamicContext, ResultStatus, ToolCallEvent, ToolResult
+from nooa.config import TruncationConfig, effective
+from nooa.context_blocks import ResultStatus, ToolCallEvent, ToolResult
 from nooa.decorators import strategy
-from nooa.errors import GenerationError
+from nooa.errors import GenerationError, ProviderRefusalError
 from nooa.events import AfterTurn, BeforeTurn, Error, Task
 from nooa.runtime.harness_metrics import get_harness_metrics
+from nooa.snapshot import cut, render_output
 from nooa.strategies.base import (
     GenerationStrategy,
     RuntimeServices,
@@ -86,10 +88,11 @@ class PredictStrategy(GenerationStrategy):
         """Strategy name."""
         return "PREDICT"
 
-    def get_block_overrides(self) -> dict[str, str | DynamicContext | None]:
-        return {
-            "strategy_prompt": DynamicContext("strategy.strategy_instructions(runtime)"),
-        }
+    @property
+    def default_context_view(self):
+        from nooa.default_context_view import PredictView
+
+        return PredictView()
 
     @strategy(TemplateStrategy())
     async def strategy_instructions(self, runtime: RuntimeServices) -> str:
@@ -239,11 +242,18 @@ class PredictStrategy(GenerationStrategy):
 
         # bound_parameters() attaches each effective input once (positional args
         # also appear in kwargs, so a raw args+kwargs union would double-attach).
-        media_blocks = [
-            media_to_content_block(v)
-            for v in call.bound_parameters().values()
-            if isinstance(v, Media)
-        ]
+        media_values: list[Any] = []
+        for name, value in call.bound_parameters().items():
+            # A variadic positional parameter is represented as the tuple Python
+            # exposes inside the method. Inspect its elements individually so
+            # ``*images`` continues to attach every image exactly once.
+            if name == call.var_positional_param_name and isinstance(value, tuple):
+                media_values.extend(value)
+            elif name == call.var_keyword_param_name and isinstance(value, dict):
+                media_values.extend(value.values())
+            else:
+                media_values.append(value)
+        media_blocks = [media_to_content_block(v) for v in media_values if isinstance(v, Media)]
 
         # Guard against oversized parameters before building the prompt.
         # PredictStrategy is single-shot — a truncated input produces silently wrong output.
@@ -271,6 +281,14 @@ class PredictStrategy(GenerationStrategy):
             try:
                 # Step 1: Call LLM (this doesn't parse, so it won't throw parse errors)
                 llm_response, _event_id = await self._call_llm_raw(runtime, response_model)
+                if getattr(llm_response, "refused", False) is True:
+                    # Retrying the same prompt is refused again, so fail now
+                    # instead of feeding the refusal back as a parse error.
+                    reason = llm_response.provider_finish_reason
+                    raise ProviderRefusalError(
+                        f"The model provider refused this request (finish reason {reason!r}).",
+                        provider_finish_reason=reason,
+                    )
 
                 # Step 2: Extract raw content BEFORE any parsing (for error reporting)
                 raw_response_content = self._extract_raw_from_llm_response(llm_response)
@@ -290,7 +308,7 @@ class PredictStrategy(GenerationStrategy):
                 logger.debug(f"[PREDICT attempt={attempt}] Validation successful")
 
                 if self.config.output_serialization == "tool_call":
-                    self._replace_with_tool_call(runtime, _event_id, validated_data)
+                    self._append_tool_call(runtime, validated_data)
 
                 return validated_data
 
@@ -396,16 +414,13 @@ class PredictStrategy(GenerationStrategy):
         wrong output with no indication of failure.  Fail loudly instead so callers can
         chunk, summarise, or raise max_param_chars in their PredictConfig.
 
-        Size is measured by writing repr(value) into a TruncatingStringIO and checking
-        was_truncated — the same mechanism used throughout the formatting pipeline.
-        repr() matches the conservative lower bound of what format_parameters_as_code
-        puts into the prompt (truncating_pformat can produce larger output for complex objects).
+        Size is ``len(repr(value))``: repr() matches the conservative lower bound of
+        what format_parameters_as_code puts into the prompt (truncating_pformat can
+        produce larger output for complex objects).
 
         String fast-path: plain strings skip the repr() allocation.  len(s) ≤ len(repr(s))
         always, so a string that already exceeds the limit certainly has an oversized repr.
         """
-        from nooa.agentdoc import TruncatingStringIO
-
         limit = self.config.max_param_chars
         # ``None`` disables the guard entirely — used by the summarizer.
         if limit is None:
@@ -424,11 +439,10 @@ class PredictStrategy(GenerationStrategy):
                     f"Chunk or summarise the input before calling this method, "
                     f"or raise PredictConfig(max_param_chars=...) if the size is intentional."
                 )
-            stream = TruncatingStringIO(limit=limit)
-            stream.write(repr(value))
-            if stream.was_truncated:
+            size = len(repr(value))
+            if size > limit:
                 raise ValueError(
-                    f"PredictStrategy: parameter '{name}' is {stream.chars_written:,} chars (repr), "
+                    f"PredictStrategy: parameter '{name}' is {size:,} chars (repr), "
                     f"exceeding max_param_chars={limit:,}. "
                     f"Chunk or summarise the input before calling this method, "
                     f"or raise PredictConfig(max_param_chars=...) if the size is intentional."
@@ -451,9 +465,8 @@ class PredictStrategy(GenerationStrategy):
         except TypeError:
             return str(value)
 
-    def _replace_with_tool_call(self, runtime: RuntimeServices, event_id: str, result: Any) -> None:
-        """Replace Predict's LLMOutput with a synthetic return_result tool call."""
-        runtime.event_manager.remove(event_id)
+    def _append_tool_call(self, runtime: RuntimeServices, result: Any) -> None:
+        """Append a synthetic return_result without replacing the provider turn."""
         tool_call_id = f"predict_{uuid4().hex[:8]}"
         runtime.event_manager.add(
             ToolCallEvent(
@@ -666,10 +679,13 @@ class PredictStrategy(GenerationStrategy):
             json.JSONDecodeError: If string content cannot be parsed as JSON
             GenerationError: If response type is unexpected
         """
-        # For structured output, the JSON result should be in the content field.
-        # The reasoning field contains the model's thinking process (not JSON).
-        # Try content first, then fall back to reasoning only if content is empty.
-        if llm_response.content:
+        # UnifiedLLM keeps the validated object in ``parsed`` while ``content``
+        # remains the durable provider text. Plain reasoning is only a fallback
+        # for providers that place their requested JSON there.
+        if llm_response.parsed is not None:
+            content_to_parse = llm_response.parsed
+            source = "parsed content"
+        elif llm_response.content:
             content_to_parse = llm_response.content
             source = "content"
         elif llm_response.reasoning:
@@ -683,8 +699,7 @@ class PredictStrategy(GenerationStrategy):
 
         logger.debug(f"[PREDICT] Parsing: using={source}, type={type(content_to_parse).__name__}")
 
-        # Validated Pydantic model directly in response.content
-        # Convert to dict for our validation layer
+        # Convert UnifiedLLM's validated Pydantic value to the validation layer's dict.
         if isinstance(content_to_parse, BaseModel):
             return content_to_parse.model_dump()
 
@@ -909,7 +924,7 @@ class PredictStrategy(GenerationStrategy):
         """
         if isinstance(error, json.JSONDecodeError):
             # JSON parsing errors - provide clear feedback about JSON format
-            return await self.error_json_parsing(runtime, error=str(error))
+            return await self.error_json_parsing(runtime, error=_bounded_error_text(str(error)))
 
         if isinstance(error, PydanticValidationError):
             # Pydantic validation errors
@@ -920,7 +935,8 @@ class PredictStrategy(GenerationStrategy):
                 error_type = err["type"]
                 error_details.append(f"  - Field `{location}`: {msg} (type: {error_type})")
 
-            error_list = "\n".join(error_details)
+            # One line per error; a large output can fail on many items.
+            error_list = _bounded_error_text("\n".join(error_details))
 
             # Use @strategy method for Pydantic error message
             return await self.error_pydantic_validation(runtime, error_list=error_list)
@@ -929,5 +945,18 @@ class PredictStrategy(GenerationStrategy):
             # Basic type validation errors (dict, list, etc.)
             # Use @strategy method for type error message
             return await self.error_type_validation(
-                runtime, return_type=str(return_type), error=str(error)
+                runtime, return_type=str(return_type), error=_bounded_error_text(str(error))
             )
+
+
+def _bounded_error_text(text: str) -> str:
+    """``text`` cut to ``effective(TruncationConfig).event_format.max_string`` (head and tail).
+
+    The error templates insert their values whole (``TemplateStrategy`` cuts
+    nothing), and the text goes into an ``Error`` event, so it takes the event
+    field limit.
+    """
+    limit = effective(TruncationConfig).event_format.max_string
+    if limit is None:
+        return text
+    return render_output(cut(text, head=limit - limit // 2, tail=limit // 2))

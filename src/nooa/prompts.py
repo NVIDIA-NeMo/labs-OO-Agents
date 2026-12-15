@@ -58,7 +58,11 @@ async def _get_task_prompt(runtime: Any, strategy: Any, call: Any) -> str:
         original = getattr(build_fn, "_original", build_fn)
         template = inspect.getdoc(original) or ""
         if template:
-            result = await runtime.expand_variables(template, {"original_call": call})
+            # As TemplateStrategy renders it: the docstring was already expanded
+            # (each placeholder cut), so the template inserts it whole.
+            result = await runtime.expand_variables(
+                template, {"original_call": call}, placeholder_chars=None
+            )
             if result:
                 return str(result)
     return call.docstring or "(no docstring)"
@@ -67,34 +71,35 @@ async def _get_task_prompt(runtime: Any, strategy: Any, call: Any) -> str:
 # ---------------------------------------------------------------------------
 # Prefill
 # ---------------------------------------------------------------------------
-def _get_prefill(strategy: Any, call: Any, agent: Any) -> tuple[str | None, str | None]:
+def _get_prefill(strategy: Any, call: Any, truncation_config: Any) -> tuple[str | None, str | None]:
     """Return ``(inspect_code, pre_ellipsis_code)`` for *strategy* and *call*.
 
     Mirrors the runtime prefill path (``CodeActStrategy._run_prefill``): the
     configured ``CodeActConfig.prefill`` plugin drives the inspect prefill,
-    resolved against the agent's truncation config. ``prefill`` may be ``None``
+    resolved against the runtime truncation config. ``prefill`` may be ``None``
     (inspect prefill disabled) or a custom ``Prefill`` instance.
 
     For strategies that don't have explicit prefill support, ``pre_ellipsis``
     is still returned so that code the user wrote is never silently discarded.
     """
-    from nooa.config.truncation_config import DEFAULT_TRUNCATION_CONFIG
+    from nooa.config.effective import effective
+    from nooa.config.truncation_config import TruncationConfig
     from nooa.strategies.codeact import CodeActStrategy
-    from nooa.strategies.codeact_lite import CodeActLiteStrategy
     from nooa.strategies.pure_python import PurePythonStrategy
 
     pre_ellipsis = call.pre_ellipsis_code
 
-    if isinstance(strategy, (CodeActStrategy, CodeActLiteStrategy)):
+    if isinstance(strategy, CodeActStrategy):
         prefill = strategy.config.prefill
         if prefill is None:
             return None, pre_ellipsis
-        truncation_config = getattr(agent, "_truncation", DEFAULT_TRUNCATION_CONFIG)
-        return prefill.get_code(call, config=truncation_config), pre_ellipsis
+        resolved_config = truncation_config or effective(TruncationConfig)
+        return prefill.get_code(call, config=resolved_config), pre_ellipsis
 
     if isinstance(strategy, PurePythonStrategy):
         # PurePythonStrategy always has a prefill (InspectInputsPrefill by default)
-        return strategy.prefill.get_code(call), pre_ellipsis
+        resolved_config = truncation_config or effective(TruncationConfig)
+        return strategy.prefill.get_code(call, config=resolved_config), pre_ellipsis
 
     return None, pre_ellipsis
 
@@ -111,45 +116,66 @@ async def _build_prompt_data_from_agent(
 ) -> PromptData:
     """Build :class:`PromptData` from a live agent instance.
 
-    .. warning::
-        Calls ``agent.runtime._build_messages()``, which updates the agent's
-        ``DynamicContext`` resolved-value cache as a side effect.  Avoid
-        calling this mid-session with speculative arguments if your agent
-        relies on cached DynamicContext values between turns.
+    Calls ``agent.runtime._build_messages()``, which assembles the selected
+    context view and therefore evaluates its expression blocks.
     """
+    from nooa.config.effective import (
+        _current_config_owner_var,
+        _current_configs_var,
+        _current_truncation_config_var,
+        layer_configs,
+    )
     from nooa.runtime.actor import _current_strategy_var
     from nooa.strategies import get_default_strategy
     from nooa.strategies.current_call import CurrentCall
 
     strategy = getattr(wrapper, "_plan_strategy", None) or get_default_strategy()
     call = CurrentCall.from_method(original_func, args=args, kwargs=kwargs)
+    method_truncation = getattr(wrapper, "_strategy_truncation", None)
+    resolved_truncation = agent._truncation.merge_with(method_truncation)
 
-    # Pre-expand docstring with call arguments (mirrors actor.py behavior).
-    # Without this, {param} placeholders in the user's docstring remain literal
-    # when embedded via {original_call.docstring} in the strategy template.
-    if call.docstring and call.kwargs:
-        import dataclasses
-
-        expanded_doc = await agent.runtime.expand_variables(
-            call.docstring, extra_context=call.kwargs, error_mode="silent"
-        )
-        call = dataclasses.replace(call, docstring=expanded_doc)
-
-    # _build_messages falls back to _current_strategy_var when the method
-    # has no explicit _plan_strategy (i.e. uses the default strategy).
-    token = _current_strategy_var.set(strategy)
-    try:
-        messages = await agent.runtime._build_messages(wrapper, args, kwargs)
-    finally:
-        _current_strategy_var.reset(token)
-
-    system_prompt = next(
-        (m["content"] for m in messages if isinstance(m, dict) and m.get("role") == "system"),
-        None,
+    resolved_configs = layer_configs(
+        getattr(agent, "_configs", None) or {},
+        getattr(wrapper, "_strategy_configs", None) or {},
     )
 
-    task_prompt = await _get_task_prompt(agent.runtime, strategy, call)
-    inspect_code, pre_ellipsis = _get_prefill(strategy, call, agent)
+    # Under this method's limits (its @strategy(truncation=..., configs=...)),
+    # as the real call (actor._execute_with_generation) renders everything.
+    truncation_token = _current_truncation_config_var.set(resolved_truncation)
+    configs_token = _current_configs_var.set(resolved_configs)
+    owner_token = _current_config_owner_var.set(agent)
+    try:
+        # Pre-expand docstring with call arguments (mirrors actor.py behavior,
+        # which expands every docstring, with or without arguments). Without this,
+        # {param} and {self.attr} placeholders in the user's docstring remain
+        # literal when embedded via {original_call.docstring} in the strategy template.
+        if call.docstring:
+            import dataclasses
+
+            expanded_doc = await agent.runtime.expand_variables(
+                call.docstring, extra_context=call.kwargs, error_mode="silent"
+            )
+            call = dataclasses.replace(call, docstring=expanded_doc)
+
+        # _build_messages falls back to _current_strategy_var when the method
+        # has no explicit _plan_strategy (i.e. uses the default strategy).
+        token = _current_strategy_var.set(strategy)
+        try:
+            messages = await agent.runtime._build_messages(wrapper, args, kwargs)
+        finally:
+            _current_strategy_var.reset(token)
+
+        system_prompt = next(
+            (m["content"] for m in messages if isinstance(m, dict) and m.get("role") == "system"),
+            None,
+        )
+
+        task_prompt = await _get_task_prompt(agent.runtime, strategy, call)
+    finally:
+        _current_config_owner_var.reset(owner_token)
+        _current_configs_var.reset(configs_token)
+        _current_truncation_config_var.reset(truncation_token)
+    inspect_code, pre_ellipsis = _get_prefill(strategy, call, resolved_truncation)
 
     return PromptData(
         system_prompt=system_prompt,

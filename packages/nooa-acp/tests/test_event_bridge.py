@@ -25,8 +25,9 @@ from nooa_cli.coding import (
 )
 
 from nooa.context_blocks.events import ResultStatus, ToolCallEvent
-from nooa.events import LLMComplete, PythonOutput
+from nooa.events import LLMResponse, PythonOutput
 from nooa.interactive import AgentMessage
+from nooa.llm_types import LLMUsage
 from nooa.unifiedllm import FakeLLMClient
 
 
@@ -43,7 +44,8 @@ def _content_text(content: ContentToolCallContent) -> str:
     return block.text
 
 
-async def test_bridge_preserves_message_tool_and_usage_order(tmp_path):
+@pytest.mark.parametrize("tool_name", ["execute_python", "python_cell"])
+async def test_bridge_preserves_message_tool_and_usage_order(tmp_path, tool_name):
     agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
@@ -68,7 +70,7 @@ async def test_bridge_preserves_message_tool_and_usage_order(tmp_path):
     agent.event_manager.add(
         ToolCallEvent(
             tool_call_id="call-1",
-            name="execute_python",
+            name=tool_name,
             arguments={"code": "print('hello')"},
         )
     )
@@ -80,7 +82,9 @@ async def test_bridge_preserves_message_tool_and_usage_order(tmp_path):
             stdout="hello\n",
         )
     )
-    agent.event_manager.add(LLMComplete(prompt_tokens=40, completion_tokens=10, cost_usd=0.25))
+    agent.event_manager.add(
+        LLMResponse(usage=LLMUsage(input_tokens=40, output_tokens=10, cost_usd=0.25))
+    )
     await bridge.flush()
 
     updates = [update for _, update in client.updates]
@@ -203,7 +207,9 @@ async def test_bridge_omits_usage_when_context_window_is_unknown(tmp_path):
     bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
 
     agent.event_manager.add(AgentMessage(content="alive"))
-    agent.event_manager.add(LLMComplete(prompt_tokens=40, completion_tokens=10, cost_usd=0.25))
+    agent.event_manager.add(
+        LLMResponse(usage=LLMUsage(input_tokens=40, output_tokens=10, cost_usd=0.25))
+    )
     await bridge.flush()
 
     # Positive control: prove the bridge is actually forwarding before asserting
@@ -217,13 +223,15 @@ async def test_bridge_omits_usage_when_context_window_is_unknown(tmp_path):
     await agent.close()
 
     # Paired positive: the same event with a known context window must emit a
-    # UsageUpdate. Without this, `return` at the top of _on_llm_complete passes
+    # UsageUpdate. Without this, `return` at the top of _on_llm_response passes
     # both halves — an AgentMessageChunk control comes from a different handler
     # and cannot tell "the guard works" from "usage never fires".
     sized = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
     sized_client = _RecordingClient()
     sized_bridge = ACPEventBridge(sized, sized_client, "session-2")  # type: ignore[arg-type]
-    sized.event_manager.add(LLMComplete(prompt_tokens=40, completion_tokens=10, cost_usd=0.25))
+    sized.event_manager.add(
+        LLMResponse(usage=LLMUsage(input_tokens=40, output_tokens=10, cost_usd=0.25))
+    )
     await sized_bridge.flush()
     assert any(isinstance(update, UsageUpdate) for _, update in sized_client.updates)
     await sized_bridge.close()
@@ -259,6 +267,7 @@ async def test_bridge_emits_structured_file_edit(tmp_path):
     assert update.locations is not None
     assert update.locations[0].path == path
     assert update.locations[0].line == 2
+    assert update.content is not None
     content = cast(FileEditToolCallContent, update.content[0])
     assert content.path == path
     assert content.old_text == "old\n"
@@ -293,6 +302,7 @@ async def test_bridge_emits_terminal_lifecycle(tmp_path):
     assert started.kind == "execute"
     assert started.title == "$ pytest -q"
     progress = cast(ToolCallProgress, updates[1])
+    assert progress.content is not None
     content = cast(ContentToolCallContent, progress.content[0])
     assert content.content.text == "2 passed\n"
     finished = cast(ToolCallProgress, updates[2])
@@ -438,6 +448,87 @@ async def test_bare_expression_result_is_shown_not_reported_as_no_output(tmp_pat
     await bridge.close()
 
 
+# A client's WebSocket default (1 MiB) closed the session on multi-megabyte
+# Out[n] cards (#685); one value card stays far below it.
+_VALUE_CARD_BUDGET = 64 * 1024
+
+
+def _wrapped(value: Any, depth: int) -> Any:
+    """``value`` inside ``depth`` one-item lists: small as data, wide once indented."""
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        list(range(1_000_000)),
+        {f"k{i}": i for i in range(200_000)},
+        [[i] for i in range(100_000)],
+        dict.fromkeys(range(500), "y" * 9_000),
+        ["\u20ac\U0001f600" * 5_000] * 200,
+        _wrapped(list(range(950)), 15),
+    ],
+    ids=[
+        "long_list",
+        "wide_dict",
+        "nested_lists",
+        "medium_strings",
+        "multibyte_strings",
+        "deep_layout",
+    ],
+)
+async def test_a_large_value_card_is_bounded_as_a_whole(tmp_path, value):
+    """Every string being capped is not enough: a container is bounded in total."""
+    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    client = _RecordingClient()
+    bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
+
+    agent.event_manager.add(
+        ToolCallEvent(tool_call_id="t1", name="execute_python", arguments={"code": "x"})
+    )
+    agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="t1",
+            execution_status=ResultStatus.COMPLETE,
+            execution_count=1,
+            value=value,
+        )
+    )
+    await bridge.flush()
+
+    card = next(u for _, u in client.updates if isinstance(u, ToolCallProgress))
+    wire = card.model_dump_json(by_alias=True, exclude_none=True).encode()
+    assert len(wire) <= _VALUE_CARD_BUDGET, len(wire)
+    text = "".join(str(update) for _, update in client.updates)
+    assert "Out[1]: " in text and ("len=" in text or "omitted" in text), text[-500:]
+    await bridge.close()
+
+
+async def test_a_small_value_card_shows_the_whole_value(tmp_path):
+    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    client = _RecordingClient()
+    bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
+
+    agent.event_manager.add(
+        ToolCallEvent(tool_call_id="t1", name="execute_python", arguments={"code": "x"})
+    )
+    agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="t1",
+            execution_status=ResultStatus.COMPLETE,
+            execution_count=1,
+            value={"a": 1, "b": [1, 2, 3], "c": "text"},
+        )
+    )
+    await bridge.flush()
+
+    text = "".join(str(update) for _, update in client.updates)
+    assert "Out[1]: {'a': 1, 'b': [1, 2, 3], 'c': 'text'}" in text, text
+    await bridge.close()
+
+
 async def test_synthetic_text_replies_are_not_rendered_as_python_runs(tmp_path):
     """codeact turns a prose-only reply into a synthetic execute_python call.
 
@@ -537,4 +628,72 @@ async def test_a_dead_pump_fails_flush_instead_of_hanging(tmp_path):
 
     # And teardown must not hang either.
     await asyncio.wait_for(bridge.close(), timeout=5)
+    await agent.close()
+
+
+async def test_bridge_shows_partial_output_on_cancelled_card(tmp_path):
+    """A cancelled cell's stdout/stderr (recorded by core as a CANCELLED
+    PythonOutput) stays visible on the card fail_open_tools closes."""
+    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    client = _RecordingClient()
+    bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
+
+    agent.event_manager.add(
+        ToolCallEvent(
+            tool_call_id="call-1",
+            name="execute_python",
+            arguments={"code": "print('half'); await asyncio.sleep(30)"},
+        )
+    )
+    agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="call-1",
+            execution_status=ResultStatus.CANCELLED,
+            execution_count=1,
+            stdout="half\n",
+        )
+    )
+    await bridge.flush()
+    await bridge.fail_open_tools("Stopped at your request.", title="Cancelled")
+    await bridge.flush()
+
+    progress = [
+        cast(ToolCallProgress, update)
+        for _, update in client.updates
+        if isinstance(update, ToolCallProgress)
+    ]
+    assert len(progress) == 1  # the CANCELLED output did not close the card early
+    assert progress[0].title == "Cancelled"
+    assert progress[0].status == "failed"
+    assert progress[0].content is not None
+    output = _content_text(cast(ContentToolCallContent, progress[0].content[1]))
+    assert output == "```text\nhalf\n\nStopped at your request.\n```"
+    await bridge.close()
+    await agent.close()
+
+
+async def test_bridge_keeps_streamed_terminal_output_on_force_closed_card(tmp_path):
+    """A terminal command still running when fail_open_tools closes its card keeps
+    the output it streamed, with the reason below it."""
+    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    client = _RecordingClient()
+    bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
+
+    agent.event_manager.add(
+        TerminalCommandStarted(
+            command_id="cmd-1", command="make build", working_directory=str(tmp_path)
+        )
+    )
+    agent.event_manager.add(TerminalCommandOutput(command_id="cmd-1", stdout="step 1 of 3\n"))
+    await bridge.flush()
+    await bridge.fail_open_tools("Stopped at your request.", title="Cancelled")
+    await bridge.flush()
+
+    closed = cast(ToolCallProgress, client.updates[-1][1])
+    assert closed.title == "Cancelled"
+    assert closed.status == "failed"
+    assert closed.content is not None
+    text = cast(ContentToolCallContent, closed.content[0]).content.text
+    assert text == "step 1 of 3\n\nStopped at your request."
+    await bridge.close()
     await agent.close()
