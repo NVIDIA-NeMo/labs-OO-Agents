@@ -309,8 +309,28 @@ def _scrub_value(value: Any) -> tuple[Any, int]:
 # OpenTelemetry SpanProcessor
 # ---------------------------------------------------------------------------
 try:
+    from opentelemetry.attributes import BoundedAttributes
     from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
     from opentelemetry.trace import Status
+
+    def _bounded_like(original: Any, scrubbed: dict[str, Any]) -> Any:
+        """Return ``scrubbed`` in the SDK container type of ``original``.
+
+        Exporters read ``.dropped`` from span and event attributes, so a plain
+        dict would break them. The dropped count of ``original`` carries over.
+        No count limit: ``original`` already met it, and the extra
+        ``secrets.redacted_count`` key must not push out a real attribute.
+        """
+        if not isinstance(original, BoundedAttributes):
+            return scrubbed
+        rebuilt = BoundedAttributes(
+            maxlen=None,
+            attributes=scrubbed,
+            immutable=getattr(original, "_immutable", True),
+            max_value_len=getattr(original, "max_value_len", None),
+        )
+        rebuilt.dropped += original.dropped
+        return rebuilt
 
     def _scrub_attributes(attributes: Any) -> tuple[dict[str, Any], int]:
         """Return scrubbed copies of ``attributes`` and the number of redactions."""
@@ -366,12 +386,18 @@ try:
                     new_attributes, n = _scrub_attributes(event.attributes)
                     if n:
                         redacted_count += n
-                        self._set(event, "_attributes", new_attributes)
+                        self._set(
+                            event,
+                            "_attributes",
+                            _bounded_like(getattr(event, "_attributes", None), new_attributes),
+                        )
 
             if redacted_count > 0:
                 stats.record_span()
                 scrubbed["secrets.redacted_count"] = redacted_count
-                self._set(span, "_attributes", scrubbed)
+                self._set(
+                    span, "_attributes", _bounded_like(getattr(span, "_attributes", None), scrubbed)
+                )
                 logger.debug("Scrubbed %d secrets from span %s", redacted_count, span.name)
 
             self._inner.on_end(span)
