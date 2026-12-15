@@ -160,3 +160,23 @@ def test_non_agent_error_spans_record_exception_stacktrace(
 
     [span] = [s for s in read_spans() if s["name"] == span_name]
     _assert_exception_stacktrace(span)
+
+
+def test_stacktrace_is_recorded_when_print_always_flushes(monkeypatch):
+    """A host that replaces ``print`` to pass ``flush=True`` (NeMo Gym does) must not break the capture."""
+    import builtins
+
+    from nooa.tracing._hooks_impl import _exception_stacktrace
+
+    real_print = builtins.print
+
+    def print_always_flushes(*args, **kwargs):
+        kwargs["flush"] = True
+        real_print(*args, **kwargs)
+
+    monkeypatch.setattr(builtins, "print", print_always_flushes)
+    try:
+        raise ValueError("boom")
+    except ValueError as error:
+        text = _exception_stacktrace(error)
+    assert "ValueError: boom" in text
