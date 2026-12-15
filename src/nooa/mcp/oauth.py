@@ -951,7 +951,7 @@ async def _fetch_authorization_server_metadata(
     """
     parsed = urlparse(auth_server)
     origin = f"{parsed.scheme}://{parsed.netloc}"
-    path = parsed.path.rstrip("/")
+    path = _full_path(auth_server).rstrip("/")  # keeps ``;`` parameters (``/t;trusted``)
     urls = [f"{origin}/.well-known/oauth-authorization-server{path}"]
     if path:
         urls.append(f"{origin}/.well-known/openid-configuration{path}")

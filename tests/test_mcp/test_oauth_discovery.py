@@ -1933,3 +1933,23 @@ async def test_pin_refuses_an_issuer_differing_only_in_path_parameters(monkeypat
         )
 
     assert not any("as.example" in str(r.url) for r in seen)
+
+
+@pytest.mark.asyncio
+async def test_metadata_probe_keeps_issuer_path_parameters():
+    """The RFC 8414 probe for ``/t;trusted`` asks for ``/t;trusted``, not ``/t``."""
+    auth_server = "https://as.example/t;trusted"
+    meta = {"issuer": auth_server, "token_endpoint": f"{auth_server}/token"}
+    seen: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(str(request.url))
+        if request.url.raw_path == b"/.well-known/oauth-authorization-server/t;trusted":
+            return httpx2.Response(200, json=meta)
+        return httpx2.Response(404)
+
+    async with _client(handler) as client:
+        result = await oauth._fetch_authorization_server_metadata(client, auth_server)
+
+    assert result == meta
+    assert not any(u.endswith("/oauth-authorization-server/t") for u in seen)
