@@ -952,7 +952,8 @@ async def _fetch_authorization_server_metadata(
             response = await client.get(auth_server + suffix, timeout=5.0)
         except Exception:
             continue
-        if response.status_code == 200:
+        # A redirect to another origin would let that origin supply the metadata.
+        if response.status_code == 200 and _origin(str(response.url)) == _origin(auth_server):
             try:
                 return response.json()
             except Exception:
@@ -982,7 +983,19 @@ def _origin(url: str) -> str:
         return ""
     if not parsed.hostname or "@" in parsed.netloc or port is None:
         return ""
-    return f"{parsed.scheme}://{parsed.hostname.lower()}:{port}"
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parsed.scheme}://{host}:{port}"
+
+
+def _same_server(a: str, b: str) -> bool:
+    """True if ``a`` and ``b`` name the same server: same origin and path (no trailing slash)."""
+    return (
+        _origin(a) != ""
+        and _origin(a) == _origin(b)
+        and (urlparse(a).path.rstrip("/") == urlparse(b).path.rstrip("/"))
+    )
 
 
 def _check_authorization_server(auth_server: str, metadata: dict[str, Any]) -> None:
@@ -1011,6 +1024,9 @@ def _check_authorization_server(auth_server: str, metadata: dict[str, Any]) -> N
                 f"OAuth authorization server {auth_server!r} advertises a non-HTTPS "
                 f"{key} {value!r}; refusing to use it."
             )
+    # Only the token endpoint is bound: it receives codes, secrets and refresh
+    # tokens. The authorize page is a browser redirect, and registration only
+    # hands out a client of the same authorization server.
     token_endpoint = metadata.get("token_endpoint")
     if token_endpoint is not None and _origin(token_endpoint) != _origin(auth_server):
         raise RuntimeError(
@@ -1191,6 +1207,8 @@ async def handle_mcp_oauth(
         authorization_servers = resource_metadata.get("authorization_servers") or []
         if not authorization_servers:
             authorization_servers = await _discover_authorization_servers(client, server_url)
+        if not authorization_servers and authorization_server:
+            authorization_servers = [authorization_server]
 
         if authorization_servers:
             if not isinstance(authorization_servers, list) or not all(
@@ -1199,7 +1217,7 @@ async def handle_mcp_oauth(
                 raise RuntimeError("OAuth discovery returned malformed authorization_servers.")
             named = [s.rstrip("/") for s in authorization_servers]
             pinned = authorization_server.rstrip("/") if authorization_server else None
-            if pinned and pinned not in named:
+            if pinned and not any(_same_server(pinned, s) for s in named):
                 raise RuntimeError(
                     f"MCP server {server_url!r} names OAuth authorization server(s) "
                     f"{named!r}, not the configured {pinned!r}; refusing to use them."
@@ -1231,7 +1249,9 @@ async def handle_mcp_oauth(
         # A refresh token and client secret go only to the issuer that issued them:
         # a server now naming another authorization server gets a fresh sign-in.
         # A token cached before issuers were recorded is trusted only on the MCP
-        # server's own origin, which already receives its access tokens.
+        # server's own origin. Accepted risk: if that origin is compromised it can
+        # collect such a token even when another origin issued it. Re-saving the
+        # token after this refresh records its issuer, which closes the window.
         same_issuer = bool(
             cached
             and auth_server

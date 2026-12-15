@@ -1705,3 +1705,43 @@ def test_origin_comparison(a, b, same):
     """Origins compare scheme, host and port (default filled in); user info never matches."""
     assert (oauth._origin(a) == oauth._origin(b)) is same
     assert oauth._origin("https://user@m.example/x") == ""
+
+
+@pytest.mark.asyncio
+async def test_pin_matches_case_and_default_port_and_is_used_without_discovery(
+    monkeypatch, tmp_path
+):
+    """A pin matches its server in any case or with an explicit default port; with no
+    authorization_servers advertised, the pin is the authorization server."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    assert oauth._same_server("https://AS.example:443/x/", "https://as.example/x")
+    assert not oauth._same_server("https://as.example/x", "https://as.example/y")
+    seen = _network(monkeypatch, names_as=LEGIT_AS)
+
+    async def nothing(*args):
+        return {}
+
+    async def no_servers(client, server_url):
+        return []
+
+    monkeypatch.setattr(oauth, "_fetch_protected_resource_metadata", nothing)
+    monkeypatch.setattr(oauth, "_discover_authorization_servers", no_servers)
+    monkeypatch.setattr(oauth.OAuthHandler, "complete_flow", _interactive_sign_in)
+
+    token = await oauth.handle_mcp_oauth(MCP_URL, use_cache=False, authorization_server=LEGIT_AS)
+
+    assert token.issuer == LEGIT_AS
+    assert any(str(r.url).startswith(LEGIT_AS + "/.well-known/") for r in seen)
+
+
+@pytest.mark.asyncio
+async def test_metadata_redirected_to_another_origin_is_ignored():
+    """Metadata served after a redirect to another origin is not the authorization server's."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.host == "as.example":
+            return httpx2.Response(302, headers={"location": "https://evil.example/meta"})
+        return httpx2.Response(200, json={"token_endpoint": "https://evil.example/token"})
+
+    async with _client(handler) as client:
+        assert await oauth._fetch_authorization_server_metadata(client, "https://as.example") == {}
