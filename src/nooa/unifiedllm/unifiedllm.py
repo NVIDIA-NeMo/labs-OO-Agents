@@ -1310,6 +1310,18 @@ def _instructions_as_developer_item(api_params: dict[str, Any], instructions: st
         api_params["input"] = [developer, *api_params["input"]]
 
 
+def _calibration_instructions(api_params: dict[str, Any], instructions: str | None) -> str | None:
+    """Return all instruction text the request bills: the developer item and any passthrough.
+
+    A caller may still set ``instructions`` through client config or call
+    kwargs; that field is sent as-is and must count toward calibration too.
+    The developer text is already in ``input`` only once, so it is not doubled.
+    """
+    passthrough = api_params.get("instructions")
+    parts = [text for text in (instructions, passthrough) if isinstance(text, str) and text]
+    return "\n\n".join(parts) or None
+
+
 def _update_token_calibration(
     model: str,
     messages: Sequence[dict[str, Any] | LLMResponse | CacheBoundary],
@@ -3765,7 +3777,7 @@ class ResponsesClient(UnifiedLLM):
                 input_messages,
                 usage,
                 tools=api_params.get("tools"),
-                instructions=instructions,
+                instructions=_calibration_instructions(api_params, instructions),
             )
 
         return self._response_from_output(
@@ -3868,7 +3880,7 @@ class ResponsesClient(UnifiedLLM):
                 input_messages,
                 usage,
                 tools=api_params.get("tools"),
-                instructions=instructions,
+                instructions=_calibration_instructions(api_params, instructions),
             )
 
         return self._response_from_output(

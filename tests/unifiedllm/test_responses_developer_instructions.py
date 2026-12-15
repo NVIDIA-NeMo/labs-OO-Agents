@@ -77,3 +77,27 @@ def test_no_system_prompt_adds_no_developer_message(monkeypatch):
     (params,) = captured
     assert "instructions" not in params
     assert params["input"] == [{"role": "user", "content": [{"type": "input_text", "text": "Hi"}]}]
+
+
+def test_calibration_counts_passthrough_instructions_once(monkeypatch):
+    """A passthrough ``instructions`` field is billed input, so calibration counts it."""
+    calibrated = []
+
+    def respond(**kwargs):
+        reply = _reply()
+        reply.usage = {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11}
+        return reply
+
+    monkeypatch.setattr("litellm.responses", respond)
+    monkeypatch.setattr(
+        "nooa.unifiedllm.unifiedllm._update_token_calibration",
+        lambda *args, **kwargs: calibrated.append(kwargs.get("instructions")),
+    )
+    with ResponsesClient("openai/gpt-6.2-sol", api_key="test") as client:
+        client.call([{"role": "user", "content": "Hi"}], instructions="Passthrough")
+        client.call(
+            [{"role": "system", "content": "System"}, {"role": "user", "content": "Hi"}],
+            instructions="Passthrough",
+        )
+
+    assert calibrated == ["Passthrough", "System\n\nPassthrough"]
