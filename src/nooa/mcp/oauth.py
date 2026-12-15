@@ -946,7 +946,8 @@ async def _fetch_authorization_server_metadata(
     """Fetch RFC 8414 authorization-server metadata for ``auth_server``.
 
     Probes the RFC 8414 §3.1 location (well-known segment before the issuer's
-    path) first, then OpenID Connect discovery, then the legacy appended forms.
+    path) first, then OpenID Connect discovery, then the legacy appended forms
+    (OAuth before OpenID Connect, as before).
     Redirects are not followed, so no probe leaves ``auth_server``.
     """
     parsed = urlparse(auth_server)
@@ -956,8 +957,8 @@ async def _fetch_authorization_server_metadata(
     if path:
         urls.append(f"{origin}/.well-known/openid-configuration{path}")
     urls += [
+        f"{auth_server}/.well-known/oauth-authorization-server",  # as before: OAuth first
         f"{auth_server}/.well-known/openid-configuration",
-        f"{auth_server}/.well-known/oauth-authorization-server",
     ]
     for url in dict.fromkeys(urls):
         try:
