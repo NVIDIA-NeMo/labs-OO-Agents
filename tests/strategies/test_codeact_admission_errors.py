@@ -196,7 +196,9 @@ async def test_standalone_admission_failure_preserves_policy_error(strategy_type
 
 @pytest.mark.parametrize("strategy_type", STRATEGIES)
 @pytest.mark.parametrize("entry", ["plugin", "execution"])
-@pytest.mark.parametrize("error_type", [AdmissionCallCapError, ReasoningReplayError, ValueError])
+@pytest.mark.parametrize(
+    "error_type", [AdmissionCallCapError, ReasoningReplayError, SummarizationError, ValueError]
+)
 async def test_prefill_uses_the_same_terminal_rule(strategy_type, entry, error_type):
     """Both raised and executed prefill errors stop only for terminal failure types."""
     failure = error_type("prefill failure")

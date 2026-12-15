@@ -83,8 +83,11 @@ The method call that sent the over-budget request ends with
 `SummarizationError`. Strategies do not retry it, and the runtime's request
 recoveries (for example the context-window recovery) do not handle it. When
 that method was called from a cell of another method, the cell gets the error
-like any other exception; the outer method ends with `SummarizationError` at
-its own next request over the budget. The
+like any other exception and the outer method continues. The outer method
+ends with `SummarizationError` only when a summary of one of its own requests
+fails. When prefill code called that method, the error ends the outer method
+at once, as the other terminal errors do (see
+[LLM admission control](concepts/llm-admission-control.md)). The
 option covers the summary request and the check of its reply, including the
 retry with `tool_choice="none"`: a summary counts as failed only when its last
 attempt fails. If the
