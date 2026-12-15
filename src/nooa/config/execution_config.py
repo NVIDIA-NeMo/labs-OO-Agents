@@ -15,10 +15,7 @@ class ExecutionConfig(BaseModel):
     max_nesting_depth: int = 10  # max agent-in-agent recursion depth
 
     def merge_with(self, other: "ExecutionConfig") -> "ExecutionConfig":
-        if not other.model_fields_set:
-            raise ValueError(
-                "merge_with() received a config with no model_fields_set. "
-                "Was it constructed from model_dump() or model_validate()? "
-                "Config objects must be freshly constructed: ExecutionConfig(field=value)."
-            )
-        return self.model_copy(update={k: getattr(other, k) for k in other.model_fields_set})
+        """Deprecated: ``nooa.config.merge_config(self, other)``, the rule of every config model."""
+        from nooa.config.effective import deprecated_merge_with
+
+        return deprecated_merge_with(self, other)

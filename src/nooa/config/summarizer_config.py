@@ -24,13 +24,10 @@ class TokenBudgetConfig(BaseModel):
     quote_max_chars: int = Field(default=4000, gt=0)
 
     def merge_with(self, other: "TokenBudgetConfig") -> "TokenBudgetConfig":
-        if not other.model_fields_set:
-            raise ValueError(
-                "merge_with() received a config with no model_fields_set. "
-                "Was it constructed from model_dump() or model_validate()? "
-                "Config objects must be freshly constructed: TokenBudgetConfig(field=value)."
-            )
-        return self.model_copy(update={k: getattr(other, k) for k in other.model_fields_set})
+        """Deprecated: ``nooa.config.merge_config(self, other)``, the rule of every config model."""
+        from nooa.config.effective import deprecated_merge_with
+
+        return deprecated_merge_with(self, other)
 
 
 class MethodSummarizerConfig(BaseModel):
@@ -46,10 +43,7 @@ class MethodSummarizerConfig(BaseModel):
     target_chars: int = 1000
 
     def merge_with(self, other: "MethodSummarizerConfig") -> "MethodSummarizerConfig":
-        if not other.model_fields_set:
-            raise ValueError(
-                "merge_with() received a config with no model_fields_set. "
-                "Was it constructed from model_dump() or model_validate()? "
-                "Config objects must be freshly constructed: MethodSummarizerConfig(field=value)."
-            )
-        return self.model_copy(update={k: getattr(other, k) for k in other.model_fields_set})
+        """Deprecated: ``nooa.config.merge_config(self, other)``, the rule of every config model."""
+        from nooa.config.effective import deprecated_merge_with
+
+        return deprecated_merge_with(self, other)

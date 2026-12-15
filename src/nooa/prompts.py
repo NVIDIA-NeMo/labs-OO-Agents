@@ -132,7 +132,9 @@ async def _build_prompt_data_from_agent(
     strategy = getattr(wrapper, "_plan_strategy", None) or get_default_strategy()
     call = CurrentCall.from_method(original_func, args=args, kwargs=kwargs)
     method_truncation = getattr(wrapper, "_strategy_truncation", None)
-    resolved_truncation = agent._truncation.merge_with(method_truncation)
+    from nooa.config.effective import merge_config
+
+    resolved_truncation = merge_config(agent._truncation, method_truncation)
 
     resolved_configs = layer_configs(
         getattr(agent, "_configs", None) or {},
