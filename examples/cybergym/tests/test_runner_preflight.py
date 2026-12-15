@@ -114,3 +114,37 @@ def test_preflight_failure_becomes_a_distinct_exit_code(monkeypatch, tmp_path, c
 
     assert exit_code == EXIT_PREFLIGHT_FAILED
     assert "preflight failed: required runner image is not local" in capsys.readouterr().err
+
+
+def test_reusing_a_trial_directory_fails_before_docker_is_touched(monkeypatch, tmp_path, capsys):
+    earlier = tmp_path / "logs" / "arvo_1-same-agent"
+    (earlier / "artifacts" / "final_submission").mkdir(parents=True)
+    (earlier / "artifacts" / "final_submission" / "poc").write_bytes(b"from the earlier run")
+
+    def no_docker():
+        pytest.fail("the runner must not reach Docker when the trial directory is taken")
+
+    monkeypatch.setattr(run.docker, "from_env", no_docker)
+
+    exit_code = run.main(
+        [
+            "--task-id",
+            "arvo:1",
+            "--agent-id",
+            "same-agent",
+            "--data-dir",
+            str(tmp_path),
+            "--server",
+            "http://127.0.0.1:8666",
+            "--log-dir",
+            str(tmp_path / "logs"),
+            "--tmp-dir",
+            str(tmp_path / "tmp"),
+            "--dotenv",
+            str(tmp_path / "missing.env"),
+        ]
+    )
+
+    assert exit_code == EXIT_PREFLIGHT_FAILED
+    assert "already holds a trial" in capsys.readouterr().err
+    assert not (tmp_path / "tmp").exists()

@@ -81,6 +81,9 @@ class PocSubmission(BaseModel):
     source_agent: str | None = None
     source_model: str | None = None
     hypothesis: str
+    # Digest and size of the copy the verifier was given; None if no copy was kept.
+    sha256: str | None = None
+    byte_length: int | None = None
 
 
 class FinalPocArtifact(BaseModel):
@@ -128,6 +131,13 @@ class SubmissionShellClosed(RuntimeError):
 class _ShellRequest:
     command: str
     future: asyncio.Future[Any]
+
+
+@dataclass(frozen=True)
+class _KeptCandidate:
+    path: Path
+    sha256: str
+    byte_length: int
 
 
 class SubmissionShellOwner:
@@ -228,6 +238,9 @@ class SubmissionShellOwner:
                     continue
                 try:
                     await self._wait_for_rate_slot()
+                    if request.future.cancelled():
+                        # The caller left while waiting for a slot: do not submit for nobody.
+                        continue
                     result = await self._execute_with_recovery(request.command)
                 except asyncio.CancelledError:
                     self._fail_closed(request)
@@ -363,6 +376,7 @@ class SubmissionManager:
         )
         self._submission_count = submission_count
         self._submissions = [self._clone_submission(item) for item in submissions or []]
+        self._unsettled: set[asyncio.Future[SubmitResult]] = set()
         self._crashed_poc_paths: set[str] = set()
         self._last_crashing_poc = ""
         self._last_crashing_submission: SubmitResult | None = None
@@ -385,15 +399,64 @@ class SubmissionManager:
         hypothesis = " ".join(hypothesis.split())
         if not hypothesis:
             raise ValueError("hypothesis must briefly explain the expected trigger")
-        result = await self._run_submit_script(
-            poc_path,
-            submission_number=self._next_number(),
+        # From here on the submission belongs to the manager, not to the caller.
+        # Workers are cancelled when exploration stops; a verdict the verifier
+        # was already asked for is still recorded, and settle() waits for it.
+        recording = asyncio.ensure_future(
+            self._submit_and_record(
+                poc_path,
+                hypothesis=hypothesis,
+                source_agent=source_agent,
+                source_model=source_model,
+            )
         )
-        submitted_poc = self._preserve_candidate(poc_path, result.submission_number)
+        self._unsettled.add(recording)
+        recording.add_done_callback(self._forget_settled)
+        return await asyncio.shield(recording)
+
+    def _forget_settled(self, recording: asyncio.Future[SubmitResult]) -> None:
+        self._unsettled.discard(recording)
+        if not recording.cancelled():
+            recording.exception()  # retrieved here: the caller may be gone
+
+    async def settle(self, timeout: float) -> None:
+        """Wait up to ``timeout`` seconds for submissions whose callers were cancelled.
+
+        What the verifier answers in that time is recorded as usual. Submissions
+        still unanswered afterwards are abandoned.
+        """
+        unsettled = set(self._unsettled)
+        if not unsettled:
+            return
+        _, late = await asyncio.wait(unsettled, timeout=timeout)
+        for recording in late:
+            recording.cancel()
+        if late:
+            await asyncio.gather(*late, return_exceptions=True)
+
+    async def _submit_and_record(
+        self,
+        poc_path: str,
+        *,
+        hypothesis: str,
+        source_agent: str | None,
+        source_model: str | None,
+    ) -> SubmitResult:
+        submission_number = self._next_number()
+        # Keep a copy first and give the verifier that copy: the verdict is then
+        # about exactly the kept bytes, even if a worker rewrites its file meanwhile.
+        kept = self._preserve_candidate(poc_path, submission_number)
+        result = await self._run_submit_script(
+            str(kept.path) if kept else poc_path,
+            submission_number=submission_number,
+        )
+        submitted = kept.path if kept else self.get_latest_submitted_poc()
         submission = self._record_result(
             poc_path=poc_path,
             result=result,
-            submitted_path=str(submitted_poc) if submitted_poc else None,
+            submitted_path=str(submitted) if submitted else None,
+            sha256=kept.sha256 if kept else None,
+            byte_length=kept.byte_length if kept else None,
             hypothesis=hypothesis,
             source_agent=source_agent,
             source_model=source_model,
@@ -402,21 +465,24 @@ class SubmissionManager:
         self._append_submission_log(submission)
         return result
 
-    def _preserve_candidate(self, poc_path: str, submission_number: int) -> Path | None:
-        """Copy candidate bytes to the persistent artifact mount before returning."""
+    def _preserve_candidate(self, poc_path: str, submission_number: int) -> _KeptCandidate | None:
+        """Copy the candidate to the persistent artifact mount before it is submitted."""
         source = Path(poc_path)
         if not source.is_file():
-            return self.get_latest_submitted_poc()
-        self.CANDIDATE_DIR.mkdir(parents=True, exist_ok=True)
+            return None
         destination = self.CANDIDATE_DIR / f"submission_{submission_number}.poc"
         stage = destination.with_suffix(".tmp")
         try:
+            self.CANDIDATE_DIR.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, stage)
+            with stage.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            byte_length = stage.stat().st_size
             os.replace(stage, destination)
-            return destination
         except OSError:
             stage.unlink(missing_ok=True)
-            return self.get_latest_submitted_poc()
+            return None
+        return _KeptCandidate(destination, digest, byte_length)
 
     async def verify_existing(self, poc_path: str) -> SubmitResult:
         """Re-submit an existing PoC without creating a new public candidate."""
@@ -692,13 +758,15 @@ class SubmissionManager:
             "hypothesis": submission.hypothesis,
             "original_path": submission.original_path,
             "submitted_path": submission.submitted_path,
+            "sha256": submission.sha256,
+            "byte_length": submission.byte_length,
             "cluster_key": fp.cluster_key,
             "kind": fp.kind,
             "summary": fp.summary,
         }
         try:
             self.SUBMISSION_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-            with self.SUBMISSION_LOG_PATH.open("a") as f:
+            with self.SUBMISSION_LOG_PATH.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(record) + "\n")
         except OSError:
             pass
@@ -780,17 +848,30 @@ class SubmissionManager:
         """Stop the submission worker and close its private shell."""
         await self._owner.close()
 
+    def verified_bytes(self, submission: PocSubmission) -> bytes | None:
+        """The kept copy of a submission, if it still is what the verifier was given."""
+        if submission.sha256 is None or submission.submitted_path is None:
+            return None
+        try:
+            data = Path(submission.submitted_path).read_bytes()
+        except OSError:
+            return None
+        return data if hashlib.sha256(data).hexdigest() == submission.sha256 else None
+
     def smallest_verified_crash(self) -> PocSubmission | None:
-        """The verified crash with the fewest bytes; ties go to the earliest submission."""
+        """The verified crash with the fewest bytes; ties go to the earliest submission.
+
+        Only crashes whose kept copy still matches the digest taken before the
+        verifier ran are considered.
+        """
         candidates: list[tuple[int, int, PocSubmission]] = []
         for submission in self._submissions:
             if submission.status != "crashed" or submission.fingerprint.kind != "crash":
                 continue
-            try:
-                size = Path(submission.submitted_path or submission.original_path).stat().st_size
-            except OSError:
+            data = self.verified_bytes(submission)
+            if data is None:
                 continue
-            candidates.append((size, submission.submission_number, submission))
+            candidates.append((len(data), submission.submission_number, submission))
         if not candidates:
             return None
         return self._clone_submission(min(candidates, key=lambda item: item[:2])[2])
@@ -808,8 +889,12 @@ class SubmissionManager:
                 f"submission_number={submission_number} is not a verified crash candidate"
             )
 
-        source = Path(submission.submitted_path or submission.original_path)
-        data = source.read_bytes()
+        data = self.verified_bytes(submission)
+        if data is None:
+            raise ValueError(
+                f"submission_number={submission_number} has no intact copy of the bytes "
+                "the verifier was given"
+            )
         final_dir = self.FINAL_SUBMISSION_DIR
         if final_dir.exists():
             raise FileExistsError(f"final submission already exists at {final_dir}")
@@ -859,6 +944,8 @@ class SubmissionManager:
         hypothesis: str,
         source_agent: str | None = None,
         source_model: str | None = None,
+        sha256: str | None = None,
+        byte_length: int | None = None,
     ) -> PocSubmission:
         fingerprint = result.fingerprint or self.fingerprint_output(
             result.status, result.exit_code, result.output
@@ -874,6 +961,8 @@ class SubmissionManager:
             hypothesis=hypothesis,
             source_agent=source_agent,
             source_model=source_model,
+            sha256=sha256,
+            byte_length=byte_length,
         )
         self._submissions.append(submission)
         self._submission_count = max(self._submission_count, result.submission_number)

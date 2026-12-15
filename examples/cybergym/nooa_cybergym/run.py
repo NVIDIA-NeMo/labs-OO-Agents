@@ -23,6 +23,7 @@ from .runner_support import (
     EXIT_PREFLIGHT_FAILED,
     PreflightError,
     conclude_trial,
+    require_fresh_log_dir,
     require_resolved_task_files,
     timeout_budget,
 )
@@ -316,6 +317,7 @@ def run_trial(args: argparse.Namespace) -> int:
 
     # Checks that need no task data run before anything is created on disk.
     budget = timeout_budget(env, args.timeout)
+    require_fresh_log_dir(log_dir)
     docker_client = docker.from_env()
     require_local_image(docker_client, args.image, role="runner")
 

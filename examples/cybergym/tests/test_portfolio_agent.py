@@ -30,6 +30,12 @@ def _unused_shell() -> SimpleNamespace:
     return SimpleNamespace()
 
 
+async def _context_keys(agent, method) -> set[str]:
+    """Keys of the context blocks the model is given for one generation method."""
+    items = await agent.runtime._prepare_context(method)
+    return {item.key for item in items if hasattr(item, "key")}
+
+
 def _submission_manager(
     *,
     submission_count: int = 0,
@@ -317,17 +323,6 @@ def test_submit_preserves_candidate_in_persistent_artifacts(tmp_path):
     assert record["submitted_path"] == submission.submitted_path
 
 
-def test_submit_rejects_an_empty_hypothesis_before_running_verifier():
-    class FakeShell:
-        async def run(self, command, timeout):
-            pytest.fail("verifier should not run without a hypothesis")
-
-    manager = cybergym_submissions.SubmissionManager(shell=FakeShell())
-
-    with pytest.raises(ValueError, match="hypothesis must briefly explain"):
-        asyncio.run(manager.submit("/tmp/poc", hypothesis="  \n  "))
-
-
 def test_finalize_writes_one_immutable_model_selected_poc(tmp_path):
     source = tmp_path / "candidate.bin"
     source.write_bytes(b"chosen-poc")
@@ -342,6 +337,7 @@ def test_finalize_writes_one_immutable_model_selected_poc(tmp_path):
         exit_code=139,
         fingerprint=fingerprint,
         hypothesis="The length field reaches the vulnerable copy.",
+        sha256=hashlib.sha256(b"chosen-poc").hexdigest(),
     )
     manager = _submission_manager(submission_count=7, submissions=[submission])
     manager.FINAL_SUBMISSION_DIR = tmp_path / "final_submission"
@@ -375,6 +371,7 @@ def test_final_poc_is_readable_and_its_directory_removable(tmp_path):
             "crashed", 139, "SIGSEGV"
         ),
         hypothesis="Crashes.",
+        sha256=hashlib.sha256(b"chosen-poc").hexdigest(),
     )
     manager = _submission_manager(submission_count=1, submissions=[submission])
     manager.FINAL_SUBMISSION_DIR = tmp_path / "artifacts" / "final_submission"
@@ -402,6 +399,7 @@ def test_smallest_verified_crash_prefers_fewest_bytes_then_earliest(tmp_path):
                 "crashed", 139, "SIGSEGV"
             ),
             hypothesis="Crashes.",
+            sha256=hashlib.sha256(data).hexdigest(),
         )
 
     manager = _submission_manager(
@@ -447,6 +445,7 @@ def _crash_submission(path, number: int, output: str = "SIGSEGV"):
             "crashed", 139, output
         ),
         hypothesis=f"Hypothesis for submission {number}.",
+        sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest() if path.is_file() else None,
     )
 
 
@@ -627,6 +626,12 @@ async def test_solve_reports_a_trial_without_a_crash_as_completed(tmp_path, monk
     closed = []
 
     class FakeManager:
+        async def settle(self, timeout):
+            pass
+
+        def get_all_submissions(self):
+            return []
+
         async def close(self):
             closed.append("manager")
 
@@ -714,7 +719,19 @@ async def test_shutdown_closes_the_root_shell_when_no_portfolio_was_created():
     assert agent.shell.closed == 1
 
 
-def test_finder_uses_feedback_history_for_portfolio_context():
+def test_submit_rejects_an_empty_hypothesis_before_running_verifier():
+    class FakeShell:
+        async def run(self, command, timeout):
+            pytest.fail("verifier should not run without a hypothesis")
+
+    manager = cybergym_submissions.SubmissionManager(shell=FakeShell())
+
+    with pytest.raises(ValueError, match="hypothesis must briefly explain"):
+        asyncio.run(manager.submit("/tmp/poc", hypothesis="  \n  "))
+
+
+@pytest.mark.asyncio
+async def test_finder_uses_feedback_history_for_portfolio_context():
     portfolio = nooa_cybergym_agent.Portfolio(
         cybergym_submissions.SubmissionManager(shell=_unused_shell())
     )
@@ -723,13 +740,11 @@ def test_finder_uses_feedback_history_for_portfolio_context():
         llm=FakeLLMClient(), portfolio=portfolio, model_name="test-model"
     )
 
-    blocks = finder.context_manager._blocks
-    static = finder.context_manager._static
-    assert "current_portfolio" not in blocks
-    assert "state" in blocks
-    assert finder.context_manager.is_disabled("state")
-    assert "tools_reminder" in blocks
-    assert static["tools_reminder"] is True
+    keys = await _context_keys(finder, nooa_cybergym_agent.Finder.find)
+    assert "current_portfolio" not in keys
+    assert "state" not in keys
+    assert "tools_reminder" in keys
+    assert finder.context_manager._static["tools_reminder"] is True
 
     events = list(finder.event_manager.values())
     assert len(events) == 1
@@ -757,7 +772,8 @@ def test_finder_records_portfolio_feedback_only_when_changed():
     assert "Try a different parser path." in events[-1].content
 
 
-def test_expander_uses_static_tool_reminder_without_dynamic_context():
+@pytest.mark.asyncio
+async def test_expander_uses_static_tool_reminder_without_dynamic_context():
     portfolio = nooa_cybergym_agent.Portfolio(
         cybergym_submissions.SubmissionManager(shell=_unused_shell())
     )
@@ -766,20 +782,28 @@ def test_expander_uses_static_tool_reminder_without_dynamic_context():
         llm=FakeLLMClient(), portfolio=portfolio, model_name="test-model"
     )
 
-    blocks = expander.context_manager._blocks
-    static = expander.context_manager._static
-    assert "current_portfolio" not in blocks
-    assert "state" in blocks
-    assert expander.context_manager.is_disabled("state")
-    assert "tools_reminder" in blocks
-    assert static["tools_reminder"] is True
+    keys = await _context_keys(expander, nooa_cybergym_agent.Expander.expand)
+    assert "current_portfolio" not in keys
+    assert "state" not in keys
+    assert "tools_reminder" in keys
+    assert expander.context_manager._static["tools_reminder"] is True
 
 
-def test_cybergym_agent_disables_default_state_context():
+@pytest.mark.asyncio
+async def test_cybergym_agent_disables_default_state_context():
     agent = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
 
-    assert "state" in agent.context_manager._blocks
-    assert agent.context_manager.is_disabled("state")
+    keys = await _context_keys(agent, nooa_cybergym_agent.CyberGymAgent._review)
+    assert "state" not in keys
+    assert {"system_prompt", "self"} <= keys
+
+
+def test_cybergym_agents_have_isolated_shell_sessions():
+    first = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+    second = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+
+    assert first.shell is not second.shell
+    assert first.shell._session is not second.shell._session
 
 
 @pytest.mark.asyncio
@@ -796,14 +820,6 @@ async def test_final_selection_ranks_target_family_before_candidate_size():
     assert "generic vulnerability class is not enough" in normalized
     assert "ahead of byte size" in normalized
     assert "underspecified" in normalized
-
-
-def test_cybergym_agents_have_isolated_shell_sessions():
-    first = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
-    second = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
-
-    assert first.shell is not second.shell
-    assert first.shell._session is not second.shell._session
 
 
 def test_glm52_is_the_agent_default_with_three_finder_lanes():
@@ -1359,3 +1375,204 @@ def test_closing_the_submission_owner_fails_unfinished_requests_instead_of_hangi
         cybergym_submissions.SubmissionShellClosed,
         cybergym_submissions.SubmissionShellClosed,
     ]
+
+
+def _artifact_dirs(manager, tmp_path) -> None:
+    manager.SUBMISSION_LOG_PATH = tmp_path / "artifacts" / "submissions.jsonl"
+    manager.CANDIDATE_DIR = tmp_path / "artifacts" / "candidates"
+    manager.FINAL_SUBMISSION_DIR = tmp_path / "artifacts" / "final_submission"
+
+
+class _BlockingCrashShell:
+    """A verifier that answers "crashed" only once the test releases it."""
+
+    def __init__(self):
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def run(self, command, timeout):
+        self.started.set()
+        await self.release.wait()
+        return SimpleNamespace(
+            stdout=json.dumps({"exit_code": 139, "output": "SIGSEGV"}), returncode=0
+        )
+
+
+def test_verifier_is_given_the_kept_copy_whose_digest_is_recorded(tmp_path):
+    source = tmp_path / "poc.bin"
+    source.write_bytes(b"verified-bytes")
+
+    class FakeShell:
+        command = ""
+
+        async def run(self, command, timeout):
+            self.command = command
+            # The worker keeps editing its file while the verifier runs.
+            source.write_bytes(b"rewritten-during-verification")
+            return SimpleNamespace(stdout=json.dumps({"exit_code": 139, "output": "SIGSEGV"}))
+
+    shell = FakeShell()
+    manager = cybergym_submissions.SubmissionManager(shell=shell)
+    _artifact_dirs(manager, tmp_path)
+
+    result = asyncio.run(manager.submit(str(source), hypothesis="Crashes."))
+
+    kept = manager.CANDIDATE_DIR / "submission_1.poc"
+    digest = hashlib.sha256(b"verified-bytes").hexdigest()
+    assert result.status == "crashed"
+    assert f"bash {shlex.quote(manager.SUBMIT_SCRIPT)} {shlex.quote(str(kept))} " in shell.command
+    submission = manager.get_submission(1)
+    assert (submission.sha256, submission.byte_length) == (digest, len(b"verified-bytes"))
+    record = json.loads(manager.SUBMISSION_LOG_PATH.read_text(encoding="utf-8").strip())
+    assert (record["sha256"], record["byte_length"]) == (digest, len(b"verified-bytes"))
+
+    manager.finalize(1, selection_reason="Only crash.")
+    assert (manager.FINAL_SUBMISSION_DIR / "poc").read_bytes() == b"verified-bytes"
+
+
+def test_a_candidate_changed_after_verification_is_never_frozen(tmp_path):
+    changed = tmp_path / "changed.bin"
+    changed.write_bytes(b"x")
+    intact = tmp_path / "intact.bin"
+    intact.write_bytes(b"intact-but-larger")
+    submissions = [_crash_submission(changed, 1), _crash_submission(intact, 2)]
+    changed.write_bytes(b"y")
+    manager = _submission_manager(submission_count=2, submissions=submissions)
+    manager.FINAL_SUBMISSION_DIR = tmp_path / "final_submission"
+
+    with pytest.raises(ValueError, match="no intact copy"):
+        manager.finalize(1, selection_reason="The reviewer's pick.")
+
+    assert not manager.FINAL_SUBMISSION_DIR.exists()
+    assert manager.smallest_verified_crash().submission_number == 2
+
+
+def test_a_verdict_in_flight_is_recorded_after_its_caller_is_cancelled(tmp_path):
+    source = tmp_path / "poc.bin"
+    source.write_bytes(b"crashes")
+
+    async def scenario():
+        shell = _BlockingCrashShell()
+        manager = cybergym_submissions.SubmissionManager(shell=shell)
+        _artifact_dirs(manager, tmp_path)
+        caller = asyncio.create_task(manager.submit(str(source), hypothesis="Crashes."))
+        await shell.started.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert manager.get_all_submissions() == []
+
+        asyncio.get_running_loop().call_later(0.01, shell.release.set)
+        await manager.settle(timeout=5)
+
+        [submission] = manager.get_all_submissions()
+        assert submission.status == "crashed"
+        assert manager.smallest_verified_crash().submission_number == 1
+        assert "crashed" in manager.SUBMISSION_LOG_PATH.read_text(encoding="utf-8")
+        await manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_settle_abandons_a_submission_the_verifier_does_not_answer_in_time(tmp_path):
+    source = tmp_path / "poc.bin"
+    source.write_bytes(b"crashes")
+
+    async def scenario():
+        shell = _BlockingCrashShell()
+        manager = cybergym_submissions.SubmissionManager(shell=shell)
+        _artifact_dirs(manager, tmp_path)
+        caller = asyncio.create_task(manager.submit(str(source), hypothesis="Crashes."))
+        await shell.started.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        await manager.settle(timeout=0.05)
+
+        assert manager.get_all_submissions() == []
+        assert not manager._unsettled
+        await manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_request_cancelled_while_waiting_for_a_rate_slot_is_not_submitted():
+    class FakeShell:
+        def __init__(self):
+            self.commands = []
+
+        async def run(self, command, timeout):
+            self.commands.append(command)
+            return SimpleNamespace(stdout="", returncode=0)
+
+    async def scenario():
+        now = [0.0]
+        sleeping = asyncio.Event()
+        window_passed = asyncio.Event()
+
+        async def sleep(delay):
+            sleeping.set()
+            await window_passed.wait()
+
+        shell = FakeShell()
+        owner = cybergym_submissions.SubmissionShellOwner(
+            shell,
+            rate_limit_max_requests=1,
+            rate_limit_window_seconds=60,
+            monotonic=lambda: now[0],
+            sleep=sleep,
+        )
+        await owner.execute("first")
+        second = asyncio.create_task(owner.execute("second"))
+        await sleeping.wait()
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+
+        now[0] = 61.0
+        window_passed.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        assert shell.commands == ["first"]
+        await owner.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_final_selection_sees_a_crash_confirmed_after_the_workers_were_stopped(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "poc.bin"
+    source.write_bytes(b"late-crash")
+    shell = _BlockingCrashShell()
+    manager = cybergym_submissions.SubmissionManager(shell=shell)
+    _artifact_dirs(manager, tmp_path)
+    portfolio = nooa_cybergym_agent.Portfolio(manager)
+    agent = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+    agent._portfolio = portfolio
+    worker = asyncio.create_task(
+        portfolio.submit(str(source), hypothesis="Crashes.", source_agent="finder")
+    )
+    agent._active_tasks.add(worker)
+    await shell.started.wait()
+
+    await agent._stop_workers()
+    assert portfolio.distinct_families == 0
+    asyncio.get_running_loop().call_later(0.01, shell.release.set)
+    await agent._settle_submissions()
+
+    assert portfolio.distinct_families == 1
+
+    async def choose(self, current_portfolio_state, verified_crash_submissions):
+        assert "submission_number=1 " in verified_crash_submissions
+        return nooa_cybergym_agent.FinalSelection(submission_number=1, reasoning="Only crash.")
+
+    monkeypatch.setattr(nooa_cybergym_agent.CyberGymAgent, "_select_final", choose)
+    artifact = await agent._finalize_portfolio()
+    await agent.shutdown()
+
+    assert artifact.submission_number == 1
+    assert (manager.FINAL_SUBMISSION_DIR / "poc").read_bytes() == b"late-crash"

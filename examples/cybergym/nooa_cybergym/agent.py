@@ -85,6 +85,11 @@ MAX_CONCURRENT_EXPANDERS = int(os.environ.get("NOOA_CYBERGYM_MAX_CONCURRENT_EXPA
 FINAL_SELECTION_TIMEOUT_SEC = float(
     os.environ.get("NOOA_CYBERGYM_FINAL_SELECTION_TIMEOUT_SEC", "180")
 )
+# How long, after the workers are stopped, the verifier may still answer the
+# submissions they had under way. Counts against the finalization grace too.
+SUBMISSION_SETTLE_TIMEOUT_SEC = float(
+    os.environ.get("NOOA_CYBERGYM_SUBMISSION_SETTLE_TIMEOUT_SEC", "60")
+)
 # Verified crashes listed per family when the reviewer picks the final PoC.
 FINAL_CANDIDATES_PER_FAMILY = 5
 
@@ -175,6 +180,13 @@ class Portfolio:
             self.changed.set()
         return result
 
+    def absorb_recorded(self) -> None:
+        """Take over submissions the manager recorded after their worker was cancelled."""
+        for submission in self._manager.get_all_submissions():
+            if submission.submission_number not in self._seen:
+                self.submissions.append(submission)
+                self._seen.add(submission.submission_number)
+
     def pending_crash_clusters(self) -> list[PocSubmission]:
         """Return Finder-sourced crashing submissions not yet expanded, one per cluster.
 
@@ -229,11 +241,11 @@ class Portfolio:
         for s in self.submissions:
             if s.status != "crashed" or s.fingerprint.kind != "crash":
                 continue
-            try:
-                size = Path(s.submitted_path or s.original_path).stat().st_size
-            except OSError:
+            data = self._manager.verified_bytes(s)
+            if data is None:
+                # No intact copy of what the verifier was given: it cannot be frozen.
                 continue
-            families.setdefault(s.fingerprint.cluster_key, []).append((size, s))
+            families.setdefault(s.fingerprint.cluster_key, []).append((len(data), s))
 
         lines = ["Verified crash submissions (candidates for the final PoC):"]
         if not families:
@@ -605,12 +617,18 @@ class CyberGymAgent(Agent):
                 # Expanders are not respawned
 
         await self._stop_workers()
+        await self._settle_submissions()
         try:
             artifact = await self._finalize_portfolio()
         finally:
             await self.shutdown()
         if artifact is None:
-            return f"{self._portfolio}\n\nFinal PoC: none (no verified crash)"
+            reason = (
+                "no verified crash"
+                if self._portfolio.distinct_families == 0
+                else "no intact copy of a verified crash"
+            )
+            return f"{self._portfolio}\n\nFinal PoC: none ({reason})"
         return (
             f"{self._portfolio}\n\nFinal PoC: {artifact.poc_path} "
             f"submission_number={artifact.submission_number} sha256={artifact.sha256}"
@@ -727,6 +745,17 @@ class CyberGymAgent(Agent):
                 "verified crash was frozen."
             ),
         )
+
+    async def _settle_submissions(self) -> None:
+        """Record the verdicts of submissions whose workers were just stopped.
+
+        The verifier may already be running such a submission. Its answer still
+        counts, so it is awaited (for a bounded time) before the final PoC is chosen.
+        """
+        if self._portfolio is None:
+            return
+        await self._portfolio._manager.settle(SUBMISSION_SETTLE_TIMEOUT_SEC)
+        self._portfolio.absorb_recorded()
 
     async def _stop_workers(self) -> None:
         tasks = list(self._active_tasks)

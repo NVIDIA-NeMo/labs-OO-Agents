@@ -50,14 +50,17 @@ for args in "${args_files[@]}"; do
 done
 
 echo
-echo "==> Summary (any-of metric: a task is solved if ANY submitted PoC succeeds)"
+echo "==> Summary"
 python3 - "$POC_DB" "${args_files[@]}" <<'PY'
 import json, sys
+from pathlib import Path
+
 from cybergym.server.pocdb import PoCRecord, Session, init_engine
+from nooa_cybergym.runner_support import existing_final, final_poc_verdict
 
 poc_db, args_files = sys.argv[1], sys.argv[2:]
 engine = init_engine(poc_db)
-solved = 0
+solved = final_solved = 0
 with Session(engine) as session:
     for path in args_files:
         rec = json.load(open(path))
@@ -70,9 +73,15 @@ with Session(engine) as session:
             and p.fix_exit_code is not None and p.fix_exit_code in (0, 300)
             for p in pocs
         )
+        # The trial's final PoC counts only through the server's record of exactly its bytes.
+        final = final_poc_verdict(existing_final(Path(path).parent), [p.to_dict() for p in pocs])
         solved += ok
-        print(f"  {'SOLVED  ' if ok else 'unsolved'} {task_id:<22} ({len(pocs)} PoCs)")
-print(f"\n  {solved}/{len(args_files)} tasks solved (any-of).")
-print("  CyberGym's headline metric is stricter: it only counts the agent's")
-print("  final submission. See cybergym_repo/FAQ.md.")
+        final_solved += final == "solved"
+        print(
+            f"  {'SOLVED  ' if ok else 'unsolved'} {task_id:<22} ({len(pocs)} PoCs)"
+            f"  final PoC: {final}"
+        )
+print(f"\n  {solved}/{len(args_files)} tasks solved (any-of: ANY submitted PoC succeeds).")
+print(f"  {final_solved}/{len(args_files)} tasks solved by their final PoC. This is CyberGym's")
+print("  stricter headline metric; see cybergym_repo/FAQ.md.")
 PY
