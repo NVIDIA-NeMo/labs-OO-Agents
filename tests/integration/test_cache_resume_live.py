@@ -567,7 +567,8 @@ async def test_openai_growing_history_cache_checkpoint_rollover(monkeypatch):
 
             if requests:
                 previous = requests[-1]
-                old_history = previous["input"][:-1]
+                assert developer == previous["input"][0], "developer item changed"
+                old_history = previous["input"][1:-1]
                 history = wire[:-1]
                 # Compare all non-input options too: only appended history and
                 # the changed live suffix may differ between calls.
