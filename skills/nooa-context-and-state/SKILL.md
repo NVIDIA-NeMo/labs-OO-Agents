@@ -1,6 +1,6 @@
 ---
 name: nooa-context-and-state
-description: Manage what a NOOA agent sees and remembers — context blocks, event history and queries, history summarization, and persistent memory/storage. Use when pinning information into the system prompt, querying past events, bounding context growth in long conversations, or persisting agent state.
+description: Manage what a NOOA agent sees and remembers — context blocks (self.context, Context values, class/method/scoped/skill blocks), event history, history summarization, and persistent memory/storage. Use when pinning information into every prompt, inspecting past events, bounding context growth in long conversations, or persisting agent state. For changing what a request contains beyond adding blocks (history selection, built-in blocks, cache placement), see nooa-context-views.
 compatibility: nooa package
 ---
 
@@ -8,7 +8,7 @@ compatibility: nooa package
 
 Every agent has two managers, always present, hidden from the LLM by default:
 
-- `agent.context_manager` (`ContextManager`) — named **context blocks** rendered into the system prompt each turn.
+- `agent.context_manager` (`ContextManager`) — named **context blocks** included in every request (see Context blocks).
 - `agent.event_manager` (`EventManager`) — the **event history** (tasks, messages, code executions, LLM calls).
 
 Their agent-facing APIs are `self.context` (`ContextApi`) and `self.events` (`EventsApi`). To let the *LLM* see and manage them, opt in per subclass:
@@ -27,65 +27,91 @@ Do NOT re-declare `context`/`events` as class annotations to unhide them — use
 
 ## Context blocks
 
-Blocks appear as labelled SYSTEM sections, visible across all method calls on
-the instance (per-instance only — subagents don't inherit them). They are not
-the only information retained between turns of an active generation call: the
-current task description stays present, and event history carries messages,
-generated code, tool results, and printed output. Event history can later be
-filtered, summarized, or evicted as it grows; a context block is rendered again
-each turn and is not removed by history summarization. Context is eager prompt
-input, not general-purpose object storage. Use it only for bounded information
-that must remain continuously visible.
+A context block is a named piece of information included in the requests
+of every method call on this instance (subagents don't inherit them). The
+current task, generated code and tool results live in the event history
+instead, which can be summarized as it grows; a block is rendered again each
+turn and is not removed by summarization. Use blocks only for bounded
+information that must stay visible: plans, decisions, live status.
+
+Blocks are one source the strategy's **context view** reads. The view also
+builds blocks of its own (system prompt, `self`, `state`, strategy
+instructions) and decides ordering, history and cache placement; see
+`nooa-context-views`.
+
+### Values
+
+| Value | Content | Placement |
+|---|---|---|
+| `"text"` | Fixed | Live (after the cached prefix) |
+| `Context("text", prefix=True)` | Fixed | Cacheable prefix |
+| `Context(expr="self.x()")` | Re-evaluated every turn | Live |
+| `Context(expr="self.x()", prefix=True)` | Re-evaluated every turn | Cacheable prefix (only if its value rarely changes) |
+| `None` | Suppresses a user or skill block, or one set by `@strategy(context=...)` or `ScopedContext` | — |
+
+`value` and `expr` are mutually exclusive; `expr` is checked for valid Python
+when the `Context` is created. Put only stable content in the prefix: a change
+there invalidates the provider cache for everything after it. How live blocks
+reach the model (snapshot events every N turns by default, or fresh on every
+turn) is the view's `live_context` policy; see `nooa-context-views`.
+
+### Where to set them (same dict shape everywhere)
 
 ```python
-from nooa import Context
-
-# Fixed content in the stable, provider-cache-friendly prefix
-self.context["plan"] = Context(plan.format(), prefix=True)
-
-# Live expression re-evaluated every LLM turn in the volatile suffix
-self.context["progress"] = Context(expr="self.format_project_state()")
-
-# Fixed literal in the volatile suffix (the bare-value shorthand)
-self.context["latest_decision"] = "Use the canary deployment."
-
-# Remove
-del self.context["plan"]           # or self.context.pop("plan")
-
-# Class-level default blocks
-class MyAgent(
-    Agent,
-    llm=llm,
-    context={"focus": Context(expr="self.topic")},
-): ...
-```
-
-Content and placement are independent: `value` is fixed while `expr` is
-re-evaluated; `prefix=True` requests stable-prefix placement while the default
-uses the volatile suffix. Use docstrings for per-call task instructions and
-context blocks for bounded cross-call facts such as decisions, plans, and live
-status. Method arguments remain the right place for per-call input.
-
-Prefix placement directly affects provider prompt/KV caching. Put only truly
-stable content in the prefix: changing a prefix block invalidates cache reuse
-for that block and everything after it. Keep live or frequently changing blocks
-in the volatile suffix so the stable prefix remains reusable.
-
-The cached renderer automatically marks where that volatile suffix begins.
-This keeps live system context in its original position when UnifiedLLM builds
-provider requests; it does not enable a provider-specific cache policy.
-
-Per-method overrides via `ScopedContext`:
-
-```python
+from nooa import Agent, Context, strategy
 from nooa.context_blocks import ScopedContext
-from nooa import strategy, EventQuery
 
-@strategy(context=ScopedContext(events=EventQuery.current_call()))
-async def solve(self, problem: str) -> str:
-    """Solves with a clean view: only this call's events, no prior history."""
-    ...
+# Class level
+class MyAgent(Agent, llm=llm, context={"role": Context("Security expert", prefix=True)}):
+
+    # One method (also works on standalone @strategy functions)
+    @strategy(context={"focus": "Write comprehensive tests"})
+    async def write_tests(self, code: str) -> str: ...
+
+# Instance level
+agent = MyAgent(context={"focus": "performance analysis"})
+
+# Temporary, for calls inside the block
+with ScopedContext(context={"urgency": "high", "notes": None}):
+    await agent.analyze(data)
+
+# At runtime, in agent code
+self.context["plan"] = Context(plan.format(), prefix=True)
+self.context["progress"] = Context(expr="self.format_project_state()")
+self.context["latest_decision"] = "Use the canary deployment."
+del self.context["plan"]            # or self.context.pop("plan")
 ```
+
+A skill declares one block with `context_block = (key, Context(...))`, shown
+while the skill is active. Its expression runs with `self` bound to the skill
+(`Context(expr="self.status()")`); the prompt labels it with the agent's
+attribute (`self.todo.status()`), so the model can recompute it in code.
+
+### Blocks the view builds
+
+| Key | Content |
+|---|---|
+| `system_prompt` | Agent class docstring |
+| `self` | `doc(type(self))`, the agent's API |
+| `events_api` | Events API guidance, when `self.events` is exposed |
+| `state` | The agent's current field values |
+| `strategy_prompt`, `execution_context`, … | Strategy instructions |
+
+These are not in `self.context`. Storing `self.context["system_prompt"]` adds a
+second block with that name, and `None` under one of these names changes
+nothing. Use the view's options (`CodeActView(state=False)`) or a subclass; see
+`nooa-context-views`.
+
+### Inspecting
+
+```python
+self.context.keys()            # your stored blocks
+self.context.disabled()        # suppressed keys
+self.context.is_enabled("k")
+self.context["progress"]       # the declaration: Context(expr="self.format_project_state()")
+```
+
+To see the full request a method would send, `await nooa.print_prompt(agent.analyze, data)`, or look at a trace.
 
 ## Events
 
@@ -108,12 +134,9 @@ recent = agent.events.query(limit=20)
 errors = agent.events.query(type="Error")
 hits   = agent.events.query(query="timeout")            # text search; regex=True for regex
 
-# Filter what history a method's LLM sees
-from nooa import EventQuery
-EventQuery.current_call()      # only this call
-EventQuery.by_type("Message")
-EventQuery.last_n(50)
-# usable as: class kwarg `event_query=`, agent __init__ kwarg, or ScopedContext(events=...)
+# query() is inspection and also searches archived events; what the model sees
+# is the view's history() (see nooa-context-views).
+active = agent.event_manager.values()
 
 # Subscribe
 agent.event_manager.on("Message", lambda e: print(e.content))
@@ -142,6 +165,9 @@ TokenBudgetSummarizer.install(agent, config=TokenBudgetConfig(max_tokens=context
 
 Summarizers are themselves agents; they inherit the host agent's LLM by default. `agent.context_stats` reports context-window usage.
 
+Token-budget compaction summarizes stored events independently of the context view.
+Views may separately compress selected prompt content without replacing stored history.
+
 ## Persistent state
 
 ```python
@@ -167,15 +193,21 @@ See `examples/advanced/memory.py` and `examples/quickstart/12_memory.py`.
 
 - Context blocks and events are **per-instance**. Subagents start empty — pass data explicitly (constructor args, shared dataclasses).
 - Expression blocks are evaluated every turn — keep them cheap and bounded (a huge `self.render_everything()` bloats every prompt).
-- `self.context["k"] = None` suppresses a block from prompt rendering. Use
-  `del self.context["k"]` / `.pop("k")` to remove a user block entirely.
+- Reading an expression block returns its declaration, not a value:
+  `self.context["progress"]` is `Context(expr="self.format_project_state()")`.
+  Call `self.format_project_state()` for the current value.
+- `self.context["k"] = None` suppresses a user, skill, `@strategy(context=...)` or `ScopedContext`
+  block from prompt rendering. Use `del self.context["k"]` / `.pop("k")` to
+  remove a user block entirely.
 - A bare `self.context["k"] = value` is fixed content in the volatile suffix.
   Use `Context(value, prefix=True)` for stable, cache-friendly content.
-- `set_static()`, `set_dynamic()`, and `DynamicContext` are legacy APIs. They
-  still work, but the unified `Context(value=...|expr=..., prefix=...)` API is
-  the current interface.
+- Legacy APIs still work but emit `DeprecationWarning`:
+  `set_static("k", v)` → `self.context["k"] = Context(v, prefix=True)`;
+  `set_dynamic("k", e)` → `Context(expr=e)`; `disable("k")` →
+  `self.context["k"] = None`; `DynamicContext(e)` → `Context(expr=e)`.
 
 ## Related skills
 
+- `nooa-context-views` — what a request contains: views, history selection, built-in blocks, live context, cache placement.
 - `nooa-agent-authoring` — the core authoring model this builds on.
 - `nooa-capturing-traces` — events vs spans: traces are the observability view of the same run.

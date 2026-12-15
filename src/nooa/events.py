@@ -375,7 +375,6 @@ class BeforeAgentCall(EventBase):  # type: ignore[misc]
     _role: ClassVar[Role] = Role.RUNTIME_EVENT
 
     method_name: Annotated[str, Field(description="Name of the agent method being invoked")]
-    call_id: Annotated[str, Field(description="Unique ID for this agent-method call")]
     parent_call_id: str | None = Field(
         default=None, description="Nearest traced ancestor call ID, or None at the top level"
     )
@@ -395,7 +394,6 @@ class AfterAgentCall(EventBase):  # type: ignore[misc]
     _role: ClassVar[Role] = Role.RUNTIME_EVENT
 
     method_name: Annotated[str, Field(description="Name of the agent method that was invoked")]
-    call_id: Annotated[str, Field(description="Unique ID for this agent-method call")]
     parent_call_id: str | None = Field(
         default=None, description="Nearest traced ancestor call ID, or None at the top level"
     )
@@ -635,6 +633,15 @@ class Summary(EventBase):  # type: ignore[misc]
 
     _role: ClassVar[Role] = Role.ASSISTANT  # LLM's own recap of past actions
 
+    source_call_ids: list[str] = Field(
+        repr=False, description="Sorted call IDs covered by this summary"
+    )
+
+    @property
+    def related_call_ids(self) -> frozenset[str]:
+        """Union of calls represented by the collapsed source events."""
+        return frozenset(self.source_call_ids)
+
     # The tag for this summary event (e.g., "2..40") - REQUIRED
     summary_tag: Annotated[
         str,
@@ -660,7 +667,7 @@ class SystemPrompt(EventBase):  # type: ignore[misc]
     Fired by ``runtime.generate()`` right after the messages list is
     built. Carries the rendered ``messages[0].content`` (the static
     system prompt: strategy prompt + ``doc(self)`` + static context
-    blocks). The trailing dynamic-context envelope is captured
+    blocks). The rendered trailing dynamic-context blocks are captured
     separately on :class:`LLMResponse.dynamic_context`.
 
     Uses ``Role.RUNTIME_EVENT`` to keep it out of LLM context — this is
@@ -727,10 +734,6 @@ class ExecutionResult(BaseModel):
 
     stdout: str = Field(default="", description="Captured stdout from execution")
     stderr: str = Field(default="", description="Captured stderr from execution")
-    truncation_reasons: list[str] = Field(
-        default_factory=list,
-        description="Formatting omissions reported by an isolated execution worker",
-    )
     error: Exception | None = Field(default=None, description="Exception if execution failed")
     signal: ExecutionSignal | None = Field(
         default=None, description="Control flow signal (not an error), e.g. return_result()"
@@ -746,7 +749,7 @@ class ExecutionResult(BaseModel):
         default_factory=dict,
         description=(
             "Kept for compatibility, always empty from the runtime: in-process cells bind "
-            "into their ExecutionNamespace (read its globals), and a sandbox worker keeps its own"
+            "into their ExecutionNamespace (read its globals)"
         ),
         exclude=True,
     )
@@ -759,7 +762,7 @@ class ExecutionResult(BaseModel):
         default=0,
         description=(
             "Number of wrapper lines before user code (for traceback adjustment); "
-            "sandbox only, 0 in-process"
+            "0 for the in-process cell engine"
         ),
     )
     cancelled: bool = Field(

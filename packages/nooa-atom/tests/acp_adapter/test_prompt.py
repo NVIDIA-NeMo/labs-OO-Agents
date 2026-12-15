@@ -9,6 +9,7 @@ import pytest
 from acp import RequestError, resource_link_block, text_block
 from acp.schema import (
     AgentMessageChunk,
+    AudioContentBlock,
     ImageContentBlock,
     Implementation,
     ToolCallProgress,
@@ -72,7 +73,9 @@ async def test_prompt_rejects_empty_text_and_unsupported_blocks(make_adapter, wo
     session_id = await _new(adapter, workspace)
     for blocks in (
         [text_block("   ")],
-        [ImageContentBlock(type="image", data="AAAA", mime_type="image/png")],
+        [AudioContentBlock(type="audio", data="AAAA", mime_type="audio/wav")],
+        # An image block is taken (test_image_prompt.py), but not one without data.
+        [ImageContentBlock(type="image", data="", mime_type="image/png")],
     ):
         with pytest.raises(RequestError) as caught:
             await adapter.prompt(session_id, blocks)
@@ -86,11 +89,11 @@ async def test_prompt_on_an_unknown_session_is_resource_not_found(make_adapter):
     assert caught.value.code == -32002
 
 
-async def test_a_waiting_turn_keeps_the_prompt_open_until_a_later_turn_ends(
+async def test_keep_prompt_open_on_waiting_holds_the_prompt_until_a_later_turn_ends(
     make_adapter, workspace
 ):
     models = ScriptedModels({None: [wait_on("jobs"), reply("All done.")]})
-    adapter = await make_adapter(models)
+    adapter = await make_adapter(models, end_turn_on_waiting=False)
     session_id = await _new(adapter, workspace)
     first = asyncio.create_task(adapter.prompt(session_id, [text_block("start the job")]))
     session = adapter.session(session_id)
@@ -108,6 +111,48 @@ async def test_a_waiting_turn_keeps_the_prompt_open_until_a_later_turn_ends(
 async def _until(predicate) -> None:
     while not predicate():
         await asyncio.sleep(0.01)
+
+
+async def test_end_turn_on_waiting_answers_a_waiting_turn_and_streams_the_later_one(
+    make_adapter, workspace, client
+):
+    models = ScriptedModels(
+        {None: [wait_on("jobs"), reply("The job finished.\n"), reply("Next prompt.\n")]}
+    )
+    adapter = await make_adapter(models, end_turn_on_waiting=True)
+    session_id = await _new(adapter, workspace)
+    session = adapter.session(session_id)
+    jobs = session._agent.queue_manager.queue("jobs")  # a host-declared channel
+    first = await _prompt(adapter, session_id, "start the job")
+    assert first.stop_reason == "end_turn"
+    assert session._waiting == [] and session._futures == {}
+
+    # The job delivers with no prompt open: its turn still reaches the client.
+    await session.submit({"job": "finished"}, channel=jobs.name, source="host")
+    await client.wait_for(
+        lambda: "The job finished.\n\n" in client.texts(AgentMessageChunk, session_id)
+    )
+    await asyncio.wait_for(_until(lambda: session.info.status == "idle"), TIMEOUT)
+
+    second = await _prompt(adapter, session_id, "and now?")
+    assert second.stop_reason == "end_turn"
+    assert client.texts(AgentMessageChunk, session_id)[-1] == "Next prompt.\n\n"
+    assert len(models.llms[None].calls) == 3
+
+
+async def test_end_turn_on_waiting_keeps_stop_working(make_adapter, workspace, client):
+    started, _block = fresh_events()
+    models = ScriptedModels({None: [wait_on("jobs"), cell(BLOCKING_CELL), reply("Back.\n")]})
+    adapter = await make_adapter(models, end_turn_on_waiting=True)
+    session_id = await _new(adapter, workspace)
+    assert (await _prompt(adapter, session_id, "start")).stop_reason == "end_turn"
+    await adapter.cancel(session_id)  # nothing runs and no prompt is open: harmless
+    prompt = asyncio.create_task(adapter.prompt(session_id, [text_block("wait")]))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    await adapter.cancel(session_id)
+    assert (await asyncio.wait_for(prompt, TIMEOUT)).stop_reason == "cancelled"
+    assert (await _prompt(adapter, session_id, "again")).stop_reason == "end_turn"
+    assert client.texts(AgentMessageChunk, session_id)[-1] == "Back.\n\n"
 
 
 async def test_a_second_prompt_during_a_turn_is_queued_for_its_own_turn(make_adapter, workspace):
@@ -522,6 +567,35 @@ async def test_inject_steer_reaches_the_running_turns_next_model_call(
     assert client.texts(UserMessageChunk, session_id) == ["use tabs"]
 
 
+async def test_a_revoke_that_could_not_be_recorded_can_be_repeated(
+    make_adapter, workspace, monkeypatch
+):
+    started, block = fresh_events()
+    models = ScriptedModels({None: [cell(BLOCKING_CELL), reply("Only the first.")]})
+    adapter = await make_adapter(models)
+    session_id = await _new(adapter, workspace)
+    session = adapter.session(session_id)
+    prompt = asyncio.create_task(adapter.prompt(session_id, [text_block("start")]))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    answer = await _inject(adapter, session_id, "queue", "never mind this")
+    revoke = {"sessionId": session_id, "messageId": answer["messageId"]}
+    original = session.handle.events.add
+
+    def failing(event, *args, **kwargs):
+        if type(event).__name__ == "ItemWithdrawn":
+            raise OSError("disk full")
+        return original(event, *args, **kwargs)
+
+    monkeypatch.setattr(session.handle.events, "add", failing)
+    with pytest.raises(OSError):
+        await adapter.ext_method("nooa/session/revoke_inject", revoke)
+    monkeypatch.setattr(session.handle.events, "add", original)
+    assert await adapter.ext_method("nooa/session/revoke_inject", revoke) == {"revoked": True}
+    block.set()
+    assert (await asyncio.wait_for(prompt, TIMEOUT)).stop_reason == "end_turn"
+    assert len(models.llms[None].calls) == 2  # the revoked message started no turn
+
+
 async def test_revoke_takes_back_a_queued_inject(make_adapter, workspace):
     started, block = fresh_events()
     models = ScriptedModels({None: [cell(BLOCKING_CELL), reply("Only the first.")]})
@@ -847,6 +921,36 @@ async def test_cancel_withdraws_pool_steers_no_turn_took_and_says_so(
     assert len(models.llms[None].calls) == 1
     session = adapter.session(session_id)
     assert session.info.status == "idle"
+
+
+async def test_cancel_keeps_a_pool_steer_whose_withdrawal_could_not_be_recorded(
+    make_adapter, workspace, monkeypatch
+):
+    started, _block = fresh_events()
+    models = ScriptedModels({None: [cell(BLOCKING_CELL), reply("Should not run.")]})
+    adapter = await make_adapter(models, client_info=POOL)
+    session_id = await _new(adapter, workspace)
+    session = adapter.session(session_id)
+    prompt = asyncio.create_task(adapter.prompt(session_id, [text_block("first")]))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    await _pool_steer(adapter, session_id, "message a", "steer-a")
+    session.pause_dispatch()  # the message stays queued while the write is failing
+    original = session.handle.events.add
+
+    def failing(event, *args, **kwargs):
+        if type(event).__name__ == "ItemWithdrawn":
+            raise OSError("disk full")
+        return original(event, *args, **kwargs)
+
+    monkeypatch.setattr(session.handle.events, "add", failing)
+    await adapter.cancel(session_id)  # does not raise, and still stops the running turn
+    response = await asyncio.wait_for(prompt, TIMEOUT)
+    assert response.stop_reason == "cancelled"
+    queue = session._agent.queue_manager.get_channel("user_messages")
+    assert queue.qsize() == 1 and len(adapter._unwithdrawn[session_id]) == 1
+    monkeypatch.setattr(session.handle.events, "add", original)
+    await adapter.cancel(session_id)  # the second Stop takes the message back
+    assert queue.qsize() == 0 and not adapter._unwithdrawn.get(session_id)
 
 
 async def test_cancel_during_a_pool_steers_turn_ends_the_prompt_cancelled(

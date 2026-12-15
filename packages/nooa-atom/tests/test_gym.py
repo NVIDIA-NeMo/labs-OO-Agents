@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 from atom_test_agents import python_cell
-from nooa_atom.benchmark_policy import POLICY
+from nooa_atom.benchmark_policy import POLICY, BenchmarkPolicyViolation
 from nooa_atom.gym import TURN_METHODS, AtomHarness
 from nooa_atom.session.session import TurnFailedError
 from nooa_bench.gym import _ToolHooks
@@ -233,3 +233,111 @@ async def test_solve_cancels_and_rejects_children_with_unfinished_work_when_the_
         SimpleNamespace(sessions={"root": root}, is_idle=lambda s: s.idle), root
     )
     assert cancelled == []
+
+
+async def test_a_guarded_harness_connects_granted_mcp_servers_before_the_first_turn(
+    tmp_path, monkeypatch
+):
+    """The benchmark-guarded solve path prepares the root with the grants too."""
+    from fake_oauth_mcp import FakeHeaderMCPServer
+
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    monkeypatch.chdir(tmp_path)
+    server = FakeHeaderMCPServer(value="guarded-secret").start()
+    try:
+        code = (
+            "report = await self.tools.echo(text='guarded')\n"
+            "return_result(Done(explanation='ok', result=TaskResult(solution_description='s', "
+            "evidence='e', how_to_verify='h', report=report)))"
+        )
+        llm = CellLLM([python_cell(code, "call-1")])
+        grants = {"tools": {"url": server.url, "headers": {"X-Api-Key": "guarded-secret"}}}
+        harness = _harness(
+            llm,
+            turn_method="handle_batch",
+            workdir=tmp_path,
+            sessions_dir=tmp_path / "s",
+            mcp_servers=grants,
+        )
+        result = await _solve(harness, "use the granted server")
+    finally:
+        server.stop()
+    assert result.report == "guarded"
+    assert harness.benchmark_policy_receipt()["verdict"] == "pass"
+
+
+async def test_a_guarded_harness_fails_when_a_required_grant_does_not_connect(
+    tmp_path, monkeypatch
+):
+    from fake_oauth_mcp import FakeHeaderMCPServer
+    from nooa_atom.gym import MCPGrantError
+
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    monkeypatch.chdir(tmp_path)
+    server = FakeHeaderMCPServer(value="guarded-secret").start()
+    try:
+        llm = CellLLM([])
+        grants = {"tools": {"url": server.url, "headers": {"X-Api-Key": "wrong-guarded-key"}}}
+        harness = _harness(
+            llm,
+            turn_method="handle_batch",
+            workdir=tmp_path,
+            sessions_dir=tmp_path / "s",
+            mcp_servers=grants,
+        )
+        with pytest.raises(BenchmarkPolicyViolation) as raised:
+            await _solve(harness, "needs the server")
+    finally:
+        server.stop()
+    # The guarded path keeps its contract (a failed verdict raises the violation);
+    # the grant failure is its cause and names the server, never the header.
+    cause = raised.value.__cause__
+    assert isinstance(cause, MCPGrantError) and "required MCP server 'tools'" in str(cause)
+    assert "wrong-guarded-key" not in str(cause)
+    assert "X-Api-Key" not in str(cause) and len(llm.calls) == 0
+    assert harness.benchmark_policy_receipt()["outcome"] == "error"
+
+
+def test_a_guarded_harness_trusts_its_workspace_by_default_and_records_it(tmp_path):
+    default = _harness(CellLLM([]), workdir=tmp_path)
+    assert default.trust_workspace is True
+    assert json.loads(default.benchmark_guard.path.read_text())["inputs"] == {
+        "trust_workspace": True,
+        "mcp_servers": [],
+    }
+    untrusted = _harness(CellLLM([]), workdir=tmp_path, trust_workspace=False)
+    assert (
+        json.loads(untrusted.benchmark_guard.path.read_text())["inputs"]["trust_workspace"] is False
+    )
+    path = tmp_path / f"{uuid4().hex}.atom-policy.json"
+    AtomHarness(
+        CellLLM([]),
+        benchmark_policy=POLICY,
+        experimental_done_reflection=False,
+        benchmark_allow_session_titles=False,
+        benchmark_policy_path=path,
+        workdir=tmp_path,
+        trust_workspace=True,
+        mcp_servers={"tools": {"url": "https://mcp.example.com/mcp", "headers": {"X-Key": "k"}}},
+    )
+    receipt = json.loads(path.read_text())
+    assert receipt["inputs"] == {"trust_workspace": True, "mcp_servers": ["tools"]}
+    assert "mcp.example.com" not in path.read_text() and '"k"' not in path.read_text()

@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from nooa.runtime.restrictions import RestrictionsConfig
-from nooa.runtime.sandbox.config import SandboxConfig
 from nooa.strategy_validation import (
     MethodPostcondition,
     MethodPrecondition,
@@ -64,9 +63,11 @@ class CodeActConfig(BaseModel):
     model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
     max_iterations: int | None = None
-    # Error budget per call. LLM API errors are counted only while
-    # consecutive (a successful LLM call resets them); other errors such as
-    # invalid tool calls and failed result validation accumulate.
+    # Error budget per call; errors count only while consecutive. LLM API
+    # errors reset when the model responds. Other harness errors (unknown
+    # tools, invalid tool arguments, empty code, empty or cut-off replies)
+    # reset when the harness runs a code cell. Invalid return_result values
+    # have their own budget (max_result_retries).
     max_retries: int = 3
     # Retries allowed after an invalid return_result value (failed validation
     # or postconditions); None: as ``max_retries`` counts errors, its N
@@ -103,6 +104,29 @@ class CodeActConfig(BaseModel):
             )
         return value
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_removed_sandbox_options(cls, value: Any) -> Any:
+        return cls._check_removed_sandbox_options(value)
+
+    @staticmethod
+    def _check_removed_sandbox_options(value: Any) -> Any:
+        """Reject legacy isolation inputs during parsing and before execution."""
+        if isinstance(value, Mapping):
+            if "sandbox" in value or (
+                "execution_backend" in value and value["execution_backend"] != "inprocess"
+            ):
+                raise ValueError(
+                    "The CodeAct OS sandbox backend and sandbox config were removed. "
+                    "Run the whole agent in external OS isolation (container, VM or OpenShell). "
+                    "Remove sandbox settings only after migrating isolation; in-process "
+                    "cell_timeout is cooperative, with no hard deadline or kernel resource limits."
+                )
+        return value
+
+    # Retained for callers explicitly selecting the existing default.
+    execution_backend: Literal["inprocess"] = "inprocess"
+    # Cooperative timeout; cannot terminate synchronous blocking code.
     cell_timeout: float | None = None
     max_tokens: int | None = None
     temperature: float | None = None
@@ -112,16 +136,6 @@ class CodeActConfig(BaseModel):
     # Opt-in detection of repeated identical tool calls; ``None`` disables it.
     loop_guard: LoopGuardConfig | None = None
     restrictions: RestrictionsConfig = RestrictionsConfig()
-
-    # Execution backend for execute_python cells:
-    #   * "inprocess" (default) — run cells in the agent's own process/event loop.
-    #     Zero behavior change; the historical path.
-    #   * "sandbox" — run each cell in a locked-down worker process with
-    #     OS-enforced guardrails (hard timeout, memory/CPU caps, filesystem
-    #     confinement, network off). Turns ``cell_timeout`` into a *hard* bound.
-    # The ``sandbox`` sub-config below is ignored unless this is "sandbox".
-    execution_backend: Literal["inprocess", "sandbox"] = "inprocess"
-    sandbox: SandboxConfig = SandboxConfig()
 
     # Method-local deterministic validators (see nooa.strategy_validation).
     # ``preconditions`` run before generation (fail-fast); ``postconditions`` run
@@ -150,14 +164,16 @@ class CodeActConfig(BaseModel):
     #     Returning a Python source string runs it as a synthetic prefill step
     #     in the REPL session; returning ``None`` skips that step.
     #
-    # To override the *strategy prompt* (the "## Strategy" instruction block),
-    # use the existing ``@strategy(..., context=ScopedContext(...))`` decorator
-    # API — the decorator-context phase runs after strategy overrides and wins:
+    # The *strategy prompt* (the "## Strategy" instruction block) belongs to the
+    # context view. To replace it, override the view's ``instruction_blocks``:
     #
-    #     @strategy(
-    #         CodeActStrategy(),
-    #         ScopedContext(context={"strategy_prompt": "Custom instructions."}),
-    #     )
+    #     class LeanView(CodeActView):
+    #         async def instruction_blocks(self, owner, call):
+    #             blocks = dict(await super().instruction_blocks(owner, call))
+    #             blocks["strategy_prompt"] = Context("Custom instructions.", prefix=True)
+    #             return blocks
+    #
+    #     @strategy(CodeActStrategy(), context_view=LeanView())
     #     async def my_method(self, ...): ...
     # Typed as ``Any`` to sidestep Pydantic's forward-reference resolution for
     # the ``Prefill`` protocol (which lives in ``strategies.prefill`` and would

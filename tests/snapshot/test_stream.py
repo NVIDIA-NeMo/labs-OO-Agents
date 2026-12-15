@@ -174,6 +174,19 @@ def _files(folder: OverflowDir) -> list[str]:
     return os.listdir(folder.path)
 
 
+def test_close_delete_removes_a_cut_streams_file(folder: OverflowDir) -> None:
+    """``close(delete=True)``: a cut stream whose path nobody was given keeps no file."""
+    stream = TextStream(unit="bytes", head=3, tail=3, overflow=folder)
+    stream.write(b"0123456789")
+    assert _files(folder)
+
+    text = stream.close(delete=True)
+
+    assert text.full is None and not text.complete
+    assert _files(folder) == []
+    assert render_output(text) == "012\n[... 4 bytes omitted; full output not kept]\n789"
+
+
 def test_overflow_file_holds_everything(folder: OverflowDir) -> None:
     stream = TextStream(unit="bytes", head=3, tail=3, overflow=folder)
     stream.write(b"0123456789")
