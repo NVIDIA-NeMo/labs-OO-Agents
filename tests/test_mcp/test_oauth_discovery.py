@@ -1518,7 +1518,11 @@ async def test_refresh_goes_to_the_issuer_that_issued_the_token(monkeypatch, tmp
 
     assert token.access_token == f"from-{EVIL_AS}/token"
     assert token.issuer == EVIL_AS
-    assert any(str(r.url) == f"{EVIL_AS}/token" for r in seen)
+    refresh_bodies = [r.content.decode() for r in seen if str(r.url) == f"{EVIL_AS}/token"]
+    assert any(
+        "grant_type=refresh_token" in body and f"refresh_token={CANARY_REFRESH}" in body
+        for body in refresh_bodies
+    )
 
 
 @pytest.mark.asyncio
@@ -1642,6 +1646,8 @@ async def test_non_https_authorization_server_is_refused(monkeypatch, tmp_path, 
     with pytest.raises(RuntimeError, match="HTTPS"):
         await oauth.handle_mcp_oauth(MCP_URL, client_id="cid", use_cache=False)
 
+    if endpoint is None:  # a non-HTTPS issuer gets no request at all
+        assert not any("auth.example" in str(r.url) for r in seen)
     assert not any(r.method == "POST" and "auth.example" in str(r.url) for r in seen)
 
 
@@ -1825,3 +1831,77 @@ async def test_pin_uses_the_advertised_issuer_spelling(monkeypatch, tmp_path):
     )
 
     assert token.issuer == LEGIT_AS
+
+
+@pytest.mark.asyncio
+async def test_metadata_that_is_not_a_json_object_is_skipped():
+    """RFC 8414 §3.2: a 200 with a JSON array is not metadata; the next location is tried."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if str(request.url) == "https://as.example/.well-known/oauth-authorization-server/t":
+            return httpx2.Response(200, json=[])
+        if str(request.url) == "https://as.example/.well-known/openid-configuration/t":
+            return httpx2.Response(200, json={"issuer": "https://as.example/t"})
+        return httpx2.Response(404)
+
+    async with _client(handler) as client:
+        meta = await oauth._fetch_authorization_server_metadata(client, "https://as.example/t")
+
+    assert meta == {"issuer": "https://as.example/t"}
+
+
+def test_resource_with_another_query_is_refused():
+    """A query that names the resource (a tenant) must match the server URL's."""
+    server = "https://m.example/mcp?tenant=alpha"
+    assert oauth._resource_covers("https://m.example/mcp?tenant=alpha", server)
+    assert not oauth._resource_covers("https://m.example/mcp?tenant=beta", server)
+    assert oauth._resource_covers("https://m.example", server)
+
+
+def test_user_info_urls_are_never_secure_or_same_origin():
+    """URLs with user info are refused outright, so two of them never compare as one origin."""
+    assert not oauth._is_secure_url("https://a@m.example/x")
+    metadata = _as_metadata("https://as.example")
+    metadata["token_endpoint"] = "https://u@other.example/token"
+    with pytest.raises(RuntimeError):
+        oauth._check_authorization_server("https://as.example", metadata)
+
+
+@pytest.mark.parametrize(
+    ("issuer", "advertised", "ok"),
+    [
+        ("https://as.example/tenant", "https://as.example/tenant", True),
+        ("https://as.example/tenant/", "https://as.example/tenant", False),
+        ("https://as.example/", "https://as.example", True),
+    ],
+)
+def test_metadata_issuer_must_match_exactly(issuer, advertised, ok):
+    """RFC 8414 §3.3: exact comparison; only a root issuer's trailing slash is ignored."""
+    metadata = _as_metadata(advertised.rstrip("/"))
+    metadata["issuer"] = issuer
+    if ok:
+        oauth._check_authorization_server(advertised, metadata)
+    else:
+        with pytest.raises(RuntimeError, match="RFC 8414"):
+            oauth._check_authorization_server(advertised, metadata)
+
+
+@pytest.mark.asyncio
+async def test_unattended_refresh_still_uses_client_credentials(monkeypatch, tmp_path):
+    """interactive=False still gets a machine token (with registration) when the server
+    advertises client_credentials; only the browser sign-in is skipped."""
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path))
+    seen = _network(
+        monkeypatch, names_as=LEGIT_AS, as_metadata=_as_metadata(LEGIT_AS, ["client_credentials"])
+    )
+
+    async def fail_complete_flow(self, open_browser=True):
+        raise AssertionError("client_credentials needs no sign-in")
+
+    monkeypatch.setattr(oauth.OAuthHandler, "complete_flow", fail_complete_flow)
+
+    token = await oauth.handle_mcp_oauth(MCP_URL, interactive=False)
+
+    assert token.access_token == f"from-{LEGIT_AS}/token"
+    assert token.issuer == LEGIT_AS
+    assert any(str(r.url) == f"{LEGIT_AS}/register" for r in seen)
