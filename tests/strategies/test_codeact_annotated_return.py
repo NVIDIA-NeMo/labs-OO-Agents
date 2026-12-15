@@ -101,7 +101,8 @@ class TestAnnotatedReturnTypeDescriptions:
         assert "description" not in result_field
         assert result_field["type"] == "string"
         assert "current `my_method` call for its live inputs" in tool.description
-        assert "not a description, implementation, test, or status report" in tool.description
+        assert "Do not substitute a description, implementation" in tool.description
+        assert "source code and reports are valid when explicitly requested" in tool.description
 
     def test_build_return_result_tool_with_field(self):
         """Test that existing Field descriptions are preserved."""

@@ -1026,16 +1026,17 @@ Standard Python builtins and agent instance (`self`) are available."""
         ## Current call contract
 
         Execute the current method invocation shown in the task. Do not write,
-        redefine, or explain an implementation of that method unless its return
-        type explicitly asks for source code. Other public methods on `self`
+        redefine, or explain an implementation of that method unless its
+        contract explicitly asks for source code. Other public methods on `self`
         are callable tools, not methods you need to implement. Do not call the
         current method again to solve the same task. Treat the current
         parameter variables as the live task: do not substitute invented test
         inputs or redefine the agent class. Compute from those variables and
         return the resulting value.
 
-        Submit the requested return value itself — never a status report saying
-        that work was implemented, completed, or tested. Before returning, check
+        Submit the requested return value itself. Do not substitute a status
+        report saying that work was implemented, completed, or tested unless
+        the method contract explicitly requests such a report. Before returning, check
         the value against the annotated return type. For batch results, preserve
         input order and cardinality unless the method contract says otherwise.
 
@@ -3297,8 +3298,9 @@ Standard Python builtins and agent instance (`self`) are available."""
 
         value_contract = (
             f"The `result` argument is the value returned by the current `{method_name}` "
-            "call for its live inputs, not a description, implementation, test, or status "
-            "report about completing the call. "
+            "call for its live inputs. Do not substitute a description, implementation, "
+            "test, or status report for the requested value; source code and reports "
+            "are valid when explicitly requested by the method contract. "
         )
 
         def return_result(result: Any = None) -> Any:
