@@ -94,12 +94,13 @@ def _load() -> list[ModelSource]:
             # A class or a factory function: call it for the source.
             if isinstance(source, type) or (_check(source) is not None and callable(source)):
                 source = source()
+            # Inside the try: a property that raises skips only this source.
+            reason = _check(source)
+            if reason is None and source.id in seen:
+                reason = f"another source has the id {source.id!r}"
         except Exception:
             logger.warning("Skipped model source %s: it failed to load", entry.name, exc_info=True)
             continue
-        reason = _check(source)
-        if reason is None and source.id in seen:
-            reason = f"another source has the id {source.id!r}"
         if reason is not None:
             logger.warning("Skipped model source %s: %s", entry.name, reason)
             continue
