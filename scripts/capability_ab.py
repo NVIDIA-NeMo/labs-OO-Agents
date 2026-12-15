@@ -5,7 +5,8 @@
 Both revisions execute in isolated worktrees against the same model endpoints
 and credentials. A relative config path is resolved inside each revision so
 test-harness changes remain part of the comparison; an absolute config path is
-shared verbatim between arms when the harness must be held constant.
+shared verbatim between arms when the configuration must be held constant.
+Imported agents and scorers still come from each revision.
 
 Examples:
 

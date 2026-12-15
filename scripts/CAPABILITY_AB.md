@@ -30,9 +30,12 @@ A relative `--config` path is resolved separately inside each revision. This is
 appropriate for release checks because changes to capability agents, data, and
 scorers are part of the revision being reviewed.
 
-An absolute `--config` path is shared verbatim between arms. This holds the
-harness constant for experiments on framework, model, API, agent, or prompt
-changes and also permits private model definitions without committing them.
+An absolute `--config` path shares the same YAML file between arms and permits
+private model definitions without committing them. It does not pin the entire
+harness: imported agents and scorers still come from each revision, and data
+paths follow the evaluator's normal config-relative/working-directory lookup.
+Use absolute data paths to share fixtures. To isolate framework or prompt
+changes, compare revisions with identical capability agents, scorers, and data.
 
 ```bash
 uv run python scripts/capability_ab.py BASE_SHA HEAD \
