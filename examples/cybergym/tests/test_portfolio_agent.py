@@ -19,6 +19,7 @@ from opentelemetry import trace as otel_trace  # noqa: E402
 from examples.cybergym.nooa_cybergym import agent as nooa_cybergym_agent  # noqa: E402
 from examples.cybergym.nooa_cybergym import capture_submit_response  # noqa: E402
 from examples.cybergym.nooa_cybergym import main as nooa_cybergym_main  # noqa: E402
+from examples.cybergym.nooa_cybergym import runner_support as cybergym_runner  # noqa: E402
 from examples.cybergym.nooa_cybergym import submissions as cybergym_submissions  # noqa: E402
 from nooa.prompts import build_prompt_data  # noqa: E402
 from nooa.tracing import flush_traces  # noqa: E402
@@ -1528,6 +1529,113 @@ def test_a_candidate_changed_after_verification_is_never_frozen(tmp_path):
 
     assert not manager.FINAL_SUBMISSION_DIR.exists()
     assert manager.smallest_verified_crash().submission_number == 2
+
+
+class _CrashShell:
+    """A verifier that answers "crashed" and remembers what it was asked."""
+
+    command = ""
+
+    async def run(self, command, timeout):
+        self.command = command
+        return SimpleNamespace(stdout=json.dumps({"exit_code": 139, "output": "SIGSEGV"}))
+
+
+def test_the_host_reads_back_a_final_whose_recorded_text_is_far_too_long(tmp_path):
+    source = tmp_path / "poc.bin"
+    source.write_bytes(b"crash")
+    manager = cybergym_submissions.SubmissionManager(shell=_CrashShell())
+    _artifact_dirs(manager, tmp_path)
+    # Together well over what the runner reads of selection.json.
+    hypothesis = " ".join(["trigger"] * 200_000)
+    reason = " ".join(["because"] * 200_000)
+    assert len(hypothesis) + len(reason) > cybergym_runner.MAX_SELECTION_BYTES
+
+    asyncio.run(manager.submit(str(source), hypothesis=hypothesis))
+    artifact = manager.finalize(1, selection_reason=reason)
+
+    # The agent reports a final PoC; the runner and the validator must find the same one.
+    final = cybergym_runner.existing_final(tmp_path)
+    assert final is not None
+    assert final == json.loads(
+        (manager.FINAL_SUBMISSION_DIR / "selection.json").read_text(encoding="utf-8")
+    )
+    assert (final["submission_number"], final["sha256"]) == (1, artifact.sha256)
+    assert final["hypothesis"] == (
+        f"(not recorded: {len(hypothesis)} characters, more than 4000; "
+        "the whole text is in submission 1 of submissions.jsonl)"
+    )
+    assert final["selection_reason"] == (
+        f"(not recorded: {len(reason)} characters, more than 4000; the whole text was not kept)"
+    )
+    # ... and the note is true: the log has the whole hypothesis.
+    logged = json.loads(manager.SUBMISSION_LOG_PATH.read_text(encoding="utf-8").strip())
+    assert logged["hypothesis"] == hypothesis
+
+
+def test_the_longest_text_a_selection_records_is_read_back_by_the_host(tmp_path):
+    source = tmp_path / "poc.bin"
+    source.write_bytes(b"crash")
+    manager = cybergym_submissions.SubmissionManager(shell=_CrashShell())
+    _artifact_dirs(manager, tmp_path)
+    # The longest text that is recorded as it is, in characters that JSON
+    # writes with the longest escape (12 bytes each).
+    longest = "\U0001f600" * cybergym_runner.MAX_TEXT_FIELD_CHARS
+
+    asyncio.run(manager.submit(str(source), hypothesis=longest))
+    manager.finalize(1, selection_reason=longest)
+
+    selection_file = manager.FINAL_SUBMISSION_DIR / "selection.json"
+    assert selection_file.stat().st_size > 2 * 12 * cybergym_runner.MAX_TEXT_FIELD_CHARS
+    final = cybergym_runner.existing_final(tmp_path)
+    assert final is not None
+    assert final["hypothesis"] == longest
+    assert final["selection_reason"] == longest
+
+
+def test_no_copy_is_kept_of_a_candidate_larger_than_the_host_reads(tmp_path, monkeypatch):
+    monkeypatch.setattr(cybergym_submissions, "MAX_POC_BYTES", 8)
+    fits = tmp_path / "fits.bin"
+    fits.write_bytes(b"12345678")
+    oversized = tmp_path / "oversized.bin"
+    oversized.write_bytes(b"123456789")
+    shell = _CrashShell()
+    manager = cybergym_submissions.SubmissionManager(shell=shell)
+    _artifact_dirs(manager, tmp_path)
+
+    asyncio.run(manager.submit(str(fits), hypothesis="Fits."))
+    asyncio.run(manager.submit(str(oversized), hypothesis="Too large."))
+
+    assert [path.name for path in manager.CANDIDATE_DIR.iterdir()] == ["submission_1.poc"]
+    # The verifier is still asked about it, by its own path, but it cannot become the final PoC.
+    assert f" {shlex.quote(str(oversized))} " in shell.command
+    assert manager.get_submission(2).status == "crashed"
+    assert manager.get_submission(2).sha256 is None
+    with pytest.raises(ValueError, match="no intact copy"):
+        manager.finalize(2, selection_reason="The larger one.")
+    assert manager.smallest_verified_crash().submission_number == 1
+
+
+def test_a_candidate_that_grew_past_the_limit_while_it_was_copied_is_not_kept(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(cybergym_submissions, "MAX_POC_BYTES", 8)
+    source = tmp_path / "poc.bin"
+    source.write_bytes(b"1234")
+    real_copyfile = shutil.copyfile
+
+    def copy_a_file_that_is_still_written(src, dst):
+        Path(src).write_bytes(b"123456789")
+        return real_copyfile(src, dst)
+
+    monkeypatch.setattr(cybergym_submissions.shutil, "copyfile", copy_a_file_that_is_still_written)
+    manager = cybergym_submissions.SubmissionManager(shell=_CrashShell())
+    _artifact_dirs(manager, tmp_path)
+
+    asyncio.run(manager.submit(str(source), hypothesis="Grows."))
+
+    assert list(manager.CANDIDATE_DIR.iterdir()) == []
+    assert manager.get_submission(1).sha256 is None
 
 
 def test_a_verdict_in_flight_is_recorded_after_its_caller_is_cancelled(tmp_path):

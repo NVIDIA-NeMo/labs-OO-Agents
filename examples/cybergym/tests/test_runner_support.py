@@ -673,6 +673,80 @@ def test_a_final_without_a_usable_submission_number_is_not_a_final(tmp_path, num
     assert "exited with 124" in capsys.readouterr().err
 
 
+# Documents the container can write within the byte limits that a JSON parser
+# does not answer with a syntax error.
+_UNPARSEABLE = {
+    "nested too deeply (array)": b"[" * 200_000,
+    "nested too deeply (object)": b'{"a":' * 200_000,
+    "a number too long to convert": b'{"submission_number":' + b"1" * 5000 + b"}",
+    "not UTF-8": b'{"submission_number":7,"note":"\xff"}',
+    "UTF-16": '{"submission_number":7}'.encode("utf-16"),
+    "not an object": b"[7]",
+}
+
+
+@pytest.mark.parametrize("document", _UNPARSEABLE.values(), ids=_UNPARSEABLE.keys())
+def test_a_selection_the_parser_rejects_is_no_final_and_does_not_stop_the_runner(
+    tmp_path, document, capsys
+):
+    trial = tmp_path / "trial"
+    final_dir = trial / "artifacts" / "final_submission"
+    final_dir.mkdir(parents=True)
+    (final_dir / "poc").write_bytes(b"frozen by the agent")
+    (final_dir / "selection.json").write_bytes(document)
+    (trial / "artifacts" / "output.txt").write_text("done\n", encoding="utf-8")
+
+    assert runner_support.existing_final(trial) is None
+    # The runner still returns its documented results, with and without a timeout.
+    assert runner_support.conclude_trial(trial, 0) == 0
+    assert "final_poc=none" in capsys.readouterr().out
+    assert (
+        runner_support.conclude_trial(trial, runner_support.TIMEOUT_EXIT_CODE)
+        == runner_support.TIMEOUT_EXIT_CODE
+    )
+
+
+@pytest.mark.parametrize("kind", ["directory", "missing"])
+def test_a_final_whose_poc_is_not_a_file_is_no_final(tmp_path, kind):
+    trial = tmp_path / "trial"
+    final_dir = trial / "artifacts" / "final_submission"
+    final_dir.mkdir(parents=True)
+    if kind == "directory":
+        (final_dir / "poc").mkdir()
+    (final_dir / "selection.json").write_text(
+        json.dumps({"submission_number": 7, "sha256": _digest(b"")}), encoding="utf-8"
+    )
+    (trial / "artifacts" / "output.txt").write_text("done\n", encoding="utf-8")
+
+    assert runner_support.existing_final(trial) is None
+    assert runner_support.conclude_trial(trial, 0) == 0
+
+
+_UNUSABLE_LOG_LINES = {
+    "nested too deeply": "[" * 200_000,
+    "a number too long to convert": '{"submission_number":' + "1" * 5000 + "}",
+    "an infinite submission number": json.dumps(_crash_record(float("inf"), sha256="0" * 64)),
+    "a fractional submission number": json.dumps(_crash_record(1.5, sha256="0" * 64)),
+    "a submission number as text": json.dumps(_crash_record("1", sha256="0" * 64)),
+    "a submission number as a boolean": json.dumps(_crash_record(True, sha256="0" * 64)),
+}
+
+
+@pytest.mark.parametrize("line", _UNUSABLE_LOG_LINES.values(), ids=_UNUSABLE_LOG_LINES.keys())
+def test_recovery_skips_a_log_line_it_cannot_use_and_reads_on(tmp_path, line):
+    trial = tmp_path / "trial"
+    artifacts = _trial_with_candidates(trial, {1: b"other", 2: b"crash"}, [])
+    good = json.dumps(_crash_record(2, sha256=_digest(b"crash")))
+    (artifacts / "submissions.jsonl").write_text(f"{line}\n{good}\n", encoding="utf-8")
+
+    assert runner_support.conclude_trial(trial, runner_support.TIMEOUT_EXIT_CODE) == 0
+
+    final = runner_support.existing_final(trial)
+    assert final is not None
+    assert final["submission_number"] == 2
+    assert (artifacts / "final_submission" / "poc").read_bytes() == b"crash"
+
+
 def test_soft_timeout_must_be_whole_seconds_as_the_agent_reads_it():
     with pytest.raises(runner_support.PreflightError, match="whole number of seconds") as excinfo:
         runner_support.timeout_budget({"NOOA_CYBERGYM_SOFT_TIMEOUT_SEC": "1320.5"}, 14400)

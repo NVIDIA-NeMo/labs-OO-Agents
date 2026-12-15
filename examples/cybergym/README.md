@@ -142,12 +142,24 @@ never follows a symbolic link there and reads at most 64 MiB of a file in it (1 
 of `selection.json`). It creates each trial's directory itself and refuses a
 `<task>-<agent_id>` that already exists, so every trial needs its own.
 
+A trial keeps a copy of every submitted PoC in `candidates/` and every verifier
+response in full in `verifier_responses/`, and nothing prunes them: its size grows
+with the number of submissions. A PoC larger than 64 MiB is submitted without a
+copy and cannot become the final PoC. Keep run directories on a filesystem with
+room, or a quota, for that. These files hold PoC bytes and raw sanitizer output
+and are readable by whoever can read the run directory, so restrict it as you
+would the PoCs themselves. Once a trial has ended, nothing reads `candidates/`
+and `verifier_responses/` again (Step 4 uses `args.json` and `final_submission/`),
+so they can be deleted to save space.
+
 ### Final PoC
 
 When at least one submitted PoC was verified as a crash, the agent freezes
 exactly one of them as its final PoC in `artifacts/final_submission/`: `poc` holds
 the bytes and `selection.json` records the submission number, SHA-256, crash
-family, and the reason for the choice.
+family, and the reason for the choice. It holds short text only: a hypothesis or
+reason longer than 4000 characters is replaced there by a note (the whole
+hypothesis stays in `submissions.jsonl`).
 
 Before each verifier call the agent copies the candidate to `candidates/` and
 submits that copy. The verdict is logged in `submissions.jsonl` together with the
@@ -260,6 +272,10 @@ The summary reports two metrics per task:
 Both metrics count only the server's records for the trial's own agent ID and
 task. To the server, that pair is the trial: do not reuse an `--agent-id` for the
 same task under another log directory, or the two trials share their records.
+
+A trial recorded before `args.json` had a top-level `task_id` is matched by agent
+ID alone. If that agent ID was used for several tasks, the records of all of them
+count for the trial, so its metrics are not limited to its own task.
 
 The results in the [technical report](Technical_Report.md) are any-of and predate
 final-PoC selection.

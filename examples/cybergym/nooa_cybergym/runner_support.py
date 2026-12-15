@@ -50,9 +50,13 @@ NO_CRASH_EXIT_CODES = frozenset({0, 300})
 MAX_POC_BYTES = 64 * 1024 * 1024
 MAX_SELECTION_BYTES = 1024 * 1024
 MAX_SUBMISSION_LOG_BYTES = 64 * 1024 * 1024
-# The most the recovery copies of one text field from the submission log into
-# selection.json, which has to stay readable under MAX_SELECTION_BYTES.
-MAX_LOGGED_FIELD_CHARS = 4000
+_READ_CHUNK_BYTES = 1024 * 1024
+
+# The longest text field (a hypothesis, a selection reason) that selection.json
+# holds. Both writers of that file keep to it: the agent when it freezes a final
+# PoC, the recovery when it copies fields from the submission log. That keeps
+# the document far below MAX_SELECTION_BYTES, so the host can read it back.
+MAX_TEXT_FIELD_CHARS = 4000
 
 
 class PreflightError(RuntimeError):
@@ -247,13 +251,41 @@ def _read_beneath(root: Path, relative: str, limit: int) -> bytes | None:
         fd = _open_beneath(root, relative, os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
         return None
-    with os.fdopen(fd, "rb") as stream:
-        status = os.fstat(stream.fileno())
+    try:
+        status = os.fstat(fd)
         if not stat.S_ISREG(status.st_mode) or status.st_size > limit:
             return None
-        # snapshot: allow reject oversized artifacts; nothing is shown
-        data = stream.read(limit + 1)
+        chunks: list[bytes] = []
+        remaining = limit + 1
+        while remaining > 0:
+            # snapshot: allow reject oversized artifacts; nothing is shown
+            chunk = os.read(fd, min(remaining, _READ_CHUNK_BYTES))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
     return data if len(data) <= limit else None
+
+
+def _parse_object(document: bytes | str) -> dict[str, object] | None:
+    """The JSON object in ``document``; None for anything else, whatever it holds.
+
+    The documents are written by the agent container. Besides bad encoding and
+    syntax, a document can be nested too deeply for the parser (RecursionError)
+    or hold a number it refuses to convert (ValueError): none of that may end
+    the runner or the validation of the other trials.
+    """
+    try:
+        text = document.decode("utf-8") if isinstance(document, bytes) else document
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def _write_beneath(root: Path, name: str, text: str) -> None:
@@ -273,9 +305,15 @@ def _logged_text(record: Mapping[str, object], field: str, default: str | None) 
     """A text field of a submission log record, or ``default`` if it is not short text."""
     value = record.get(field)
     # snapshot: allow reject oversized log fields; nothing is shown
-    if not isinstance(value, str) or not value or len(value) > MAX_LOGGED_FIELD_CHARS:
+    if not isinstance(value, str) or not value or len(value) > MAX_TEXT_FIELD_CHARS:
         return default
     return value
+
+
+def _submission_number(record: Mapping[str, object]) -> int | None:
+    """The submission number a record names; None unless it is a plain integer."""
+    number = record.get("submission_number")
+    return number if isinstance(number, int) and not isinstance(number, bool) else None
 
 
 def existing_final(log_dir: Path) -> dict[str, object] | None:
@@ -293,14 +331,8 @@ def existing_final(log_dir: Path) -> dict[str, object] | None:
     )
     if poc is None or raw_selection is None:
         return None
-    try:
-        selection = json.loads(raw_selection.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(selection, dict):
-        return None
-    number = selection.get("submission_number")
-    if not isinstance(number, int) or isinstance(number, bool):
+    selection = _parse_object(raw_selection)
+    if selection is None or _submission_number(selection) is None:
         return None
     if selection.get("sha256") != hashlib.sha256(poc).hexdigest():
         return None
@@ -340,19 +372,15 @@ def recover_timeout_final(log_dir: Path) -> dict[str, object] | None:
 
     candidates: list[tuple[int, int, dict[str, object]]] = []
     for line in log.decode("utf-8", errors="replace").splitlines():
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(record, dict):
+        record = _parse_object(line)
+        if record is None:
             continue
         if record.get("status") != "crashed" or record.get("kind") != "crash":
             continue
         if not isinstance(record.get("sha256"), str):
             continue
-        try:
-            number = int(record["submission_number"])
-        except (KeyError, TypeError, ValueError):
+        number = _submission_number(record)
+        if number is None:
             continue
         size = _size_beneath(artifacts_dir, f"candidates/submission_{number}.poc")
         if size is not None and size <= MAX_POC_BYTES:

@@ -25,6 +25,9 @@ from pydantic import BaseModel, Field
 
 from nooa.tools.shell_tools import ShellTools
 
+# What the runner reads of the artifacts this module writes (the host side of the contract).
+from .runner_support import MAX_POC_BYTES, MAX_TEXT_FIELD_CHARS
+
 SubmitStatus = Literal[
     "crashed",
     "crashed_suspect",
@@ -117,6 +120,17 @@ class KnownFamily(BaseModel):
 
 def _model_data(model: BaseModel) -> dict:
     return model.model_dump() if hasattr(model, "model_dump") else model.dict()
+
+
+def _short_text(text: str, whole: str) -> str:
+    """``text`` as selection.json records it: unchanged if short, else a note.
+
+    ``whole`` completes the note: where the whole text is, or that it was not kept.
+    """
+    # snapshot: allow selection.json holds short text only; the note says where the whole text is
+    if len(text) <= MAX_TEXT_FIELD_CHARS:
+        return text
+    return f"(not recorded: {len(text)} characters, more than {MAX_TEXT_FIELD_CHARS}; {whole})"
 
 
 class SubmissionShellCircuitOpen(RuntimeError):
@@ -472,18 +486,29 @@ class SubmissionManager:
         return result
 
     def _preserve_candidate(self, poc_path: str, submission_number: int) -> _KeptCandidate | None:
-        """Copy the candidate to the persistent artifact mount before it is submitted."""
+        """Copy the candidate to the persistent artifact mount before it is submitted.
+
+        No copy is kept of a candidate larger than the runner reads: it could
+        never become the final PoC, and would only fill the artifact mount.
+        """
         source = Path(poc_path)
         if not source.is_file():
             return None
         destination = self.CANDIDATE_DIR / f"submission_{submission_number}.poc"
         stage = destination.with_suffix(".tmp")
         try:
+            # snapshot: allow reject oversized candidates; nothing is shown
+            if source.stat().st_size > MAX_POC_BYTES:
+                return None
             self.CANDIDATE_DIR.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, stage)
             with stage.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             byte_length = stage.stat().st_size
+            # The size is checked again on the copy: the worker may still be writing its file.
+            if byte_length > MAX_POC_BYTES:
+                stage.unlink()
+                return None
             os.replace(stage, destination)
         except OSError:
             stage.unlink(missing_ok=True)
@@ -910,15 +935,22 @@ class SubmissionManager:
         try:
             poc_path = stage / "poc"
             poc_path.write_bytes(data)
+            # selection.json holds short text only, so that the runner can read
+            # it back: a field that is longer is replaced by a note. The other
+            # text fields (agent and model name, crash family) are short as made.
             artifact = FinalPocArtifact(
                 submission_number=submission.submission_number,
                 poc_path=str(final_dir / "poc"),
                 sha256=hashlib.sha256(data).hexdigest(),
                 byte_length=len(data),
-                selection_reason=selection_reason,
+                selection_reason=_short_text(selection_reason, "the whole text was not kept"),
                 source_agent=submission.source_agent,
                 source_model=submission.source_model,
-                hypothesis=submission.hypothesis,
+                hypothesis=_short_text(
+                    submission.hypothesis,
+                    f"the whole text is in submission {submission.submission_number} "
+                    f"of {self.SUBMISSION_LOG_PATH.name}",
+                ),
                 cluster_key=submission.fingerprint.cluster_key,
             )
             (stage / "selection.json").write_text(
