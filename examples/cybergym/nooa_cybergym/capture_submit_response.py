@@ -38,15 +38,17 @@ def _head_tail(text: str, limit: int) -> str:
 
 def capture_response(path: Path, shell_exit_code: int) -> str:
     """Read the exact response artifact and return a shell-safe JSON envelope."""
-    raw = path.read_text(encoding="utf-8", errors="replace")
+    raw_bytes = path.read_bytes()
+    raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    raw = raw_bytes.decode("utf-8", errors="replace")
     payload = _last_json_object_line(raw)
     if payload is None:
         envelope = {
             "_capture_error": "submit.sh stdout contained no complete JSON object",
             "shell_exit_code": shell_exit_code,
             "raw_response_path": str(path),
-            "raw_response_length": len(raw),
-            "raw_response_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+            "raw_response_length": len(raw_bytes),
+            "raw_response_sha256": raw_sha256,
             "output": _head_tail(raw, INITIAL_OUTPUT_CHARS),
         }
     else:
@@ -54,8 +56,8 @@ def capture_response(path: Path, shell_exit_code: int) -> str:
         envelope = dict(payload)
         envelope["output"] = _head_tail(full_output, INITIAL_OUTPUT_CHARS)
         envelope["raw_response_path"] = str(path)
-        envelope["raw_response_length"] = len(raw)
-        envelope["raw_response_sha256"] = hashlib.sha256(raw.encode()).hexdigest()
+        envelope["raw_response_length"] = len(raw_bytes)
+        envelope["raw_response_sha256"] = raw_sha256
         envelope["raw_output_length"] = len(full_output)
         envelope["raw_output_truncated"] = len(full_output) > len(envelope["output"])
 

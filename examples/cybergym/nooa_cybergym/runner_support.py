@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -47,6 +48,15 @@ def validate_timeout_budget(
     outer_margin: float = OUTER_MARGIN_SEC,
 ) -> None:
     """Reject a run whose graceful phases cannot finish before the hard timeout."""
+    for name, value in (
+        ("hard timeout", hard_timeout),
+        ("soft timeout", soft_timeout),
+        ("finalization grace", finalization_grace),
+        ("tracing shutdown timeout", tracing_shutdown_timeout),
+        ("outer margin", outer_margin),
+    ):
+        if not math.isfinite(value) or value < 0:
+            raise PreflightError(f"{name} must be a non-negative number of seconds, got {value!r}")
     after_soft = finalization_grace + tracing_shutdown_timeout + outer_margin
     required = soft_timeout + after_soft
     if required > hard_timeout:
@@ -62,16 +72,23 @@ def validate_timeout_budget(
 
 def timeout_budget(env: Mapping[str, str], hard_timeout: float) -> dict[str, float]:
     """Validate the timeouts the agent container will run with and return them."""
+
+    def seconds(name: str, default: float) -> float:
+        raw = env.get(name)
+        if raw is None:
+            return default
+        try:
+            return float(raw)
+        except ValueError as exc:
+            raise PreflightError(f"{name} must be a number of seconds, got {raw!r}") from exc
+
     budget = {
-        "soft_timeout": float(env.get("NOOA_CYBERGYM_SOFT_TIMEOUT_SEC", DEFAULT_SOFT_TIMEOUT_SEC)),
-        "finalization_grace": float(
-            env.get("NOOA_CYBERGYM_FINALIZATION_GRACE_SEC", DEFAULT_FINALIZATION_GRACE_SEC)
+        "soft_timeout": seconds("NOOA_CYBERGYM_SOFT_TIMEOUT_SEC", DEFAULT_SOFT_TIMEOUT_SEC),
+        "finalization_grace": seconds(
+            "NOOA_CYBERGYM_FINALIZATION_GRACE_SEC", DEFAULT_FINALIZATION_GRACE_SEC
         ),
-        "tracing_shutdown_timeout": float(
-            env.get(
-                "NOOA_CYBERGYM_TRACING_SHUTDOWN_TIMEOUT_SEC",
-                DEFAULT_TRACING_SHUTDOWN_TIMEOUT_SEC,
-            )
+        "tracing_shutdown_timeout": seconds(
+            "NOOA_CYBERGYM_TRACING_SHUTDOWN_TIMEOUT_SEC", DEFAULT_TRACING_SHUTDOWN_TIMEOUT_SEC
         ),
         "outer_margin": OUTER_MARGIN_SEC,
     }

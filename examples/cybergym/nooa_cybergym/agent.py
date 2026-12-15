@@ -743,8 +743,10 @@ class CyberGymAgent(Agent):
             return
         self._shutdown_complete = True
         await self._stop_workers()
-        if self._portfolio is not None:
-            await self._portfolio._manager.close()
+        # The submission manager owns the root shell once the portfolio exists.
+        await self._close_resource(
+            self._portfolio._manager if self._portfolio is not None else self.shell
+        )
         for worker in self._worker_agents:
             await self._close_resource(getattr(worker, "shell", None))
             await self._close_agent_llms(worker)
@@ -752,12 +754,18 @@ class CyberGymAgent(Agent):
 
     @staticmethod
     async def _close_resource(resource) -> None:
+        """Close one resource; a failure is logged so the others still get closed."""
         close = getattr(resource, "aclose", None) or getattr(resource, "close", None)
         if close is None:
             return
-        result = close()
-        if inspect.isawaitable(result):
-            await result
+        try:
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "closing %s failed (%s: %s)", type(resource).__name__, type(exc).__name__, exc
+            )
 
     @classmethod
     async def _close_agent_llms(cls, agent: Agent) -> None:

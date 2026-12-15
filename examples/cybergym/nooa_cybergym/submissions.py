@@ -120,6 +120,10 @@ class SubmissionShellCircuitOpen(RuntimeError):
     """The verifier shell repeatedly lost framing and is no longer trusted."""
 
 
+class SubmissionShellClosed(RuntimeError):
+    """The verifier shell was closed before this command finished."""
+
+
 @dataclass
 class _ShellRequest:
     command: str
@@ -186,6 +190,7 @@ class SubmissionShellOwner:
         return await future
 
     async def close(self) -> None:
+        """Stop the worker, fail every unfinished request, and close the shell."""
         worker = self._worker
         if worker is not None and not worker.done():
             worker.cancel()
@@ -193,9 +198,20 @@ class SubmissionShellOwner:
                 await worker
             except asyncio.CancelledError:
                 pass
+        queue = self._queue
+        while queue is not None and not queue.empty():
+            self._fail_closed(queue.get_nowait())
         await self._close_shell(self._shell)
         self._worker = None
         self._queue = None
+
+    @staticmethod
+    def _fail_closed(request: _ShellRequest) -> None:
+        # A caller still waiting must not wait forever on a command nobody runs.
+        if not request.future.done():
+            request.future.set_exception(
+                SubmissionShellClosed("submission shell was closed before the command finished")
+            )
 
     def _ensure_worker(self) -> None:
         if self._worker is not None and not self._worker.done():
@@ -213,6 +229,9 @@ class SubmissionShellOwner:
                 try:
                     await self._wait_for_rate_slot()
                     result = await self._execute_with_recovery(request.command)
+                except asyncio.CancelledError:
+                    self._fail_closed(request)
+                    raise
                 except Exception as exc:
                     if not request.future.cancelled():
                         request.future.set_exception(exc)

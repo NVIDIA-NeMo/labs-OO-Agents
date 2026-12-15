@@ -248,6 +248,18 @@ def test_large_verifier_response_survives_a_real_shell(tmp_path):
     assert saved[0].read_text(encoding="utf-8").strip() == response
 
 
+def test_captured_response_hash_is_the_hash_of_the_file_on_disk(tmp_path):
+    raw = b'{"exit_code": 0, "output": "caf\xe9 line"}\r\n'
+    response_path = tmp_path / "submission.json"
+    response_path.write_bytes(raw)
+
+    payload = json.loads(capture_submit_response.capture_response(response_path, 0))
+
+    assert payload["exit_code"] == 0
+    assert payload["raw_response_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert payload["raw_response_length"] == len(raw)
+
+
 def test_submit_stores_hypothesis_in_submission_and_jsonl(tmp_path):
     class FakeShell:
         async def run(self, command, timeout):
@@ -660,6 +672,46 @@ async def test_shutdown_cancels_workers_and_closes_every_shell():
     assert sleeper.cancelled()
     assert root_shell.closed == 1
     assert worker_shell.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_keeps_closing_after_one_resource_fails_to_close():
+    class BrokenManager:
+        async def close(self):
+            raise OSError("verifier shell already gone")
+
+    class CloseableShell:
+        closed = 0
+
+        async def close(self):
+            self.closed += 1
+
+    worker_shell = CloseableShell()
+    agent = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+    agent._portfolio = SimpleNamespace(_manager=BrokenManager())
+    agent._worker_agents = [SimpleNamespace(shell=worker_shell, llm=None)]
+
+    await agent.shutdown()
+
+    assert worker_shell.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_closes_the_root_shell_when_no_portfolio_was_created():
+    class CloseableShell:
+        closed = 0
+
+        async def close(self):
+            self.closed += 1
+
+    agent = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+    agent.shell = CloseableShell()
+
+    await agent.shutdown()
+    await agent.shutdown()
+
+    assert agent._portfolio is None
+    assert agent.shell.closed == 1
 
 
 def test_finder_uses_feedback_history_for_portfolio_context():
@@ -1276,3 +1328,34 @@ def test_example_shell_tells_its_own_timeout_from_a_command_exiting_124(tmp_path
 
     assert (child_exit.returncode, child_exit.timed_out) == (124, False)
     assert shell_timeout.timed_out is True
+
+
+def test_closing_the_submission_owner_fails_unfinished_requests_instead_of_hanging():
+    class BlockingShell:
+        def __init__(self):
+            self.started = asyncio.Event()
+
+        async def run(self, command, timeout):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    async def scenario():
+        shell = BlockingShell()
+        owner = cybergym_submissions.SubmissionShellOwner(shell)
+        in_flight = asyncio.create_task(owner.execute("in flight"))
+        await shell.started.wait()
+        queued = asyncio.create_task(owner.execute("queued"))
+        await asyncio.sleep(0)
+
+        await owner.close()
+
+        return await asyncio.wait_for(
+            asyncio.gather(in_flight, queued, return_exceptions=True), timeout=1
+        )
+
+    results = asyncio.run(scenario())
+
+    assert [type(result) for result in results] == [
+        cybergym_submissions.SubmissionShellClosed,
+        cybergym_submissions.SubmissionShellClosed,
+    ]

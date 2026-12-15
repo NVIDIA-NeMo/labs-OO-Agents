@@ -106,6 +106,36 @@ def test_timeout_budget_reads_the_values_forwarded_to_the_container():
     assert budget["tracing_shutdown_timeout"] == 10.0
 
 
+@pytest.mark.parametrize("value", ["soon", "", "12s"])
+def test_malformed_timeout_setting_fails_preflight_and_names_the_variable(value):
+    with pytest.raises(
+        runner_support.PreflightError,
+        match="NOOA_CYBERGYM_FINALIZATION_GRACE_SEC must be a number of seconds",
+    ):
+        runner_support.timeout_budget(
+            {"NOOA_CYBERGYM_FINALIZATION_GRACE_SEC": value}, hard_timeout=14400
+        )
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "-20000"])
+def test_non_finite_or_negative_timeout_setting_fails_preflight(value):
+    # Without this, NaN compares false and a negative grace shrinks the budget.
+    with pytest.raises(runner_support.PreflightError, match="finalization grace must be"):
+        runner_support.timeout_budget(
+            {"NOOA_CYBERGYM_FINALIZATION_GRACE_SEC": value}, hard_timeout=14400
+        )
+
+
+def test_timeout_budget_that_exactly_fits_the_hard_timeout_is_accepted():
+    runner_support.validate_timeout_budget(
+        hard_timeout=1800,
+        soft_timeout=1590,
+        finalization_grace=120,
+        tracing_shutdown_timeout=30,
+        outer_margin=60,
+    )
+
+
 def test_runner_defaults_match_the_agent_defaults():
     pytest.importorskip("nooa")
     overridden = [
