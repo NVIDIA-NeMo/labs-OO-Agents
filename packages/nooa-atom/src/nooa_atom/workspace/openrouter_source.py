@@ -18,7 +18,8 @@ raises.
 
 ``sign_in()`` runs in a terminal (``nooa atom --sign-in openrouter``): it asks
 for the key, checks it with one GET of OpenRouter's ``/key`` endpoint, saves
-it the way ``nooa connect`` does and fetches the catalogue.
+it the way ``nooa connect`` does and fetches the catalogue (when the fetch
+fails, a cached catalogue of any age is used).
 """
 
 from __future__ import annotations
@@ -288,9 +289,17 @@ class OpenRouterSource:
             click.echo(
                 f"Could not fetch the OpenRouter model list: {exc or type(exc).__name__}", err=True
             )
-            return None
-        reset()
-        models = entries(records)
+            with _lock:
+                cached = _load(cache_path())
+            if not cached or not cached[1]:
+                return None
+            # The key is checked; a cached catalogue (even a stale one) is
+            # enough to pick a model during an outage.
+            click.echo("Using the cached OpenRouter model list.", err=True)
+            models = dict(cached[1])
+        else:
+            reset()
+            models = entries(records)
         if not models:
             click.echo("OpenRouter lists no usable models.", err=True)
             return None

@@ -324,6 +324,25 @@ def test_sign_in_lets_ctrl_c_through(monkeypatch):
         orsrc.source.sign_in()
 
 
+def test_sign_in_uses_the_cached_models_when_the_fetch_fails(monkeypatch):
+    monkeypatch.setenv(orsrc.KEY_ENV, "sk-or-env")
+    _cache(age=orsrc.MAX_AGE * 2)
+    fetch = _fetch(monkeypatch, error=httpx.ConnectError("offline"))
+    alias, run, key, saved = _sign_in(monkeypatch, "y\n")
+    assert run.exit_code == 0, run.output
+    assert alias == "openrouter/anthropic/claude-sonnet-4.5"
+    assert key.keys == ["sk-or-env"] and fetch.calls == 1
+    assert "Using the cached OpenRouter model list." in run.output
+
+
+def test_sign_in_without_a_cache_fails_when_the_fetch_fails(monkeypatch):
+    monkeypatch.setenv(orsrc.KEY_ENV, "sk-or-env")
+    _fetch(monkeypatch, error=httpx.ConnectError("offline"))
+    alias, run, key, saved = _sign_in(monkeypatch, "y\n")
+    assert alias is None
+    assert "Could not fetch the OpenRouter model list" in run.output
+
+
 def test_default_alias_falls_back_to_the_first_model():
     assert orsrc.default_alias({"openrouter/x/a": {}, "openrouter/x/b": {}}) == "openrouter/x/a"
 
