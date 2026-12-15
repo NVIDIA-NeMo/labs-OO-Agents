@@ -876,6 +876,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
         self._unsub_llm = self.target_event_manager.intercept("llm_call", self._compact_after_call)
         self._unsub_close = self.target_event_manager.on_close(self.aclose)
         self.event_manager.intercept("llm_call", self._validate_summary_response)
+        self.event_manager.intercept("llm_call", self._configure_summary_request)
 
     @hidden
     @no_trace
@@ -892,6 +893,22 @@ class TokenBudgetSummarizer(SummarizationAgent):
         if ctx.response is None or ctx.response.finish_reason in {"length", "error"}:
             raise RuntimeError("Summary response did not complete")
         return ctx
+
+    @hidden
+    @no_trace
+    async def _configure_summary_request(self, ctx: Any, nxt: Any) -> Any:
+        """Add the configured instructions to a standalone summary request."""
+        ctx.messages = self._with_summary_instructions(ctx.messages)
+        return await nxt(ctx)
+
+    @hidden
+    @no_trace
+    def _with_summary_instructions(self, messages: list[Any]) -> list[Any]:
+        """Add ``summary_instructions`` as a last user message, after the built-in instruction."""
+        text = self.config.summary_instructions
+        if text is None or not text.strip():
+            return messages
+        return [*messages, {"role": "user", "content": text}]
 
     @hidden
     @no_trace
@@ -1043,6 +1060,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
                     ),
                 }
             )
+            messages = self._with_summary_instructions(messages)
 
             def attempt(extra: dict[str, Any]) -> Any:
                 # Fresh copies per attempt: middleware may edit a request in place,
