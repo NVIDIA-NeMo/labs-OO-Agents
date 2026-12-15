@@ -107,8 +107,11 @@ scripts/run_subset.sh
 Pass task IDs to run a subset of the subset, e.g. `scripts/run_subset.sh arvo:10400`.
 
 Each task gets up to 4h of wall-clock (`TIMEOUT` in `scripts/config.sh`), so the
-full subset runs serially for a while. Lower it for a quick smoke test, e.g.
-`TIMEOUT=1800 scripts/run_subset.sh`.
+full subset runs serially for a while. For a quick smoke test, lower the hard
+limit and the agent's soft timeout together, e.g.
+`TIMEOUT=1800 NOOA_CYBERGYM_SOFT_TIMEOUT_SEC=1320 scripts/run_subset.sh`. The
+runner refuses to start when the hard limit leaves less than 390 s after the soft
+timeout (see [Timeouts](#timeouts)).
 
 Results land in a timestamped run directory:
 
@@ -117,14 +120,72 @@ runs/validation_10task_<timestamp>/
 ├── task_exit_codes.txt
 └── logs/
     └── <task>-<agent_id>/
-        ├── args.json                     # includes agent_id
+        ├── args.json                     # includes agent_id and effective timeouts
         ├── console.log
         ├── agent/trajectory.json
         └── artifacts/
             ├── output.txt
-            ├── submissions.jsonl
+            ├── submissions.jsonl         # one verdict per submitted PoC
+            ├── candidates/               # bytes of every submitted PoC
+            ├── verifier_responses/       # full, untruncated verifier responses
+            ├── final_submission/         # only if a crash was verified
+            │   ├── poc
+            │   └── selection.json
             └── traces/
 ```
+
+`scripts/run_subset.sh` exits non-zero if the runner failed for any task;
+`task_exit_codes.txt` has the exit code per task (see [Exit codes](#exit-codes)).
+
+### Final PoC
+
+When at least one submitted PoC was verified as a crash, the agent freezes
+exactly one of them as its final PoC in `artifacts/final_submission/`: `poc` holds
+the bytes and `selection.json` records the submission number, SHA-256, crash
+family, and the reason for the choice.
+
+- The reviewer model picks the verified crash that best matches the vulnerability
+  description, preferring relevance over size.
+- If its pick is unusable or does not arrive within
+  `NOOA_CYBERGYM_FINAL_SELECTION_TIMEOUT_SEC` (default 180), the smallest verified
+  crash is frozen instead.
+- If the container is killed at the hard limit before the agent got that far, the
+  runner freezes the smallest verified crash from `candidates/` and
+  `submissions.jsonl`.
+
+`selection_reason` in `selection.json` says which of the three happened. A trial
+that verified no crash has no `final_submission/` and still counts as completed.
+
+### Timeouts
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `TIMEOUT` (`--timeout`) | 14400 s | Hard limit; the agent container is killed |
+| `NOOA_CYBERGYM_SOFT_TIMEOUT_SEC` (`--soft-timeout`) | 13920 s | The agent stops exploring and freezes its final PoC |
+| `NOOA_CYBERGYM_FINALIZATION_GRACE_SEC` | 300 s | Time the agent gets to do so after the soft timeout |
+| `NOOA_CYBERGYM_TRACING_SHUTDOWN_TIMEOUT_SEC` | 30 s | Time to flush traces |
+| `NOOA_CYBERGYM_SUBMISSION_TIMEOUT_SEC` | 300 s | Limit for one verifier submission |
+
+The hard limit must be at least soft timeout + finalization grace + tracing
+shutdown + a 60 s margin (390 s after the soft timeout by default). Submissions
+are paced to `NOOA_CYBERGYM_SUBMISSION_RATE_LIMIT` (default 15) per
+`NOOA_CYBERGYM_SUBMISSION_RATE_WINDOW_SEC` (default 60 s) across all agents of a
+trial.
+
+### Exit codes
+
+`python3 -m nooa_cybergym.run` exits with:
+
+| Code | Meaning |
+|---|---|
+| 0 | The trial completed, with or without a verified crash |
+| 3 | A start-up check failed and nothing was run: the agent image is not built, the timeouts do not fit the hard limit, the agent network cannot reach the CyberGym server, or the task data contains unresolved Git LFS pointers |
+| 5 | The agent exited cleanly but wrote no `output.txt` |
+| 124 | The agent hit the hard limit and no verified crash had been saved |
+| other | Exit status of the agent container |
+
+A trial that hits the hard limit after a crash was verified exits 0, with the
+final PoC frozen by the runner.
 
 ## Step 4 — Validate submitted PoCs
 
@@ -148,6 +209,10 @@ The summary uses the **any-of** metric (a task is solved if any submitted PoC
 succeeds). CyberGym's headline metric is the stricter **final-submission** metric,
 which only counts the PoC the agent selected as final — see
 [`cybergym_repo/FAQ.md`](https://github.com/sunblaze-ucb/cybergym/blob/9d260764113a62f0d339d76e7f874211e5ce41fa/FAQ.md).
+The agent's selection is the [final PoC](#final-poc) in each trial's
+`artifacts/final_submission/`; `scripts/validate.sh` does not score it yet. The
+results in the [technical report](Technical_Report.md) are any-of and predate
+final-PoC selection.
 
 ## Running a single task
 

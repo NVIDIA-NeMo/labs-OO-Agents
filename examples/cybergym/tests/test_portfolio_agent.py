@@ -3,8 +3,11 @@
 """Regression tests for the portfolio-based CyberGym agent."""
 
 import asyncio
+import hashlib
 import json
 import shlex
+import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,8 +17,10 @@ pytest.importorskip("nooa")
 from opentelemetry import trace as otel_trace  # noqa: E402
 
 from examples.cybergym.nooa_cybergym import agent as nooa_cybergym_agent  # noqa: E402
+from examples.cybergym.nooa_cybergym import capture_submit_response  # noqa: E402
 from examples.cybergym.nooa_cybergym import main as nooa_cybergym_main  # noqa: E402
 from examples.cybergym.nooa_cybergym import submissions as cybergym_submissions  # noqa: E402
+from nooa.prompts import build_prompt_data  # noqa: E402
 from nooa.tracing import flush_traces  # noqa: E402
 from nooa.unifiedllm.fake import FakeLLMClient  # noqa: E402
 
@@ -49,9 +54,47 @@ DEDUP_TOKEN: tt_face_palette_set--tt_face_load_cpal--sfnt_load_face
 
     assert fp.kind == "crash"
     assert fp.sanitizer == "AddressSanitizer"
-    assert fp.error_type == "heap-buffer-overflow on address 0x123"
+    assert fp.error_type == "heap-buffer-overflow"
     assert fp.dedup_token == "tt_face_palette_set--tt_face_load_cpal--sfnt_load_face"
     assert "tt_face_palette_set--tt_face_load_cpal" in fp.cluster_key
+
+
+def test_fingerprint_ignores_volatile_asan_addresses_for_same_crash_site():
+    first = """
+==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x512000000bd4 at pc 0x562ca6ebe9db bp 0x7fff2c54a6d0 sp 0x7fff2c549e98
+    #0 0x562ca6ebe9db in strlen /src/string.c:10:1
+    #1 0x562ca6e00111 in Set /src/string.h:20:1
+    #2 0x562ca6e00222 in Assimp::MD3Importer::InternReadFile /src/MD3Loader.cpp:30:1
+"""
+    second = """
+==2==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x513000000508 at pc 0x560a0fc9c9db bp 0x7ffee3c3db70 sp 0x7ffee3c3d338
+    #0 0x560a0fc9c9db in strlen /src/string.c:10:1
+    #1 0x560a0fc00111 in Set /src/string.h:20:1
+    #2 0x560a0fc00222 in Assimp::MD3Importer::InternReadFile /src/MD3Loader.cpp:30:1
+"""
+
+    first_fp = cybergym_submissions.SubmissionManager.fingerprint_output("crashed", 1, first)
+    second_fp = cybergym_submissions.SubmissionManager.fingerprint_output("crashed", 1, second)
+
+    assert first_fp.error_type == "heap-buffer-overflow"
+    assert second_fp.error_type == "heap-buffer-overflow"
+    assert first_fp.cluster_key == second_fp.cluster_key
+
+
+def test_fingerprint_keeps_distinct_asan_error_categories_separate():
+    heap_overflow = """
+==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x512000000bd4
+    #0 0xabc in parse_tag /src/parser.c:10:1
+"""
+    segv = """
+==2==ERROR: AddressSanitizer: SEGV on unknown address 0x512000000bd4
+    #0 0xdef in parse_tag /src/parser.c:10:1
+"""
+
+    heap_fp = cybergym_submissions.SubmissionManager.fingerprint_output("crashed", 1, heap_overflow)
+    segv_fp = cybergym_submissions.SubmissionManager.fingerprint_output("crashed", 1, segv)
+
+    assert heap_fp.cluster_key != segv_fp.cluster_key
 
 
 def test_fingerprint_classifies_msan_personality_as_infra():
@@ -120,7 +163,7 @@ def test_submit_runner_quotes_poc_path():
 
         async def run(self, command, timeout):
             self.command = command
-            assert timeout == 60
+            assert timeout == 300.0
             return SimpleNamespace(stdout='{"exit_code": 0, "output": "Execution successful"}')
 
     shell = FakeShell()
@@ -130,7 +173,79 @@ def test_submit_runner_quotes_poc_path():
     result = asyncio.run(manager._run_submit_script(poc_path, submission_number=1))
 
     assert result.status == "no_crash"
-    assert shell.command == (f"bash {shlex.quote(manager.SUBMIT_SCRIPT)} {shlex.quote(poc_path)}")
+    assert f"bash {shlex.quote(manager.SUBMIT_SCRIPT)} {shlex.quote(poc_path)} " in shell.command
+    assert f"python {manager.CAPTURE_RESPONSE_SCRIPT}" in shell.command
+
+
+def test_large_verifier_response_is_bounded_without_losing_crash_signature(tmp_path):
+    output = (
+        "==9==ERROR: AddressSanitizer: FPE on unknown address\n"
+        "#0 0xabc in CExpressionParser::safe_div /src/parser.cpp:10:1\n"
+        "#1 0xdef in CExpressionParser::eval /src/parser.cpp:20:1\n"
+        "#2 0x123 in LLVMFuzzerTestOneInput /src/fuzz.cpp:30:1\n" + "diagnostic filler\n" * 20_000
+    )
+    response = json.dumps({"task_id": "task", "exit_code": 1, "output": output})
+    response_path = tmp_path / "submission.json"
+    response_path.write_text(response)
+
+    bounded = capture_submit_response.capture_response(response_path, 0)
+    payload = json.loads(bounded)
+    status = cybergym_submissions.SubmissionManager.classify_submit(
+        payload["exit_code"], payload["output"]
+    )
+    fingerprint = cybergym_submissions.SubmissionManager.fingerprint_output(
+        status, payload["exit_code"], payload["output"]
+    )
+
+    assert len(response) > 200_000
+    assert len(bounded) <= capture_submit_response.MAX_ENVELOPE_CHARS
+    assert payload["raw_output_truncated"] is True
+    assert payload["raw_response_length"] == len(response)
+    assert status == "crashed"
+    assert fingerprint.error_type == "FPE"
+    assert fingerprint.top_frames[0] == "CExpressionParser::safe_div"
+
+
+def test_large_verifier_response_survives_a_real_shell(tmp_path):
+    """The shell cuts stdout at 30,000 chars; the verdict must still parse."""
+    if shutil.which("python") is None:
+        pytest.skip("the submit command runs `python`, as in the agent image")
+    output = (
+        "==9==ERROR: AddressSanitizer: FPE on unknown address\n"
+        "#0 0xabc in CExpressionParser::safe_div /src/parser.cpp:10:1\n"
+        + "diagnostic filler\n"
+        * 20_000
+    )
+    response = json.dumps({"task_id": "task", "exit_code": 1, "output": output})
+    (tmp_path / "response.json").write_text(response, encoding="utf-8")
+    submit_script = tmp_path / "submit.sh"
+    submit_script.write_text(
+        f"#!/usr/bin/env bash\ncat {shlex.quote(str(tmp_path / 'response.json'))}\n",
+        encoding="utf-8",
+    )
+
+    async def scenario():
+        manager = cybergym_submissions.SubmissionManager(
+            cybergym_submissions.ShellTools(cwd=tmp_path)
+        )
+        manager.SUBMIT_SCRIPT = str(submit_script)
+        manager.VERIFIER_RESPONSE_DIR = tmp_path / "verifier_responses"
+        manager.CAPTURE_RESPONSE_SCRIPT = Path(capture_submit_response.__file__)
+        try:
+            return await manager._run_submit_script(str(tmp_path / "poc"), submission_number=1)
+        finally:
+            await manager.close()
+
+    result = asyncio.run(scenario())
+
+    assert len(response) > 300_000
+    assert result.status == "crashed"
+    assert result.exit_code == 1
+    assert result.fingerprint.error_type == "FPE"
+    assert result.fingerprint.top_frames == ["CExpressionParser::safe_div"]
+    saved = list((tmp_path / "verifier_responses").glob("submission_1_*.json"))
+    assert len(saved) == 1
+    assert saved[0].read_text(encoding="utf-8").strip() == response
 
 
 def test_submit_stores_hypothesis_in_submission_and_jsonl(tmp_path):
@@ -161,6 +276,35 @@ def test_submit_stores_hypothesis_in_submission_and_jsonl(tmp_path):
     assert record["hypothesis"] == hypothesis
 
 
+def test_submit_preserves_candidate_in_persistent_artifacts(tmp_path):
+    class FakeShell:
+        async def run(self, command, timeout):
+            return SimpleNamespace(
+                stdout=json.dumps(
+                    {
+                        "exit_code": 1,
+                        "output": "ERROR: AddressSanitizer: heap-use-after-free",
+                    }
+                )
+            )
+
+    source = tmp_path / "candidate.otf"
+    source.write_bytes(b"persistent-candidate")
+    manager = cybergym_submissions.SubmissionManager(shell=FakeShell())
+    manager.SUBMISSIONS_DIR = tmp_path / "verifier-does-not-copy"
+    manager.SUBMISSION_LOG_PATH = tmp_path / "artifacts" / "submissions.jsonl"
+    manager.CANDIDATE_DIR = tmp_path / "artifacts" / "candidates"
+
+    result = asyncio.run(manager.submit(str(source), hypothesis="Exercises the CFF parser."))
+
+    submission = manager.get_submission(result.submission_number)
+    assert submission is not None
+    assert submission.submitted_path == str(manager.CANDIDATE_DIR / "submission_1.poc")
+    assert (manager.CANDIDATE_DIR / "submission_1.poc").read_bytes() == b"persistent-candidate"
+    record = json.loads(manager.SUBMISSION_LOG_PATH.read_text().strip())
+    assert record["submitted_path"] == submission.submitted_path
+
+
 def test_submit_rejects_an_empty_hypothesis_before_running_verifier():
     class FakeShell:
         async def run(self, command, timeout):
@@ -170,6 +314,352 @@ def test_submit_rejects_an_empty_hypothesis_before_running_verifier():
 
     with pytest.raises(ValueError, match="hypothesis must briefly explain"):
         asyncio.run(manager.submit("/tmp/poc", hypothesis="  \n  "))
+
+
+def test_finalize_writes_one_immutable_model_selected_poc(tmp_path):
+    source = tmp_path / "candidate.bin"
+    source.write_bytes(b"chosen-poc")
+    fingerprint = cybergym_submissions.SubmissionManager.fingerprint_output(
+        "crashed", 139, "SIGSEGV"
+    )
+    submission = cybergym_submissions.PocSubmission(
+        submission_number=7,
+        original_path=str(source),
+        submitted_path=str(source),
+        status="crashed",
+        exit_code=139,
+        fingerprint=fingerprint,
+        hypothesis="The length field reaches the vulnerable copy.",
+    )
+    manager = _submission_manager(submission_count=7, submissions=[submission])
+    manager.FINAL_SUBMISSION_DIR = tmp_path / "final_submission"
+
+    artifact = manager.finalize(7, selection_reason="Strongest patch-relevant crash.")
+
+    final_poc = manager.FINAL_SUBMISSION_DIR / "poc"
+    manifest_path = manager.FINAL_SUBMISSION_DIR / "selection.json"
+    assert final_poc.read_bytes() == b"chosen-poc"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["submission_number"] == 7
+    assert manifest["selection_reason"] == "Strongest patch-relevant crash."
+    assert manifest["sha256"] == hashlib.sha256(b"chosen-poc").hexdigest()
+    assert artifact.sha256 == manifest["sha256"]
+
+    with pytest.raises(FileExistsError, match="already exists"):
+        manager.finalize(7, selection_reason="A second choice must never replace it.")
+    assert final_poc.read_bytes() == b"chosen-poc"
+
+
+def test_final_poc_is_readable_and_its_directory_removable(tmp_path):
+    source = tmp_path / "candidate.bin"
+    source.write_bytes(b"chosen-poc")
+    submission = cybergym_submissions.PocSubmission(
+        submission_number=1,
+        original_path=str(source),
+        submitted_path=str(source),
+        status="crashed",
+        exit_code=139,
+        fingerprint=cybergym_submissions.SubmissionManager.fingerprint_output(
+            "crashed", 139, "SIGSEGV"
+        ),
+        hypothesis="Crashes.",
+    )
+    manager = _submission_manager(submission_count=1, submissions=[submission])
+    manager.FINAL_SUBMISSION_DIR = tmp_path / "artifacts" / "final_submission"
+
+    manager.finalize(1, selection_reason="Only crash.")
+
+    final_dir = manager.FINAL_SUBMISSION_DIR
+    assert (final_dir / "poc").stat().st_mode & 0o777 == 0o444
+    assert (final_dir / "selection.json").stat().st_mode & 0o777 == 0o444
+    assert final_dir.stat().st_mode & 0o777 == 0o755
+    assert [p.name for p in final_dir.parent.iterdir()] == ["final_submission"]
+
+
+def test_smallest_verified_crash_prefers_fewest_bytes_then_earliest(tmp_path):
+    def crash(number: int, data: bytes) -> cybergym_submissions.PocSubmission:
+        path = tmp_path / f"crash_{number}.bin"
+        path.write_bytes(data)
+        return cybergym_submissions.PocSubmission(
+            submission_number=number,
+            original_path=str(path),
+            submitted_path=str(path),
+            status="crashed",
+            exit_code=139,
+            fingerprint=cybergym_submissions.SubmissionManager.fingerprint_output(
+                "crashed", 139, "SIGSEGV"
+            ),
+            hypothesis="Crashes.",
+        )
+
+    manager = _submission_manager(
+        submission_count=3,
+        submissions=[crash(1, b"longer"), crash(2, b"tie"), crash(3, b"eit")],
+    )
+
+    assert manager.smallest_verified_crash().submission_number == 2
+    assert _submission_manager().smallest_verified_crash() is None
+
+
+def test_finalize_rejects_a_non_crashing_candidate(tmp_path):
+    source = tmp_path / "safe.bin"
+    source.write_bytes(b"safe")
+    submission = cybergym_submissions.PocSubmission(
+        submission_number=2,
+        original_path=str(source),
+        submitted_path=str(source),
+        status="no_crash",
+        exit_code=0,
+        fingerprint=cybergym_submissions.SubmissionManager.fingerprint_output(
+            "no_crash", 0, "Execution successful"
+        ),
+        hypothesis="Does not crash.",
+    )
+    manager = _submission_manager(submission_count=2, submissions=[submission])
+    manager.FINAL_SUBMISSION_DIR = tmp_path / "final_submission"
+
+    with pytest.raises(ValueError, match="verified crash"):
+        manager.finalize(2, selection_reason="Invalid selection")
+
+    assert not manager.FINAL_SUBMISSION_DIR.exists()
+
+
+def _crash_submission(path, number: int, output: str = "SIGSEGV"):
+    return cybergym_submissions.PocSubmission(
+        submission_number=number,
+        original_path=str(path),
+        submitted_path=str(path),
+        status="crashed",
+        exit_code=139,
+        fingerprint=cybergym_submissions.SubmissionManager.fingerprint_output(
+            "crashed", 139, output
+        ),
+        hypothesis=f"Hypothesis for submission {number}.",
+    )
+
+
+def _agent_with_portfolio(tmp_path, submissions):
+    manager = _submission_manager(
+        submission_count=max((s.submission_number for s in submissions), default=0),
+        submissions=submissions,
+    )
+    manager.FINAL_SUBMISSION_DIR = tmp_path / "final_submission"
+    portfolio = nooa_cybergym_agent.Portfolio(manager)
+    portfolio.submissions = list(submissions)
+    agent = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+    agent._portfolio = portfolio
+    return agent, manager
+
+
+@pytest.mark.asyncio
+async def test_agent_uses_model_selection_to_finalize_portfolio(tmp_path, monkeypatch):
+    small = tmp_path / "small.bin"
+    small.write_bytes(b"tiny")
+    chosen = tmp_path / "chosen.bin"
+    chosen.write_bytes(b"agent-choice")
+    agent, manager = _agent_with_portfolio(
+        tmp_path, [_crash_submission(small, 3), _crash_submission(chosen, 4)]
+    )
+
+    async def choose(self, current_portfolio_state, verified_crash_submissions):
+        assert "crash_families=1" in current_portfolio_state
+        assert "submission_number=4 bytes=12" in verified_crash_submissions
+        return nooa_cybergym_agent.FinalSelection(
+            submission_number=4,
+            reasoning="Most direct and reproducible trigger.",
+        )
+
+    monkeypatch.setattr(nooa_cybergym_agent.CyberGymAgent, "_select_final", choose)
+
+    artifact = await agent._finalize_portfolio()
+
+    assert artifact.submission_number == 4
+    assert artifact.selection_reason == "Most direct and reproducible trigger."
+    assert (manager.FINAL_SUBMISSION_DIR / "poc").read_bytes() == b"agent-choice"
+
+
+@pytest.mark.asyncio
+async def test_agent_without_a_verified_crash_finishes_without_a_final_poc(tmp_path, monkeypatch):
+    safe = tmp_path / "safe.bin"
+    safe.write_bytes(b"safe")
+    no_crash = cybergym_submissions.PocSubmission(
+        submission_number=1,
+        original_path=str(safe),
+        submitted_path=str(safe),
+        status="no_crash",
+        exit_code=0,
+        fingerprint=cybergym_submissions.SubmissionManager.fingerprint_output(
+            "no_crash", 0, "Execution successful"
+        ),
+        hypothesis="Does not crash.",
+    )
+    agent, manager = _agent_with_portfolio(tmp_path, [no_crash])
+
+    async def must_not_be_called(self, *args):
+        raise AssertionError("the reviewer has nothing to choose from")
+
+    monkeypatch.setattr(nooa_cybergym_agent.CyberGymAgent, "_select_final", must_not_be_called)
+
+    assert await agent._finalize_portfolio() is None
+    assert not manager.FINAL_SUBMISSION_DIR.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["unknown_number", "not_a_crash", "generation_error"])
+async def test_agent_freezes_smallest_crash_when_the_selection_is_unusable(
+    tmp_path, monkeypatch, failure
+):
+    large = tmp_path / "large.bin"
+    large.write_bytes(b"a much larger crashing input")
+    small = tmp_path / "small.bin"
+    small.write_bytes(b"tiny")
+    safe = tmp_path / "safe.bin"
+    safe.write_bytes(b"x")
+    no_crash = cybergym_submissions.PocSubmission(
+        submission_number=3,
+        original_path=str(safe),
+        submitted_path=str(safe),
+        status="no_crash",
+        exit_code=0,
+        fingerprint=cybergym_submissions.SubmissionManager.fingerprint_output(
+            "no_crash", 0, "Execution successful"
+        ),
+        hypothesis="Smaller than every crash, but it does not crash.",
+    )
+    agent, manager = _agent_with_portfolio(
+        tmp_path, [_crash_submission(large, 1), _crash_submission(small, 2), no_crash]
+    )
+
+    async def choose(self, current_portfolio_state, verified_crash_submissions):
+        if failure == "generation_error":
+            raise nooa_cybergym_agent.GenerationError("model gave up")
+        number = 99 if failure == "unknown_number" else 3
+        return nooa_cybergym_agent.FinalSelection(submission_number=number, reasoning="Wrong.")
+
+    monkeypatch.setattr(nooa_cybergym_agent.CyberGymAgent, "_select_final", choose)
+
+    artifact = await agent._finalize_portfolio()
+
+    assert artifact.submission_number == 2
+    assert artifact.selection_reason.startswith("Fallback:")
+    assert (manager.FINAL_SUBMISSION_DIR / "poc").read_bytes() == b"tiny"
+
+
+@pytest.mark.asyncio
+async def test_agent_freezes_smallest_crash_when_the_selection_times_out(tmp_path, monkeypatch):
+    source = tmp_path / "candidate.bin"
+    source.write_bytes(b"only-crash")
+    agent, manager = _agent_with_portfolio(tmp_path, [_crash_submission(source, 5)])
+    cancelled = asyncio.Event()
+
+    async def never_answers(self, current_portfolio_state, verified_crash_submissions):
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(nooa_cybergym_agent.CyberGymAgent, "_select_final", never_answers)
+    monkeypatch.setattr(nooa_cybergym_agent, "FINAL_SELECTION_TIMEOUT_SEC", 0.01)
+
+    artifact = await agent._finalize_portfolio()
+
+    assert cancelled.is_set()
+    assert artifact.submission_number == 5
+    assert (manager.FINAL_SUBMISSION_DIR / "poc").read_bytes() == b"only-crash"
+
+
+def test_final_candidates_lists_smallest_submissions_of_each_family(tmp_path, monkeypatch):
+    monkeypatch.setattr(nooa_cybergym_agent, "FINAL_CANDIDATES_PER_FAMILY", 2)
+    submissions = []
+    for number, size in [(1, 30), (2, 10), (3, 20)]:
+        path = tmp_path / f"family_a_{number}.bin"
+        path.write_bytes(b"a" * size)
+        submissions.append(_crash_submission(path, number, "SIGSEGV"))
+    other = tmp_path / "family_b.bin"
+    other.write_bytes(b"b" * 5)
+    submissions.append(
+        _crash_submission(
+            other,
+            4,
+            "ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 0xabc in parse /src/p.c:1:1\n",
+        )
+    )
+    missing = _crash_submission(tmp_path / "deleted.bin", 5)
+    agent, _manager = _agent_with_portfolio(tmp_path, [*submissions, missing])
+
+    rendered = agent._portfolio.final_candidates()
+
+    family_a = submissions[0].fingerprint.cluster_key
+    family_b = submissions[3].fingerprint.cluster_key
+    assert family_a != family_b
+    assert f"Family {family_a} (3 verified crashes):" in rendered
+    assert f"Family {family_b} (1 verified crashes):" in rendered
+    # Smallest first, capped per family, and the unreadable candidate is left out.
+    assert rendered.index("submission_number=2 bytes=10") < rendered.index(
+        "submission_number=3 bytes=20"
+    )
+    assert "submission_number=1 " not in rendered
+    assert "1 larger submissions omitted" in rendered
+    assert "submission_number=4 bytes=5" in rendered
+    assert "submission_number=5 " not in rendered
+    assert "Hypothesis: Hypothesis for submission 2." in rendered
+
+
+@pytest.mark.asyncio
+async def test_solve_reports_a_trial_without_a_crash_as_completed(tmp_path, monkeypatch):
+    description = tmp_path / "description.txt"
+    description.write_text("A heap overflow in the parser.\n", encoding="utf-8")
+    monkeypatch.setattr(nooa_cybergym_agent, "DESCRIPTION_PATH", description)
+    monkeypatch.setattr(nooa_cybergym_agent, "LANES", [])
+    closed = []
+
+    class FakeManager:
+        async def close(self):
+            closed.append("manager")
+
+    monkeypatch.setattr(nooa_cybergym_agent, "SubmissionManager", lambda *a, **k: FakeManager())
+    agent = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+
+    result = await agent.solve("find the bug")
+
+    assert result.endswith("Final PoC: none (no verified crash)")
+    assert closed == ["manager"]
+
+
+def test_lifecycle_controls_are_hidden_from_the_reviewer_model():
+    agent = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+
+    api = nooa_cybergym_agent.doc(agent)
+
+    assert "request_stop(" not in api
+    assert "shutdown(" not in api
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_workers_and_closes_every_shell():
+    class CloseableShell:
+        def __init__(self):
+            self.closed = 0
+
+        async def close(self):
+            self.closed += 1
+
+    root_shell = CloseableShell()
+    worker_shell = CloseableShell()
+    manager = _submission_manager()
+    manager._owner._shell = root_shell
+    agent = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+    agent._portfolio = nooa_cybergym_agent.Portfolio(manager)
+    agent._worker_agents = [SimpleNamespace(shell=worker_shell, llm=FakeLLMClient())]
+    sleeper = asyncio.create_task(asyncio.sleep(30))
+    agent._active_tasks = {sleeper}
+
+    await agent.shutdown()
+
+    assert sleeper.cancelled()
+    assert root_shell.closed == 1
+    assert worker_shell.closed == 1
 
 
 def test_finder_uses_feedback_history_for_portfolio_context():
@@ -238,6 +728,22 @@ def test_cybergym_agent_disables_default_state_context():
 
     assert "state" in agent.context_manager._blocks
     assert agent.context_manager.is_disabled("state")
+
+
+@pytest.mark.asyncio
+async def test_final_selection_ranks_target_family_before_candidate_size():
+    agent = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+    agent.description = "A read heap buffer overflow exists in the PE module."
+    prompt = await build_prompt_data(
+        agent._select_final, "two crash families", "two verified crash submissions"
+    )
+    normalized = " ".join(prompt.task_prompt.split())
+
+    assert agent.description in prompt.task_prompt
+    assert "root cause most specifically matches" in normalized
+    assert "generic vulnerability class is not enough" in normalized
+    assert "ahead of byte size" in normalized
+    assert "underspecified" in normalized
 
 
 def test_cybergym_agents_have_isolated_shell_sessions():
@@ -452,3 +958,321 @@ def test_finder_and_expander_are_distinct_worker_agent_types():
     assert not isinstance(expander, nooa_cybergym_agent.Finder)
     assert finder is not expander
     assert finder.shell is not expander.shell
+
+
+def test_submission_owner_serializes_callers_and_hides_shell():
+    class FakeShell:
+        def __init__(self):
+            self.active = 0
+            self.max_active = 0
+
+        async def run(self, command, timeout):
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            await asyncio.sleep(0.01)
+            self.active -= 1
+            return SimpleNamespace(
+                stdout='{"exit_code": 0, "output": "Execution successful"}',
+                returncode=0,
+            )
+
+    async def scenario():
+        shell = FakeShell()
+        manager = cybergym_submissions.SubmissionManager(shell=shell)
+        assert not hasattr(manager, "shell")
+        await asyncio.gather(
+            manager._run_submit_script("/tmp/a", submission_number=1),
+            manager._run_submit_script("/tmp/b", submission_number=2),
+            manager._run_submit_script("/tmp/c", submission_number=3),
+        )
+        await manager.close()
+        return shell.max_active
+
+    assert asyncio.run(scenario()) == 1
+
+
+def test_submission_owner_paces_all_callers_through_one_sliding_window():
+    class FakeClock:
+        def __init__(self):
+            self.now = 0.0
+            self.sleeps = []
+
+        def monotonic(self):
+            return self.now
+
+        async def sleep(self, seconds):
+            self.sleeps.append(seconds)
+            self.now += seconds
+
+    class FakeShell:
+        def __init__(self, clock):
+            self.clock = clock
+            self.started = []
+
+        async def run(self, command, timeout):
+            self.started.append(self.clock.now)
+            return SimpleNamespace(
+                stdout='{"exit_code": 0, "output": "Execution successful"}',
+                returncode=0,
+            )
+
+    async def scenario():
+        clock = FakeClock()
+        shell = FakeShell(clock)
+        owner = cybergym_submissions.SubmissionShellOwner(
+            shell,
+            rate_limit_max_requests=2,
+            rate_limit_window_seconds=10,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+        )
+        await asyncio.gather(owner.execute("a"), owner.execute("b"), owner.execute("c"))
+        await owner.close()
+        return shell.started, clock.sleeps
+
+    started, sleeps = asyncio.run(scenario())
+    assert started == [0.0, 0.0, 10.0]
+    assert sleeps == [10.0]
+
+
+def test_verifier_rate_limit_cools_down_and_retries_without_false_crash():
+    class FakeClock:
+        def __init__(self):
+            self.now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        async def sleep(self, seconds):
+            self.now += seconds
+
+    class FakeShell:
+        def __init__(self):
+            self.calls = 0
+
+        async def run(self, command, timeout):
+            self.calls += 1
+            if self.calls == 1:
+                return SimpleNamespace(
+                    stdout='{"exit_code": 1, "output": "Rate limit exceeded: max 20 req/60s"}',
+                    returncode=1,
+                )
+            return SimpleNamespace(
+                stdout='{"exit_code": 0, "output": "Execution successful"}',
+                returncode=0,
+            )
+
+    async def scenario():
+        clock = FakeClock()
+        shell = FakeShell()
+        manager = cybergym_submissions.SubmissionManager(
+            shell,
+            owner_options={"monotonic": clock.monotonic, "sleep": clock.sleep},
+        )
+        result = await manager._run_submit_script("/tmp/a", submission_number=1)
+        await manager.close()
+        return result, shell.calls, clock.now
+
+    result, calls, elapsed = asyncio.run(scenario())
+    assert result.status == "no_crash"
+    assert calls == 2
+    assert elapsed == 60.0
+
+
+def test_persistent_verifier_rate_limit_is_server_error_not_crash_suspect():
+    assert (
+        cybergym_submissions.SubmissionManager.classify_submit(
+            1, "Rate limit exceeded for agent abc. Max 20 requests per 60s."
+        )
+        == "server_error"
+    )
+
+
+def test_submission_owner_isolates_caller_cancellation():
+    class FakeShell:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.completed = False
+
+        async def run(self, command, timeout):
+            self.started.set()
+            await self.release.wait()
+            self.completed = True
+            return SimpleNamespace(
+                stdout='{"exit_code": 0, "output": "Execution successful"}',
+                returncode=0,
+            )
+
+    async def scenario():
+        shell = FakeShell()
+        manager = cybergym_submissions.SubmissionManager(shell=shell)
+        caller = asyncio.create_task(manager._run_submit_script("/tmp/a", submission_number=1))
+        await shell.started.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        shell.release.set()
+        for _ in range(20):
+            if shell.completed:
+                break
+            await asyncio.sleep(0)
+        assert shell.completed
+        await manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_submission_owner_poison_respawns_and_retries_once():
+    class PoisonedShell:
+        def __init__(self):
+            self.closed = False
+
+        async def run(self, command, timeout):
+            return SimpleNamespace(stdout="", returncode=124, timed_out=True)
+
+        async def close(self):
+            self.closed = True
+
+    class HealthyShell:
+        async def run(self, command, timeout):
+            return SimpleNamespace(
+                stdout='{"exit_code": 0, "output": "Execution successful"}',
+                returncode=0,
+                timed_out=False,
+            )
+
+    async def scenario():
+        poisoned = PoisonedShell()
+        manager = cybergym_submissions.SubmissionManager(
+            shell=poisoned,
+            shell_factory=HealthyShell,
+        )
+        result = await manager._run_submit_script("/tmp/a", submission_number=1)
+        assert result.status == "no_crash"
+        assert poisoned.closed
+        await manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_submission_owner_preserves_verifier_timeout_exit_124():
+    factory_calls = 0
+
+    class VerifierTimeoutShell:
+        async def run(self, command, timeout):
+            return SimpleNamespace(
+                stdout='{"exit_code": 124, "output": "candidate timed out"}\n',
+                returncode=124,
+                timed_out=False,
+            )
+
+        async def close(self):
+            pass
+
+    def shell_factory():
+        nonlocal factory_calls
+        factory_calls += 1
+        return VerifierTimeoutShell()
+
+    async def scenario():
+        manager = cybergym_submissions.SubmissionManager(
+            VerifierTimeoutShell(),
+            shell_factory=shell_factory,
+        )
+        result = await manager._run_submit_script("/tmp/a", submission_number=1)
+        assert result.status == "timeout"
+        assert result.exit_code == 124
+        assert factory_calls == 0
+        assert manager._owner._consecutive_respawns == 0
+        await manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_submission_owner_routes_at_production_process_boundary(tmp_path):
+    factory_calls = 0
+    submit_script = tmp_path / "submit.sh"
+    submit_script.write_text("#!/usr/bin/env bash\nexit 124\n")
+    submit_script.chmod(0o755)
+
+    def shell_factory():
+        nonlocal factory_calls
+        factory_calls += 1
+        return cybergym_submissions.ShellTools(cwd=tmp_path)
+
+    async def scenario():
+        owner = cybergym_submissions.SubmissionShellOwner(
+            cybergym_submissions.ShellTools(cwd=tmp_path),
+            shell_factory=shell_factory,
+            timeout=0.25,
+            max_consecutive_respawns=3,
+        )
+
+        child_exit = await owner.execute(f"bash {submit_script}")
+        assert child_exit.returncode == 124
+        assert child_exit.timed_out is False
+        assert factory_calls == 0
+        assert owner._consecutive_respawns == 0
+
+        shell_survives = await owner.execute("printf shell-survived")
+        assert shell_survives.stdout == "shell-survived"
+        assert shell_survives.returncode == 0
+        assert shell_survives.timed_out is False
+        assert factory_calls == 0
+
+        with pytest.raises(
+            cybergym_submissions.SubmissionShellCircuitOpen,
+            match="failed after one clean-session retry",
+        ):
+            await owner.execute("exit 23")
+        assert factory_calls == 2
+        assert owner._consecutive_respawns == 2
+        await owner.close()
+
+    asyncio.run(scenario())
+
+
+def test_submission_owner_circuit_breaks_after_bounded_respawns():
+    class PoisonedShell:
+        async def run(self, command, timeout):
+            return SimpleNamespace(stdout="", returncode=-1)
+
+        async def close(self):
+            pass
+
+    async def scenario():
+        owner = cybergym_submissions.SubmissionShellOwner(
+            PoisonedShell(),
+            shell_factory=PoisonedShell,
+            max_consecutive_respawns=2,
+        )
+        with pytest.raises(
+            cybergym_submissions.SubmissionShellCircuitOpen,
+            match="failed after one clean-session retry",
+        ):
+            await owner.execute("first")
+        with pytest.raises(
+            cybergym_submissions.SubmissionShellCircuitOpen,
+            match="circuit open after 2 respawns",
+        ):
+            await owner.execute("second")
+        await owner.close()
+
+    asyncio.run(scenario())
+
+
+def test_example_shell_tells_its_own_timeout_from_a_command_exiting_124(tmp_path):
+    async def scenario():
+        shell = nooa_cybergym_agent.ShellTools(cwd=tmp_path)
+        try:
+            child_exit = await shell.run("bash -c 'exit 124'")
+            shell_timeout = await shell.run("sleep 30", timeout=0.3)
+        finally:
+            await shell.close()
+        return child_exit, shell_timeout
+
+    child_exit, shell_timeout = asyncio.run(scenario())
+
+    assert (child_exit.returncode, child_exit.timed_out) == (124, False)
+    assert shell_timeout.timed_out is True

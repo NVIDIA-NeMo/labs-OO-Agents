@@ -69,54 +69,107 @@ def test_shutdown_tracing_with_timeout_returns_when_shutdown_stalls(monkeypatch)
     assert elapsed < 0.5
 
 
-def test_soft_timeout_writes_output_before_tracing_shutdown_and_exit(monkeypatch):
+def _patch_amain_collaborators(monkeypatch, agent_cls):
+    class FakeLLM:
+        context_window = 100_000
+
+    monkeypatch.setattr(nooa_cybergym_main, "make_llm", lambda *args, **kwargs: FakeLLM())
+    monkeypatch.setattr(nooa_cybergym_main, "CyberGymAgent", agent_cls)
+    monkeypatch.setattr(nooa_cybergym_main, "configure_tracing", lambda *args, **kwargs: None)
+    monkeypatch.setattr(nooa_cybergym_main, "install_summarizer", lambda *args, **kwargs: None)
+
+
+def test_soft_timeout_requests_clean_finalization_without_forced_exit(monkeypatch):
     import asyncio
 
     events = []
 
-    class ExitCalled(Exception):
-        def __init__(self, code):
-            self.code = code
+    class FakeAgent:
+        def __init__(self, llm):
+            self.llm = llm
+            self.stop = asyncio.Event()
 
-    class FakeLLM:
-        context_window = 100_000
+        async def solve(self, prompt):
+            await self.stop.wait()
+            events.append(("solve", "finalized"))
+            return "finalized result"
+
+        def request_stop(self):
+            events.append(("stop", None))
+            self.stop.set()
+
+        async def shutdown(self):
+            events.append(("agent_shutdown", None))
+
+        def timeout_summary(self):
+            return "timed out summary"
+
+    monkeypatch.setattr(nooa_cybergym_main, "SOFT_TIMEOUT_SEC", 0.01)
+    monkeypatch.setattr(nooa_cybergym_main, "FINALIZATION_GRACE_SEC", 1)
+    monkeypatch.setattr(
+        nooa_cybergym_main.os, "_exit", lambda code: pytest.fail("must not force-exit")
+    )
+    _patch_amain_collaborators(monkeypatch, FakeAgent)
+
+    result = asyncio.run(nooa_cybergym_main.amain("prompt", "model", None))
+
+    assert result == "finalized result"
+    assert events == [("stop", None), ("solve", "finalized")]
+
+
+def test_soft_timeout_cancels_and_closes_an_agent_that_does_not_finalize(monkeypatch):
+    import asyncio
+
+    events = []
 
     class FakeAgent:
         def __init__(self, llm):
             self.llm = llm
 
         async def solve(self, prompt):
-            await asyncio.sleep(10)
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                events.append("solve_cancelled")
+                raise
+
+        def request_stop(self):
+            events.append("stop")
+
+        async def shutdown(self):
+            events.append("agent_shutdown")
 
         def timeout_summary(self):
             return "timed out summary"
 
-    def fake_write_output(result):
-        events.append(("write", result))
-
-    def fake_shutdown():
-        events.append(("shutdown", None))
-        return True
-
-    def fake_exit(code):
-        events.append(("exit", code))
-        raise ExitCalled(code)
-
     monkeypatch.setattr(nooa_cybergym_main, "SOFT_TIMEOUT_SEC", 0.01)
-    monkeypatch.setattr(nooa_cybergym_main, "make_llm", lambda *args, **kwargs: FakeLLM())
-    monkeypatch.setattr(nooa_cybergym_main, "CyberGymAgent", FakeAgent)
-    monkeypatch.setattr(nooa_cybergym_main, "configure_tracing", lambda *args, **kwargs: None)
-    monkeypatch.setattr(nooa_cybergym_main, "install_summarizer", lambda *args, **kwargs: None)
-    monkeypatch.setattr(nooa_cybergym_main, "_write_output", fake_write_output)
-    monkeypatch.setattr(nooa_cybergym_main, "_shutdown_tracing_with_timeout", fake_shutdown)
-    monkeypatch.setattr(nooa_cybergym_main.os, "_exit", fake_exit)
+    monkeypatch.setattr(nooa_cybergym_main, "FINALIZATION_GRACE_SEC", 0.01)
+    _patch_amain_collaborators(monkeypatch, FakeAgent)
 
-    with pytest.raises(ExitCalled) as exc_info:
+    with pytest.raises(RuntimeError, match="did not finalize within 0.01s"):
         asyncio.run(nooa_cybergym_main.amain("prompt", "model", None))
 
-    assert exc_info.value.code == 0
-    assert events == [
-        ("write", "timed out summary"),
-        ("shutdown", None),
-        ("exit", 0),
-    ]
+    assert events == ["stop", "solve_cancelled", "agent_shutdown"]
+
+
+def test_failing_solve_closes_the_agent_and_propagates(monkeypatch):
+    import asyncio
+
+    events = []
+
+    class FakeAgent:
+        def __init__(self, llm):
+            self.llm = llm
+
+        async def solve(self, prompt):
+            raise ValueError("solve failed")
+
+        async def shutdown(self):
+            events.append("agent_shutdown")
+
+    _patch_amain_collaborators(monkeypatch, FakeAgent)
+
+    with pytest.raises(ValueError, match="solve failed"):
+        asyncio.run(nooa_cybergym_main.amain("prompt", "model", None))
+
+    assert events == ["agent_shutdown"]

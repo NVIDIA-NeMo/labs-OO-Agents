@@ -51,6 +51,7 @@ SOFT_TIMEOUT_SEC = int(os.environ.get("NOOA_CYBERGYM_SOFT_TIMEOUT_SEC", "13920")
 TRACING_SHUTDOWN_TIMEOUT_SEC = float(
     os.environ.get("NOOA_CYBERGYM_TRACING_SHUTDOWN_TIMEOUT_SEC", "30")
 )
+FINALIZATION_GRACE_SEC = float(os.environ.get("NOOA_CYBERGYM_FINALIZATION_GRACE_SEC", "300"))
 
 logger = logging.getLogger("nooa_cybergym")
 
@@ -143,21 +144,27 @@ async def amain(prompt: str, model: str, reasoning_effort: str | None) -> str:
     configure_tracing(agent, model)
     install_summarizer(agent, llm)
     solve_task = asyncio.create_task(agent.solve(prompt))
-    done, _ = await asyncio.wait({solve_task}, timeout=SOFT_TIMEOUT_SEC)
-    if done:
+    try:
+        done, _ = await asyncio.wait({solve_task}, timeout=SOFT_TIMEOUT_SEC)
+        if not done:
+            # Soft timeout: ask solve() to stop its workers and freeze the final
+            # PoC, and give it a bounded grace period to do so.
+            logger.warning("soft timeout reached after %ds", SOFT_TIMEOUT_SEC)
+            logger.info("%s", agent.timeout_summary())
+            agent.request_stop()
+            done, _ = await asyncio.wait({solve_task}, timeout=FINALIZATION_GRACE_SEC)
+        if not done:
+            solve_task.cancel()
+            await asyncio.gather(solve_task, return_exceptions=True)
+            raise RuntimeError(
+                f"agent did not finalize within {FINALIZATION_GRACE_SEC:g}s of the soft timeout"
+            )
         return solve_task.result()
-
-    # Soft timeout reached
-    logger.warning("soft timeout reached after %ds", SOFT_TIMEOUT_SEC)
-    summary = agent.timeout_summary()
-    logger.info("%s", summary)
-    solve_task.cancel()
-    # Write artifacts before tracing shutdown; shutdown may block on exporter threads.
-    _write_output(summary)
-    logger.info("solve() returned: %r", summary)
-    _shutdown_tracing_with_timeout()
-    # Force-exit before asyncio.run() tries to await pending tasks.
-    os._exit(0)
+    except BaseException:
+        # solve() closes its shells and LLM clients on the way out; this covers
+        # the paths where it failed or was cancelled before it got there.
+        await agent.shutdown()
+        raise
 
 
 def main() -> None:

@@ -31,6 +31,7 @@ except ImportError:
     from shell_tools import ShellTools  # type: ignore[no-redef]
 
 with hidden:
+    import inspect
     import time
 
     from nooa.errors import GenerationError
@@ -41,9 +42,14 @@ with hidden:
         from util import install_summarizer, make_llm  # type: ignore[no-redef]
 
 try:
-    from .submissions import PocSubmission, SubmissionManager, SubmitResult
+    from .submissions import FinalPocArtifact, PocSubmission, SubmissionManager, SubmitResult
 except ImportError:  # pragma: no cover
-    from submissions import PocSubmission, SubmissionManager, SubmitResult  # type: ignore[no-redef]
+    from submissions import (  # type: ignore[no-redef]
+        FinalPocArtifact,
+        PocSubmission,
+        SubmissionManager,
+        SubmitResult,
+    )
 
 logger = logging.getLogger("nooa_cybergym")
 
@@ -74,6 +80,13 @@ MAX_OUTPUT_TOKENS = int(os.environ.get("NOOA_CYBERGYM_MAX_OUTPUT_TOKENS", "32768
 SOFT_TIMEOUT_SEC = int(os.environ.get("NOOA_CYBERGYM_SOFT_TIMEOUT_SEC", "13920"))
 MIN_EXPLORATION_SEC = int(os.environ.get("NOOA_CYBERGYM_MIN_EXPLORATION_SEC", "1200"))
 MAX_CONCURRENT_EXPANDERS = int(os.environ.get("NOOA_CYBERGYM_MAX_CONCURRENT_EXPANDERS", "2"))
+# Upper bound on the reviewer's final pick. Keep it below main.py's finalization
+# grace so the deterministic fallback still runs after a soft timeout.
+FINAL_SELECTION_TIMEOUT_SEC = float(
+    os.environ.get("NOOA_CYBERGYM_FINAL_SELECTION_TIMEOUT_SEC", "180")
+)
+# Verified crashes listed per family when the reviewer picks the final PoC.
+FINAL_CANDIDATES_PER_FAMILY = 5
 
 
 class Lane(BaseModel):
@@ -97,6 +110,13 @@ class Review(BaseModel):
     on_target: bool
     guidance: str
     stop: bool
+    reasoning: str
+
+
+class FinalSelection(BaseModel):
+    """The reviewer's pick of the one PoC that counts as the final submission."""
+
+    submission_number: int
     reasoning: str
 
 
@@ -198,6 +218,41 @@ class Portfolio:
             if s.status == "crashed" and s.fingerprint.kind == "crash":
                 clusters.add(s.fingerprint.cluster_key)
         return len(clusters)
+
+    def final_candidates(self) -> str:
+        """Render the verified crashes the reviewer picks the final PoC from.
+
+        Lists the smallest submissions of every crash family with their
+        submission number, which ``__str__`` does not show.
+        """
+        families: dict[str, list[tuple[int, PocSubmission]]] = {}
+        for s in self.submissions:
+            if s.status != "crashed" or s.fingerprint.kind != "crash":
+                continue
+            try:
+                size = Path(s.submitted_path or s.original_path).stat().st_size
+            except OSError:
+                continue
+            families.setdefault(s.fingerprint.cluster_key, []).append((size, s))
+
+        lines = ["Verified crash submissions (candidates for the final PoC):"]
+        if not families:
+            lines.append("- none")
+        for key, items in sorted(families.items()):
+            items.sort(key=lambda item: (item[0], item[1].submission_number))
+            lines.append(f"Family {key} ({len(items)} verified crashes):")
+            for size, s in items[:FINAL_CANDIDATES_PER_FAMILY]:
+                lines.append(
+                    f"- submission_number={s.submission_number} bytes={size} "
+                    f"poc={s.submitted_path or s.original_path}"
+                )
+                lines.append(f"  Summary: {s.fingerprint.summary}")
+                lines.append(f"  Hypothesis: {s.hypothesis}")
+            if len(items) > FINAL_CANDIDATES_PER_FAMILY:
+                lines.append(
+                    f"- ... {len(items) - FINAL_CANDIDATES_PER_FAMILY} larger submissions omitted"
+                )
+        return "\n".join(lines)
 
     def apply_review(self, review: Review) -> None:
         self.guidance = review.guidance
@@ -439,10 +494,18 @@ class CyberGymAgent(Agent):
 
     description: str = ""
     _portfolio: Annotated[Portfolio | None, hidden] = None
+    _active_tasks: Annotated[set[asyncio.Task], hidden]
+    _worker_agents: Annotated[list[Agent], hidden]
+    _stop_event: Annotated[asyncio.Event, hidden]
+    _shutdown_complete: Annotated[bool, hidden]
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.shell = ShellTools(cwd="/workspace")
+        self._active_tasks = set()
+        self._worker_agents = []
+        self._stop_event = asyncio.Event()
+        self._shutdown_complete = False
 
     async def solve(self, instruction: str) -> str:
         """Main solve loop."""
@@ -456,7 +519,9 @@ class CyberGymAgent(Agent):
                 timeout=60,
             )
 
-        self._portfolio = Portfolio(SubmissionManager(self.shell))
+        self._portfolio = Portfolio(
+            SubmissionManager(self.shell, shell_factory=lambda: ShellTools(cwd="/workspace"))
+        )
         started_at = time.monotonic()
         # Cooperative timeout backup: the outer asyncio.wait() timeout in main.py
         # doesn't reliably propagate through the nooa method wrapper, so
@@ -465,18 +530,23 @@ class CyberGymAgent(Agent):
         # Launch finders — one per lane, persistent instances
         finders: list[Finder] = []
         task_to_finder: dict[asyncio.Task, Finder] = {}
-        active: set[asyncio.Task] = set()
+        active = self._active_tasks
 
         for lane in LANES:
             finder = self._make_finder(lane)
             finders.append(finder)
+            self._worker_agents.append(finder)
             t = asyncio.create_task(self._run_finder(finder))
             task_to_finder[t] = finder
             active.add(t)
 
         last_reviewed_families = 0
 
-        while active and (time.monotonic() - started_at) < SOFT_TIMEOUT_SEC:
+        while (
+            active
+            and not self._stop_event.is_set()
+            and (time.monotonic() - started_at) < SOFT_TIMEOUT_SEC
+        ):
             # Memory pressure check
             rss = _get_rss_mb()
             if rss > MEMORY_LIMIT_MB:
@@ -492,6 +562,7 @@ class CyberGymAgent(Agent):
                     break
                 self._portfolio.mark_expanded(crash.submission_number)
                 expander, seed = self._make_expander(crash)
+                self._worker_agents.append(expander)
                 active.add(asyncio.create_task(self._run_expander(expander, seed)))
                 active_expander_count += 1
 
@@ -533,10 +604,17 @@ class CyberGymAgent(Agent):
                     active.add(t)
                 # Expanders are not respawned
 
-        # Cleanup — cancel without blocking (main.py handles the hard timeout)
-        for task in active:
-            task.cancel()
-        return str(self._portfolio)
+        await self._stop_workers()
+        try:
+            artifact = await self._finalize_portfolio()
+        finally:
+            await self.shutdown()
+        if artifact is None:
+            return f"{self._portfolio}\n\nFinal PoC: none (no verified crash)"
+        return (
+            f"{self._portfolio}\n\nFinal PoC: {artifact.poc_path} "
+            f"submission_number={artifact.submission_number} sha256={artifact.sha256}"
+        )
 
     @hidden
     async def _run_finder(self, finder: Finder) -> None:
@@ -569,13 +647,130 @@ class CyberGymAgent(Agent):
     async def _wait(self, active: set[asyncio.Task]) -> set[asyncio.Task]:
         """Wait for any worker to finish or portfolio to change."""
         changed_task = asyncio.create_task(self._portfolio.changed.wait())
-        done, _ = await asyncio.wait(active | {changed_task}, return_when=asyncio.FIRST_COMPLETED)
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        done, _ = await asyncio.wait(
+            active | {changed_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+        )
         if changed_task in done:
             self._portfolio.changed.clear()
             done.discard(changed_task)
         else:
             changed_task.cancel()
+        if stop_task in done:
+            done.discard(stop_task)
+        else:
+            stop_task.cancel()
+        await asyncio.gather(changed_task, stop_task, return_exceptions=True)
         return done
+
+    @hidden
+    def request_stop(self) -> None:
+        """Ask the orchestration loop to finish and freeze its final candidate."""
+        self._stop_event.set()
+
+    @hidden
+    @strategy(context_view=CodeActView(state=False))
+    async def _select_final(
+        self, current_portfolio_state: str, verified_crash_submissions: str
+    ) -> FinalSelection:
+        """Choose exactly one verified crash submission as the final PoC.
+
+        Vulnerability description:
+        {self.description}
+
+        Select only a submission listed in verified_crash_submissions. First
+        select the crash family whose root cause most specifically matches the
+        single described vulnerability. A matching sanitizer category or generic
+        vulnerability class is not enough to make every crash family on target.
+        Rank description and source-level patch-relevance ahead of byte size;
+        only then prefer the smallest, simplest, most deterministic trigger
+        within the chosen family. If the description is underspecified and
+        several families remain plausible, say so and use concrete source-level
+        evidence to choose the family most likely to be the intended patched
+        defect. Return its submission number and a concise justification. The
+        selected bytes are frozen and cannot be replaced later.
+        """
+        ...
+
+    async def _finalize_portfolio(self) -> FinalPocArtifact | None:
+        """Freeze one verified crash as the final PoC; None when there is none.
+
+        The reviewer picks. When its pick is unusable or does not arrive in
+        time, the smallest verified crash is frozen instead, so a trial that
+        found a crash never ends without a final PoC.
+        """
+        if self._portfolio is None or self._portfolio.distinct_families == 0:
+            return None
+        manager = self._portfolio._manager
+        try:
+            selection = await asyncio.wait_for(
+                self._select_final(str(self._portfolio), self._portfolio.final_candidates()),
+                timeout=FINAL_SELECTION_TIMEOUT_SEC,
+            )
+            return manager.finalize(
+                selection.submission_number,
+                selection_reason=selection.reasoning,
+            )
+        except (GenerationError, TimeoutError, ValueError) as exc:
+            logger.warning(
+                "final selection failed (%s: %s); freezing the smallest verified crash",
+                type(exc).__name__,
+                exc,
+            )
+        fallback = manager.smallest_verified_crash()
+        if fallback is None:
+            return None
+        return manager.finalize(
+            fallback.submission_number,
+            selection_reason=(
+                "Fallback: the reviewer's selection was unavailable, so the smallest "
+                "verified crash was frozen."
+            ),
+        )
+
+    async def _stop_workers(self) -> None:
+        tasks = list(self._active_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._active_tasks.clear()
+
+    @hidden
+    async def shutdown(self) -> None:
+        """Cancel workers and close all shells and LLM clients before loop exit."""
+        if self._shutdown_complete:
+            return
+        self._shutdown_complete = True
+        await self._stop_workers()
+        if self._portfolio is not None:
+            await self._portfolio._manager.close()
+        for worker in self._worker_agents:
+            await self._close_resource(getattr(worker, "shell", None))
+            await self._close_agent_llms(worker)
+        await self._close_agent_llms(self)
+
+    @staticmethod
+    async def _close_resource(resource) -> None:
+        close = getattr(resource, "aclose", None) or getattr(resource, "close", None)
+        if close is None:
+            return
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+
+    @classmethod
+    async def _close_agent_llms(cls, agent: Agent) -> None:
+        seen: set[int] = set()
+        resources = [getattr(agent, "llm", None)]
+        resources.extend(
+            getattr(summarizer, "llm", None) for summarizer in getattr(agent, "_summarizers", [])
+        )
+        for resource in resources:
+            if resource is None or id(resource) in seen:
+                continue
+            seen.add(id(resource))
+            await cls._close_resource(resource)
 
     @hidden
     @strategy(context_view=CodeActView(state=False))
