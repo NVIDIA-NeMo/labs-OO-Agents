@@ -10,28 +10,33 @@ EventManager is a unified event pipeline:
 Design: phase-2-strategy-middleware.md
 """
 
+import asyncio
 import itertools
 import logging
 import re
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
+from nooa.agentdoc import pformat
 from nooa.context_blocks import EventStatus
 from nooa.context_blocks.models import Role
 from nooa.events import (
     EventBase,
     Summary,
 )
-from nooa.runtime.context_vars import _current_event_format_var, _get_agent_call_stack
+from nooa.runtime.context_vars import _current_event_format_var, _generation_call_var
 from nooa.runtime.event_backend import EventBackend, InMemoryBackend
 
 if TYPE_CHECKING:
-    from nooa.runtime.event_query import EventQuery
     from nooa.runtime.middleware import (
         AgentCallContext,
         AgentCallMiddleware,
         AgentCallNext,
+        DecisionCallContext,
+        DecisionCallMiddleware,
+        DecisionCallNext,
         ExecutePythonContext,
         ExecutePythonMiddleware,
         ExecutePythonNext,
@@ -47,6 +52,31 @@ EventHandler = Callable[[EventBase], None]
 
 # Monotonic counter for stable EventManager identity (middleware re-entry guard).
 _em_id_counter = itertools.count(1)
+
+# Cleanup descendants inherit this context, even when a callback uses create_task.
+# Track drain tasks rather than managers so a stale child cannot skip a later drain.
+_close_drains: ContextVar[tuple[asyncio.Task, ...]] = ContextVar("nooa_close_drains", default=())
+
+# Old rows are migrated at the persistence boundary, but subscriptions are
+# executable application code and should be updated instead of silently going
+# dead after an event rename.
+_REMOVED_EVENT_TYPES = frozenset({"LLMOutput", "LLMComplete"})
+
+
+def _validate_event_type_name(event_type: str, *, action: str) -> None:
+    """Reject event APIs folded into the canonical assistant-turn event."""
+    if event_type not in _REMOVED_EVENT_TYPES:
+        return
+    archive_note = (
+        " Stored LLMOutput rows are migrated to LLMResponse automatically when a session is loaded."
+        if event_type == "LLMOutput"
+        else " LLMComplete was a non-persisted runtime event, so no stored rows require migration."
+    )
+    raise ValueError(
+        f"Cannot {action} removed event type {event_type!r}. Use 'LLMResponse' instead. "
+        "LLMResponse is the canonical assistant-turn event and includes content, reasoning, "
+        f"tool calls, usage, and replay state.{archive_note}"
+    )
 
 
 def _make_next(
@@ -87,7 +117,7 @@ class EventManager:
     backend). Active tags (``_active_tags``) track display order — which
     may differ after summarization collapses a range into a single tag.
 
-    Events are automatically tagged with call_id from the agent call stack.
+    Events are automatically tagged with the call_id of the active generation call.
     """
 
     def __init__(
@@ -101,9 +131,8 @@ class EventManager:
         """
         self._backend: EventBackend = backend if backend is not None else InMemoryBackend()
         self._handlers: dict[str, list[EventHandler]] = defaultdict(list)
-
-        # Runtime event query override (set via set_event_query())
-        self._event_query: EventQuery | None = None
+        self._close_callbacks: list[Callable[[], Awaitable[None]]] = []
+        self._close_task: asyncio.Task[None] | None = None
 
         # Middleware engine — initialized here, methods defined below.
         # Uses lazy import of middleware types to avoid circular dependency
@@ -111,9 +140,14 @@ class EventManager:
         self._middleware: dict[str, list[Any]] = {
             "agent_call": [],
             "llm_call": [],
+            "decision_call": [],
             "execute_python": [],
         }
         self._middleware_id: int = next(_em_id_counter)
+
+        # Methods already reported as being outside agent_call middleware
+        # coverage, so the diagnostic is emitted once rather than per call.
+        self._agent_call_bypass_reported: set[str] = set()
 
     # === Core Methods ===
 
@@ -129,11 +163,12 @@ class EventManager:
         Returns:
             The assigned string tag (e.g., "1", "2", or "2..40" for summaries).
         """
-        # Auto-inject call_id from the agent call stack context variable.
-        # This tags every event with the current method invocation ID.
-        stack = _get_agent_call_stack()
-        if stack and "call_id" not in event.metadata:
-            event.metadata["call_id"] = stack[-1]
+        # Tag the event with the active generation call this manager owns.
+        # Deterministic helpers record into the enclosing generation call;
+        # outside any generation call of this agent, call_id stays None.
+        active = _generation_call_var.get()
+        if active is not None and active[0] is self and event.call_id is None:
+            event.call_id = active[1]
         event_format = _current_event_format_var.get()
         if event_format is not None and "truncation_event_format" not in event.metadata:
             event.metadata["truncation_event_format"] = event_format
@@ -165,6 +200,29 @@ class EventManager:
 
         return str(event.id)
 
+    def record_batch(self, events: list[EventBase]) -> list[str]:
+        """Atomically append fresh durable events, without observer delivery.
+
+        This explicit recorder path is for mandatory ledger transitions.
+        A backend without atomic append support fails rather than degrading
+        to partial single-event writes. Runtime events and summaries are not
+        accepted. Tags are assigned with the model's own setter before storage;
+        a failing setter fails the batch with nothing stored and every tag
+        reset to None. Use add() for ordinary context/observer events.
+        """
+        if any(
+            not isinstance(event, EventBase)
+            or event._role == Role.RUNTIME_EVENT
+            or isinstance(event, Summary)
+            for event in events
+        ):
+            raise ValueError("record_batch requires fresh durable non-summary events")
+        append = getattr(self._backend, "append_batch", None)
+        if append is None:
+            raise TypeError("backend does not support atomic batch recording")
+        # The backend validates the whole batch once, under its own lock.
+        return append(events)
+
     def register_event_type(self, cls: type[EventBase]) -> None:
         """Register a custom EventBase subclass for deserialization.
 
@@ -188,13 +246,20 @@ class EventManager:
         """Subscribe to events of a specific type.
 
         Args:
-            event_type: Event type (e.g., "Task", "LLMOutput", "Error")
+            event_type: Event type (e.g., "Task", "LLMResponse", "Error")
                        or "*" for all events.
             handler: Callback function receiving Event.
 
         Returns:
             Unsubscribe function - call to remove handler.
+
+        Raises:
+            ValueError: If *event_type* names a removed event API. The error
+                identifies its replacement; persisted legacy rows remain
+                readable through storage migration.
         """
+        _validate_event_type_name(event_type, action="subscribe to")
+
         self._handlers[event_type].append(handler)
 
         def unsubscribe() -> None:
@@ -205,38 +270,67 @@ class EventManager:
 
         return unsubscribe
 
+    def on_close(self, callback: Callable[[], Awaitable[None]]) -> Callable[[], None]:
+        """Register asynchronous cleanup; return an idempotent unsubscribe function.
+
+        Background components use this rather than synchronous event handlers
+        when shutdown must await their tasks before shared clients are closed.
+        """
+        self._close_callbacks.append(callback)
+
+        def unsubscribe() -> None:
+            if callback in self._close_callbacks:
+                self._close_callbacks.remove(callback)
+
+        return unsubscribe
+
+    async def aclose(self) -> None:
+        """Drain background cleanup before propagating caller cancellation.
+
+        Concurrent callers share the drain. Shielding prevents cancellation of an
+        owner from interrupting a component while it still uses shared resources.
+        This does not close storage.
+        """
+        if self._close_task is not None and self._close_task in _close_drains.get():
+            return  # A cleanup callback (or its child) may close its owner recursively.
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._drain_close_callbacks())
+        task = self._close_task
+        cancelled = False
+        try:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    cancelled = True
+            task.result()
+        finally:
+            if task.done() and self._close_task is task:
+                self._close_task = None
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _drain_close_callbacks(self) -> None:
+        """Own callbacks until their reverse-order cleanup has finished."""
+        task = asyncio.current_task()
+        assert task is not None
+        token = _close_drains.set((*_close_drains.get(), task))
+        try:
+            callbacks, self._close_callbacks = self._close_callbacks, []
+            for callback in reversed(callbacks):
+                try:
+                    await callback()
+                except asyncio.CancelledError:
+                    # Component cancellation is not cancellation of its owners.
+                    logger.warning("Background component cleanup was cancelled")
+                except Exception:
+                    logger.warning("Background component cleanup failed", exc_info=True)
+        finally:
+            _close_drains.reset(token)
+
     def set_backend(self, backend: EventBackend) -> None:
         """Swap the persistence backend; handlers and middleware are preserved."""
         self._backend = backend
-
-    def set_event_query(self, query: "EventQuery | None") -> None:
-        """Set runtime event query for filtering context events.
-
-        This overrides the agent-level and decorator-level event queries
-        at runtime. Useful for temporarily changing event visibility.
-
-        Args:
-            query: EventQuery to use for filtering, or None to clear.
-
-        Example:
-            from nooa import EventQuery
-
-            # Show only errors temporarily
-            agent.event_manager.set_event_query(EventQuery.by_type("Error"))
-            result = await agent.process()
-
-            # Restore to default
-            agent.event_manager.set_event_query(None)
-        """
-        self._event_query = query
-
-    def get_event_query(self) -> "EventQuery | None":
-        """Get current runtime event query.
-
-        Returns:
-            Current EventQuery or None if not set.
-        """
-        return self._event_query
 
     def _emit(self, event: EventBase) -> None:
         """Emit event to registered handlers.
@@ -251,13 +345,13 @@ class EventManager:
         for handler in list(self._handlers[event_type]):
             try:
                 handler(event)
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 logger.warning("Event handler %r raised", handler, exc_info=True)
 
         for handler in list(self._handlers["*"]):
             try:
                 handler(event)
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 logger.warning("Wildcard handler %r raised", handler, exc_info=True)
 
     # === Middleware (intercept) ===
@@ -265,7 +359,7 @@ class EventManager:
     def intercept(
         self,
         kind: str,
-        fn: "AgentCallMiddleware | LLMCallMiddleware | ExecutePythonMiddleware",
+        fn: "AgentCallMiddleware | LLMCallMiddleware | DecisionCallMiddleware | ExecutePythonMiddleware",
     ) -> Callable[[], None]:
         """Register middleware that wraps a lifecycle operation.
 
@@ -277,9 +371,11 @@ class EventManager:
 
         Execution order::
 
-            agent_call middleware        ← auth, rate limiting
+            agent_call middleware        ← auth, rate limiting (traced async only)
               → llm_call middleware      ← per-call guardrails
                 → acall()
+              → decision_call middleware ← decision policies
+                → adecide()
               → execute_python middleware ← per-exec guardrails
                 → execute_code()
               → result recorded as event
@@ -287,8 +383,24 @@ class EventManager:
 
         Registration order = execution order.  First registered = outermost.
 
+        .. warning::
+           ``agent_call`` middleware only wraps async agent methods that the
+           metaclass instruments. Sync (``def``) methods, ``@no_trace`` methods
+           the metaclass leaves unwrapped, ``staticmethod`` / ``classmethod``,
+           and methods inherited from non-Agent bases all execute outside it,
+           so a guard registered here will not block them — including when
+           generated CodeAct Python calls them. (A ``@no_trace`` method that is
+           generated or carries ``@strategy`` keeps its async wrapper and stays
+           covered.) Declare such a capability as a traced ``async def`` method
+           to bring it under middleware, or enforce the policy inside the
+           method body. With ``agent_call`` middleware registered, a
+           ``RuntimeWarning`` names the uncovered methods the first time a
+           covered method runs, and each traced sync method warns on its own
+           first call. See :class:`~nooa.runtime.middleware.AgentCallContext`.
+
         Args:
-            kind: ``"agent_call"``, ``"llm_call"``, or ``"execute_python"``.
+            kind: ``"agent_call"``, ``"llm_call"``, ``"decision_call"``, or
+                ``"execute_python"``.
             fn: Async middleware ``(ctx, nxt) -> ctx``.
 
         Returns:
@@ -312,9 +424,9 @@ class EventManager:
     async def run_middleware(
         self,
         kind: str,
-        ctx: "AgentCallContext | LLMCallContext | ExecutePythonContext",
-        core: "AgentCallNext | LLMCallNext | ExecutePythonNext",
-    ) -> "AgentCallContext | LLMCallContext | ExecutePythonContext":
+        ctx: "AgentCallContext | LLMCallContext | DecisionCallContext | ExecutePythonContext",
+        core: "AgentCallNext | LLMCallNext | DecisionCallNext | ExecutePythonNext",
+    ) -> "AgentCallContext | LLMCallContext | DecisionCallContext | ExecutePythonContext":
         """Execute middleware chain for *kind*, finishing with *core*.
 
         When no middleware is registered, calls *core* directly (zero overhead).
@@ -353,6 +465,8 @@ class EventManager:
         *,
         type: str | None = None,
         call_id: str | None = None,
+        related_call_ids: Collection[str] | None = None,
+        execution_status: str | None = None,
         query: str | None = None,
         regex: bool = False,
         limit: int | None = None,
@@ -361,7 +475,10 @@ class EventManager:
 
         Args:
             type: Event type filter (e.g., "Task", "PythonOutput")
-            call_id: Call ID filter (matches metadata.call_id)
+            call_id: Exact originating call ID.
+            related_call_ids: Match any represented call ID, including mixed-call summaries.
+                None disables this filter; an empty collection matches nothing.
+            execution_status: PythonOutput status filter (e.g. "error" or "complete")
             query: Text search (case-insensitive substring, or regex if regex=True)
             regex: If True, treat query as regex pattern
             limit: Maximum results (most recent first when limit < total)
@@ -369,6 +486,9 @@ class EventManager:
         Returns:
             List of matching events.
         """
+        if type is not None:
+            _validate_event_type_name(type, action="query")
+
         events = list(self._backend.all_events())
 
         # Apply type filter
@@ -377,7 +497,24 @@ class EventManager:
 
         # Apply call_id filter
         if call_id is not None:
-            events = [e for e in events if e.metadata.get("call_id") == call_id]
+            events = [e for e in events if e.call_id == call_id]
+
+        if related_call_ids is not None:
+            if isinstance(related_call_ids, (str, bytes)):
+                raise TypeError("related_call_ids must be a collection of strings, not a string")
+            wanted = frozenset(related_call_ids)
+            if any(not isinstance(value, str) for value in wanted):
+                raise TypeError("related_call_ids must contain only strings")
+            events = [e for e in events if e.related_call_ids & wanted]
+
+        # Apply execution status filter
+        if execution_status is not None:
+            events = [
+                event
+                for event in events
+                if getattr(getattr(event, "execution_status", None), "value", None)
+                == execution_status
+            ]
 
         # Apply text/regex filter
         if query is not None:
@@ -398,17 +535,21 @@ class EventManager:
         """Extract searchable text from an event's public fields."""
         parts: list[str] = []
 
-        # Get all public fields from model_dump (excludes private fields)
-        for _field_name, value in event.model_dump().items():
+        for value in event.searchable_fields().values():
             if value is not None:
-                if isinstance(value, list):
-                    parts.append(" ".join(str(item) for item in value))
-                else:
-                    parts.append(str(value))
+                parts.append(pformat(value, unquote_strings=True))
 
         return " ".join(parts) if parts else event.event_type
 
     # === Dict-like Methods (active events) ===
+
+    def all_events(self) -> list[EventBase]:
+        """Return recorded events in insertion order, including archived history.
+
+        Use for exports and analysis, not prompt rendering. ``items()`` and
+        ``values()`` deliberately expose only the active, summarized view.
+        """
+        return list(self._backend.all_events())
 
     def items(self) -> list[tuple[str, EventBase]]:
         """Return (tag, event) pairs for active events.
@@ -498,7 +639,7 @@ class EventManager:
     def clear(self) -> None:
         """Clear all events and reset counters."""
         # Backend's clear() resets its tag counter; nothing else for the
-        # manager to reset since handlers/middleware/event_query are
+        # manager to reset since handlers/middleware are
         # subscriber state, not event state.
         self._backend.clear()
 
@@ -519,10 +660,13 @@ class EventManager:
         Args:
             start_tag: First tag to collapse (inclusive), e.g., "2"
             end_tag: Last tag to collapse (inclusive), e.g., "40"
-            summary_text: Optional LLM-generated summary. None = truncation.
+            summary_text: Optional LLM-generated summary. None = truncation for a new
+                summary. Re-collapsing an active summary's exact range preserves
+                its text when omitted or None; a string replaces its text.
+                Pass an empty string to clear an active summary's text.
 
         Returns:
-            The tag of the newly created Summary (e.g., "2..40").
+            The tag of the created or reused Summary (e.g., "2..40").
         """
         # Parse tag numbers for range calculation
         start_num = self._parse_tag_start(start_tag)
@@ -540,10 +684,10 @@ class EventManager:
         if not tags_to_collapse:
             raise ValueError(f"No active events in range '{start_tag}'..'{end_tag}'")
 
-        # Archive the events and remove from active list
+        # Uniform provenance includes nested summaries without traversing archives.
+        source_call_ids: set[str] = set()
         for tag in tags_to_collapse:
-            self._backend.set_status(tag, EventStatus.ARCHIVED)
-            self._backend.remove_active_tag(tag)
+            source_call_ids.update(self[tag].related_call_ids)
 
         # Calculate the full range for the new summary (flatten nested summaries)
         actual_start = min(self._parse_tag_start(t) for t in tags_to_collapse)
@@ -551,6 +695,38 @@ class EventManager:
 
         # Create the summary tag (flattened range)
         summary_tag = f"{actual_start}..{actual_end}"
+
+        # A range that only one existing summary covers flattens to that summary's own tag.
+        # Archiving it and storing a new Summary under the same tag would put two events under one
+        # tag; the SQLite backend rejects the second (IntegrityError on events.tag) after the first
+        # is already archived, so the summary vanished from history. Decide before changing
+        # anything: the summary's exact range rewrites its text in place; a range strictly inside it
+        # is an error that leaves history unchanged.
+        if tags_to_collapse == [summary_tag]:
+            existing = self._backend.get(summary_tag)
+            if (start_num, end_num) != (actual_start, actual_end):
+                raise ValueError(
+                    f"Events '{start_tag}'..'{end_tag}' are already collapsed into "
+                    f"summary '{summary_tag}'. To rewrite its text, "
+                    f"collapse('{actual_start}', '{actual_end}', summary_text=...)."
+                )
+            if (
+                summary_text is not None
+                and isinstance(existing, Summary)
+                and summary_text != existing.summary_text
+            ):
+                self._backend.update(summary_tag, summary_text=summary_text)
+            return summary_tag
+        if self._backend.get(summary_tag) is not None:
+            raise ValueError(
+                f"Cannot collapse '{start_tag}'..'{end_tag}': "
+                f"summary tag '{summary_tag}' already exists"
+            )
+
+        # Archive the events and remove from active list
+        for tag in tags_to_collapse:
+            self._backend.set_status(tag, EventStatus.ARCHIVED)
+            self._backend.remove_active_tag(tag)
 
         # Find insertion point (where first collapsed tag was)
         first_collapsed_start = self._parse_tag_start(tags_to_collapse[0])
@@ -565,11 +741,20 @@ class EventManager:
 
         # Create the Summary
         summary = Summary(
+            source_call_ids=sorted(source_call_ids),
             summary_tag=summary_tag,
             replaced_range=(actual_start, actual_end),
             children_tags=tags_to_collapse,
             summary_text=summary_text,
-            doc=f'To access collapsed events, call self.events["{summary_tag}"].children_tags',
+            # Keep recovery instructions independent of the generated summary.
+            doc=(
+                "Search original events (including archived): "
+                'self.events.query(query="keyword", limit=10). '
+                f'Read by tag, e.g. self.events["{actual_start}"]. '
+                f'Expand this summary: self.events[self.events["{summary_tag}"].children_tags]. '
+                "For nested summaries, expand their children_tags again. "
+                "Inspect originals when exact wording or omitted details matter."
+            ),
         )
         summary.tag = summary_tag
 
@@ -671,7 +856,7 @@ class EventManager:
         except ValueError as e:
             raise ValueError(
                 f"Invalid tag format '{tag}': tags must be numeric (e.g., '5') "
-                f"or ranges (e.g., '2..40')"
+                f"or ranges (e.g., '2..40'); use the number N from <sys tag=\"N\">"
             ) from e
 
     def _parse_tag_end(self, tag: str) -> int:
@@ -687,7 +872,7 @@ class EventManager:
         except ValueError as e:
             raise ValueError(
                 f"Invalid tag format '{tag}': tags must be numeric (e.g., '5') "
-                f"or ranges (e.g., '2..40')"
+                f"or ranges (e.g., '2..40'); use the number N from <sys tag=\"N\">"
             ) from e
 
     def _validate_tag(self, tag: str) -> None:

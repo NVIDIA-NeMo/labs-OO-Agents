@@ -24,12 +24,15 @@ Usage::
 from __future__ import annotations
 
 import contextlib
+import contextvars
+import logging
 import os
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from opentelemetry import trace
@@ -49,12 +52,26 @@ from nooa.tracing import exporters as exporters_mod
 # NOTE: The old OTel-based ``AtifTrajectoryExporter`` was removed when ATIF
 # export became event-subscriber-based; see
 # ``nooa.atif.install_atif`` / ``atif_scope``.
-from nooa.tracing._hooks_impl import OpenInferenceHooks, end_active_spans
+from nooa.tracing._hooks_impl import (
+    OpenInferenceHooks,
+    agent_trace_name,
+    end_active_spans,
+    set_agent_trace_name,
+)
+from nooa.tracing._journal_api import journal_llm_call
 from nooa.tracing._metadata import get_all_metadata
 from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter
 from nooa.tracing._otlp_http_exporter import OtlpJsonHttpExporter
-from nooa.tracing._session import get_session, set_session
+from nooa.tracing._session import (
+    get_session,
+    get_span_attributes,
+    session_scope,
+    set_session,
+    with_span_attributes,
+)
 from nooa.tracing._session_processor import SessionSpanProcessor
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Module-level state
@@ -63,6 +80,10 @@ from nooa.tracing._session_processor import SessionSpanProcessor
 _enabled: bool = False
 _provider: TracerProvider | None = None
 _hooks: OpenInferenceHooks | None = None  # retained so we can re-register per-Task
+# Per execution context (thread / asyncio task), see quiet_trace_target().
+_announce_target: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "nooa_tracing_announce_target", default=True
+)
 
 
 class _IsolatedIdGenerator(RandomIdGenerator):
@@ -115,7 +136,7 @@ exporters = exporters_mod
 # ---------------------------------------------------------------------------
 
 
-class NemoOOAgentsInstrumentor:
+class NOOAInstrumentor:
     """OpenTelemetry instrumentor for NVIDIA OO Agents.
 
     Instruments nooa framework to emit OpenTelemetry spans with
@@ -136,9 +157,9 @@ class NemoOOAgentsInstrumentor:
 
         self._hooks = OpenInferenceHooks(tracer=tracer)
 
-        from nooa.runtime.hooks import set_hooks
+        from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
 
-        set_hooks(self._hooks)
+        set_hooks(compose_hooks(get_hooks(), self._hooks))
         self._is_instrumented = True
 
     def uninstrument(self, **kwargs: Any) -> None:
@@ -146,11 +167,24 @@ class NemoOOAgentsInstrumentor:
         if not self._is_instrumented:
             return
 
-        from nooa.runtime.hooks import set_hooks
+        from nooa.runtime.hooks import (
+            CompositeInstrumentationHooks,
+            compose_hooks,
+            get_hooks,
+            set_hooks,
+        )
 
-        set_hooks(None)
+        current = get_hooks()
+        if current is self._hooks:
+            set_hooks(None)
+        elif isinstance(current, CompositeInstrumentationHooks):
+            set_hooks(compose_hooks(*(hook for hook in current.hooks if hook is not self._hooks)))
         self._hooks = None
         self._is_instrumented = False
+
+
+# Backwards-compatible public spelling retained for existing integrations.
+NemoOOAgentsInstrumentor = NOOAInstrumentor
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +218,18 @@ def probe_otlp_endpoint(endpoint: str, timeout: float | None = None) -> bool:
     Useful for external callers (e.g. the Harbor runner) that need to decide
     whether to send traces live vs. fall back to file export.
     """
+    return _probe(endpoint, timeout) == "up"
+
+
+_HTTPS_ONLY_REPLIES = (
+    "client sent an http request to an https server",  # Go net/http
+    "the plain http request was sent to https port",  # nginx
+)
+"""What servers answer (with 400) to plain HTTP on an HTTPS-only port."""
+
+
+def _probe(endpoint: str, timeout: float | None) -> Literal["up", "https_only", "down"]:
+    """Probe the viewer's health URL once: up, down, or answering "use HTTPS"."""
     if timeout is None:
         raw = os.getenv("OTLP_PROBE_TIMEOUT", "2.0")
         try:
@@ -198,12 +244,50 @@ def probe_otlp_endpoint(endpoint: str, timeout: float | None = None) -> bool:
         req = urllib.request.Request(health_url, headers=apply_viewer_auth({}), method="GET")
         with urllib.request.urlopen(req, timeout=timeout):
             pass
-        return True
-    except urllib.error.HTTPError:
-        # Server is up but returned an error (e.g. 400, 405) — still reachable
-        return True
+        return "up"
+    except urllib.error.HTTPError as exc:
+        # A plain-HTTP request to an HTTPS-only server gets a 400 saying so;
+        # every export would fail the same way. Any other error means the
+        # server is up.
+        return "https_only" if _is_https_only_reply(exc) else "up"
+    except Exception:
+        return "down"
+
+
+def _is_https_only_reply(exc: urllib.error.HTTPError) -> bool:
+    if exc.code != 400:
+        return False
+    try:
+        body = exc.read(512).decode("utf-8", "replace").lower()
     except Exception:
         return False
+    return any(reply in body for reply in _HTTPS_ONLY_REPLIES)
+
+
+def resolve_otlp_endpoint(endpoint: str, timeout: float | None = None) -> str | None:
+    """The endpoint to export to: ``endpoint`` if reachable, else its https
+    twin when the server only speaks HTTPS, else ``None``.
+
+    A configured ``http://host:port`` for a viewer that serves HTTPS on that
+    port is a common misconfiguration; the health probe tells the two apart.
+    The https twin is probed only when the server answered that it speaks
+    HTTPS only, so an endpoint with nothing listening costs one probe. The
+    upgrade is logged as one warning naming the configured ``http://``
+    endpoint and the ``https://`` endpoint used instead.
+    """
+    state = _probe(endpoint, timeout)
+    if state == "up":
+        return endpoint
+    if state == "https_only" and endpoint.startswith("http://"):
+        upgraded = "https://" + endpoint[len("http://") :]
+        if _probe(upgraded, timeout) == "up":
+            logger.warning(
+                "OTLP endpoint %s answers only over HTTPS; exporting to %s instead.",
+                endpoint,
+                upgraded,
+            )
+            return upgraded
+    return None
 
 
 def enable_tracing(
@@ -245,7 +329,7 @@ def enable_tracing(
     # --- Fast paths for no-arg (auto-probe) calls --------------------------
     if exporters is None:
         if _enabled and _provider is not None:
-            _re_register_hooks()
+            register_hooks_in_current_context()
             return
         if _probe_failed:
             return
@@ -262,7 +346,7 @@ def enable_tracing(
         # Task context from the calling thread each time, so hooks set in a previous
         # Task are invisible here.  Without this, task 2+ in a persistent subprocess
         # worker have no hooks → no AGENT/GENERATION spans.
-        _re_register_hooks()
+        register_hooks_in_current_context()
         return
 
     # --- First-time setup --------------------------------------------------
@@ -323,15 +407,12 @@ def enable_tracing(
     _provider = tracer_provider
 
     # Instrument nooa hooks; capture the instance for re-registration
-    # in future asyncio task contexts (see _re_register_hooks).
+    # in future asyncio task contexts (see register_hooks_in_current_context).
     with contextlib.suppress(ImportError):
-        NemoOOAgentsInstrumentor().instrument(tracer_provider=tracer_provider)
-        from nooa.runtime.hooks import get_hooks
-
-        _hooks = get_hooks()  # type: ignore[assignment]
-        assert _hooks is not None, (
-            "NemoOOAgentsInstrumentor.instrument() should have called set_hooks()"
-        )
+        instrumentor = NOOAInstrumentor()
+        instrumentor.instrument(tracer_provider=tracer_provider)
+        _hooks = instrumentor._hooks
+        assert _hooks is not None, "NOOAInstrumentor.instrument() should have called set_hooks()"
 
     # Instrument litellm if available
     _instrument_litellm(tracer_provider)
@@ -342,8 +423,18 @@ def enable_tracing(
     _enabled = True
 
 
-def _re_register_hooks() -> None:
-    """Re-register instrumentation hooks in the current async context.
+def register_hooks_in_current_context() -> None:
+    """Install the tracing hooks in the current context, if tracing is enabled.
+
+    Hooks live in a ContextVar, so a context created without copying the
+    one that ran :func:`enable_tracing` (a fresh ``contextvars.Context()``,
+    a thread started without ``copy_context()``, or an asyncio Task copied
+    from a context that never had them) runs agents with no hooks and emits
+    no AGENT/GENERATION spans. A host that runs agents that way calls this
+    at the start of each such context. It composes with any hooks already
+    set there, is a no-op when tracing is off, and is safe to call twice.
+
+    Details of the case it was written for:
 
     Hooks are stored in a ContextVar (``_instrumentation_hooks_var``).  When
     the eval pipeline uses a persistent subprocess worker, each task is run via
@@ -356,9 +447,72 @@ def _re_register_hooks() -> None:
     if _hooks is None:
         return
     with contextlib.suppress(ImportError):
-        from nooa.runtime.hooks import set_hooks
+        from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
 
-        set_hooks(_hooks)
+        set_hooks(compose_hooks(get_hooks(), _hooks))
+
+
+def capture_trace_context() -> Any:
+    """The current OTel context, to hand to work that runs in a fresh context.
+
+    It carries the trace session (``session.id``), any context span
+    attributes and the current span, which is the span of the call that
+    asks for it, so work started there nests under that call, as a
+    sub-agent method call does:
+
+    - in an agent method called from generated code (e.g. ``delegate()``
+      run from a cell), that method's span;
+    - in generated code itself (a ``code_execution`` span is active in this
+      task and its agent's method is the current call), that cell's span.
+
+    Method spans live in the hooks' active-span registry rather than the
+    OTel context, so they are looked up there by the current call id. Pass
+    the result to :func:`attach_trace_context` in the other context.
+    """
+    from opentelemetry import context as otel_context
+
+    from nooa.runtime.context_vars import _get_agent_call_stack
+    from nooa.tracing._hooks_impl import _current_code_execution, _get_active_spans
+
+    captured = otel_context.get_current()
+    stack = _get_agent_call_stack()
+    call_id = stack[-1] if stack else None
+    active = _current_code_execution.get()
+    span = None
+    if active is not None and (call_id is None or active[1] == call_id):
+        span = active[0]  # the cell is the innermost call
+    elif call_id is not None:
+        span = _get_active_spans().get(call_id)
+        # No registry entry (e.g. a method resumed in another task): its span
+        # may still be the current OTel span (``activate_agent_call``), so keep
+        # that; only without a valid current span fall back to the cell.
+        if (
+            span is None
+            and active is not None
+            and not trace.get_current_span(captured).get_span_context().is_valid
+        ):
+            span = active[0]
+    if span is not None:
+        captured = trace.set_span_in_context(span, captured)
+    return captured
+
+
+def attach_trace_context(captured: Any, attributes: dict[str, Any] | None = None) -> None:
+    """Continue a captured trace in the current context (e.g. a fresh ``contextvars.Context``).
+
+    Attaches ``captured`` (from :func:`capture_trace_context`), plus extra
+    span ``attributes`` stamped on every span started here, and registers
+    the tracing hooks (:func:`register_hooks_in_current_context`). Like
+    :func:`set_session`, the attach token is not kept: the value holds for
+    the rest of this context. Copies only OTel state; nothing else of the
+    capturing context. Harmless when tracing is off.
+    """
+    from opentelemetry import context as otel_context
+
+    if attributes:
+        captured = with_span_attributes(attributes, captured)
+    otel_context.attach(captured)
+    register_hooks_in_current_context()
 
 
 def _add_exporters(provider: TracerProvider, exporters: list[SpanExporter]) -> None:
@@ -423,8 +577,9 @@ def _default_exporters() -> list[SpanExporter] | None:
     explicit_endpoint = os.getenv("OTLP_ENDPOINT")
     endpoint = explicit_endpoint or "http://localhost:5001/v1/traces"
 
-    if probe_otlp_endpoint(endpoint):
-        return [exporters_mod.journal(endpoint=endpoint)]
+    resolved = resolve_otlp_endpoint(endpoint)
+    if resolved is not None:
+        return [exporters_mod.journal(endpoint=resolved)]
 
     _probe_failed = True
 
@@ -464,8 +619,25 @@ def _describe_exporter(exp: SpanExporter) -> str:
     return type(exp).__name__
 
 
+@contextlib.contextmanager
+def quiet_trace_target() -> Iterator[None]:
+    """Do not print the "OTel tracing enabled" line while inside this block.
+
+    Tracing itself is unchanged: it is still enabled and exported as usual. For
+    full-screen or step-by-step terminal output (e.g. ``nooa connect``) where
+    that line would land in the middle of the display.
+    """
+    token = _announce_target.set(False)
+    try:
+        yield
+    finally:
+        _announce_target.reset(token)
+
+
 def _print_trace_target(exporters: list[SpanExporter], experiment: str | None) -> None:
-    """Print where traces are being sent."""
+    """Print where traces are being sent (unless inside ``quiet_trace_target``)."""
+    if not _announce_target.get():
+        return
     session_id = get_session()
     descriptions: list[str] = []
     has_file_exporter = False
@@ -488,6 +660,17 @@ def _print_trace_target(exporters: list[SpanExporter], experiment: str | None) -
 # ---------------------------------------------------------------------------
 
 
+def emit_status(message: str, attributes: dict[str, Any] | None = None) -> None:
+    """Emit a status event to the current active trace span.
+
+    This is useful for exposing framework state (e.g., 'Thinking...', 'Parsing')
+    to trace viewers and external consumers.
+    """
+    span = trace.get_current_span()
+    if span.is_recording():
+        span.add_event("status_update", attributes={**(attributes or {}), "message": message})
+
+
 def flush_traces(timeout_millis: int = 30000) -> None:
     """Force-flush all pending spans across all exporters."""
     if _provider:
@@ -506,15 +689,28 @@ def shutdown_traces() -> None:
 # ---------------------------------------------------------------------------
 
 __all__ = [
+    "NOOAInstrumentor",
     "NemoOOAgentsInstrumentor",
     "OtlpJsonFileExporter",
     "OtlpJsonHttpExporter",
     "enable_tracing",
     "end_active_spans",
     "exporters",
+    "journal_llm_call",
     "probe_otlp_endpoint",
+    "quiet_trace_target",
+    "register_hooks_in_current_context",
+    "capture_trace_context",
+    "agent_trace_name",
+    "set_agent_trace_name",
+    "attach_trace_context",
+    "get_span_attributes",
+    "with_span_attributes",
+    "resolve_otlp_endpoint",
     "set_session",
+    "session_scope",
     "get_session",
+    "emit_status",
     "flush_traces",
     "shutdown_traces",
 ]

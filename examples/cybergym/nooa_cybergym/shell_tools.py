@@ -63,11 +63,21 @@ class Match:
 
     Pass any ``Match`` to ``self.shell.replace(match, new_text)``. Print it to
     view numbered lines. Slice with ``match[start:end]`` (1-indexed inclusive
-    line numbers) to narrow the region before replacing.
+    line numbers) to narrow the region before replacing. ``resolved_path`` is
+    required so the anchor remains bound to that file if the shell cwd changes.
     """
 
-    def __init__(self, path: str, start: int, end: int, text: str):
+    def __init__(
+        self,
+        path: str,
+        start: int,
+        end: int,
+        text: str,
+        *,
+        resolved_path: str | Path,
+    ):
         self._path = path
+        self._resolved_path = str(Path(resolved_path).resolve())
         self._start = start
         self._end = end
         self._text = text
@@ -76,6 +86,11 @@ class Match:
     def path(self) -> str:
         """File path."""
         return self._path
+
+    @property
+    def resolved_path(self) -> str:
+        """Canonical file path captured when this match was created."""
+        return self._resolved_path
 
     @property
     def start(self) -> int:
@@ -120,7 +135,13 @@ class Match:
             idx_start = start - self._start
             idx_end = stop - self._start + 1
             text = "".join(lines[idx_start:idx_end])
-            return Match(self._path, start, stop, text)
+            return Match(
+                self._path,
+                start,
+                stop,
+                text,
+                resolved_path=self._resolved_path,
+            )
 
         raise TypeError(f"indices must be int or slice, not {type(key).__name__}")
 
@@ -313,7 +334,7 @@ class ShellTools(Skill):
         self.cwd = Path(cwd).resolve()
         # Construct the session eagerly (it starts lazily on first run) so a
         # consumer wired at construction time — e.g. RepoTools(session=shell._session)
-        # in the TUI — shares this shell's bash session instead of capturing None.
+        # in a host — shares this shell's bash session instead of capturing None.
         self._session: BashSession = BashSession(cwd=str(self.cwd))
 
     def __repr__(self) -> str:
@@ -444,7 +465,7 @@ class ShellTools(Skill):
             return None
 
         anchors: list[tuple[str, int]] = []
-        file_cache: dict[str, list[str]] = {}
+        file_cache: dict[str, tuple[Path, list[str]]] = {}
         for raw in rg_out.splitlines():
             raw = raw.strip()
             if not raw:
@@ -507,13 +528,22 @@ class ShellTools(Skill):
             if mpath not in file_cache:
                 resolved = (self.cwd / mpath).resolve()
                 try:
-                    file_cache[mpath] = resolved.read_text().splitlines(keepends=True)
-                except OSError:
+                    lines = resolved.read_text(encoding="utf-8").splitlines(keepends=True)
+                    file_cache[mpath] = (resolved, lines)
+                except (OSError, UnicodeDecodeError):
                     return None
-            lines = file_cache[mpath]
+            resolved, lines = file_cache[mpath]
             if not (1 <= line_no <= len(lines)):
                 return None
-            out.append(Match(mpath, line_no, line_no, lines[line_no - 1]))
+            out.append(
+                Match(
+                    mpath,
+                    line_no,
+                    line_no,
+                    lines[line_no - 1],
+                    resolved_path=resolved,
+                )
+            )
         return out
 
     @staticmethod
@@ -629,7 +659,7 @@ class ShellTools(Skill):
         """
         resolved = (self.cwd / path).resolve()
         try:
-            content = resolved.read_text()
+            content = resolved.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             return await self.read_binary(path, lines=lines)
         all_lines = content.splitlines(keepends=True)
@@ -640,9 +670,9 @@ class ShellTools(Skill):
             start = max(1, start)
             end = min(total, end)
             text = "".join(all_lines[start - 1 : end])
-            return Match(str(path), start, end, text)
+            return Match(str(path), start, end, text, resolved_path=resolved)
 
-        return Match(str(path), 1, total, content)
+        return Match(str(path), 1, total, content, resolved_path=resolved)
 
     async def read_binary(self, path: str, lines=None) -> str:
         """Hex + ASCII dump of a binary file.
@@ -701,8 +731,8 @@ class ShellTools(Skill):
         """
         if isinstance(target, Match):
             new_text = old_or_new
-            resolved = (self.cwd / target.path).resolve()
-            content = resolved.read_text()
+            resolved = Path(target.resolved_path)
+            content = resolved.read_text(encoding="utf-8")
             all_lines = content.splitlines(keepends=True)
 
             before = all_lines[: target.start - 1]
@@ -710,7 +740,7 @@ class ShellTools(Skill):
             if new_text and not new_text.endswith("\n") and after:
                 new_text += "\n"
             new_content = "".join(before) + new_text + "".join(after)
-            resolved.write_text(new_content)
+            resolved.write_text(new_content, encoding="utf-8")
 
             diff = f"--- a/{target.path}\n+++ b/{target.path}\n"
             diff += f"@@ -{target.start},{target.end - target.start + 1} @@\n"
@@ -728,7 +758,7 @@ class ShellTools(Skill):
                 )
             old_text = old_or_new
             resolved = (self.cwd / target).resolve()
-            content = resolved.read_text()
+            content = resolved.read_text(encoding="utf-8")
 
             count = content.count(old_text)
             if count == 0:
@@ -743,7 +773,7 @@ class ShellTools(Skill):
                 )
 
             new_content = content.replace(old_text, new, 1)
-            resolved.write_text(new_content)
+            resolved.write_text(new_content, encoding="utf-8")
 
             return FileWrite(
                 path=target,
@@ -767,7 +797,7 @@ class ShellTools(Skill):
         """
         resolved = (self.cwd / path).resolve()
         resolved.parent.mkdir(parents=True, exist_ok=True)
-        resolved.write_text(content)
+        resolved.write_text(content, encoding="utf-8")
         line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
         return FileWrite(
             path=path,

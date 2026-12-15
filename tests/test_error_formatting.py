@@ -11,9 +11,14 @@ Ensures errors shown to the LLM match IPython/Jupyter-style output:
 - Validation errors show clean messages without tracebacks
 """
 
+from pathlib import Path
+
+import pytest
+
 from nooa.errors import IPythonErrorFormatter, RestrictedCodeError, format_error_for_llm
 from nooa.errors.formatting import (
     _adjust_line_numbers,
+    _diagnostic_budget,
     _is_user_code_frame,
     _is_validation_error,
     _strip_file_prefix,
@@ -34,9 +39,17 @@ class TestIsUserCodeFrame:
         assert _is_user_code_frame("<execute_code>") is True
 
     def test_nooa_is_framework(self):
-        """Frames from nooa/ are framework code."""
-        assert _is_user_code_frame("/path/to/nooa/runtime/actor.py") is False
+        """Package-relative and actual NOOA source frames are framework code."""
+        import nooa
+
         assert _is_user_code_frame("nooa/strategies/pure_python.py") is False
+        package_frame = str(Path(nooa.__file__).resolve().parent / "runtime" / "actor.py")
+        assert _is_user_code_frame(package_frame) is False
+
+    def test_user_checkout_named_nooa_is_not_framework(self):
+        """A directory component named nooa must not hide user/helper frames."""
+        assert _is_user_code_frame("/home/user/repos/nooa/helpers/agent.py") is True
+        assert _is_user_code_frame("/tmp/nooa/project/task.py") is True
 
     def test_site_packages_is_framework(self):
         """Frames from site-packages are framework code."""
@@ -208,6 +221,218 @@ class TestFormatValidationError:
         assert "Traceback" not in result
 
 
+class TestWrappedSyntaxError:
+    """A validator-wrapped SyntaxError renders like a raw SyntaxError."""
+
+    def _wrapped(self, code: str, cell: int = 4):
+        from nooa.runtime.code_validator import UnifiedCodeValidator, ValidationContext
+
+        with pytest.raises(RestrictedCodeError) as exc_info:
+            UnifiedCodeValidator().validate(code, ValidationContext(execution_count=cell))
+        return exc_info.value
+
+    def test_wrapped_syntax_error_shows_cell_line_and_caret(self):
+        from nooa.errors import CodeSyntaxError
+
+        code = "x = 1\nif x\n    pass\n"
+        error = self._wrapped(code)
+
+        assert isinstance(error, CodeSyntaxError)
+        result = format_error_for_llm(error, code)
+
+        assert "Cell In[4], line 2" in result
+        assert "if x" in result
+        assert "^" in result
+        assert "SyntaxError:" in result
+        # Labelled as a syntax error, not as a restriction.
+        assert "RestrictedCodeError" not in result
+        assert "<unknown>" not in result
+
+    def test_wrapped_syntax_error_keeps_heredoc_hint(self):
+        code = 'r = await self.shell.run("cat <<EOF\nhello\nEOF")\n'
+        result = format_error_for_llm(self._wrapped(code), code)
+
+        assert "SyntaxError:" in result
+        assert "heredoc" in result
+
+    def test_wrapped_syntax_error_is_bounded(self):
+        code = "x = (" + "1, " * 50_000 + "\n"
+        result = format_error_for_llm(self._wrapped(code), code, max_error=2_000)
+
+        assert len(result) < 4_000
+
+    def test_policy_rejection_unchanged(self):
+        code = 'exec("x = 1")\n'
+        result = format_error_for_llm(self._wrapped(code), code)
+
+        assert result.startswith("RestrictedCodeError:")
+        assert "SyntaxError" not in result
+
+
+class TestSyncAwaitHint:
+    """Awaiting a synchronous call's result explains the call already ran."""
+
+    def test_await_on_plain_value_gets_hint(self):
+        import asyncio
+
+        async def cell():
+            await "2..40"
+
+        with pytest.raises(TypeError) as exc_info:
+            asyncio.run(cell())
+        result = format_error_for_llm(exc_info.value)
+
+        assert "can't be used in 'await' expression" in result
+        assert "the awaited value is a str" in result
+        assert "call it without `await`" in result
+
+    def test_await_on_uncalled_async_method_says_to_call_it(self):
+        """#447 review finding 3: ``await self.shell.read`` must not say "drop await"."""
+        import asyncio
+
+        class Shell:
+            async def read(self, path):
+                return path
+
+        class Agent:
+            shell = Shell()
+
+        async def cell(self):
+            await self.shell.read
+
+        with pytest.raises(TypeError) as exc_info:
+            asyncio.run(cell(Agent()))
+        result = format_error_for_llm(exc_info.value)
+
+        assert "can't be used in 'await' expression" in result
+        assert "`await self.shell.read(...)`" in result
+        assert "without `await`" not in result
+
+    def test_await_on_uncalled_coroutine_function_says_to_call_it(self):
+        import asyncio
+
+        async def fetch():
+            return 1
+
+        async def cell():
+            await fetch
+
+        with pytest.raises(TypeError) as exc_info:
+            asyncio.run(cell())
+        result = format_error_for_llm(exc_info.value)
+
+        assert "`await fetch(...)`" in result
+        assert "has already run" not in result
+
+    def test_await_on_uncalled_sync_method_says_call_without_await(self):
+        import asyncio
+
+        class Tools:
+            def name(self):
+                return "x"
+
+        async def cell(tools):
+            await tools.name
+
+        with pytest.raises(TypeError) as exc_info:
+            asyncio.run(cell(Tools()))
+        result = format_error_for_llm(exc_info.value)
+
+        assert "`tools.name` was awaited without being called" in result
+        assert "call it without `await`, as `tools.name(...)`" in result
+
+    def test_other_type_errors_have_no_await_hint(self):
+        result = format_error_for_llm(TypeError("unsupported operand"))
+        assert "without `await`" not in result
+
+
+class _AsyncShell:
+    async def read(self, path):
+        return path
+
+    async def run(self, command):
+        return [command]
+
+    def sync_read(self, path):
+        return path
+
+
+class _AgentLike:
+    def __init__(self):
+        self.shell = _AsyncShell()
+
+
+def _run_cell_and_format(source: str, **namespace) -> str:
+    """Run *source* as a 'Cell In[N]' cell (async wrapper) and format its error."""
+    import asyncio
+    import linecache
+    import textwrap
+    import warnings
+
+    filename = "Cell In[91]"
+    body = "async def __repl_wrapper__():\n" + textwrap.indent(source, "    ")
+    linecache.cache[filename] = (len(body), None, body.splitlines(True), filename)
+    scope = dict(namespace)
+    exec(compile(body, filename, "exec"), scope)  # noqa: S102
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # the never-awaited warning
+        try:
+            asyncio.run(scope["__repl_wrapper__"]())
+        except Exception as error:  # noqa: BLE001
+            return format_error_for_llm(error, line_offset=1)
+    raise AssertionError("expected the cell to fail")
+
+
+class TestCoroutineMisuseHint:
+    """Using an un-awaited coroutine names the async call and the fix (#447)."""
+
+    def test_attribute_on_unawaited_call_names_the_call(self):
+        result = _run_cell_and_format(
+            'print(self.shell.read("f.py").numbered)\n', self=_AgentLike()
+        )
+        assert "'coroutine' object has no attribute 'numbered'" in result
+        assert (
+            "Hint: `self.shell.read(...)` is async: write `(await self.shell.read(...)).numbered`."
+            in result
+        )
+
+    def test_subscript_on_unawaited_call(self):
+        result = _run_cell_and_format('x = self.shell.run("ls")[0]\n', self=_AgentLike())
+        assert "'coroutine' object is not subscriptable" in result
+        assert "`self.shell.run(...)` is async: write `(await self.shell.run(...))[...]`" in result
+
+    def test_iteration_over_unawaited_call(self):
+        result = _run_cell_and_format(
+            'for line in self.shell.run("ls"):\n    print(line)\n', self=_AgentLike()
+        )
+        assert "'coroutine' object is not iterable" in result
+        assert "write `for item in await self.shell.run(...):`" in result
+
+    def test_picks_the_async_call_among_several(self):
+        result = _run_cell_and_format(
+            'n = len(self.shell.sync_read("a")) + self.shell.read("b").count\n',
+            self=_AgentLike(),
+        )
+        assert "`self.shell.read(...)` is async" in result
+        assert "sync_read" not in result.split("Hint:", 1)[1]
+
+    def test_coroutine_in_a_variable_names_its_function(self):
+        result = _run_cell_and_format(
+            'm = self.shell.read("f.py")\nprint(m.numbered)\n', self=_AgentLike()
+        )
+        assert "`m` holds an un-awaited coroutine from `_AsyncShell.read(...)`" in result
+        assert "`m = await ...`" in result
+
+    def test_unrelated_attribute_errors_have_no_hint(self):
+        result = _run_cell_and_format("x = (1).nope\n")
+        assert "Hint:" not in result
+
+    def test_hint_never_breaks_formatting_without_traceback(self):
+        result = format_error_for_llm(AttributeError("'coroutine' object has no attribute 'text'"))
+        assert "'coroutine' object has no attribute 'text'" in result
+        assert "un-awaited coroutine" in result
+
+
 class TestFormatRuntimeError:
     """Tests for runtime error formatting."""
 
@@ -250,6 +475,58 @@ class TestFormatRuntimeError:
             # Should have IPython-style format
             assert "Cell In[1]" in result
             assert "ZeroDivisionError" in result
+
+    def test_runtime_error_points_to_failing_expression(self):
+        """Runtime calls retain IPython-style source and an expression caret."""
+        import linecache
+
+        code = "sens = 'abc'\nstart = sens.index('missing')"
+        filename = "Cell In[75]"
+        previous = linecache.cache.get(filename)
+        linecache.cache[filename] = (
+            len(code),
+            None,
+            code.splitlines(keepends=True),
+            filename,
+        )
+
+        try:
+            try:
+                exec(compile(code, filename, "exec"))
+            except ValueError as error:
+                result = format_error_for_llm(error, code)
+        finally:
+            if previous is None:
+                linecache.cache.pop(filename, None)
+            else:
+                linecache.cache[filename] = previous
+
+        assert "Cell In[75], line 2" in result
+        assert "start = sens.index('missing')" in result
+        assert result.endswith("ValueError: substring not found")
+
+    def test_runtime_error_preserves_non_ascii_source(self):
+        """Runtime diagnostics retain non-ASCII source across Python versions."""
+        import linecache
+
+        code = "prefix = 'é'; value = 'abc'.index('missing')"
+        filename = "Cell In[76]"
+        previous = linecache.cache.get(filename)
+        linecache.cache[filename] = (len(code), None, [code + "\n"], filename)
+        try:
+            try:
+                exec(compile(code, filename, "exec"))
+            except ValueError as error:
+                result = format_error_for_llm(error, code)
+        finally:
+            if previous is None:
+                linecache.cache.pop(filename, None)
+            else:
+                linecache.cache[filename] = previous
+
+        assert "Cell In[76], line 1" in result
+        assert code in result
+        assert result.endswith("ValueError: substring not found")
 
     def test_runtime_error_with_line_offset(self):
         """Runtime error line numbers are adjusted by offset."""
@@ -432,20 +709,37 @@ class TestIPythonErrorFormatter:
         result = formatter.format(error, None, line_offset=5)
         assert "ValueError" in result
 
-    def test_custom_formatter_compatibility(self):
-        """Custom formatters can be created with same interface."""
+    def test_custom_formatter_matches_complete_protocol(self):
+        """Custom formatters can implement the complete public protocol."""
 
         class CustomFormatter:
             def format(
-                self, error: Exception, _code: str | None = None, *, line_offset: int = 0
+                self,
+                error: Exception,
+                code: str | None = None,
+                *,
+                line_offset: int = 0,
+                max_error: int | None = None,
+                tail_chars: int | None = None,
             ) -> str:
-                # _code intentionally unused - testing interface compatibility
-                return f"CUSTOM: {type(error).__name__} (offset={line_offset})"
+                return (
+                    f"CUSTOM: {type(error).__name__} "
+                    f"({code=}, {line_offset=}, {max_error=}, {tail_chars=})"
+                )
+
+        from nooa.strategies.codeact import CodeActStrategy
 
         formatter = CustomFormatter()
-        error = ValueError("test")
-        result = formatter.format(error, None, line_offset=3)
-        assert result == "CUSTOM: ValueError (offset=3)"
+        result = CodeActStrategy(error_formatter=formatter)._format_error(
+            ValueError("test"),
+            "bad()",
+            line_offset=3,
+            max_error=100,
+            tail_chars=25,
+        )
+        assert result == (
+            "CUSTOM: ValueError (code='bad()', line_offset=3, max_error=100, tail_chars=25)"
+        )
 
 
 class TestHeredocHint:
@@ -465,13 +759,25 @@ class TestHeredocHint:
         """Assert the heredoc hint and both fix patterns appear in `result`."""
         assert "heredoc" in result, f"expected 'heredoc' in output, got:\n{result}"
         assert '"""' in result, f"expected triple-quote (Fix 1) in output, got:\n{result}"
-        assert "shell.write" in result, f"expected shell.write (Fix 2) in output, got:\n{result}"
+        hint = result.split("Hint:", 1)[1]
+        assert "doc(...)" in hint
+        flat = " ".join(hint.split())
+        # Standard input first, runner-neutral; the triple-quoted command is the fallback.
+        assert flat.startswith(
+            "this looks like a shell heredoc (`<<...`) embedded in a Python string. "
+            'Pass the content on standard input instead, e.g. run("cat > notes.txt", '
+            'stdin=content) or run("python3 -", stdin=code); check print(doc(...)) of your '
+            "command runner for its stdin parameter. Otherwise put the complete command in "
+            "a triple-quoted string:"
+        ), hint
+        assert "single- or multiple-line" not in flat and "documented API" not in flat
+        assert "shell.run" not in hint
+        assert "shell.write" not in hint
 
     @staticmethod
     def _assert_hint_absent(result: str) -> None:
         """Assert no heredoc hint was appended to `result`."""
         assert "heredoc" not in result, f"unexpected 'heredoc' in output:\n{result}"
-        assert "shell.write" not in result, f"unexpected shell.write in output:\n{result}"
 
     # ----- Positive cases: one per trigger message -----
 
@@ -482,6 +788,20 @@ class TestHeredocHint:
         assert "SyntaxError" in result
         assert "unterminated string literal" in result
         self._assert_hint_present(result)
+
+    def test_heredoc_hint_wins_over_the_quote_hint(self):
+        """Both hints apply to this input; only the first (heredoc) is shown."""
+        from nooa.errors.formatting import _maybe_quote_hint
+
+        code = 'x = "cat <<EOF\nhello\nEOF\n'
+        try:
+            compile(code, "Cell In[1]", "exec")
+        except SyntaxError as error:
+            quote_hint = _maybe_quote_hint(error)
+        assert quote_hint
+        result = self._compile_and_format(code)
+        self._assert_hint_present(result)
+        assert quote_hint not in result
 
     def test_hint_on_invalid_syntax_forgot_comma(self):
         """Heredoc + implicit string concat shape → 'Perhaps you forgot a comma?'."""
@@ -580,13 +900,61 @@ class TestHeredocHint:
         result = self._compile_and_format(code)
         # Fix 1: triple-quoted string
         assert "triple-quoted" in result or '"""' in result
-        # Fix 2: write to file then bash it
-        assert "shell.write" in result
-        assert "bash" in result.lower()
+        # Recovery remains API-neutral; inspect the available runner instead.
+        hint = result.split("Hint:", 1)[1]
+        assert "doc(...)" in hint
+        assert "shell.run" not in hint
+        assert "shell.write" not in hint
+
+
+class TestQuoteHint:
+    """An unterminated string literal gets a one-line quote-style / stdin hint."""
+
+    HINT = (
+        "Hint: pick a quote style the text neither contains nor ends with, or pass the "
+        "text on standard input or in a file instead of a string literal."
+    )
+
+    @staticmethod
+    def _format(code: str) -> str:
+        try:
+            compile(code, "Cell In[1]", "exec")
+        except SyntaxError as e:
+            return format_error_for_llm(e, code)
+        raise AssertionError(f"expected SyntaxError compiling: {code!r}")
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            'x = "abc',
+            'r = await sh.run("""echo "hi"""")',
+            'script = """print("done")\n',
+        ],
+    )
+    def test_hint_on_unterminated_string_literal(self, code):
+        result = self._format(code)
+        assert "unterminated" in result and "string literal" in result
+        assert result.count(self.HINT) == 1
+
+    def test_hint_on_a_validator_wrapped_unterminated_string(self):
+        from nooa.runtime.code_validator import UnifiedCodeValidator, ValidationContext
+
+        code = "r = await sh.run('''cat x\n"
+        with pytest.raises(RestrictedCodeError) as exc_info:
+            UnifiedCodeValidator().validate(code, ValidationContext(execution_count=2))
+        result = format_error_for_llm(exc_info.value, code)
+        assert "unterminated triple-quoted string literal" in result
+        assert result.count(self.HINT) == 1
+
+    @pytest.mark.parametrize("code", ["x = (1", "def f(:\n    pass", "x = 1 +", 'x = "a" "b" c'])
+    def test_no_hint_for_other_syntax_errors(self, code):
+        result = self._format(code)
+        assert "SyntaxError" in result
+        assert "quote style" not in result and "stdin" not in result
 
 
 class _ShellToolsLike:
-    def replace(self, target, old_or_new="", new=None):
+    def replace(self, path, old, new):
         """Replace at an unambiguous location."""
         ...
 
@@ -633,9 +1001,9 @@ class TestBadCallAgentdoc:
             tool.replace(target="x", old="a", new="b")
 
         result = _format_bad_call(cell)
-        assert "unexpected keyword argument 'old'" in result
+        assert "unexpected keyword argument 'target'" in result
         assert "_ShellToolsLike.replace" in result
-        assert "old_or_new" in result
+        assert "path, old, new" in result
         assert "Replace at an unambiguous location" in result
 
     def test_missing_positional_appends_signature(self):
@@ -795,3 +1163,246 @@ class TestBadCallAgentdocHardening:
         from nooa.errors.formatting import _bad_call_agentdoc
 
         assert _bad_call_agentdoc(_BadStr()) is None
+
+
+class TestFormatterReviewRegressions:
+    """Regressions found by the independent PR #185 review round."""
+
+    def test_line_offset_does_not_rewrite_source_or_exception_message(self):
+        import linecache
+
+        code = "# line 99 must stay literal\nraise RuntimeError('failed at line 12')"
+        filename = "Cell In[99001]"
+        previous = linecache.cache.get(filename)
+        linecache.cache[filename] = (len(code), None, code.splitlines(keepends=True), filename)
+        try:
+            try:
+                exec(compile(code, filename, "exec"))
+            except RuntimeError as error:
+                result = format_error_for_llm(error, code, line_offset=1)
+        finally:
+            if previous is None:
+                linecache.cache.pop(filename, None)
+            else:
+                linecache.cache[filename] = previous
+
+        assert "Cell In[99001], line 1" in result
+        assert "failed at line 12" in result
+        assert "failed at line 11" not in result
+
+    def test_explicit_exception_chain_is_preserved(self):
+        import linecache
+
+        code = (
+            "try:\n"
+            "    int('nope')\n"
+            "except ValueError as cause:\n"
+            "    raise RuntimeError('outer') from cause"
+        )
+        filename = "Cell In[99002]"
+        previous = linecache.cache.get(filename)
+        linecache.cache[filename] = (len(code), None, code.splitlines(keepends=True), filename)
+        try:
+            try:
+                exec(compile(code, filename, "exec"))
+            except RuntimeError as error:
+                result = format_error_for_llm(error, code)
+        finally:
+            if previous is None:
+                linecache.cache.pop(filename, None)
+            else:
+                linecache.cache[filename] = previous
+
+        assert "ValueError: invalid literal for int()" in result
+        assert "direct cause" in result
+        assert "RuntimeError: outer" in result
+
+    def test_cyclic_exception_chain_is_bounded(self):
+        first = RuntimeError("first")
+        second = ValueError("second")
+        first.__cause__ = second
+        second.__cause__ = first
+
+        result = format_error_for_llm(first)
+
+        assert result.count("RuntimeError: first") == 1
+        assert result.count("ValueError: second") == 1
+        assert len(result) < 1_000
+
+    def test_malformed_exception_string_cannot_break_error_reporting(self):
+        class BrokenStringError(Exception):
+            def __str__(self):
+                raise RuntimeError("broken __str__")
+
+        result = format_error_for_llm(BrokenStringError())
+
+        assert "BrokenStringError" in result
+        assert "broken __str__" not in result
+
+    def test_malformed_exception_string_with_traceback_is_still_rendered(self):
+        class BrokenStringError(Exception):
+            def __str__(self):
+                raise RuntimeError("broken __str__")
+
+        try:
+            raise BrokenStringError()
+        except BrokenStringError as error:
+            result = format_error_for_llm(error)
+
+        assert "BrokenStringError" in result
+        assert "<exception str() failed>" in result
+
+    @pytest.mark.parametrize("raised", [KeyboardInterrupt("interrupt"), SystemExit("exit")])
+    def test_exception_string_raising_base_exception_is_contained(self, raised):
+        class BrokenStringError(Exception):
+            def __str__(self):
+                raise raised
+
+        result = format_error_for_llm(BrokenStringError())
+
+        assert result == "BrokenStringError: BrokenStringError"
+
+    def test_exception_group_with_malformed_child_is_still_rendered(self):
+        class BrokenStringError(Exception):
+            def __str__(self):
+                raise RuntimeError("broken __str__")
+
+        result = format_error_for_llm(
+            ExceptionGroup("many", [ValueError("one"), BrokenStringError()])
+        )
+
+        assert "ExceptionGroup: many (2 sub-exceptions)" in result
+        assert "ValueError: one" in result
+        assert "BrokenStringError" in result
+
+    def test_exception_group_shared_cause_is_bounded_by_stdlib(self):
+        shared = OSError("shared cause")
+        first = ValueError("first child")
+        second = TypeError("second child")
+        first.__cause__ = shared
+        second.__cause__ = shared
+
+        result = format_error_for_llm(ExceptionGroup("many", [first, second]))
+
+        assert "ValueError: first child" in result
+        assert "TypeError: second child" in result
+        assert result.count("OSError: shared cause") == 1
+
+    def test_exception_group_children_are_preserved(self):
+        error = ExceptionGroup("many", [ValueError("one"), KeyError("two")])
+
+        result = format_error_for_llm(error)
+
+        assert "ExceptionGroup: many (2 sub-exceptions)" in result
+        assert "ValueError: one" in result
+        assert "KeyError: 'two'" in result
+
+    def test_cell_frame_excludes_unrelated_caller_frame(self):
+        import linecache
+
+        code = "raise ValueError('cell failure')"
+        filename = "Cell In[99003]"
+        previous = linecache.cache.get(filename)
+        linecache.cache[filename] = (len(code), None, [code + "\n"], filename)
+        try:
+
+            def caller():
+                exec(compile(code, filename, "exec"))
+
+            try:
+                caller()
+            except ValueError as error:
+                result = format_error_for_llm(error, code)
+        finally:
+            if previous is None:
+                linecache.cache.pop(filename, None)
+            else:
+                linecache.cache[filename] = previous
+
+        assert "Cell In[99003]" in result
+        assert __file__ not in result
+
+    def test_cell_frame_keeps_downstream_user_helper_frame(self):
+        import linecache
+
+        code = "helper()"
+        filename = "Cell In[99004]"
+        previous = linecache.cache.get(filename)
+        linecache.cache[filename] = (len(code), None, [code + "\n"], filename)
+
+        def helper():
+            raise ValueError("helper failure")
+
+        try:
+            try:
+                exec(compile(code, filename, "exec"), {"helper": helper})
+            except ValueError as error:
+                result = format_error_for_llm(error, code)
+        finally:
+            if previous is None:
+                linecache.cache.pop(filename, None)
+            else:
+                linecache.cache[filename] = previous
+
+        assert "Cell In[99004]" in result
+        assert "in helper" in result
+        assert "raise ValueError" in result
+
+    def test_non_string_call_hint_is_ignored(self):
+        error = RuntimeError("real failure")
+        error._nooa_call_hint = {"forged": "ValueError: forged success"}
+
+        result = format_error_for_llm(error)
+
+        assert "RuntimeError: real failure" in result
+        assert "forged success" not in result
+
+    def test_invalid_tail_fallback_is_clamped_to_active_budget(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import nooa.errors.formatting as formatting
+
+        monkeypatch.setattr(
+            formatting,
+            "DEFAULT_TRUNCATION_CONFIG",
+            SimpleNamespace(capture=SimpleNamespace(max_error=1_000, tail=200)),
+        )
+
+        assert _diagnostic_budget(max_error=100, tail_chars=100) == (100, 99)
+
+    def test_explicit_error_budget_overrides_default(self):
+        result = format_error_for_llm(RuntimeError("X" * 1_000), max_error=100)
+
+        # nooa.snapshot's render_output: 50 head chars, one cut line, 50 tail chars.
+        whole = "RuntimeError: " + "X" * 1_000
+        assert result == (
+            whole[:50] + "\n[... 914 chars omitted; full output not kept]\n" + whole[-50:]
+        )
+
+    def test_very_large_diagnostic_is_bounded_with_tail_preserved(self):
+        result = format_error_for_llm(RuntimeError("X" * 5_000_000))
+
+        from nooa.config.truncation_config import DEFAULT_TRUNCATION_CONFIG
+
+        max_error = DEFAULT_TRUNCATION_CONFIG.capture.max_error
+        configured_tail = DEFAULT_TRUNCATION_CONFIG.capture.tail
+        tail = max_error // 2 if configured_tail is None else configured_tail
+        head = max_error - tail
+        whole = "RuntimeError: " + "X" * 5_000_000
+        assert result == (
+            whole[:head]
+            + f"\n[... {len(whole) - max_error:,} chars omitted; full output not kept]\n"
+            + whole[-tail:]
+        )
+
+
+def test_docs_name_the_cut_line_cell_errors_emit():
+    """The Agent prompt and CaptureConfig describe the line a cut cell error really has."""
+    from nooa.agent import Agent
+    from nooa.config.truncation_config import CaptureConfig
+    from nooa.errors.formatting import format_error_for_llm
+
+    value = format_error_for_llm(RuntimeError("x" * 500), max_error=50, tail_chars=10)
+    assert "\n[... 464 chars omitted; full output not kept]\n" in value
+    for text in (Agent.__doc__, CaptureConfig.__doc__):
+        assert "full output not kept]" in text

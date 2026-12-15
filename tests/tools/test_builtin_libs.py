@@ -26,6 +26,15 @@ def test_events_api_has_library_docstring():
 
 def test_method_writing_lib_has_library_docstring():
     _check_library_docstring(MethodWriting)
+    docstring = MethodWriting.__doc__ or ""
+    assert "@strategy(PredictStrategy())" in docstring
+    assert "asyncio.gather" in docstring
+    assert "@strategy(CodeActStrategy())" in docstring
+    assert "Arguments are passed" in docstring
+    assert "rendered automatically" in docstring
+    assert "{{" not in docstring
+    assert "}}" not in docstring
+    assert "Never use" not in docstring
 
 
 def test_method_writing_lib_is_instantiable():
@@ -42,14 +51,14 @@ def test_builtin_libs_are_skills():
 def test_codeact_strategy_instructions_no_longer_has_decomposition():
     from nooa.strategies.codeact import CodeActStrategy
 
-    src = inspect.getsource(CodeActStrategy.strategy_instructions)
+    src = inspect.getsource(CodeActStrategy._strategy_instructions)
     assert "Task decomposition" not in src
 
 
 def test_codeact_strategy_instructions_define_current_call_contract():
     from nooa.strategies.codeact import CodeActStrategy
 
-    src = inspect.getsource(CodeActStrategy.strategy_instructions)
+    src = inspect.getsource(CodeActStrategy._strategy_instructions)
     assert "Execute the current method invocation" in src
     assert "Submit the requested return value itself" in src
     assert "input order and cardinality" in src
@@ -65,21 +74,10 @@ def test_predict_strategy_instructions_handle_incomplete_evidence():
     assert "Never assume what those omitted entries contain" in src
 
 
-def test_context_api_not_in_protected_blocks():
-    """context_api and events_api should not be registered as protected blocks."""
-    from unittest.mock import MagicMock
-
-    from nooa.agent import Agent
-
-    agent = Agent(llm=MagicMock())
-    assert "context_api" not in agent.context_manager.protected_keys
-    assert "events_api" not in agent.context_manager.protected_keys
-
-
 def test_codeact_block_order_no_api_keys():
     from nooa.strategies.codeact import CodeActStrategy
 
     strategy = CodeActStrategy.__new__(CodeActStrategy)
-    order = strategy.get_block_order() or []
+    order = strategy.default_context_view.block_order or []
     assert "context_api" not in order
     assert "events_api" not in order

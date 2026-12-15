@@ -62,13 +62,12 @@ def test_comments_survive_snapshot_round_trip():
     assert [c.body for c in preserved] == ["one", "two"]
 
 
-def test_comment_does_not_overwrite_notes():
-    """Comments and ``notes`` are independent fields — append to one doesn't
-    touch the other."""
+def test_comment_does_not_overwrite_description():
+    """Comments and ``description`` are independent fields."""
     tm = TodoManager()
-    t = tm.add("Item", notes="static note")
+    t = tm.add("Item", description="static note")
     tm.comment(t.id, "progress log entry")
-    assert t.notes == "static note"
+    assert t.description == "static note"
     assert [c.body for c in tm.comments(t.id)] == ["progress log entry"]
 
 
@@ -116,3 +115,95 @@ def test_clear_then_add_starts_fresh() -> None:
 
     assert new.id != old.id
     assert list(tm._todos.keys()) == [new.id]
+
+
+def test_manager_methods_accept_todo_objects() -> None:
+    tm = TodoManager()
+    first = tm.add("first")
+    second = tm.add("second", deps=[first])
+
+    assert tm.get(first) is first
+    assert tm.get(first.id) is first
+    assert second.deps == [first.id]
+    assert tm.add_dep(first, second) is first
+    assert first.deps == [second.id]
+    assert tm.remove_dep(first, second) is first
+    assert first.deps == []
+    assert tm.update(first, title="renamed", description="detail") is first
+    assert (first.title, first.description) == ("renamed", "detail")
+    assert tm.set_var(first, "answer", 42) is first
+    assert tm.get_var(first, "answer") == 42
+    assert tm.del_var(first, "answer") is first
+    assert tm.get_var(first, "answer") is None
+    assert tm.comment(first, "finding") is not None
+    assert [comment.body for comment in tm.comments(first)] == ["finding"]
+    assert tm.done(first) is first
+    assert first.status == "done"
+    assert tm.reopen(first) is first
+    assert first.status == "open"
+    assert tm.remove(second) is True
+    assert tm.get(second) is None
+
+
+def test_manager_rejects_non_todo_non_string_references() -> None:
+    tm = TodoManager()
+
+    with pytest.raises(TypeError, match="expected Todo or str"):
+        tm.get(42)  # type: ignore[arg-type]
+
+
+def test_legacy_notes_input_and_property_remain_compatible() -> None:
+    tm = TodoManager()
+    todo = tm.add("legacy", notes="old description")
+
+    assert todo.description == "old description"
+    assert todo.notes == "old description"
+    todo.notes = "changed through alias"
+    assert todo.description == "changed through alias"
+    assert tm.update(todo, notes="changed through update") is todo
+    assert todo.description == "changed through update"
+
+    restored = TodoManager(
+        {
+            "todos": [
+                {
+                    "id": todo.id,
+                    "title": todo.title,
+                    "status": todo.status,
+                    "deps": [],
+                    "vars": {},
+                    "created_at": todo.created_at,
+                    "notes": "legacy snapshot",
+                    "comments": [],
+                }
+            ]
+        }
+    )
+    assert restored.get(todo.id).description == "legacy snapshot"
+    assert "notes" not in restored.to_dict()["todos"][0]
+    assert restored.to_dict()["todos"][0]["description"] == "legacy snapshot"
+
+
+def test_add_rejects_description_and_legacy_notes_together() -> None:
+    tm = TodoManager()
+    with pytest.raises(ValueError, match="either description or legacy notes"):
+        tm.add("ambiguous", description="new", notes="old")
+
+
+def test_manager_preserves_id_keyword_compatibility() -> None:
+    tm = TodoManager()
+    first = tm.add("first")
+    second = tm.add("second")
+
+    assert tm.get(todo_id=first.id) is first
+    assert tm.update(todo_id=first.id, description="note") is first
+    assert tm.add_dep(todo_id=first.id, dep_id=second.id) is first
+    assert tm.remove_dep(todo_id=first.id, dep_id=second.id) is first
+    assert tm.set_var(todo_id=first.id, key="value", value=1) is first
+    assert tm.get_var(todo_id=first.id, key="value") == 1
+    assert tm.del_var(todo_id=first.id, key="value") is first
+    assert tm.comment(todo_id=first.id, body="finding") is not None
+    assert len(tm.comments(todo_id=first.id)) == 1
+    assert tm.done(todo_id=first.id) is first
+    assert tm.reopen(todo_id=first.id) is first
+    assert tm.remove(todo_id=second.id) is True

@@ -23,9 +23,12 @@ from pathlib import Path
 import click
 
 from ._otlp_helpers import (
+    OtlpRequestError,
+    _viewer_headers,
     check_endpoint_reachable,
     get_journal_record,
     inject_resource_attrs,
+    is_valid_utf8,
     post_journal_record,
     post_traces_batch,
     session_exists,
@@ -49,7 +52,7 @@ def _find_harbor_traces(root: Path) -> list[Path]:
 def _read_json(path: Path) -> dict:
     """Read a JSON file, returning an empty dict on any failure."""
     try:
-        return json.loads(path.read_text())
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {}
 
@@ -92,7 +95,7 @@ def _read_score(trial_dir: Path, trial_result: dict) -> float | None:
 
     reward_txt = trial_dir / "verifier" / "reward.txt"
     if reward_txt.exists():
-        return _coerce_float(reward_txt.read_text().strip())
+        return _coerce_float(reward_txt.read_text(encoding="utf-8").strip())
 
     return None
 
@@ -215,7 +218,7 @@ def _find_matching_live_session(endpoint: str, meta: dict, experiment: str) -> s
         }
         url = f"{endpoint.rstrip('/')}/api/eval/match-session?{urllib.parse.urlencode(query)}"
         try:
-            req = urllib.request.Request(url, method="GET")
+            req = urllib.request.Request(url, headers=_viewer_headers({}), method="GET")
             with urllib.request.urlopen(req, timeout=10) as resp:
                 if resp.status >= 300:
                     return None
@@ -339,8 +342,13 @@ def _import_trace_file(
         batch = []
         batch_input_bytes = 0
 
-    with open(jsonl_path) as f:
-        for raw_line in f:
+    # surrogateescape keeps universal-newline splitting and lets one line
+    # that is not valid UTF-8 be reported instead of aborting the file.
+    with open(jsonl_path, encoding="utf-8", errors="surrogateescape") as f:
+        for line_num, raw_line in enumerate(f, 1):
+            if not is_valid_utf8(raw_line):
+                errors.append(f"{jsonl_path.name}:{line_num}: not valid UTF-8")
+                continue
             raw_line = raw_line.strip()
             if not raw_line:
                 continue
@@ -437,7 +445,14 @@ def command(
 
     validate_endpoint(endpoint)
 
-    if not check_endpoint_reachable(endpoint):
+    try:
+        reachable = check_endpoint_reachable(endpoint)
+    except OtlpRequestError as error:
+        click.echo(f"Viewer at {endpoint} rejected the request: {error}")
+        if error.status_code in (401, 403):
+            click.echo("Check NOOA_VIEWER_AUTH_TOKEN and try again.")
+        raise SystemExit(1) from None
+    if not reachable:
         click.echo(f"Cannot reach viewer at {endpoint}. Is it running?")
         raise SystemExit(1)
 

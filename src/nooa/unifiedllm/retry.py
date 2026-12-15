@@ -14,6 +14,9 @@ import time
 from collections.abc import Callable
 from typing import Any, TypeVar
 
+from nooa.unifiedllm.admission import AdmissionError
+from nooa.unifiedllm.errors import EmptyContentError
+from nooa.unifiedllm.media_inputs import _http_status, rejected_media_kinds, sent_media_kinds
 from nooa.unifiedllm.retry_config import RetryConfig
 
 logger = logging.getLogger(__name__)
@@ -111,21 +114,6 @@ def _is_retryable_endpoint_error(error: Exception, error_str: str) -> bool:
     )
 
 
-class EmptyContentError(Exception):
-    """Raised when LLM returns empty content but has reasoning.
-
-    Some reasoning models (e.g., NVIDIA NIM nemotron, gpt-oss-20b) may return
-    reasoning_content but null/empty content. This exception enables retry
-    logic to handle these cases.
-    """
-
-    def __init__(self, reasoning: str | None = None):
-        self.reasoning = reasoning
-        super().__init__(
-            f"Empty content with reasoning: {reasoning[:100]}..." if reasoning else "Empty content"
-        )
-
-
 def _calculate_delay(
     attempt: int,
     config: RetryConfig,
@@ -159,15 +147,40 @@ def _is_retryable_error(error: Exception, config: RetryConfig) -> tuple[bool, bo
     Returns:
         Tuple of (is_retryable, is_rate_limit)
     """
+    # Admission failures happen before the provider. Retrying a timeout would
+    # immediately rejoin the same queue, a call-cap rejection cannot succeed,
+    # and a controller outage should not be mistaken for a provider outage.
+    # A higher-level workflow may still retry later if appropriate.
+    if isinstance(error, AdmissionError):
+        return False, False
+
     # Check for empty content error (if enabled)
     if isinstance(error, EmptyContentError) and config.retry_on_empty_content:
         return True, False
 
-    # Prefer the structured status code when the exception exposes one (LiteLLM /
-    # OpenAI APIStatusError subclasses carry ``.status_code`` — e.g. BadGatewayError
-    # has 502). A present but non-retryable status is terminal; do not let broad
-    # endpoint text matching retry permanent 4xx/auth/model errors.
+    # A provider refusing an attachment fails the same way every time, also as
+    # HTTP 500 (the NVIDIA Inference Hub sends "Unsupported image format:
+    # svg+xml" and Bedrock "Could not process image" as 500): the client's
+    # media recovery replaces the attachment with a note instead. The same
+    # narrow predicate decides both; a plain 5xx stays retryable. A 5xx counts
+    # only if the request sent media of the refused kind (``sent_media_kinds``,
+    # set by the client): "Failed to load the PDF" on a text-only request is
+    # the server's problem and is retried.
+    kinds = rejected_media_kinds(error)
+    status = _http_status(error)
+    if kinds and (status is None or status < 500 or kinds & sent_media_kinds.get()):
+        return False, False
+
+    # Inspect structured status data before falling back to message heuristics.
+    # LiteLLM and OpenAI APIStatusError subclasses expose ``.status_code``
+    # directly, while HTTPX stores it on ``HTTPStatusError.response.status_code``.
+    # A known non-retryable status must remain terminal: if broad text matching
+    # ran first, an endpoint or provider message could accidentally make a
+    # permanent 4xx authentication/model error look transient and retry it.
     status_code = getattr(error, "status_code", None)
+    if not isinstance(status_code, int):
+        response = getattr(error, "response", None)
+        status_code = getattr(response, "status_code", None)
     if isinstance(status_code, int):
         if status_code == 429:
             return (True, True) if 429 in config.retryable_status_codes else (False, False)

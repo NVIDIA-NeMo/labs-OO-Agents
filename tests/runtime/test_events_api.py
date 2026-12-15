@@ -5,7 +5,8 @@
 import pytest
 
 from nooa import Agent
-from nooa.events import Task
+from nooa.context_blocks import ResultStatus
+from nooa.events import PythonOutput, Task
 from nooa.unifiedllm import FakeLLMClient
 
 _LLM = FakeLLMClient()
@@ -96,6 +97,102 @@ def test_collapse_returns_summary_tag():
     assert agent.events.get(last) is not None
 
 
+@pytest.mark.parametrize(
+    "start,end,previous",
+    [
+        (1, 3, None),
+        ("1", 3, None),
+        (1, "3", None),
+        ("1", "3", None),
+        ("1..2", 3, ("1", "2")),
+        (1, "2..3", ("2", "3")),
+        (1, 3, ("1", "2")),
+    ],
+)
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_collapse_accepts_existing_integer_tags(start, end, previous, backend, tmp_path, capsys):
+    from nooa.storage.sqlite import SQLiteStorageManager
+
+    agent = _TestAgent()
+    storage = SQLiteStorageManager(tmp_path / "events.db") if backend == "sqlite" else None
+    if storage is not None:
+        agent.event_manager.set_backend(storage.event_backend)
+    try:
+        tags = [agent.event_manager.add(Task(prompt=f"original {i}")) for i in range(3)]
+        assert tags == ["1", "2", "3"]
+        if previous:
+            agent.events.collapse(*previous, summary_text="earlier summary")
+        children = agent.events.keys()
+        capsys.readouterr()
+
+        result = agent.events.collapse(start, end, summary_text="combined summary")
+
+        assert result == "1..3"
+        assert agent.events.keys() == [result]
+        assert agent.events[result].children_tags == children
+        assert agent.events[result].summary_text == "combined summary"
+        assert all(agent.events.get(tag) is not None for tag in tags)
+        assert capsys.readouterr().out == ""
+    finally:
+        if storage is not None:
+            storage.close()
+
+
+@pytest.mark.parametrize("bad", [0, 999, True, False, 1.0, None])
+@pytest.mark.parametrize("side", ["start", "end"])
+def test_collapse_invalid_numeric_boundary_does_not_change_history(bad, side, capsys):
+    agent = _TestAgent()
+    tags = [agent.event_manager.add(Task(prompt="original")) for _ in range(3)]
+    before = agent.events.keys()
+    start, end = (bad, tags[-1]) if side == "start" else (tags[0], bad)
+    error = ValueError if type(bad) is int else TypeError
+    with pytest.raises(error, match="tag"):
+        agent.events.collapse(start, end, summary_text="must not be written")
+    assert agent.events.keys() == before
+    assert all(agent.events[tag].prompt == "original" for tag in tags)
+    assert "Please use strings" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_summary_documents_working_archive_recovery(nested):
+    """Recovery instructions come from the archive, not generated summary text."""
+    agent = _TestAgent()
+    originals = [Task(prompt="needle: exact decision"), Task(prompt="other detail")]
+    tags = [agent.event_manager.add(event) for event in originals]
+    summary_tag = agent.events.collapse(*tags, summary_text="short recap")
+    if nested:
+        last = agent.event_manager.add(Task(prompt="later detail"))
+        summary_tag = agent.events.collapse(summary_tag, last, summary_text="second recap")
+    summary = agent.events[summary_tag]
+    search = 'self.events.query(query="keyword", limit=10)'
+    read = f'self.events["{tags[0]}"]'
+    expand = f'self.events[self.events["{summary_tag}"].children_tags]'
+    for expression in (search, read, expand):
+        assert expression in summary.doc
+    assert "archived" in summary.doc
+    assert "nested" in summary.doc
+    # Execute the documented API operations: collapse must not hide source data.
+    assert agent.events.query(query="needle", limit=10) == [originals[0]]
+    assert agent.events[tags[0]] is originals[0]
+    children = agent.events[summary.children_tags]
+    if nested:
+        children = agent.events[children[0].children_tags]
+    assert children == originals
+
+
+@pytest.mark.parametrize("formatter_name", ["MarkdownBlockFormatter", "XMLBlockFormatter"])
+def test_summary_recovery_instructions_reach_model_context(formatter_name):
+    from nooa.context_blocks import formatter
+
+    agent = _TestAgent()
+    tag = agent.event_manager.add(Task(prompt="original"))
+    summary = agent.events[agent.events.collapse(tag, tag, summary_text="recap")]
+    rendered = getattr(formatter, formatter_name)().format_event(summary)
+    assert "self.events.query" in rendered
+    assert "limit=10" in rendered
+    assert "children_tags" in rendered
+
+
 def test_keys_reflects_active_tags():
     """keys() exposes the active tag list from the manager."""
     agent = _TestAgent()
@@ -119,3 +216,144 @@ def test_collapse_invalid_range_raises():
     agent = _TestAgent()
     with pytest.raises((ValueError, KeyError)):
         agent.events.collapse("999", "1000")
+
+
+def test_query_filters_execution_status_and_limit():
+    agent = _TestAgent()
+    for count, status in enumerate(
+        (ResultStatus.ERROR, ResultStatus.COMPLETE, ResultStatus.ERROR), start=1
+    ):
+        agent.event_manager.add(
+            PythonOutput(
+                tool_call_id=str(count),
+                execution_count=count,
+                execution_status=status,
+                error="failed" if status is ResultStatus.ERROR else "",
+            )
+        )
+
+    failures = agent.events.query(type="PythonOutput", execution_status="error", limit=1)
+
+    assert len(failures) == 1
+    assert failures[0].execution_count == 3
+
+
+def _agent_with_tasks(count: int = 4):
+    agent = _TestAgent()
+    tags = [agent.event_manager.add(Task(prompt=f"task {n}")) for n in range(count)]
+    return agent, tags
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["python_cell:0#188d", "prefill_37e22754", 'sys tag="1"', '<sys tag="1">', "", "abc"],
+)
+def test_collapse_invalid_tag_explains_valid_tags_without_changing_history(bad):
+    agent, tags = _agent_with_tasks()
+    before = agent.events.keys()
+    with pytest.raises(ValueError) as error:
+        agent.events.collapse(bad, tags[-1], "must not be written")
+    message = str(error.value)
+    assert '<sys tag="N">' in message
+    assert '"2..40"' in message
+    assert "self.events.keys()" in message
+    assert agent.events.keys() == before
+
+
+def test_collapse_doc_says_synchronous_and_tag_format():
+    import inspect
+
+    from nooa.runtime.events import EventsApi
+
+    doc = inspect.getdoc(EventsApi.collapse)
+    assert doc.splitlines()[0].endswith("Synchronous: do not await.")
+    assert '<sys tag="N">' in doc
+    assert not inspect.iscoroutinefunction(EventsApi.collapse)
+
+
+def test_collapse_hint_names_the_real_parameters():
+    """The context_usage compaction hint (shown on every turn) names collapse()'s
+    real parameters, and filled in with tags it runs."""
+    import inspect
+
+    from nooa.context_blocks.models import ContextWindowStats
+    from nooa.runtime.events import EventsApi
+
+    rendered = ContextWindowStats(
+        context_blocks_count=1,
+        events_count=1,
+        context_blocks_chars=1,
+        events_chars=1,
+        prompt_tokens=1_000,
+        model_context_window=100_000,
+    ).format()
+    hint = "self.events.collapse(start_tag, end_tag, summary_text=...)"
+    assert f"Compact history: {hint}" in rendered
+    params = list(inspect.signature(EventsApi.collapse).parameters)
+    assert params[1:4] == ["start_tag", "end_tag", "summary_text"]
+
+    agent = _TestAgent()
+    for n in range(45):
+        agent.event_manager.add(Task(prompt=f"task {n}"))
+    call = hint.replace("start_tag", '"2"').replace("end_tag", '"40"').replace("...", '"recap"')
+    result = eval(call, {"self": agent})  # noqa: S307 - fixed, test-owned string
+    assert result == "2..40"
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    [
+        ({}, "first"),
+        ({"summary_text": None}, "first"),
+        ({"summary_text": "second"}, "second"),
+        ({"summary_text": ""}, ""),
+    ],
+)
+def test_recollapse_of_a_summary_range_reuses_it_in_place(backend, tmp_path, kwargs, expected):
+    """Collapsing a summary's own range again keeps the summary (SQLite used to raise
+    IntegrityError after archiving it)."""
+    from nooa.storage.sqlite import SQLiteStorageManager
+
+    agent = _TestAgent()
+    storage = SQLiteStorageManager(tmp_path / "events.db") if backend == "sqlite" else None
+    if storage is not None:
+        agent.event_manager.set_backend(storage.event_backend)
+    try:
+        tags = [agent.event_manager.add(Task(prompt=f"original {i}")) for i in range(5)]
+        assert agent.events.collapse("2", "4", summary_text="first") == "2..4"
+        children = agent.events["2..4"].children_tags
+
+        assert agent.events.collapse("2", "4", **kwargs) == "2..4"
+
+        assert agent.events.keys() == ["1", "2..4", "5"]
+        assert agent.events["2..4"].summary_text == expected
+        assert agent.events["2..4"].children_tags == children
+        assert all(agent.events.get(tag) is not None for tag in tags)
+    finally:
+        if storage is not None:
+            storage.close()
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_collapse_inside_a_summary_raises_without_changing_history(backend, tmp_path):
+    from nooa.storage.sqlite import SQLiteStorageManager
+
+    agent = _TestAgent()
+    storage = SQLiteStorageManager(tmp_path / "events.db") if backend == "sqlite" else None
+    if storage is not None:
+        agent.event_manager.set_backend(storage.event_backend)
+    try:
+        for i in range(5):
+            agent.event_manager.add(Task(prompt=f"original {i}"))
+        agent.events.collapse("2", "4", summary_text="first")
+        before = agent.events.keys()
+
+        with pytest.raises(ValueError, match="already collapsed into summary '2..4'"):
+            agent.events.collapse("3", "3", summary_text="part of it")
+
+        assert agent.events.keys() == before
+        assert agent.events["2..4"].summary_text == "first"
+    finally:
+        if storage is not None:
+            storage.close()

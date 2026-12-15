@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for SkillRegistry — entry-point discovery, load, activate lifecycle."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from nooa.context_blocks import Context
 from nooa.skill import Skill
 from nooa.skill_registry import SkillRegistry
 
@@ -81,6 +83,65 @@ class TestDiscovery:
 
 
 class TestRegistration:
+    @pytest.mark.parametrize("second", ["support.search", "research.search-tool"])
+    def test_distinct_names_cannot_replace_active_skill(self, registry, agent, second):
+        first_name = "research.search" if second == "support.search" else "research.search_tool"
+        first, rejected = FakeSkill(), FakeSkill()
+        registry.register(first_name, first)
+        registry.activate([first_name])
+        with pytest.raises(ValueError, match="already provided by 'research"):
+            registry.register(second, rejected)
+        assert registry.loaded() == [first_name]
+        assert registry.active_skills() == (first,)
+        assert getattr(agent, first_name.split(".")[-1]) is first
+        assert rejected._agent is None
+
+    @pytest.mark.parametrize("second", ["support.search", "research.search-tool"])
+    def test_distinct_name_replaces_inactive_skill(self, registry, agent, second, caplog):
+        first_name = "research.search" if second == "support.search" else "research.search_tool"
+        first, replacement = FakeSkill(), FakeSkill()
+        registry.register(first_name, first)
+        registry.register(second, replacement)
+        assert registry.loaded() == [second]
+        assert getattr(agent, first_name.split(".")[-1]) is replacement
+        assert first._agent is None
+        assert f"replaces inactive skill {first_name}" in caplog.text
+        registry.activate([second])
+        assert registry.active_skills() == (replacement,)
+
+    @pytest.mark.parametrize("in_loop", [False, True])
+    def test_replacing_an_inactive_skill_awaits_its_async_detach(self, registry, in_loop):
+        """A text skill's detach() is async (it closes the shell); register() is not."""
+        import asyncio
+
+        closed = []
+
+        class AsyncDetachSkill(FakeSkill):
+            async def detach(self):
+                closed.append(self)
+                super().detach()
+
+        first = AsyncDetachSkill()
+        registry.register("research.search", first)
+
+        async def replace_in_loop():
+            registry.register("support.search", FakeSkill())
+            await asyncio.sleep(0)
+
+        if in_loop:
+            asyncio.run(replace_in_loop())
+        else:
+            registry.register("support.search", FakeSkill())
+        assert closed == [first]
+        assert first._agent is None
+
+    def test_same_full_name_replacement_preserves_activation(self, registry):
+        registry.register("research.search", FakeSkill())
+        registry.activate(["research.search"])
+        replacement = FakeSkill()
+        registry.register("research.search", replacement)
+        assert registry.active_skills() == (replacement,)
+
     def test_register_adds_to_loaded(self, registry):
         skill = FakeSkill()
         registry.register("nemo.test", skill)
@@ -98,6 +159,39 @@ class TestRegistration:
 
 
 class TestLoading:
+    def test_load_reports_a_conflicting_leaf(self, agent, caplog):
+        entries = []
+        for name in ("research.search", "support.search"):
+            entry = MagicMock(name=name)
+            entry.name = name
+            entry.load.return_value = FakeSkill
+            entries.append(entry)
+        with patch("nooa.skill_registry.entry_points", return_value=entries):
+            registry = SkillRegistry(agent)
+        registry.load(["*"])
+        # A discovered duplicate leaf is a name conflict, not a replacement.
+        assert registry.loaded() == ["research.search"]
+        assert registry.name_conflicts() == [
+            "skill 'search' not loaded: the agent already has an attribute named search; "
+            "rename the skill"
+        ]
+        registry.activate(["*"])
+        assert registry.active_skills() == (agent.search,)
+
+    def test_load_skips_leaf_of_active_skill(self, agent, caplog):
+        entry = MagicMock(name="support.search")
+        entry.name = "support.search"
+        entry.load.return_value = FakeSkill
+        with patch("nooa.skill_registry.entry_points", return_value=[entry]):
+            registry = SkillRegistry(agent)
+        first = FakeSkill()
+        registry.register("research.search", first)
+        registry.activate(["research.search"])
+        registry.load(["support.search"])
+        assert registry.loaded() == ["research.search"]
+        assert agent.search is first
+        assert "already provided by 'research.search'" in caplog.text
+
     def test_load_from_entry_point(self, agent):
         ep = MagicMock()
         ep.name = "nemo.fake"
@@ -166,6 +260,19 @@ class TestActivation:
         assert "nemo.b" in registry.activated()
         assert "super.c" not in registry.activated()
 
+    def test_activate_a_mapping_registers_and_activates_exactly_those(self, registry, agent):
+        registry.register("nemo.other", FakeSkill())
+        a, b = FakeSkill(), FakeSkill()
+        registry.activate({"nemo.a": a, "nemo.b": b})
+        assert agent.a is a and agent.b is b
+        assert registry.activated() == ["nemo.a", "nemo.b"]
+        assert "nemo.other" in registry.loaded()
+
+    def test_activate_a_mapping_takes_names_literally(self, registry):
+        registry.register("nemo.ab", FakeSkill())
+        registry.activate({"nemo.[ab]": FakeSkill()})
+        assert registry.activated() == ["nemo.[ab]"]
+
     def test_activate_auto_loads(self, agent):
         ep = MagicMock()
         ep.name = "nemo.auto"
@@ -180,14 +287,14 @@ class TestActivation:
 
 
 # ---------------------------------------------------------------------------
-# Tests: Context Block Registration
+# Tests: Context Block Selection
 # ---------------------------------------------------------------------------
 
 
 class SkillWithContextBlock(Skill):
     """A skill that declares a context block."""
 
-    context_block = ("my_status", "self.my_skill.status()")
+    context_block = ("my_status", Context(expr="self.status()"))
 
     def status(self) -> str:
         return "ok"
@@ -221,15 +328,15 @@ def registry_ctx(agent_ctx):
         return SkillRegistry(agent_ctx)
 
 
-class TestContextBlockRegistration:
-    def test_activate_registers_context_block(self, registry_ctx, agent_ctx):
+class TestContextBlockSelection:
+    def test_activate_selects_skill_without_mutating_context_manager(self, registry_ctx, agent_ctx):
         skill = SkillWithContextBlock()
         registry_ctx.register("nemo.my_skill", skill)
         registry_ctx.activate(["nemo.my_skill"])
 
-        # The context_manager should now have the dynamic block
         cm = agent_ctx.context_manager
-        assert "my_status" in cm
+        assert "my_status" not in cm
+        assert registry_ctx.active_skills() == (skill,)
 
     def test_activate_does_not_register_when_no_context_block(self, registry_ctx, agent_ctx):
         skill = SkillWithoutContextBlock()
@@ -239,64 +346,241 @@ class TestContextBlockRegistration:
         cm = agent_ctx.context_manager
         assert "my_status" not in cm
 
-    def test_deactivate_removes_context_block(self, registry_ctx, agent_ctx):
+    def test_deactivate_deselects_skill_without_manager_mutation(self, registry_ctx, agent_ctx):
         skill = SkillWithContextBlock()
         registry_ctx.register("nemo.my_skill", skill)
         registry_ctx.activate(["nemo.my_skill"])
 
-        # Verify it's registered
         cm = agent_ctx.context_manager
-        assert "my_status" in cm
+        assert "my_status" not in cm
+        assert registry_ctx.active_skills() == (skill,)
 
-        # Deactivate should remove it
         registry_ctx.deactivate(["nemo.my_skill"])
         assert "my_status" not in cm
+        assert registry_ctx.active_skills() == ()
 
-    def test_deactivate_does_not_remove_protected_block(self, registry_ctx, agent_ctx):
-        """If a context block key happens to be protected, deactivate won't remove it."""
-        cm = agent_ctx.context_manager
-        cm.set_dynamic_protected("my_status", "self.something()")
-
-        skill = SkillWithContextBlock()
-        registry_ctx.register("nemo.my_skill", skill)
-        registry_ctx.activate(["nemo.my_skill"])
-        registry_ctx.deactivate(["nemo.my_skill"])
-
-        # Protected block should still be present
-        assert "my_status" in cm
-
-    def test_context_block_with_mocked_skill_is_ignored(self, registry_ctx, agent_ctx):
-        """MagicMock skills (from test patches) should not crash context block registration."""
+    def test_context_block_with_mocked_skill_does_not_mutate_manager(self, registry_ctx, agent_ctx):
         mock_skill = MagicMock()
         registry_ctx.register("nemo.mocked", mock_skill)
-        # Should not raise — MagicMock.context_block is a Mock, not a tuple
         registry_ctx.activate(["nemo.mocked"])
 
         cm = agent_ctx.context_manager
-        # Only the SkillRegistry's own "skills" block should exist (from __init__),
-        # NOT a block from the MagicMock skill
-        non_protected = [k for k in cm if k not in cm.protected_keys]
-        assert "skills" in non_protected  # from SkillRegistry itself
-        assert len(non_protected) == 1  # no block from the mock
+        assert list(cm) == []
 
     @pytest.mark.asyncio
-    async def test_aclose_removes_registry_context_block(self, registry_ctx, agent_ctx):
-        assert "skills" in agent_ctx.context_manager
+    async def test_aclose_does_not_mutate_context_manager(self, registry_ctx, agent_ctx):
+        assert "skills" not in agent_ctx.context_manager
 
         await registry_ctx.aclose()
 
         assert "skills" not in agent_ctx.context_manager
 
-    def test_skill_registry_registers_own_context_block(self, agent_ctx):
-        """SkillRegistry itself has context_block and registers it on activate."""
+    def test_skill_registry_never_registers_own_context_block(self, agent_ctx):
         # SkillRegistry is registered on the agent as "skills" attr
         with patch("nooa.skill_registry.entry_points", return_value=[]):
             reg = SkillRegistry(agent_ctx)
         agent_ctx.skills = reg
-        # Manually trigger context block registration for the registry itself
         reg._attr_map["nemo.skills"] = "skills"
         reg._loaded.add("nemo.skills")
         reg.activate(["nemo.skills"])
 
         cm = agent_ctx.context_manager
-        assert "skills" in cm
+        assert "skills" not in cm
+
+
+def test_a_skill_cannot_take_over_another_skills_agent_attribute():
+    """Two registry names must not resolve to one agent attribute.
+
+    The collision check was skipped once an attr appeared in _attr_map, so the
+    second registrant silently replaced the first. That is how a repo-supplied
+    `cmd.shell` or a client-supplied `mcp.shell` removed the agent's real shell.
+    """
+
+    class _Agent:
+        # Declares the attrs carrying its own tools, as CodingAgent does.
+        __protected_skill_attrs__ = frozenset({"shell"})
+
+    class _Tool:
+        pass
+
+    agent = _Agent()
+    registry = SkillRegistry(agent)
+    registry.register("nemo.shell", _Tool())
+    original = agent.shell
+
+    with pytest.raises(ValueError, match="shell"):
+        registry.register("mcp.shell", _Tool())
+
+    assert agent.shell is original
+    # Re-registering the same name stays allowed.
+    registry.register("nemo.shell", _Tool())
+
+
+def test_load_also_refuses_to_take_over_a_protected_attribute():
+    """register() was guarded; load() assigned directly and was not.
+
+    activate() calls load() for anything not yet loaded, so a *discovered*
+    mcp.shell could still replace the agent's real shell after nemo.shell
+    owned it — the guard only covered the explicit registration path.
+    """
+
+    class _Agent:
+        __protected_skill_attrs__ = frozenset({"shell"})
+
+    class _Tool(Skill):
+        pass
+
+    agent = _Agent()
+    registry = SkillRegistry(agent)
+    registry.register("nemo.shell", _Tool())
+    original = agent.shell
+
+    # load() resolves via entry_point.load(), so the stub must provide it.
+    entry = SimpleNamespace(
+        name="mcp.shell",
+        entry_point=SimpleNamespace(load=lambda: _Tool),
+        category="entry_point",
+    )
+    registry._discovered["mcp.shell"] = entry
+    registry.load(["mcp.shell"])
+
+    assert agent.shell is original, "a discovered skill took over a protected attr"
+    assert "mcp.shell" not in registry.loaded()
+
+    # Control: the same machinery loads a non-colliding name, so the assertions
+    # above are about the guard rather than a broken stub.
+    registry._discovered["mcp.notes"] = SimpleNamespace(
+        name="mcp.notes",
+        entry_point=SimpleNamespace(load=lambda: _Tool),
+        category="entry_point",
+    )
+    registry.load(["mcp.notes"])
+    assert "mcp.notes" in registry.loaded()
+
+
+def test_mcp_server_replaces_preloaded_inactive_skill_with_same_leaf():
+    """A host's preloaded, never-enabled skill must not block a configured MCP server."""
+
+    class _Agent:
+        __protected_skill_attrs__ = frozenset({"shell"})
+
+    class _Tool(Skill):
+        pass
+
+    agent = _Agent()
+    registry = SkillRegistry(agent)
+    registry.register("nemo.notes", _Tool())  # loaded inactive, as CodingAgent does
+    mcp_tool = _Tool()
+
+    registry.register("mcp.notes", mcp_tool)
+    registry.activate(["mcp.notes"])
+
+    assert agent.notes is mcp_tool
+    assert registry.loaded() == ["mcp.notes"]
+    assert registry.active_skills() == (mcp_tool,)
+
+
+def test_protected_attribute_is_not_replaced_even_when_owner_is_inactive():
+    class _Agent:
+        __protected_skill_attrs__ = frozenset({"shell"})
+
+    class _Tool(Skill):
+        pass
+
+    agent = _Agent()
+    registry = SkillRegistry(agent)
+    first = _Tool()
+    registry.register("nemo.shell", first)
+    with pytest.raises(ValueError, match="already provided by 'nemo.shell'"):
+        registry.register("mcp.shell", _Tool())
+    assert agent.shell is first
+
+
+def test_a_directly_assigned_undeclared_attribute_is_not_protected():
+    """Direct assignment alone must not confer protection."""
+
+    class _Agent:
+        __protected_skill_attrs__ = frozenset({"shell"})
+
+        def __init__(self):
+            self.notes = object()
+
+    class _Tool(Skill):
+        pass
+
+    agent = _Agent()
+    registry = SkillRegistry(agent)
+    registry.register("mcp.notes", _Tool())
+    assert isinstance(agent.notes, _Tool)
+
+
+# ---------------------------------------------------------------------------
+# Tests: name conflicts (every load path)
+# ---------------------------------------------------------------------------
+
+
+def _conflict_line(leaf: str) -> str:
+    return (
+        f"skill {leaf!r} not loaded: the agent already has an attribute named {leaf}; "
+        "rename the skill"
+    )
+
+
+def test_an_entry_point_skill_whose_attribute_is_taken_is_not_loaded():
+    class _Agent:
+        def __init__(self):
+            self.fake = "mine"
+
+    agent = _Agent()
+    ep = MagicMock()
+    ep.name = "nemo.fake"
+    ep.load.return_value = FakeSkill
+    with patch("nooa.skill_registry.entry_points", return_value=[ep]):
+        reg = SkillRegistry(agent)
+    reg.load(["nemo.fake"])
+    assert "nemo.fake" not in reg.loaded()
+    assert agent.fake == "mine"
+    assert reg.name_conflicts() == [_conflict_line("fake")]
+
+
+def _write_package(root, name: str) -> None:
+    pkg = root / name
+    (pkg / name).mkdir(parents=True)
+    (pkg / "pyproject.toml").write_text(
+        f'[project]\nname = "{name}"\n[project.entry-points."nooa.skills"]\n'
+        f'"local.{name}" = "{name}"\n'
+    )
+    (pkg / name / "__init__.py").write_text(
+        "from nooa.skill import Skill\n\n\nclass Tool(Skill):\n"
+        "    def hi(self) -> str:\n        return 'hi'\n"
+    )
+
+
+def test_a_libs_package_skill_whose_attribute_is_taken_is_not_loaded(tmp_path, agent):
+    _write_package(tmp_path, "pkgconflict")
+    agent.pkgconflict = "mine"
+    with patch("nooa.skill_registry.entry_points", return_value=[]):
+        reg = SkillRegistry(agent)
+    reg.discover_libs(tmp_path)
+    assert "local.pkgconflict" not in reg.loaded()
+    assert agent.pkgconflict == "mine"
+    assert reg.name_conflicts() == [_conflict_line("pkgconflict")]
+
+
+def test_a_text_skill_registers_from_any_libs_dir(tmp_path, registry, agent):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "SKILL.md").write_text("---\nname: notes\ndescription: d\n---\nbody\n")
+    registry.discover_libs(tmp_path)
+    assert "local.notes" in registry.loaded()
+    assert registry.name_conflicts() == []
+
+
+async def test_reloading_a_skill_is_not_a_name_conflict(tmp_path, registry, agent):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "SKILL.md").write_text("---\nname: notes\ndescription: d\n---\nbody\n")
+    registry.discover_libs(tmp_path)
+    result = await registry.reload("local.notes")
+    assert result.startswith("Reloaded "), result
+    registry.discover_libs(tmp_path)  # rediscovering its own directory is no conflict either
+    assert "local.notes" in registry.loaded()
+    assert registry.name_conflicts() == []

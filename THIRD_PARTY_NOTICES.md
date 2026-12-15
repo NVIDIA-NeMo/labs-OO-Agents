@@ -62,6 +62,35 @@ Source/Homepage: https://github.com/yaml/pyyaml
 
 ---
 
+## `nooa-acp`
+
+agent-client-protocol - Apache License 2.0
+Attribution Statements: NVIDIA includes `agent-client-protocol` under the Apache License 2.0 for use with NVIDIA OO Agents.
+License Text(https://spdx.org/licenses/Apache-2.0.html)
+Source/Homepage: https://github.com/agentclientprotocol/python-sdk
+
+click - BSD 3-Clause License
+Attribution Statements: NVIDIA includes `click` under the BSD 3-Clause License for use with NVIDIA OO Agents.
+License Text(https://spdx.org/licenses/BSD-3-Clause.html)
+Source/Homepage: https://github.com/pallets/click
+
+litellm - MIT License
+Attribution Statements: NVIDIA includes `litellm` under the MIT License for use with NVIDIA OO Agents.
+License Text(https://spdx.org/licenses/MIT.html)
+Source/Homepage: https://github.com/BerriAI/litellm
+
+nooa - Apache License 2.0
+Attribution Statements: NVIDIA includes `nooa` under the Apache License 2.0 for use with NVIDIA OO Agents.
+License Text(https://spdx.org/licenses/Apache-2.0.html)
+Source/Homepage: https://github.com/NVIDIA-NeMo/labs-OO-Agents
+
+nooa-cli - Apache License 2.0
+Attribution Statements: NVIDIA includes `nooa-cli` under the Apache License 2.0 for use with NVIDIA OO Agents.
+License Text(https://spdx.org/licenses/Apache-2.0.html)
+Source/Homepage: https://github.com/NVIDIA-NeMo/labs-OO-Agents
+
+---
+
 ## `nemo-oo-agents-benchmarks`
 
 click - BSD 3-Clause License
@@ -625,11 +654,6 @@ pyright - MIT License
 Attribution Statements: NVIDIA includes `pyright` under the MIT License for use with NVIDIA OO Agents.
 License Text(https://spdx.org/licenses/MIT.html)
 Source/Homepage: https://github.com/microsoft/pyright
-
-pyte - GNU Lesser General Public License v3.0 or later
-Attribution Statements: NVIDIA includes `pyte` under the GNU Lesser General Public License v3.0 or later for use with NVIDIA OO Agents.
-License Text(https://spdx.org/licenses/LGPL-3.0-or-later.html)
-Source/Homepage: https://github.com/selectel/pyte
 
 pytest - MIT License
 Attribution Statements: NVIDIA includes `pytest` under the MIT License for use with NVIDIA OO Agents.

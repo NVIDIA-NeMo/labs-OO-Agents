@@ -63,6 +63,7 @@ class NooaBenchAgent(BaseInstalledAgent):
         git_ref: str | None = None,
         agent_type: str = "bench",
         api_base: str | None = None,
+        enable_atif: bool = False,
         *args,
         **kwargs,
     ) -> None:
@@ -76,13 +77,14 @@ class NooaBenchAgent(BaseInstalledAgent):
         self._git_ref = git_ref or os.environ.get("NOOA_GIT_REF")
         self._agent_type = agent_type
         self._api_base = api_base
+        self._enable_atif = enable_atif
 
     @staticmethod
     def name() -> str:
         return "nooa-bench"
 
     async def install(self, environment: BaseEnvironment) -> None:
-        """Clone the repo and install core + cli + bench into a fresh venv."""
+        """Clone the repo and install core, cli, atom and bench into a fresh venv."""
         url = shlex.quote(self._git_url)
         if self._git_ref:
             # `git clone --branch` rejects commit SHAs; fetching the ref and
@@ -108,7 +110,8 @@ class NooaBenchAgent(BaseInstalledAgent):
                 'export PATH="$HOME/.local/bin:$PATH" && '
                 f"uv venv {VENV} && "
                 f"uv pip install --python {VENV}/bin/python3 "
-                f"{REPO_DIR} {REPO_DIR}/packages/nooa-cli {REPO_DIR}/packages/nooa-bench && "
+                f"{REPO_DIR} {REPO_DIR}/packages/nooa-cli {REPO_DIR}/packages/nooa-atom "
+                f"{REPO_DIR}/packages/nooa-bench && "
                 f"{VENV}/bin/python3 -c \"from nooa_bench.runner import main; print('nooa-bench installed OK')\""
             ),
         )
@@ -120,14 +123,18 @@ class NooaBenchAgent(BaseInstalledAgent):
         context: AgentContext,
     ) -> None:
         api_base = f"--api-base {shlex.quote(self._api_base)} " if self._api_base else ""
+        enable_atif = "--enable-atif " if self._enable_atif else ""
         # Exit code 1 means the agent reported task failure: map it to exit 0 so
         # the verifier scores reward=0 instead of raising a harness error.
+        # ripgrep-bin puts rg in the venv's bin; RepoTools and the model's
+        # shell commands find it only if that directory is on PATH.
         command = (
-            f"({VENV}/bin/nemo-harbor "
+            f'(export PATH="{VENV}/bin:$PATH"; {VENV}/bin/nemo-harbor '
             f"--instruction {shlex.quote(instruction)} "
             f"--model {shlex.quote(self.model_name or '')} "
             f"--agent-type {shlex.quote(self._agent_type)} "
             f"{api_base}"
+            f"{enable_atif}"
             f"; EC=$?; [ $EC -eq 1 ] && exit 0 || exit $EC) "
             f"2>&1 | tee /logs/agent/nooa_bench.log"
         )
@@ -137,6 +144,8 @@ class NooaBenchAgent(BaseInstalledAgent):
         nvidia_key = env.get("NVIDIA_INFERENCE_API_KEY") or env.get("NVIDIA_API_KEY")
         if nvidia_key:
             env.setdefault("OPENAI_API_KEY", nvidia_key)
+        # The atom agent type stores its session; only /logs/agent outlives the container.
+        env["NOOA_SESSIONS_DIR"] = "/logs/agent/sessions"
         await self.exec_as_agent(environment, command=command, env=env, cwd=REPO_DIR)
 
     def populate_context_post_run(self, context: AgentContext) -> None:
@@ -145,7 +154,7 @@ class NooaBenchAgent(BaseInstalledAgent):
         if not result_path.exists():
             return
         try:
-            data = json.loads(result_path.read_text())
+            data = json.loads(result_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return
         context.n_input_tokens = data.get("n_input_tokens")

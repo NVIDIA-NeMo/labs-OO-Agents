@@ -5,7 +5,7 @@
 
 NeMo Relay is a multi-language agent runtime that adds execution scope
 management, lifecycle events, and a configurable middleware pipeline
-(guardrails/intercepts) to every LLM call and tool execution in NVIDIA OO Agents.
+(guardrails/intercepts) to every LLM call and tool execution in NOOA.
 It is wired in through ``event_manager.intercept()``.
 
 This example shows how to:
@@ -17,7 +17,7 @@ This example shows how to:
   6. Demonstrate how different return types appear in the NeMo Relay pipeline and ATIF
 
 Prerequisites:
-  Install NVIDIA OO Agents with the nemo-relay extra (public PyPI wheels):
+  Install NOOA with the nemo-relay extra (public PyPI wheels):
 
     uv sync --extra nemo-relay
 
@@ -26,6 +26,7 @@ Usage:
 """
 
 import json
+from typing import Literal
 
 try:
     import nemo_relay
@@ -52,24 +53,25 @@ class ResearchAgent(Agent, llm=llm):
     flow through the NeMo Relay middleware pipeline, producing a nested ATIF trace.
     """
 
-    def get_current_year(self) -> int:
+    async def get_current_year(self) -> int:
         """Return the current year (deterministic helper)."""
         import datetime
 
         return datetime.datetime.now().year
 
-    async def fact_check(self, claim: str) -> str:
-        """Evaluate whether {claim} is plausible given your knowledge.
+    @strategy(PredictStrategy())
+    async def fact_check(self, claim: str) -> Literal["plausible", "dubious"]:
+        """Evaluate whether the claim is plausible given your knowledge.
 
         Return exactly one word: "plausible" or "dubious".
         """
         ...
 
     async def summarize(self, topic: str) -> str:
-        """Research {topic} using the available tools.
+        """Research the topic using the available tools.
 
         Steps:
-        1. Use self.get_current_year() to anchor your research to the present.
+        1. Use await self.get_current_year() to anchor your research to the present.
         2. Write a concise 2–3 sentence summary.
         3. Call await self.fact_check(summary) to verify the summary is plausible.
         4. Return the summary.
@@ -130,7 +132,7 @@ class ReturnTypeDemoAgent(Agent, llm=llm):
         ...
 
     async def return_pydantic(self) -> Summary:
-        """Return a Summary about NVIDIA OO Agents with title 'NVIDIA OO Agents' and 2 short key points."""
+        """Return a Summary about NOOA with title 'NOOA' and 2 short key points."""
         ...
 
     async def return_string(self) -> str:
@@ -260,11 +262,11 @@ async def main():
     # each step carries it in extra.ancestry.parent_name (e.g. the nested
     # fact_check turns report parent_name="ResearchAgent.fact_check").
     # Event dispatch is async in nemo_relay; flush before reading the export.
-    nemo_relay.subscribers.flush()
+    await nemo_relay.subscribers.flush_async()
     trajectory_json = exporter.export_json()
     trajectory = json.loads(trajectory_json)
     trajectory_path = "/tmp/nemo_relay_trajectory_research.json"
-    with open(trajectory_path, "w") as f:
+    with open(trajectory_path, "w", encoding="utf-8") as f:
         json.dump(trajectory, f, indent=2, default=str)
     print(f"\n--- Research trajectory → {trajectory_path} ---")
 
@@ -306,7 +308,7 @@ async def main():
         async with nemo_relay_scope(demo_agent, f"demo-{method_name}"):
             value = await method()
 
-        nemo_relay.subscribers.flush()
+        await nemo_relay.subscribers.flush_async()
         traj = json.loads(exporter.export_json())
 
         # Tool outputs are captured by _capture_tool_output subscriber
@@ -327,7 +329,7 @@ async def main():
             print("  NeMo Relay sees: (no tool output captured)")
 
     demo_traj_path = "/tmp/nemo_relay_trajectory_demo.json"
-    with open(demo_traj_path, "w") as f:
+    with open(demo_traj_path, "w", encoding="utf-8") as f:
         json.dump(traj, f, indent=2, default=str)
     print(f"\n--- Last demo trajectory → {demo_traj_path} ---")
 
@@ -341,7 +343,9 @@ async def main():
     print("\n" + "=" * 70)
     print("What happened under the hood:")
     print("  - nemo_relay_scope() installed middleware on the agent's event_manager")
-    print("  - agent_call middleware pushed a ScopeType.Function scope per method")
+    print("  - agent_call middleware pushed a ScopeType.Function scope per traced")
+    print("      async method (sync, unwrapped @no_trace, static, and class methods")
+    print("      are not wrapped)")
     print("  - Nested generation: summarize() → fact_check() created nested scopes")
     print("      → Both inner LLM and tool calls flowed through the NeMo Relay pipeline")
     print("  - Every LLM call went through the NeMo Relay LLM pipeline:")

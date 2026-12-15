@@ -228,7 +228,7 @@ class TestExistingEventsStillWork:
             BeforeTurn,
             Error,
             Feedback,
-            LLMOutput,
+            LLMResponse,
             Message,
             PythonOutput,
             Reasoning,
@@ -241,14 +241,17 @@ class TestExistingEventsStillWork:
         assert Reasoning(content="x").event_type == "Reasoning"
         assert Error(content="x").event_type == "Error"
         assert Feedback(content="x").event_type == "Feedback"
-        assert LLMOutput(content="x").event_type == "LLMOutput"
+        assert LLMResponse(content="x").event_type == "LLMResponse"
         assert (
             PythonOutput(
                 tool_call_id="t", execution_status="complete", execution_count=1
             ).event_type
             == "PythonOutput"
         )
-        assert Summary(summary_tag="1..2", replaced_range=(1, 2)).event_type == "Summary"
+        assert (
+            Summary(source_call_ids=[], summary_tag="1..2", replaced_range=(1, 2)).event_type
+            == "Summary"
+        )
         assert (
             BeforeTurn(method_name="m", strategy="s", generation_id="g", turn_number=1).event_type
             == "BeforeTurn"
@@ -260,11 +263,6 @@ class TestExistingEventsStillWork:
             == "AfterTurn"
         )
 
-    def test_rich_output_event(self):
-        from nooa.tools.web_publisher import RichOutput
-
-        assert RichOutput().event_type == "RichOutput"
-
     def test_core_events_in_registry(self):
         """All core event types should be in the global registry."""
         from nooa.events import (
@@ -272,7 +270,7 @@ class TestExistingEventsStillWork:
             BeforeTurn,
             Error,
             Feedback,
-            LLMOutput,
+            LLMResponse,
             Message,
             PythonOutput,
             Reasoning,
@@ -285,7 +283,7 @@ class TestExistingEventsStillWork:
         assert _EVENT_REGISTRY.get("Reasoning") is Reasoning
         assert _EVENT_REGISTRY.get("Error") is Error
         assert _EVENT_REGISTRY.get("Feedback") is Feedback
-        assert _EVENT_REGISTRY.get("LLMOutput") is LLMOutput
+        assert _EVENT_REGISTRY.get("LLMResponse") is LLMResponse
         assert _EVENT_REGISTRY.get("PythonOutput") is PythonOutput
         assert _EVENT_REGISTRY.get("Summary") is Summary
         assert _EVENT_REGISTRY.get("BeforeTurn") is BeforeTurn

@@ -38,92 +38,57 @@ Extension point:
 
 from __future__ import annotations
 
-import contextlib
-from typing import Annotated, Any
+from typing import Annotated, Any, overload
 
 from nooa.agentdoc._metadata import set_docs_metadata, set_field_metadata
+from nooa.agentdoc.markers import SpecAnnotation, _sync_hidden
 
-_SENTINEL = object()
-
-
-def _sync_hidden(target: Any, hidden_value: bool | None) -> None:
-    """Sync the ``_agentdoc_hidden`` attribute on *target* based on *hidden_value*.
-
-    Shared by ``SpecAnnotation.__call__`` (decorator form) and
-    ``Spec.__call__`` (imperative form).
-    """
-    if hidden_value is True:
-        with contextlib.suppress(AttributeError, TypeError):
-            target._agentdoc_hidden = True
-    elif hidden_value is False:
-        try:
-            target._agentdoc_hidden = False
-        except (AttributeError, TypeError):
-            # C-extension method: fall back to class-level metadata
-            owner = getattr(target, "__objclass__", None)
-            mname = getattr(target, "__name__", None)
-            if owner is not None and mname is not None:
-                set_field_metadata(owner, mname, hidden=False)
-
-
-class SpecAnnotation:
-    """A specification returned by ``spec(**kwargs)`` when no positional target is given.
-
-    Works as:
-    - Annotated metadata: ``Annotated[str, spec(hidden=True)]``
-    - Decorator: ``@spec(hidden=True)``
-    """
-
-    __slots__ = ("kwargs",)
-
-    def __init__(self, **kwargs: Any) -> None:
-        self.kwargs = kwargs
-
-    def __call__(self, target: Any) -> Any:
-        """Apply as decorator: ``@spec(...)``."""
-        # Sync _agentdoc_hidden attribute so is_hidden_method() and the _ prefix
-        # override check in _extract_methods() both see the correct state.
-        _sync_hidden(target, self.kwargs.get("hidden"))
-        set_docs_metadata(target, **self.kwargs)
-        return target
-
-    def __repr__(self) -> str:
-        kw = ", ".join(f"{k}={v!r}" for k, v in self.kwargs.items())
-        return f"spec({kw})"
+_SENTINEL: Any = object()
 
 
 class Spec:
-    """The ``spec`` singleton — step 1: specify how a type renders.
+    """Shape how objects appear in ``doc()`` and ``pformat()``.
 
-    Attach visibility rules, descriptions, and rendering hints to fields,
-    methods, or whole types; ``doc()`` and ``pformat()`` pick them up
-    automatically.
+    Use it as metadata, a decorator, or an imperative override::
 
-    **Default visibility rules:**
+        name: Annotated[str, spec(description="Display name")]
+        @spec(hidden=True)
+        def internal(self): ...
+        spec(ThirdParty, "verbose", hidden=True)
 
-    - Public names (no leading underscore) are **visible** by default.
-    - ``_private`` names (single or double leading underscore) are **hidden**
-      by default.  Use ``spec(hidden=False)`` or ``@spec(hidden=False)`` to
-      opt a private name back in.
-
-    Which form to use:
-
-    - **Annotated marker** — for fields in types you own::
-
-          api_key: Annotated[str, spec(hidden=True)] = ""
-
-    - **Decorator** — for methods or classes you own::
-
-          @spec(hidden=True)
-          def _internal(self): ...
-
-          @spec(hidden=False)       # opt a _private method back in
-          def _shown_helper(self): ...
-
-    - **Imperative** — for types you don't own::
-
-          spec(ThirdPartyClass, "verbose_field", hidden=True)
+    Public names are visible by default; private names are hidden unless
+    explicitly shown with ``spec(hidden=False)``.
     """
+
+    @overload
+    def __call__(
+        self,
+        /,
+        *,
+        hidden: bool | None = None,
+        description: str | None = None,
+        expand: bool | None = None,
+        max_length: int | None = ...,
+        max_string: int | None = ...,
+        max_depth: int | None = ...,
+        hide_empty: bool | None = None,
+    ) -> SpecAnnotation: ...
+
+    @overload
+    def __call__(
+        self,
+        target: Any,
+        field: str | None = None,
+        /,
+        *,
+        hidden: bool | None = None,
+        description: str | None = None,
+        expand: bool | None = None,
+        max_length: int | None = ...,
+        max_string: int | None = ...,
+        max_depth: int | None = ...,
+        hide_empty: bool | None = None,
+    ) -> None: ...
 
     def __call__(
         self,
@@ -143,7 +108,7 @@ class Spec:
         ] = None,
         max_length: Annotated[
             int | None,
-            "Override max items per container in pformat — parameter annotations only, e.g. Annotated[list, spec(max_length=20)] (not honored on class fields)",
+            "Override max items per container in pformat for this annotation (parameter annotation or class field), e.g. Annotated[list, spec(max_length=20)]",
         ] = _SENTINEL,
         max_string: Annotated[
             int | None,
@@ -153,6 +118,10 @@ class Spec:
             int | None,
             "Override max nesting depth in pformat — parameter annotations only (not honored on class fields)",
         ] = _SENTINEL,
+        hide_empty: Annotated[
+            bool | None,
+            "In pformat, leave out a field whose value is None or empty ('', [], {}); on a class (all its fields) or one field. doc() still lists it",
+        ] = None,
     ) -> SpecAnnotation | None:
         """Specify documentation metadata — step 1.
 
@@ -208,6 +177,8 @@ class Spec:
             kwargs["max_string"] = max_string
         if max_depth is not _SENTINEL:
             kwargs["max_depth"] = max_depth
+        if hide_empty is not None:
+            kwargs["hide_empty"] = hide_empty
 
         if target is _SENTINEL:
             return SpecAnnotation(**kwargs)

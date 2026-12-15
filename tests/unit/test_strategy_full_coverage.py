@@ -42,7 +42,6 @@ def _resp(content: str, tool_calls: list | None = None) -> LLMResponse:
         content=content,
         tool_calls=tool_calls or [],
         finish_reason=finish_reason,
-        assistant_message={"role": "assistant", "content": content},
     )
 
 
@@ -69,7 +68,6 @@ def _llm_resp(content: str, reasoning: str | None = None) -> LLMResponse:
         content=content,
         tool_calls=[],
         finish_reason="stop",
-        assistant_message={"role": "assistant", "content": content},
         reasoning=reasoning,
     )
 
@@ -179,58 +177,6 @@ class TestCodeActGenerationIdNone:
         with patch.object(ActorRuntime, "get_generation_id", return_value=None):
             with pytest.raises(RuntimeError, match="get_generation_id.*returned None"):
                 await agent.do_task()
-
-
-# ===========================================================================
-# CODEACT: Lines 626-627 — BlockSyntaxError handler + continue
-# ===========================================================================
-
-
-class TestCodeActBlockSyntaxError:
-    """Cover lines 625-627: BlockSyntaxError catch → handler → continue."""
-
-    @pytest.mark.asyncio
-    async def test_block_syntax_error_recovery(self):
-        """When generate() raises BlockSyntaxError, the loop should
-        handle it and continue to the next iteration (lines 625-627)."""
-        from nooa.context_blocks.exceptions import BlockSyntaxError
-
-        class TestAgent(Agent, llm=_TEST_LLM):
-            @strategy(CodeActStrategy(config=CodeActConfig(max_iterations=3)))
-            async def do_task(self) -> int:
-                """Do a task."""
-                ...
-
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Second call after error recovery
-                _resp("", tool_calls=[_return_result(result=99)]),
-            ]
-        )
-        agent = TestAgent(llm=fake_llm)
-
-        call_count = [0]
-
-        # Patch within the agent execution
-        from nooa.runtime.actor import ActorRuntime
-
-        orig_gen = ActorRuntime.generate
-
-        async def patched_generate(self_rt, *args, **kwargs):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                raise BlockSyntaxError(
-                    key="test_block",
-                    expr="invalid python [[[",
-                    original_error=SyntaxError("invalid syntax"),
-                )
-            return await orig_gen(self_rt, *args, **kwargs)
-
-        call_count[0] = 0
-        with patch.object(ActorRuntime, "generate", patched_generate):
-            result = await agent.do_task()
-
-        assert result == 99
 
 
 # ===========================================================================
@@ -731,7 +677,6 @@ class TestPredictMalformedResponseFallback:
                     content="not json at all!!!",
                     tool_calls=[],
                     finish_reason="stop",
-                    assistant_message={"role": "assistant", "content": "not json"},
                 )
                 return resp, "evt_1"
             # Second call: correct response
@@ -1055,59 +1000,3 @@ class TestPurePythonStrategyImportError:
         with patch("builtins.__import__", side_effect=mock_import):
             result = await agent.do_task()
         assert result == 42
-
-
-# ===========================================================================
-# PURE_PYTHON: Lines 723-729 — helper method binding errors
-# ===========================================================================
-
-
-class TestPurePythonHelperMethodErrors:
-    """Cover lines 711-729: helper method binding errors. removed the "rejected on target-name collision" path — the test
-    for that behavior was deleted.
-    """
-
-    @pytest.mark.asyncio
-    async def test_helper_method_binding_error(self):
-        """When helper method binding produces errors, an error event is
-        added and execution returns empty result (lines 722-729)."""
-        from nooa.strategies.generated_code import (
-            HelperApplyResult,
-            HelperFunctionManager,
-        )
-
-        class TestAgent(Agent, llm=_TEST_LLM):
-            @strategy(PurePythonStrategy(max_iterations=3))
-            async def do_task(self) -> int:
-                """Do a task."""
-                ...
-
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("def helper(self):\n    return 42\nreturn helper(self)"),
-                _resp("return 99"),
-            ]
-        )
-        agent = TestAgent(llm=fake_llm)
-
-        real_apply_method = HelperFunctionManager.apply
-        call_count = [0]
-
-        def counting_apply(self_hm, code, ag, session_locals, *, namespace):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                return HelperApplyResult(
-                    installed=[],
-                    errors=["Error defining method `helper`: SyntaxError: invalid syntax"],
-                )
-            return real_apply_method(
-                self_hm,
-                code,
-                ag,
-                session_locals,
-                namespace=namespace,
-            )
-
-        with patch.object(HelperFunctionManager, "apply", counting_apply):
-            result = await agent.do_task()
-        assert result == 99

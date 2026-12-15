@@ -1,0 +1,1544 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Run any NOOA agent as a NeMo Gym policy harness, inside the task sandbox.
+
+Gym supplies a rollout-prefixed Responses URL, headers and cookies; this module
+runs the agent against it with NOOA's own ``ResponsesClient`` and returns the
+exact wire evidence Gym needs: every request/response pair as sent, every tool
+execution, the id of the terminal model response, and a stop reason. Nothing
+here imports Gym: the boundary with Gym is the worker process
+(``nooa_bench.gym_worker``) and its JSON payload and result.
+
+The agent is reached by configuration, not by inheritance: Gym names a class
+(``module:Class``) and a turn method, and the runner constructs the class with
+``llm=`` and awaits the method with the task text. The only things the runner
+injects beyond that are the model client and the environment's tools. Tools
+arrive as Gym function schemas and are translated into the NOOA interface by
+:func:`bind_gym_tools`: a Skill of async callables on the agent (``self.task_tools``)
+for CodeAct agents, and ``Tool`` objects on ``agent.extra_tools`` for agents
+that drive a function-calling loop. A harness may replace that translation with
+its own binder.
+"""
+
+from __future__ import annotations
+
+import ast as _ast
+import asyncio
+import functools
+import inspect
+import json
+import keyword
+import logging
+import re
+import time
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import httpx
+from pydantic import BaseModel
+
+from nooa import Agent, strategy
+from nooa.agents.summarization import summary_fork_active
+from nooa.context_blocks.events import ResultStatus, ToolCallEvent, ToolResult
+from nooa.errors import (
+    GenerationError,
+    IterationLimitExceeded,
+    LoopDetectedError,
+    RetryLimitExceeded,
+)
+from nooa.events import BeforeTurn, Task
+from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
+from nooa.skill import Skill
+from nooa.strategies.base import GenerationStrategy, RuntimeServices
+from nooa.strategies.current_call import CurrentCall
+from nooa.unifiedllm import HttpConfig, ResponsesClient, Tool
+
+__all__ = [
+    "GymEpisode",
+    "ModelCallRecord",
+    "OutputTokenLimitExceeded",
+    "PolicyCallBudgetExceeded",
+    "BenchAgentHarness",
+    "ShellAgent",
+    "ToolBinder",
+    "ToolLoopStrategy",
+    "bind_gym_tools",
+    "accepts_attachments",
+    "bind_mcp_servers",
+    "connect_mcp_servers",
+    "load_task_media",
+    "gym_tools_skill",
+    "resource_tools",
+    "run_gym_episode",
+]
+
+ToolBinder = Callable[[Any, list[Tool]], None]
+
+
+class PolicyCallBudgetExceeded(RuntimeError):
+    """The rollout used its configured number of policy calls."""
+
+
+class OutputTokenLimitExceeded(RuntimeError):
+    """A policy response stopped at max_output_tokens; its tool calls were not executed."""
+
+
+@dataclass(slots=True)
+class ModelCallRecord:
+    """One wire request/response pair, exactly as sent and received."""
+
+    invocation_id: str
+    request: dict[str, Any]
+    response: dict[str, Any] | None = None
+    status_code: int | None = None
+    started_at: float = 0.0
+    completed_at: float | None = None
+    # "policy" for the agent's own calls; "compaction" for a summarizer's helper call, which
+    # Gym reports as a context-compaction event and never counts as a policy turn.
+    purpose: str = "policy"
+
+
+@dataclass(slots=True)
+class ToolCallRecord:
+    invocation_id: str
+    tool_call_id: str
+    name: str
+    arguments: dict[str, Any]
+    output: Any
+    started_at: float
+    completed_at: float
+    status: str  # completed | failed
+
+
+@dataclass(slots=True)
+class CompactionRecord:
+    """One collapse of an agent's history into a summary, however it was started.
+
+    Every compaction ends in ``EventManager.collapse``: a summarizer applying its helper
+    call's summary, the agent calling ``self.events.collapse()`` from its own code, or a
+    runtime policy such as the image limit.
+    """
+
+    invocation_id: str
+    trigger: str  # automatic | agent
+    summary: str | None  # None when the range was dropped without a summary text
+    collapsed_tags: list[str]
+    at: float
+    # The served response id of the summarizer's helper call, when one produced the summary.
+    helper_response_id: str | None = None
+
+
+@dataclass(slots=True)
+class GymEpisode:
+    """What a Gym agent server needs to answer `/v1/responses` and `close`."""
+
+    output_items: list[dict[str, Any]]
+    conversation: list[dict[str, Any]]
+    model_calls: list[ModelCallRecord]
+    tool_calls: list[ToolCallRecord]
+    return_value: Any
+    stop_reason: str  # completed | policy_budget_exceeded | max_output_tokens_exceeded | max_iterations_exceeded | loop_detected | retry_limit_exceeded | timeout_exceeded | error
+    error: str | None = None
+    # The served ``response.id`` of the root agent's last completed model call. Gym attributes
+    # the rollout's main chain to it; sub-agent chains end elsewhere and never claim it.
+    terminal_response_id: str | None = None
+    resource_cookies: dict[str, str] = field(default_factory=dict)
+    # Where the agent ran (interpreter path, version, host), filled in by the worker.
+    runtime: dict[str, str] = field(default_factory=dict)
+    compactions: list[CompactionRecord] = field(default_factory=list)
+
+    def to_json(self, *, requests: bool = True) -> str:
+        """The episode as JSON. ``requests=False`` leaves out each model call's request body.
+
+        Every request repeats the conversation so far, so a result that keeps them all grows
+        with the square of the rollout's length. Gym's model server holds the authoritative
+        copy of each call; a reader that needs only outcomes can do without them here.
+        """
+
+        def default(value: Any) -> Any:
+            if isinstance(value, BaseModel):
+                return value.model_dump(mode="json")
+            return str(value)
+
+        source = self
+        if not requests:
+            # Dropped before the copy: `asdict` would otherwise copy every body, which is the
+            # cost this option exists to avoid.
+            source = replace(
+                self, model_calls=[replace(call, request={}) for call in self.model_calls]
+            )
+        return json.dumps(asdict(source), default=default)
+
+    @classmethod
+    def from_json(cls, text: str) -> GymEpisode:
+        data = json.loads(text)
+        data["model_calls"] = [ModelCallRecord(**m) for m in data["model_calls"]]
+        data["tool_calls"] = [ToolCallRecord(**t) for t in data["tool_calls"]]
+        data["compactions"] = [CompactionRecord(**c) for c in data.get("compactions", [])]
+        return cls(**data)
+
+
+_current_invocation: ContextVar[str] = ContextVar("nooa_gym_invocation", default="root")
+# True while a tool call or a model-authored code cell runs in this context.
+_in_execution: ContextVar[bool] = ContextVar("nooa_gym_in_execution", default=False)
+
+
+def _response_text(response: dict[str, Any] | None) -> str:
+    """The text of a Responses reply's message items."""
+    parts: list[str] = []
+    for item in (response or {}).get("output") or []:
+        if isinstance(item, dict) and item.get("type") == "message":
+            parts += [
+                str(c.get("text", "")) for c in item.get("content") or [] if isinstance(c, dict)
+            ]
+    return "".join(parts)
+
+
+def _answer_strings(response: dict[str, Any] | None) -> list[str]:
+    """Every text a reply could carry an answer in: its message text, and the strings in its tool calls.
+
+    A model may answer a summary request through a tool call: a ``return_result`` call, or a code
+    cell that returns a string literal. The arguments' own strings are listed, and for an
+    argument that is Python source, its string literals. Nothing is run.
+    """
+    found = [_response_text(response)]
+
+    def collect(value: Any) -> None:
+        if isinstance(value, str):
+            found.append(value)
+            try:
+                tree = _ast.parse(value)
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                return
+            found.extend(
+                node.value
+                for node in _ast.walk(tree)
+                if isinstance(node, _ast.Constant) and isinstance(node.value, str)
+            )
+        elif isinstance(value, dict):
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    for item in (response or {}).get("output") or []:
+        if not (isinstance(item, dict) and item.get("type") == "function_call"):
+            continue
+        try:
+            collect(json.loads(item.get("arguments") or "null"))
+        except (ValueError, RecursionError):
+            continue
+    return found
+
+
+class _PolicySlot:
+    """One admitted ``acall``: counts against the budget until a response under 400 lands."""
+
+    __slots__ = ("answered",)
+
+    def __init__(self) -> None:
+        self.answered = False
+
+
+_current_slot: ContextVar[_PolicySlot | None] = ContextVar("nooa_gym_policy_slot", default=None)
+
+
+class _RecordingClient(ResponsesClient):
+    """NOOA's Responses client plus Gym's per-rollout budget and header, with wire capture."""
+
+    def __init__(
+        self,
+        *args: Any,
+        max_policy_calls: int | None,
+        records: list[ModelCallRecord],
+        context_window: int | None = None,
+        replay_reasoning: bool = False,
+        media_inputs: tuple[str, ...] = (),
+        **kwargs: Any,
+    ):
+        # NOOA's media policy: image/audio/video/pdf blocks reach the policy only when listed
+        # here; everything else is replaced by a short note before the request is built.
+        kwargs.setdefault("media_inputs", tuple(media_inputs) or None)
+        # Gym's model server validates requests strictly (no extra body keys) and fronts vLLM,
+        # so NOOA's OpenAI explicit prompt-cache option (`extra_body.prompt_cache_options`)
+        # would be a 400 there. Off unless the harness asks for it explicitly.
+        kwargs.setdefault("cache_breakpoint", None)
+        # ResponsesClient sends `truncation: disabled` by default; Gym's chat-backed model servers
+        # cannot downconvert that field and refuse the request. None drops it from the wire.
+        kwargs.setdefault("truncation", None)
+        super().__init__(*args, **kwargs)
+        self._max_policy_calls = max_policy_calls
+        self._records = records
+        # Client metadata only: passed as config it would leak into the request body.
+        self._context_window_override = context_window
+        self._replay_reasoning = replay_reasoning
+        self._pending: dict[int, ModelCallRecord] = {}
+        # Admitted calls still waiting for a successful response. Root and child sessions
+        # share this client and call it concurrently, so admission must count them.
+        self._slots: set[_PolicySlot] = set()
+        self._slot_of: dict[int, _PolicySlot] = {}
+        self._episode_policy_guard: Any = None
+        self._required_episode_policy: Any = None
+        # Called after every completed model call, so the episode runner can checkpoint.
+        self._after_call: Callable[[], None] | None = None
+        self._http.httpx_async.event_hooks = {
+            "request": [self._on_request],
+            "response": [self._on_response],
+        }
+
+    @property
+    def context_window(self) -> int | None:  # NOOA's runtime reads this for context budgeting
+        return self._context_window_override or super().context_window
+
+    def _prepare_input(
+        self, messages, state_scope, model, native_encrypted_reasoning=False, *, media_inputs=None
+    ):
+        # The Gym route looks like OpenAI, so ResponsesClient would replay every prior reasoning
+        # item (summary text, no encrypted state). Gym's chat-backed servers render those back
+        # into the prompt as <think> text, which the thick nooa_agent never sends: about 1.5x the
+        # input per call and a different model view of its own history. Off unless asked for.
+        input_messages, instructions = self._transform_messages(
+            messages, state_scope, native_encrypted_reasoning, media_inputs=media_inputs
+        )
+        if not self._replay_reasoning:
+            input_messages = [
+                m
+                for m in input_messages
+                if not (isinstance(m, dict) and m.get("type") == "reasoning")
+            ]
+        # Gym's request schema requires `detail` on input_image; NOOA only carries one when the
+        # image came with it. "auto" is the Responses API default.
+        for item in input_messages:
+            if not isinstance(item, dict):
+                continue
+            blocks = (
+                item.get("output")
+                if item.get("type") == "function_call_output"
+                else item.get("content")
+            )
+            if isinstance(blocks, list):
+                for block in blocks:
+                    if isinstance(block, dict) and block.get("type") == "input_image":
+                        block.setdefault("detail", "auto")
+        return self._prepare_cache_boundary(
+            input_messages, responses=True, model=model, instructions=instructions
+        )
+
+    def bind_episode_policy(self, guard: Any) -> None:
+        if self._required_episode_policy is not None:
+            raise RuntimeError("episode policy was already bound")
+        self._episode_policy_guard = self._required_episode_policy = guard
+        guard.bind_client(self)
+
+    def _check_episode_policy(self, output_model: Any = None) -> None:
+        guard = self._required_episode_policy
+        if guard is not None:
+            if self._episode_policy_guard is not guard:
+                guard.refuse("client_policy_guard_missing")
+            guard.check_model(_current_invocation.get(), output_model)
+
+    async def _on_request(self, request: httpx.Request) -> None:
+        # Gym attributes a model call to an invocation through this header.
+        request.headers["x-session-id"] = _current_invocation.get()
+        try:
+            body = json.loads(request.content or b"{}")
+        except ValueError:
+            body = {"_raw": request.content.decode(errors="replace")}
+        guard = self._required_episode_policy
+        if guard is not None:
+            if self._episode_policy_guard is not guard:
+                guard.refuse("client_policy_guard_missing")
+            guard.check_dispatch(_current_invocation.get(), body)
+        record = ModelCallRecord(
+            invocation_id=_current_invocation.get(),
+            request=body,
+            started_at=time.time(),
+            purpose="compaction" if summary_fork_active() else "policy",
+        )
+        self._pending[id(request)] = record
+        self._records.append(record)
+        slot = _current_slot.get()
+        if slot is not None:
+            self._slot_of[id(request)] = slot
+
+    async def _on_response(self, response: httpx.Response) -> None:
+        record = self._pending.pop(id(response.request), None)
+        slot = self._slot_of.pop(id(response.request), None)
+        if record is None:
+            return
+        await response.aread()
+        record.status_code = response.status_code
+        if slot is not None and response.status_code < 400:
+            slot.answered = True  # counted by its record from here on
+        record.completed_at = time.time()
+        try:
+            record.response = response.json()
+        except ValueError:
+            record.response = {"_raw": response.text}
+        if self._after_call is not None:
+            try:
+                self._after_call()
+            except Exception:  # a checkpoint that cannot be written must not fail the model call
+                logger.warning("The episode checkpoint could not be written", exc_info=True)
+
+    async def acall(
+        self, messages: Any, tools: Any = None, output_model: Any = None, **kwargs: Any
+    ) -> Any:
+        self._check_episode_policy(output_model)  # before budget checks/serialization/inference
+        if summary_fork_active():
+            # A compaction (summary) call is not a policy turn: it neither spends the budget
+            # nor is refused by it. It is recorded with purpose "compaction" and sent with the
+            # same declared request settings as every other call of this client.
+            return await super().acall(messages, tools, output_model, **kwargs)
+        # Admit synchronously, before the first await: a concurrent root or child call
+        # must see this one, which gets its status only when its response arrives.
+        used = sum(
+            1
+            for r in self._records
+            if r.purpose == "policy" and r.status_code is not None and r.status_code < 400
+        )
+        used += sum(1 for slot in self._slots if not slot.answered)
+        if self._max_policy_calls is not None and used >= self._max_policy_calls:
+            raise PolicyCallBudgetExceeded(
+                f"policy call budget of {self._max_policy_calls} exhausted"
+            )
+        slot = _PolicySlot()
+        self._slots.add(slot)
+        token = _current_slot.set(slot)
+        try:
+            response = await super().acall(messages, tools, output_model, **kwargs)
+        finally:
+            _current_slot.reset(token)
+            self._slots.discard(slot)
+        if response.finish_reason == "length" and response.tool_calls:
+            # Never execute a tool call that was cut off mid-generation.
+            raise OutputTokenLimitExceeded(
+                "policy response exhausted max_output_tokens before completion"
+            )
+        return response
+
+
+_SCHEMA_TYPES = {
+    "string": str,
+    "integer": int,
+    "number": float,
+    "boolean": bool,
+    "array": list,
+    "object": dict,
+}
+
+
+def resource_tools(
+    schemas: list[dict[str, Any]],
+    *,
+    base_url: str,
+    headers: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
+    timeout: float = 300.0,
+) -> list[Tool]:
+    """Gym Resources tools (OpenAI function schemas, POST ``<base_url>/<name>``) as NOOA tools.
+
+    Server failures (5xx) raise and end the rollout; other HTTP errors and invalid
+    arguments are returned to the model as tool output. ``cookies`` is updated in
+    place with the Resources server's session cookies.
+    """
+    from jsonschema import Draft202012Validator, ValidationError
+    from pydantic import Field, create_model
+
+    cookie_jar = cookies if cookies is not None else {}
+    tools: list[Tool] = []
+    for schema_item in schemas:
+        if schema_item.get("type") != "function":
+            raise ValueError(
+                f"resource tools support function tools only, got {schema_item.get('type')!r}"
+            )
+        name = schema_item["name"]
+        schema = schema_item.get("parameters") or {"type": "object", "properties": {}}
+        validator = Draft202012Validator(schema)
+        required = set(schema.get("required", []))
+        fields = {
+            key: (
+                _SCHEMA_TYPES.get(prop.get("type"), Any),
+                Field(
+                    ... if key in required else prop.get("default"),
+                    description=prop.get("description"),
+                ),
+            )
+            for key, prop in (schema.get("properties") or {}).items()
+        }
+        model = create_model(f"{name}_arguments", **fields)
+
+        async def call(
+            __name: str = name, __validator: Draft202012Validator = validator, **arguments: Any
+        ) -> Any:
+            try:
+                __validator.validate(arguments)
+            except ValidationError as error:
+                return {"error": f"Invalid arguments for {__name}: {error.message}"}
+            async with httpx.AsyncClient(timeout=timeout, cookies=cookie_jar) as http:
+                response = await http.post(
+                    f"{base_url.rstrip('/')}/{__name}", json=arguments, headers=headers or {}
+                )
+            cookie_jar.update({c.name: c.value for c in http.cookies.jar})
+            if response.status_code >= 500:
+                response.raise_for_status()
+            try:
+                return response.json()
+            except ValueError:
+                return response.text
+
+        tools.append(
+            Tool(
+                name=name,
+                description=schema_item.get("description") or name,
+                callable=call,
+                parameters_model=model,
+            )
+        )
+    return tools
+
+
+def _checkpointed(tool: Tool, checkpoint: Callable[[], None]) -> Tool:
+    """``tool``, taking a checkpoint when a call to it ends, whether it returned or raised."""
+    inner = tool.callable
+
+    @functools.wraps(inner)
+    async def call(*args: Any, **arguments: Any) -> Any:
+        try:
+            result = inner(*args, **arguments)
+            return await result if inspect.isawaitable(result) else result
+        finally:
+            try:
+                checkpoint()
+            except Exception:  # a checkpoint that cannot be written must not fail the tool call
+                logger.warning("The episode checkpoint could not be written", exc_info=True)
+
+    return replace(tool, callable=call)
+
+
+def _skill_method(tool: Tool) -> Callable[..., Awaitable[Any]]:
+    """An async method with the tool's name, signature and documentation, calling the tool."""
+
+    async def call(self: Any, **arguments: Any) -> Any:
+        result = tool.callable(**arguments)
+        return await result if inspect.isawaitable(result) else result
+
+    parameters = [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    lines = [tool.description.strip() or tool.name]
+    fields = getattr(tool.parameters_model, "model_fields", None) or {}
+    if fields:
+        lines += ["", "Args:"]
+    for key, info in fields.items():
+        parameters.append(
+            inspect.Parameter(
+                key,
+                inspect.Parameter.KEYWORD_ONLY,
+                default=inspect.Parameter.empty if info.is_required() else info.default,
+                annotation=info.annotation if info.annotation is not None else Any,
+            )
+        )
+        lines.append(f"    {key}: {info.description or ''}".rstrip())
+    call.__name__ = call.__qualname__ = tool.name
+    call.__doc__ = "\n".join(lines)
+    call.__signature__ = inspect.Signature(parameters, return_annotation=Any)  # type: ignore[attr-defined]
+    return call
+
+
+def gym_tools_skill(
+    tools: list[Tool], *, name: str = "TaskTools", attr: str = "task_tools"
+) -> Skill:
+    """The environment's tools as one NOOA Skill: one async method per tool, documented.
+
+    A CodeAct agent discovers it through ``doc(self)`` and calls the methods from its cells,
+    the same way it uses any other skill on the agent.
+    """
+    methods = {tool.name: _skill_method(tool) for tool in tools}
+    skill_cls = type(name, (Skill,), {"__doc__": _task_tools_doc(list(methods), attr), **methods})
+    return skill_cls()
+
+
+def _task_tools_doc(names: list[str], attr: str) -> str:
+    # The first line is what a skill search matches and shows. It gives the call path first: an agent
+    # that read only "call them from your code" wrote `task_tools.<name>(...)` half the time.
+    return f"Tools provided for this task, called as `await self.{attr}.<name>(...)`: {', '.join(names)}."
+
+
+def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -> None:
+    """Default translation of Gym tools into the NOOA interface.
+
+    Attaches :func:`gym_tools_skill` as ``agent.<attr>`` so code-writing agents can call the
+    tools, and extends ``agent.extra_tools`` when the agent keeps a list of function tools for
+    a tool-calling loop. A harness that wants a different presentation (a different attribute,
+    a prompt block, another API) passes its own binder to :func:`run_gym_episode`.
+    """
+    if not tools:
+        return
+    # A harness that builds its task agent later (Atom's session agent) takes the skill itself.
+    take = getattr(agent, "bind_gym_skill", None)
+    if callable(take):
+        take(gym_tools_skill(tools, attr=attr), attr=attr)
+        return
+    if hasattr(agent, attr) and not isinstance(getattr(agent, attr), Skill):
+        raise ValueError(
+            f"cannot bind the task's tools as agent.{attr}: the agent already defines it"
+        )
+    skill = gym_tools_skill(tools, attr=attr)
+    setattr(agent, attr, skill)
+    skill.attach(agent)
+    extra = getattr(agent, "extra_tools", None)
+    if isinstance(extra, list):
+        # MCP grants may already be bound as function tools: a name can belong to one tool only.
+        taken = {tool.name for tool in extra}
+        clash = sorted(tool.name for tool in tools if tool.name in taken)
+        if clash:
+            raise ValueError(f"cannot bind the task's tools {clash}: a tool of that name exists")
+        extra.extend(tools)
+
+
+logger = logging.getLogger(__name__)
+
+
+class BenchAgentHarness:
+    """NOOA's ``BenchAgent`` for a Gym rollout: ``agent: nooa_bench.gym:BenchAgentHarness``.
+
+    ``BenchAgent``'s own entry point for a benchmark runner catches every error into a result
+    dictionary. This harness calls the same generation method directly, so Gym sees a model
+    failure, a spent budget or a cancellation as what it is, and the structured ``TaskResult``
+    comes back as the return value. Its ``value`` field, the exact output the task asked for,
+    is what a harness should hand to a verifier that grades the final text.
+
+    Shells the agent started are closed when the task ends, except for services it left
+    running on purpose, which stay up for the verifier.
+
+    A task's images (``attachments``) are passed to the agent as its ``supplied_context``
+    argument; its first cell shows them with the task.
+    """
+
+    def __init__(self, llm: Any, *, workdir: str | None = None, **bench_agent_kwargs: Any) -> None:
+        from nooa_bench.bench_agent import BenchAgent
+
+        self.agent = BenchAgent(llm=llm, working_dir=workdir, **bench_agent_kwargs)
+
+    def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
+        """Put the environment's tools on the BenchAgent, where its code can call them."""
+        if hasattr(self.agent, attr):
+            raise ValueError(
+                f"cannot bind the task's tools as self.{attr}: BenchAgent already defines it"
+            )
+        setattr(self.agent, attr, skill)
+        skill.attach(self.agent)
+
+    def bind_mcp_servers(self, servers: Mapping[str, Any]) -> None:
+        """Put the MCP servers Gym granted on the BenchAgent, where its code can call them."""
+        bind_mcp_servers(self.agent, servers)
+
+    async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
+        from nooa.tools.shell_lifecycle import preserve_background_services
+
+        async with preserve_background_services() as shells:
+            shells.adopt(self.agent.shell.session)
+            try:
+                if attachments:
+                    return await self.agent._solve_task(task, supplied_context=list(attachments))
+                # No images: the same call, and the same first request, as before.
+                return await self.agent._solve_task(task)
+            finally:
+                await self.agent.aclose()
+
+
+# A safety bound on one file a task brings in, not a limit on text a model reads. The same bound
+# as an Atom session puts on a medium sent with a message.
+MAX_TASK_MEDIA_BYTES = 20_000_000
+
+
+def load_task_media(entries: Iterable[Mapping[str, Any]] | None) -> list[Any]:
+    """The media a task brings with it, as NOOA media objects, in order.
+
+    ``entries`` are the payload's ``task_media``: ``{"path": ..., "media_type": ...}`` for each
+    file the harness placed where this process can read it. Only images are taken; any other
+    kind is refused, never dropped, because a task without one of its inputs is a different task.
+    A file over ``MAX_TASK_MEDIA_BYTES`` is refused before it is read.
+    """
+    from nooa.media import Image
+
+    media: list[Any] = []
+    for index, entry in enumerate(entries or (), start=1):
+        kind = str(entry.get("media_type") or "")
+        if not kind.startswith("image/"):
+            raise ValueError(
+                f"task media {index} is {kind or 'of unknown type'}; only images are supported"
+            )
+        # Checked before the file is read, so the read is bounded: it runs in a thread that
+        # cannot be stopped once started.
+        size = Path(entry["path"]).stat().st_size
+        # snapshot: allow reject oversized task media; nothing is shown
+        if size > MAX_TASK_MEDIA_BYTES:
+            raise ValueError(
+                f"task media {index} is {size} bytes; at most {MAX_TASK_MEDIA_BYTES} are accepted"
+            )
+        media.append(Image.from_file(entry["path"]))
+    return media
+
+
+def accepts_attachments(method: Callable[..., Any]) -> bool:
+    """Whether an agent's entry point takes the task's media (an ``attachments`` parameter)."""
+    try:
+        return "attachments" in inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+_SAMPLING_FIELDS = frozenset({"temperature", "top_p", "max_output_tokens", "reasoning"})
+
+
+def _sampling_fields(sampling: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The declared request fields for every policy call; an unknown field is refused, not sent."""
+    fields = dict(sampling or {})
+    unknown = sorted(set(fields) - _SAMPLING_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown sampling fields {unknown}; allowed: {sorted(_SAMPLING_FIELDS)}")
+    return {key: value for key, value in fields.items() if value is not None}
+
+
+_MCP_SERVER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+# What the OpenAI and Anthropic APIs accept for a function name.
+_FUNCTION_NAME_LIMIT = 64
+
+
+async def connect_mcp_servers(
+    grants: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Connect the MCP servers Gym grants a rollout; return attribute name -> NOOA MCP tool.
+
+    ``grants`` maps a server's name to ``{"url": ..., "transport": ..., "headers": ...,
+    "required": ...}``. A server is known to the agent by its own name (``-`` becomes ``_``),
+    never by a name NOOA invents: a task's instructions refer to its servers by name. Two
+    servers that would share an attribute are refused. A required server that does not
+    connect raises; an optional one is left out with a warning.
+
+    For agents that have no way of their own to take MCP servers. An agent whose constructor
+    names ``mcp_servers`` (Atom's harness) is handed the grants instead; see the worker.
+
+    Each tool keeps one session open from its first call. The caller closes the tools when the
+    episode ends (``nooa.mcp.close_tool`` or ``release_tool``); when this function raises, it
+    has released the ones it had connected.
+    """
+    from nooa.mcp import MCPManager, release_tool
+
+    connected: dict[str, Any] = {}
+    owners: dict[str, str] = {}
+    for name, grant in grants.items():
+        if not isinstance(name, str) or not _MCP_SERVER_NAME.fullmatch(name):
+            raise ValueError(f"invalid MCP server name {name!r}: use letters, digits, '_' or '-'")
+        attr = name.replace("-", "_")
+        if keyword.iskeyword(attr):
+            raise ValueError(f"invalid MCP server name {name!r}: it is a Python keyword")
+        if "__" in attr:
+            # `mcp__<server>__<tool>` must read one way only.
+            raise ValueError(f"invalid MCP server name {name!r}: it must not contain '__'")
+        if attr in owners:
+            raise ValueError(f"MCP servers {owners[attr]!r} and {name!r} would both be self.{attr}")
+        owners[attr] = name
+        url = grant.get("url")
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            raise ValueError(f"MCP server {name!r}: 'url' must be an http(s) URL")
+        try:
+            server = await MCPManager.create_url_server(
+                name,
+                url,
+                headers=dict(grant.get("headers") or {}),
+                transport=grant.get("transport", "streamable-http"),
+                # A grant is used with the identity Gym supplied and no other. With the OAuth
+                # cache, NOOA's MCP tool answers a 401 by looking for a token in this process's
+                # cache and retrying with it; for a grant that would be a call under a
+                # different principal. Without it the tool reports the 401.
+                use_oauth_cache=False,
+            )
+            connected[attr] = server
+        except Exception as error:
+            # The message may quote the URL or a header: name the server and the error type only.
+            reason = type(error).__name__
+            if grant.get("required", True):
+                for earlier in connected.values():
+                    release_tool(earlier)  # nobody else will: the caller gets no tools
+                raise RuntimeError(
+                    f"required MCP server {name!r} granted to this rollout did not connect: {reason}"
+                ) from None
+            logger.warning(
+                "Optional MCP server %r granted to this rollout did not connect: %s; continuing",
+                name,
+                reason,
+            )
+    return connected
+
+
+def bind_mcp_servers(agent: Any, servers: Mapping[str, Any]) -> None:
+    """Put connected MCP servers on ``agent`` as ``agent.<server>``, one method per tool.
+
+    An agent that keeps a list of function tools for a tool-calling loop (``extra_tools``) also
+    gets every tool as ``mcp__<server>__<tool>``, the name Claude Code, Codex and other
+    harnesses give an MCP tool, so two servers may offer tools of the same name. A name the
+    agent already uses is refused, not shadowed, and so is one longer than the 64 characters
+    model APIs accept for a function name.
+
+    An agent class that defines ``bind_mcp_servers(servers)`` itself is asked to do it, so a
+    harness that wraps the real agent (``BenchAgentHarness``) binds them on that agent.
+    """
+    own = getattr(type(agent), "bind_mcp_servers", None)
+    if callable(own):
+        # A harness around another agent puts the servers where the model's code runs.
+        own(agent, servers)
+        return
+    extra = getattr(agent, "extra_tools", None)
+    taken = {tool.name for tool in extra} if isinstance(extra, list) else set()
+    for attr, server in servers.items():
+        if hasattr(agent, attr):
+            raise ValueError(
+                f"cannot bind MCP server {attr!r} as agent.{attr}: the agent already defines it"
+            )
+        setattr(agent, attr, server)
+        if not isinstance(extra, list):
+            continue
+        for method in sorted(getattr(type(server), "_tool_method_names", ())):
+            call = getattr(server, method)
+            name = f"mcp__{attr}__{method}"
+            if name in taken:
+                raise ValueError(f"cannot bind MCP tool {name!r}: a tool of that name exists")
+            if len(name) > _FUNCTION_NAME_LIMIT:
+                raise ValueError(
+                    f"cannot bind MCP tool {name!r}: longer than {_FUNCTION_NAME_LIMIT} characters"
+                )
+            taken.add(name)
+            description = (call.__doc__ or method).strip()
+            extra.append(Tool(name=name, description=description, callable=call))
+
+
+class ToolLoopStrategy(GenerationStrategy):
+    """Expose named agent methods as function tools and loop until the model answers in text.
+
+    Minimal on purpose: each tool call is executed and recorded as a
+    ``ToolCallEvent`` so the next turn's history carries the result. Tool
+    execution fires the standard ``before/after_tool_execution`` hooks.
+    """
+
+    def __init__(self, tool_methods: tuple[str, ...], *, max_iterations: int = 50) -> None:
+        self.tool_methods = tool_methods
+        self.max_iterations = max_iterations
+
+    def _tools(self, agent: Any) -> dict[str, Tool]:
+        tools: dict[str, Tool] = {}
+        for name in self.tool_methods:
+            method = getattr(agent, name)
+            tools[name] = Tool(
+                name=name, description=(method.__doc__ or name).strip(), callable=method
+            )
+        for tool in getattr(agent, "extra_tools", None) or ():
+            tools[tool.name] = tool
+        return tools
+
+    async def execute(self, runtime: RuntimeServices, call: CurrentCall) -> Any:
+        by_name = self._tools(runtime.agent)
+        tools = list(by_name.values())
+        generation_id = runtime.get_generation_id() or ""
+        parent_generation_id = runtime.get_parent_generation_id()
+        # The model has to be told what to do: the method's instructions and its arguments, whole.
+        # A task text cut short would be a different task. Media arguments (the task's images) are
+        # attached to this first message, where the model sees them at once.
+        from nooa.media import Media
+        from nooa.runtime.media_capture import media_to_content_block
+
+        lines: list[str] = []
+        blocks: list[dict[str, Any]] = []
+        for name, value in call.bound_parameters().items():
+            items = value if isinstance(value, (list, tuple)) else [value]
+            media = [item for item in items if isinstance(item, Media)]
+            if media:
+                blocks.extend(media_to_content_block(item) for item in media)
+                lines.append(f"{name}:\n{len(media)} attached to this message")
+            elif name == "attachments" and not value:
+                continue  # nothing attached: say nothing, as before there was such a parameter
+            else:
+                lines.append(f"{name}:\n{value if isinstance(value, str) else repr(value)}")
+        arguments = "\n\n".join(lines)
+        runtime.event_manager.add(
+            Task(
+                prompt=f"# Your task\n{call.docstring}\n\n## Input parameters\n{arguments}",
+                images=blocks,
+            )
+        )
+        for turn_number in range(1, self.max_iterations + 1):
+            # Every turn announces itself, as CodeAct and Predict do: summarizers and other
+            # event-management policies apply their pending work at this boundary.
+            runtime.event_manager.add(
+                BeforeTurn(
+                    method_name=call.method_name,
+                    strategy=self.name,
+                    generation_id=generation_id,
+                    parent_generation_id=parent_generation_id,
+                    turn_number=turn_number,
+                ),
+                record=False,
+            )
+            response, _event_id = await runtime.generate(tools=tools, tool_choice="auto")
+            if not response.tool_calls:
+                return response.content
+            for tool_call in response.tool_calls:
+                try:
+                    arguments = json.loads(tool_call.arguments or "{}")
+                except ValueError:
+                    arguments = {}
+                execution_id = str(uuid4())
+                context = call_before_hook(
+                    "before_tool_execution",
+                    agent=runtime.agent,
+                    tool_name=tool_call.name,
+                    arguments=arguments,
+                    execution_id=execution_id,
+                    tool_call_id=tool_call.id,
+                    generation_id=runtime.get_generation_id(),
+                )
+                result: Any = None
+                exception: BaseException | None = None
+                try:
+                    tool = by_name.get(tool_call.name)
+                    if tool is None:
+                        raise ValueError(f"unknown tool {tool_call.name!r}")
+                    result = tool.callable(**arguments)
+                    if asyncio.iscoroutine(result):
+                        result = await result
+                except Exception as error:  # the model sees tool errors as results
+                    exception = error
+                    result = str(error) or type(error).__name__
+                finally:
+                    call_after_hook(
+                        "after_tool_execution",
+                        context,
+                        agent=runtime.agent,
+                        tool_name=tool_call.name,
+                        arguments=arguments,
+                        result=result,
+                        exception=exception,
+                        execution_id=execution_id,
+                        tool_call_id=tool_call.id,
+                    )
+                content = result if isinstance(result, str) else json.dumps(result, default=str)
+                runtime.event_manager.add(
+                    ToolCallEvent(
+                        tool_call_id=tool_call.id,
+                        name=tool_call.name,
+                        arguments=arguments,
+                        llm_response_id=str(response.id),
+                        result=ToolResult(
+                            tool_call_id=tool_call.id,
+                            content=content,
+                            result_status=ResultStatus.ERROR
+                            if exception
+                            else ResultStatus.COMPLETE,
+                        ),
+                    )
+                )
+        raise IterationLimitExceeded(f"tool loop exceeded {self.max_iterations} iterations")
+
+
+class _ToolHooks:
+    """Record tool executions, including delegated children, through NOOA's hooks."""
+
+    def __init__(
+        self,
+        records: list[ToolCallRecord],
+        *,
+        compactions: list[CompactionRecord] | None = None,
+        model_calls: list[ModelCallRecord] | None = None,
+    ) -> None:
+        self.records = records
+        self.compactions = compactions if compactions is not None else []
+        self._model_calls = model_calls if model_calls is not None else []
+        self._open: dict[str, tuple[ToolCallRecord, str]] = {}
+        self._watched: dict[int, Callable[[], None]] = {}
+        self._execution_tokens: dict[int, Any] = {}
+
+    def before_agent_call(self, *, call_id: str, agent: Any = None, **_: Any) -> Any:
+        self._watch(agent)
+        return _current_invocation.set(call_id)
+
+    def _watch(self, agent: Any) -> None:
+        """Record every collapse on this agent's history, once per event manager."""
+        manager = getattr(agent, "event_manager", None)
+        subscribe = getattr(manager, "on", None)
+        if not callable(subscribe) or id(manager) in self._watched:
+            return
+        self._watched[id(manager)] = subscribe("Summary", self._on_summary)
+
+    def _on_summary(self, summary: Any) -> None:
+        # Runs synchronously inside collapse(), so the context is the collapsing caller's.
+        invocation_id = _current_invocation.get()
+        text = getattr(summary, "summary_text", None)
+        helper = None
+        if text:
+            linked = {c.helper_response_id for c in self.compactions}
+            for call in reversed(self._model_calls):
+                response_id = (call.response or {}).get("id")
+                if (
+                    call.purpose == "compaction"
+                    and call.invocation_id == invocation_id
+                    and response_id
+                    and str(response_id) not in linked
+                    # In its message text, or in a tool call the summarizer read the text from.
+                    and any(text in answer for answer in _answer_strings(call.response))
+                ):
+                    helper = str(response_id)
+                    break
+        self.compactions.append(
+            CompactionRecord(
+                invocation_id=invocation_id,
+                # Model-authored code is running: the agent collapsed its own history.
+                trigger="agent" if helper is None and _in_execution.get() else "automatic",
+                summary=text,
+                collapsed_tags=[str(tag) for tag in getattr(summary, "children_tags", None) or ()],
+                at=time.time(),
+                helper_response_id=helper,
+            )
+        )
+
+    def close(self) -> None:
+        for unsubscribe in self._watched.values():
+            unsubscribe()
+        self._watched.clear()
+
+    def after_agent_call(self, *, context: Any, **_: Any) -> None:
+        if context is not None:
+            _current_invocation.reset(context)
+
+    def before_tool_execution(
+        self, *, tool_name: str, arguments: dict[str, Any], execution_id: str, **kw: Any
+    ) -> Any:
+        if tool_name == "return_result":
+            # NOOA validating the value a cell returns, inside that cell: not a tool call of its own.
+            return None
+        record = ToolCallRecord(
+            invocation_id=_current_invocation.get(),
+            tool_call_id=str(kw.get("tool_call_id") or execution_id),
+            name=tool_name,
+            arguments=arguments,
+            output=None,
+            started_at=time.time(),
+            completed_at=0.0,
+            status="incomplete",
+        )
+        self.records.append(record)
+        self._execution_tokens[id(record)] = _in_execution.set(True)
+        return record
+
+    def after_tool_execution(
+        self, *, context: Any, result: Any, exception: BaseException | None, **_: Any
+    ) -> None:
+        if isinstance(context, ToolCallRecord):
+            token = self._execution_tokens.pop(id(context), None)
+            if token is not None:
+                try:
+                    _in_execution.reset(token)
+                except ValueError:  # finished in another context; nothing to restore here
+                    pass
+            context.output = result
+            context.completed_at = time.time()
+            context.status = "failed" if exception is not None else "completed"
+
+    # CodeAct runs model-authored code through these; record it like any other tool.
+    def before_code_execution(self, *, code: str, execution_id: str, **kw: Any) -> Any:
+        return self.before_tool_execution(
+            tool_name=str(kw.get("tool_name") or "python_cell"),
+            arguments={"code": code},
+            execution_id=execution_id,
+            **kw,
+        )
+
+    def after_code_execution(
+        self, *, context: Any, result: Any, exception: BaseException | None, **_: Any
+    ) -> None:
+        output = result
+        if result is not None and not isinstance(result, (str, int, float, bool, list, dict)):
+            # A cell's printed output, even when empty; only an unknown result type is shown whole.
+            printed = getattr(result, "stdout", None)
+            if printed is None:
+                printed = getattr(result, "output", None)
+            output = str(result if printed is None else printed)
+        self.after_tool_execution(context=context, result=output, exception=exception)
+
+    # The remaining hooks are not needed here.
+    def before_generation(self, **_: Any) -> None: ...
+    def after_generation(self, **_: Any) -> None: ...
+    def before_method_invocation(self, **_: Any) -> None: ...
+    def after_method_invocation(self, **_: Any) -> None: ...
+    def on_messages_built(self, **_: Any) -> None: ...
+
+
+class ShellAgent(Agent):
+    """The smallest useful Gym harness: one shell tool, a tool-call loop, a text answer."""
+
+    def __init__(
+        self,
+        llm: Any,
+        run_command: Callable[[str], Awaitable[str]],
+        *,
+        summarize_above: int | None = None,
+        **_: Any,
+    ) -> None:
+        super().__init__(llm=llm)
+        self._run_command = run_command
+        if summarize_above is not None:
+            # Compact old history once a request's input exceeds this many tokens.
+            from nooa.agents.summarization import TokenBudgetSummarizer
+            from nooa.config.summarizer_config import TokenBudgetConfig
+
+            TokenBudgetSummarizer.install(
+                self, config=TokenBudgetConfig(max_tokens=summarize_above)
+            )
+        # Function tools the environment binds for the tool-call loop (see bind_gym_tools).
+        self.extra_tools: list[Tool] = []
+
+    async def shell(self, command: str) -> str:
+        """Run a shell command in the task workspace and return its combined output."""
+        return await self._run_command(command)
+
+    @strategy(ToolLoopStrategy(("shell",)))
+    async def solve(self, task: str, attachments: list[Any] | None = None) -> str:
+        """Complete the task with the shell tool, then reply with the final answer as plain text."""
+        ...
+
+
+# Policy-side stops are gradable ("incomplete"); everything else is an error.
+_STOP_REASONS: tuple[tuple[type[BaseException], str], ...] = (
+    (PolicyCallBudgetExceeded, "policy_budget_exceeded"),
+    (OutputTokenLimitExceeded, "max_output_tokens_exceeded"),
+    (IterationLimitExceeded, "max_iterations_exceeded"),
+    (LoopDetectedError, "loop_detected"),
+    (RetryLimitExceeded, "retry_limit_exceeded"),
+)
+
+
+def _classify(exc: BaseException) -> tuple[str, str]:
+    """Walk the cause chain: NOOA wraps limit errors, and Atom wraps turn failures."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        for error_type, reason in _STOP_REASONS:
+            if isinstance(current, error_type):
+                return reason, str(current)
+        current = current.__cause__ or current.__context__
+    return "error", f"{type(exc).__name__}: {exc}"
+
+
+def _terminal(
+    records: list[ModelCallRecord],
+) -> tuple[list[dict], list[dict], str | None]:
+    """The root agent's last completed call: its conversation, the output items, and its response id.
+
+    The root agent is the one that made the first model call. A sub-agent spawned later
+    runs under its own invocation id and may finish after the root; its calls are
+    captured like any other but never define the rollout's terminal response.
+    """
+    # A summarizer's helper call is never the rollout's answer.
+    done = [
+        r
+        for r in records
+        if r.response is not None and (r.status_code or 500) < 400 and r.purpose == "policy"
+    ]
+    if not done:
+        return [], [], None
+    root = records[0].invocation_id
+    last = next((r for r in reversed(done) if r.invocation_id == root), done[-1])
+    history = last.request.get("input") or []
+    if isinstance(history, str):
+        history = [{"role": "user", "content": history}]
+    # A summarizer may have collapsed old tool calls out of the last request. They still
+    # happened: keep every typed item an earlier request of this agent carried, oldest first.
+    present = {
+        json.dumps(item, sort_keys=True, default=str) for item in history if isinstance(item, dict)
+    }
+    collapsed: list[dict] = []
+    for record in done:
+        if record is last or record.invocation_id != last.invocation_id:
+            continue
+        earlier = record.request.get("input") or []
+        for item in earlier if isinstance(earlier, list) else []:
+            if not (isinstance(item, dict) and item.get("type")):
+                continue
+            key = json.dumps(item, sort_keys=True, default=str)
+            if key not in present:
+                present.add(key)
+                collapsed.append(item)
+    # Cell outputs are role messages, which a collapse drops: read them from every request.
+    seen = [
+        item
+        for record in done
+        if record.invocation_id == last.invocation_id
+        for item in (record.request.get("input") or [])
+        if isinstance(record.request.get("input"), list)
+    ]
+    history = _with_cell_outputs([*collapsed, *history], seen)
+    history = _with_reasoning(
+        history, [r for r in done if r is not last and r.invocation_id == last.invocation_id]
+    )
+    output = list(last.response.get("output") or [])
+    # Response output holds typed items only: policy-authored items and tool
+    # outputs. Role messages (the task, rendered context) stay in the conversation.
+    typed = [item for item in history if isinstance(item, dict) and item.get("type")]
+    response_id = last.response.get("id")
+    return [*typed, *output], [*history, *output], str(response_id) if response_id else None
+
+
+def _is_tool_call(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and str(item.get("type", "")).endswith("_call")
+        and isinstance(item.get("call_id"), str)
+        and bool(item["call_id"])
+    )
+
+
+def _with_reasoning(history: list[dict], earlier: list[ModelCallRecord]) -> list[dict]:
+    """Put back the reasoning the policy produced before each of its earlier tool calls.
+
+    A request's input carries reasoning only when ``replay_reasoning`` is on, so the stored
+    history of an ordinary run has tool calls with none of the thinking that led to them. Each
+    earlier call's response still holds it: place every reasoning item right before the tool
+    call it preceded in that response, matched on ``call_id``. Reasoning the history already
+    holds (replayed, or carried by an earlier request) is not added twice, and reasoning whose
+    tool call the history no longer holds, or that no tool call followed, is left out.
+    """
+    held = {_item_key(item) for item in history if _is_reasoning(item)}
+    before: dict[str, list[dict]] = {}
+    for record in earlier:
+        pending: list[dict] = []
+        response = record.response
+        output = response.get("output") if isinstance(response, dict) else None
+        for item in output if isinstance(output, list) else []:
+            if _is_reasoning(item):
+                pending.append(item)
+            elif _is_tool_call(item):
+                fresh = [r for r in pending if _item_key(r) not in held]
+                before.setdefault(item["call_id"], []).extend(fresh)
+                pending = []
+    if not before:
+        return history
+    merged: list[dict] = []
+    for item in history:
+        if _is_tool_call(item):
+            merged.extend(before.pop(item["call_id"], []))
+        merged.append(item)
+    return merged
+
+
+def _is_reasoning(item: Any) -> bool:
+    return isinstance(item, dict) and item.get("type") == "reasoning"
+
+
+def _item_key(item: dict) -> str:
+    # A reasoning item's id is stable across a replay; fall back to its whole content.
+    return str(item.get("id") or json.dumps(item, sort_keys=True, default=str))
+
+
+_CELL_OUTPUT = re.compile(r"PythonOutput\(tool_call_id='([^']+)',")
+
+
+def _with_cell_outputs(history: list[dict], seen: list[dict]) -> list[dict]:
+    """Give each code cell's tool output the result the model was shown.
+
+    CodeAct acknowledges a cell at once (``status: accepted``) and reports its execution in a
+    later user-side ``PythonOutput`` message. A reader that joins a tool call to its output by
+    call id would keep only the acknowledgement, so the output item carries the reported text.
+    """
+    shown: dict[str, str] = {}
+    for item in seen:
+        if not (isinstance(item, dict) and item.get("role") == "user"):
+            continue
+        content = item.get("content")
+        text = (
+            content
+            if isinstance(content, str)
+            else "".join(str(p.get("text", "")) for p in content or [] if isinstance(p, dict))
+        )
+        for call_id in _CELL_OUTPUT.findall(text):
+            shown.setdefault(call_id, text)
+    if not shown:
+        return history
+    return [
+        {**item, "output": shown[item["call_id"]]}
+        if isinstance(item, dict)
+        and item.get("type") == "function_call_output"
+        and item.get("call_id") in shown
+        else item
+        for item in history
+    ]
+
+
+def _missing_policy_receipt(path: str | Path | None) -> dict[str, Any]:
+    """Missing implementation is durable failure, never absence-as-success.
+
+    The worker owns this fresh path. Never overwrite/adopt another receipt for
+    a constructor that did not bind its guard to the actual episode client.
+    """
+    if path is None:
+        raise RuntimeError("required benchmark policy receipt path missing")
+    receipt = {
+        "schema": "nooa.atom.benchmark_policy.v1",
+        "policy": "no_reflection_no_titles_v1",
+        "run_id": uuid4().hex,
+        "phase": "final",
+        "verdict": "fail",
+        "outcome": "construction_error",
+        "namespace": None,
+        "sessions": [],
+        "invocations": [],
+        "violations": [
+            {
+                "code": "policy_guard_missing",
+                "session_id": None,
+                "method": None,
+                "invocation_id": None,
+                "attempt_id": None,
+            }
+        ],
+        "observed_attempt_counts": {
+            "reflection": 0,
+            "title_generation": 0,
+            "rename": 0,
+            "title_mutation": 0,
+        },
+        "overflow": False,
+        "capture_reconciliation": "external_required_not_asserted",
+    }
+    with Path(path).open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(receipt, sort_keys=True))
+    return receipt
+
+
+async def run_gym_episode(
+    agent_factory: Callable[[ResponsesClient], Any],
+    invoke: Callable[[Any], Awaitable[Any]],
+    *,
+    model_url: str,
+    model_name: str = "gym-policy",
+    max_policy_calls: int | None = None,
+    http_config: HttpConfig | None = None,
+    extra_headers: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
+    resource_cookies: dict[str, str] | None = None,
+    context_window: int | None = None,
+    replay_reasoning: bool = False,
+    media_inputs: tuple[str, ...] = (),
+    sampling: Mapping[str, Any] | None = None,
+    tools: list[Tool] | None = None,
+    bind_tools: ToolBinder = bind_gym_tools,
+    interrupt: Callable[[], str | None] | None = None,
+    snapshot: Callable[[Callable[[str], GymEpisode]], None] | None = None,
+    checkpoint: Callable[[GymEpisode], None] | None = None,
+    policy_required: bool = False,
+    policy_path: str | Path | None = None,
+) -> GymEpisode:
+    """Run one NOOA agent activation against a Gym model server and return the evidence.
+
+    ``tools`` are the environment's tools (see :func:`resource_tools`); ``bind_tools`` puts them
+    on the freshly constructed agent, by default as a Skill plus function tools
+    (:func:`bind_gym_tools`).
+    ``resource_cookies`` is the Resources server's cookie jar; tools built with
+    :func:`resource_tools` update it in place and the episode reports it back.
+    ``media_inputs`` lists what the policy accepts (``image``, ``audio``, ``video``, ``pdf``);
+    empty is text-only.
+    ``sampling`` holds the request fields sent on every policy call: ``temperature``, ``top_p``,
+    ``max_output_tokens`` and ``reasoning`` (for example ``{"effort": "high"}``). A run that
+    declares them does not depend on what the endpoint does when a field is absent.
+    ``interrupt`` is consulted when this coroutine is cancelled. It returns the stop reason
+    the episode should finish with (the worker answers ``timeout_exceeded`` only after the
+    sandbox supervisor's SIGTERM) or ``None`` to let the cancellation propagate, which is
+    also the default.
+    ``snapshot`` is called once the run starts with a function that renders the episode so
+    far under a given stop reason. A caller that must checkpoint on a deadline (the worker,
+    inside the supervisor's TERM grace) renders and writes it synchronously, before the
+    cancelled agent's own cleanup gets to run.
+    ``checkpoint`` is called after every completed model call with the episode so far, under
+    the stop reason ``checkpoint``. A caller that writes it down (the worker) leaves the work
+    so far behind even if the process is killed without warning. Such an episode is not a
+    finished one: whoever reads it decides what the end of the process means.
+    """
+    model_calls: list[ModelCallRecord] = []
+    tool_calls: list[ToolCallRecord] = []
+    compactions: list[CompactionRecord] = []
+    client = _RecordingClient(
+        f"openai/{model_name}",
+        api_base=model_url,
+        api_key="nemo-gym",
+        extra_headers=dict(extra_headers or {}),
+        http_config=http_config or HttpConfig(read_timeout=600, request_timeout=None),
+        max_policy_calls=max_policy_calls,
+        records=model_calls,
+        context_window=context_window,
+        replay_reasoning=replay_reasoning,
+        media_inputs=media_inputs,
+        **_sampling_fields(sampling),
+    )
+    if cookies:
+        client._http.httpx_async.cookies.update(cookies)
+    stop_reason, error, return_value = "completed", None, None
+    interrupted = "the agent was stopped before it finished"
+    agent: Any = None
+    required = policy_required
+    gap_receipt: dict[str, Any] | None = None
+
+    def render(
+        stop: str, *, error: str | None = None, return_value: Any = None, verdict: bool = True
+    ) -> GymEpisode:
+        output_items, conversation, terminal_response_id = _terminal(model_calls)
+        # A finished run's last tool calls ran, but no later request carried their outputs.
+        answered = {
+            item.get("call_id")
+            for item in conversation
+            if isinstance(item, dict) and item.get("type") == "function_call_output"
+        }
+        by_id = {t.tool_call_id: t for t in tool_calls}
+        for item in list(output_items) if stop == "completed" else ():
+            if not (isinstance(item, dict) and item.get("type") == "function_call"):
+                continue
+            ran = by_id.get(str(item.get("call_id")))
+            if ran is None or ran.status == "incomplete" or item.get("call_id") in answered:
+                continue
+            result = {
+                "type": "function_call_output",
+                "call_id": item["call_id"],
+                "output": ran.output
+                if isinstance(ran.output, str)
+                else json.dumps(ran.output, default=str),
+            }
+            output_items.append(result)
+            conversation.append(result)
+        episode = GymEpisode(
+            output_items=output_items,
+            conversation=conversation,
+            model_calls=model_calls,
+            tool_calls=tool_calls,
+            return_value=return_value,
+            stop_reason=stop,
+            error=error,
+            resource_cookies=dict(resource_cookies or {}),
+            terminal_response_id=terminal_response_id,
+            compactions=compactions,
+        )
+        nonlocal gap_receipt
+        policy = required or client._required_episode_policy is not None
+        if policy and not verdict:
+            # A checkpoint in the middle of the run: the policy's receipt is not read, written or
+            # judged for it, so a checkpoint can never change the rollout's verdict. The episode
+            # only says that a policy applies and that it carries no verdict.
+            episode.runtime.update(benchmark_policy_required="true")
+        elif policy:
+            guard = client._required_episode_policy
+            if guard is None:
+                if gap_receipt is None:
+                    gap_receipt = _missing_policy_receipt(policy_path)
+                receipt, receipt_path = gap_receipt, Path(policy_path)
+            else:
+                if agent is not None and getattr(agent, "benchmark_guard", None) is not guard:
+                    guard.violate("harness_guard_changed")
+                getter = getattr(agent, "benchmark_policy_receipt", None)
+                if agent is not None and not callable(getter):
+                    guard.violate("harness_verdict_interface_missing")
+                receipt = guard.final_receipt() if guard.finalized else guard.write()
+                if (
+                    agent is not None
+                    and guard.finalized
+                    and callable(getter)
+                    and getter() != receipt
+                ):
+                    guard.violate("harness_verdict_mismatch")
+                    receipt = guard.final_receipt()
+                receipt_path = guard.path
+                if policy_path is not None and Path(policy_path).resolve() != guard.path:
+                    guard.violate("worker_receipt_path_mismatch")
+                    raise RuntimeError("benchmark policy receipt path does not match worker output")
+            episode.runtime.update(
+                benchmark_policy_required="true",
+                benchmark_policy_path=receipt_path.name,
+                benchmark_policy_run_id=receipt["run_id"],
+                benchmark_policy_phase=receipt["phase"],
+                benchmark_policy_verdict=receipt["verdict"],
+                benchmark_policy_outcome=str(receipt.get("outcome")),
+                # Which rules were broken, so a failed verdict can be read from Gym's records
+                # after the sandbox that holds the receipt is gone.
+                benchmark_policy_violations=",".join(
+                    sorted({str(v.get("code")) for v in receipt.get("violations") or []})
+                ),
+            )
+            if receipt["phase"] != "final" or receipt["verdict"] != "pass":
+                episode.stop_reason, episode.return_value = "error", None
+                episode.error = "benchmark policy/coverage verdict failed or incomplete"
+        return episode
+
+    if snapshot is not None:
+        snapshot(lambda stop: render(stop, error=interrupted))
+    if checkpoint is not None:
+        client._after_call = lambda: checkpoint(
+            render(
+                "checkpoint",
+                error="the worker ended before it wrote a final result",
+                verdict=False,
+            )
+        )
+        # Also after every task tool call: a tool can change the Resources server's cookies,
+        # and a worker killed during the next model request must leave those behind, or the
+        # verifier would not reach the session the tools acted on.
+        tools = [_checkpointed(tool, client._after_call) for tool in tools or ()]
+    try:
+        agent = agent_factory(client)
+        try:
+            required = policy_required or getattr(agent, "benchmark_policy_required", False) is True
+            if required:
+                guard = getattr(agent, "benchmark_guard", None)
+                if guard is None or not callable(getattr(agent, "benchmark_policy_receipt", None)):
+                    raise RuntimeError(
+                        "required benchmark policy is not implemented by this artifact"
+                    )
+                if client._required_episode_policy is not guard:
+                    guard.refuse("client_policy_not_bound_by_harness")
+            if tools:
+                bind_tools(agent, list(tools))
+        except BaseException:
+            # The agent is built but its turn will not start: it is asked to take down what
+            # it set up at construction (an optional ``discard()``), as the worker does for
+            # its own pre-turn steps.
+            discard = getattr(agent, "discard", None)
+            if callable(discard):
+                discard()
+            raise
+        hooks = _ToolHooks(tool_calls, compactions=compactions, model_calls=model_calls)
+        # The root agent's first turn can already collapse: watch it before it is called.
+        hooks._watch(agent)
+        try:
+            with hooks_scope(hooks):
+                return_value = await invoke(agent)
+        finally:
+            hooks.close()
+    except PolicyCallBudgetExceeded as exc:
+        stop_reason, error = "policy_budget_exceeded", str(exc)
+    except OutputTokenLimitExceeded as exc:
+        stop_reason, error = "max_output_tokens_exceeded", str(exc)
+    except GenerationError as exc:
+        stop_reason, error = _classify(exc)
+    except Exception as exc:
+        stop_reason, error = _classify(exc)
+    except asyncio.CancelledError:
+        reason = interrupt() if interrupt is not None else None
+        if reason is None:
+            raise  # an ordinary cancellation: nobody asked for a finished episode
+        stop_reason, error = reason, interrupted
+    finally:
+        cookies_out = {c.name: c.value for c in client._http.httpx_async.cookies.jar}
+        if cookies is not None:
+            cookies.update(cookies_out)
+        await client.aclose()
+    return render(stop_reason, error=error, return_value=return_value)

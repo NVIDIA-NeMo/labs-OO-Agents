@@ -42,7 +42,8 @@ async def replay_request(
         import httpx
     except ImportError as e:
         raise ImportError(
-            "httpx is required for request replay. Install it with: pip install httpx"
+            "httpx is required for request replay. "
+            "Install it in the environment running NOOA with: uv pip install httpx"
         ) from e
 
     request_data = error_entry["request"]
@@ -148,7 +149,7 @@ async def replay_from_file(
 
     # Read JSONL file
     entries = []
-    with open(error_file) as f:
+    with open(error_file, encoding="utf-8") as f:
         for line in f:
             if line.strip():
                 entries.append(json.loads(line))

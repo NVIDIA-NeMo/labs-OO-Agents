@@ -20,6 +20,10 @@ from nooa.context_blocks.renderer import RenderResult
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
+# These tests inspect live blocks in the assembled request: the dynamic policy.
+pytestmark = pytest.mark.usefixtures("dynamic_live_context")
+
+
 # Minimal stats object for mocking render_context return values
 _EMPTY_STATS = ContextWindowStats(
     context_blocks_count=0,
@@ -43,7 +47,6 @@ def _resp(content: str, tool_calls: list | None = None) -> LLMResponse:
         content=content,
         tool_calls=tool_calls or [],
         finish_reason=finish_reason,
-        assistant_message={"role": "assistant", "content": content},
     )
 
 
@@ -145,7 +148,6 @@ class TestNonStringLLMContent:
             content=12345,  # numeric, not str
             tool_calls=[_return_result(result=99)],
             finish_reason="tool_calls",
-            assistant_message={"role": "assistant", "content": "12345"},
         )
         fake_llm = FakeLLMClient(scripted_responses=[numeric_resp])
         agent = _Agent(llm=fake_llm)

@@ -3,6 +3,7 @@
 """Agent base class."""
 
 import logging
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Any, cast
 from uuid import uuid4
 
@@ -13,17 +14,22 @@ from nooa.runtime.context_vars import _parent_agent_var
 from nooa.storage.markers import nosnapshot
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from pydantic import BaseModel
+
     from nooa.agentdoc.ext import TypeInfo
     from nooa.config.execution_config import ExecutionConfig
     from nooa.config.truncation_config import TruncationConfig
     from nooa.context_blocks.models import ContextWindowStats
     from nooa.context_blocks.render_config import RenderConfig
+    from nooa.decisions import UnifiedDecisionModel
     from nooa.runtime.actor import ActorRuntime
     from nooa.runtime.context import ContextApi
     from nooa.runtime.context_manager import ContextManager
     from nooa.runtime.event_manager import EventManager
-    from nooa.runtime.event_query import EventQuery
     from nooa.runtime.events import EventsApi
+    from nooa.runtime.execution_namespace import ExecutionNamespace
     from nooa.storage.manager import StorageManager
     from nooa.unifiedllm import UnifiedLLM
 
@@ -91,7 +97,7 @@ class Agent(metaclass=AgentMeta):
     - Structured instances (dataclasses, Pydantic, custom classes) render as `ClassName(field=value, ...)`; a trailing `...` means fields were elided:
         Config(name='foo', enabled=True, ...)
     - The variable itself is **not** truncated — index/iterate it directly to operate on the full data.
-    - `<truncated>...</truncated>` in captured stdout/stderr is **not recoverable**.
+    - Cut output keeps its head and tail around one `[... N chars omitted; full output: PATH]` line (or `full output not kept]`; a PATH may be gone later).
     """
 
     # Agent instances should never be serialized as nested values inside other objects.
@@ -102,11 +108,13 @@ class Agent(metaclass=AgentMeta):
     _storage: Annotated["StorageManager", hidden, nosnapshot]
     event_manager: Annotated["EventManager", hidden, nosnapshot]
     context_manager: Annotated["ContextManager", hidden, nosnapshot]
-    event_query: Annotated["EventQuery | None", hidden, nosnapshot]
     render_config: Annotated["RenderConfig", hidden, nosnapshot]
     _agent_id: Annotated[str, hidden, nosnapshot]
-    _llm: Annotated["UnifiedLLM", hidden, nosnapshot]
+    _llm: Annotated["UnifiedLLM | None", hidden, nosnapshot]
+    _decision_model: Annotated["UnifiedDecisionModel | None", hidden, nosnapshot]
     _truncation: Annotated["TruncationConfig", hidden, nosnapshot]
+    # Resolved configs=[...] of other config models, by type (nooa.config.effective).
+    _configs: Annotated["dict[type[BaseModel], BaseModel]", hidden, nosnapshot]
     context: Annotated["ContextApi", hidden, nosnapshot]
     events: Annotated["EventsApi", hidden, nosnapshot]
 
@@ -118,9 +126,21 @@ class Agent(metaclass=AgentMeta):
     _enable_tracing: Annotated[bool, hidden]
     _execution_config: Annotated["ExecutionConfig", hidden]
     _agent_llm: Annotated["UnifiedLLM | _InheritSentinel", hidden]
+    _agent_decision_model: Annotated[
+        "UnifiedDecisionModel | str | None | _InheritSentinel", hidden
+    ] = INHERIT
+    # Per-instance cache of clients resolved from @strategy(llm="alias") strings.
+    # Populated lazily by nooa.method_llm._resolve_alias, hidden so snapshots
+    # and the LLM never see client objects through it.
+    _strategy_llm_alias_cache: Annotated["dict[str, UnifiedLLM]", hidden, nosnapshot]
+    _strategy_decision_model_alias_cache: Annotated[
+        "dict[str, UnifiedDecisionModel]", hidden, nosnapshot
+    ]
+    # Per-class cache of clients resolved from agent-level decision_model aliases.
+    _agent_decision_alias_cache: Annotated["dict[str, UnifiedDecisionModel]", hidden, nosnapshot]
     _agent_truncation: Annotated["TruncationConfig", hidden]
+    _agent_configs: Annotated["dict[type[BaseModel], BaseModel]", hidden]
     _agent_context_blocks: Annotated["dict[str, str | DynamicContext | None]", hidden]
-    _agent_event_query: Annotated["EventQuery | None", hidden]
 
     # Enable tracing for Agent classes (convention for metaclass)
     _enable_tracing = True  # type: ignore[assignment]
@@ -128,23 +148,32 @@ class Agent(metaclass=AgentMeta):
     def __init_subclass__(
         cls,
         llm: "UnifiedLLM | _InheritSentinel" = INHERIT,
+        decision_model: "UnifiedDecisionModel | str | None | _InheritSentinel" = INHERIT,
         truncation: "TruncationConfig | None" = None,
         execution: "ExecutionConfig | None" = None,
         context: "dict[str, str | DynamicContext | None] | None" = None,
-        event_query: "EventQuery | None" = None,
+        configs: "Iterable[BaseModel] | None" = None,
         **kwargs: Any,
     ):
         """Configure agent class with metaclass.
 
         Args:
             llm: LLM client for this agent class. Omit to enable cascading.
+            decision_model: Optional decision model for ``DecideStrategy`` methods.
+                Pass a client or configured registry alias. Omit to inherit
+                from the class or parent agent. Pass ``None`` to disable an
+                inherited decision model.
             truncation: Optional truncation configuration for stdout/stderr/pprint limits.
             execution: ExecutionConfig for framework-level execution guards.
             context: Class-level context block overrides.
                 - str: Static content
                 - DynamicContext("expr"): DynamicContext expression, re-evaluated each turn
                 - None: Remove block
-            event_query: Default EventQuery for filtering events in context.
+            configs: Overrides of other config models (a package's own limits
+                model), one instance per model;
+                read with ``nooa.config.effective(Model)``. Like
+                ``truncation=``, a class's overrides are partial: the fields
+                it sets win over its base classes', the rest are inherited.
             **kwargs: Additional arguments for multiple inheritance support.
         """
         _validate_llm_param(llm, cls.__name__)
@@ -153,12 +182,18 @@ class Agent(metaclass=AgentMeta):
 
         if llm is not INHERIT:
             cls._agent_llm = llm  # type: ignore[attr-defined]
+        if decision_model is not INHERIT:
+            cls._agent_decision_model = decision_model  # type: ignore[attr-defined]
         if truncation is not None:
             cls._agent_truncation = truncation  # type: ignore[attr-defined]
         if context is not None:
             cls._agent_context_blocks = context  # type: ignore[attr-defined]
-        if event_query is not None:
-            cls._agent_event_query = event_query  # type: ignore[attr-defined]
+        if configs is not None:
+            from nooa.config.effective import config_overrides
+
+            # Only this class's own overrides; _resolve_configs merges them
+            # along the MRO, base classes first.
+            cls._agent_configs = config_overrides(configs, f"class {cls.__name__}")  # type: ignore[attr-defined]
 
         from nooa.config.execution_config import ExecutionConfig as _EC
 
@@ -168,25 +203,35 @@ class Agent(metaclass=AgentMeta):
         self,
         llm: "UnifiedLLM | _InheritSentinel" = INHERIT,
         *,
+        decision_model: "UnifiedDecisionModel | str | None | _InheritSentinel" = INHERIT,
         truncation: "TruncationConfig | None" = None,
-        render_config: "RenderConfig | None" = None,
+        render_config: "RenderConfig | Mapping[str, Any] | None" = None,
         context: "dict[str, str | DynamicContext | None] | None" = None,
-        event_query: "EventQuery | None" = None,
         storage: "StorageManager | None" = None,
+        configs: "Iterable[BaseModel] | None" = None,
     ):
         """Initialize agent with its own runtime.
 
         Args:
             llm: LLM client to use. Omit to enable cascading resolution.
+            decision_model: Optional decision model for ``DecideStrategy`` methods.
+                Pass a client or configured registry alias. Omit to inherit
+                from the class or parent agent. Pass ``None`` to disable an
+                inherited decision model.
             truncation: Optional truncation configuration.
-            render_config: RenderConfig for block/provider formatter selection.
+            render_config: RenderConfig for block/provider formatter selection and
+                the live-context policy, or its mapping form (for example
+                ``{"live_context": {"kind": "off"}}``), validated with
+                ``RenderConfig.model_validate``.
             context: Instance-level context block overrides.
                 - str: Static content
                 - DynamicContext("expr"): DynamicContext expression, re-evaluated each turn
                 - None: Remove block
-            event_query: Instance-level EventQuery for filtering events in context.
             storage: Optional StorageManager for persistence. Defaults to
                 InMemoryStorageManager (no persistence, same as current behavior).
+            configs: Instance-level overrides of other config models, one
+                instance per model, merged over the class level's
+                (``nooa.config.effective``).
 
         Core attributes (all hidden from LLM):
         - context_manager: ContextManager — raw context block state
@@ -217,34 +262,25 @@ class Agent(metaclass=AgentMeta):
         self.event_manager = EventManager(backend=self._storage.event_backend)
 
         # Resolve LLM client with cascading resolution
+        # A resolved decision model makes the chat LLM optional, so an agent
+        # whose generated methods all use DecideStrategy needs no chat client.
         instance_llm = None if llm is INHERIT else llm
-        self._llm = self._resolve_llm(instance_llm)
+        self._decision_model = self._resolve_decision_model(decision_model)
+        self._llm = self._resolve_llm(instance_llm, allow_missing=self._decision_model is not None)
 
         # Resolve and store truncation config (with merge semantics)
         self._truncation = self._resolve_truncation(truncation)
+        self._configs = self._resolve_configs(configs)
 
         # Resolve render config (instance overrides class default)
         from nooa.context_blocks.render_config import RenderConfig as _RC
 
-        self.render_config = render_config or _RC()
-
-        # Resolve and store event query (instance overrides class-level)
-        self.event_query = self._resolve_event_query(event_query)
+        self.render_config = (
+            _RC.model_validate(render_config) if render_config is not None else _RC()
+        )
 
         # Initialize context state (always present, hidden)
         self.context_manager = ContextManager()
-
-        # Register framework blocks as protected (re-evaluated each LLM turn).
-        # ``system_prompt`` and ``self`` are stable across turns — cacheable prefix.
-        # ``state`` is the instance's current field values — re-evaluated each
-        # turn since skills can attach at runtime and field values change.
-        cm = self.context_manager
-        cm.set_static_protected("system_prompt", expr="self._resolve_system_prompt()")
-        cm.set_static_protected("self", expr="doc(type(self))")
-        cm.set_dynamic_protected(
-            "state",
-            "pformat(self, max_length=50, max_string=500, max_depth=4)",
-        )
 
         # Apply class-level context blocks (from __init_subclass__)
         class_context = getattr(self.__class__, "_agent_context_blocks", None)
@@ -268,41 +304,50 @@ class Agent(metaclass=AgentMeta):
 
     @no_trace
     @hidden
-    def _apply_context_dict(self, blocks: "dict[str, str | DynamicContext | None]") -> None:
-        """Apply a dict of context block overrides.
+    async def aclose(self) -> None:
+        """Await registered background cleanup before the owner closes shared resources.
 
-        Used by __init__ to apply class-level and instance-level context.
-        Routing between protected and unprotected APIs is handled by
-        ContextManager.apply_override().
-
-        Args:
-            blocks: Dict of overrides:
-                - str: Static content
-                - DynamicContext("expr"): DynamicContext expression
-                - None: Remove block (including protected blocks)
+        The agent does not own its LLM client or storage; callers close those
+        after this method returns. Components register with event_manager.on_close.
         """
-        for key, value in blocks.items():
-            self.context_manager.apply_override(key, value)
+        await self.event_manager.aclose()
 
     @no_trace
     @hidden
-    def _resolve_llm(self, instance_llm: "UnifiedLLM | None") -> "UnifiedLLM":
+    def _apply_context_dict(self, blocks: "dict[str, str | DynamicContext | None]") -> None:
+        """Store class-level and instance-level context blocks.
+
+        Args:
+            blocks: Dict of user blocks, as accepted by ``self.context[key] = value``:
+                - str: Literal content
+                - Context(...) / DynamicContext("expr"): Literal or expression block
+                - None: Suppress a user, skill, or decorator/scoped block by name
+        """
+        for key, value in blocks.items():
+            self.context_manager[key] = value
+
+    @no_trace
+    @hidden
+    def _resolve_llm(
+        self, instance_llm: "UnifiedLLM | None", *, allow_missing: bool = False
+    ) -> "UnifiedLLM | None":
         """Resolve which LLM to use via cascading resolution.
 
         Resolution order:
         1. Instance-level: MyAgent(llm=explicit_llm)
         2. Class hierarchy: class MyAgent(Agent, llm=class_llm) or inherited via MRO
         3. Runtime propagation: Parent agent via context variable
-        4. Error: No LLM found
+        4. None when ``allow_missing`` (a decision-only agent), otherwise error
 
         Args:
             instance_llm: LLM passed to __init__, or None if INHERIT was used
+            allow_missing: Return None instead of raising when no LLM is found
 
         Returns:
-            Resolved UnifiedLLM instance
+            Resolved UnifiedLLM instance, or None for a decision-only agent
 
         Raises:
-            ValueError: If no LLM can be resolved through cascading
+            ValueError: If no LLM can be resolved and ``allow_missing`` is false
         """
         # 1. Instance-level explicit
         if instance_llm is not None:
@@ -315,10 +360,12 @@ class Agent(metaclass=AgentMeta):
 
         # 3. Runtime parent propagation
         parent = _parent_agent_var.get()
-        if parent is not None and hasattr(parent, "_llm"):
+        if parent is not None and getattr(parent, "_llm", None) is not None:
             return parent._llm
 
-        # 4. No LLM found - provide helpful error
+        # 4. No LLM found - a decision model alone is enough, otherwise error
+        if allow_missing:
+            return None
         raise ValueError(
             f"No LLM available for {self.__class__.__name__}. "
             f"Resolution attempted:\n"
@@ -330,8 +377,50 @@ class Agent(metaclass=AgentMeta):
             f"  - Pass llm=my_llm to __init__\n"
             f"  - Set llm=my_llm in class definition\n"
             f"  - Inherit from an Agent class with an LLM\n"
-            f"  - Instantiate within a parent agent's generated code"
+            f"  - Instantiate within a parent agent's generated code\n"
+            f"  - Set decision_model=... if every generated method uses DecideStrategy"
         )
+
+    @no_trace
+    @hidden
+    def _resolve_decision_model(
+        self,
+        instance_model: "UnifiedDecisionModel | str | None | _InheritSentinel",
+    ) -> "UnifiedDecisionModel | None":
+        """Resolve the optional decision model from instance, class, or parent.
+
+        An explicit ``None`` disables inheritance so callers can deliberately
+        run without one; its ``DecideStrategy`` methods then raise
+        ``DecisionModelRequiredError``.
+        """
+        selected: Any
+        if instance_model is not INHERIT:
+            selected = instance_model
+        else:
+            selected = getattr(self.__class__, "_agent_decision_model", INHERIT)
+            if selected is INHERIT:
+                parent = _parent_agent_var.get()
+                selected = getattr(parent, "_decision_model", None) if parent is not None else None
+
+        if selected is None:
+            return None
+        if isinstance(selected, str):
+            from nooa.decisions.resolution import resolve_decision_alias
+
+            # Share one client per class and alias: each DecisionClient owns a
+            # connection pool, and the agent never closes its decision model.
+            cls = type(self)
+            cache = cls.__dict__.get("_agent_decision_alias_cache")
+            if cache is None:
+                cache = {}
+                type.__setattr__(cls, "_agent_decision_alias_cache", cache)
+            return resolve_decision_alias(
+                selected,
+                cache,
+                cls.__name__,
+                origin="agent decision_model=",
+            )
+        return cast("UnifiedDecisionModel", selected)
 
     @no_trace
     @hidden
@@ -342,7 +431,8 @@ class Agent(metaclass=AgentMeta):
 
         Resolution order (earlier merged with later, later takes precedence):
         1. Default config (DEFAULT_TRUNCATION_CONFIG)
-        2. Class-level: class MyAgent(Agent, truncation=...)
+        2. Class-level: each class's own ``truncation=``, base classes first
+           (a subclass overrides only the fields it sets)
         3. Instance-level: MyAgent(truncation=...)
 
         Args:
@@ -357,10 +447,12 @@ class Agent(metaclass=AgentMeta):
         # Start with default config
         config = DEFAULT_TRUNCATION_CONFIG
 
-        # Merge class-level config if present
-        class_truncation = getattr(self.__class__, "_agent_truncation", None)
-        if class_truncation is not None:
-            config = config.merge_with(class_truncation)
+        # Merge each class's own truncation=, base classes first, so a
+        # subclass overrides only the fields it sets.
+        for klass in reversed(type(self).__mro__):
+            class_truncation = klass.__dict__.get("_agent_truncation")
+            if class_truncation is not None:
+                config = config.merge_with(class_truncation)
 
         # Merge instance-level config if present
         if instance_truncation is not None:
@@ -370,32 +462,20 @@ class Agent(metaclass=AgentMeta):
 
     @no_trace
     @hidden
-    def _resolve_event_query(
-        self, instance_event_query: "EventQuery | None"
-    ) -> "EventQuery | None":
-        """Resolve event query with override semantics.
+    def _resolve_configs(
+        self, instance_configs: "Iterable[BaseModel] | None"
+    ) -> "dict[type[BaseModel], BaseModel]":
+        """Resolve ``configs=`` by type: the defaults, the class level, then the instance level."""
+        from nooa.config.effective import config_overrides, layer_configs
 
-        Resolution order (later overrides earlier):
-        1. Class-level: class MyAgent(Agent, event_query=...)
-        2. Instance-level: MyAgent(event_query=...)
-
-        Args:
-            instance_event_query: EventQuery passed to __init__
-
-        Returns:
-            Resolved EventQuery or None if no query specified
-        """
-        # Instance-level overrides class-level
-        if instance_event_query is not None:
-            return instance_event_query
-
-        # Check class-level
-        class_event_query = getattr(self.__class__, "_agent_event_query", None)
-        if class_event_query is not None:
-            return cast("EventQuery", class_event_query)
-
-        # No event query specified
-        return None
+        resolved: dict[type[BaseModel], BaseModel] = {}
+        for klass in reversed(type(self).__mro__):  # base classes first
+            class_configs = klass.__dict__.get("_agent_configs")
+            if class_configs:
+                resolved = layer_configs(resolved, class_configs)
+        return layer_configs(
+            resolved, config_overrides(instance_configs, type(self).__name__ + "()")
+        )
 
     @property
     @hidden
@@ -415,9 +495,17 @@ class Agent(metaclass=AgentMeta):
         """The agent's resolved LLM client.
 
         Public accessor for the LLM resolved at construction time (see
-        ``_resolve_llm``). Framework/host code (e.g. the TUI's model
+        ``_resolve_llm``). Framework/host code (e.g. a host's model
         switcher) reads this instead of reaching into ``_llm``.
+
+        Raises:
+            RuntimeError: If this is a decision-only agent with no chat LLM.
         """
+        if self._llm is None:
+            raise RuntimeError(
+                f"{type(self).__name__} has a decision model but no chat LLM. "
+                "Pass llm=... to use chat generation."
+            )
         return self._llm
 
     @no_trace
@@ -425,57 +513,37 @@ class Agent(metaclass=AgentMeta):
     def set_llm(self, llm: "UnifiedLLM") -> None:
         """Replace the agent's LLM client.
 
-        Used by hosts that switch models at runtime (e.g. the TUI
+        Used by hosts that switch models at runtime (e.g. a host's
         ``/switch`` command). Callers that maintain model-derived state
         (summarizer budgets, context-window limits) must refresh it after
         calling this — see ``apply_model_limits``.
         """
         self._llm = llm
 
+    @property
+    @hidden
+    def decision_model(self) -> "UnifiedDecisionModel | None":
+        """Return the decision model configured for this agent, if any."""
+        return self._decision_model
+
     @no_trace
     @hidden
-    def _resolve_system_prompt(self) -> str:
-        """Resolve the system prompt from the class docstring.
+    def execution_namespace_for(self, call: Any) -> "ExecutionNamespace":
+        """Hook: the owned namespace this method call's cells run in.
 
-        Walks the MRO to find the nearest class with a docstring — that
-        docstring IS the system prompt. Placeholders like ``{type(self).__name__}``
-        are resolved as Python expressions (same mechanism as method docstrings).
-
-        Subclasses customize by writing a class docstring — no method override needed.
+        Only CodeAct's in-process backend calls it, once per call (``call`` is
+        the :class:`~nooa.strategies.current_call.CurrentCall`); PurePython always
+        runs in a fresh namespace per call. The default is a fresh
+        :class:`~nooa.runtime.execution_namespace.ExecutionNamespace` per call
+        (the call's arguments and the runtime names are reserved); override it
+        to share one namespace across calls. A shared namespace holds one call
+        at a time: a call that enters it while another call (or a cell nested
+        in one) occupies it raises. Seeding and write-back: "session_locals
+        seeding and write-back" in ``nooa/runtime/README.md``.
         """
-        import string
+        from nooa.runtime.execution_namespace import default_execution_namespace
 
-        # Walk MRO to find nearest docstring (Python doesn't inherit __doc__)
-        doc = ""
-        for cls in type(self).__mro__:
-            if cls.__doc__:
-                doc = cls.__doc__
-                break
-        if not doc or "{" not in doc:
-            return doc
-        # Resolve {expr} placeholders using the agent's namespace
-        formatter = string.Formatter()
-        parts = []
-        for literal, field, fmt_spec, conversion in formatter.parse(doc):
-            parts.append(literal)
-            if field is not None:
-                try:
-                    value = eval(field, {"self": self, "type": type})  # noqa: S307
-                    if conversion == "r":
-                        value = repr(value)
-                    elif conversion == "s":
-                        value = str(value)
-                    if fmt_spec:
-                        value = format(value, fmt_spec)
-                    parts.append(str(value))
-                except Exception:
-                    placeholder = field
-                    if conversion:
-                        placeholder = f"{field}!{conversion}"
-                    if fmt_spec:
-                        placeholder = f"{placeholder}:{fmt_spec}"
-                    parts.append("{" + placeholder + "}")
-        return "".join(parts)
+        return default_execution_namespace(call)
 
     def __setattr__(self, name: str, value: Any) -> None:
         from nooa.runtime.method_guard import guard_dynamic_method

@@ -38,7 +38,7 @@ through `arc_agi_3/`, a small vendored wrapper over the public ARC-AGI-3 SDK.
 From a checkout of this repository:
 
 ```bash
-uv sync --extra arc        # or: pip install -e ".[arc]"
+uv sync --extra arc
 ```
 
 The `arc` extra pulls the public **ARC-AGI-3 SDK** (`arc-agi`, `arcengine`) plus
@@ -76,6 +76,16 @@ Notes:
   Prize's, fetched per user — they are not shipped with this example).
 
 ## Run
+
+CodeAct cells run in process. The legacy per-cell OS backend is removed:
+`--sandbox-cells`, `--sandbox-workspace`, `--sandbox-mem-mb`, `--sandbox-cpu-s`,
+`--sandbox-require`, all `ARC_SANDBOX_*` environment inputs, and run_multi's
+`sandbox:` YAML block now fail with migration errors (even disabled/null inputs).
+Remove these settings only after migrating isolation. Cells no longer have hard
+per-cell deadlines or Landlock/seccomp/rlimit protection; `cell_timeout` is
+cooperative and cannot stop synchronous blocking code. The existing whole-agent
+`--sandbox` modes, default `drop`, uid guards and container isolation remain.
+See [migration details](../../docs/codeact-sandbox-removal.md).
 
 ### Offline — a single game
 

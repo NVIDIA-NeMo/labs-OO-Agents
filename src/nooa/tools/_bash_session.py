@@ -10,25 +10,103 @@ Architecture:
   stdin  -> bash (commands only)
   stdout <- pure command output (no sentinel parsing)
   stderr <- pure command stderr (no sentinel parsing)
-  fd 3   <- exit code + cwd + sentinel (control channel)
+  fd 3   <- exit code + cwd + background job PIDs + sentinel (control channel)
+
+Background jobs (``server &``) started by earlier commands are spared when a
+later command times out. A call cancelled while its command runs (e.g. by a
+python_cell timeout) leaves that command to the next call, which stops it in
+the same way, unless it has finished, and drops its output; the shell keeps its
+state. With ``keep_background_on_close=True``, close() ends only bash itself
+and hands the output pipes to a detached drainer, so such jobs outlive the
+session (e.g. servers a benchmark verifier checks after the agent exits).
 """
 
 import asyncio
 import base64
+import codecs
 import logging
 import os
 import secrets
 import signal
+import sys
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+from nooa._bounded_text import cut_text
+from nooa._platform import require_posix
+from nooa.tools._bash_process import _BashProcess
+
 logger = logging.getLogger(__name__)
 
-MAX_OUTPUT_CHARS = 30_000
 _DRAIN_TIMEOUT = 0.05  # Seconds to wait for remaining output after sentinel
+_DRAIN_BUDGET = 0.5  # Seconds in all to read one stream's remaining output after sentinel
 _SIGTERM_GRACE = 5.0  # Seconds to wait for sentinel after SIGTERM
 _SIGKILL_GRACE = 2.0  # Seconds to wait for sentinel after SIGKILL
+
+
+async def _drain_remaining(
+    streams: list[asyncio.StreamReader], chunk_size: int
+) -> AsyncIterator[tuple[int, bytes]]:
+    """Yield ``(index, chunk)`` for what is left in each stream after a command's sentinel.
+
+    A stream is read until EOF, a pause of ``_DRAIN_TIMEOUT``, or ``_DRAIN_BUDGET`` in all: a
+    background job that writes without pause would otherwise keep the drain going forever.
+    The caller must be the stream's only reader.
+    """
+    loop = asyncio.get_running_loop()
+    for index, stream in enumerate(streams):
+        deadline = loop.time() + _DRAIN_BUDGET
+        while (remaining := deadline - loop.time()) > 0:
+            try:
+                chunk = await asyncio.wait_for(
+                    stream.read(chunk_size), timeout=min(_DRAIN_TIMEOUT, remaining)
+                )
+            except (TimeoutError, Exception):
+                break
+            if not chunk:
+                break
+            yield index, chunk
+
+
+def _signal_processes(targets: dict[int, str | None], sig: int) -> bool:
+    """Send ``sig`` to ``targets`` (PID to start time), descendants first; True if any got it.
+
+    On Linux a PID whose start time no longer matches is skipped: it is another process now.
+    """
+    killed_any = False
+    for pid, identity in reversed(list(targets.items())):
+        if sys.platform == "linux" and (identity is None or _process_start_time(pid) != identity):
+            continue
+        try:
+            os.kill(pid, sig)
+            killed_any = True
+        except (ProcessLookupError, OSError):
+            pass
+    return killed_any
+
+
+def _bounded(text: str) -> str:
+    """``text`` cut to ``capture.max_shell_output``: its head and tail around ``render_output``'s line.
+
+    ``HEAD``, ``[... N chars omitted; full output not kept]``, ``TAIL`` (half
+    of the limit each). The limit is ``TruncationConfig.capture.max_shell_output``
+    of the config in force (``nooa.config.effective(TruncationConfig)``; 30,000 by
+    default). The tail matters as much as the head: a failing command usually
+    ends with its error.
+    """
+    from nooa.config.effective import effective
+    from nooa.config.truncation_config import TruncationConfig
+
+    return cut_text(text, effective(TruncationConfig).capture.max_shell_output)
+
+
+def _process_start_time(pid: int) -> str | None:
+    """Linux process identity, so escalation cannot signal a reused PID."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19].decode("ascii")
+    except (OSError, IndexError):
+        return None
 
 
 class BashSession:
@@ -39,6 +117,10 @@ class BashSession:
     and execute one at a time.  This is safe but sequential; for true
     parallelism, create multiple BashSession instances.
 
+    A session can be reused after its previous event loop has stopped and
+    all commands on that loop have finished. Sharing a session concurrently
+    across threads or event loops is not supported.
+
     Usage::
 
         session = BashSession(cwd="/my/project")
@@ -48,42 +130,79 @@ class BashSession:
         await session.close()
     """
 
-    def __init__(self, cwd: str | Path = ".", init_command: str | None = None) -> None:
+    def __init__(
+        self,
+        cwd: str | Path = ".",
+        init_command: str | None = None,
+        *,
+        keep_background_on_close: bool = False,
+    ) -> None:
+        """Configure the working directory and optional command to run on each start."""
         self._cwd = Path(cwd).resolve()
+        # Ends bash, however the session goes away; survives restarts.
+        self._process_owner = _BashProcess(keep_background=keep_background_on_close)
+        # PIDs of background jobs as of the last completed command.
+        self._background_pids: frozenset[int] = frozenset()
         # Optional shell snippet run once every time the session (re)starts —
         # before any user command — to set up the environment (e.g. activating a
         # conda env). Re-run on reset() because a fresh bash loses prior env.
         self._init_command = init_command
-        self._running_init = False
-        self._process: asyncio.subprocess.Process | None = None
         self._control_reader: asyncio.StreamReader | None = None
         self._control_transport: asyncio.BaseTransport | None = None
         self._started = False
         self._started_on_loop: asyncio.AbstractEventLoop | None = None
         self._lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
+        # True once start() has fully finished (bash spawned, startup drained,
+        # init command run). ``_started`` turns True earlier, mid-start.
+        self._ready = False
+        # The task currently inside _start_unlocked() (it holds _start_lock).
+        self._start_task: asyncio.Task[object] | None = None
         self._last_successful_command: float | None = None
         self._last_command: str = ""
         self._start_count: int = 0
+        # The sentinel of the last command sent, until a read of the control channel consumes
+        # it. Still set when the next call starts: the call that sent it was cancelled (e.g. by
+        # a python_cell timeout), and its command may still hold bash's foreground.
+        self._outstanding_sentinel: str | None = None
+        # The control lines read so far for the outstanding sentinel, by any call: a cancelled
+        # call may have read the exit code and cwd before recovery reads the rest.
+        self._outstanding_record: list[str] = []
+        # Set while a recovery runs. Still set when the next call starts: that recovery was
+        # cancelled, maybe after the command answered but before its leftover processes were
+        # killed and its output dropped. Neither can be redone, so the next call resets.
+        self._recovering = False
+        # Processes a timeout sent SIGTERM and has yet to SIGKILL. A cancel in between must not
+        # lose them: a child may have outlived its parent, out of reach of a later snapshot.
+        self._unkilled: dict[int, str | None] = {}
+        from nooa.tools.shell_lifecycle import _current_scope
+
+        if scope := _current_scope.get():
+            scope.adopt(self)
 
     @property
     def cwd(self) -> Path:
-        """Current working directory of the session."""
+        """Current working directory of the session; set it to choose where bash starts next."""
         return self._cwd
 
-    def __del__(self) -> None:
-        """Best-effort cleanup: kill the bash subprocess if still running."""
-        proc = self._process
-        if proc is not None and proc.returncode is None:
-            try:
-                # During interpreter shutdown, module globals (os, signal) may
-                # be None, causing TypeError. Broad except handles all cases.
-                pgid = os.getpgid(proc.pid)
-                os.killpg(pgid, signal.SIGKILL)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+    @cwd.setter
+    def cwd(self, value: str | Path) -> None:
+        self._cwd = Path(value).resolve()
+
+    @property
+    def keep_background_on_close(self) -> bool:
+        """Whether close() ends bash only, leaving its background jobs running."""
+        return self._process_owner.keep_background
+
+    @keep_background_on_close.setter
+    def keep_background_on_close(self, value: bool) -> None:
+        self._process_owner.keep_background = value
+
+    @property
+    def _process(self) -> asyncio.subprocess.Process | None:
+        """The running bash, if any (held by ``_process_owner``)."""
+        return self._process_owner.process
 
     async def __aenter__(self) -> "BashSession":
         """Support ``async with BashSession() as session:`` usage."""
@@ -103,7 +222,8 @@ class BashSession:
             )
         else:
             parts.append("  last_successful_cmd_ago=never")
-        parts.append(f"  last_command={self._last_command[:200]!r}")
+        # Its length only: the command may carry credentials, and this goes to logs and telemetry.
+        parts.append(f"  last_command_chars={len(self._last_command)}")
         parts.append(f"  start_count={self._start_count}")
         parts.append(f"  cwd={self._cwd}")
         if proc is None:
@@ -120,7 +240,7 @@ class BashSession:
                 parts.append(f"  killed_by={sig_name}")
             # Try to read /proc/<pid>/status before it disappears
             try:
-                with open(f"/proc/{proc.pid}/status") as f:
+                with open(f"/proc/{proc.pid}/status", encoding="utf-8", errors="replace") as f:
                     for line in f:
                         if any(k in line for k in ("State:", "SigPnd:", "SigCgt:")):
                             parts.append(f"  /proc/status: {line.strip()}")
@@ -149,10 +269,42 @@ class BashSession:
         return diag
 
     async def start(self) -> None:
-        """Start the bash subprocess with a dedicated control fd."""
-        if self._started:
-            return
+        """Start the bash subprocess with a dedicated control fd.
 
+        Concurrent callers (e.g. several ``run()`` calls gathered on a fresh
+        session) share one start: they used to each spawn a bash and race on
+        the control reader ("readuntil() called while another coroutine is
+        already waiting").
+        """
+        if self._ready:
+            return
+        require_posix("The bash session (ShellTools, RepoTools, skills that run shell commands)")
+        self._ensure_lock_on_current_loop()
+        async with self._start_lock:
+            # Callers that arrive while another start() runs the init command
+            # wait here until it has finished, then return without a second bash.
+            if self._ready:
+                return
+            await self._start_unlocked()
+
+    def _in_own_start(self) -> bool:
+        """True inside the task that is starting bash (it holds ``_start_lock``)."""
+        return self._start_task is not None and self._start_task is asyncio.current_task()
+
+    async def _start_unlocked(self) -> None:
+        """Start bash; the caller holds ``_start_lock``."""
+        self._start_task = asyncio.current_task()
+        try:
+            await self._start_bash()
+        except BaseException:
+            # A failed or cancelled start must not leave a half-started bash
+            # behind: the next start() would replace self._process and orphan it.
+            await asyncio.shield(self.close())
+            raise
+        finally:
+            self._start_task = None
+
+    async def _start_bash(self) -> None:
         self._start_count += 1
         env = os.environ.copy()
         env["PS1"] = ""
@@ -161,7 +313,7 @@ class BashSession:
         # Create pipe for control channel (fd 3 inside bash).
         ctrl_r, ctrl_w = os.pipe()
         try:
-            self._process = await asyncio.create_subprocess_exec(
+            process = await asyncio.create_subprocess_exec(
                 "/bin/bash",
                 "--norc",
                 "--noprofile",
@@ -178,10 +330,13 @@ class BashSession:
             os.close(ctrl_w)
             raise
 
+        # Before the first await: a drop from here on must end this bash.
+        self._process_owner.attach(self, process)
+
         # Dup the write end to fd 3 inside bash, then close the original.
-        assert self._process.stdin is not None
-        self._process.stdin.write(f"exec 3>&{ctrl_w} {ctrl_w}>&-\n".encode())
-        await self._process.stdin.drain()
+        assert process.stdin is not None
+        process.stdin.write(f"exec 3>&{ctrl_w} {ctrl_w}>&-\n".encode())
+        await process.stdin.drain()
         os.close(ctrl_w)
 
         # Wrap the read end in an asyncio StreamReader.
@@ -198,29 +353,34 @@ class BashSession:
 
         # Drain startup — send a no-op through the control channel.
         sentinel = f"__CTRL_{secrets.token_hex(8)}__"
-        self._process.stdin.write(f"echo {sentinel} >&3\n".encode())
-        await self._process.stdin.drain()
+        process.stdin.write(f"echo {sentinel} >&3\n".encode())
+        await process.stdin.drain()
         await self._read_control_until(sentinel, timeout=5.0)
 
         # Run the one-time init command (env setup) before any user command.
-        # ``_running_init`` guards against re-entry if _send_and_wait triggers a
-        # reset (which would call start() again). _send_and_wait drains
-        # stdout/stderr so init output never bleeds into the first user command.
-        if self._init_command and not self._running_init:
-            self._running_init = True
-            try:
-                init_sentinel = f"__CTRL_{secrets.token_hex(8)}__"
-                init_script = (
-                    f"{self._init_command}\n_nemo_ec=$?\n"
-                    f"echo $_nemo_ec >&3\npwd >&3\necho {init_sentinel} >&3\n"
-                )
-                ctrl_lines, _out, _err, _timed = await self._send_and_wait(
-                    init_script, init_sentinel, timeout=60.0
-                )
-                if len(ctrl_lines) >= 2 and ctrl_lines[1].strip().startswith("/"):
-                    self._cwd = Path(ctrl_lines[1].strip())
-            finally:
-                self._running_init = False
+        # If bash is lost while starting (startup drain or init), reset() raises
+        # (see there) so the session is never marked ready without its init.
+        # _send_and_wait drains stdout/stderr so init output never bleeds into
+        # the first user command.
+        if self._init_command:
+            init_sentinel = f"__CTRL_{secrets.token_hex(8)}__"
+            # Same framing as user commands: base64 keeps bash's parser away
+            # from the protocol lines, </dev/null keeps a stdin-reading init
+            # from consuming them.
+            init_script = self._build_script(self._init_command, init_sentinel)
+            ctrl_lines, _out, _err, _timed = await self._send_and_wait(
+                init_script, init_sentinel, timeout=60.0
+            )
+            if ctrl_lines:
+                ec = ctrl_lines[0].strip()
+                if ec.isdigit() and ec != "0":
+                    # The command itself may carry credentials: log only its status.
+                    logger.warning("init_command exited %s", ec)
+            if len(ctrl_lines) >= 2 and ctrl_lines[1].strip().startswith("/"):
+                self._cwd = Path(ctrl_lines[1].strip())
+        # Only now may run() use the session: the startup drain and the init
+        # command own the control reader until here.
+        self._ready = self._started
 
     def _build_script(self, command: str, sentinel: str) -> str:
         """Compose the wire script: the command, then the control-channel protocol.
@@ -235,29 +395,43 @@ class BashSession:
         The payload travels in a here-string so command length is bounded by memory
         rather than ARG_MAX.
         """
-        protocol = f"_nemo_ec=$?\necho $_nemo_ec >&3\npwd >&3\necho {sentinel} >&3\n"
+        protocol = f"_nemo_ec=$?\necho $_nemo_ec >&3\npwd >&3\njobs -p >&3\necho {sentinel} >&3\n"
         # b64encode, not encodebytes: the latter wraps at 76 characters, and a
         # newline inside the here-string would split the payload across lines.
         blob = base64.b64encode(command.encode()).decode()
         return f'eval "$(base64 -d <<<{blob})" </dev/null\n{protocol}'
 
     def _ensure_lock_on_current_loop(self) -> None:
-        """Recreate the lock if the event loop changed since it was created."""
-        if (
-            self._started_on_loop is not None
-            and self._started_on_loop is not asyncio.get_running_loop()
-        ):
+        """Recreate the locks if the event loop changed since they were created.
+
+        Keyed on the loop the locks belong to (not the loop bash was started
+        on), so concurrent callers on a new loop share one fresh lock instead of
+        each creating their own while a reset is in progress. Tracked separately
+        from the shell lifecycle so reset() cannot replace a lock a caller still
+        holds. The first call adopts the current loop without replacing them.
+
+        The previous loop's commands must have finished before switching loops.
+        """
+        loop = asyncio.get_running_loop()
+        if self._lock_loop is None:
+            self._lock_loop = loop
+        elif self._lock_loop is not loop:
             self._lock = asyncio.Lock()
+            self._start_lock = asyncio.Lock()
+            self._lock_loop = loop
 
     async def run(self, command: str, timeout: float = 30.0) -> tuple[str, str, int]:
         """Run a command and return (stdout, stderr, exit_code).
 
         The session persists state: cd, export, etc. carry over.
-        Concurrent calls are serialized via an internal lock.
+        Concurrent calls on the same event loop are serialized via an internal lock.
 
         On timeout, exit_code is 124 — same as the ``timeout(1)`` command.
         Use ``run_with_timeout_flag()`` if you need to distinguish a real
         timeout from a command that exits 124 naturally.
+
+        If this call is cancelled while the command runs (e.g. by a cell
+        timeout), the next call first stops that command, as on a timeout.
         """
         self._ensure_lock_on_current_loop()
         async with self._lock:
@@ -272,15 +446,75 @@ class BashSession:
         async with self._lock:
             return await self._run_unlocked(command, timeout)
 
-    async def _run_unlocked(self, command: str, timeout: float) -> tuple[str, str, int, bool]:
+    def is_busy(self) -> bool:
+        """True while a command runs in the session or bash is starting.
+
+        A ``run()`` started now would wait for that to finish.
+        """
+        return self._lock.locked() or self._start_lock.locked()
+
+    async def snapshot_cwd_env(self, timeout: float = 5.0) -> tuple[str, dict[str, str]] | None:
+        """The session's current directory and exported environment, if it is idle.
+
+        Returns ``None`` without waiting or starting bash when the session is
+        not started yet, is busy (``is_busy()``), may still run the command of
+        a cancelled call (the next ``run()`` ends it), or the capture fails or
+        takes longer than ``timeout``. The capture runs as one command in the
+        session and changes nothing in it.
+        """
+        self._ensure_lock_on_current_loop()
+        if (
+            not self._ready
+            or self.is_busy()
+            or self._outstanding_sentinel is not None
+            or self._recovering
+        ):
+            return None
+        try:
+            async with self._lock:
+                # Uncapped: a large environment (HPC modules) is far over
+                # capture.max_shell_output, and a cut base64 blob decodes to garbage.
+                out, _err, code, timed_out = await self._run_unlocked(
+                    'printf "%s\\n" "$PWD"; env -0 | base64 | tr -d "\\n"',
+                    timeout,
+                    bounded=False,
+                )
+        except Exception:
+            return None
+        if code != 0 or timed_out:
+            return None
+        first, _, encoded = out.partition("\n")
+        try:
+            # validate=True: anything but a clean base64 blob means the capture
+            # is incomplete or corrupt; the caller falls back rather than use it.
+            raw = base64.b64decode(encoded.strip(), validate=True)
+        except ValueError:  # binascii.Error
+            return None
+        env: dict[str, str] = {}
+        for entry in raw.split(b"\0"):
+            key, sep, value = entry.partition(b"=")
+            if sep and key:
+                env[key.decode(errors="replace")] = value.decode(errors="replace")
+        cwd = first.strip()
+        if not cwd.startswith("/") or not os.path.isdir(cwd) or not env:
+            return None
+        return cwd, env
+
+    async def _run_unlocked(
+        self, command: str, timeout: float, *, bounded: bool = True
+    ) -> tuple[str, str, int, bool]:
         """Actual run implementation (caller must hold self._lock).
 
-        Returns (stdout, stderr, exit_code, timed_out).
+        Returns (stdout, stderr, exit_code, timed_out). With ``bounded=False``
+        the output is returned whole instead of cut to ``capture.max_shell_output``
+        (for internal reads such as ``snapshot_cwd_env`` that must be complete).
         """
-        if not self._started:
+        if not self._ready:
             await self.start()
         elif self._started_on_loop is not asyncio.get_running_loop():
             await self._reset_for_loop_change()
+
+        await self._finish_abandoned_command()
 
         self._last_command = command
         sentinel = f"__CTRL_{secrets.token_hex(8)}__"
@@ -298,15 +532,9 @@ class BashSession:
                 exit_code = int(ctrl_lines[0].strip())
             except (ValueError, IndexError):
                 pass
-            if len(ctrl_lines) >= 2:
-                candidate = ctrl_lines[1].strip()
-                if candidate.startswith("/"):
-                    self._cwd = Path(candidate)
 
-        if len(stdout) > MAX_OUTPUT_CHARS:
-            stdout = stdout[:MAX_OUTPUT_CHARS] + "\n... (output truncated)"
-        if len(stderr) > MAX_OUTPUT_CHARS:
-            stderr = stderr[:MAX_OUTPUT_CHARS] + "\n... (stderr truncated)"
+        if bounded:
+            stdout, stderr = _bounded(stdout), _bounded(stderr)
 
         if timed_out:
             exit_code = 124
@@ -324,7 +552,7 @@ class BashSession:
         yields ('__done__', 'exit_code,timed_out_flag') where timed_out_flag
         is '1' if the command timed out, '0' otherwise.
 
-        Concurrent calls are serialized via an internal lock.
+        Concurrent calls on the same event loop are serialized via an internal lock.
         """
         self._ensure_lock_on_current_loop()
         async with self._lock:
@@ -335,10 +563,12 @@ class BashSession:
         self, command: str, timeout: float
     ) -> AsyncIterator[tuple[str, str]]:
         """Actual run_stream implementation (caller must hold self._lock)."""
-        if not self._started:
+        if not self._ready:
             await self.start()
         elif self._started_on_loop is not asyncio.get_running_loop():
             await self._reset_for_loop_change()
+
+        await self._finish_abandoned_command()
 
         self._last_command = command
         sentinel = f"__CTRL_{secrets.token_hex(8)}__"
@@ -355,6 +585,8 @@ class BashSession:
                 raise RuntimeError("Bash session failed to restart")
 
         try:
+            # Before the write: a cancel in drain() still leaves this command to the next call.
+            self._outstanding_sentinel, self._outstanding_record = sentinel, []
             proc.stdin.write(script.encode())
             await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError) as e:
@@ -365,6 +597,8 @@ class BashSession:
             if proc is None or proc.stdin is None or ctrl is None:
                 raise RuntimeError("Bash session failed to restart") from None
             try:
+                # reset() cleared it
+                self._outstanding_sentinel, self._outstanding_record = sentinel, []
                 proc.stdin.write(script.encode())
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError, OSError) as e2:
@@ -377,6 +611,12 @@ class BashSession:
         # while watching the control fd for the sentinel.
         stdout_queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue()
         stderr_queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue()
+        # One decoder per stream, so a character split across two reads is held
+        # back until the rest arrives instead of becoming two U+FFFD (#719).
+        decoders = {
+            name: codecs.getincrementaldecoder("utf-8")(errors="replace")
+            for name in ("stdout", "stderr")
+        }
 
         async def _read_stream(stream, name, queue):
             try:
@@ -384,7 +624,8 @@ class BashSession:
                     chunk = await stream.read(4096)
                     if not chunk:
                         break
-                    queue.put_nowait((name, chunk.decode("utf-8", errors="replace")))
+                    if text := decoders[name].decode(chunk):
+                        queue.put_nowait((name, text))
             except asyncio.CancelledError:
                 pass
             except Exception:
@@ -395,7 +636,14 @@ class BashSession:
         stdout_task = asyncio.create_task(_read_stream(proc.stdout, "stdout", stdout_queue))
         stderr_task = asyncio.create_task(_read_stream(proc.stderr, "stderr", stderr_queue))
 
-        ctrl_lines, timed_out = await self._read_control_until(sentinel, timeout)
+        try:
+            ctrl_lines, timed_out = await self._read_control_until(sentinel, timeout)
+        except BaseException:
+            # Cancelled mid-command: these readers would otherwise keep consuming the pipes,
+            # and every later command would see empty output. The next call ends the command.
+            stdout_task.cancel()
+            stderr_task.cancel()
+            raise
 
         # Sentinel received — cancel readers and drain remaining.
         stdout_task.cancel()
@@ -414,15 +662,14 @@ class BashSession:
                     yield item
 
         # Greedy-drain remaining pipe data
-        for stream, name in [(proc.stdout, "stdout"), (proc.stderr, "stderr")]:
-            while True:
-                try:
-                    chunk = await asyncio.wait_for(stream.read(4096), timeout=_DRAIN_TIMEOUT)
-                    if not chunk:
-                        break
-                    yield (name, chunk.decode("utf-8", errors="replace"))
-                except (TimeoutError, Exception):
-                    break
+        names = ("stdout", "stderr")
+        async for index, chunk in _drain_remaining([proc.stdout, proc.stderr], 4096):
+            if text := decoders[names[index]].decode(chunk):
+                yield (names[index], text)
+        # Whatever is still held back was never completed: show it as U+FFFD.
+        for name in names:
+            if text := decoders[name].decode(b"", final=True):
+                yield (name, text)
 
         # Parse exit code
         exit_code = -1 if not ctrl_lines else 0
@@ -431,10 +678,6 @@ class BashSession:
                 exit_code = int(ctrl_lines[0].strip())
             except (ValueError, IndexError):
                 pass
-            if len(ctrl_lines) >= 2:
-                candidate = ctrl_lines[1].strip()
-                if candidate.startswith("/"):
-                    self._cwd = Path(candidate)
 
         if timed_out:
             exit_code = 124
@@ -466,6 +709,8 @@ class BashSession:
                 raise RuntimeError("Bash session failed to restart")
 
         try:
+            # Before the write: a cancel in drain() still leaves this command to the next call.
+            self._outstanding_sentinel, self._outstanding_record = sentinel, []
             proc.stdin.write(script.encode())
             await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError) as e:
@@ -477,6 +722,8 @@ class BashSession:
             if proc is None or proc.stdin is None or ctrl is None:
                 raise RuntimeError("Bash session failed to restart") from e
             try:
+                # reset() cleared it
+                self._outstanding_sentinel, self._outstanding_record = sentinel, []
                 proc.stdin.write(script.encode())
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError, OSError) as e2:
@@ -504,7 +751,15 @@ class BashSession:
         stdout_task = asyncio.create_task(accumulate(proc.stdout, stdout_buf))
         stderr_task = asyncio.create_task(accumulate(proc.stderr, stderr_buf))
 
-        ctrl_lines, timed_out = await self._read_control_until(sentinel, timeout)
+        try:
+            ctrl_lines, timed_out = await self._read_control_until(sentinel, timeout)
+        except BaseException:
+            # Cancelled mid-command (e.g. a python_cell timeout): these readers would otherwise
+            # keep consuming the pipes, and every later command would see empty output. The
+            # next call ends the command.
+            stdout_task.cancel()
+            stderr_task.cancel()
+            raise
 
         # Cancel accumulators FIRST to avoid concurrent StreamReader access.
         # StreamReader does not support multiple concurrent readers.
@@ -517,15 +772,9 @@ class BashSession:
                 pass
 
         # Now greedy-drain remaining output (sole reader per stream, safe).
-        for stream, buf in [(proc.stdout, stdout_buf), (proc.stderr, stderr_buf)]:
-            while True:
-                try:
-                    chunk = await asyncio.wait_for(stream.read(65536), timeout=_DRAIN_TIMEOUT)
-                    if not chunk:
-                        break
-                    buf.append(chunk)
-                except (TimeoutError, Exception):
-                    break
+        bufs = (stdout_buf, stderr_buf)
+        async for index, chunk in _drain_remaining([proc.stdout, proc.stderr], 65536):
+            bufs[index].append(chunk)
 
         stdout = b"".join(stdout_buf).decode("utf-8", errors="replace")
         stderr = b"".join(stderr_buf).decode("utf-8", errors="replace")
@@ -544,14 +793,29 @@ class BashSession:
                 timed_out = True
                 break
             if not raw:
+                self._sentinel_done(sentinel)  # bash is gone: nothing will send it
                 self._diagnose_death("control_fd_eof")
                 break  # EOF — bash died
             line = raw.decode("utf-8", errors="replace").rstrip("\n")
             if sentinel in line:
+                # The whole record, also the lines a cancelled call read before recovery.
+                record = (
+                    lines if sentinel != self._outstanding_sentinel else self._outstanding_record
+                )
+                self._sentinel_done(sentinel)
+                # Now, before any await: a cancel in the output drain after this must not lose
+                # the background jobs, or a later timeout kills them.
+                self._apply_control_record(record)
                 break
             lines.append(line)
+            if sentinel == self._outstanding_sentinel:
+                self._outstanding_record.append(line)
 
         if timed_out:
+            # A timeout can cut the record after its cwd: keep that, as for a finished command,
+            # but not the job list, which may be incomplete.
+            record = lines if sentinel != self._outstanding_sentinel else self._outstanding_record
+            self._apply_control_record(record, jobs=False)
             proc = self._process
             if proc is not None:
                 recovered = await self._interrupt_and_recover(proc, sentinel, timeout)
@@ -568,9 +832,10 @@ class BashSession:
         sentinel: str,
         original_timeout: float,
     ) -> bool:
-        """Kill child processes and wait for sentinel on control fd.
+        """Kill the current command tree and wait for its control sentinel.
 
-        Graduated: SIGTERM children -> 5s -> SIGINT bash -> 2s.
+        Capture descendants before TERM can orphan them. Earlier background
+        jobs and their entire subtrees are excluded from timeout cleanup.
         """
         ctrl = self._control_reader
         assert ctrl is not None
@@ -584,43 +849,172 @@ class BashSession:
                 if not raw:
                     return False
                 if sentinel in raw.decode("utf-8", errors="replace"):
+                    # Now, not on return: a cancel in the escalation below must not leave it.
+                    self._sentinel_done(sentinel)
                     return True
 
-        async def kill_children(sig: int) -> None:
-            killed_any = False
+        async def snapshot_children() -> dict[int, str | None]:
             try:
-                pgrep = await asyncio.create_subprocess_exec(
-                    "pgrep",
-                    "-P",
-                    str(proc.pid),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
+                children: dict[int, list[tuple[int, str | None]]] = {}
+                if sys.platform == "linux":
+                    # Minimal benchmark images often have /proc but no procps.
+                    # Read PPID and start time from the same stat record.
+                    for entry in Path("/proc").iterdir():
+                        if not entry.name.isdecimal():
+                            continue
+                        try:
+                            # Bytes: a process name may hold non-UTF-8 bytes.
+                            stat = (entry / "stat").read_bytes()
+                            fields = stat.rsplit(b")", 1)[1].split()
+                            parent, identity = int(fields[1]), fields[19].decode("ascii")
+                        except (OSError, IndexError, ValueError):
+                            # Processes may exit between enumeration and read.
+                            continue
+                        children.setdefault(parent, []).append((int(entry.name), identity))
+                else:
+                    process_list = await asyncio.create_subprocess_exec(
+                        "ps",
+                        "-eo",
+                        "pid=,ppid=",
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    try:
+                        stdout, _ = await asyncio.wait_for(process_list.communicate(), timeout=2.0)
+                    except TimeoutError:
+                        process_list.kill()
+                        await process_list.communicate()
+                        raise
+                    if process_list.returncode:
+                        raise OSError(f"ps exited with status {process_list.returncode}")
+                    for line in stdout.decode().splitlines():
+                        pid, parent = map(int, line.split())
+                        children.setdefault(parent, []).append((pid, None))
+                descendants: dict[int, str | None] = {}
+                pending = list(children.get(proc.pid, []))
+                while pending:
+                    pid, identity = pending.pop()
+                    if pid in self._background_pids or pid in descendants:
+                        continue
+                    descendants[pid] = identity
+                    pending.extend(children.get(pid, []))
+                return descendants
+            except (TimeoutError, OSError, ValueError) as error:
+                logger.warning(
+                    "Could not snapshot command descendants for timeout cleanup (%s): %s",
+                    type(error).__name__,
+                    error,
                 )
-                stdout, _ = await asyncio.wait_for(pgrep.communicate(), timeout=2.0)
-                if stdout:
-                    for pid_str in stdout.decode().split():
-                        if pid_str.strip():
-                            try:
-                                os.kill(int(pid_str), sig)
-                                killed_any = True
-                            except (ProcessLookupError, OSError):
-                                pass
-            except (TimeoutError, OSError, FileNotFoundError):
-                pass
-            if not killed_any:
-                # SIGINT to bash (like Ctrl-C) to break pending reads.
-                try:
-                    os.kill(proc.pid, signal.SIGINT)
-                except (ProcessLookupError, OSError):
-                    pass
+                return {}
 
-        await kill_children(signal.SIGTERM)
-        if await try_drain(_SIGTERM_GRACE):
+        targets = await snapshot_children()
+        # Kept for the next call if a cancel interrupts the escalation. Only on Linux, where
+        # the start time shows whether a PID still names the same process by then.
+        self._unkilled = targets if sys.platform == "linux" else {}
+        if not _signal_processes(targets, signal.SIGTERM):
+            # A shell builtin may be waiting without any command children.
+            try:
+                os.kill(proc.pid, signal.SIGINT)
+            except (ProcessLookupError, OSError):
+                pass
+        recovered = await try_drain(_SIGTERM_GRACE)
+        # Refresh reachable descendants, but retain orphaned original targets.
+        for pid, identity in (await snapshot_children()).items():
+            targets.setdefault(pid, identity)
+        _signal_processes(targets, signal.SIGKILL)
+        self._unkilled = {}
+        if recovered:
             return True
-        await kill_children(signal.SIGKILL)
         if await try_drain(_SIGKILL_GRACE):
             return True
         return False
+
+    async def _finish_abandoned_command(self) -> None:
+        """Before a command: end what a cancelled call, or a cancelled recovery, left behind."""
+        if self._unkilled:
+            _signal_processes(self._unkilled, signal.SIGKILL)
+            self._unkilled = {}
+        if self._outstanding_sentinel is not None:
+            await self._recover_abandoned_command()
+        elif self._recovering:
+            logger.warning(
+                "BashSession: a recovery was cancelled after its command ended; resetting"
+            )
+            await self.reset()
+
+    async def _recover_abandoned_command(self) -> None:
+        """End the command of a call that was cancelled while it ran, in this same bash.
+
+        Unless it has finished (its sentinel is already there), the command is stopped as on
+        a timeout: earlier background jobs are spared, also with keep_background_on_close,
+        and the session restarts only if that fails. So cwd, variables, functions and
+        background jobs are kept. Its output is dropped rather than given to the next command.
+        """
+        sentinel = self._outstanding_sentinel
+        proc = self._process
+        if (
+            sentinel is None
+            or proc is None
+            or proc.returncode is not None
+            or self._control_reader is None
+            or proc.stdout is None
+            or proc.stderr is None
+        ):
+            self._outstanding_sentinel = None  # bash is gone: the next pre-check restarts it
+            self._recovering = False
+            return
+        self._recovering = True
+        # Not the command itself: it may carry credentials.
+        logger.warning(
+            "BashSession: a call was cancelled while its command ran; "
+            "stopping that command if it still runs"
+        )
+
+        async def discard(stream: asyncio.StreamReader) -> None:
+            try:
+                while await stream.read(65536):
+                    pass
+            except Exception:
+                pass
+
+        # Keep the pipes read meanwhile: the command may be blocked writing to a full one.
+        readers = [asyncio.create_task(discard(stream)) for stream in (proc.stdout, proc.stderr)]
+        try:
+            # Returns at once if the command has finished; else it times out and stops the
+            # command as a timeout does, and resets the session if that fails.
+            # If it finished, its cwd and background jobs are recorded as for any command.
+            await self._read_control_until(sentinel, _DRAIN_TIMEOUT)
+        finally:
+            for task in readers:
+                task.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)
+        if self._process is proc:
+            # What is left of its output (now the sole reader of each stream).
+            async for _ in _drain_remaining([proc.stdout, proc.stderr], 65536):
+                pass
+        self._recovering = False
+
+    def _apply_control_record(self, record: list[str], *, jobs: bool = True) -> None:
+        """Take the cwd and (with ``jobs``) background jobs from a command's control record.
+
+        The record holds the exit code, the cwd, then ``jobs -p``; a timeout of a later command
+        spares the jobs named here. Pass ``jobs=False`` for a record that may be cut short.
+        """
+        if (
+            len(record) >= 2
+            and record[0].strip().lstrip("-").isdigit()
+            and record[1].strip().startswith("/")
+        ):
+            self._cwd = Path(record[1].strip())
+            if jobs:
+                self._background_pids = frozenset(
+                    int(line) for line in record[2:] if line.strip().isdigit()
+                )
+
+    def _sentinel_done(self, sentinel: str) -> None:
+        """``sentinel`` is no longer outstanding: it was read, or bash is gone."""
+        if self._outstanding_sentinel == sentinel:
+            self._outstanding_sentinel = None
 
     async def _reset_for_loop_change(self) -> None:
         """Reset after detecting that the event loop changed (gl-212)."""
@@ -640,12 +1034,34 @@ class BashSession:
     async def reset(self) -> None:
         """Kill the current session and start a fresh one, preserving cwd."""
         cwd = self._cwd
-        await self.close()
-        self._cwd = cwd
-        await self.start()
+        if self._in_own_start():
+            # Bash was lost while starting (startup drain or the init command).
+            # This task already holds _start_lock, and a restart here would skip
+            # the init, so fail this start(); the next call starts afresh.
+            await self.close()
+            self._cwd = cwd
+            raise RuntimeError(
+                "bash stopped while starting (startup or the shell init command); "
+                "the session was not started"
+            )
+        # Serialized with start(): a reset while another task runs the init
+        # command waits for it instead of spawning a second bash beside it.
+        self._ensure_lock_on_current_loop()
+        async with self._start_lock:
+            await self.close()
+            self._cwd = cwd
+            await self._start_unlocked()
 
     async def close(self) -> None:
         """Terminate the bash session cleanly."""
+        # A cancelled escalation's targets are the abandoned command's own processes, not
+        # background jobs: kill them now, as the next call would, even with keep_background.
+        # They stay recorded: one whose identity could not be read is retried by that call.
+        if self._unkilled:
+            _signal_processes(self._unkilled, signal.SIGKILL)
+        # Whatever ran, this session's sentinel is no longer awaited.
+        self._outstanding_sentinel = None
+        self._recovering = False
         if self._control_transport is not None:
             try:
                 self._control_transport.close()
@@ -654,37 +1070,11 @@ class BashSession:
             self._control_transport = None
         self._control_reader = None
 
-        if self._process is not None and self._process.returncode is None:
-            same_loop = self._started_on_loop is asyncio.get_running_loop()
-            if same_loop:
-                # Graceful shutdown: SIGTERM → wait → SIGKILL on timeout
-                try:
-                    pgid = os.getpgid(self._process.pid)
-                    os.killpg(pgid, signal.SIGTERM)
-                except (ProcessLookupError, OSError):
-                    try:
-                        self._process.kill()
-                    except Exception:
-                        pass
-                try:
-                    await asyncio.wait_for(self._process.wait(), timeout=3.0)
-                except TimeoutError:
-                    try:
-                        pgid = os.getpgid(self._process.pid)
-                        os.killpg(pgid, signal.SIGKILL)
-                    except (ProcessLookupError, OSError):
-                        pass
-            else:
-                # Cross-loop (gl-212): transport is dead, just kill immediately.
-                try:
-                    pgid = os.getpgid(self._process.pid)
-                    os.killpg(pgid, signal.SIGKILL)
-                except (ProcessLookupError, OSError):
-                    try:
-                        self._process.kill()
-                    except Exception:
-                        pass
-        self._process = None
+        await self._process_owner.close()
+        self._background_pids = frozenset()
         self._started = False
+        self._ready = False
         self._started_on_loop = None
-        self._lock = asyncio.Lock()
+        # Locks are not replaced here: close() runs inside run() during a reset,
+        # and a fresh lock would let a queued caller bypass the holder. A loop
+        # change is handled by _ensure_lock_on_current_loop().

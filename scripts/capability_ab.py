@@ -82,7 +82,9 @@ class ArmResults:
     """Parsed results for one revision."""
 
     label: str
-    result_path: Path | None = None
+    result_path: str | None = None
+    lock_sha256: str | None = None
+    reused: bool = False
     by_case: dict[CaseKey, list[bool]] = field(default_factory=lambda: defaultdict(list))
     case_tier: dict[CaseKey, str] = field(default_factory=dict)
     by_task: dict[TaskKey, list[bool]] = field(default_factory=lambda: defaultdict(list))
@@ -138,6 +140,11 @@ class Diff:
     floor_breach: str | None = None
     markdown: str = ""
     statistics: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def hard_gate_passed(self) -> bool:
+        """Only the stable floor blocks a release; other findings are advisory."""
+        return self.floor_breach is None
 
     @property
     def clean(self) -> bool:
@@ -198,8 +205,8 @@ def _git(repo: Path, *arguments: str, check: bool = True) -> str:
 
 def parse_results(path: Path, label: str) -> ArmResults:
     """Parse an eval JSONL file, retaining model/test/case granularity."""
-    arm = ArmResults(label=label, result_path=path)
-    for line in path.read_text().splitlines():
+    arm = ArmResults(label=label, result_path=str(path))
+    for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         try:
@@ -242,7 +249,7 @@ def newest_eval(output_dir: Path) -> Path | None:
 
 def configured_models(config: Path) -> list[str]:
     """Return the config's declared agent-model matrix."""
-    document = yaml.safe_load(config.read_text()) or {}
+    document = yaml.safe_load(config.read_text(encoding="utf-8")) or {}
     models = document.get("agent_models")
     if isinstance(models, list) and models:
         return [str(model) for model in models]
@@ -278,7 +285,7 @@ def _bootstrap_rates(
     boot_delta: list[float] = []
     for _ in range(samples):
         indices = [rng.randrange(len(tasks)) for _ in tasks]
-        boot_delta.append(statistics.mean(deltas[index] for index in indices))
+        boot_delta.append(sum(deltas[index] for index in indices) / len(tasks))
     return {
         "tasks": len(tasks),
         "before_rate": statistics.mean(before_rates),
@@ -298,29 +305,37 @@ def bootstrap_comparison(
     samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
     seed: int = DEFAULT_SEED,
 ) -> dict[str, Any]:
-    """Paired task-clustered uncertainty, retaining all model/run observations."""
-    shared = sorted(set(base.by_task) & set(head.by_task))
+    """Paired task-clustered uncertainty over shared model/test/case cells."""
+    before: dict[TaskKey, list[bool]] = defaultdict(list)
+    after: dict[TaskKey, list[bool]] = defaultdict(list)
+    for key in sorted(set(base.by_case) & set(head.by_case)):
+        _, test, case = key
+        before[(test, case)].extend(base.by_case[key])
+        after[(test, case)].extend(head.by_case[key])
+    shared = sorted(before)
     results: dict[str, Any] = {
-        "overall": _bootstrap_rates(base.by_task, head.by_task, shared, samples=samples, seed=seed),
+        "overall": _bootstrap_rates(before, after, shared, samples=samples, seed=seed),
         "bootstrap_samples": samples,
         "seed": seed,
     }
     tiers = sorted(
         {base.task_tier.get(task, head.task_tier.get(task, "stable")) for task in shared}
     )
+    per_tier: dict[str, Any] = {}
     for index, tier in enumerate(tiers, start=1):
         tasks = [
             task
             for task in shared
             if base.task_tier.get(task, head.task_tier.get(task, "stable")) == tier
         ]
-        results[tier] = _bootstrap_rates(
-            base.by_task,
-            head.by_task,
+        per_tier[tier] = _bootstrap_rates(
+            before,
+            after,
             tasks,
             samples=samples,
             seed=seed + index,
         )
+    results["per_tier"] = per_tier
 
     per_model: dict[str, Any] = {}
     for index, model in enumerate(sorted(base.model_names() & head.model_names()), start=100):
@@ -456,6 +471,12 @@ def compare(
             f"(floor: {policy.stable_floor:.0%}), {len(diff.regressions)} collapse(s), "
             f"{len(diff.new_errors)} new error type(s), {len(diff.removed)} removed test(s)"
         )
+    freshness = (
+        "both arms run fresh"
+        if not (base.reused or head.reused)
+        else f"baseline: {'reused' if base.reused else 'fresh'}; "
+        f"candidate: {'reused' if head.reused else 'fresh'}"
+    )
     markdown += [
         "",
         "---",
@@ -572,7 +593,7 @@ def compare(
         "</details>",
         "",
         f"*{prev_tag} → `{sha[:8]}`* | *{len(head.model_names())} models × {runs} runs* | "
-        "*both arms run fresh*",
+        f"*{freshness}*",
     ]
     diff.markdown = "\n".join(markdown)
     return diff
@@ -613,7 +634,9 @@ def discover_env_extras(repo: Path) -> list[str]:
     lock_path = repo / "uv.lock"
     locked = {
         name.lower()
-        for name in re.findall(r'^name = "([^"]+)"', lock_path.read_text(), re.MULTILINE)
+        for name in re.findall(
+            r'^name = "([^"]+)"', lock_path.read_text(encoding="utf-8"), re.MULTILINE
+        )
     }
     frozen = _run(["uv", "pip", "freeze"], cwd=repo).stdout.splitlines()
     extras: list[str] = []
@@ -630,7 +653,7 @@ def discover_env_extras(repo: Path) -> list[str]:
         else:
             continue
         resolved = location.strip().removeprefix("file://")
-        if resolved.startswith(str(repo)):
+        if resolved and Path(resolved).resolve().is_relative_to(repo.resolve()):
             continue
         if name.strip().lower() in locked:
             continue
@@ -642,8 +665,8 @@ def discover_env_extras(repo: Path) -> list[str]:
 def isolated_worktree(repo: Path, revision: str, label: str) -> Iterator[Path]:
     root = Path(tempfile.mkdtemp(prefix=f"nooa-capability-{label}-"))
     tree = root / "tree"
-    _git(repo, "worktree", "add", "--detach", str(tree), revision)
     try:
+        _git(repo, "worktree", "add", "--detach", str(tree), revision)
         yield tree
     finally:
         _git(repo, "worktree", "remove", "--force", str(tree), check=False)
@@ -680,6 +703,22 @@ def _config_digest(config: Path) -> str:
     return hashlib.sha256(config.read_bytes()).hexdigest()[:16]
 
 
+def _validate_arm(arm: ArmResults, models: list[str], max_error_rate: float) -> ArmResults:
+    if not arm.by_case:
+        raise CapabilityABError(f"{arm.label}: eval produced no usable result records")
+    if arm.model_names() != set(models):
+        raise CapabilityABError(
+            f"{arm.label}: result model matrix does not match requested models: "
+            f"expected {sorted(models)}, got {sorted(arm.model_names())}"
+        )
+    if arm.error_rate() > max_error_rate:
+        raise CapabilityABError(
+            f"{arm.label}: {arm.error_rate():.0%} of samples errored; "
+            "refusing to compare infrastructure failure"
+        )
+    return arm
+
+
 def _run_arm(
     tree: Path,
     *,
@@ -704,6 +743,7 @@ def _run_arm(
     output_dir.mkdir(parents=True, exist_ok=True)
     marker = output_dir / "run.json"
     signature = {
+        "format_version": 1,
         "revision": revision,
         "config": str(config),
         "config_digest": _config_digest(resolved_config),
@@ -716,11 +756,23 @@ def _run_arm(
         "no_cache": no_cache,
         "trace_files": trace_files,
     }
-    existing = newest_eval(output_dir)
-    if reuse and existing and marker.exists():
-        if json.loads(marker.read_text()) == signature:
-            print(f"  {GREEN}✓{RESET} {label}: reusing {existing.name}")
-            return parse_results(existing, label)
+    if reuse and marker.exists():
+        try:
+            recorded = json.loads(marker.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            recorded = {}
+        if isinstance(recorded, dict) and recorded.get("signature") == signature:
+            existing = (output_dir / recorded.get("result", "")).resolve()
+            if existing.is_relative_to(output_dir.resolve()) and existing.is_file():
+                print(f"  {GREEN}✓{RESET} {label}: reusing {existing.name}")
+                arm = _validate_arm(parse_results(existing, label), models, max_error_rate)
+                arm.reused = True
+                arm.lock_sha256 = recorded.get("lock_sha256")
+                return arm
+
+    # A failed rerun must never leave a valid marker pointing at partial data.
+    marker.unlink(missing_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=output_dir))
 
     command = [
         "uv",
@@ -738,7 +790,7 @@ def _run_arm(
         "--parallel",
         str(parallel),
         "--output-dir",
-        str(output_dir),
+        str(run_dir),
         "-q",
     ]
     if limit:
@@ -754,17 +806,24 @@ def _run_arm(
 
     print(f"\n{BOLD}▶ {label}: {len(models)} models × {runs} runs{RESET}")
     _run(command, cwd=tree, capture=False)
-    produced = newest_eval(output_dir)
+    produced = newest_eval(run_dir)
     if not produced:
         raise CapabilityABError(f"{label}: no .noo-eval.jsonl produced under {output_dir}")
-    arm = parse_results(produced, label)
-    if not arm.by_case:
-        raise CapabilityABError(f"{label}: eval produced no usable result records")
-    if arm.error_rate() > max_error_rate:
-        raise CapabilityABError(
-            f"{label}: {arm.error_rate():.0%} of samples errored; refusing to compare infrastructure failure"
-        )
-    marker.write_text(json.dumps(signature, indent=2, sort_keys=True))
+    arm = _validate_arm(parse_results(produced, label), models, max_error_rate)
+    lock = tree / "uv.lock"
+    arm.lock_sha256 = hashlib.sha256(lock.read_bytes()).hexdigest() if lock.exists() else None
+    marker.write_text(
+        json.dumps(
+            {
+                "signature": signature,
+                "result": str(produced.relative_to(output_dir)),
+                "lock_sha256": arm.lock_sha256,
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
     return arm
 
 
@@ -793,14 +852,17 @@ def run_ab(
     seed: int = DEFAULT_SEED,
 ) -> ABRunResult:
     """Run and compare two revisions using isolated, identically prepared arms."""
+    for name, value in {
+        "runs": runs,
+        "parallel": parallel,
+        "bootstrap_samples": bootstrap_samples,
+    }.items():
+        if value <= 0:
+            raise CapabilityABError(f"{name} must be positive")
     repo = repo.resolve()
-    base_sha = _git(repo, "rev-parse", base_ref)
-    head_sha = _git(repo, "rev-parse", head_ref)
+    base_sha = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}")
+    head_sha = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{head_ref}^{{commit}}")
     config = config if config.is_absolute() else Path(config)
-    model_config = config if config.is_absolute() else repo / config
-    selected_models = models or configured_models(model_config)
-    if not selected_models:
-        raise CapabilityABError("no models selected")
     policy = policy or ComparisonPolicy()
 
     output_root = (output_root or repo / "tmp" / "capability-ab").resolve()
@@ -816,6 +878,9 @@ def run_ab(
     with ExitStack() as stack:
         base_tree = stack.enter_context(isolated_worktree(repo, base_sha, "base"))
         head_tree = stack.enter_context(isolated_worktree(repo, head_sha, "head"))
+        selected_models = models or configured_models(_config_for_tree(config, head_tree))
+        if not selected_models:
+            raise CapabilityABError("no models selected")
         print(f"{BOLD}Preparing isolated worktrees{RESET}", flush=True)
         _prepare_tree(base_tree, env_file=env_file, extra_packages=packages)
         _prepare_tree(head_tree, env_file=env_file, extra_packages=packages)
@@ -869,7 +934,7 @@ def run_ab(
     )
     report_path = experiment_dir / "capability-report.md"
     summary_path = experiment_dir / "summary.json"
-    report_path.write_text(diff.markdown)
+    report_path.write_text(diff.markdown, encoding="utf-8")
     summary = {
         "base_ref": base_ref,
         "base_sha": base_sha,
@@ -882,6 +947,8 @@ def run_ab(
         "head_result": str(head.result_path),
         "base_counts": base.counts(),
         "head_counts": head.counts(),
+        "base_reused": base.reused,
+        "head_reused": head.reused,
         "clean": diff.clean,
         "floor_breach": diff.floor_breach,
         "regressions": diff.regressions,
@@ -890,7 +957,7 @@ def run_ab(
         "statistics": diff.statistics,
         "policy": asdict(policy),
     }
-    summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True))
+    summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
     print_comparison(base, head, diff)
     print(f"\n  markdown: {report_path}")
     print(f"  summary:  {summary_path}")

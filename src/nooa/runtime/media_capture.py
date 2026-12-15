@@ -16,15 +16,18 @@ See: https://docs.litellm.ai/docs/completion/vision
 """
 
 import base64
+import contextlib
 import contextvars
 import io
+from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from typing import Any
 
 
 class _MediaBuffer:
     """Bounded collector of media content blocks captured by ``show()``.
 
-    Same self-enforcing principle as :class:`TruncatingStringIO` (the cap
+    Same self-enforcing principle as the stdout capture stream (the cap
     lives with the buffer), but signals overflow via a ``bool`` return from
     :meth:`append` rather than by silently truncating the payload —
     media blocks are atomic and cannot be partially kept.
@@ -33,22 +36,50 @@ class _MediaBuffer:
     ``MediaCaptureConfig.max_attachments_per_execution``.
     """
 
-    def __init__(self, max_attachments: int):
+    def __init__(
+        self,
+        max_attachments: int,
+        *,
+        accepts_write: Callable[[], bool] | None = None,
+        write_lock: Any = None,
+    ):
+        self._accepts_write = accepts_write
+        self._write_lock = write_lock
         self.blocks: list[dict[str, Any]] = []
         self.max_attachments = max_attachments
 
     def append(self, block: dict[str, Any]) -> bool:
-        """Append ``block``. Returns ``False`` if the buffer is full."""
-        if len(self.blocks) >= self.max_attachments:
-            return False
-        self.blocks.append(block)
-        return True
+        """Append ``block``; False means full or the optional owner lease closed."""
+        with self._write_lock if self._write_lock is not None else nullcontext():
+            if self._accepts_write is not None and not self._accepts_write():
+                return False
+            if len(self.blocks) >= self.max_attachments:
+                return False
+            self.blocks.append(block)
+            return True
 
 
 # Task-local media buffer for async-safe capture.
 _media_buffer_var: contextvars.ContextVar[_MediaBuffer | None] = contextvars.ContextVar(
     "media_buffer", default=None
 )
+
+
+@contextlib.contextmanager
+def capture_media(
+    buffer: _MediaBuffer | None = None, *, max_attachments: int = 100
+) -> Iterator[_MediaBuffer]:
+    """Context manager to capture media blocks produced by show() calls.
+
+    Sets the task-local media buffer for the duration of the block and resets
+    it upon exit.
+    """
+    buf = buffer if buffer is not None else _MediaBuffer(max_attachments=max_attachments)
+    token = _media_buffer_var.set(buf)
+    try:
+        yield buf
+    finally:
+        _media_buffer_var.reset(token)
 
 
 def media_to_content_block(media: Any) -> dict[str, Any]:
@@ -75,7 +106,12 @@ def media_to_content_block(media: Any) -> dict[str, Any]:
 
     if isinstance(media, Audio):
         # LiteLLM input_audio format: {"type": "input_audio", "input_audio": {"data": base64, "format": "wav"}}
-        fmt = media.media_type.split("/")[-1] if media.media_type else "wav"
+        # OpenAI takes only "wav"/"mp3": audio/mpeg is "mp3", audio/x-wav "wav".
+        # Other formats keep their subtype; the request filter replaces them
+        # (and an Audio.from_url clip, whose data is a URL) with a note.
+        from nooa.media_inputs import audio_format_name
+
+        fmt = audio_format_name(media.media_type) if media.media_type else "wav"
         return {
             "type": "input_audio",
             "input_audio": {"data": media._base64_data(), "format": fmt},
@@ -92,7 +128,11 @@ def media_to_content_block(media: Any) -> dict[str, Any]:
         # LiteLLM file format
         return {
             "type": "file",
-            "file": {"file_data": media.data_url, "filename": "attachment"},
+            "file": {
+                "file_data": media.data_url,
+                "filename": "attachment",
+                **({"format": media.media_type} if media.media_type else {}),
+            },
         }
 
     # Generic fallback for unknown Media subclasses
@@ -108,6 +148,10 @@ def show(obj: Any) -> None:
 
     Call show() on any Image, Audio, Video, or File object to perceive its contents.
     Also accepts PIL images and matplotlib figures (auto-converted to PNG).
+    If the current model cannot take this kind of media, it is replaced by a
+    short note when the next request is sent. Images should be PNG, JPEG, GIF or
+    WebP (the formats the common model APIs accept); others (such as SVG) are
+    replaced by a note asking for a conversion, and show() says so at once.
     """
     from nooa.media import Media
 
@@ -128,9 +172,47 @@ def show(obj: Any) -> None:
         if not buf.append(block):
             print(f"[show() limit reached ({buf.max_attachments}), attachment not added]")
             return
-        print(f"[shown: {obj}]")
+        warning = _unsendable_warning(block)
+        if warning:
+            print(f"[attached: {obj}, but {warning}]")
+        else:
+            print(f"[shown: {obj}]")
     else:
         print(f"[show() called outside execution context, not captured: {obj}]")
+
+
+def _unsendable_warning(block: dict[str, Any]) -> str:
+    """Why an attached block cannot reach the model, or "" (it may still be refused later).
+
+    Uses the same check as the request filter, which replaces such a block
+    with a note on every request; ``show()`` still keeps the block in history.
+    The audio format check is the strictest route's (OpenAI ``input_audio``);
+    other routes, such as Gemini, may still receive the clip.
+    """
+    from nooa.media_inputs import attachment_kind
+    from nooa.unifiedllm.media_inputs import unsendable_audio, unsendable_image_type
+
+    kind = attachment_kind(block)
+    if kind == "image":
+        bad = unsendable_image_type(block)
+        if bad:
+            label = {"image/svg+xml": "SVG"}.get(bad, bad)
+            return (
+                f"{label} images cannot be sent to the model; convert it to PNG "
+                "(for example render the SVG) and show that instead"
+            )
+    if kind == "file" and block.get("type") == "image_url":
+        return "its image type is unknown, so it cannot be sent; save it as PNG and show that"
+    if kind == "audio":
+        reason = unsendable_audio(block)
+        if reason == "url":
+            return "audio given as a URL cannot be sent; use Audio.from_file or Audio.from_bytes"
+        if reason:
+            return (
+                f"{reason} audio cannot be sent on OpenAI-style audio routes (WAV and MP3 "
+                "only); convert it to WAV or MP3 unless the model takes it inline"
+            )
+    return ""
 
 
 def _try_auto_convert(obj: Any) -> dict[str, Any] | None:

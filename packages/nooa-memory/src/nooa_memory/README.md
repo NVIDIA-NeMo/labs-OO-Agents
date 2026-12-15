@@ -5,8 +5,7 @@ Agents. Toggle it on per agent; it changes no core framework code. Its defining
 idea: **the agent authors and curates its own memories** through native tools —
 rather than a harness extracting them behind the agent's back.
 
-- Runnable demos + measured results: [`examples/memory_bench/`](../../../examples/memory_bench/)
-  and the quickstart [`examples/quickstart/12_memory.py`](../../../../examples/quickstart/12_memory.py).
+- Runnable demo: [`examples/quickstart/12_memory.py`](../../../../examples/quickstart/12_memory.py).
 
 ---
 
@@ -35,6 +34,11 @@ accreted over time**, modeled on how the brain uses memory.
 
 When `enabled=False` (or not installed), the agent is byte-for-byte unchanged — the
 *additive guarantee* (regression-tested).
+
+A disabled installation does not construct an embedder or open its database.
+Explicitly accessing the manager's store or calling its operations initializes
+the resources on demand; agent-facing memory tools remain disabled. Uninstalling
+an unused disabled manager does not create resources either.
 
 ---
 
@@ -199,13 +203,33 @@ specific query; spontaneous recall covers the passive "what's relevant right now
 |---|---|
 | `last_message` *(default)* | the most recent user-text message |
 | `recent_events` | the last `recent_events_n` events, concatenated |
-| `working_state` | recent `PythonOutput`/`LLMOutput` (the agent's scratch state) |
+| `working_state` | recent `PythonOutput`/`LLMResponse` (the agent's scratch state) |
 | `distilled` | LLM-distilled query — falls back to `recent_events` with no LLM |
 
 If no anchor can be derived (e.g. empty turn) **nothing is injected** — it never
 "retrieves from nothing". Spontaneous recall uses **`touch=False`**: passively surfaced
 memories are *not* reinforced (only memories the agent deliberately `recall()`s get their
 recency/strength bumped), so the ACT-R signal stays meaningful.
+
+`context_char_budget` is a hard cap on whole records. A block that fits is injected
+as is. One that does not is packed in rank order, with the `always` open-todo section
+claiming budget first: heads are capped at 160 characters, and a record that still
+does not fit loses its references, then the rest of its head, and is left out only if
+its bare `[type#id]` marker does not fit. Any budget left over then grows the kept heads
+back in the same order, so a block just over budget loses only a few characters. A marker
+is never cut, and an explicit `recall()` still returns the full text. A budget too small
+for a section header and one marker injects nothing. When packing, a selected open todo
+that recall also returned moves to the `always` section, so the most important todos are
+kept first and none is rendered twice.
+
+A record's references are kept or dropped together. If they do not all fit, the record
+loses every reference, including short ones that would have fit, and they do not come
+back when heads grow.
+
+Injection IDs, per-memory injection counters, and `MemoryInjected.n_memories`
+describe exactly the records whose marker reached the context. Omitted records are
+not logged as injected. This rule applies to both recalled memories and the additional
+open-todo section, without changing passive ACT-R behavior.
 
 **How to configure** (`SpontaneousConfig`):
 
@@ -300,8 +324,8 @@ def my_llm_reconciler(cluster):                 # list[Memory] (old->new) -> (cu
     ...
 ```
 
-See `examples/memory_bench/reflecting.py` (`make_llm_reasoner`) and `longmemeval.py`
-(`make_llm_reconciler`) for working implementations.
+The stubs above are the contract. [`examples/quickstart/12_memory.py`](../../../../examples/quickstart/12_memory.py)
+shows the deterministic (no-LLM) reflection path.
 
 **When does reflection help?** Empirically (real gpt-5.4):
 
@@ -397,8 +421,9 @@ agent.event_manager.on("MemoryWritten", lambda e: print("wrote", e.memory_id, e.
 
 ## When does memory help?
 
-Measured with real gpt-5.4 + text-embedding-3-large (see
-[`examples/memory_bench/`](../../../examples/memory_bench/)):
+Measured internally with gpt-5.4 + text-embedding-3-large (the bench harness is
+not published in this repository). For a runnable offline demo see
+[`examples/quickstart/12_memory.py`](../../../../examples/quickstart/12_memory.py):
 
 | demo | what it isolates | result |
 |---|---|---|
@@ -446,5 +471,5 @@ Tests: [`tests/memory/`](../../tests/memory/).
 - `numpy`/`sqlite-vec` backends are exact/brute-force — fine to ~10⁵ vectors; beyond
   that prefer a Chroma backend.
 
-See [`examples/memory_bench/`](../../../examples/memory_bench/) for runnable
-benchmarks and measured behavior.
+See [`examples/quickstart/12_memory.py`](../../../../examples/quickstart/12_memory.py)
+for a runnable demo.

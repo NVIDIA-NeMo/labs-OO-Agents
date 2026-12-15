@@ -19,7 +19,8 @@ uv run python scripts/capability_ab.py main HEAD \
   --parallel 40
 ```
 
-Without `--models`, the runner uses `agent_models` from the selected config.
+Without `--models`, the runner uses `agent_models` from the candidate revision's
+selected config. Run this developer script on POSIX (Linux, macOS, or WSL 2).
 Use `--require-clean` in automation when review findings should produce a
 non-zero exit code. Infrastructure-invalid arms always fail.
 
@@ -45,10 +46,21 @@ Runs are fresh by default. `--reuse` reuses an arm only when its revision,
 config content, models, repetitions, concurrency, filters, timeout, and cache
 settings match its recorded signature. Candidate-first order matches the
 release workflow; use `--base-first` when desired and record the choice.
+Each signature names its exact result file; cached results are validated again
+before comparison. Reports identify reused arms.
+
+The runner copies `--env-file` (by default the caller's `.env`, if present)
+into each temporary worktree with mode `0600`. Worktrees and their copied
+credentials are removed when the comparison exits.
 
 ## Release integration
 
-`scripts/make_release.py` calls the same `run_ab()` implementation with the
-release model matrix, policy thresholds, and result reuse enabled. The release
-script remains responsible for version tags, builds, human approval, GitHub
-release creation, and publishing; it no longer owns a separate A/B engine.
+`scripts/make_release.py` uses the same result parser, comparison policy, and
+report generator. It retains its release-specific execution path: strict CI
+uses fresh locked environments, the same explicit model wheel in each arm,
+alias checks, timeouts, and private evidence manifests. Advisory findings remain
+separate from the stable-tier hard gate. The release script prepares a draft;
+a human publishes it in GitHub.
+
+The standalone runner compares source checkouts and supports exploratory local
+dependencies and shared configs. It does not replace the strict release gate.

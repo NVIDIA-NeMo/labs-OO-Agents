@@ -5,6 +5,8 @@
 ### Root-level tests
 Broad framework tests: metaclass behavior, event system, sandbox, error formatting, actor, decorator/strategy wiring, method definition, media handling, storage compatibility, skill registry, visibility, and module imports.
 
+`test_windows_platform.py` covers the native-Windows policy: the import-time refusal and `NOOA_SKIP_PLATFORM_CHECK`, and the `PosixOnlyFeatureError` guards. Its subprocess tests run `scripts/windows_smoke.py` under `scripts/winsim.py`, which hides POSIX-only modules, signals and os functions on Linux and sets `sys.platform = "win32"`. It is a simulation; real Windows runs in CI (`windows-core-smoke`, `.github/workflows/wsl.yml`).
+
 ### `agentdoc/` - Agent documentation and visibility
 `doc(self)` rendering, visibility rules, referenced types, annotated parameters and fields, truncating `pformat`/`pprint`, metadata, protocols, and fixture modules under `agentdoc/fixtures/`.
 
@@ -53,9 +55,6 @@ Provider compatibility checks across model backends and API shapes.
 ### `runtime/` - Runtime internals
 Context building, event manager, code execution, hooks, pure Python executor/REPL, structured output executor, async deadlock prevention, span relationships, truncation behavior, and runtime evaluation.
 
-### `runtime/sandbox/` - Sandbox executor
-Sandbox executor behavior, broker deadlines, CodeAct sandbox integration, guard enforcement, sandbox config, nested async proxies, read-only module state, teardown behavior, and implicit return handling.
-
 ### `storage/` - Storage backends
 In-memory storage, snapshot markers, serialization, snapshot variables, and snapshot persistence.
 
@@ -101,7 +100,6 @@ Viewer main routes, journal and OTLP stores, OTLP ingest, stress coverage, image
 ```bash
 uv run pytest                          # all tests
 uv run pytest tests/runtime/ -v        # single directory
-uv run pytest tests/runtime/sandbox/   # nested runtime area
 uv run pytest tests/test_metaclass.py  # single file
 uv run pytest -k "test_codeact" -v     # by name pattern
 ```

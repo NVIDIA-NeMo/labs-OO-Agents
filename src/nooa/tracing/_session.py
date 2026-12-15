@@ -23,10 +23,16 @@ asyncio task gets its own value. Concurrent multi-session callers
 per-task attribution without any extra bookkeeping.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 from openinference.semconv.trace import SpanAttributes
 from opentelemetry import context as otel_context
 
 _KEY = SpanAttributes.SESSION_ID
+# Extra span attributes carried in the OTel context; SessionSpanProcessor
+# stamps them on every span started there (e.g. which Atom child session ran).
+_ATTRIBUTES_KEY = "nooa.span_attributes"
 
 
 def set_session(session_id: str | None) -> None:
@@ -46,9 +52,44 @@ def set_session(session_id: str | None) -> None:
     otel_context.attach(new_ctx)
 
 
-def get_session() -> str | None:
-    """Get the current session ID for this async context (``None`` if unset)."""
-    value = otel_context.get_value(_KEY)
+def get_session(context: otel_context.Context | None = None) -> str | None:
+    """The session ID carried by ``context`` (default: the current one; ``None`` if unset)."""
+    value = otel_context.get_value(_KEY, context)
     if not value:
         return None
     return str(value)
+
+
+@contextmanager
+def session_scope(session_id: str | None) -> Iterator[None]:
+    """Set a task-local trace session and restore its previous value on exit."""
+
+    value = "" if session_id is None else session_id
+    context = otel_context.set_value(_KEY, value, otel_context.get_current())
+    token = otel_context.attach(context)
+    try:
+        yield
+    finally:
+        otel_context.detach(token)
+
+
+def with_span_attributes(
+    attributes: dict[str, str | int | float | bool], context: otel_context.Context | None = None
+) -> otel_context.Context:
+    """Return ``context`` (default: the current one) carrying extra span attributes.
+
+    They are merged over any attributes the context already carries (a
+    key set later wins), and :class:`SessionSpanProcessor` stamps them on
+    every span started in a context derived from the returned one.
+    """
+    base = otel_context.get_current() if context is None else context
+    merged = {**get_span_attributes(base), **attributes}
+    return otel_context.set_value(_ATTRIBUTES_KEY, merged, base)
+
+
+def get_span_attributes(
+    context: otel_context.Context | None = None,
+) -> dict[str, str | int | float | bool]:
+    """The extra span attributes carried by ``context`` (default: the current one)."""
+    value = otel_context.get_value(_ATTRIBUTES_KEY, context)
+    return dict(value) if isinstance(value, dict) else {}
