@@ -241,7 +241,7 @@ def command(
 
         ctx.exit(run_terminal_sign_in(sign_in))
     reserve_stdio_for_acp()
-    from nooa.secrets import load_secrets_into_env
+    from nooa_atom.acp.terminal_auth import load_saved_secrets
 
     # Only the starting model; the client changes it with session/set_config_option.
     model = os.environ.get("NOOA_MODEL") or None
@@ -274,7 +274,8 @@ def command(
 
     # The project layer of secrets.yaml comes from the launch directory; an
     # untrusted one must not set keys (nooa.workspace_trust).
-    load_secrets_into_env(include_project=launch_project_trusted())
+    # Remember which keys came from the file: a later sign-in may replace them.
+    load_saved_secrets(include_project=launch_project_trusted())
     nvidia_api_key = os.getenv("NVIDIA_API_KEY")
 
     def llm_factory(alias: str | None, workspace: Path) -> Any:

@@ -6,6 +6,7 @@ The wizard itself is mocked; nothing here touches the network.
 """
 
 import json
+import os
 import time
 
 import click
@@ -465,6 +466,80 @@ async def test_an_alias_the_workspace_cannot_use_is_reported_not_switched_to(
     await _connect_prompt(adapter, session_id)
     assert adapter.session(session_id).info.model == "first"
     assert "not in the model configuration" in "".join(client.texts(AgentMessageChunk, session_id))
+
+
+async def test_a_fresh_save_of_the_current_alias_rebuilds_its_client(
+    make_adapter, workspace, client, user_dir, monkeypatch
+):
+    from nooa_atom.acp import server
+
+    _save_user_model(user_dir, "first")
+    adapter = await make_adapter(
+        ScriptedModels({None: []}), capabilities=TERMINAL, llm_factory=WorkspaceDefault()
+    )
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    session = adapter.session(session_id)
+    session.info.model = "first"
+    calls = []
+    monkeypatch.setattr(server, "reload_saved_secrets", lambda: calls.append("secrets") or [])
+    set_model = session.set_model
+
+    async def recording(alias):
+        calls.append(alias)
+        await set_model(alias)
+
+    monkeypatch.setattr(session, "set_model", recording)
+    # The wizard replaced the entry of the session's own alias.
+    _save_user_model(user_dir, "first", model="openai/replaced")
+    terminal_auth.write_result("first", "openai/replaced", "")
+    await _connect_prompt(adapter, session_id)
+    assert calls == ["secrets", "first"]
+    assert "This session uses it from now on." in "".join(
+        client.texts(AgentMessageChunk, session_id)
+    )
+
+
+async def test_a_saved_alias_another_file_shadows_is_reported_not_switched_to(
+    make_adapter, workspace, client, user_dir, tmp_path, monkeypatch
+):
+    _save_user_model(user_dir, "first")
+    adapter = await make_adapter(
+        ScriptedModels({None: []}), capabilities=TERMINAL, llm_factory=WorkspaceDefault()
+    )
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    shadow = tmp_path / "team.yaml"
+    shadow.write_text(yaml.safe_dump({"models": {"second": {"model_name": "openai/team"}}}))
+    monkeypatch.setenv("NEMO_OO_LLM_CONFIG", str(shadow))
+    config = yaml.safe_load((user_dir / "llm_config.yaml").read_text())
+    config["models"]["second"] = {"model_name": "openai/second", "api_key_env": "K"}
+    (user_dir / "llm_config.yaml").write_text(yaml.safe_dump(config))
+    terminal_auth.write_result("second", "openai/second", "")
+    await _connect_prompt(adapter, session_id)
+    assert adapter.session(session_id).info.model != "second"
+    text = "".join(client.texts(AgentMessageChunk, session_id))
+    assert f"did not switch: {shadow.resolve()} also defines second" in text
+    assert "uses it from now on" not in text
+
+
+def test_reloading_the_saved_secrets_takes_a_new_or_replaced_key(tmp_path, monkeypatch):
+    secrets = tmp_path / "secrets.yaml"
+    monkeypatch.setenv("NEMO_OO_SECRETS", str(secrets))
+    secrets.write_text(yaml.safe_dump({"env": {"FROM_FILE": "old"}}))
+    monkeypatch.delenv("FROM_FILE", raising=False)
+    monkeypatch.delenv("NEW_KEY", raising=False)
+    monkeypatch.setenv("FROM_SHELL", "shell")
+    monkeypatch.setattr(terminal_auth, "_from_secrets", set())
+    terminal_auth.load_saved_secrets(include_project=False)
+    assert os.environ["FROM_FILE"] == "old"
+    # A sign-in in another process saves a replaced key and a new one.
+    secrets.write_text(
+        yaml.safe_dump({"env": {"FROM_FILE": "new", "NEW_KEY": "k", "FROM_SHELL": "file"}})
+    )
+    assert sorted(terminal_auth.reload_saved_secrets()) == ["FROM_FILE", "NEW_KEY"]
+    assert os.environ["FROM_FILE"] == "new" and os.environ["NEW_KEY"] == "k"
+    assert os.environ["FROM_SHELL"] == "shell"
+    monkeypatch.delenv("FROM_FILE")
+    monkeypatch.delenv("NEW_KEY")
 
 
 class _PickedSource:

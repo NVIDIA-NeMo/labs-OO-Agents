@@ -107,6 +107,32 @@ def test_sources_load_once_and_bad_ones_are_skipped(monkeypatch, caplog):
     assert model_sources.find_source("missing") is None
 
 
+def test_a_source_whose_property_raises_is_skipped(monkeypatch, caplog):
+    class Raising:
+        name = "Raising"
+        description = "d"
+
+        @property
+        def id(self):
+            raise RuntimeError("no id")
+
+        def models(self, workspace):
+            return {}
+
+        def sign_in(self):
+            return None
+
+    _entry_points(
+        monkeypatch,
+        EntryPoint("raising", lambda: Raising),
+        EntryPoint("good", lambda: Source("hub")),
+    )
+    with caplog.at_level(logging.WARNING, logger=model_sources.__name__):
+        sources = model_sources.model_sources()
+    assert [source.id for source in sources] == ["hub"]
+    assert "Skipped model source raising" in caplog.text
+
+
 def test_a_source_class_is_instantiated(monkeypatch):
     class Hub:
         id = "hub"
@@ -316,6 +342,68 @@ def test_sign_in_without_a_model_saves_nothing(
     assert not (isolated / terminal_auth.RESULT_FILE).exists()
     if isinstance(outcome, BaseException):
         assert "bad key" in result.output
+
+
+def _user_models():
+    from nooa import paths
+
+    return yaml.safe_load(paths.get_user_dir("llm_config.yaml").read_text())["models"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "code", "model"), [("n\n", 1, "custom"), ("y\n", 0, "openai/b")]
+)
+def test_sign_in_asks_before_it_replaces_a_saved_entry(
+    monkeypatch, isolated, no_server, answer, code, model
+):
+    from nooa_atom.acp.cli import command
+
+    from nooa import paths
+
+    path = paths.get_user_dir("llm_config.yaml")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump({"models": {"hub-b": {"model_name": "custom"}}}))
+    _install(monkeypatch, PickingSource())
+    result = click.testing.CliRunner().invoke(
+        command, ["--sign-in", "hub"], input="hub-b\n" + answer
+    )
+    assert result.exit_code == code, result.output
+    assert "already has hub-b. Replace it?" in result.output
+    assert _user_models()["hub-b"]["model_name"] == model
+    assert (isolated / terminal_auth.RESULT_FILE).exists() == (code == 0)
+
+
+def test_save_model_passes_the_entry_it_saw_and_asks_again_after_a_change(monkeypatch, isolated):
+    from nooa import paths
+    from nooa.unifiedllm import connect
+
+    path = paths.get_user_dir("llm_config.yaml")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump({"models": {"other": {"model_name": "x"}}}))
+    seen = []
+    write = connect.write
+
+    def racing_write(entry, target, *, alias, expected_alias):
+        seen.append(expected_alias)
+        if len(seen) == 1:
+            # Someone saves the alias between the read and the write.
+            write({"model_name": "openai/raced"}, target, alias=alias)
+        return write(entry, target, alias=alias, expected_alias=expected_alias)
+
+    monkeypatch.setattr(connect, "write", racing_write)
+    monkeypatch.setattr(click, "confirm", lambda *a, **k: True)
+    entry = {"model_name": "openai/b", "api_base": "https://hub.test/v1"}
+    assert terminal_auth.save_model("hub-b", entry) == path
+    assert seen[0] is connect.ALIAS_MISSING
+    assert seen[1]["model_name"] == "openai/raced"
+    assert _user_models()["hub-b"] == connect.saved_entry(entry)
+
+
+def test_save_model_does_not_ask_to_replace_the_same_entry(monkeypatch, isolated):
+    entry = {"model_name": "openai/b", "api_base": "https://hub.test/v1"}
+    terminal_auth.save_model("hub-b", entry)
+    monkeypatch.setattr(click, "confirm", lambda *a, **k: pytest.fail("asked"))
+    assert terminal_auth.save_model("hub-b", entry) is not None
 
 
 def test_sign_in_lets_ctrl_c_through(monkeypatch, isolated):

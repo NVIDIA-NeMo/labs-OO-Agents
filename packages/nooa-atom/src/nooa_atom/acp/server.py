@@ -88,7 +88,13 @@ from nooa_atom.acp.protocol import (
 )
 from nooa_atom.acp.recover import COMMAND as RECOVER
 from nooa_atom.acp.recover import recover
-from nooa_atom.acp.terminal_auth import auth_method_ids, is_auth_method, supports_terminal_auth
+from nooa_atom.acp.terminal_auth import (
+    auth_method_ids,
+    is_auth_method,
+    reload_saved_secrets,
+    shadowing_file,
+    supports_terminal_auth,
+)
 from nooa_atom.acp.terminal_auth import consume_result as consume_connect_result
 from nooa_atom.acp.terminal_auth import describe_result as describe_connect_result
 from nooa_atom.agent.slash_commands import RESERVED_COMMAND_NAMES
@@ -1241,17 +1247,29 @@ class AtomACPAgent:
         """Switch ``session`` to the alias the wizard saved and resend the config options.
 
         The user just chose that model, so the session uses it from its next
-        turn on (as if picked in the model menu); the new alias is in the
-        ``model`` option either way. Returns the text that says so (empty
-        without a result).
+        turn on (as if picked in the model menu), also when the alias is
+        the session's own (the save may have replaced its entry); the client
+        is built after the saved keys are read again, so a key the sign-in
+        saved is used without a restart. When a higher-priority file defines
+        the same alias, the session does not switch and the text names that
+        file. Returns the text that says what happened (empty without a
+        result).
         """
         if result is None:
             return ""
         text = describe_connect_result(result)
-        alias = self._connected_alias(session.options.workspace, result)
+        workspace = session.options.workspace
+        alias = self._connected_alias(workspace, result)
+        shadow = shadowing_file(alias, workspace) if alias is not None else None
         if alias is None:
-            text += f" It is not in the model configuration of {session.options.workspace}."
-        elif alias != session.info.model:
+            text += f" It is not in the model configuration of {workspace}."
+        elif shadow is not None:
+            text += (
+                f" This session did not switch: {shadow} also defines {alias} and takes"
+                " precedence, so that entry would be used instead."
+            )
+        else:
+            reload_saved_secrets()
             try:
                 await session.set_model(alias)
             except SessionClosedError:
@@ -1263,8 +1281,6 @@ class AtomACPAgent:
                 text += f" This session could not switch to it: {exc}"
             else:
                 text += " This session uses it from now on."
-        else:
-            text += " This session uses it."
         bridge.publish(
             ConfigOptionUpdate(
                 session_update="config_option_update",

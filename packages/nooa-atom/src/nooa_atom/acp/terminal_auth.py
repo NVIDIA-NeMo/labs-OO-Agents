@@ -193,6 +193,77 @@ def describe_result(result: dict) -> str:
     return text + "."
 
 
+# ---- saved keys --------------------------------------------------------------
+
+_from_secrets: set[str] = set()
+"""Variables this process took from ``secrets.yaml`` (not from its launch environment)."""
+_project_secrets = False
+"""Whether the project layer of ``secrets.yaml`` was loaded at start."""
+
+
+def load_saved_secrets(*, include_project: bool) -> list[str]:
+    """Load ``secrets.yaml`` into the environment at start, remembering which variables it set.
+
+    A variable of the launch environment keeps its value (as
+    ``nooa.secrets.load_secrets_into_env``). Returns the names it set.
+    """
+    global _project_secrets
+    from nooa.secrets import load_secrets_into_env
+
+    _project_secrets = include_project
+    applied = load_secrets_into_env(include_project=include_project)
+    _from_secrets.update(applied or ())
+    return applied
+
+
+def reload_saved_secrets() -> list[str]:
+    """Take the keys a sign-in in another process saved, before a client is built for its model.
+
+    A variable that is missing, or that this process took from
+    ``secrets.yaml``, gets the file's current value, so a new or replaced
+    key is used without a restart. A variable of the launch environment
+    still wins. Returns the names it set or changed. Never raises.
+    """
+    from nooa.layered_config import load_layered_yaml
+
+    try:
+        merged = load_layered_yaml(
+            "secrets.yaml", "NEMO_OO_SECRETS", include_project=_project_secrets
+        )
+    except Exception:
+        return []
+    env = merged.get("env") if isinstance(merged, dict) else None
+    if not isinstance(env, dict):
+        return []
+    changed: list[str] = []
+    for name, value in env.items():
+        key = str(name)
+        if value is None or (key in os.environ and key not in _from_secrets):
+            continue
+        if os.environ.get(key) != str(value):
+            os.environ[key] = str(value)
+            changed.append(key)
+        _from_secrets.add(key)
+    return changed
+
+
+def shadowing_file(alias: str, workspace: Path) -> Path | None:
+    """The configuration file whose ``alias`` wins over the entry just saved in the user file.
+
+    ``None`` when ``workspace`` resolves ``alias`` to the user file's entry,
+    or the user file has no entry for it (a source model).
+    """
+    from nooa_atom.workspace.models import _read_models, llm_config_files, workspace_models
+
+    saved = _saved_entry(alias)
+    if not saved or workspace_models(workspace).get(alias) == saved:
+        return None
+    return next(
+        (path for path in reversed(llm_config_files(workspace)) if alias in _read_models(path)),
+        None,
+    )
+
+
 # ---- the wizard ------------------------------------------------------------
 
 
@@ -245,18 +316,46 @@ def ask_secret(label: str) -> str:
     return prompts.prompt(label, hide_input=True, default="", show_default=False).strip()
 
 
-def save_model(alias: str, entry: dict[str, Any]) -> Path:
+def _file_models(path: Path) -> dict:
+    """The ``models`` mapping of ``path`` as written (``null`` entries kept); ``{}`` when missing."""
+    import yaml
+
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    models = data.get("models") if isinstance(data, dict) else None
+    return models if isinstance(models, dict) else {}
+
+
+def save_model(alias: str, entry: dict[str, Any]) -> Path | None:
     """Write ``entry`` as ``alias`` into the user ``llm_config.yaml``, as ``nooa connect`` saves it.
 
-    Only this alias is replaced; other entries and comments are kept.
-    Returns the file's path.
+    Only this alias is replaced; other entries and comments are kept. An
+    existing, different entry of ``alias`` is replaced only after the user
+    confirms (``None`` when they decline). The write passes the entry the
+    user saw as ``expected_alias``; when the file changed meanwhile, the
+    entry is read again and the user is asked again. Returns the file's path.
     """
+    import click
+
     from nooa import paths
     from nooa.unifiedllm import connect
 
     path = paths.get_user_dir("llm_config.yaml")
-    connect.write(entry, path, alias=alias)
-    return path
+    while True:
+        target = connect.alias_target(_file_models(path), alias)
+        if target is not connect.ALIAS_MISSING and target != connect.saved_entry(entry):
+            if not click.confirm(f"{path} already has {alias}. Replace it?", default=False):
+                return None
+        try:
+            connect.write(entry, path, alias=alias, expected_alias=target)
+        except ValueError as exc:
+            if "Alias changed since review" not in str(exc):
+                raise
+            click.echo(f"{alias} changed in {path} meanwhile; reading it again.", err=True)
+            continue
+        return path
 
 
 def choose_model(source_name: str, models: dict[str, Any], default: str) -> str:
@@ -320,6 +419,9 @@ def run_terminal_sign_in(source_id: str) -> int:
         except Exception as exc:
             click.echo(f"Could not save {alias}: {exc}", err=True)
             return 1
+        if path is None:
+            click.echo(f"Kept the saved {alias}; nothing was set up.", err=True)
+            return 1
         click.echo(f"Saved {alias} in {path}.")
     else:
         entry = {}
@@ -343,8 +445,11 @@ __all__ = [
     "consume_result",
     "describe_result",
     "is_auth_method",
+    "load_saved_secrets",
+    "reload_saved_secrets",
     "run_terminal_connect",
     "run_terminal_sign_in",
+    "shadowing_file",
     "source_method_id",
     "supports_terminal_auth",
     "write_result",
