@@ -1756,7 +1756,13 @@ class ActorRuntime:
                         # statements live — line-prefixing made them dead code.
                         # This preserves comments and line structure.
                         original_line = code_lines[last_line_no - 1]
-                        col = last_stmt.col_offset
+                        # ast reports col_offset in UTF-8 BYTES, not characters. With a
+                        # non-ASCII character earlier on the line (an en dash or a degree
+                        # sign in a string), the byte offset lands inside the statement
+                        # and the cell fails with a SyntaxError the model never wrote.
+                        col = len(
+                            original_line.encode("utf-8")[: last_stmt.col_offset].decode("utf-8")
+                        )
                         code_lines[last_line_no - 1] = (
                             f"{original_line[:col]}return {original_line[col:]}"
                         )

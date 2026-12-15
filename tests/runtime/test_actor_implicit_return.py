@@ -67,3 +67,23 @@ async def test_unwrapped_path_regression():
     result = await runtime.execute_code("self.record('a'); self.record('b')")
     assert result.error is None
     assert agent.calls == ["a", "b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text", ["213\u2013215", "2.7 \u00b0C", "\u65e5\u672c\u8a9e", "\U0001f600"]
+)
+async def test_non_ascii_before_the_last_statement_keeps_the_rewrite_in_place(text):
+    """ast counts columns in UTF-8 bytes; the rewrite must insert at the character.
+
+    With the byte offset used as a character index, ``note('2.7 °C'); self.record('b')``
+    became ``...; sreturn elf.record('b')``: a SyntaxError for code the model never wrote.
+    """
+    agent = _RecorderAgent()
+    runtime = ActorRuntime(agent)
+    result = await runtime.execute_code(
+        f"self.record({text!r}); self.record('b')", wrap_in_function=True
+    )
+    assert result.error is None, f"cell errored: {result.error}"
+    assert agent.calls == [text, "b"]
+    assert result.returned_value == "recorded:b"
