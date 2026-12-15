@@ -760,13 +760,16 @@ wheels = [
 
 [[package]]
 name = "nooa"
-version = "0.0.9.dev62"
-source = { git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=8229922d7274628c9be83f745589b40852680d60#8229922d7274628c9be83f745589b40852680d60" }
+version = "0.0.14.dev712"
+source = { git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=0489a5d7496474ca35d926015f01fdcb19a00423#0489a5d7496474ca35d926015f01fdcb19a00423" }
 dependencies = [
+    { name = "anyio" },
+    { name = "filelock", marker = "sys_platform == 'win32'" },
     { name = "httpx" },
     { name = "litellm" },
     { name = "openinference-instrumentation-litellm" },
     { name = "pydantic" },
+    { name = "urllib3" },
 ]
 
 [package.optional-dependencies]
@@ -797,7 +800,7 @@ runner = [
 requires-dist = [
     { name = "cybergym", extras = ["server"], marker = "extra == 'runner'", git = "https://github.com/sunblaze-ucb/cybergym.git" },
     { name = "docker", marker = "extra == 'runner'", specifier = ">=7.1.0" },
-    { name = "nooa", extras = ["tracing"], git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=8229922d7274628c9be83f745589b40852680d60" },
+    { name = "nooa", extras = ["tracing"], git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=0489a5d7496474ca35d926015f01fdcb19a00423" },
     { name = "pydantic", specifier = ">=2.14.2" },
 ]
 provides-extras = ["runner"]
