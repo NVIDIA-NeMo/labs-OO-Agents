@@ -182,7 +182,13 @@ def test_atom_limits_defaults_and_validation():
     assert effective(AtomLimits) == AtomLimits(
         max_job_tail=20_000, instructions_file_chars=100_000, instructions_total_chars=200_000
     )
-    for name in ("max_job_tail", "instructions_file_chars", "instructions_total_chars"):
+    assert effective(AtomLimits).status_line_chars == 200
+    for name in (
+        "max_job_tail",
+        "instructions_file_chars",
+        "instructions_total_chars",
+        "status_line_chars",
+    ):
         with pytest.raises(ValueError, match=name):
             AtomLimits(**{name: 0})
 

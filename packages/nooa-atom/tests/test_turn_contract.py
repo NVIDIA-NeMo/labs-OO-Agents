@@ -57,6 +57,15 @@ def test_finished_wraps_the_task_result_for_callers():
     assert agent_module.finished(bare).explanation == "Task finished."
 
 
+def test_finished_cuts_a_long_status_line_and_keeps_the_result_whole():
+    report = "x" * 250 + "\nMore."
+    result = TaskResult(solution_description="s", evidence="e", how_to_verify="v", report=report)
+    done = agent_module.finished(result)
+    # AtomLimits.status_line_chars (200) kept, then render_output's notice on the same line.
+    assert done.explanation == "x" * 200 + " [... 50 chars omitted; full output not kept]"
+    assert done.result is result and done.result.report == report
+
+
 def test_unknown_policy_raises():
     with pytest.raises(ValueError, match="unknown policy"):
         contract_for("batch")

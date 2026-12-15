@@ -27,15 +27,18 @@ from typing import Annotated, Any, ClassVar
 # Subagent work, and Context/strategy/PredictStrategy for skill and method writing.
 from nooa import Context, hidden, strategy
 from nooa.agentdoc import doc, spec
+from nooa.config import effective
 from nooa.errors import hints as _hints
 from nooa.interactive import Done, NeedInput, Waiting
 from nooa.runtime.context_vars import capture_overflow
 from nooa.runtime.execution_namespace import ExecutionNamespace
+from nooa.snapshot import cut, render_output
 from nooa.strategies import CodeActV2, PredictStrategy  # noqa: F401
 from nooa_atom.agent.prefill import NotificationPrefill as _NotificationPrefill
 from nooa_atom.agent.work_manager import Job, JobEvent, Throttle, WorkManager
 from nooa_atom.agent.work_shell import CommandResult, Shell
 from nooa_atom.agent.work_subagent import Question, Subagent, note_running_job
+from nooa_atom.limits import AtomLimits
 from nooa_atom.session.items import TaskResult  # noqa: F401
 from nooa_atom.skills.manager import SkillManager, call_form
 from nooa_atom.tools.repo_tools import RepoTools
@@ -534,12 +537,14 @@ def finished(result: TaskResult) -> Done:
 
     The model returns the ``TaskResult`` itself; its caller (a parent, the
     session, a gym harness) reads ``done.result`` as before. The status line is
-    the report's first line, else the solution description's.
+    the report's first line, else the solution description's, cut to
+    ``AtomLimits.status_line_chars`` (``nooa.config.effective``) with the
+    omission notice on the same line.
     """
     lines = (result.report or result.solution_description).strip().splitlines()
     status = lines[0].strip() if lines else ""
-    if len(status) > 200:
-        status = status[:199] + "…"
+    head = effective(AtomLimits).status_line_chars
+    status = " ".join(render_output(cut(status, head=head, tail=0)).splitlines())
     return Done(explanation=status or "Task finished.", result=result)
 
 
