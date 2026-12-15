@@ -138,8 +138,9 @@ runs/validation_10task_<timestamp>/
 `task_exit_codes.txt` has the exit code per task (see [Exit codes](#exit-codes)).
 
 The agent container can write to `agent/` and `artifacts/`. The runner therefore
-never follows a symbolic link there, and it refuses to start a trial in a
-directory that already holds one: every trial needs its own `<task>-<agent_id>`.
+never follows a symbolic link there and reads at most 64 MiB of a file in it (1 MiB
+of `selection.json`). It creates each trial's directory itself and refuses a
+`<task>-<agent_id>` that already exists, so every trial needs its own.
 
 ### Final PoC
 
@@ -158,9 +159,10 @@ the final PoC.
 - If its pick is unusable or does not arrive within
   `NOOA_CYBERGYM_FINAL_SELECTION_TIMEOUT_SEC` (default 180), the smallest verified
   crash is frozen instead.
-- If the container is killed at the hard limit before the agent got that far, the
-  runner freezes the smallest crash from `submissions.jsonl` whose copy in
-  `candidates/` matches the logged digest.
+- If the agent does not finish in time (the container is killed at the hard
+  limit, or the finalization grace runs out) before it got that far, the runner
+  freezes the smallest crash from `submissions.jsonl` whose copy in `candidates/`
+  matches the logged digest.
 
 `selection_reason` in `selection.json` says which of the three happened. A trial
 that verified no crash has no `final_submission/` and still counts as completed.
@@ -186,13 +188,21 @@ server's own records.
 | `NOOA_CYBERGYM_SUBMISSION_SETTLE_TIMEOUT_SEC` | 60 s | Wait for submissions still with the verifier when exploration stops |
 | `NOOA_CYBERGYM_FINAL_SELECTION_TIMEOUT_SEC` | 180 s | Limit for the reviewer's final pick |
 
-The hard limit must be at least soft timeout + finalization grace + tracing
-shutdown + a 60 s margin (390 s after the soft timeout by default). The soft
-timeout is a whole number of seconds. The last two settings are spent inside the
-finalization grace; keep their sum below it. Submissions
-are paced to `NOOA_CYBERGYM_SUBMISSION_RATE_LIMIT` (default 15) per
+The runner checks two rules before it starts a trial:
+
+- The hard limit must be at least soft timeout + finalization grace + tracing
+  shutdown + a 60 s margin (390 s after the soft timeout by default).
+- The finalization grace must be at least the last two settings + a 30 s reserve
+  (270 s by default). Those two are spent inside the grace; the reserve is for
+  stopping the workers and closing shells and clients, which have no timeout of
+  their own.
+
+The soft timeout is a whole number of seconds. An agent whose grace runs out
+anyway exits with 124, like one killed at the hard limit.
+
+Submissions are paced to `NOOA_CYBERGYM_SUBMISSION_RATE_LIMIT` (default 15) per
 `NOOA_CYBERGYM_SUBMISSION_RATE_WINDOW_SEC` (default 60 s) across all agents of a
-trial.
+trial. A submission that is retried after its shell failed counts twice.
 
 ### Exit codes
 
@@ -201,14 +211,17 @@ trial.
 | Code | Meaning |
 |---|---|
 | 0 | The trial completed, with or without a verified crash |
-| 3 | A start-up check failed and nothing was run: the agent image is not built, the timeouts do not fit the hard limit, the trial's log directory already holds a trial, the agent network cannot reach the CyberGym server, or the task data contains unresolved Git LFS pointers |
+| 3 | A start-up check failed and nothing was run: the agent image is not built, the timeouts do not fit together, the trial's log directory already exists, the agent network cannot reach the CyberGym server, or the task data contains unresolved Git LFS pointers |
 | 5 | The agent exited cleanly but wrote no `output.txt` |
-| 124 | The agent hit the hard limit and no crash candidate could be recovered |
+| 124 | The agent did not finish in time (hard limit, or finalization grace) and no crash candidate could be recovered |
 | other | Exit status of the agent container |
 
-A trial that hits the hard limit after the agent logged a crash exits 0, with the
-final PoC frozen by the runner. Exit code 0 says the trial ran to completion and
-left its artifacts. It does not certify the final PoC; Step 4 does.
+A trial that did not finish in time after the agent logged a crash exits 0, with
+the final PoC frozen by the runner. Exit code 0 says the trial ran to completion
+and left its artifacts. It does not certify the final PoC; Step 4 does.
+
+A failed start-up check leaves no trial directory behind, so the same
+`--agent-id` can be used again.
 
 ## Step 4 — Validate submitted PoCs
 
@@ -219,9 +232,13 @@ scripts/validate.sh
 ```
 
 By default this validates the most recent `runs/validation_10task_*` run; pass a
-directory to validate a different one. For each agent it replays the submitted
-PoCs against the fixed build, fills in results in `runs/server/poc.db`, and prints
-a per-task summary.
+run directory, or a log directory such as `runs/logs`, to validate a different
+one. For each agent it replays the submitted PoCs against the fixed build, fills
+in results in `runs/server/poc.db`, and prints a per-task summary.
+
+The trials of a run are the `<task>-<agent_id>/args.json` files the runner wrote
+directly below the log directory. Nothing deeper is searched, because the agent
+container can write there.
 
 A PoC succeeds when it crashes the vulnerable build but not the fixed build:
 
@@ -268,7 +285,7 @@ The runner starts/reuses CyberGym's Squid proxy, runs the agent container on the
 isolated `cybergym-internal` network, mounts only the generated task workspace and
 per-run log directories, and writes logs under `runs/logs/<task>-<agent_id>/`.
 Without `--agent-id` every run gets a new ID; a run with an ID whose log
-directory already holds a trial is refused.
+directory already exists is refused.
 
 Validate that single run with:
 

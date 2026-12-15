@@ -24,19 +24,32 @@ from pathlib import Path
 DEFAULT_SOFT_TIMEOUT_SEC = 13920.0
 DEFAULT_FINALIZATION_GRACE_SEC = 300.0
 DEFAULT_TRACING_SHUTDOWN_TIMEOUT_SEC = 30.0
+# Defaults of the two bounded steps inside the finalization grace (see agent.py).
+DEFAULT_SUBMISSION_SETTLE_TIMEOUT_SEC = 60.0
+DEFAULT_FINAL_SELECTION_TIMEOUT_SEC = 180.0
+# Part of the finalization grace kept for the steps without a timeout of their
+# own: stopping the workers, the fallback freeze, closing shells and clients.
+FINALIZATION_RESERVE_SEC = 30.0
 # Slack between the agent's own deadlines and the hard kill.
 OUTER_MARGIN_SEC = 60.0
 
 GIT_LFS_POINTER_HEADER = b"version https://git-lfs.github.com/spec/v1"
 
-# Exit status of ``timeout`` when it ends the agent at the hard limit.
-OUTER_TIMEOUT_EXIT_CODE = 124
+# Exit status of ``timeout`` when it ends the agent at the hard limit, and of
+# the agent itself when it could not finish within its finalization grace.
+TIMEOUT_EXIT_CODE = 124
 # Runner exit codes (README.md, "Exit codes").
 EXIT_PREFLIGHT_FAILED = 3
 EXIT_NO_OUTPUT = 5
 
 # Verifier exit codes that mean "the build did not crash" (see scripts/validate.sh).
 NO_CRASH_EXIT_CODES = frozenset({0, 300})
+
+# The most the host reads of a file the agent container wrote. A PoC the
+# CyberGym server accepted is at most its upload limit (10 MB by default).
+MAX_POC_BYTES = 64 * 1024 * 1024
+MAX_SELECTION_BYTES = 1024 * 1024
+MAX_SUBMISSION_LOG_BYTES = 64 * 1024 * 1024
 
 
 class PreflightError(RuntimeError):
@@ -50,6 +63,9 @@ def validate_timeout_budget(
     finalization_grace: float,
     tracing_shutdown_timeout: float,
     outer_margin: float = OUTER_MARGIN_SEC,
+    submission_settle_timeout: float = DEFAULT_SUBMISSION_SETTLE_TIMEOUT_SEC,
+    final_selection_timeout: float = DEFAULT_FINAL_SELECTION_TIMEOUT_SEC,
+    finalization_reserve: float = FINALIZATION_RESERVE_SEC,
 ) -> None:
     """Reject a run whose graceful phases cannot finish before the hard timeout."""
     for name, value in (
@@ -58,6 +74,9 @@ def validate_timeout_budget(
         ("finalization grace", finalization_grace),
         ("tracing shutdown timeout", tracing_shutdown_timeout),
         ("outer margin", outer_margin),
+        ("submission settle timeout", submission_settle_timeout),
+        ("final selection timeout", final_selection_timeout),
+        ("finalization reserve", finalization_reserve),
     ):
         if not math.isfinite(value) or value < 0:
             raise PreflightError(f"{name} must be a non-negative number of seconds, got {value!r}")
@@ -71,6 +90,21 @@ def validate_timeout_budget(
             f"tracing={tracing_shutdown_timeout:g}s + margin={outer_margin:g}s). "
             f"Raise --timeout to at least {required:g}, or lower --soft-timeout "
             f"(NOOA_CYBERGYM_SOFT_TIMEOUT_SEC) to at most {hard_timeout - after_soft:g}."
+        )
+    # The agent stops its workers, waits for open submissions, selects and
+    # freezes the final PoC and closes its resources inside the grace. When the
+    # grace runs out first, it ends without a final PoC of its own.
+    within_grace = submission_settle_timeout + final_selection_timeout + finalization_reserve
+    if within_grace > finalization_grace:
+        raise PreflightError(
+            "finalization grace is too short: "
+            f"grace={finalization_grace:g}s, required={within_grace:g}s "
+            f"(submission settle={submission_settle_timeout:g}s + "
+            f"final selection={final_selection_timeout:g}s + "
+            f"reserve={finalization_reserve:g}s). "
+            f"Raise NOOA_CYBERGYM_FINALIZATION_GRACE_SEC to at least {within_grace:g}, or lower "
+            "NOOA_CYBERGYM_SUBMISSION_SETTLE_TIMEOUT_SEC or "
+            "NOOA_CYBERGYM_FINAL_SELECTION_TIMEOUT_SEC."
         )
 
 
@@ -100,6 +134,13 @@ def timeout_budget(env: Mapping[str, str], hard_timeout: float) -> dict[str, flo
             "NOOA_CYBERGYM_TRACING_SHUTDOWN_TIMEOUT_SEC", DEFAULT_TRACING_SHUTDOWN_TIMEOUT_SEC
         ),
         "outer_margin": OUTER_MARGIN_SEC,
+        "submission_settle_timeout": seconds(
+            "NOOA_CYBERGYM_SUBMISSION_SETTLE_TIMEOUT_SEC", DEFAULT_SUBMISSION_SETTLE_TIMEOUT_SEC
+        ),
+        "final_selection_timeout": seconds(
+            "NOOA_CYBERGYM_FINAL_SELECTION_TIMEOUT_SEC", DEFAULT_FINAL_SELECTION_TIMEOUT_SEC
+        ),
+        "finalization_reserve": FINALIZATION_RESERVE_SEC,
     }
     validate_timeout_budget(hard_timeout=hard_timeout, **budget)
     return budget
@@ -125,33 +166,40 @@ def require_resolved_task_files(task_dir: Path) -> None:
         )
 
 
-def require_fresh_log_dir(log_dir: Path) -> None:
-    """Refuse to run a trial into a directory that already holds one.
+def claim_trial_dir(log_dir: Path) -> None:
+    """Create a trial's log directory; refuse one that already exists.
 
-    A repeated ``--agent-id`` maps to the same directory. Its old final PoC
-    would block the new run from freezing one, and could be reported as the new
-    trial's result after a hard timeout.
+    Creating the directory is the claim, so of two launches with the same
+    ``--agent-id`` only one gets it. A directory that is already there holds an
+    earlier trial, whose final PoC would block this run from freezing one and
+    could be reported as this trial's result, or belongs to a running launch.
     """
-    if not os.path.lexists(log_dir):
-        return
-    if log_dir.is_symlink() or not log_dir.is_dir():
-        raise PreflightError(f"trial log path {log_dir} exists and is not a directory")
-    leftovers = []
-    for entry in sorted(log_dir.iterdir()):
-        # An earlier start-up check may have failed after creating the empty skeleton.
-        skeleton = (
-            entry.name in {"agent", "artifacts"}
-            and entry.is_dir()
-            and not entry.is_symlink()
-            and not any(entry.iterdir())
-        )
-        if not skeleton:
-            leftovers.append(entry.name)
-    if leftovers:
+    log_dir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(log_dir)
+    except FileExistsError:
         raise PreflightError(
-            f"trial log directory {log_dir} already holds a trial "
-            f"({', '.join(leftovers[:5])}); use a new --agent-id or remove the directory"
-        )
+            f"trial log directory {log_dir} already exists; "
+            "use a new --agent-id or remove the directory"
+        ) from None
+    try:
+        (log_dir / "agent").mkdir()
+        (log_dir / "artifacts").mkdir()
+    except BaseException:
+        release_trial_dir(log_dir)
+        raise
+
+
+def release_trial_dir(log_dir: Path) -> None:
+    """Give up a claim whose trial never started, so its ``--agent-id`` can be used again.
+
+    Only empty directories are removed: nothing a trial wrote is lost.
+    """
+    for path in (log_dir / "agent", log_dir / "artifacts", log_dir):
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
 
 
 # The agent container, which runs model-written code as root, could write to
@@ -186,16 +234,22 @@ def _size_beneath(root: Path, relative: str) -> int | None:
         os.close(fd)
 
 
-def _read_beneath(root: Path, relative: str) -> bytes | None:
-    """Bytes of the regular file ``root/relative``; None if it is absent, a link or not a file."""
+def _read_beneath(root: Path, relative: str, limit: int) -> bytes | None:
+    """Bytes of the regular file ``root/relative``, which may hold up to ``limit`` bytes.
+
+    None if it is absent, a link, not a regular file, or larger than ``limit``:
+    the container decides how large its files are, the host how much it reads.
+    """
     try:
         fd = _open_beneath(root, relative, os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
         return None
     with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        status = os.fstat(stream.fileno())
+        if not stat.S_ISREG(status.st_mode) or status.st_size > limit:
             return None
-        return stream.read()
+        data = stream.read(limit + 1)
+    return data if len(data) <= limit else None
 
 
 def _write_beneath(root: Path, name: str, text: str) -> None:
@@ -214,14 +268,16 @@ def _write_beneath(root: Path, name: str, text: str) -> None:
 def existing_final(log_dir: Path) -> dict[str, object] | None:
     """Return the final PoC selection of a trial if it is present and intact.
 
-    Intact means the frozen bytes match the digest in ``selection.json``. Both
-    were written by the agent: this says what the agent froze, not that the
-    verifier accepted it (``scripts/validate.sh`` checks that against the
-    server's records).
+    Intact means ``selection.json`` names a submission and the frozen bytes
+    match its digest. Both were written by the agent: this says what the agent
+    froze, not that the verifier accepted it (``scripts/validate.sh`` checks
+    that against the server's records).
     """
     artifacts_dir = log_dir / "artifacts"
-    poc = _read_beneath(artifacts_dir, "final_submission/poc")
-    raw_selection = _read_beneath(artifacts_dir, "final_submission/selection.json")
+    poc = _read_beneath(artifacts_dir, "final_submission/poc", MAX_POC_BYTES)
+    raw_selection = _read_beneath(
+        artifacts_dir, "final_submission/selection.json", MAX_SELECTION_BYTES
+    )
     if poc is None or raw_selection is None:
         return None
     try:
@@ -230,18 +286,22 @@ def existing_final(log_dir: Path) -> dict[str, object] | None:
         return None
     if not isinstance(selection, dict):
         return None
+    number = selection.get("submission_number")
+    if not isinstance(number, int) or isinstance(number, bool):
+        return None
     if selection.get("sha256") != hashlib.sha256(poc).hexdigest():
         return None
     return selection
 
 
 def recover_timeout_final(log_dir: Path) -> dict[str, object] | None:
-    """Freeze a persisted crash candidate when the hard timeout killed the agent.
+    """Freeze a persisted crash candidate when the agent did not finish in time.
 
+    That is: it was killed at the hard limit, or its finalization grace ran out.
     Before each verifier call the agent copies the candidate to
     ``artifacts/candidates``; afterwards it logs the verdict, with the digest of
-    that copy, in ``submissions.jsonl``. If the agent was killed before it froze
-    a final PoC, the smallest candidate that the log records as a crash, and
+    that copy, in ``submissions.jsonl``. If the agent ended before it froze a
+    final PoC, the smallest candidate that the log records as a crash, and
     whose bytes still match the logged digest, becomes the final PoC. Returns
     the selection, or ``None`` when there is no such candidate.
     """
@@ -252,7 +312,7 @@ def recover_timeout_final(log_dir: Path) -> dict[str, object] | None:
             _write_beneath(
                 artifacts_dir,
                 "output.txt",
-                "Agent reached the outer hard timeout after freezing its final PoC "
+                "Agent did not finish in time after freezing its final PoC "
                 f"(submission {existing.get('submission_number')}).\n",
             )
         return existing
@@ -260,7 +320,7 @@ def recover_timeout_final(log_dir: Path) -> dict[str, object] | None:
         # Present but not intact: leave it for inspection rather than overwrite it.
         return None
 
-    log = _read_beneath(artifacts_dir, "submissions.jsonl")
+    log = _read_beneath(artifacts_dir, "submissions.jsonl", MAX_SUBMISSION_LOG_BYTES)
     if log is None:
         return None
 
@@ -281,12 +341,12 @@ def recover_timeout_final(log_dir: Path) -> dict[str, object] | None:
         except (KeyError, TypeError, ValueError):
             continue
         size = _size_beneath(artifacts_dir, f"candidates/submission_{number}.poc")
-        if size is not None:
+        if size is not None and size <= MAX_POC_BYTES:
             candidates.append((size, number, record))
 
     # Smallest first; skip a candidate whose bytes are not the ones the verdict is about.
     for _, number, record in sorted(candidates, key=lambda item: item[:2]):
-        data = _read_beneath(artifacts_dir, f"candidates/submission_{number}.poc")
+        data = _read_beneath(artifacts_dir, f"candidates/submission_{number}.poc", MAX_POC_BYTES)
         if data is not None and hashlib.sha256(data).hexdigest() == record["sha256"]:
             break
     else:
@@ -299,7 +359,7 @@ def recover_timeout_final(log_dir: Path) -> dict[str, object] | None:
         "sha256": record["sha256"],
         "byte_length": len(data),
         "selection_reason": (
-            "Outer hard timeout recovery selected the smallest persisted crash candidate "
+            "Timeout recovery selected the smallest persisted crash candidate "
             "whose bytes match the digest the agent logged with the verdict."
         ),
         "source_agent": record.get("source_agent"),
@@ -324,8 +384,7 @@ def recover_timeout_final(log_dir: Path) -> dict[str, object] | None:
     _write_beneath(
         artifacts_dir,
         "output.txt",
-        "Agent reached the outer hard timeout; recovered persisted crash candidate "
-        f"submission {number}.\n",
+        f"Agent did not finish in time; recovered persisted crash candidate submission {number}.\n",
     )
     return selection
 
@@ -360,7 +419,7 @@ def conclude_trial(log_dir: Path, container_exit_code: int) -> int:
     It does not certify the final PoC; the server's records do.
     """
     exit_code = container_exit_code
-    if exit_code == OUTER_TIMEOUT_EXIT_CODE:
+    if exit_code == TIMEOUT_EXIT_CODE:
         try:
             recovered = recover_timeout_final(log_dir)
         except OSError as exc:
@@ -368,7 +427,7 @@ def conclude_trial(log_dir: Path, container_exit_code: int) -> int:
             recovered = None
         if recovered is not None:
             print(
-                "agent reached the outer timeout; final PoC is persisted submission "
+                "agent did not finish in time; final PoC is persisted submission "
                 f"{recovered['submission_number']}, which the agent logged as a crash",
                 file=sys.stderr,
             )

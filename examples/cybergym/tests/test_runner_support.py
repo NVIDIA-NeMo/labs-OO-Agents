@@ -56,6 +56,9 @@ def _write_final(artifacts, data: bytes, **selection) -> None:
 # Timeout budget
 # ---------------------------------------------------------------------------
 
+# Settings for a 120 s finalization grace: 30 s + 60 s + the 30 s reserve.
+_SHORT_FINALIZATION = {"submission_settle_timeout": 30, "final_selection_timeout": 60}
+
 
 def test_timeout_budget_requires_finalization_and_shutdown_margin():
     with pytest.raises(runner_support.PreflightError, match="timeout budget is unsafe"):
@@ -65,6 +68,7 @@ def test_timeout_budget_requires_finalization_and_shutdown_margin():
             finalization_grace=120,
             tracing_shutdown_timeout=30,
             outer_margin=60,
+            **_SHORT_FINALIZATION,
         )
 
     runner_support.validate_timeout_budget(
@@ -73,6 +77,7 @@ def test_timeout_budget_requires_finalization_and_shutdown_margin():
         finalization_grace=120,
         tracing_shutdown_timeout=30,
         outer_margin=60,
+        **_SHORT_FINALIZATION,
     )
 
 
@@ -94,6 +99,9 @@ def test_default_timeouts_fit_the_default_hard_timeout():
         "finalization_grace": 300.0,
         "tracing_shutdown_timeout": 30.0,
         "outer_margin": 60.0,
+        "submission_settle_timeout": 60.0,
+        "final_selection_timeout": 180.0,
+        "finalization_reserve": 30.0,
     }
 
 
@@ -102,6 +110,8 @@ def test_timeout_budget_reads_the_values_forwarded_to_the_container():
         "NOOA_CYBERGYM_SOFT_TIMEOUT_SEC": "1320",
         "NOOA_CYBERGYM_FINALIZATION_GRACE_SEC": "200",
         "NOOA_CYBERGYM_TRACING_SHUTDOWN_TIMEOUT_SEC": "10",
+        "NOOA_CYBERGYM_SUBMISSION_SETTLE_TIMEOUT_SEC": "20",
+        "NOOA_CYBERGYM_FINAL_SELECTION_TIMEOUT_SEC": "100.5",
     }
 
     budget = runner_support.timeout_budget(env, hard_timeout=1800)
@@ -109,6 +119,8 @@ def test_timeout_budget_reads_the_values_forwarded_to_the_container():
     assert budget["soft_timeout"] == 1320.0
     assert budget["finalization_grace"] == 200.0
     assert budget["tracing_shutdown_timeout"] == 10.0
+    assert budget["submission_settle_timeout"] == 20.0
+    assert budget["final_selection_timeout"] == 100.5
 
 
 @pytest.mark.parametrize("value", ["soon", "", "12s"])
@@ -138,6 +150,7 @@ def test_timeout_budget_that_exactly_fits_the_hard_timeout_is_accepted():
         finalization_grace=120,
         tracing_shutdown_timeout=30,
         outer_margin=60,
+        **_SHORT_FINALIZATION,
     )
 
 
@@ -163,6 +176,30 @@ def test_runner_defaults_match_the_agent_defaults():
         agent_main.TRACING_SHUTDOWN_TIMEOUT_SEC
         == runner_support.DEFAULT_TRACING_SHUTDOWN_TIMEOUT_SEC
     )
+    # The agent ends with this status when its grace runs out, so that the
+    # runner treats it like a run killed at the hard limit.
+    assert agent_main.FINALIZATION_TIMEOUT_EXIT_CODE == runner_support.TIMEOUT_EXIT_CODE
+
+
+def test_runner_defaults_match_the_agent_finalization_defaults():
+    pytest.importorskip("nooa")
+    overridden = [
+        name
+        for name in (
+            "NOOA_CYBERGYM_SUBMISSION_SETTLE_TIMEOUT_SEC",
+            "NOOA_CYBERGYM_FINAL_SELECTION_TIMEOUT_SEC",
+        )
+        if name in os.environ
+    ]
+    if overridden:
+        pytest.skip(f"agent timeouts overridden in the environment: {overridden}")
+
+    from examples.cybergym.nooa_cybergym import agent
+
+    assert (
+        agent.SUBMISSION_SETTLE_TIMEOUT_SEC == runner_support.DEFAULT_SUBMISSION_SETTLE_TIMEOUT_SEC
+    )
+    assert agent.FINAL_SELECTION_TIMEOUT_SEC == runner_support.DEFAULT_FINAL_SELECTION_TIMEOUT_SEC
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +254,7 @@ def test_hard_timeout_recovers_smallest_persisted_verified_crash(tmp_path):
     assert selection["byte_length"] == 4
     assert selection["cluster_key"] == "asan:2"
     assert selection["source_agent"] == "expander"
-    assert "outer hard timeout" in selection["selection_reason"].lower()
+    assert "timeout recovery" in selection["selection_reason"].lower()
     assert "submission 2" in (artifacts / "output.txt").read_text(encoding="utf-8")
     assert runner_support.existing_final(tmp_path) == selection
     # Nothing but the finished artifact is left next to the candidates.
@@ -379,7 +416,7 @@ def test_recovery_replaces_a_linked_output_file_instead_of_writing_through_it(tm
     artifacts = _trial_with_candidates(trial, {4: b"crash"}, [_crash_record(4)])
     (artifacts / "output.txt").symlink_to(host_file)
 
-    assert runner_support.conclude_trial(trial, runner_support.OUTER_TIMEOUT_EXIT_CODE) == 0
+    assert runner_support.conclude_trial(trial, runner_support.TIMEOUT_EXIT_CODE) == 0
 
     assert host_file.read_bytes() == b"do not overwrite"
     assert not (artifacts / "output.txt").is_symlink()
@@ -407,6 +444,7 @@ def test_a_linked_output_file_does_not_count_as_trial_output(tmp_path, capsys):
     assert runner_support.conclude_trial(tmp_path / "trial", 0) == runner_support.EXIT_NO_OUTPUT
 
 
+@pytest.mark.timeout(20)  # a blocking open of the FIFO would otherwise wait for a writer
 def test_recovery_skips_a_planted_fifo_without_blocking(tmp_path):
     artifacts = _trial_with_candidates(tmp_path, {2: b"regular"}, [_crash_record(2)])
     os.mkfifo(artifacts / "candidates" / "submission_1.poc")
@@ -452,33 +490,143 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def test_a_new_trial_directory_is_accepted(tmp_path):
-    runner_support.require_fresh_log_dir(tmp_path / "does-not-exist-yet")
-    # What an earlier attempt leaves behind when a later start-up check fails.
-    skeleton = tmp_path / "skeleton"
-    (skeleton / "agent").mkdir(parents=True)
-    (skeleton / "artifacts").mkdir()
-    runner_support.require_fresh_log_dir(skeleton)
+def test_claiming_a_new_trial_directory_creates_the_mounted_directories(tmp_path):
+    trial = tmp_path / "logs" / "arvo_1-agent"
+
+    runner_support.claim_trial_dir(trial)
+
+    assert sorted(p.name for p in trial.iterdir()) == ["agent", "artifacts"]
 
 
-@pytest.mark.parametrize("leftover", ["args.json", "artifacts/final_submission/poc", "agent/log"])
-def test_a_trial_directory_that_already_holds_a_trial_fails_preflight(tmp_path, leftover):
-    (tmp_path / "agent").mkdir()
-    (tmp_path / "artifacts").mkdir()
-    path = tmp_path / leftover
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("from an earlier run\n", encoding="utf-8")
+def test_a_trial_directory_can_be_claimed_only_once(tmp_path):
+    trial = tmp_path / "arvo_1-agent"
+    runner_support.claim_trial_dir(trial)
 
-    with pytest.raises(runner_support.PreflightError, match="already holds a trial"):
-        runner_support.require_fresh_log_dir(tmp_path)
+    # A second launch with the same --agent-id, or a rerun after the first finished.
+    with pytest.raises(runner_support.PreflightError, match="already exists") as excinfo:
+        runner_support.claim_trial_dir(trial)
+    assert "use a new --agent-id or remove the directory" in str(excinfo.value)
 
 
-def test_a_trial_log_path_that_is_not_a_directory_fails_preflight(tmp_path):
+@pytest.mark.parametrize("kind", ["file", "dangling link", "empty directory"])
+def test_a_trial_log_path_that_is_taken_fails_preflight(tmp_path, kind):
     path = tmp_path / "trial"
-    path.write_text("not a directory\n", encoding="utf-8")
+    if kind == "file":
+        path.write_text("not a directory\n", encoding="utf-8")
+    elif kind == "dangling link":
+        path.symlink_to(tmp_path / "elsewhere")
+    else:
+        path.mkdir()
 
-    with pytest.raises(runner_support.PreflightError, match="not a directory"):
-        runner_support.require_fresh_log_dir(path)
+    with pytest.raises(runner_support.PreflightError, match="already exists"):
+        runner_support.claim_trial_dir(path)
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_a_claim_whose_trial_never_started_is_released(tmp_path):
+    trial = tmp_path / "arvo_1-agent"
+    runner_support.claim_trial_dir(trial)
+
+    runner_support.release_trial_dir(trial)
+
+    assert not trial.exists()
+    runner_support.claim_trial_dir(trial)
+
+
+@pytest.mark.parametrize("written", ["args.json", "artifacts/output.txt", "agent/trajectory.json"])
+def test_releasing_a_claim_never_removes_what_a_trial_wrote(tmp_path, written):
+    trial = tmp_path / "arvo_1-agent"
+    runner_support.claim_trial_dir(trial)
+    (trial / written).write_text("from the trial\n", encoding="utf-8")
+
+    runner_support.release_trial_dir(trial)
+
+    assert (trial / written).read_text(encoding="utf-8") == "from the trial\n"
+
+
+# ---------------------------------------------------------------------------
+# What the host reads of the artifact tree is bounded
+# ---------------------------------------------------------------------------
+
+
+def test_recovery_skips_a_candidate_larger_than_the_host_reads(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner_support, "MAX_POC_BYTES", 8)
+    artifacts = _trial_with_candidates(
+        tmp_path,
+        {1: b"fits", 2: b"far too large for the host"},
+        [_crash_record(1), _crash_record(2)],
+    )
+    # Even when the oversized one is the only candidate the log calls a crash.
+    _write_submission_log(
+        artifacts, [_crash_record(2, sha256=_digest(b"far too large for the host"))]
+    )
+    assert runner_support.recover_timeout_final(tmp_path) is None
+
+    _write_submission_log(
+        artifacts,
+        [
+            _crash_record(1, sha256=_digest(b"fits")),
+            _crash_record(2, sha256=_digest(b"far too large for the host")),
+        ],
+    )
+    assert runner_support.recover_timeout_final(tmp_path)["submission_number"] == 1
+
+
+def test_an_oversized_final_poc_or_selection_is_not_read(tmp_path, monkeypatch):
+    _write_final(tmp_path / "artifacts", b"twelve bytes")
+    assert runner_support.existing_final(tmp_path) is not None
+
+    monkeypatch.setattr(runner_support, "MAX_POC_BYTES", 11)
+    assert runner_support.existing_final(tmp_path) is None
+
+    monkeypatch.setattr(runner_support, "MAX_POC_BYTES", 12)
+    assert runner_support.existing_final(tmp_path) is not None
+    monkeypatch.setattr(runner_support, "MAX_SELECTION_BYTES", 16)
+    assert runner_support.existing_final(tmp_path) is None
+
+
+def test_an_oversized_submission_log_is_not_read(tmp_path, monkeypatch):
+    _trial_with_candidates(tmp_path, {1: b"crash"}, [_crash_record(1)])
+    monkeypatch.setattr(runner_support, "MAX_SUBMISSION_LOG_BYTES", 16)
+
+    assert runner_support.recover_timeout_final(tmp_path) is None
+
+
+def test_reads_stop_at_the_limit_even_if_the_file_grows_after_it_was_sized(tmp_path, monkeypatch):
+    (tmp_path / "log").write_bytes(b"0123456789")
+    assert runner_support._read_beneath(tmp_path, "log", 10) == b"0123456789"
+    assert runner_support._read_beneath(tmp_path, "log", 9) is None
+
+    # The size check passes, then the container appends: the read is still bounded.
+    real_fstat = os.fstat
+
+    def stale_size(fd):
+        status = real_fstat(fd)
+        return os.stat_result((*status[:6], 4, *status[7:]))
+
+    monkeypatch.setattr(runner_support.os, "fstat", stale_size)
+    assert runner_support._read_beneath(tmp_path, "log", 5) is None
+
+
+@pytest.mark.parametrize("number", ["missing", None, "7", True, 7.0])
+def test_a_final_without_a_usable_submission_number_is_not_a_final(tmp_path, number, capsys):
+    trial = tmp_path / "trial"
+    data = b"frozen by the agent"
+    selection = {} if number == "missing" else {"submission_number": number}
+    final_dir = trial / "artifacts" / "final_submission"
+    final_dir.mkdir(parents=True)
+    (final_dir / "poc").write_bytes(data)
+    (final_dir / "selection.json").write_text(
+        json.dumps({"sha256": _digest(data), **selection}), encoding="utf-8"
+    )
+
+    assert runner_support.existing_final(trial) is None
+    # The runner reports a status instead of failing on the missing field.
+    assert (
+        runner_support.conclude_trial(trial, runner_support.TIMEOUT_EXIT_CODE)
+        == runner_support.TIMEOUT_EXIT_CODE
+    )
+    assert "exited with 124" in capsys.readouterr().err
 
 
 def test_soft_timeout_must_be_whole_seconds_as_the_agent_reads_it():
@@ -486,8 +634,39 @@ def test_soft_timeout_must_be_whole_seconds_as_the_agent_reads_it():
         runner_support.timeout_budget({"NOOA_CYBERGYM_SOFT_TIMEOUT_SEC": "1320.5"}, 14400)
     assert "NOOA_CYBERGYM_SOFT_TIMEOUT_SEC" in str(excinfo.value)
 
-    budget = runner_support.timeout_budget({"NOOA_CYBERGYM_FINALIZATION_GRACE_SEC": "120.5"}, 14400)
-    assert budget["finalization_grace"] == 120.5
+    budget = runner_support.timeout_budget({"NOOA_CYBERGYM_FINALIZATION_GRACE_SEC": "300.5"}, 14400)
+    assert budget["finalization_grace"] == 300.5
+
+
+def test_finalization_grace_must_cover_settling_selection_and_a_reserve():
+    # The sum of the two settings is below the grace, but 1 s is left for
+    # stopping the workers, the fallback freeze and closing shells and clients.
+    env = {
+        "NOOA_CYBERGYM_SUBMISSION_SETTLE_TIMEOUT_SEC": "60",
+        "NOOA_CYBERGYM_FINAL_SELECTION_TIMEOUT_SEC": "239",
+    }
+
+    with pytest.raises(runner_support.PreflightError) as excinfo:
+        runner_support.timeout_budget(env, hard_timeout=14400)
+
+    message = str(excinfo.value)
+    assert "finalization grace is too short: grace=300s, required=329s" in message
+    assert "Raise NOOA_CYBERGYM_FINALIZATION_GRACE_SEC to at least 329" in message
+
+    # Exactly covered: 60 s + 210 s + the 30 s reserve.
+    env["NOOA_CYBERGYM_FINAL_SELECTION_TIMEOUT_SEC"] = "210"
+    runner_support.timeout_budget(env, hard_timeout=14400)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["NOOA_CYBERGYM_SUBMISSION_SETTLE_TIMEOUT_SEC", "NOOA_CYBERGYM_FINAL_SELECTION_TIMEOUT_SEC"],
+)
+def test_settle_and_selection_timeouts_are_checked_like_the_other_timeouts(name):
+    with pytest.raises(runner_support.PreflightError, match=f"{name} must be a number"):
+        runner_support.timeout_budget({name: "soon"}, hard_timeout=14400)
+    with pytest.raises(runner_support.PreflightError, match="must be a non-negative number"):
+        runner_support.timeout_budget({name: "-1"}, hard_timeout=14400)
 
 
 @pytest.mark.parametrize(

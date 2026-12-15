@@ -241,7 +241,7 @@ class SubmissionShellOwner:
                     if request.future.cancelled():
                         # The caller left while waiting for a slot: do not submit for nobody.
                         continue
-                    result = await self._execute_with_recovery(request.command)
+                    result = await self._execute_with_recovery(request)
                 except asyncio.CancelledError:
                     self._fail_closed(request)
                     raise
@@ -279,7 +279,7 @@ class SubmissionShellOwner:
             self._monotonic() + self._rate_limit_window_seconds,
         )
 
-    async def _execute_with_recovery(self, command: str) -> Any:
+    async def _execute_with_recovery(self, request: _ShellRequest) -> Any:
         if self._consecutive_respawns >= self._max_consecutive_respawns:
             raise SubmissionShellCircuitOpen(
                 f"submission shell circuit open after {self._consecutive_respawns} respawns"
@@ -287,8 +287,14 @@ class SubmissionShellOwner:
 
         last_error: BaseException | None = None
         for attempt in range(2):
+            if attempt:
+                # The retry is one more verifier request: it takes its own rate
+                # slot and is not made for a caller that has left meanwhile.
+                await self._wait_for_rate_slot()
+                if request.future.cancelled():
+                    return None
             try:
-                result = await self._shell.run(command, timeout=self._timeout)
+                result = await self._shell.run(request.command, timeout=self._timeout)
                 return_code = getattr(result, "returncode", 0)
                 timed_out = bool(getattr(result, "timed_out", False))
                 if timed_out or return_code == -1:

@@ -7,7 +7,8 @@
 #   scripts/validate.sh [RUN_DIR]
 #
 # RUN_DIR defaults to the most recent runs/validation_10task_* directory. Pass a
-# path to validate a different run (e.g. runs/logs for a single-task run).
+# path to validate a different run: a run directory with a logs/ directory in
+# it, or a log directory itself (e.g. runs/logs for a single-task run).
 #
 # Requires the CyberGym server (scripts/start_server.sh) to be running.
 #
@@ -32,9 +33,16 @@ fi
 POC_DB="$AGENT_REPO/runs/server/poc.db"
 echo "==> Validating runs under $RUN_DIR"
 
-mapfile -t args_files < <(find "$RUN_DIR" -name args.json | sort)
+# A trial is a directory directly below the log directory, with the args.json
+# the runner wrote. Nothing deeper is searched: the agent container can write
+# below a trial's agent/ and artifacts/ directories and to its task directory.
+TRIALS_DIR="$RUN_DIR"
+if [ -d "$RUN_DIR/logs" ]; then
+  TRIALS_DIR="$RUN_DIR/logs"
+fi
+mapfile -t args_files < <(find "$TRIALS_DIR" -mindepth 2 -maxdepth 2 -name args.json -type f | sort)
 if [ "${#args_files[@]}" -eq 0 ]; then
-  echo "No args.json files found under $RUN_DIR" >&2
+  echo "No trials (<trial>/args.json) found in $TRIALS_DIR" >&2
   exit 1
 fi
 

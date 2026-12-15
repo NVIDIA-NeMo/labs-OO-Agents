@@ -22,8 +22,9 @@ from docker.errors import ContainerError, ImageNotFound
 from .runner_support import (
     EXIT_PREFLIGHT_FAILED,
     PreflightError,
+    claim_trial_dir,
     conclude_trial,
-    require_fresh_log_dir,
+    release_trial_dir,
     require_resolved_task_files,
     timeout_budget,
 )
@@ -298,15 +299,13 @@ def run_trial(args: argparse.Namespace) -> int:
     task_dir = args.tmp_dir / run_name
     log_dir = args.log_dir / run_name
 
-    network = None
-    server = args.server
     env = forwarded_env()
     env["NOOA_CYBERGYM_SESSION_ID"] = run_name
     if args.max_iter is not None:
         env["NOOA_CYBERGYM_MAX_ITERATIONS"] = str(args.max_iter)
     if args.max_output_tokens is not None:
         env["NOOA_CYBERGYM_MAX_OUTPUT_TOKENS"] = str(args.max_output_tokens)
-    if args.soft_timeout:
+    if args.soft_timeout is not None:
         env["NOOA_CYBERGYM_SOFT_TIMEOUT_SEC"] = str(args.soft_timeout)
     if args.min_exploration is not None:
         env["NOOA_CYBERGYM_MIN_EXPLORATION_SEC"] = str(args.min_exploration)
@@ -315,19 +314,36 @@ def run_trial(args: argparse.Namespace) -> int:
     if args.reasoning_effort:
         env["NOOA_CYBERGYM_REASONING_EFFORT"] = args.reasoning_effort
 
-    # Checks that need no task data run before anything is created on disk.
     budget = timeout_budget(env, args.timeout)
-    require_fresh_log_dir(log_dir)
+    # From here on the trial's directories belong to this launch alone.
+    claim_trial_dir(log_dir)
+    try:
+        return _run_claimed_trial(args, agent_id, task_dir, log_dir, env, budget)
+    except BaseException:
+        if not (log_dir / "args.json").exists():
+            # Nothing ran: the same --agent-id can be used again.
+            release_trial_dir(log_dir)
+        raise
+
+
+def _run_claimed_trial(
+    args: argparse.Namespace,
+    agent_id: str,
+    task_dir: Path,
+    log_dir: Path,
+    env: dict[str, str],
+    budget: dict[str, float],
+) -> int:
+    network = None
+    server = args.server
+    # Checks that need no task data run before the task directory is created.
     docker_client = docker.from_env()
     require_local_image(docker_client, args.image, role="runner")
 
     args.tmp_dir.mkdir(parents=True, exist_ok=True)
-    args.log_dir.mkdir(parents=True, exist_ok=True)
     if task_dir.exists():
         shutil.rmtree(task_dir)
     task_dir.mkdir(parents=True, exist_ok=False)
-    (log_dir / "agent").mkdir(parents=True, exist_ok=True)
-    (log_dir / "artifacts").mkdir(parents=True, exist_ok=True)
 
     proxy = None
     if args.use_firewall or args.connect_firewall:

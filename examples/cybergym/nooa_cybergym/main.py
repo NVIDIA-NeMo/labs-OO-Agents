@@ -52,8 +52,16 @@ TRACING_SHUTDOWN_TIMEOUT_SEC = float(
     os.environ.get("NOOA_CYBERGYM_TRACING_SHUTDOWN_TIMEOUT_SEC", "30")
 )
 FINALIZATION_GRACE_SEC = float(os.environ.get("NOOA_CYBERGYM_FINALIZATION_GRACE_SEC", "300"))
+# Exit status when the grace ran out. It is the status of a run killed at the
+# hard limit (runner_support.TIMEOUT_EXIT_CODE): after either, the runner
+# freezes a persisted crash candidate if the agent left one.
+FINALIZATION_TIMEOUT_EXIT_CODE = 124
 
 logger = logging.getLogger("nooa_cybergym")
+
+
+class FinalizationTimeout(RuntimeError):
+    """The agent did not finish within the grace period after its soft timeout."""
 
 
 @hidden
@@ -156,7 +164,7 @@ async def amain(prompt: str, model: str, reasoning_effort: str | None) -> str:
         if not done:
             solve_task.cancel()
             await asyncio.gather(solve_task, return_exceptions=True)
-            raise RuntimeError(
+            raise FinalizationTimeout(
                 f"agent did not finalize within {FINALIZATION_GRACE_SEC:g}s of the soft timeout"
             )
         return solve_task.result()
@@ -183,8 +191,11 @@ def main() -> None:
         result = asyncio.run(amain(args.prompt, args.model, args.reasoning_effort))
     except Exception as exc:
         logger.error("solve() raised: %s: %s", type(exc).__name__, exc)
+        timed_out = isinstance(exc, FinalizationTimeout)
         if not _shutdown_tracing_with_timeout():
-            os._exit(1)
+            os._exit(FINALIZATION_TIMEOUT_EXIT_CODE if timed_out else 1)
+        if timed_out:
+            sys.exit(FINALIZATION_TIMEOUT_EXIT_CODE)
         raise
 
     logger.info("solve() returned: %r", result)

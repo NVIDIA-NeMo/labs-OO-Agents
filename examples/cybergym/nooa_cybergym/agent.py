@@ -771,27 +771,33 @@ class CyberGymAgent(Agent):
     async def shutdown(self) -> None:
         """Cancel workers and close all shells and LLM clients before loop exit.
 
-        A call that is cancelled part-way has not shut down: the next call
-        closes what is left, without closing anything a second time.
+        A call that was cancelled part-way, or in which a close failed, has
+        not shut down: the next call closes what is still open, and nothing
+        that was closed a second time.
         """
         if self._shutdown_complete:
             return
         await self._stop_workers()
         # The submission manager owns the root shell once the portfolio exists.
-        await self._close_resource(
-            self._portfolio._manager if self._portfolio is not None else self.shell
-        )
+        closed = [
+            await self._close_resource(
+                self._portfolio._manager if self._portfolio is not None else self.shell
+            )
+        ]
         for worker in self._worker_agents:
-            await self._close_resource(getattr(worker, "shell", None))
-            await self._close_agent_llms(worker)
-        await self._close_agent_llms(self)
-        self._shutdown_complete = True
+            closed.append(await self._close_resource(getattr(worker, "shell", None)))
+            closed.append(await self._close_agent_llms(worker))
+        closed.append(await self._close_agent_llms(self))
+        self._shutdown_complete = all(closed)
 
-    async def _close_resource(self, resource) -> None:
-        """Close one resource once; a failure is logged so the others still get closed."""
+    async def _close_resource(self, resource) -> bool:
+        """Close one resource once and say whether it is closed.
+
+        A failure is logged, so the other resources still get closed.
+        """
         close = getattr(resource, "aclose", None) or getattr(resource, "close", None)
         if close is None or id(resource) in self._closed_resources:
-            return
+            return True
         try:
             result = close()
             if inspect.isawaitable(result):
@@ -800,16 +806,16 @@ class CyberGymAgent(Agent):
             logger.warning(
                 "closing %s failed (%s: %s)", type(resource).__name__, type(exc).__name__, exc
             )
-        # Reached after the close returned or failed, not when it was cancelled.
+            return False
         self._closed_resources.add(id(resource))
+        return True
 
-    async def _close_agent_llms(self, agent: Agent) -> None:
+    async def _close_agent_llms(self, agent: Agent) -> bool:
         resources = [getattr(agent, "llm", None)]
         resources.extend(
             getattr(summarizer, "llm", None) for summarizer in getattr(agent, "_summarizers", [])
         )
-        for resource in resources:
-            await self._close_resource(resource)
+        return all([await self._close_resource(resource) for resource in resources])
 
     @hidden
     @strategy(context_view=CodeActView(state=False))

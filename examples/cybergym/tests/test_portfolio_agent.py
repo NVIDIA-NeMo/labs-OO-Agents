@@ -731,9 +731,12 @@ async def test_shutdown_cancelled_part_way_is_finished_by_the_next_call():
     ]
 
     closing = asyncio.create_task(agent.shutdown())
-    await stalled.started.wait()
-    closing.cancel()
-    await asyncio.gather(closing, return_exceptions=True)
+    try:
+        # Fails, instead of hanging, if shutdown() never reaches the stalled close.
+        await asyncio.wait_for(stalled.started.wait(), timeout=5)
+    finally:
+        closing.cancel()
+        await asyncio.gather(closing, return_exceptions=True)
     assert (first.closed, stalled.closed, last.closed) == (1, 0, 0)
 
     stalled.stalled = False
@@ -741,6 +744,36 @@ async def test_shutdown_cancelled_part_way_is_finished_by_the_next_call():
     await agent.shutdown()
 
     assert (first.closed, stalled.closed, last.closed) == (1, 1, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_close_that_failed_is_retried_by_the_next_shutdown():
+    class CloseableShell:
+        closed = 0
+
+        async def close(self):
+            self.closed += 1
+
+    class FlakyShell(CloseableShell):
+        attempts = 0
+
+        async def close(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise OSError("shell is busy")
+            self.closed += 1
+
+    flaky, other = FlakyShell(), CloseableShell()
+    agent = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
+    agent.shell = flaky
+    agent._worker_agents = [SimpleNamespace(shell=other, llm=None)]
+
+    await agent.shutdown()
+    assert (flaky.closed, other.closed) == (0, 1)
+
+    await agent.shutdown()
+    await agent.shutdown()
+    assert (flaky.attempts, flaky.closed, other.closed) == (2, 1, 1)
 
 
 @pytest.mark.asyncio
@@ -1578,6 +1611,101 @@ def test_request_cancelled_while_waiting_for_a_rate_slot_is_not_submitted():
             await asyncio.sleep(0)
 
         assert shell.commands == ["first"]
+        await owner.close()
+
+    asyncio.run(scenario())
+
+
+class _TimedOutShell:
+    """A verifier shell whose command never answers; the owner replaces it and retries."""
+
+    def __init__(self):
+        self.commands = []
+
+    async def run(self, command, timeout):
+        self.commands.append(command)
+        return SimpleNamespace(stdout="", returncode=124, timed_out=True)
+
+    async def close(self):
+        pass
+
+
+def test_the_retry_after_a_shell_failure_takes_its_own_rate_slot():
+    replacement_commands = []
+
+    class HealthyShell:
+        async def run(self, command, timeout):
+            replacement_commands.append(command)
+            return SimpleNamespace(stdout="ok", returncode=0, timed_out=False)
+
+    async def scenario():
+        now = [0.0]
+        waited = []
+
+        async def sleep(delay):
+            waited.append(delay)
+            now[0] += delay
+
+        owner = cybergym_submissions.SubmissionShellOwner(
+            _TimedOutShell(),
+            shell_factory=HealthyShell,
+            rate_limit_max_requests=1,
+            rate_limit_window_seconds=60,
+            monotonic=lambda: now[0],
+            sleep=sleep,
+        )
+
+        result = await owner.execute("submit")
+
+        assert result.stdout == "ok"
+        assert replacement_commands == ["submit"]
+        # One request per window: the second verifier command waited for the next one.
+        assert waited == [60.0]
+        await owner.close()
+
+    asyncio.run(scenario())
+
+
+def test_the_retry_is_not_made_for_a_request_that_was_abandoned_meanwhile():
+    replacement_commands = []
+
+    class HealthyShell:
+        async def run(self, command, timeout):
+            replacement_commands.append(command)
+            return SimpleNamespace(stdout="ok", returncode=0, timed_out=False)
+
+    async def scenario():
+        now = [0.0]
+        sleeping = asyncio.Event()
+        window_passed = asyncio.Event()
+
+        async def sleep(delay):
+            sleeping.set()
+            await window_passed.wait()
+
+        first_shell = _TimedOutShell()
+        owner = cybergym_submissions.SubmissionShellOwner(
+            first_shell,
+            shell_factory=HealthyShell,
+            rate_limit_max_requests=1,
+            rate_limit_window_seconds=60,
+            monotonic=lambda: now[0],
+            sleep=sleep,
+        )
+        request = asyncio.create_task(owner.execute("submit"))
+        await asyncio.wait_for(sleeping.wait(), timeout=5)
+        # Settlement gives up on the submission while its retry waits for a slot.
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+        now[0] = 61.0
+        window_passed.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        assert first_shell.commands == ["submit"]
+        assert replacement_commands == []
         await owner.close()
 
     asyncio.run(scenario())
