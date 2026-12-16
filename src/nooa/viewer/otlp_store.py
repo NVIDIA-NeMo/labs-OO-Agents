@@ -764,10 +764,11 @@ def _ingest_one_atomic(body: dict, db: sqlite3.Connection) -> dict[str, Any]:
     Rolling back to the savepoint discards exactly that payload's writes and
     nothing else, so the rest of a batch stays committable.
     """
-    # Outside a transaction SAVEPOINT opens one and RELEASE commits it, which
-    # would commit each payload of a batch separately.
+    # Outside a transaction SAVEPOINT opens one and RELEASE commits it, which would commit
+    # each payload separately. IMMEDIATE takes the write lock before the session read, so a
+    # commit from another connection cannot make the WAL snapshot stale (SQLITE_BUSY_SNAPSHOT).
     if not db.in_transaction:
-        db.execute("BEGIN")
+        db.execute("BEGIN IMMEDIATE")
     db.execute("SAVEPOINT ingest_one")
     try:
         result = _ingest_one(body, db)

@@ -513,6 +513,30 @@ class TestFailedPayloadIsNotPartiallyWritten:
         assert not db.in_transaction
         assert {s["id"] for s in store.list_sessions()} == {"sess-1", "sess-2"}
 
+    def test_batch_holds_the_write_lock_before_reading_the_session(self, monkeypatch):
+        """Another connection's commit between the session read and the first write would
+        make the batch's WAL snapshot stale, and SQLite would refuse the write."""
+        other_writer_blocked = []
+        real_ingest_one = store._ingest_one
+
+        def ingest_while_another_connection_writes(body, conn):
+            other = sqlite3.connect(str(store.DB_PATH), timeout=0)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+                other_writer_blocked.append(False)
+            except sqlite3.OperationalError:
+                other_writer_blocked.append(True)
+            finally:
+                other.close()
+            return real_ingest_one(body, conn)
+
+        monkeypatch.setattr(store, "_ingest_one", ingest_while_another_connection_writes)
+        store.ingest_batch_write([_make_body(session_id="sess-1")])
+
+        assert other_writer_blocked == [True]
+        assert {s["id"] for s in store.list_sessions()} == {"sess-1"}
+
 
 # ---------------------------------------------------------------------------
 # ingest — re-ingest (session merge)
