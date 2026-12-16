@@ -704,9 +704,11 @@ logger = logging.getLogger(__name__)
 _OWNER_REPORT_SECONDS = 2.0
 # A call to a session idle longer than this (no call in flight and none ended since) waits for a
 # ping first: a transport may have lost an idle session and told nobody (the SDK's SSE transport
-# ends a stream after 5 minutes without an event). A ping that fails or times out
-# (``_PING_SECONDS``) ends the session, and the call, not sent yet, goes to a new one. A server's
-# error answer to a ping (it may not know ``ping``) keeps the session.
+# ends a stream after 5 minutes without an event). A ping that fails or gets no answer within
+# ``_PING_SECONDS`` ends the session, and the call, not sent yet, goes to a new one. A server's
+# error answer to a ping (it may not know ``ping``) keeps the session. A ping whose HTTP 401 the
+# client's auth flow took over (``SessionWatch.refused``: a refresh, perhaps a person's sign-in)
+# has no deadline, as an opening has none: its callers or a close end it.
 _IDLE_PING_SECONDS = 60.0
 _PING_SECONDS = 10.0
 # How long a close waits at least for a session to close before it cancels the teardown
@@ -931,10 +933,12 @@ class _CallFinished:
 
 @dataclass(frozen=True, eq=False)
 class _Pinged:
-    """The ping of ``conn``'s idle session ended (``ping``: its task, ``_ping``)."""
+    """The ping of ``conn``'s idle session ended (``ping``: its task, ``_ping``), or, ``late``,
+    reached its deadline (``_PING_SECONDS``) unanswered."""
 
     conn: _Conn
     ping: asyncio.Task[BaseException | None]
+    late: bool = False
 
 
 @dataclass(frozen=True, eq=False)
@@ -985,6 +989,7 @@ class _Conn:
     calls: set[_CallRecord] = field(default_factory=set)  # in flight on it
     used: float = 0.0  # the owner loop's time it opened or its last call ended: idle since then
     ping: asyncio.Task[BaseException | None] | None = None  # pinged before calls go out
+    refusals: int = 0  # the 401s its auth flow took over before the ping (``_refusals``)
 
 
 @dataclass(eq=False)
@@ -1121,6 +1126,9 @@ class _SessionOwner:
         self._pending: collections.deque[_CallRecord] = collections.deque()  # wait for a session
         self._records: dict[_Call, _CallRecord] = {}  # every call not answered yet
         self._refreshing: asyncio.Task[Client | None] | None = None
+        # Every ping not ended yet, also one given up (late, or its callers left) that still
+        # cleans up: a close waits for them.
+        self._pings: set[asyncio.Task[BaseException | None]] = set()
         self._closes: list[concurrent.futures.Future[object]] = []  # answered once closed
 
     # --- any thread --------------------------------------------------------------------------
@@ -1182,7 +1190,7 @@ class _SessionOwner:
     # --- the owner's thread: the one place the state changes ----------------------------------
 
     def _busy(self) -> bool:
-        return bool(self._conns or self._records or self._refreshing or self._closes)
+        return bool(self._conns or self._records or self._refreshing or self._pings or self._closes)
 
     def _take(self, item: Message | _Event) -> None:
         try:
@@ -1221,8 +1229,8 @@ class _SessionOwner:
                 self._left(conn, error)
             case _CallFinished(record=record, outcome=outcome):
                 self._finished(record, outcome)
-            case _Pinged(conn=conn, ping=ping):
-                self._pinged(conn, ping)
+            case _Pinged(conn=conn, ping=ping, late=late):
+                self._pinged(conn, ping, late=late)
             case _Refreshed(client=client, refusal=refusal):
                 self._refreshed(client, refusal)
             case _:
@@ -1243,7 +1251,10 @@ class _SessionOwner:
             case _State.OPEN if self._pending:
                 self._send_pending()
             case _State.RETIRING | _State.RETIRED if not (
-                self._conns or self._refreshing or any(r.task for r in self._records.values())
+                self._conns
+                or self._refreshing
+                or self._pings
+                or any(r.task for r in self._records.values())
             ):
                 for future in self._closes:
                     _settle(future)
@@ -1266,7 +1277,15 @@ class _SessionOwner:
         if not conn.calls and loop.time() - conn.used > _IDLE_PING_SECONDS:
             # Idle: a transport may have lost the session and told nobody. Nothing is sent on it
             # before its server answered a ping.
-            conn.ping = self._spawn(_ping(conn.session), lambda done: _Pinged(conn, done))
+            conn.ping = ping = self._spawn(_ping(conn.session), lambda done: _Pinged(conn, done))
+            conn.refusals = _refusals(conn.session)
+            self._pings.add(ping)
+            # The owner's deadline, not the ping's: a ping given up on is cancelled, and its
+            # cleanup (which a close waits for) does not hold the calls back.
+            deadline = loop.call_later(
+                _PING_SECONDS, lambda: self._inbox.put(_Pinged(conn, ping, late=True))
+            )
+            ping.add_done_callback(lambda _: deadline.cancel())
             return
         while self._pending:
             record = self._pending.popleft()
@@ -1288,6 +1307,11 @@ class _SessionOwner:
         self._pending.remove(record)
         if not self._pending and self._state is _State.OPENING:
             self._drain(self._conn)
+        elif not self._pending and self._conn is not None and self._conn.ping is not None:
+            # Nobody waits for the ping any more: it stops (it may wait for a person to sign
+            # in), and the session stays; the next call pings it again.
+            _cancel_once(self._conn.ping)
+            self._conn.ping = None
 
     def _replace(self, client: Client) -> None:
         """New sessions open on ``client``: an opening stops (nothing was sent on it, and its
@@ -1336,13 +1360,17 @@ class _SessionOwner:
             self._stop(conn)
             # A server that hangs can hold the teardown: a bounded wait, then it is cancelled.
             asyncio.get_running_loop().call_later(_close_seconds(), conn.task.cancel)
+        for ping in self._pings:
+            _cancel_once(ping)
+            # The same bound for a ping's cleanup (one given up on before is cancelled already).
+            asyncio.get_running_loop().call_later(_close_seconds(), ping.cancel)
         self._conn = None
         self._state = _State.RETIRING
 
     def _left(self, conn: _Conn, error: BaseException | None) -> None:
         self._conns.discard(conn)
         if conn.ping is not None:
-            conn.ping.cancel()  # its waiting calls go to the next session
+            _cancel_once(conn.ping)  # its waiting calls go to the next session
         if conn is not self._conn:
             return  # stopped or drained before: its calls had their answers or get them
         opening = self._state is _State.OPENING
@@ -1380,10 +1408,25 @@ class _SessionOwner:
                 )
                 self._fail(record, unknown)
 
-    def _pinged(self, conn: _Conn, ping: asyncio.Task[BaseException | None]) -> None:
+    def _pinged(
+        self, conn: _Conn, ping: asyncio.Task[BaseException | None], *, late: bool = False
+    ) -> None:
         """The ping of ``conn``'s idle session ended: the waiting calls go to it, or, when it
-        failed, to a new session (nothing was sent on this one)."""
+        failed, to a new session (nothing was sent on this one). ``late``: it reached its
+        deadline, which fails it but while its auth flow handles a 401 (a sign-in)."""
+        if not late:
+            self._pings.discard(ping)
         if ping is not conn.ping:
+            return  # given up on before: it only cleaned up
+        if late:
+            if ping.done():
+                return  # it ended in time: its own report follows
+            if _refusals(conn.session) > conn.refusals:
+                return  # its auth flow took over a 401: no deadline, as for an opening
+            conn.ping = None
+            _cancel_once(ping)  # its cleanup is not waited for here (a close waits for it)
+            logger.debug("MCP session ended: its ping got no answer in %ss", _PING_SECONDS)
+            self._drain(conn)
             return
         conn.ping = None
         if ping.cancelled():  # stopped: closed, drained or left
@@ -1448,7 +1491,7 @@ class _SessionOwner:
     def _stop(self, conn: _Conn) -> None:
         conn.stop.set()
         if conn.ping is not None:
-            conn.ping.cancel()
+            _cancel_once(conn.ping)
         if conn.session is None:
             conn.task.cancel()  # still opening, perhaps waiting for a person to sign in
 
@@ -1502,13 +1545,30 @@ async def _stopped_or_failed(stop: asyncio.Event, session: Any) -> BaseException
     return _failed_with(session)
 
 
+def _cancel_once(task: asyncio.Task[Any]) -> None:
+    """Cancel ``task`` unless it was cancelled already: a second cancellation would cut its
+    cleanup short (``_close``'s bound does that on purpose)."""
+    if not task.cancelling():
+        task.cancel()
+
+
+def _refusals(session: Any) -> int:
+    """How many 401s ``session``'s auth flow took over so far (``SessionWatch.refusals``)."""
+    refusals = getattr(session, "nooa_refusals", None)
+    count = refusals() if callable(refusals) else 0
+    return count if isinstance(count, int) else 0
+
+
 async def _ping(session: Session) -> BaseException | None:
-    """Ping ``session``: None when the server answered, an error answer too; else why not."""
+    """Ping ``session``: None when the server answered, an error answer too; else why not.
+
+    No deadline of its own: the owner gives up on it after ``_PING_SECONDS`` (``_pinged``).
+    """
     try:
-        await asyncio.wait_for(session.send_ping(), _PING_SECONDS)
+        await session.send_ping()
     except MCPError as exc:
         return exc if _closed(exc) or exc.error.code == REQUEST_TIMEOUT else None
-    except Exception as exc:  # the transport failed, or no answer came in time
+    except Exception as exc:  # the transport failed
         return exc
     return None
 

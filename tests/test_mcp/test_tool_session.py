@@ -1854,6 +1854,7 @@ async def test_the_watch_sees_only_the_answer_after_the_auth_flow():
     ) as client:
         response = await client.post("https://example/mcp", content=_CALL)
     assert response.status_code == 200 and not watch.failed.done()
+    assert watch.refused == 1  # the 401 the auth flow took over, which a ping's deadline reads
 
 
 _CALL = b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bump"}}'
@@ -2737,6 +2738,18 @@ class _Pinged(_Session):
         step = self.client.pings.pop(0) if self.client.pings else None
         if step == "hang":
             await asyncio.Event().wait()
+        if isinstance(step, dict):  # {"refused": 401s the auth flow took over, "cleanup": gate}
+            self.refused = getattr(self, "refused", 0) + step.get("refused", 0)
+            try:
+                # No answer, or one once the gate opens (a person signed in).
+                await (step["answer"].wait() if "answer" in step else asyncio.Event().wait())
+                return
+            except asyncio.CancelledError:
+                self.client.pings_cancelled += 1
+                if step.get("cleanup") is not None:
+                    await step["cleanup"].wait()  # the adapter's cleanup, slow to end
+                self.client.pings_cleaned += 1
+                raise
         if isinstance(step, tuple):  # (gate, error or None): answer once the gate opens
             gate, step = step
             await gate.wait()
@@ -2752,10 +2765,14 @@ class _PingedClient(_Client):
         self.session_class = type("_Counted", (_Pinged,), {"pinged": 0})
         self.pings: list[object] = []
         self.teardown: _Gate | None = None
+        self.pings_cancelled = 0
+        self.pings_cleaned = 0
 
     @asynccontextmanager
     async def connect_to_server(self):
         async with super().connect_to_server() as session:
+            # What ``SessionWatch.attach`` puts on a session: the 401s its auth flow took over.
+            session.nooa_refusals = lambda: getattr(session, "refused", 0)
             try:
                 yield session
             finally:
@@ -2917,6 +2934,93 @@ async def test_closing_the_tool_during_an_idle_ping_fails_the_waiting_call_as_no
     with pytest.raises(MCPCallNotSent, match="closed while it was pinged"):
         await call
     assert client.open_now == 0 and client.sessions[0].calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_ping_past_its_deadline_moves_the_calls_on_and_a_close_waits_for_its_cleanup(
+    monkeypatch,
+):
+    # The owner gives up on the ping at its deadline: the call goes to a new session at once,
+    # though the ping's cancellation cleanup (held here) has not ended; the close waits for it.
+    monkeypatch.setattr(tool_module, "_PING_SECONDS", 0.05)
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    cleanup = _Gate()
+    client.pings.append({"cleanup": cleanup})
+    assert await asyncio.wait_for(tool._call_tool("bump"), 2) == "bump:1"  # a new session
+    assert client.opened == 2 and client.sessions[0].calls == 1
+    assert client.pings_cancelled == 1 and client.pings_cleaned == 0  # still cleaning up
+    close = asyncio.create_task(close_tool(tool))
+    await asyncio.sleep(0.1)
+    assert not close.done()  # nothing of the tool may run once its close returns
+    cleanup.set()
+    await asyncio.wait_for(close, 2)
+    assert client.pings_cleaned == 1 and client.open_now == 0
+
+
+@pytest.mark.asyncio
+async def test_a_close_during_an_idle_ping_waits_for_the_pings_cleanup(monkeypatch):
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    cleanup = _Gate()
+    client.pings.append({"cleanup": cleanup})
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: _pinged(client) == 1)
+    close = asyncio.create_task(close_tool(tool))
+    with pytest.raises(MCPCallNotSent, match="closed while it was pinged"):
+        await call
+    await _until(lambda: client.pings_cancelled == 1)
+    await asyncio.sleep(0.1)
+    assert not close.done()
+    cleanup.set()
+    await asyncio.wait_for(close, 2)
+    assert client.pings_cleaned == 1 and client.sessions[0].calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_ping_whose_401_the_auth_flow_took_over_has_no_deadline(monkeypatch):
+    # The client's auth flow handles a 401 to the ping (a refresh, perhaps a person signing in):
+    # the ping's deadline does not cut it, and the call waits for its answer.
+    monkeypatch.setattr(tool_module, "_PING_SECONDS", 0.05)
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    signed_in = _Gate()
+    client.pings.append({"refused": 1, "answer": signed_in})
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.3)  # well past the ping's deadline
+    assert not call.done() and client.opened == 1 and client.pings_cancelled == 0
+    signed_in.set()
+    assert await asyncio.wait_for(call, 2) == "bump:2"  # the same session
+    assert (client.opened, client.open_now) == (1, 1)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_ping_nobody_waits_for_stops_and_the_session_stays(monkeypatch):
+    # Its only caller gave up: the ping stops (it may wait for a sign-in), the session is kept,
+    # and the next call pings it again.
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    client.pings.append({"refused": 1})
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: _pinged(client) == 1)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    await _until(lambda: client.pings_cleaned == 1)
+    await asyncio.sleep(2 * tool_module._IDLE_PING_SECONDS)
+    assert await tool._call_tool("bump") == "bump:2"  # the same session, pinged once more
+    assert _pinged(client) == 2
+    assert (client.opened, client.open_now) == (1, 1)
+    await close_tool(tool)
 
 
 # --- what an unknown outcome says: "probably still reachable" only when the session broke --------
