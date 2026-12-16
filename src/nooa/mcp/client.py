@@ -51,12 +51,15 @@ class SessionWatch:
     ``watch(client)`` adds one response event hook to the session's ``httpx2.AsyncClient``;
     ``attach`` puts on the SDK session what ``MCPTool`` reads: ``nooa_failed``, a future whose
     result is the error that ended the session. ``session_id`` is the server's ``Mcp-Session-Id``,
-    which the SDK's transport does not hand out.
+    which the SDK's transport does not hand out. ``refused`` counts the HTTP 401s to POSTs that
+    the ``httpx2.Auth`` took over (a token refresh, perhaps a person's sign-in); ``attach`` puts
+    its reader on the session as ``nooa_refusals``.
     """
 
     def __init__(self) -> None:
         self.failed: asyncio.Future[BaseException] = asyncio.get_running_loop().create_future()
         self.session_id: str | None = None
+        self.refused = 0
 
     def fail(self, exc: BaseException) -> None:
         """Report that the session ended with ``exc``; the first report counts."""
@@ -77,7 +80,9 @@ class SessionWatch:
                 self.session_id = response.headers[MCP_SESSION_ID]
             if request.method != "POST":
                 return
-            if response.status_code == httpx2.codes.UNAUTHORIZED and not authorizes:
+            if response.status_code == httpx2.codes.UNAUTHORIZED and authorizes:
+                self.refused += 1  # the auth flow's to handle: it may wait for a sign-in
+            elif response.status_code == httpx2.codes.UNAUTHORIZED:
                 self.fail(
                     httpx2.HTTPStatusError(
                         f"HTTP 401 {response.reason_phrase} from {request.url}",
@@ -98,8 +103,13 @@ class SessionWatch:
         client.event_hooks["response"].append(seen)
         return client
 
+    def refusals(self) -> int:
+        """How many 401s the client's ``httpx2.Auth`` took over so far."""
+        return self.refused
+
     def attach(self, session: Any) -> None:
         session.nooa_failed = self.failed
+        session.nooa_refusals = self.refusals
 
 
 @asynccontextmanager
