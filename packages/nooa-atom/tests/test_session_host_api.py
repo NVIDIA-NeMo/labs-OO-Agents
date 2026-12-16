@@ -238,6 +238,16 @@ async def test_register_tools_registers_and_activates_each_tool(make_session):
     assert session._agent.skills["mcp.remote"] is tool
 
 
+async def test_register_tools_reports_a_name_atom_never_offers(make_session):
+    """``nemo.repo`` is refused before it is attached, and the host sees why."""
+    session, _ = make_session(agent_spec="nooa_atom.agent:AtomAgent", start=False)
+    assert await session.register_tools({"nemo.repo": _Tool()}) == {
+        "nemo.repo": "Atom does not offer 'nemo.repo'"
+    }
+    assert "nemo.repo" not in session._agent.skills.activated()
+    assert not hasattr(session._agent, "repo")
+
+
 async def test_register_tools_on_an_agent_without_skills(make_session):
     session, _ = make_session(start=False)
     assert await session.register_tools({"mcp.remote": _Tool()}) == {

@@ -442,7 +442,11 @@ class SkillManager(Skill):
         """Register an object as a skill under ``name`` (core ``SkillRegistry`` rules).
 
         A name starting ``mcp.`` is an MCP server a client supplied.
+        ``ValueError`` for a name Atom never offers (``_NOT_OFFERED``), so a
+        host learns at registration that the tool would not activate.
         """
+        if name in _NOT_OFFERED:
+            raise ValueError(f"Atom does not offer {name!r}")
         self.registry.register(name, skill)
 
     @hidden
