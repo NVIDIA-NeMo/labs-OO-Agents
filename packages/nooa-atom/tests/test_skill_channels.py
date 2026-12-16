@@ -119,10 +119,13 @@ def _first_cell(llm: FakeLLMClient) -> tuple[str, str]:
     """The first prefill cell's code and printed output, as the model received them."""
     messages = llm.calls[0].messages
     code = next(str(m) for m in messages if m["role"] == "assistant" and "pprint(" in str(m))
+    # A cell's output is its tool result (PythonOutput.result_of); older
+    # layouts showed it as a separate user message.
     output = next(
         str(m["content"])
         for m in messages
-        if m["role"] == "user" and "PythonOutput(" in str(m.get("content", ""))
+        if m["role"] == "tool"
+        or (m["role"] == "user" and "PythonOutput(" in str(m.get("content", "")))
     )
     return code, output
 
