@@ -43,6 +43,11 @@ if TYPE_CHECKING:
     from nooa.runtime.restrictions import RestrictionsConfig
     from nooa.unifiedllm.limits import ContextLimits
 
+# A module reference, not a name import: when nooa.errors is imported first, it loads
+# this module (see below) before it defines SummarizationError, which is therefore
+# looked up when an error is caught.
+from nooa import errors as _errors
+
 # A module reference, not a name import: nooa.errors.formatting loads nooa.config,
 # which loads this module, so when nooa.errors is imported first the formatting
 # module is still partially initialized here.
@@ -814,6 +819,8 @@ class ActorRuntime:
         ``recover_context_window(exc)`` archives events and lowers the reply
         budget (False: re-raise). After a recovery the messages are rebuilt and
         the call made again, so each retry is covered by the other recoveries.
+        A ``SummarizationError`` (a failed history summary the caller asked to
+        see) is raised without recovery.
         """
 
         def context_window(exc: BaseException) -> bool | None:
@@ -825,6 +832,8 @@ class ActorRuntime:
         while True:
             try:
                 return await call()
+            except _errors.SummarizationError:
+                raise
             except Exception as exc:
                 for index, handler in enumerate(handlers):
                     if used[index]:
@@ -1750,8 +1759,13 @@ class ActorRuntime:
                         # start): a ';'-compound final line must keep its earlier
                         # statements live — line-prefixing made them dead code.
                         # This preserves comments and line structure.
+                        # ast columns count UTF-8 bytes, str slices count
+                        # characters: convert, or non-ASCII text earlier on the
+                        # line shifts the insertion point into the expression.
+                        from nooa.runtime.code_validator import byte_col_to_char_index
+
                         original_line = code_lines[last_line_no - 1]
-                        col = last_stmt.col_offset
+                        col = byte_col_to_char_index(original_line, last_stmt.col_offset)
                         code_lines[last_line_no - 1] = (
                             f"{original_line[:col]}return {original_line[col:]}"
                         )

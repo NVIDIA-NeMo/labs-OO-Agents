@@ -15,9 +15,12 @@ from nooa.config.summarizer_config import TokenBudgetConfig
 from nooa.context_blocks import ScopedContext
 from nooa.context_blocks.events import ToolCallEvent, ToolResult
 from nooa.default_context_view import PredictView
+from nooa.errors import SummarizationError
 from nooa.events import Message, SummaryFailed
+from nooa.runtime.harness_metrics import HarnessMetrics, harness_metrics_session
 from nooa.runtime.middleware import LLMCallContext
-from nooa.strategies import PredictStrategy
+from nooa.strategies import CodeActStrategy, PredictStrategy
+from nooa.strategies.pure_python import PurePythonStrategy
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage, ToolCall
 
 
@@ -692,3 +695,393 @@ async def test_close_callbacks_are_awaited_once_in_reverse_order(caplog):
     assert calls == ["broken", "first"]
     removed.assert_not_awaited()
     assert "cleanup failed" in caplog.text
+
+
+async def fail_summaries(agent, summarizer, ctx, errors, on_failure="warn"):
+    """Run one over-budget request per error, each summary failing with it; return the metrics."""
+    summarizer.config = summarizer.config.model_copy(update={"on_failure": on_failure})
+    summarizer.summarize = AsyncMock(side_effect=errors)
+    with harness_metrics_session() as metrics:
+        for _ in errors:
+            agent.event_manager.add(Message(content="new work"))
+            if on_failure == "raise":
+                with pytest.raises(SummarizationError):
+                    await trigger(agent, ctx)
+            else:
+                await trigger(agent, ctx)
+            summarizer._apply_pending_summary()
+    return metrics
+
+
+async def test_one_summary_failure_is_counted_and_keeps_compaction(caplog):
+    agent, summarizer, ctx = setup()
+    keys = agent.event_manager.keys()
+    metrics = await fail_summaries(agent, summarizer, ctx, [RuntimeError("transport failed")])
+    assert agent.event_manager.keys()[: len(keys)] == keys
+    assert metrics.summary_failures == 1
+    assert metrics.summary_failure_errors == ["RuntimeError: transport failed"]
+    assert metrics.summary_pauses == 0
+    assert summarizer._unsub_llm is not None
+    assert summarizer._fork_pause == 0
+    assert "paused" not in caplog.text
+    await agent.aclose()
+
+
+@pytest.mark.parametrize("on_failure", ["warn", "raise"])
+async def test_a_pause_names_its_last_cause_and_is_a_metric(caplog, on_failure):
+    agent, summarizer, ctx = setup()
+    errors = [RuntimeError("first failure"), TimeoutError("second failure")]
+    metrics = await fail_summaries(agent, summarizer, ctx, errors, on_failure)
+    assert summarizer._unsub_llm is not None
+    assert summarizer._fork_pause == 2
+    attributes = metrics.to_span_attributes()
+    assert attributes["harness.summarization.failures"] == 2
+    assert attributes["harness.summarization.failure_details"] == [
+        "RuntimeError: first failure",
+        "TimeoutError: second failure",
+    ]
+    assert attributes["harness.summarization.pauses"] == 1
+    (record,) = [record for record in caplog.records if "paused" in record.getMessage()]
+    assert record.levelname == "WARNING"
+    assert "paused for 2 eligible calls after 2 consecutive failures" in record.getMessage()
+    assert "Last failure: TimeoutError: second failure" in record.getMessage()
+    await agent.aclose()
+
+
+@pytest.mark.parametrize("on_failure", ["warn", "raise"])
+async def test_an_unprintable_failure_is_still_counted_and_reported(on_failure):
+    class Unprintable(Exception):
+        def __str__(self):
+            raise ValueError("broken __str__")
+
+    agent, summarizer, ctx = setup()
+    metrics = await fail_summaries(
+        agent, summarizer, ctx, [Unprintable(), Unprintable()], on_failure
+    )
+    assert metrics.summary_failures == 2
+    assert metrics.summary_failure_errors[0] == "Unprintable (message could not be formatted)"
+    assert metrics.summary_pauses == 1
+    await agent.aclose()
+
+
+async def test_raised_error_and_metric_report_the_same_reason():
+    class Changing(Exception):
+        calls = 0
+
+        def __str__(self):
+            Changing.calls += 1
+            return f"call {Changing.calls}"
+
+    agent, summarizer, ctx = setup()
+    summarizer.config = summarizer.config.model_copy(update={"on_failure": "raise"})
+    summarizer.summarize = AsyncMock(side_effect=Changing())
+    with harness_metrics_session() as metrics:
+        with pytest.raises(SummarizationError) as raised:
+            await trigger(agent, ctx)
+    (detail,) = metrics.summary_failure_errors
+    assert str(raised.value).endswith(detail)
+    await agent.aclose()
+
+
+async def test_a_long_failure_detail_keeps_its_root_cause(caplog):
+    """The metric keeps the end of a long chain, where the provider's error is."""
+    agent, summarizer, ctx = setup()
+    root = ValueError("provider says: the root cause")
+    try:
+        raise RuntimeError("wrapper " + "x" * 2000) from root
+    except RuntimeError as exc:
+        summarizer.summarize = AsyncMock(side_effect=exc)
+    with harness_metrics_session() as metrics:
+        await trigger(agent, ctx)
+    (detail,) = metrics.summary_failure_errors
+    assert detail.startswith("RuntimeError: wrapper")
+    assert detail.endswith("ValueError: provider says: the root cause")
+    assert "chars omitted" in detail
+    assert len(detail) < 700
+    assert "provider says: the root cause" in caplog.text
+    await agent.aclose()
+
+
+def history_keys(agent):
+    """Event keys without SummaryFailed records, which #805 adds on every failure."""
+    return [k for k, e in agent.event_manager.items() if not isinstance(e, SummaryFailed)]
+
+
+def failure_events(agent):
+    """SummaryFailed events in the agent's history."""
+    return [e for e in agent.event_manager.values() if isinstance(e, SummaryFailed)]
+
+
+@pytest.mark.parametrize("on_failure", ["warn", "raise"])
+async def test_a_failed_tools_off_retry_is_one_failure_with_its_own_cause(on_failure):
+    """A cached summary retried with tool_choice "none" fails once, with the retry's error."""
+    agent = Agent(llm=FakeLLMClient())
+    for i in range(3):
+        agent.event_manager.add(Message(content=str(i)))
+    summarizer = TokenBudgetSummarizer.install(
+        agent,
+        config=TokenBudgetConfig(max_tokens=1, preserve_recent=1, on_failure=on_failure),
+    )
+    work_cell = LLMResponse(
+        tool_calls=[
+            ToolCall(id="c", name="python_cell", arguments=json.dumps({"code": "print(states)"}))
+        ]
+    )
+    agent.llm.acall = AsyncMock(side_effect=[work_cell, TimeoutError("retry timed out")])
+    ctx = LLMCallContext(
+        messages=[{"role": "user", "content": "parent"}],
+        params={"tools": [{"type": "function", "name": "python_cell"}], "tool_choice": "auto"},
+        client=agent.llm,
+        event_ids=frozenset(event.id for event in agent.event_manager.values()),
+    )
+
+    async def dispatch(request):
+        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=100))
+        return request
+
+    try:
+        with harness_metrics_session() as metrics:
+            if on_failure == "raise":
+                with pytest.raises(SummarizationError, match="retry timed out") as raised:
+                    await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+                assert isinstance(raised.value.__cause__, TimeoutError)
+            else:
+                await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+        assert agent.llm.acall.await_count == 2
+        assert agent.llm.acall.call_args_list[1].kwargs["tool_choice"] == "none"
+        assert metrics.summary_failures == 1
+        assert metrics.summary_failure_errors == ["TimeoutError: retry timed out"]
+        assert summarizer._pending_summary is None
+        assert history_keys(agent) == ["1", "2", "3"]
+        assert len(failure_events(agent)) == 1
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.parametrize("on_failure", ["warn", "raise"])
+async def test_a_recovered_summary_overflow_names_the_provider_error(caplog, on_failure):
+    """The source check after a recovery keeps the provider's error as its cause."""
+    agent, summarizer, ctx = setup()
+    summarizer.config = summarizer.config.model_copy(update={"on_failure": on_failure})
+    ctx.client.acall = AsyncMock(
+        side_effect=[
+            RuntimeError(
+                "This model's maximum context length is 10000 tokens. "
+                "However, your request has 8000 input tokens."
+            )
+        ]
+    )
+    summarizer.runtime._archive_on_context_error = lambda *args, **kwargs: (
+        summarizer.event_manager.clear()
+    )
+    with harness_metrics_session() as metrics:
+        if on_failure == "raise":
+            with pytest.raises(SummarizationError, match="maximum context length"):
+                await trigger(agent, ctx)
+        else:
+            await trigger(agent, ctx)
+    (detail,) = metrics.summary_failure_errors
+    assert "Summary source task is no longer active" in detail
+    assert "maximum context length is 10000 tokens" in detail
+    assert history_keys(agent) == ["1", "2", "3", "4"]
+    assert len(failure_events(agent)) == 1
+    await agent.aclose()
+
+
+async def test_raise_mode_failure_reaches_its_own_request_when_turns_overlap():
+    """Another turn that clears the finished summary and starts a new one cannot hide the error."""
+    agent, summarizer, ctx = setup()
+    summarizer.config = summarizer.config.model_copy(update={"on_failure": "raise"})
+    other_turn = asyncio.Event()
+    outcomes = []
+
+    async def summarize(*_args):
+        if not outcomes:
+            outcomes.append("A")
+            other_turn.set()  # the other turn runs before this request resumes
+            raise RuntimeError("A failed")
+        outcomes.append("B")
+        return "summary B"
+
+    async def other():
+        await other_turn.wait()
+        summarizer._apply_pending_summary()
+        agent.event_manager.add(Message(content="other work"))
+        await trigger(agent, ctx)
+
+    summarizer.summarize = AsyncMock(side_effect=summarize)
+    other_task = asyncio.create_task(other())
+    with pytest.raises(SummarizationError, match="A failed"):
+        await trigger(agent, ctx)
+    await other_task
+    assert outcomes == ["A", "B"]
+    await agent.aclose()
+
+
+async def test_only_summarization_errors_skip_the_request_recoveries():
+    """Registered and context-window recoveries still see every other error."""
+    from nooa.runtime.actor import ActorRuntime
+    from nooa.unifiedllm import AdmissionCallCapError
+
+    offered = []
+
+    class Recovery:
+        def recover(self, exc):
+            offered.append(type(exc).__name__)
+            return True if isinstance(exc, AdmissionCallCapError) else None
+
+    class Runtime:
+        _request_recoveries = [Recovery()]
+
+    async def rebuild():
+        pass
+
+    errors = [AdmissionCallCapError("exhausted")]
+
+    async def call():
+        if errors:
+            raise errors.pop(0)
+        return "ok"
+
+    run = ActorRuntime._call_with_recovery
+    assert await run(Runtime(), call, rebuild, lambda exc: True) == "ok"
+    assert offered == ["AdmissionCallCapError"]
+
+    summary_error = SummarizationError("History summary failed")
+    summary_error.__cause__ = RuntimeError("context length exceeded")
+    errors[:] = [summary_error]
+    with pytest.raises(SummarizationError):
+        await run(Runtime(), call, rebuild, lambda exc: pytest.fail("window recovery ran"))
+    assert offered == ["AdmissionCallCapError"]
+
+
+async def test_raise_mode_ends_the_request_with_a_summarization_error():
+    agent, summarizer, ctx = setup()
+    summarizer.config = summarizer.config.model_copy(update={"on_failure": "raise"})
+    summarizer.summarize = AsyncMock(side_effect=RuntimeError("summary transport failed"))
+    with pytest.raises(SummarizationError, match="summary transport failed") as raised:
+        await trigger(agent, ctx)
+    assert isinstance(raised.value.__cause__, RuntimeError)
+    summarizer._apply_pending_summary()
+    assert history_keys(agent) == ["1", "2", "3", "4"]
+    assert len(failure_events(agent)) == 1
+    await agent.aclose()
+
+
+@pytest.mark.parametrize("outer_strategy", ["codeact", "pure_python"])
+async def test_a_failed_summary_in_a_nested_call_reaches_the_outer_caller(outer_strategy):
+    """A nested call's SummarizationError is cell feedback, as any terminal error in a cell
+    is; the outer call's next over-budget request fails its own summary and ends there."""
+
+    class SummaryOverflowClient(FakeLLMClient):
+        async def acall(self, messages, **kwargs):
+            if "Write a context checkpoint" in str(messages[-1]):
+                raise ValueError("context length exceeded: 2048 tokens > 1024 maximum")
+            return await super().acall(messages, **kwargs)
+
+    def python(code, call_id, tokens):
+        return LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCall(id=call_id, name="execute_python", arguments=json.dumps({"code": code}))
+            ],
+            finish_reason="tool_calls",
+            usage=LLMUsage(input_tokens=tokens),
+        )
+
+    def outer_reply(code, call_id, tokens):
+        if outer_strategy == "codeact":
+            return python(code, call_id, tokens)
+        return LLMResponse(content=code, usage=LLMUsage(input_tokens=tokens))
+
+    client = SummaryOverflowClient(
+        [
+            outer_reply("r = await self.inner('q')", "c1", tokens=10),  # under budget
+            python("return_result('x')", "c2", tokens=1000),  # inner, over budget
+            outer_reply("return_result('done')", "c3", tokens=1000),  # over budget
+            outer_reply("return_result('never')", "c4", tokens=10),
+        ],
+        strict_exhaustion=True,
+    )
+
+    class Solver(Agent, llm=client):
+        @strategy(PurePythonStrategy() if outer_strategy == "pure_python" else CodeActStrategy())
+        async def outer(self, problem: str) -> str:
+            """Solve."""
+            ...
+
+        async def inner(self, question: str) -> str:
+            """Answer."""
+            ...
+
+    agent = Solver()
+    for i in range(4):
+        agent.event_manager.add(Message(content=f"STORED FACT {i}"))
+    TokenBudgetSummarizer.install(
+        agent, config=TokenBudgetConfig(max_tokens=100, preserve_recent=1, on_failure="raise")
+    )
+    try:
+        with pytest.raises(SummarizationError, match="context length exceeded"):
+            await agent.outer("PROBLEM")
+        assert len(client.calls) == 3  # outer, inner, outer: no request after the failure
+        # The outer's second request carried the nested failure back as cell feedback.
+        assert "SummarizationError" in str(client.calls[2].messages)
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.parametrize("on_failure", ["warn", "raise"])
+async def test_codeact_caller_sees_a_failed_summary_only_in_raise_mode(on_failure, monkeypatch):
+    """A summary that hits the context window is not retried or recovered as the parent's error."""
+    flushed = []
+    monkeypatch.setattr(HarnessMetrics, "flush_to_span", lambda metrics: flushed.append(metrics))
+
+    class SummaryOverflowClient(FakeLLMClient):
+        async def acall(self, messages, **kwargs):
+            if "Write a context checkpoint" in str(messages[-1]):
+                raise ValueError("context length exceeded: 2048 tokens > 1024 maximum")
+            return await super().acall(messages, **kwargs)
+
+    def python(code, call_id, tokens):
+        return LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCall(id=call_id, name="execute_python", arguments=json.dumps({"code": code}))
+            ],
+            finish_reason="tool_calls",
+            usage=LLMUsage(input_tokens=tokens),
+        )
+
+    client = SummaryOverflowClient(
+        [python("print('STEP')", "c1", tokens=1000), python("return_result('done')", "c2", 10)],
+        strict_exhaustion=True,
+    )
+
+    class Solver(Agent, llm=client):
+        async def solve(self, problem: str) -> str:
+            """Solve."""
+            ...
+
+    agent = Solver()
+    for i in range(4):
+        agent.event_manager.add(Message(content=f"STORED FACT {i}"))
+    TokenBudgetSummarizer.install(
+        agent,
+        config=TokenBudgetConfig(max_tokens=100, preserve_recent=1, on_failure=on_failure),
+    )
+    try:
+        if on_failure == "warn":
+            assert await agent.solve("PROBLEM") == "done"
+        else:
+            with pytest.raises(SummarizationError, match="context length exceeded"):
+                await agent.solve("PROBLEM")
+            assert len(client.calls) == 1  # the parent request was not sent again
+        assert [e.content for e in agent.event_manager.values() if isinstance(e, Message)] == [
+            f"STORED FACT {i}" for i in range(4)
+        ]
+        # The method call's own metrics carry the failure.
+        (metrics,) = flushed
+        assert metrics.summary_failures == 1
+        assert "context length exceeded" in metrics.summary_failure_errors[0]
+    finally:
+        await agent.aclose()

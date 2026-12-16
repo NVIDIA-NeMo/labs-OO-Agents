@@ -3,9 +3,11 @@
 """UnifiedLLM failures callers may handle independently of the transport.
 
 Malformed replay state is terminal: retrying must not silently drop it.
+A failed history summary is terminal when the summarizer was set to raise.
 EmptyContentError participates in the existing empty-output retry policy.
 """
 
+from nooa.errors import SummarizationError
 from nooa.unifiedllm.admission import AdmissionError
 
 
@@ -24,4 +26,4 @@ class EmptyContentError(Exception):
 
 
 # Errors a strategy must never retry; recovery belongs to the application.
-TERMINAL_LLM_ERRORS = (ReasoningReplayError, AdmissionError)
+TERMINAL_LLM_ERRORS = (ReasoningReplayError, AdmissionError, SummarizationError)

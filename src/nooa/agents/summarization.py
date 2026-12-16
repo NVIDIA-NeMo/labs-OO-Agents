@@ -871,6 +871,20 @@ class SummarizationAgent(Agent):
 # =============================================================================
 # Helper Functions
 # =============================================================================
+def _failure_reason(exc: BaseException) -> str:
+    """``exc`` and its causes as one line, for logs, metrics and SummarizationError.
+
+    An exception whose message cannot be formatted is named by its type, so the
+    report of a failure never fails itself.
+    """
+    from nooa.strategies.codeact import exception_chain
+
+    try:
+        return exception_chain(exc)
+    except Exception:
+        return f"{type(exc).__name__} (message could not be formatted)"
+
+
 def context_budget(
     llm: Any,
     percent: float = 0.8,
@@ -931,6 +945,9 @@ class TokenBudgetSummarizer(SummarizationAgent):
     # Per summarizer (so per session), not persisted: a restored session measures again.
     _summary_tools_off: Annotated[bool, hidden] = False
     _summary_tools_on_share: Annotated[float | None, hidden] = None
+    # The provider error of the summary request in flight, kept only until that
+    # summary ends, so a later check can name it as the cause.
+    _dispatch_error: Annotated[BaseException | None, hidden] = None
     _automatic_context_budget: Annotated[bool, hidden] = False
     _automatic_context_budget_percent: Annotated[float, hidden] = 0.8
 
@@ -952,8 +969,13 @@ class TokenBudgetSummarizer(SummarizationAgent):
 
         tasks = [event.id for event in self.event_manager.values() if isinstance(event, Task)]
         if not tasks:
-            raise RuntimeError("Summary source task is no longer active")
-        ctx = await nxt(ctx)
+            # A recovery of an earlier failed attempt removed the source: name that failure.
+            raise RuntimeError("Summary source task is no longer active") from self._dispatch_error
+        try:
+            ctx = await nxt(ctx)
+        except Exception as exc:
+            self._dispatch_error = exc
+            raise
         active_ids = {event.id for event in self.event_manager.values()}
         if not all(task_id in active_ids for task_id in tasks):
             raise RuntimeError("Summary source task changed during dispatch")
@@ -1108,6 +1130,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 self._pending_task = asyncio.create_task(self._run_state_summary(text, ctx.client))
         # Match harness compaction on main: pause this invocation, but apply the
         # completed summary only at the next BeforeTurn boundary.
+        # With on_failure="raise", a failed summary task raises SummarizationError here.
         await self._pending_task
         return ctx
 
@@ -1263,7 +1286,9 @@ class TokenBudgetSummarizer(SummarizationAgent):
             self._failed_summaries = 0
         except Exception as exc:
             logger.warning("Cache-sharing summary failed; history is unchanged", exc_info=True)
-            self._record_summary_failure("cached", exc, retry)
+            reason = self._record_summary_failure("cached", exc, retry)
+            if self.config.on_failure == "raise":
+                raise self._summarization_error(reason) from exc
         finally:
             _in_summary_fork.reset(token)
 
@@ -1278,6 +1303,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
         # This is a separate task, not a nested continuation of the parent prompt.
         decorator_token = _decorator_context_var.set(None)
         scoped_token = _scoped_blocks_var.set(None)
+        self._dispatch_error = None
         try:
             # summarize() counts characters; about four per token.
             summary = await self.summarize(
@@ -1289,13 +1315,23 @@ class TokenBudgetSummarizer(SummarizationAgent):
             self._failed_summaries = 0
         except Exception as exc:
             logger.warning("Summary failed; history is unchanged", exc_info=True)
-            self._record_summary_failure("state", exc)
+            reason = self._record_summary_failure("state", exc)
+            if self.config.on_failure == "raise":
+                raise self._summarization_error(reason) from exc
         finally:
             _scoped_blocks_var.reset(scoped_token)
             _decorator_context_var.reset(decorator_token)
             _in_summary_fork.reset(activity_token)
             self._summary_llm_override.reset(token)
+            self._dispatch_error = None
             self.event_manager.clear()
+
+    @hidden
+    @no_trace
+    def _summarization_error(self, reason: str) -> Exception:
+        from nooa.errors import SummarizationError
+
+        return SummarizationError(f"History summary failed; history is unchanged: {reason}")
 
     @hidden
     @no_trace
@@ -1323,20 +1359,29 @@ class TokenBudgetSummarizer(SummarizationAgent):
         path: str = "",
         exc: BaseException | None = None,
         retry: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> str:
+        """Count the failure (metrics, SummaryFailed event), pause after two in a row; return its reason."""
+        from nooa.runtime.harness_metrics import get_harness_metrics
+
         self._pending_summary = None
         self._failed_summaries += 1
+        reason = _failure_reason(exc) if exc is not None else "unknown summary failure"
+        metrics = get_harness_metrics()
+        metrics.summary_failure(reason)
         if self._failed_summaries >= 2:
             # Pause rather than stop: a run that keeps growing needs summaries
             # later, and the pause doubles so repeated failures stay cheap.
             self._fork_pause = min(2 ** (self._failed_summaries - 1), _MAX_FORK_PAUSE)
+            metrics.record_summary_pause()
             logger.warning(
                 "Token-budget summarization paused for %d eligible calls after %d "
-                "consecutive failures; history is unchanged.",
+                "consecutive failures; history is unchanged. Last failure: %s",
                 self._fork_pause,
                 self._failed_summaries,
+                reason,
             )
         self._add_failure_event(path, exc, retry)
+        return reason
 
     @hidden
     @no_trace
