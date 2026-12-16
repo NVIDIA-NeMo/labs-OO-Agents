@@ -129,8 +129,11 @@ class CompactionRecord:
     summary: str | None  # None when the range was dropped without a summary text
     collapsed_tags: list[str]
     at: float
-    # The served response id of the summarizer's helper call, when one produced the summary.
+    # The served response id of the summarizer's helper call: the one that produced the summary,
+    # or, for a failed attempt, the last one that answered.
     helper_response_id: str | None = None
+    # That helper call's served ``usage`` object, when it reported one.
+    helper_usage: dict[str, Any] | None = None
     # "applied" for a collapse; "failed" for a summary attempt that left history unchanged.
     outcome: str = "applied"
     # For a failed attempt: the SummaryFailed event's fields (reason, finish_reason, usage,
@@ -1005,6 +1008,18 @@ class ToolLoopStrategy(GenerationStrategy):
         raise IterationLimitExceeded(f"tool loop exceeded {self.max_iterations} iterations")
 
 
+def _response_id(call: ModelCallRecord | None) -> str | None:
+    """Return a model call's served response id, if it has one."""
+    response_id = (call.response or {}).get("id") if call is not None else None
+    return str(response_id) if response_id else None
+
+
+def _response_usage(call: ModelCallRecord | None) -> dict[str, Any] | None:
+    """Return a model call's served ``usage`` object, if it reported one."""
+    usage = (call.response or {}).get("usage") if call is not None else None
+    return dict(usage) if isinstance(usage, dict) else None
+
+
 class _ToolHooks:
     """Record tool executions, including delegated children, through NOOA's hooks."""
 
@@ -1058,37 +1073,52 @@ class _ToolHooks:
             },
         )
         start, end = getattr(failure, "start_tag", ""), getattr(failure, "end_tag", "")
+        invocation_id = _current_invocation.get()
+        # The attempt's last answered helper call (a "stale" failure follows an applied-ready one).
+        helper = self._helper_call(invocation_id, lambda _call: True)
         self.compactions.append(
             CompactionRecord(
-                invocation_id=_current_invocation.get(),
+                invocation_id=invocation_id,
                 trigger="automatic",
                 summary=None,
                 collapsed_tags=[],
                 at=time.time(),
+                helper_response_id=_response_id(helper),
+                helper_usage=_response_usage(helper),
                 outcome="failed",
                 failure={"range": [start, end], **fields},
             )
         )
 
+    def _helper_call(
+        self, invocation_id: str, matches: Callable[[ModelCallRecord], bool]
+    ) -> ModelCallRecord | None:
+        """Return this invocation's newest answered compaction call not yet linked to a record."""
+        linked = {c.helper_response_id for c in self.compactions}
+        for call in reversed(self._model_calls):
+            response_id = _response_id(call)
+            if (
+                call.purpose == "compaction"
+                and call.invocation_id == invocation_id
+                and response_id
+                and response_id not in linked
+                and matches(call)
+            ):
+                return call
+        return None
+
     def _on_summary(self, summary: Any) -> None:
         # Runs synchronously inside collapse(), so the context is the collapsing caller's.
         invocation_id = _current_invocation.get()
         text = getattr(summary, "summary_text", None)
-        helper = None
+        call = None
         if text:
-            linked = {c.helper_response_id for c in self.compactions}
-            for call in reversed(self._model_calls):
-                response_id = (call.response or {}).get("id")
-                if (
-                    call.purpose == "compaction"
-                    and call.invocation_id == invocation_id
-                    and response_id
-                    and str(response_id) not in linked
-                    # In its message text, or in a tool call the summarizer read the text from.
-                    and any(text in answer for answer in _answer_strings(call.response))
-                ):
-                    helper = str(response_id)
-                    break
+            # In its message text, or in a tool call the summarizer read the text from.
+            call = self._helper_call(
+                invocation_id,
+                lambda c: any(text in answer for answer in _answer_strings(c.response)),
+            )
+        helper = _response_id(call)
         self.compactions.append(
             CompactionRecord(
                 invocation_id=invocation_id,
@@ -1098,6 +1128,7 @@ class _ToolHooks:
                 collapsed_tags=[str(tag) for tag in getattr(summary, "children_tags", None) or ()],
                 at=time.time(),
                 helper_response_id=helper,
+                helper_usage=_response_usage(call),
             )
         )
 

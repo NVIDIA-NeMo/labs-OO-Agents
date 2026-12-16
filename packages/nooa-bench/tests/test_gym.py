@@ -1841,6 +1841,40 @@ def test_arguments_that_are_not_json_or_not_python_never_break_the_link():
     assert [c.helper_response_id for c in hooks.compactions] == ["resp_text"]
 
 
+def test_applied_and_failed_compactions_carry_the_helper_calls_id_and_usage():
+    from nooa.events import SummaryFailed
+
+    applied = _summary_reply("the summary", response_id="resp_ok")
+    applied.response["usage"] = {"input_tokens": 900, "output_tokens": 120}
+    first = _summary_reply("cut", response_id="resp_cut")
+    retry = _summary_reply("also cut", response_id="resp_retry")
+    retry.response["usage"] = {"input_tokens": 950, "output_tokens": 4096}
+    calls = [applied]
+    agent, hooks = _watched_agent(calls)
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[0], "the summary")
+    calls.extend([first, retry])  # a later attempt, then its retry, both unusable
+    agent.event_manager.add(SummaryFailed(reason="length", retried=True, output_tokens=4096))
+    ok, failed = hooks.compactions
+    assert (ok.outcome, ok.helper_response_id) == ("applied", "resp_ok")
+    assert ok.helper_usage == {"input_tokens": 900, "output_tokens": 120}
+    # The failed record names the attempt's last answered call, not one already linked.
+    assert (failed.outcome, failed.helper_response_id) == ("failed", "resp_retry")
+    assert failed.helper_usage == {"input_tokens": 950, "output_tokens": 4096}
+    assert failed.failure["output_tokens"] == 4096
+    hooks.close()
+
+
+def test_a_failed_compaction_without_an_answered_call_has_no_helper():
+    from nooa.events import SummaryFailed
+
+    agent, hooks = _watched_agent([])
+    agent.event_manager.add(SummaryFailed(reason="exception"))
+    [failed] = hooks.compactions
+    assert (failed.helper_response_id, failed.helper_usage) == (None, None)
+    hooks.close()
+
+
 def test_an_agent_is_watched_once_and_released_on_close():
     agent, hooks = _watched_agent()
     hooks._watch(agent)  # a second call from before_agent_call must not double-subscribe
