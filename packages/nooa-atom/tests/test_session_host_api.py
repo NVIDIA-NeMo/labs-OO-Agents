@@ -231,8 +231,8 @@ class _Tool:
 async def test_register_tools_registers_and_activates_each_tool(make_session):
     session, _ = make_session(agent_spec="nooa_atom.agent:AtomAgent", start=False)
     tool = _Tool()
-    assert await session.register_tools({"mcp.remote": tool, "repo": _Tool()}) == {
-        "repo": "Cannot register skill 'repo' as agent attr 'repo': already provided by 'nemo.repo'"
+    assert await session.register_tools({"mcp.remote": tool, "todo": _Tool()}) == {
+        "todo": "Cannot register skill 'todo' as agent attr 'todo': already provided by 'nemo.todo'"
     }
     assert "mcp.remote" in session._agent.skills.activated()
     assert session._agent.skills["mcp.remote"] is tool
