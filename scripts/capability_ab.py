@@ -189,6 +189,8 @@ def _run(
         if isolated:
             environment.pop("UV_PROJECT", None)
             environment.pop("UV_WORKING_DIR", None)
+            environment.pop("PYTHONPATH", None)
+            environment.pop("PYTHONHOME", None)
             environment["UV_PROJECT_ENVIRONMENT"] = str(cwd / ".venv")
     process = subprocess.run(
         command,
@@ -792,6 +794,26 @@ def _config_digest(config: Path) -> str:
     return hashlib.sha256(config.read_bytes()).hexdigest()[:16]
 
 
+def _fixture_digest(config: Path, tree: Path) -> str | None:
+    """Hash fixtures using the evaluator's config-relative then cwd lookup."""
+    try:
+        document = yaml.safe_load(config.read_text(encoding="utf-8"))
+        if not isinstance(document, dict) or not isinstance(document.get("test_suite", []), list):
+            return None
+        digests = []
+        for test in document.get("test_suite", []):
+            if not isinstance(test, dict) or not isinstance(test.get("data_file"), str):
+                return None
+            fixture = config.parent / test["data_file"]
+            if not fixture.exists():
+                fixture = tree / test["data_file"]
+            with fixture.open("rb") as source:
+                digests.append(hashlib.file_digest(source, "sha256").hexdigest())
+        return hashlib.sha256(json.dumps(digests).encode()).hexdigest()
+    except (OSError, ValueError, TypeError, yaml.YAMLError):
+        return None
+
+
 def _validate_arm(arm: ArmResults, models: list[str], max_error_rate: float) -> ArmResults:
     if not arm.by_case:
         raise CapabilityABError(f"{arm.label}: eval produced no usable result records")
@@ -832,9 +854,11 @@ def _run_arm(
         raise CapabilityABError(f"{label}: config does not exist: {resolved_config}")
     output_dir.mkdir(parents=True, exist_ok=True)
     marker = output_dir / "run.json"
+    fixture_digest = _fixture_digest(resolved_config, tree)
     signature = {
-        "format_version": 2,
+        "format_version": 3,
         "runtime_fingerprint": runtime_fingerprint,
+        "fixture_digest": fixture_digest,
         "revision": revision,
         "config": str(config),
         "config_digest": _config_digest(resolved_config),
@@ -847,9 +871,10 @@ def _run_arm(
         "no_cache": no_cache,
         "trace_files": trace_files,
     }
-    if reuse and runtime_fingerprint is None:
-        print(f"  {label}: reuse disabled because runtime provenance is unavailable")
-    if reuse and runtime_fingerprint is not None and marker.exists():
+    can_reuse = runtime_fingerprint is not None and fixture_digest is not None
+    if reuse and not can_reuse:
+        print(f"  {label}: reuse disabled because runtime or fixture provenance is unavailable")
+    if reuse and can_reuse and marker.exists():
         try:
             recorded = json.loads(marker.read_text(encoding="utf-8"))
         except json.JSONDecodeError:

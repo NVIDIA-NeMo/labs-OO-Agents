@@ -416,6 +416,8 @@ def test_uv_environment_is_local_for_arms_but_not_caller_discovery(tmp_path, mon
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", inherited)
     monkeypatch.setenv("UV_PROJECT", str(tmp_path / "wrong-project"))
     monkeypatch.setenv("UV_WORKING_DIR", str(tmp_path / "wrong-directory"))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "other-checkout/src"))
+    monkeypatch.setenv("PYTHONHOME", str(tmp_path / "other-python"))
     captured = []
 
     def fake_run(command, **kwargs):
@@ -426,11 +428,13 @@ def test_uv_environment_is_local_for_arms_but_not_caller_discovery(tmp_path, mon
     capability_ab._prepare_tree(tmp_path, env_file=None, extra_packages=[])
     assert captured[-1]["UV_PROJECT_ENVIRONMENT"] == str(tmp_path / ".venv")
     assert "UV_PROJECT" not in captured[-1] and "UV_WORKING_DIR" not in captured[-1]
+    assert "PYTHONPATH" not in captured[-1] and "PYTHONHOME" not in captured[-1]
     capability_ab._run(["uv", "run", "--no-sync", "python"], cwd=tmp_path, isolated=True)
     assert captured[-1]["UV_PROJECT_ENVIRONMENT"] == str(tmp_path / ".venv")
     capability_ab._run(["uv", "pip", "freeze"], cwd=tmp_path)
     assert captured[-1]["UV_PROJECT_ENVIRONMENT"] == inherited
     assert "UV_PROJECT" in captured[-1] and "UV_WORKING_DIR" in captured[-1]
+    assert "PYTHONPATH" in captured[-1] and "PYTHONHOME" in captured[-1]
 
 
 def test_credential_copy_rejects_worktree_symlinks(tmp_path, monkeypatch):
@@ -539,3 +543,30 @@ def test_extra_dependency_discovery_uses_the_callers_interpreter(tmp_path, monke
     assert capability_ab.discover_env_extras(tmp_path) == ["extra-package==2.0"]
     assert calls[0][0] == ["uv", "pip", "freeze", "--python", sys.executable]
     assert not calls[0][1].get("isolated", False)
+
+
+def test_shared_fixture_changes_or_missing_provenance_prevent_reuse(
+    arm_options, tmp_path, monkeypatch
+):
+    fixture = tmp_path / "shared-data.jsonl"
+    fixture.write_text('{"input":"first"}\n', encoding="utf-8")
+    config = arm_options["tree"] / "config.yaml"
+    config.write_text(
+        f"agent_models: [model-a]\ntest_suite:\n  - data_file: {fixture}\n", encoding="utf-8"
+    )
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        dest = Path(command[command.index("--output-dir") + 1])
+        _write_results(dest / "result.noo-eval.jsonl", [{"model": "model-a", "passed": True}])
+
+    monkeypatch.setattr(capability_ab, "_run", fake_run)
+    capability_ab._run_arm(**arm_options)
+    assert capability_ab._run_arm(**arm_options).reused
+    fixture.write_text('{"input":"changed"}\n', encoding="utf-8")
+    assert not capability_ab._run_arm(**arm_options).reused
+    fixture.unlink()
+    assert not capability_ab._run_arm(**arm_options).reused
+    assert not capability_ab._run_arm(**arm_options).reused
+    assert len(calls) == 4

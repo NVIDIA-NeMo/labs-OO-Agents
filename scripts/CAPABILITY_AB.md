@@ -62,8 +62,8 @@ uv run python scripts/capability_ab.py BASE_SHA HEAD \
 Runs are fresh by default. `--reuse` reuses an arm only when its revision,
 config content, models, repetitions, concurrency, filters, timeout, and cache
 settings match its recorded signature. Reuse also requires matching prepared
-dependency versions, extra-package artifact hashes, and effective model-registry
-file contents. Credentials are never recorded. External source-directory extras
+dependency versions, extra-package artifact hashes, suite fixture contents, and
+effective model-registry file contents. Credentials are never recorded. External source-directory extras
 or unavailable provenance force a fresh run. Candidate-first order matches the
 release workflow; use `--base-first` when desired and record the choice.
 Each signature names its exact result file; cached results are validated again
