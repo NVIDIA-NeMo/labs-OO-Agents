@@ -24,6 +24,20 @@ selected config. Run this developer script on POSIX (Linux, macOS, or WSL 2).
 Use `--require-clean` in automation when review findings should produce a
 non-zero exit code. Infrastructure-invalid arms always fail.
 
+## Private model aliases
+
+Configure private aliases through the framework's model-registry YAML. Both
+worktrees inherit an explicit `NEMO_OO_LLM_CONFIG` path:
+
+```bash
+export NEMO_OO_LLM_CONFIG=/absolute/path/to/llm_config.yaml
+```
+
+Installing a package that contains model definitions does not automatically
+load those definitions. The model-registry YAML is separate from the capability
+suite's `--config` file. Use `--extra-package` for additional runtime dependencies
+that both isolated environments need.
+
 ## Config semantics
 
 A relative `--config` path is resolved separately inside each revision. This is
