@@ -31,12 +31,13 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import yaml
 
@@ -175,6 +176,7 @@ def _run(
     cwd: Path,
     capture: bool = True,
     check: bool = True,
+    isolated: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     if not capture:
         print(f"  {DIM}$ {' '.join(command)}{RESET}", flush=True)
@@ -184,6 +186,10 @@ def _run(
         # the caller's VIRTUAL_ENV makes uv warn and risks targeting the wrong
         # environment for pip-interface commands.
         environment.pop("VIRTUAL_ENV", None)
+        if isolated:
+            environment.pop("UV_PROJECT", None)
+            environment.pop("UV_WORKING_DIR", None)
+            environment["UV_PROJECT_ENVIRONMENT"] = str(cwd / ".venv")
     process = subprocess.run(
         command,
         cwd=cwd,
@@ -214,7 +220,7 @@ def parse_results(path: Path, label: str) -> ArmResults:
             record = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if record.get("_type") != "result":
+        if not isinstance(record, dict) or record.get("_type") != "result":
             continue
 
         model = str(record.get("model") or "?")
@@ -270,8 +276,8 @@ def _percentile(values: list[float], probability: float) -> float:
 
 
 def _bootstrap_rates(
-    before: dict[TaskKey, list[bool]],
-    after: dict[TaskKey, list[bool]],
+    before: Mapping[TaskKey, Sequence[bool | float]],
+    after: Mapping[TaskKey, Sequence[bool | float]],
     tasks: list[TaskKey],
     *,
     samples: int,
@@ -307,12 +313,14 @@ def bootstrap_comparison(
     seed: int = DEFAULT_SEED,
 ) -> dict[str, Any]:
     """Paired task-clustered uncertainty over shared model/test/case cells."""
-    before: dict[TaskKey, list[bool]] = defaultdict(list)
-    after: dict[TaskKey, list[bool]] = defaultdict(list)
+    before: dict[TaskKey, list[float]] = defaultdict(list)
+    after: dict[TaskKey, list[float]] = defaultdict(list)
     for key in sorted(set(base.by_case) & set(head.by_case)):
         _, test, case = key
-        before[(test, case)].extend(base.by_case[key])
-        after[(test, case)].extend(head.by_case[key])
+        # Give each shared model cell equal weight in both arms, even when
+        # repetitions differ. Raw sample mix must not manufacture a delta.
+        before[(test, case)].append(statistics.mean(base.by_case[key]))
+        after[(test, case)].append(statistics.mean(head.by_case[key]))
     shared = sorted(before)
     results: dict[str, Any] = {
         "overall": _bootstrap_rates(before, after, shared, samples=samples, seed=seed),
@@ -340,19 +348,19 @@ def bootstrap_comparison(
 
     per_model: dict[str, Any] = {}
     for index, model in enumerate(sorted(base.model_names() & head.model_names()), start=100):
-        before = {
+        model_before = {
             (test, case): flags
             for (candidate, test, case), flags in base.by_case.items()
             if candidate == model
         }
-        after = {
+        model_after = {
             (test, case): flags
             for (candidate, test, case), flags in head.by_case.items()
             if candidate == model
         }
-        tasks = sorted(set(before) & set(after))
+        tasks = sorted(set(model_before) & set(model_after))
         per_model[model] = _bootstrap_rates(
-            before, after, tasks, samples=samples, seed=seed + index
+            model_before, model_after, tasks, samples=samples, seed=seed + index
         )
     results["per_model"] = per_model
 
@@ -452,7 +460,9 @@ def compare(
 
     stable_passed, stable_total = head_tiers.get("stable", (0, 0))
     stable_rate = stable_passed / stable_total if stable_total else 0.0
-    if stable_total and stable_rate < policy.stable_floor:
+    if not stable_total:
+        diff.floor_breach = "candidate produced no stable-tier samples"
+    elif stable_rate < policy.stable_floor:
         diff.floor_breach = f"stable tier at {stable_rate:.1%}, floor is {policy.stable_floor:.0%}"
 
     diff.statistics = bootstrap_comparison(base, head, samples=bootstrap_samples, seed=seed)
@@ -513,7 +523,7 @@ def compare(
         "<details>",
         "<summary>📊 Per-model breakdown</summary>",
         "",
-        f"| Model | {prev_tag} | This revision | Change | 95% task-bootstrap CI |",
+        f"| Model | {prev_tag} | This revision | All-sample change | Paired delta (95% task-bootstrap CI) |",
         "|-------|----------|---------------|--------|-----------------------|",
     ]
     model_stats = diff.statistics.get("per_model", {})
@@ -524,7 +534,11 @@ def compare(
         delta = (head_models[model] - base_models[model]) * 100
         stats = model_stats.get(model, {})
         ci = stats.get("delta_ci95")
-        rendered_ci = f"{ci[0] * 100:+.2f} to {ci[1] * 100:+.2f}" if ci else "—"
+        rendered_ci = (
+            f"{stats['delta'] * 100:+.2f} pts [{ci[0] * 100:+.2f}, {ci[1] * 100:+.2f}]"
+            if ci
+            else "—"
+        )
         markdown.append(
             f"| {model} | {base_models[model]:.1%} | {head_models[model]:.1%} | "
             f"{delta:+.1f} {_mark(delta)} | {rendered_ci} |"
@@ -639,7 +653,7 @@ def discover_env_extras(repo: Path) -> list[str]:
             r'^name = "([^"]+)"', lock_path.read_text(encoding="utf-8"), re.MULTILINE
         )
     }
-    frozen = _run(["uv", "pip", "freeze"], cwd=repo).stdout.splitlines()
+    frozen = _run(["uv", "pip", "freeze", "--python", sys.executable], cwd=repo).stdout.splitlines()
     extras: list[str] = []
     for raw in frozen:
         line = raw.strip()
@@ -682,18 +696,92 @@ def _prepare_tree(
 ) -> None:
     if env_file and env_file.exists():
         target = tree / ".env"
-        shutil.copyfile(env_file, target)
-        target.chmod(0o600)
+        if target.is_symlink():
+            raise CapabilityABError(f"refusing to copy credentials through a symlink: {target}")
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as destination:
+                os.fchmod(destination.fileno(), 0o600)
+                with env_file.open("rb") as source:
+                    shutil.copyfileobj(source, destination)
+        except OSError as error:
+            raise CapabilityABError(
+                f"could not securely copy worktree credentials: {target}"
+            ) from error
     _run(
         ["uv", "sync", "--all-extras", "--no-extra", "sandbox", "--inexact"],
         cwd=tree,
+        isolated=True,
     )
     if extra_packages:
         python = tree / ".venv" / "bin" / "python"
         _run(
             ["uv", "pip", "install", "--python", str(python), *extra_packages],
             cwd=tree,
+            isolated=True,
         )
+
+
+def _runtime_fingerprint(tree: Path, extra_packages: list[str]) -> str | None:
+    """Identify prepared dependencies and registry files without storing secrets.
+
+    Editable external source directories cannot be pinned by version metadata;
+    reuse is disabled for those inputs or if discovery is unavailable.
+    """
+    artifacts: list[str] = []
+    try:
+        for spec in extra_packages:
+            location = spec.partition(" @ ")[2] or spec
+            if location.startswith("file://"):
+                location = unquote(urlsplit(location).path)
+            path = Path(location)
+            if path.is_dir():
+                return None
+            payload = path.read_bytes() if path.is_file() else spec.encode()
+            artifacts.append(hashlib.sha256(payload).hexdigest())
+        frozen = _run(
+            ["uv", "pip", "freeze", "--python", str(tree / ".venv/bin/python")],
+            cwd=tree,
+            isolated=True,
+        ).stdout
+        for line in frozen.splitlines():
+            location = line[3:] if line.startswith("-e ") else line.partition(" @ ")[2]
+            if location.startswith("file://"):
+                location = unquote(urlsplit(location).path)
+            if (
+                location
+                and Path(location).is_dir()
+                and not Path(location).resolve().is_relative_to(tree.resolve())
+            ):
+                return None
+        discovery = (
+            "import json, sys; from dotenv import load_dotenv; "
+            "load_dotenv('.env', override=True); "
+            "from nooa.llm_config import llm_config_chain; "
+            "print(json.dumps({'registry': [str(p) for p in llm_config_chain()], "
+            "'python': sys.version}))"
+        )
+        discovered = json.loads(
+            _run(
+                ["uv", "run", "--no-sync", "python", "-c", discovery],
+                cwd=tree,
+                isolated=True,
+            ).stdout
+        )
+        if not isinstance(discovered, dict) or not isinstance(discovered.get("python"), str):
+            return None
+        paths = discovered.get("registry")
+        if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+            return None
+        fingerprint = {
+            "packages": sorted(frozen.replace(str(tree), "<WORKTREE>").splitlines()),
+            "registry": [hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths],
+            "extra_packages": artifacts,
+            "python": discovered["python"],
+        }
+        return hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
+    except (CapabilityABError, OSError, ValueError, TypeError):
+        return None
 
 
 def _config_for_tree(config: Path, tree: Path) -> Path:
@@ -737,6 +825,7 @@ def _run_arm(
     trace_files: bool,
     reuse: bool,
     max_error_rate: float,
+    runtime_fingerprint: str | None = None,
 ) -> ArmResults:
     resolved_config = _config_for_tree(config, tree)
     if not resolved_config.exists():
@@ -744,7 +833,8 @@ def _run_arm(
     output_dir.mkdir(parents=True, exist_ok=True)
     marker = output_dir / "run.json"
     signature = {
-        "format_version": 1,
+        "format_version": 2,
+        "runtime_fingerprint": runtime_fingerprint,
         "revision": revision,
         "config": str(config),
         "config_digest": _config_digest(resolved_config),
@@ -757,13 +847,21 @@ def _run_arm(
         "no_cache": no_cache,
         "trace_files": trace_files,
     }
-    if reuse and marker.exists():
+    if reuse and runtime_fingerprint is None:
+        print(f"  {label}: reuse disabled because runtime provenance is unavailable")
+    if reuse and runtime_fingerprint is not None and marker.exists():
         try:
             recorded = json.loads(marker.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             recorded = {}
-        if isinstance(recorded, dict) and recorded.get("signature") == signature:
-            existing = (output_dir / recorded.get("result", "")).resolve()
+        result_name = recorded.get("result") if isinstance(recorded, dict) else None
+        if (
+            isinstance(recorded, dict)
+            and recorded.get("signature") == signature
+            and isinstance(result_name, str)
+            and result_name
+        ):
+            existing = (output_dir / result_name).resolve()
             if existing.is_relative_to(output_dir.resolve()) and existing.is_file():
                 print(f"  {GREEN}✓{RESET} {label}: reusing {existing.name}")
                 arm = _validate_arm(parse_results(existing, label), models, max_error_rate)
@@ -806,7 +904,7 @@ def _run_arm(
         command.append("--trace-files")
 
     print(f"\n{BOLD}▶ {label}: {len(models)} models × {runs} runs{RESET}")
-    _run(command, cwd=tree, capture=False)
+    _run(command, cwd=tree, capture=False, isolated=True)
     produced = newest_eval(run_dir)
     if not produced:
         raise CapabilityABError(f"{label}: no .noo-eval.jsonl produced under {output_dir}")
@@ -853,6 +951,9 @@ def run_ab(
     seed: int = DEFAULT_SEED,
 ) -> ABRunResult:
     """Run and compare two revisions using isolated, identically prepared arms."""
+    from nooa._platform import require_posix
+
+    require_posix("capability A/B")
     for name, value in {
         "runs": runs,
         "parallel": parallel,
@@ -885,6 +986,8 @@ def run_ab(
         print(f"{BOLD}Preparing isolated worktrees{RESET}", flush=True)
         _prepare_tree(base_tree, env_file=env_file, extra_packages=packages)
         _prepare_tree(head_tree, env_file=env_file, extra_packages=packages)
+        base_fingerprint = _runtime_fingerprint(base_tree, packages)
+        head_fingerprint = _runtime_fingerprint(head_tree, packages)
 
         arguments = {
             "config": config,
@@ -906,6 +1009,7 @@ def run_ab(
                 label=f"BASE ({base_ref}@{base_sha[:8]})",
                 revision=base_sha,
                 output_dir=experiment_dir / "base",
+                runtime_fingerprint=base_fingerprint,
                 **arguments,
             )
 
@@ -915,6 +1019,7 @@ def run_ab(
                 label=f"HEAD ({head_ref}@{head_sha[:8]})",
                 revision=head_sha,
                 output_dir=experiment_dir / "head",
+                runtime_fingerprint=head_fingerprint,
                 **arguments,
             )
 
@@ -1010,6 +1115,8 @@ def main() -> int:
     )
     arguments = parser.parse_args()
 
+    from nooa._platform import PosixOnlyFeatureError
+
     try:
         result = run_ab(
             repo=REPO,
@@ -1033,7 +1140,7 @@ def main() -> int:
             bootstrap_samples=arguments.bootstrap_samples,
             seed=arguments.seed,
         )
-    except CapabilityABError as error:
+    except (CapabilityABError, PosixOnlyFeatureError) as error:
         print(f"{RED}error: {error}{RESET}", file=sys.stderr)
         return 1
     return 1 if arguments.require_clean and not result.diff.clean else 0

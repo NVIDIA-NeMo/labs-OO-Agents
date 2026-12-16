@@ -61,14 +61,31 @@ uv run python scripts/capability_ab.py BASE_SHA HEAD \
 
 Runs are fresh by default. `--reuse` reuses an arm only when its revision,
 config content, models, repetitions, concurrency, filters, timeout, and cache
-settings match its recorded signature. Candidate-first order matches the
+settings match its recorded signature. Reuse also requires matching prepared
+dependency versions, extra-package artifact hashes, and effective model-registry
+file contents. Credentials are never recorded. External source-directory extras
+or unavailable provenance force a fresh run. Candidate-first order matches the
 release workflow; use `--base-first` when desired and record the choice.
 Each signature names its exact result file; cached results are validated again
 before comparison. Reports identify reused arms.
 
+Select the same named experiment and output root to reuse an earlier run:
+
+```bash
+uv run python scripts/capability_ab.py BASE_SHA HEAD --experiment my-comparison --output-dir tmp/capability-ab
+uv run python scripts/capability_ab.py BASE_SHA HEAD --experiment my-comparison --output-dir tmp/capability-ab --reuse
+```
+
+Without `--experiment`, each invocation selects a new timestamped directory.
+
 The runner copies `--env-file` (by default the caller's `.env`, if present)
 into each temporary worktree with mode `0600`. Worktrees and their copied
 credentials are removed when the comparison exits.
+
+Paired intervals give shared models equal weight within each shared task, then
+resample tasks. They describe the paired estimate shown beside each interval;
+all-sample rates can differ when cases or repetition counts change. Release
+validation requires candidate stable-tier samples as well as the stable floor.
 
 ## Release integration
 

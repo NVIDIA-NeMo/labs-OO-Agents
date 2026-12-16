@@ -121,10 +121,12 @@ def test_eval_command_options_are_recorded_in_cache_signature(tmp_path, monkeypa
     )
     (output / "run.json").write_text("{}")
     called = False
+    commands = []
 
     def fake_run(command, **kwargs):
         nonlocal called
         called = True
+        commands.append(command)
         destination = Path(command[command.index("--output-dir") + 1])
         _write_results(
             destination / "fresh.noo-eval.jsonl",
@@ -152,6 +154,8 @@ def test_eval_command_options_are_recorded_in_cache_signature(tmp_path, monkeypa
     )
 
     assert called, "mismatched signature must execute instead of reusing prior output"
+    assert "--no-cache" in commands[0]
+    assert commands[0][commands[0].index("--timeout") + 1] == "900"
     signature = json.loads((output / "run.json").read_text(encoding="utf-8"))["signature"]
     assert signature["timeout"] == 900
     assert signature["no_cache"] is True
@@ -181,6 +185,7 @@ def arm_options(tmp_path):
         "trace_files": False,
         "reuse": True,
         "max_error_rate": 0.5,
+        "runtime_fingerprint": "test-runtime",
     }
 
 
@@ -325,6 +330,7 @@ def test_run_ab_uses_candidate_config_and_cleans_real_worktrees(tmp_path, monkey
         )
 
     monkeypatch.setattr(capability_ab, "_prepare_tree", lambda *a, **kw: None)
+    monkeypatch.setattr(capability_ab, "_runtime_fingerprint", lambda *a, **kw: "test-runtime")
     monkeypatch.setattr(capability_ab, "_run_arm", fake_arm)
     result = capability_ab.run_ab(
         repo=repo,
@@ -344,3 +350,192 @@ def test_run_ab_uses_candidate_config_and_cleans_real_worktrees(tmp_path, monkey
 def test_invalid_counts_fail_before_preparing_arms(tmp_path, option):
     with pytest.raises(capability_ab.CapabilityABError, match="must be positive"):
         capability_ab.run_ab(repo=tmp_path, base_ref="base", head_ref="head", **{option: 0})
+
+
+def test_non_object_json_records_are_ignored(tmp_path):
+    path = tmp_path / "results.jsonl"
+    path.write_text(
+        'null\n[]\n42\n{"_type":"metadata"}\n{"_type":"result","model":"a","passed":true}\n',
+        encoding="utf-8",
+    )
+    assert capability_ab.parse_results(path, "arm").counts() == (1, 1)
+
+
+def test_bootstrap_does_not_confuse_model_mix_with_improvement(tmp_path):
+    def rows(a_count, b_count):
+        return [
+            {"model": "a", "test_name": "test", "test_case": "case", "passed": True}
+        ] * a_count + [
+            {"model": "b", "test_name": "test", "test_case": "case", "passed": False}
+        ] * b_count
+
+    base = capability_ab.parse_results(_write_results(tmp_path / "base", rows(1, 7)), "base")
+    head = capability_ab.parse_results(_write_results(tmp_path / "head", rows(7, 1)), "head")
+    stats = capability_ab.bootstrap_comparison(base, head, samples=100)
+    assert stats["overall"]["before_rate"] == stats["overall"]["after_rate"] == 0.5
+    assert stats["overall"]["delta_ci95"] == [0.0, 0.0]
+
+
+def test_missing_stable_samples_fail_the_release_hard_gate(tmp_path):
+    path = _write_results(
+        tmp_path / "results", [{"model": "a", "tier": "frontier", "passed": True}]
+    )
+    arm = capability_ab.parse_results(path, "arm")
+    diff = capability_ab.compare(arm, arm, "base", "head", bootstrap_samples=50)
+    assert not diff.hard_gate_passed
+    assert "no stable-tier samples" in diff.floor_breach
+
+
+def test_model_report_labels_paired_estimate_separately_from_raw_change(tmp_path):
+    common = {"model": "a", "test_name": "test", "test_case": "shared"}
+    base = capability_ab.parse_results(
+        _write_results(
+            tmp_path / "base",
+            [{**common, "passed": True}, {**common, "passed": True}, {**common, "passed": False}],
+        ),
+        "base",
+    )
+    head = capability_ab.parse_results(
+        _write_results(
+            tmp_path / "head",
+            [
+                *[{**common, "passed": True}] * 3,
+                *[{**common, "test_case": "added", "passed": False}] * 3,
+            ],
+        ),
+        "head",
+    )
+    diff = capability_ab.compare(base, head, "base", "head", bootstrap_samples=50)
+    assert "All-sample change" in diff.markdown
+    assert "+33.33 pts [+33.33, +33.33]" in diff.markdown
+    assert "-16.7" in diff.markdown
+
+
+def test_uv_environment_is_local_for_arms_but_not_caller_discovery(tmp_path, monkeypatch):
+    inherited = str(tmp_path / "caller-venv")
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", inherited)
+    monkeypatch.setenv("UV_PROJECT", str(tmp_path / "wrong-project"))
+    monkeypatch.setenv("UV_WORKING_DIR", str(tmp_path / "wrong-directory"))
+    captured = []
+
+    def fake_run(command, **kwargs):
+        captured.append(kwargs["env"])
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(capability_ab.subprocess, "run", fake_run)
+    capability_ab._prepare_tree(tmp_path, env_file=None, extra_packages=[])
+    assert captured[-1]["UV_PROJECT_ENVIRONMENT"] == str(tmp_path / ".venv")
+    assert "UV_PROJECT" not in captured[-1] and "UV_WORKING_DIR" not in captured[-1]
+    capability_ab._run(["uv", "run", "--no-sync", "python"], cwd=tmp_path, isolated=True)
+    assert captured[-1]["UV_PROJECT_ENVIRONMENT"] == str(tmp_path / ".venv")
+    capability_ab._run(["uv", "pip", "freeze"], cwd=tmp_path)
+    assert captured[-1]["UV_PROJECT_ENVIRONMENT"] == inherited
+    assert "UV_PROJECT" in captured[-1] and "UV_WORKING_DIR" in captured[-1]
+
+
+def test_credential_copy_rejects_worktree_symlinks(tmp_path, monkeypatch):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    victim = tmp_path / "victim"
+    victim.write_text("original", encoding="utf-8")
+    (tree / ".env").symlink_to(victim)
+    credentials = tmp_path / "credentials"
+    credentials.write_text("TOKEN=example", encoding="utf-8")
+    monkeypatch.setattr(capability_ab, "_run", lambda *a, **kw: None)
+    with pytest.raises(capability_ab.CapabilityABError, match="credential|symlink"):
+        capability_ab._prepare_tree(tree, env_file=credentials, extra_packages=[])
+    assert victim.read_text(encoding="utf-8") == "original"
+
+
+@pytest.mark.parametrize("invalid", [None, [], "", 123])
+def test_invalid_marker_paths_trigger_fresh_runs(arm_options, monkeypatch, invalid):
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        dest = Path(command[command.index("--output-dir") + 1])
+        _write_results(dest / "result.noo-eval.jsonl", [{"model": "model-a", "passed": True}])
+
+    monkeypatch.setattr(capability_ab, "_run", fake_run)
+    capability_ab._run_arm(**arm_options)
+    marker = arm_options["output_dir"] / "run.json"
+    record = json.loads(marker.read_text(encoding="utf-8"))
+    record["result"] = invalid
+    marker.write_text(json.dumps(record), encoding="utf-8")
+    assert not capability_ab._run_arm(**arm_options).reused
+    assert len(calls) == 2
+
+
+def test_runtime_provenance_changes_invalidate_reuse(arm_options, monkeypatch):
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        dest = Path(command[command.index("--output-dir") + 1])
+        _write_results(dest / "result.noo-eval.jsonl", [{"model": "model-a", "passed": True}])
+
+    monkeypatch.setattr(capability_ab, "_run", fake_run)
+    capability_ab._run_arm(**{**arm_options, "runtime_fingerprint": "one"})
+    assert capability_ab._run_arm(**{**arm_options, "runtime_fingerprint": "one"}).reused
+    assert not capability_ab._run_arm(**{**arm_options, "runtime_fingerprint": "two"}).reused
+    assert len(calls) == 2
+    capability_ab._run_arm(**{**arm_options, "runtime_fingerprint": None})
+    capability_ab._run_arm(**{**arm_options, "runtime_fingerprint": None})
+    assert len(calls) == 4
+
+
+def test_runtime_fingerprint_tracks_registry_dependencies_and_wheels(tmp_path, monkeypatch):
+    registry = tmp_path / "registry.yaml"
+    registry.write_text("models: {a: {model_name: first}}", encoding="utf-8")
+    wheel = tmp_path / "adapter.whl"
+    wheel.write_bytes(b"first-wheel")
+    freeze = ["dependency==1.0"]
+    python_version = ["3.12"]
+
+    def fake_run(command, **kwargs):
+        output = (
+            freeze[0]
+            if "freeze" in command
+            else json.dumps({"registry": [str(registry)], "python": python_version[0]})
+        )
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    monkeypatch.setattr(capability_ab, "_run", fake_run)
+    first = capability_ab._runtime_fingerprint(tmp_path, [str(wheel)])
+    assert first and capability_ab._runtime_fingerprint(tmp_path, [str(wheel)]) == first
+    registry.write_text("models: {a: {model_name: second}}", encoding="utf-8")
+    second = capability_ab._runtime_fingerprint(tmp_path, [str(wheel)])
+    assert second != first
+    freeze[0] = "dependency==2.0"
+    third = capability_ab._runtime_fingerprint(tmp_path, [str(wheel)])
+    assert third != second
+    wheel.write_bytes(b"second-wheel")
+    fourth = capability_ab._runtime_fingerprint(tmp_path, [str(wheel)])
+    assert fourth != third
+    python_version[0] = "3.13"
+    assert capability_ab._runtime_fingerprint(tmp_path, [str(wheel)]) != fourth
+    assert capability_ab._runtime_fingerprint(tmp_path, [str(tmp_path)]) is None
+
+
+def test_native_windows_fails_before_git_or_worktree_preparation(tmp_path, monkeypatch):
+    from nooa import _platform
+
+    monkeypatch.setattr(_platform, "is_native_windows", lambda: True)
+    with pytest.raises(_platform.PosixOnlyFeatureError, match="WSL 2"):
+        capability_ab.run_ab(repo=tmp_path, base_ref="base", head_ref="head")
+
+
+def test_extra_dependency_discovery_uses_the_callers_interpreter(tmp_path, monkeypatch):
+    (tmp_path / "uv.lock").write_text('name = "locked-package"\n', encoding="utf-8")
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        return subprocess.CompletedProcess(
+            command, 0, "locked-package==1.0\nextra-package==2.0\n", ""
+        )
+
+    monkeypatch.setattr(capability_ab, "_run", fake_run)
+    assert capability_ab.discover_env_extras(tmp_path) == ["extra-package==2.0"]
+    assert calls[0][0] == ["uv", "pip", "freeze", "--python", sys.executable]
+    assert not calls[0][1].get("isolated", False)
