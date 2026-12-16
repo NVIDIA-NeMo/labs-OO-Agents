@@ -32,7 +32,8 @@ from nooa.errors import hints as _hints
 from nooa.interactive import Done, NeedInput, Waiting
 from nooa.runtime.context_vars import capture_overflow
 from nooa.runtime.execution_namespace import ExecutionNamespace
-from nooa.snapshot import cut, render_output
+from nooa.snapshot import cut as _cut
+from nooa.snapshot import render_output as _render_output
 from nooa.strategies import CodeActV2, PredictStrategy  # noqa: F401
 from nooa_atom.agent.prefill import NotificationPrefill as _NotificationPrefill
 from nooa_atom.agent.work_manager import Job, JobEvent, Throttle, WorkManager
@@ -544,7 +545,7 @@ def finished(result: TaskResult) -> Done:
     lines = (result.report or result.solution_description).strip().splitlines()
     status = lines[0].strip() if lines else ""
     head = effective(AtomLimits).status_line_chars
-    status = " ".join(render_output(cut(status, head=head, tail=0)).splitlines())
+    status = " ".join(_render_output(_cut(status, head=head, tail=0)).splitlines())
     return Done(explanation=status or "Task finished.", result=result)
 
 
