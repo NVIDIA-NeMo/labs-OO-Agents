@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Summarizer configuration for TokenBudgetSummarizer and MethodSummarizer."""
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class TokenBudgetConfig(BaseModel):
@@ -10,7 +10,13 @@ class TokenBudgetConfig(BaseModel):
 
     Set via: TokenBudgetSummarizer.install(agent, config=TokenBudgetConfig(...))
 
-    The summarizer always forks the parent's completed request.
+    Request usage triggers compaction of a bounded stored-history prefix.
+
+    ``max_tokens`` is the input-token threshold that triggers a summary.
+    ``summary_window_fraction`` (or ``target_chars`` when the model's window is
+    unknown) sets the length that the built-in instruction allows, and
+    ``summary_instructions`` is extra text added after the built-in
+    instruction. See ``docs/summarizing-history.md``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -18,6 +24,16 @@ class TokenBudgetConfig(BaseModel):
     max_tokens: int = 100_000
     preserve_recent: int = 10
     target_chars: int = 1000
+    # Share of the usable input window one summary may use (#700).
+    summary_window_fraction: float = Field(default=0.25, gt=0, le=1)
+    # A quoted user message longer than this may be shortened in a summary.
+    quote_max_chars: int = Field(default=4000, gt=0)
+    summary_instructions: str | None = None
+    """Text sent as one more user message after the built-in summary instruction.
+
+    Both request paths send it. Use it for what a summary must keep in your
+    task. ``None`` sends the built-in instruction only.
+    """
 
     def merge_with(self, other: "TokenBudgetConfig") -> "TokenBudgetConfig":
         if not other.model_fields_set:

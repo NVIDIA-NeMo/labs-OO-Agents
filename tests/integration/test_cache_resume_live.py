@@ -28,12 +28,11 @@ import httpx
 import pytest
 
 from nooa._immutable_json import json_containers
-from nooa.context_blocks import DynamicLiveContext
 from nooa.context_blocks.events import EventBase, ToolCallEvent, ToolResult, UserEvent
-from nooa.context_blocks.formatter import OpenAIProviderFormatter
-from nooa.context_blocks.models import BlockMetadata, ResolvedBlock, Role
+from nooa.context_blocks.formatter import OpenAIProviderFormatter, XMLBlockFormatter
+from nooa.context_blocks.models import BlockMetadata, Role
 from nooa.context_blocks.renderer import render_context
-from nooa.context_blocks.renderers.cached import CachedBlockFormatter
+from nooa.context_view import Block
 from nooa.storage import SQLiteStorageManager
 from nooa.unifiedllm import CacheBoundary, CompletionClient, LLMResponse, ResponsesClient, Tool
 from nooa.unifiedllm.http_config import HttpConfig
@@ -130,33 +129,24 @@ def _client(family):
 
 def _render(family, events, instructions, live_state, *, stable_image=False):
     blocks = [
-        ResolvedBlock(
+        Block(
             key="instructions",
             content=instructions,
             role=Role.SYSTEM,
             metadata=BlockMetadata(static=True),
         ),
-        *[
-            ResolvedBlock(
-                key=f"event_{event.tag}",
-                content=getattr(event, "content", ""),
-                role=Role.USER if isinstance(event, UserEvent) else Role.ASSISTANT,
-                metadata=BlockMetadata(tag=event.tag),
-                event=event,
-            )
-            for event in events
-        ],
-        ResolvedBlock(
+        *[event.model_copy(update={"tag": event.tag}) for event in events],
+        CacheBoundary(),
+        Block(
             key="live_state",
             content=live_state,
-            role=Role.SYSTEM,
+            role=Role.USER,
             metadata=BlockMetadata(static=False, user_block=True),
         ),
     ]
     messages = render_context(
         blocks,
-        # These checks follow the live state through the request: the dynamic policy.
-        block_formatter=CachedBlockFormatter(live_context=DynamicLiveContext()),
+        block_formatter=XMLBlockFormatter(),
         provider_formatter=OpenAIProviderFormatter(),
     ).output
     if stable_image:
@@ -509,7 +499,7 @@ async def test_openai_growing_history_cache_checkpoint_rollover(monkeypatch):
     """Six gated calls check cache reads/delta writes across the 80-endpoint window.
 
     Counts are eligible history messages; the fixed several-thousand-token
-    instructions remain in the Responses instructions field. Responses are not
+    instructions go first in input as a developer message. Responses are not
     appended: only inert ~512-token user chunks grow the stable history.
     """
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
@@ -550,13 +540,15 @@ async def test_openai_growing_history_cache_checkpoint_rollover(monkeypatch):
             assert len(requests) < len(phases), "unexpected retry or extra provider request"
             phase, count = phases[len(requests)]
             body = json.loads(request.content)
-            wire = body["input"]
+            developer, *wire = body["input"]
+            assert developer["role"] == "developer"
+            assert experiment in developer["content"][0]["text"]
+            assert "instructions" not in body
             assert len(wire) == count + 1, "history or standalone live suffix changed shape"
             assert body["prompt_cache_options"] == {"mode": "explicit"}
             assert body["prompt_cache_key"] == prompt_cache_key
             assert body["max_output_tokens"] == 128
             assert body["reasoning"]["effort"] == "medium"
-            assert experiment in body["instructions"]
             assert "nooa_cache_boundary" not in json.dumps(body)
             marked = []
             for index, message in enumerate(wire):
@@ -575,7 +567,8 @@ async def test_openai_growing_history_cache_checkpoint_rollover(monkeypatch):
 
             if requests:
                 previous = requests[-1]
-                old_history = previous["input"][:-1]
+                assert developer == previous["input"][0], "developer item changed"
+                old_history = previous["input"][1:-1]
                 history = wire[:-1]
                 # Compare all non-input options too: only appended history and
                 # the changed live suffix may differ between calls.

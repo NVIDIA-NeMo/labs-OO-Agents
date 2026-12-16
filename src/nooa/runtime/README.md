@@ -231,5 +231,3 @@ Write-back, when the call ends (returns, or fails after retries):
 - A helper defined in an earlier call reads and writes the globals of the call
   that defined it: with fresh namespaces, its writes do not reach a later
   call's caller.
-- The sandbox backend seeds its worker from `_session_locals` but never writes
-  back: the caller's dict stays as given. The parent passes no namespace there.

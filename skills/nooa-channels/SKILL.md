@@ -97,7 +97,93 @@ await self.jobs.run("make serve", name="srv", replace=True)  # restart a running
 
 - A `run`'s done update keeps only the last 20,000 chars of stdout and, separately, of stderr (after a `[... N chars omitted]` line); for the full output pass `log_path=` (stdout and stderr written there as lines arrive, interleaved; relative to the command's directory; overwritten); the done update and `JobInfo` carry `log_path`.
 - Streams end with a done update carrying their last pending `lines`/`values` (or none); on an error only `error` is set; a cancelled job delivers nothing more. Jobs do not survive a restart: a resumed session gets one `JobsLost` event listing those that were running.
-- **Who uses what.** `self.jobs` is for the model's own background work. Skills that own a named channel or long-lived infrastructure (e.g. agent_mesh's `mesh` inbox pump, CI monitors) keep using `agent.queue_manager.queue(name, replace=True)` + `spawn(...)`, and call `agent.queue_manager.set_cancel_hint(name, "Stop a monitor: await self.<skill>.stop('<label>')")` if the model may stop them. Without a hint, `status()` shows the job but no cancel command.
+- **Who uses what.** `self.jobs` is for the model's own background work. A skill that brings outside events in (a CI monitor, a robot feed, a chat inbox) owns a channel instead; see the next section.
+
+## Skill-owned channels
+
+A `Skill` registers its inbox with `self.register_channel(...)` and adds producers with `self.register_producer(...)`. Both use the attached agent's `QueueManager` (an `InteractiveAgent`); call them from `attach()`, after `super().attach(agent)`. Keep the `Channel` private.
+
+```python
+class GitlabCISkill(Skill):
+    """Watches GitLab merge requests and reports CI failures and review threads.
+
+    Items arrive in `notification["gitlab_ci"]`:
+    - `JobFailedEvent`: retry with `await self.gitlab_ci.retry_failed_job(event)`.
+    - `ReviewThreadEvent`: answer with `await self.gitlab_ci.reply_to_review_thread(event, text)`.
+    Stop watching a merge request with `await self.gitlab_ci.unwatch(mr)`.
+    """
+
+    def attach(self, agent):
+        super().attach(agent)
+        self._watches: dict[int, JobHandle] = {}
+        self._inbox = self.register_channel(
+            "gitlab_ci", description="CI failures and new review threads"
+        )
+
+    def watch(self, project: str, mr: int) -> None:
+        self._watches[mr] = self.register_producer(
+            "gitlab_ci", self._monitor(project, mr), label=f"mr-{mr}"
+        )
+
+    async def unwatch(self, mr: int) -> None:
+        await self._watches.pop(mr).cancel()
+
+    async def reply_to_review_thread(self, event: ReviewThreadEvent, text: str) -> None:
+        """Post `text` as a reply in the review thread that `event` reports."""
+
+    async def retry_failed_job(self, event: JobFailedEvent) -> None:
+        """Retry the CI job that `event` reports as failed."""
+
+class RobotSkill(Skill):
+    def attach(self, agent):
+        super().attach(agent)
+        self._inbox = self.register_channel("monitors", producer="camera")
+        inbox = self._inbox
+        self._unsubscribe = robot.on_trigger(lambda frame: inbox.put(frame))   # any thread may put()
+
+    def detach(self):
+        self._unsubscribe()   # removing the channel does not stop the robot's callback
+        super().detach()
+```
+
+- **Reading.** Items arrive in the next turn's `notification`, under the channel's name: `notification["gitlab_ci"]`. No reader attribute is needed. To let the model read during a turn as well, expose the reader on a public attribute (`self.events = self._inbox.reader`).
+- **Handling instructions live in the skill's docstring.** Say there what each kind of item is, which method handles it, and how to stop a producer, as above. The model reads it with `print(doc(self.gitlab_ci))`.
+- **What the model sees.** A fixed guide for each skill channel, in two places:
+  - Mid-turn, the `queues` block lists the channel's unread items with guide lines under it:
+    ```
+    Unread:
+      • gitlab_ci: 2
+        - description: CI failures and new review threads
+        - to fetch: await self.gitlab_ci.events.get()     (without a public reader: arrives in the next turn's notification["gitlab_ci"])
+        - to handle: see print(doc(self.gitlab_ci))
+    ```
+  - At turn start, on Atom, the first cell prints `print(self._channel_guide(notification))` right after the notification, for the skill channels it delivers:
+    ```
+    Skill channels in this notification:
+      • gitlab_ci (from skill self.gitlab_ci)
+        - description: CI failures and new review threads
+        - to handle: see print(doc(self.gitlab_ci))
+    ```
+  Channels without an owner (`user_messages`, Atom's jobs) render as before.
+- **A producer** is a coroutine or async generator (run in a background task; it starts when the agent's turn loop runs if there is no loop yet), or a **string** naming an outside source that calls `put()` itself. A string starts nothing; it is recorded as a `JobHandle` with no task that counts as running until `handle.close()`. Keep the `JobHandle` that `register_producer` returns to stop one producer (`await handle.cancel()`), as `unwatch` does.
+- **An outside source is the skill's to stop.** Cancelling or closing its `JobHandle`, or removing the channel, only marks it ended; the callback can still call `put()`. Unsubscribe it in `detach()`, as `RobotSkill` does, and give the callback the channel object (`inbox` above) rather than `self._inbox`, so a late call cannot reach a channel rebuilt by a later `attach()`. Subscribe the outside source last in `attach()`. If `attach()` fails, whether `detach()` runs later depends on the path: a failed replacement through `register()` is detached at shutdown, but a failed first `register()` and a failed reload are not. So clean up what `attach()` set up before it raises, and make `detach()` safe to run after that (for example, unsubscribe only once).
+- **Waiting and status.** A running producer's channel and label are valid `Waiting(on=[...])` targets on Atom, and are listed under "Running:". A quiet channel with no running producer is not waitable.
+- **Ownership.** Registering the same name again from the same skill updates its description; another owner raises. The registry removes a skill's channels, and stops their producers, after it detaches the skill, and also when a skill fails to attach (on load, `register()` or reload). Removing a channel drops its unread items, so a reload loses items nobody has read yet. A label already running on the channel is refused. Skill channels are always queue mode.
+- **Resume.** Skills are rebuilt on resume, so their channels come back from `attach()`. Restarting producers (for example, from the watch list kept in `self.v`) is the skill's job; items it `put()` directly and nobody read are not kept.
+
+### Design notes (v1)
+
+The guide is deliberately fixed. NOOA is moving towards a generic hints mechanism (a hint has an owner, such as a channel, a tool or an error kind, and a moment, such as delivery, an error, or while items wait). This version avoids public API that such a mechanism would have to break.
+
+| Choice | Why | Trade-off |
+|---|---|---|
+| No `actions=` (or `hints=`) parameter; instructions live in the skill's docstring | A hints mechanism will define how a channel declares "how to handle" and "how to stop". A parameter now would be a third hint form to migrate | The model needs one `print(doc(...))` to learn the methods; nothing renders them as calls |
+| Keep `description=` | It says what the channel carries, not how to handle it, so it survives any hints design | None known |
+| No `mode=` parameter: skill channels are queue mode | Event-mode items never reach `notification` or the `queues` block, so nothing above would describe them; no skill needs it | A skill that needs event mode waits until it is added back |
+| Guide at turn start through Atom's `NotificationPrefill` | At turn start the items have left their channels, so the `queues` block no longer lists them (and its snapshot may be stale); the first cell is where the model reliably sees delivered items. Atom passes this prefill on every `handle` override, so overrides keep it | Agents outside Atom (core `InteractiveAgent`, `nooa-cli`) get no turn-start guide yet; they can adopt it with the same one-line prefill change |
+| The guide text is built in core (`QueueManager.guide`, `InteractiveAgent._channel_guide`) | Core owns how a channel is described; Atom only decides where to print it. A hints mechanism replaces `_guide_lines()` without changing callers | None known |
+| Prefill plugins receive `call.agent` (`with_agent`) | The runtime fills `CurrentCall.agent` only when it builds the model request, after the prefill ran; the guide needs the agent's channels | A small change in CodeAct, PurePython and the prompt preview |
+| Stopping a producer goes through the `JobHandle` the skill keeps | It already exists; the skill exposes its own `unwatch`-style method, documented in its docstring | The default `queue_manager.cancel` line stays off for skill channels; nothing in the status block says how to stop |
 
 ## Pitfalls
 
@@ -105,7 +191,7 @@ await self.jobs.run("make serve", name="srv", replace=True)  # restart a running
 - Registration order is priority order for `race()` — register the highest-priority channel (usually user messages) first.
 - Don't `await channel.get()` (producer object) from LLM code — give the LLM the `.reader`, whose `get(timeout=...)` can't deadlock a cell.
 - The dispatcher belongs in a pure-Python orchestrator method (`run()` above) — see "Orchestrators are pure Python" in `nooa-agent-authoring`.
-- `spawn()` requires the channel to already exist (`ValueError` otherwise).
+- `spawn()` requires the channel to already exist (`ValueError` otherwise). Called with no running event loop, it records the job and starts it on the next `wait_ready()` or `race()`.
 
 ## Related skills
 

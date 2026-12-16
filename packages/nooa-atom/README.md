@@ -255,6 +255,23 @@ input or SIGTERM) is closed and exported then; a host that kills the server
 with SIGKILL loses that turn. Unset, neither Relay nor
 `nooa_atom/session/relay.py` is imported.
 
+## Configurable limits (`AtomLimits`)
+
+nooa-atom's limits on text the model reads are fields of
+`nooa_atom.limits.AtomLimits`. Set them with `configs=[AtomLimits(...)]` on the
+agent class, the instance or one method (`@strategy(..., configs=[...])`), and
+read the one in force with `nooa.config.effective(AtomLimits)`. Precedence and
+the core `TruncationConfig` fields are in
+[Prompts and context](../../docs/concepts/prompts-and-context.md#output-limits-truncationconfig-and-package-config-models).
+
+| Field | Default | Bounds |
+|---|---|---|
+| `max_job_tail` | 20,000 | the end of each stream on a background job's done update |
+| `instructions_file_chars` | 100,000 | one repository instruction file (`AGENTS.md`) |
+| `instructions_total_chars` | 200,000 | the whole `repository_instructions` block |
+| `deadline_command_chars` | 80 | the Shell command quoted in a cell deadline's note when it stops that command |
+| `acp_value_chars` | 10,000 | a cell's `Out[n]` value on an ACP Python tool card, as a whole (kept characters; a cut value adds one omission line) |
+
 ## Todo lookup and cell inspection
 
 `self.todo.get(id_or_title)` looks up an exact ID or a unique exact current title;
@@ -312,9 +329,13 @@ Cancelling a final-result wait does not cancel the job; owner cancellation does
 stop the command. Timeout returns a `CommandResult` with return code 124 and
 `timed_out=True`.
 
-A cell's printed stdout over 50,000 characters (stderr over 2,000) is cut in
-memory around a `<truncated-output>` marker, with no file; the marker says to
-write large output to a file and read it with `self.files.read(path)`.
+A cell's printed stdout over 50,000 characters (stderr over 2,000) keeps its
+head and tail around one `[... N chars omitted; full output: <path>]` line; the
+whole output is in the session's overflow folder until the session closes (the
+folder keeps the newest files, so an older path may be gone). When no file could
+be kept the line ends `full output not kept]`, followed by a hint to write large
+output to a file and read it with `self.files.read(path)`. A cell error over
+10,000 characters is cut the same way, with `full output not kept]`.
 
 Final `stdout` and `stderr` summaries are whole up to 1 MiB per stream, otherwise
 head (256 KiB) and tail (768 KiB) around a `[... N bytes omitted; full output: <path>]`
@@ -322,16 +343,15 @@ marker. Whenever a summary is cut,
 `stdout_path` and `stderr_path` name capture files, for managed jobs and direct
 `await sh.run(...)` calls alike; short output keeps no file. Each file holds at
 most the Shell's `max_output` bytes per stream (64 MiB by default); the marker
-reports capture-limit truncation. Retention: a job's files are removed when the
-job is pruned or the manager closes. A direct run's files are removed when that
-Shell closes (`aclose`, `async with` exit) or, for a Shell started under an
-owner (an Atom session owns the Shells its cells start), when the owner closes;
-under an owner they outlive a dropped Shell, so `r = await Shell().run(cmd)` in
-a cell keeps `r.stdout_path` readable until the session closes. A Shell with no
-owner that is dropped unclosed keeps them while a result naming them is alive.
-Direct-run files are not pruned before then: each long command keeps up to
-`max_output` bytes per stream until the Shell or session closes. This does not
-provide a PTY or live-input API.
+reports capture-limit truncation. Retention: the files live in a `nooa.overflow`
+`OverflowDir` that keeps at most 20 files, deleting the oldest closed ones when it
+needs room (so an earlier result's path may be gone: opening it raises
+`FileNotFoundError`). In an Atom session there is one folder per agent, shared by
+its Shells, its jobs' commands and its cell output; its files outlive closed or
+dropped Shells and jobs, and go when the session closes. Without an agent each
+Shell has its own folder, removed when the Shell closes (`aclose`, `async with`
+exit). Files are otherwise deleted only at interpreter exit, never by garbage
+collection. This does not provide a PTY or live-input API.
 
 ## Python session namespace and optional Done reflection
 
@@ -367,6 +387,28 @@ the window even on timeout, error or no-op. The already-delivered result is unch
 Reflection may summarize only captured completed evidence, preserve archival
 originals, update its own notes block, and conservatively propose obsolete primitive
 bindings for deletion. It is not an automatic background expiry service.
+
+## Preloading libraries into python_cell
+
+A host can give `python_cell` extra libraries without an `AtomAgent` subclass.
+The names are bound in each root and child session's `python_cell` and listed in
+the "Already in scope" block like the module's own imports. Other generated
+methods a subclass adds with its own strategy do not get them:
+
+```python
+AtomAgent(preload=["import numpy as np", "from pxr import Usd, UsdGeom"])
+AtomAgent(preload={"np": "numpy", "Usd": "pxr.Usd"})  # cell name: dotted path
+```
+
+Hosts that build sessions from settings pass the same value as `atom.preload`
+in `settings.yaml`, `SessionOptions(preload=...)` (children inherit it, and it
+wins over the workspace setting) or `AtomHarness(preload=...)` for Gym. An
+untrusted workspace's own settings file cannot set it; user settings still can. Only plain
+`import` and `from ... import` statements are accepted. The imports run before the
+first cell. An entry that fails to import is skipped with a warning and counted in
+`harness.atom.preload_failure.count`; the session still starts. Blocked modules
+(`subprocess` by default) stay blocked. A cell may rebind a preloaded name, and the
+block then stops listing it.
 
 ## Reflection
 
@@ -457,24 +499,73 @@ Active: methodwriting, repo, shell, skill_writing, todo, workspace_settings, git
 `SkillManager.source_dir` is an inherited implementation directory, not a discovery
 root, so it is hidden from model-facing docs. Discovery still accepts a list of
 skill directories. Individual skills retain their own `source_dir`, and text
-skills retain `read_file(path)` for their files.
+skills list their files in `files` and read or run them with their own `shell`.
+
+In a folder you have not trusted, Atom loads no skills from it: nothing in
+`.nooa/skills` or the workspace's `.agents`/`.cursor`/`.claude` skill
+directories loads (no code skills, text skills or Markdown slash commands),
+skill directories and `active_skills` from the workspace's own settings are
+ignored, its `.nooa/llm_config.yaml` is not used, and a stored session whose
+agent is a `file.py:Class` in the folder does not load. The agent sees
+nothing about it; skills it writes in the session still work. The user gets
+one message at session start; an ACP client that can show forms is asked at
+the first prompt whether to trust the folder, and `/trust` trusts it at any
+time. Headless sessions log a warning and stay untrusted unless the folder is
+in `trusted_folders` (user `settings.yaml` or a `NEMO_OO_SETTINGS` file). Your
+own skill directories (`~/.claude/skills` and the like) load everywhere. See
+[workspace trust](../../docs/workspace-trust.md).
 
 `/skills list` shows every skill with its kind and state; `/skills activate`
 and `/skills deactivate` save the choice for code skills in the workspace
 settings. `/mcp` shows the MCP servers and their state. A server runs only
-after the person approves its exact configuration with
-`/mcp approve NAME` (review) and `/mcp approve NAME CODE`.
+after the person approves its exact configuration: `/mcp approve NAME`
+shows the review and asks Approve/Cancel (over ACP a
+`session/request_permission`); Approve approves exactly what was shown and
+connects. A host or client that cannot ask shows the review with a code;
+`/mcp approve NAME CODE` approves in one command.
 
 MCP sign-in uses the MCP SDK's OAuth support (discovery, client
 registration, PKCE, token refresh). Because a sandbox cannot receive a
 browser callback, sign-in is manual: the link is shown (as an agent message
 when the agent activated the server, in the command output for
-`/mcp approve`), the person opens it and signs in, then copies the address
-the browser ends on (the page may fail to load) and runs
-`/mcp auth NAME ADDRESS`. The agent is told when the server connects.
+`/mcp approve`) with "After you sign in, copy the address the browser
+ended on and paste it here.", the person opens it and signs in, then pastes
+the address the browser ends on as a message. A message that is only a URL
+with a `code` and the `state` of a waiting sign-in's link finishes that
+sign-in (`Session.take_pasted_sign_in`, called before the text is admitted):
+it is not sent to the model, recorded in the session or logged, since its
+code is a credential, and the reply is the outcome ("Signed in; MCP server
+'NAME' is connected (tools: ...)." or why not). Any other URL is an
+ordinary message. `/mcp auth NAME ADDRESS` still works. The agent is told
+when the server connects.
 Tokens are kept in `~/.config/nooa/mcp_oauth.json`, readable only by the
 user, so later connections need no sign-in. The `oauth_open_browser` and
 `oauth_manual` server settings are accepted but no longer used.
+
+When the ACP client advertises URL elicitation (`clientCapabilities.elicitation.url`),
+nothing usually needs pasting: NOOA opens a one-off listener on `127.0.0.1:<ephemeral port>/callback`, uses it as that
+sign-in's redirect address, and sends the link as an `elicitation/create`
+with `mode: "url"` and the message "Sign in to MCP server 'NAME'. If the
+page doesn't load after you sign in, copy its address and paste it here."
+The person accepts and signs in in the browser; the page it lands on says
+"Signed in to NAME. You can close this tab.", NOOA sends
+`elicitation/complete` and an agent message with the outcome. When the
+browser cannot reach the listener (it runs on another machine), the person
+pastes the address instead; NOOA then also sends `elicitation/complete` and
+closes the listener. In a remote session (SSH: `SSH_CONNECTION`,
+`SSH_CLIENT` or `SSH_TTY`; a sandbox with `SANDBOX_VM_ID` and
+`SBX_NO_DISPLAY`, the checks of `nooa.mcp.oauth.remote_session`) NOOA opens
+no listener: the sign-in goes as the form when the client shows forms, and
+its text says to paste the address ("After you sign in, copy the address
+the browser ended on and paste it here."). Declining
+cancels the sign-in. This applies to root sessions and to servers without
+`oauth_client_id` or `oauth_redirect_uri` (those keep the pasted sign-in);
+a stored client registration for another redirect address is registered
+again. If the listener cannot bind or the client fails the request, the
+paste instructions are shown. The
+redirect address is visible in the sign-in link's `redirect_uri` query
+parameter, so a sandbox host router can forward that `127.0.0.1:<port>`
+callback to the sandbox; setting that up is the installer's job, not NOOA's.
 
 Issuer changes remain fail-closed. To intentionally start over, run
 `/mcp forget-auth NAME` (one exact configured name, not a glob), or call

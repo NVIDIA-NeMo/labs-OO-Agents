@@ -19,7 +19,6 @@ This split keeps the "format" axis (XML / Markdown / Plain) orthogonal to the
 message-shape axis. Neither knows about the other.
 """
 
-import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from enum import StrEnum
@@ -29,6 +28,10 @@ if TYPE_CHECKING:
     from nooa.config.truncation_config import FormatConfig
     from nooa.llm_types import LLMResponse
 
+# A module reference, not a name import: nooa.llm_types imports
+# nooa.context_blocks, so when nooa.llm_types is imported first it is still
+# partially initialized here.
+from nooa import llm_types as _llm_types
 from nooa.agentdoc import pformat
 from nooa.context_blocks.events import (
     CODEACT_INLINE_RETURN,
@@ -36,15 +39,13 @@ from nooa.context_blocks.events import (
     LiveContextSnapshot,
     ToolCallEvent,
 )
+from nooa.context_blocks.exceptions import UnsupportedContextLayout
 from nooa.context_blocks.models import (
     RenderedMessage,
     ResolvedBlock,
     Role,
     ToolCallInfo,
 )
-from nooa.llm_types import assistant_message
-
-logger = logging.getLogger(__name__)
 
 
 def _is_llm_response(event: EventBase | None) -> TypeGuard["LLMResponse"]:
@@ -160,15 +161,8 @@ class BlockFormatter(ABC):
 
 
 def _xml_system_block(block: ResolvedBlock) -> str:
-    """Wrap a system block's content in an XML tag.
-
-    ``expr=`` is only emitted for blocks produced by
-    :meth:`ContextApi.set_dynamic` — static blocks, framework blocks, and
-    strategy overrides render without the attribute so the prompt doesn't
-    leak internal accessor syntax the LLM can't use.
-    """
-    show_expr = block.metadata.source_dynamic and block.metadata.expr
-    attrs = f' expr="{block.metadata.expr}"' if show_expr else ""
+    """Wrap a system block's content in an XML tag, labelled with its ``expr`` if set."""
+    attrs = f' expr="{block.metadata.expr}"' if block.metadata.expr else ""
     return f"<{block.key}{attrs}>\n{block.content}\n</{block.key}>"
 
 
@@ -196,7 +190,7 @@ def _xml_message_content(block: ResolvedBlock) -> str:
         return block.content  # the snapshot is its own envelope; no <sys> wrapper
     role_label = "sys" if block.role == Role.USER else f"{block.role.value}_message"
     attrs: list[str] = []
-    if block.metadata.source_dynamic and block.metadata.expr:
+    if block.metadata.expr:
         attrs.append(f'expr="{block.metadata.expr}"')
     if block.metadata.tag:
         attrs.append(f'tag="{block.metadata.tag}"')
@@ -207,7 +201,7 @@ def _xml_message_content(block: ResolvedBlock) -> str:
 def _markdown_system_block(block: ResolvedBlock) -> str:
     header = block.key.replace("_", " ").title()
     inline_meta = ""
-    if block.metadata.source_dynamic and block.metadata.expr:
+    if block.metadata.expr:
         inline_meta = ' `{"expr": "' + block.metadata.expr + '"}`'
     return f"# {header}{inline_meta}\n\n{block.content}"
 
@@ -215,7 +209,7 @@ def _markdown_system_block(block: ResolvedBlock) -> str:
 def _markdown_message_content(block: ResolvedBlock) -> str:
     role_label = block.role.value.replace("_", " ").title() + " Message"
     meta_parts: list[str] = []
-    if block.metadata.source_dynamic and block.metadata.expr:
+    if block.metadata.expr:
         meta_parts.append(f'"expr": "{block.metadata.expr}"')
     if block.metadata.tag:
         meta_parts.append(f'"tag": "{block.metadata.tag}"')
@@ -228,15 +222,10 @@ def _tool_result_message(event: ToolCallEvent, content: str | None = None) -> Re
 
     ``content``, when given, replaces the recorded result (a cell's output).
     """
-    if content is None and event.result is not None:
+    if event.result is None:
+        raise UnsupportedContextLayout(f"ToolCallEvent {event.tool_call_id!r} has no result")
+    if content is None:
         content = event.result.content
-    elif content is None:
-        logger.warning(
-            "ToolCallEvent %s has result=None — emitting placeholder tool_result "
-            "to prevent context corruption.",
-            event.tool_call_id,
-        )
-        content = "(no result recorded)"
     return RenderedMessage(
         role=Role.TOOL,
         content=content,
@@ -247,8 +236,10 @@ def _tool_result_message(event: ToolCallEvent, content: str | None = None) -> Re
 def _message_content(
     block: ResolvedBlock, wrap_content: "Callable[[ResolvedBlock], str] | None"
 ) -> str:
-    """The text of a non-tool event's message, wrapped when it carries a tag or expr."""
-    if wrap_content is not None and (block.metadata.expr or block.metadata.tag):
+    """The text of a non-tool event's message, wrapped when it has no event or carries a tag or expr."""
+    if wrap_content is not None and (
+        block.event is None or block.metadata.expr or block.metadata.tag
+    ):
         return wrap_content(block)
     return block.content or ""
 
@@ -341,6 +332,28 @@ def _event_blocks_to_messages(
     again. An unmarked output, or one whose call is not rendered, stays a
     message of its own.
     """
+    return [
+        message
+        for projection in _event_block_projections(blocks, wrap_content=wrap_content)
+        for message in projection
+    ]
+
+
+def _event_block_projections(
+    blocks: list[ResolvedBlock],
+    *,
+    wrap_content: "Callable[[ResolvedBlock], str] | None",
+) -> list[list[RenderedMessage]]:
+    """Project each input position, keeping canonical tool batches atomic.
+
+    A replayable ``LLMResponse`` expands at its own position to the assistant
+    call batch followed by all linked results. Linked execution sidecars then
+    project to an empty list at their stored positions.
+
+    A ``PythonOutput`` marked with ``result_of`` whose call is rendered
+    supplies that call's tool result and projects to an empty list at its
+    own position.
+    """
     from nooa.events import PythonOutput
 
     replayable_turn_ids = {
@@ -374,10 +387,8 @@ def _event_blocks_to_messages(
         moved.add(index)  # only an output whose result is rendered is skipped
         return _tool_result_message(event, _message_content(blocks[index], wrap_content))
 
-    messages: list[RenderedMessage] = []
-    for index, block in enumerate(blocks):
-        if index in moved:
-            continue
+    projections: list[list[RenderedMessage]] = []
+    for block in blocks:
         event = block.event
         if _is_llm_response(event) and event.replay_tool_calls:
             by_call_id = executions.get(event.id, {})
@@ -388,13 +399,11 @@ def _event_blocks_to_messages(
                 call.id not in by_call_id or by_call_id[call.id].result is None
                 for call in event.replay_tool_calls
             ):
-                logger.warning(
-                    "LLMResponse %s has an incomplete visible execution batch — "
-                    "omitting the assistant tool-call turn from replay.",
-                    event.id,
+                raise UnsupportedContextLayout(
+                    f"LLMResponse {event.id!r} has an incomplete execution batch; "
+                    "select history through replayable()"
                 )
-                continue
-            messages.append(
+            projection = [
                 RenderedMessage(
                     role=Role.ASSISTANT,
                     content=block.content,
@@ -405,22 +414,30 @@ def _event_blocks_to_messages(
                     ),
                     replay_message=event,
                 )
-            )
+            ]
             for call in event.replay_tool_calls:
-                messages.append(tool_result(by_call_id[call.id]))
+                projection.append(tool_result(by_call_id[call.id]))
+            projections.append(projection)
             continue
 
-        # A linked execution is not an independent assistant turn. If its
-        # source response was filtered out (or its batch is incomplete), fail
-        # closed instead of fabricating provider history from the sidecar.
+        # A linked execution renders inside its response's batch. Without that
+        # response it would be a result for a call the model never sees.
         if isinstance(event, ToolCallEvent) and event.llm_response_id is not None:
+            if event.llm_response_id not in replayable_turn_ids:
+                raise UnsupportedContextLayout(
+                    f"ToolCallEvent {event.tool_call_id!r} is linked to a response "
+                    "outside the selection; select history through replayable()"
+                )
+            projections.append([])
             continue
 
         rendered = _event_block_to_messages(block, wrap_content=wrap_content)
         if isinstance(event, ToolCallEvent) and len(rendered) == 2:
             rendered[1] = tool_result(event)
-        messages.extend(rendered)
-    return messages
+        projections.append(rendered)
+    for index in moved:
+        projections[index] = []
+    return projections
 
 
 def _build_messages(
@@ -432,38 +449,48 @@ def _build_messages(
 ) -> list[RenderedMessage]:
     """Common BlockFormatter.format() body used by XML and Markdown variants.
 
-    Always emits a SYSTEM message (empty content if no SYSTEM blocks) unless the
-    input is completely empty. This matches the old renderer's behavior of
-    always including a system slot for providers that expect one.
-
-    The SYSTEM message is emitted with block-aware ``parts`` so the journal
-    publisher can separate each block's content for dedup/hashing.
+    Preserves input positions. Adjacent materialized blocks with the same role
+    coalesce into one block-aware message. Canonical assistant tool-call turns
+    expand atomically at the source response position.
     """
     if not blocks:
         return []
 
     from nooa.context_blocks.models import BlockPart, TextPart
 
-    system_blocks = [b for b in blocks if b.role == Role.SYSTEM]
-    event_blocks = [b for b in blocks if b.role != Role.SYSTEM]
+    projections = _event_block_projections(blocks, wrap_content=wrap_message)
+    messages: list[RenderedMessage] = []
+    pending_blocks: list[ResolvedBlock] = []
 
-    system_rendered = [wrap_system(b) for b in system_blocks]
-    system_content = system_separator.join(system_rendered)
-
-    system_parts: list[TextPart | BlockPart] = []
-    for i, (block, rendered) in enumerate(zip(system_blocks, system_rendered, strict=True)):
-        if i > 0:
-            system_parts.append(TextPart(text=system_separator))
-        system_parts.append(BlockPart(key=block.key, content=rendered))
-
-    messages: list[RenderedMessage] = [
-        RenderedMessage(
-            role=Role.SYSTEM,
-            content=system_content,
-            parts=system_parts if system_parts else None,
+    def flush_blocks() -> None:
+        if not pending_blocks:
+            return
+        rendered = [wrap_system(block) for block in pending_blocks]
+        parts: list[TextPart | BlockPart] = []
+        for i, (block, content) in enumerate(zip(pending_blocks, rendered, strict=True)):
+            if i:
+                parts.append(TextPart(text=system_separator))
+            parts.append(BlockPart(key=block.key, content=content))
+        messages.append(
+            RenderedMessage(
+                role=pending_blocks[0].role,
+                content=system_separator.join(rendered),
+                parts=parts,
+            )
         )
-    ]
-    messages.extend(_event_blocks_to_messages(event_blocks, wrap_content=wrap_message))
+        pending_blocks.clear()
+
+    for block, projection in zip(blocks, projections, strict=True):
+        if block.event is None:
+            if pending_blocks and pending_blocks[0].role != block.role:
+                flush_blocks()
+            pending_blocks.append(block)
+            continue
+        if not projection:
+            continue
+        flush_blocks()
+        messages.extend(projection)
+    flush_blocks()
     return messages
 
 
@@ -483,9 +510,9 @@ class XMLBlockFormatter(BlockFormatter):
 
     Example event output::
 
-        <user_message expr='self.events["1"]' tag="1">
+        <sys tag="1">
         Hello world
-        </user_message>
+        </sys>
     """
 
     @property
@@ -495,9 +522,8 @@ class XMLBlockFormatter(BlockFormatter):
     def format_description(self) -> str:
         return (
             "Your prompt is organized in XML context blocks: `<name>CONTENT</name>`.\n"
-            "Blocks produced by `self.context.set_dynamic()` carry an "
-            '`expr="..."` attribute whose value is the Python expression '
-            "re-evaluated each turn.\n"
+            'A block with an `expr="..."` attribute shows the Python expression '
+            "that produces its content.\n"
             'Event history: system entries in `<sys tag="N">`; '
             'reference via `self.events["N"]`. Your own messages appear '
             "as plain assistant turns."
@@ -529,9 +555,8 @@ class MarkdownBlockFormatter(BlockFormatter):
         return (
             "Your prompt is organized in context blocks with markdown headers: "
             "`# Block Name`.\n"
-            "Blocks produced by `self.context.set_dynamic()` carry an inline "
-            '`{"expr": "..."}` annotation whose value is the Python expression '
-            "re-evaluated each turn."
+            'A block with an inline `{"expr": "..."}` annotation shows the Python '
+            "expression that produces its content."
         )
 
     def format(self, blocks: list[ResolvedBlock]) -> list[RenderedMessage]:
@@ -586,9 +611,13 @@ class OpenAIProviderFormatter(ProviderFormatter):
                         msg.content, msg.tool_calls, reasoning=msg.reasoning
                     )
                 )
+            elif msg.role in (Role.RUNTIME_EVENT, Role.METADATA):
+                raise UnsupportedContextLayout(
+                    f"OpenAI cannot represent context role {msg.role.value!r}"
+                )
             elif msg.tool_calls:
                 out.append(
-                    assistant_message(
+                    _llm_types.assistant_message(
                         msg.content, tool_calls=msg.tool_calls, reasoning=msg.reasoning
                     )
                 )
@@ -603,10 +632,8 @@ class OpenAIProviderFormatter(ProviderFormatter):
             elif msg.images:
                 _append_openai_image_message(out, msg)
             elif msg.role is Role.ASSISTANT:
-                out.append(assistant_message(msg.content, reasoning=msg.reasoning))
+                out.append(_llm_types.assistant_message(msg.content, reasoning=msg.reasoning))
             else:
-                if msg.role in (Role.RUNTIME_EVENT, Role.METADATA):
-                    continue
                 out.append(
                     _with_reasoning(
                         {"role": msg.role.value, "content": msg.content or ""},

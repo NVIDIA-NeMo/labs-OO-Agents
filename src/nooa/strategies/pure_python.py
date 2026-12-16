@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, get_type_hints
 
 from pydantic import ValidationError as PydanticValidationError
 
-from nooa.context_blocks import DynamicContext, ResultStatus
+from nooa.context_blocks import ContextAssemblyError, ResultStatus
 from nooa.decorators import strategy
 from nooa.errors import GenerationError, XMLFormatError
 from nooa.events import (
@@ -43,7 +43,6 @@ from nooa.runtime.execution_namespace import (
     write_back_session_locals,
 )
 from nooa.runtime.harness_metrics import get_harness_metrics
-from nooa.runtime.sandbox.errors import SandboxExecutionError
 from nooa.strategies.base import RuntimeServices
 from nooa.strategies.codeact_errors import format_validation_error
 from nooa.strategies.composite import CompositeStrategy
@@ -52,7 +51,7 @@ from nooa.strategies.generated_code import (
     ReturnValueValidator,
 )
 from nooa.strategies.template import TemplateStrategy
-from nooa.unifiedllm import ReasoningReplayError
+from nooa.unifiedllm import TERMINAL_LLM_ERRORS
 
 # Import httpx timeout exceptions if available (used by litellm)
 try:
@@ -190,10 +189,11 @@ class PurePythonStrategy(CompositeStrategy):
         """Get the active runtime config, including method-level overrides."""
         return runtime.truncation_config
 
-    def get_block_overrides(self) -> dict[str, str | DynamicContext | None]:
-        return {
-            "strategy_prompt": DynamicContext("strategy.strategy_instructions(runtime)"),
-        }
+    @property
+    def default_context_view(self):
+        from nooa.default_context_view import PurePythonView
+
+        return PurePythonView()
 
     @strategy(TemplateStrategy())
     async def strategy_instructions(self, runtime: RuntimeServices) -> str:
@@ -284,7 +284,9 @@ class PurePythonStrategy(CompositeStrategy):
         if self.prefill:
             try:
                 await self._run_prefill(runtime, call, builtins, session)
-            except ReasoningReplayError:
+            except TERMINAL_LLM_ERRORS:
+                # The call ends here; keep what its cells changed for the caller.
+                write_back_session_locals(call)
                 raise
             except Exception as e:
                 logger.warning(f"[PURE_PYTHON] Prefill error (continuing): {e}")
@@ -323,9 +325,11 @@ class PurePythonStrategy(CompositeStrategy):
                 generate_event_id: str | None = None
                 try:
                     code, generate_event_id = await self._generate_code(runtime, session)
-                except ReasoningReplayError as e:
+                except (ContextAssemblyError, *TERMINAL_LLM_ERRORS) as e:
                     turn_final = True
                     turn_exception = type(e).__name__
+                    # The call ends here, so keep what its cells changed.
+                    write_back_session_locals(call)
                     raise
                 except _HTTPX_TIMEOUT_EXCEPTIONS as e:
                     # Catch httpx timeout exceptions and preserve them. Like other
@@ -438,11 +442,7 @@ class PurePythonStrategy(CompositeStrategy):
                         execution_count=session.execution_count,
                         line_offset=getattr(result, "wrapper_line_offset", 0),
                     )
-                    turn_exception = (
-                        result.error.original_type
-                        if isinstance(result.error, SandboxExecutionError)
-                        else type(result.error).__name__
-                    )
+                    turn_exception = type(result.error).__name__
                     continue
 
                 session.record_iteration()
@@ -544,7 +544,9 @@ class PurePythonStrategy(CompositeStrategy):
             return
 
         truncation_config = self._get_truncation_config(runtime)
-        code = self.prefill.get_code(call, config=truncation_config)
+        from nooa.strategies.prefill import with_agent
+
+        code = self.prefill.get_code(with_agent(call, runtime.agent), config=truncation_config)
         if not code:
             logger.debug("[PURE_PYTHON] Prefill returned no code, skipping")
             return
@@ -582,6 +584,8 @@ class PurePythonStrategy(CompositeStrategy):
                 line_offset=getattr(result, "wrapper_line_offset", 0),
                 metadata={"prefill": True, "prefill_type": "inspect_inputs"},
             )
+            if isinstance(result.error, TERMINAL_LLM_ERRORS):
+                raise result.error
             # Prefill errors are visible to the LLM but remain non-fatal.
             logger.warning(f"[PURE_PYTHON] Prefill execution error: {result.error}")
         else:

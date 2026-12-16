@@ -155,6 +155,10 @@ class SessionRegistry:
         # Dropped when the parent closes: the tombstones are re-read on demand.
         self._closed_children: dict[str, set[str]] = {}
         self._queued: dict[tuple[str, str], list[tuple[Receipt, ChildOutcome]]] = {}
+        # Receipts of answered questions whose withdrawal from the parent's queue could not be
+        # recorded. They are no longer an outcome to wait for; the withdrawal is tried again
+        # the next time this child's outcomes are looked at.
+        self._stale_questions: dict[tuple[str, str], list[Receipt]] = {}
         self._background: set[asyncio.Task[None]] = set()
         # Ancestors further up watching a session's next outcome (a deeper
         # ``ChildRef.wait()``), by the watched session's id. They get a copy;
@@ -337,12 +341,32 @@ class SessionRegistry:
         damaged) does not stop the load: a warning is logged, a
         ``SnapshotRestoreFailed`` note goes in the transcript, and the
         session goes on with a newly built agent, since the failed restore
-        may have changed part of the first one.
+        may have changed part of the first one. A restore that skipped a
+        static context block also gets a ``SnapshotRestoreFailed`` note that
+        names the skipped blocks, so a partial resume is never silent.
         """
         try:
             # A restore runs the agent's after_restore() (AgentSnapshot.restore),
             # before the session is wired below.
-            restored = handle.storage.restore_latest_snapshot(agent)
+            snapshot_id = handle.storage.get_latest_snapshot_id()
+            restored = snapshot_id is not None
+            if restored:
+                skipped = handle.storage.restore_snapshot(snapshot_id, agent) or {}
+                lost = {k: v for k, v in skipped.items() if k.startswith("context:")}
+                if lost:
+                    logger.warning(
+                        "Session %s: restored snapshot %s without %s",
+                        handle.id,
+                        snapshot_id,
+                        ", ".join(lost),
+                    )
+                    handle.events.add(
+                        SnapshotRestoreFailed(
+                            error=f"restored snapshot {snapshot_id}, but skipped "
+                            + "; ".join(f"{k} ({v})" for k, v in lost.items()),
+                            partial=True,
+                        )
+                    )
         except Exception as exc:
             logger.warning(
                 "Session %s: could not restore its latest saved state", handle.id, exc_info=True
@@ -736,10 +760,15 @@ class SessionRegistry:
         """
         self.check_owner(parent, child_id)
         key = (parent.id, child_id)
+        self._withdraw_stale_questions(key, parent)
         queued = self._queued.get(key, [])
         while queued:
-            receipt, item = queued.pop(0)
-            if parent.withdraw(receipt):
+            receipt, item = queued[0]
+            # The receipt leaves the list only once the withdrawal is done: if its record
+            # cannot be written the outcome stays queued, and a retry finds it here again.
+            withdrawn = parent.withdraw(receipt)
+            queued.pop(0)
+            if withdrawn:
                 if isinstance(item, ChildFailed):
                     raise ChildFailedError(item.error)
                 return item
@@ -813,21 +842,40 @@ class SessionRegistry:
         A copy the parent has already read stays read.
         """
         self._questions.pop(key, None)
-        queued = self._queued.get(key)
-        if not queued:
-            return
         parent = self.sessions.get(key[0])
-        kept = []
-        for receipt, item in queued:
-            if isinstance(item, ChildQuestion):
-                if parent is not None:
-                    parent.withdraw(receipt)
-                continue
-            kept.append((receipt, item))
-        if kept:
-            self._queued[key] = kept
-        else:
-            self._queued.pop(key, None)
+        queued = self._queued.get(key)
+        if queued:
+            # The question stops being an outcome to wait for at once. Taking its copy out of
+            # the parent's queue is a separate step that can be tried again: the reply is
+            # already sent, so a failure here must not look like a failed send.
+            kept = []
+            for receipt, item in queued:
+                if isinstance(item, ChildQuestion):
+                    self._stale_questions.setdefault(key, []).append(receipt)
+                else:
+                    kept.append((receipt, item))
+            if kept:
+                self._queued[key] = kept
+            else:
+                self._queued.pop(key, None)
+        if parent is not None:
+            self._withdraw_stale_questions(key, parent)
+
+    def _withdraw_stale_questions(self, key: tuple[str, str], parent: Session) -> None:
+        """Withdraw answered questions still in the parent's queue; keep the ones that fail."""
+        failed: list[Receipt] = []
+        for receipt in self._stale_questions.pop(key, []):
+            try:
+                parent.withdraw(receipt)
+            except Exception:
+                logger.warning(
+                    "Could not withdraw an answered question from %s; will try again",
+                    parent.id,
+                    exc_info=True,
+                )
+                failed.append(receipt)
+        if failed:
+            self._stale_questions[key] = failed
 
     def _forget_parent(self, parent_id: str) -> None:
         """Drop a closed or deleted parent's per-child state.
@@ -840,6 +888,8 @@ class SessionRegistry:
         self._recorded_names.pop(parent_id, None)
         for key in [key for key in self._questions if key[0] == parent_id]:
             del self._questions[key]
+        for key in [key for key in self._stale_questions if key[0] == parent_id]:
+            del self._stale_questions[key]
 
     def is_idle(self, child: Session) -> bool:
         """Live, not running, not ``working`` (its last turn did not end ``Waiting``), nothing queued."""
@@ -1073,6 +1123,12 @@ class SessionRegistry:
         return root_id
 
     def _stored_options(self, info: SessionInfo, overrides: dict[str, Any]) -> SessionOptions:
+        if "agent_spec" not in overrides:
+            _refuse_untrusted_agent_file(info.agent, info.workspace or ".")
+            # The record lives in the store's folder, which could name another
+            # workspace: check the agent file against that folder too.
+            if self.store.workspace is not None:
+                _refuse_untrusted_agent_file(info.agent, self.store.workspace)
         values: dict[str, Any] = {
             "workspace": info.workspace or ".",
             "agent_spec": info.agent,
@@ -1264,6 +1320,34 @@ class SessionRegistry:
                 await session.close()
             except Exception:
                 logger.exception("Closing session %s failed", session.id)
+
+
+def _refuse_untrusted_agent_file(spec: str | None, workspace: str | Path) -> None:
+    """Refuse a stored ``file.py:Class`` agent spec inside an untrusted workspace.
+
+    The spec comes from the session record, which lives in the workspace by
+    default, so the workspace could name its own code. A spec the host
+    passes (the CLI ``--agent`` flag) is an override and is not checked.
+    """
+    from nooa.workspace_trust import is_inside, is_trusted
+    from nooa_atom.session.loader import AgentSpecError, canonical_agent_spec, is_file_spec
+
+    if not spec:
+        return
+    module_name = canonical_agent_spec(spec).rpartition(":")[0]
+    if not module_name or not is_file_spec(module_name):
+        return
+    root = Path(workspace).expanduser().resolve()
+    file_path = Path(module_name).expanduser()
+    if not file_path.is_absolute():
+        file_path = root / file_path
+    # Where the spec names it, or where a symlink there points.
+    if is_inside(file_path, root) and not is_trusted(root):
+        raise AgentSpecError(
+            f"This session's agent {str(file_path)!r} is code inside {root}, which is not "
+            "trusted. Type /trust in a new session in this folder (or add it to "
+            "trusted_folders in your user settings.yaml), then open this session again."
+        )
 
 
 def _admit_delegate(parent: Session, item: Any, source: str) -> Receipt:

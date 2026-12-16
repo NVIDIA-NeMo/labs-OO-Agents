@@ -50,6 +50,5 @@ if [ "$mode" = quick ]; then
   uv run --frozen pytest -q tests/test_windows_platform.py tests/tools/test_bash_session.py \
     tests/storage tests/runtime/test_producers.py
 else
-  uv run --frozen pytest -q -m "not integration and not stress and not sandbox"
-  uv run --frozen pytest -q -m sandbox
+  uv run --frozen pytest -q -m "not integration and not stress"
 fi

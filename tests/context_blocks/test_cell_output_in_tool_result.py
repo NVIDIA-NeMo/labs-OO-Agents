@@ -14,9 +14,9 @@ from types import SimpleNamespace
 import pytest
 
 from nooa.context_blocks.events import ToolCallEvent, ToolResult
+from nooa.context_blocks.exceptions import UnsupportedContextLayout
 from nooa.context_blocks.formatter import MarkdownBlockFormatter, XMLBlockFormatter
 from nooa.context_blocks.models import BlockMetadata, RenderedMessage, ResolvedBlock, Role
-from nooa.context_blocks.renderers.cached import CachedBlockFormatter
 from nooa.events import DebugTrace, LLMResponse, PythonOutput, ResultStatus
 from nooa.runtime.event_manager import EventManager
 from nooa.strategies.codeact import CodeActStrategy
@@ -89,7 +89,7 @@ def _user_block(text: str, tag: str) -> ResolvedBlock:
 
 
 def _shape(messages: list[RenderedMessage]) -> list[tuple[Role, str]]:
-    # CachedBlockFormatter adds an empty METADATA marker; only model turns matter here.
+    # Only model turns matter here; METADATA markers are dropped.
     shown = (Role.ASSISTANT, Role.TOOL, Role.USER)
     return [(m.role, m.content or "") for m in messages if m.role in shown]
 
@@ -123,17 +123,9 @@ def test_the_event_tag_is_kept_in_xml():
     assert _shape(messages)[1][1].startswith('<sys tag="7">\nPythonOutput(')
 
 
-def test_cached_formatter_follows_the_mark_too():
-    """Atom renders with CachedBlockFormatter, which has its own format()."""
-    shape = _shape(CachedBlockFormatter().format(_one_cell()))
-    assert [role for role, _ in shape] == [Role.ASSISTANT, Role.TOOL]
-    assert shape[1][1].startswith('<sys tag="7">\nPythonOutput(')
-
-
-@pytest.mark.parametrize("formatter_cls", [XMLBlockFormatter, CachedBlockFormatter])
-def test_an_unmarked_output_keeps_the_receipt(formatter_cls):
+def test_an_unmarked_output_keeps_the_receipt():
     """Also how a session recorded before this change is rendered."""
-    shape = _shape(formatter_cls().format(_one_cell(marked=False)))
+    shape = _shape(XMLBlockFormatter().format(_one_cell(marked=False)))
     assert [role for role, _ in shape] == [Role.ASSISTANT, Role.TOOL, Role.USER]
     assert shape[1][1] == RECEIPT
     assert shape[2][1].startswith('<sys tag="7">\nPythonOutput(')
@@ -175,7 +167,7 @@ def test_cell_with_a_nested_generation_keeps_the_receipt():
     assert "outer done" in shape[5][1]
 
 
-@pytest.mark.parametrize("formatter_cls", [XMLBlockFormatter, CachedBlockFormatter])
+@pytest.mark.parametrize("formatter_cls", [XMLBlockFormatter, MarkdownBlockFormatter])
 def test_each_request_extends_the_previous_one(formatter_cls):
     """Rendering a longer event list never rewrites what a shorter one produced."""
     formatter = formatter_cls()
@@ -190,12 +182,11 @@ def test_each_request_extends_the_previous_one(formatter_cls):
         previous = current
 
 
-def test_output_is_kept_when_its_call_is_not_rendered():
-    """A linked call whose assistant turn is absent is not rendered; its output must stay."""
+def test_a_linked_call_without_its_turn_is_rejected_with_its_output():
+    """A linked call whose assistant turn is absent fails closed, marked output or not."""
     call = _call_block("c1", _turn("c1"))  # the turn block is filtered out
-    shape = _shape(XMLBlockFormatter().format([call, _output_block(call, "7")]))
-    assert [role for role, _ in shape] == [Role.USER]
-    assert "42" in shape[0][1]
+    with pytest.raises(UnsupportedContextLayout, match="outside the selection"):
+        XMLBlockFormatter().format([call, _output_block(call, "7")])
 
 
 def test_prefill_cell_without_a_model_turn_gets_its_output():

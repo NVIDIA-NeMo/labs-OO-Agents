@@ -67,6 +67,20 @@ def warn_on_prefill_truncation(call: "CurrentCall") -> Iterator[None]:
         _stderr_buffer_var.reset(token)
 
 
+def with_agent(call: "CurrentCall", agent: Any) -> "CurrentCall":
+    """``call`` as a prefill plugin sees it: with ``call.agent`` set to the agent it runs on.
+
+    The runtime fills ``CurrentCall.agent`` only when it builds the model
+    request, after the prefill ran, so the strategies pass the agent here
+    for plugins that read the agent's state (Atom's ``NotificationPrefill``).
+    """
+    if agent is None or call.agent is not None:
+        return call
+    import dataclasses
+
+    return dataclasses.replace(call, agent=agent)
+
+
 def _is_media(value: Any) -> bool:
     """Check if a value is a Media instance (lazy import to avoid circular deps)."""
     try:
@@ -174,7 +188,8 @@ class InspectInputsPrefill:
 
         Args:
             call: CurrentCall with method details and arguments
-            config: TruncationConfig with max_length, max_string, max_depth settings
+            config: TruncationConfig whose ``prefill_format`` gives max_length,
+                max_string, max_depth (``None``: ``effective(TruncationConfig)``)
 
         Returns:
             Python code to execute, or None if no parameters to inspect
@@ -186,16 +201,16 @@ class InspectInputsPrefill:
 
         method_name = call.method_name
 
-        # Use config values (literals so LLM sees what was called)
-        if config is not None:
-            max_length = config.prefill_format.max_length
-            max_string = config.prefill_format.max_string
-            max_depth = config.prefill_format.max_depth
-        else:
-            # Defaults if no config provided
-            max_length = 50
-            max_string = 500
-            max_depth = 4
+        # Use config values (literals so LLM sees what was called). Without a
+        # config: the prefill limits in force (nooa.config.effective(TruncationConfig)).
+        if config is None:
+            from nooa.config.effective import effective
+            from nooa.config.truncation_config import TruncationConfig
+
+            config = effective(TruncationConfig)
+        max_length = config.prefill_format.max_length
+        max_string = config.prefill_format.max_string
+        max_depth = config.prefill_format.max_depth
 
         code_lines = [
             f"# Inspecting inputs for {method_name}().",
