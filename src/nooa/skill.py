@@ -14,7 +14,6 @@ from pydantic import BaseModel
 
 from nooa.agentdoc import hidden
 from nooa.context_blocks.models import Context
-from nooa.runtime.channels import _set_metadata
 
 if TYPE_CHECKING:
     from nooa.runtime.channels import Channel, JobHandle, QueueManager
@@ -392,6 +391,10 @@ class Skill:
             _close_producer(producer)
             raise ValueError(f"channel {name!r} is already registered by {channel.owner!r}")
         else:
+            # Imported here: nooa.runtime imports EventsApi, a Skill subclass,
+            # so a module-level import would make ``import nooa.skill`` circular.
+            from nooa.runtime.channels import _set_metadata
+
             _set_metadata(channel, description=description, owner=self)
         if producer is not None:
             self.register_producer(name, producer)
