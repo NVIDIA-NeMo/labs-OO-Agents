@@ -241,6 +241,7 @@ dev = [
     # benchmarks package, which moved to nooa-dev.
     "pandas>=2.0.0",
     "matplotlib>=3.8.0",
+    "pytest-xdist>=3.8.0",
 ]
 
 [tool.pytest.ini_options]
