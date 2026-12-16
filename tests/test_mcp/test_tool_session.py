@@ -2836,22 +2836,113 @@ async def test_a_call_to_an_idle_session_pings_it_first_and_goes_to_it_when_it_a
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
-    [MCPError(CONNECTION_CLOSED, "Connection closed"), anyio.BrokenResourceError(), "hang"],
-    ids=["connection-closed", "broken-stream", "timed-out"],
+    [MCPError(CONNECTION_CLOSED, "Connection closed"), anyio.BrokenResourceError()],
+    ids=["connection-closed", "broken-stream"],
 )
 async def test_a_failed_ping_ends_the_idle_session_and_the_call_goes_to_a_new_one(
-    monkeypatch, failure
+    monkeypatch, caplog, failure
 ):
     # The call was not sent on the old session: it goes once, to the new one (no resend, #740).
-    monkeypatch.setattr(tool_module, "_PING_SECONDS", 0.05)
     client = _PingedClient()
     tool = _tool(client)
     assert await tool._call_tool("bump") == "bump:1"
     await _idle(monkeypatch)
     client.pings.append(failure)
-    assert await tool._call_tool("bump") == "bump:1"  # sent on a new session only
+    with caplog.at_level("WARNING", logger="nooa.mcp.tool"):
+        assert await tool._call_tool("bump") == "bump:1"  # sent on a new session only
     assert client.opened == 2 and client.sessions[0].calls == 1
+    assert any(
+        r.levelname == "WARNING"
+        and "'server'" in r.getMessage()
+        and "replaces it" in r.getMessage()
+        for r in caplog.records
+    )
     await _until(lambda: client.open_now == 1)  # the old session was let go
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "silence",
+    ["hang", MCPError(REQUEST_TIMEOUT, "Timed out while waiting for response to ClientRequest")],
+    ids=["owner-deadline", "sdk-timeout"],
+)
+async def test_a_ping_without_an_answer_keeps_the_session_and_the_calls_go_out_on_it(
+    monkeypatch, caplog, silence
+):
+    # A busy server is alive: the calls go out on the same session, under their own timeout.
+    monkeypatch.setattr(tool_module, "_PING_SECONDS", 0.05)
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    client.pings.append(silence)
+    with caplog.at_level("WARNING", logger="nooa.mcp.tool"):
+        calls = [tool._call_tool("bump") for _ in range(2)]
+        assert sorted(await asyncio.wait_for(asyncio.gather(*calls), 2)) == ["bump:2", "bump:3"]
+    assert (client.opened, client.open_now) == (1, 1)
+    assert any(
+        r.levelname == "WARNING" and "'server'" in r.getMessage() and "kept" in r.getMessage()
+        for r in caplog.records
+    )
+    await close_tool(tool)
+    assert client.open_now == 0
+
+
+class _StdioPinged(_PingedClient):
+    transport = "stdio"
+
+
+@pytest.mark.asyncio
+async def test_a_stdio_session_is_never_pinged(monkeypatch):
+    # A dead process shows as end of stream ("Connection closed"): no ping is needed to see it.
+    client = _StdioPinged()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    assert await tool._call_tool("bump") == "bump:2"
+    assert _pinged(client) == 0
+    await close_tool(tool)
+
+
+class _SSEPinged(_PingedClient):
+    transport = "sse"
+
+
+@pytest.mark.asyncio
+async def test_an_idle_sse_session_is_pinged_in_the_background_until_it_is_closed(monkeypatch):
+    monkeypatch.setattr(tool_module, "_KEEPALIVE_SECONDS", 0.05)
+    client = _SSEPinged()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _until(lambda: _pinged(client) >= 3)  # with no call: in the background, repeatedly
+    client.pings.append("hang")  # a ping without an answer keeps the session
+    monkeypatch.setattr(tool_module, "_PING_SECONDS", 0.05)
+    count = _pinged(client)
+    await _until(lambda: _pinged(client) >= count + 2)
+    assert (client.opened, client.open_now) == (1, 1)
+    owner = _owner(tool)
+    await close_tool(tool)
+    assert client.open_now == 0 and not owner._pings and owner.thread is None
+    count = _pinged(client)
+    await asyncio.sleep(0.2)
+    assert _pinged(client) == count  # no ping after the close
+
+
+@pytest.mark.asyncio
+async def test_a_background_ping_that_finds_the_sse_session_gone_replaces_it(monkeypatch, caplog):
+    monkeypatch.setattr(tool_module, "_KEEPALIVE_SECONDS", 0.05)
+    client = _SSEPinged()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.pings.append(MCPError(CONNECTION_CLOSED, "Connection closed"))
+    with caplog.at_level("WARNING", logger="nooa.mcp.tool"):
+        await _until(lambda: client.open_now == 0)  # drained with no call waiting
+    assert any(
+        "'server'" in r.getMessage() and "replaces it" in r.getMessage() for r in caplog.records
+    )
+    assert await tool._call_tool("bump") == "bump:1"  # a new session
+    assert client.opened == 2
     await close_tool(tool)
 
 
@@ -2940,8 +3031,8 @@ async def test_closing_the_tool_during_an_idle_ping_fails_the_waiting_call_as_no
 async def test_a_ping_past_its_deadline_moves_the_calls_on_and_a_close_waits_for_its_cleanup(
     monkeypatch,
 ):
-    # The owner gives up on the ping at its deadline: the call goes to a new session at once,
-    # though the ping's cancellation cleanup (held here) has not ended; the close waits for it.
+    # The owner gives up on the ping at its deadline: the call goes out on the same session at
+    # once, though the ping's cancellation cleanup (held here) has not ended; the close waits.
     monkeypatch.setattr(tool_module, "_PING_SECONDS", 0.05)
     client = _PingedClient()
     tool = _tool(client)
@@ -2949,8 +3040,8 @@ async def test_a_ping_past_its_deadline_moves_the_calls_on_and_a_close_waits_for
     await _idle(monkeypatch)
     cleanup = _Gate()
     client.pings.append({"cleanup": cleanup})
-    assert await asyncio.wait_for(tool._call_tool("bump"), 2) == "bump:1"  # a new session
-    assert client.opened == 2 and client.sessions[0].calls == 1
+    assert await asyncio.wait_for(tool._call_tool("bump"), 2) == "bump:2"  # the same session
+    assert client.opened == 1
     assert client.pings_cancelled == 1 and client.pings_cleaned == 0  # still cleaning up
     close = asyncio.create_task(close_tool(tool))
     await asyncio.sleep(0.1)
