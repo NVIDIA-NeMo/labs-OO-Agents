@@ -665,6 +665,15 @@ A hung old-client close is cancellable preparation with input still queued and o
 cleanup ownership retained. Final resource close requires cooperative clients; there
 is no timeout/forced-disposal policy in this change.
 
+When ACP opens a saved session whose model alias is no longer configured, its
+history and model picker remain available. Every ordinary prompt returns an error
+naming the saved alias and asking the user to choose a model; rejected prompts
+are not queued or recorded. Restart notices and previously queued work wait for
+selection too. There is no automatic fallback to `NOOA_MODEL` or a default model.
+Choosing a configured model saves the new selection and allows turns to resume.
+With no configured models, run `nooa connect` in a terminal, then choose its alias
+in the session's model picker.
+
 ### Compatibility and scope
 
 The prototype `before_turn(notification)` was new, unpublished and had no external

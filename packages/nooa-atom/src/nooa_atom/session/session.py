@@ -138,6 +138,10 @@ class SessionClosedError(RuntimeError):
     """The session is closed."""
 
 
+class ModelSelectionRequiredError(ValueError):
+    """The saved model is unavailable; the user must choose a configured alias."""
+
+
 def type_name(value: Any) -> str:
     """``module:qualname`` of a value's class, as recorded for typed re-loading.
 
@@ -342,6 +346,7 @@ class Session:
         self.llm_in_use: Callable[[Any], bool] = llm_in_use or (lambda _llm: False)
         self._llm_factory = llm_factory
         self._pending_model: tuple[str, Any] | None = None  # (alias, built client)
+        self._missing_model: str | None = None
         # Questions commands asked the person (CommandResult.confirm), by id,
         # until the host answers them with answer_command().
         self._command_confirms: dict[str, Any] = {}
@@ -450,6 +455,8 @@ class Session:
             if self.options.experimental_done_reflection
             else None,
         )
+        if self._missing_model is not None:
+            self.pause_dispatch()
 
     async def _after_turn_settled(self, event: TurnSettled) -> None:
         # _settle set this only after successful delivery and durable settlement.
@@ -586,6 +593,7 @@ class Session:
     def _ensure_external_admission(self) -> None:
         """Reject new external work while allowing durable internal deliveries."""
         self._ensure_open()
+        self.check_model_selection()
         if self._agent.turns.dispatch_error is not None:
             raise TurnFailedError(
                 "dispatch is blocked; repair and resume_dispatch()",
@@ -616,6 +624,7 @@ class Session:
         observe updates for retries. Crash replay remains never-consumed only.
         """
         self._ensure_open()
+        self.check_model_selection()
         self._admit_leftover_steers()  # repaired ledger: explicit buffered-steer retry
         self._recording_error = None
         self._agent.turns.resume()
@@ -1408,6 +1417,31 @@ class Session:
 
     # ---- title, mode, usage -----------------------------------------
 
+    @property
+    def model_selection_notice(self) -> str | None:
+        """Why a loaded session needs a model selection, or None when ready."""
+        if self._missing_model is None:
+            return None
+        return (
+            f"This session's model, {self._missing_model!r}, is no longer configured. "
+            "Choose a model to continue."
+        )
+
+    def require_model_selection(self) -> None:
+        """Gate a loaded session whose saved alias is no longer configured.
+
+        History and the saved alias remain intact. Internal/replayed inputs
+        stay queued until a successful explicit model selection.
+        """
+        self._missing_model = self.info.model
+        if self._started:
+            self.pause_dispatch()
+
+    def check_model_selection(self) -> None:
+        """Reject work while a missing saved model awaits explicit selection."""
+        if notice := self.model_selection_notice:
+            raise ModelSelectionRequiredError(notice)
+
     async def set_title(self, title: str, *, user_set: bool = False) -> None:
         """Set the title. Benchmark owners reject every attempt, even no-ops."""
         if self._benchmark_policy_required or self._benchmark_guard is not None:
@@ -1435,6 +1469,13 @@ class Session:
         if self._llm_factory is None:
             raise RuntimeError("set_model() needs the registry's llm_factory to build clients")
         self._ensure_open()
+        if self._missing_model is not None:
+            from nooa_atom.workspace.models import workspace_models
+
+            if alias not in workspace_models(self.options.workspace):
+                raise ValueError(
+                    f"Model alias {alias!r} is not configured. Choose a configured model."
+                )
         client = self._llm_factory(alias, self.options.workspace)
         # Own immediately: a metadata write failure must not orphan this client.
         self._retired_llms.append(client)
@@ -1450,6 +1491,10 @@ class Session:
             await _aclose(previous[1])
             self._retired_llms.remove(previous[1])
         self._emit(ModelChangedUpdate(session_id=self.id, model=alias))
+        if self._missing_model is not None:
+            self._missing_model = None
+            if self._started:
+                self.resume_dispatch()
 
     async def _apply_pending_model(self) -> None:
         pending, self._pending_model = self._pending_model, None

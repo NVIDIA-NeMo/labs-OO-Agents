@@ -574,6 +574,10 @@ class AtomACPAgent:
         attached: list[ACPEventBridge] = []
 
         async def prepare(session: Session) -> None:
+            if session.info.model and session.info.model not in model_aliases(
+                session.options.workspace
+            ):
+                session.require_model_selection()
             _trace_as(session)
             trace_in_relay(session)
             bridge = self._attach(session)
@@ -714,6 +718,7 @@ class AtomACPAgent:
         elif not text.strip():
             raise RequestError.invalid_params({"reason": "Prompt text must not be empty"})
         session, _bridge = self._followed(session_id)
+        _check_model_selection(session)
         slash = _slash_invocation(text)
         if slash is not None and slash[0] == "verbosity":
             raise RequestError.invalid_params(
@@ -773,6 +778,7 @@ class AtomACPAgent:
             raise RequestError.invalid_params(
                 {"reason": "A slash command cannot steer a turn; send it after the turn ends"}
             )
+        _check_model_selection(session)
         # Only a valid steer says which dialect the client speaks.
         if dialect is not None:
             self._use_pool_dialect(dialect)
@@ -892,6 +898,7 @@ class AtomACPAgent:
                 handled = await self._run_command(session, bridge, *slash)
                 if handled is not None:
                     return handled
+            _check_model_selection(session)
             if not await self._ask_trust(session, bridge):
                 await bridge.flush()
                 return PromptResponse(stop_reason="cancelled")
@@ -1521,6 +1528,7 @@ class AtomACPAgent:
         if result.confirm is not None:
             return await self._confirm_command(session, bridge, result)
         if result.output_to_agent:
+            _check_model_selection(session)
             if not result.text.strip():
                 # An empty message would spend a turn on nothing (and some
                 # providers reject empty content); ending silently hides that
@@ -1813,7 +1821,13 @@ class AtomACPAgent:
                     type="select",
                     current_value=current,
                     options=[
-                        SessionConfigSelectOption(value=alias, name=alias) for alias in aliases
+                        SessionConfigSelectOption(
+                            value=alias,
+                            name=f"{alias} (not configured)"
+                            if session.model_selection_notice and alias == current
+                            else alias,
+                        )
+                        for alias in aliases
                     ],
                 )
             )
@@ -2003,6 +2017,8 @@ class AtomACPAgent:
             notice = session.workspace_untrusted_notice()
             if notice:
                 bridge.publish_best_effort(update_agent_message(text_block(notice)))
+            if notice := session.model_selection_notice:
+                bridge.publish_best_effort(update_agent_message(text_block(notice)))
             if warnings:
                 details = "\n".join(f"- {warning}" for warning in warnings)
                 bridge.publish_best_effort(
@@ -2151,6 +2167,12 @@ async def _discard_empty(registry: SessionRegistry, session_id: str) -> None:
         await registry.delete(session_id, keep_files=False)
     except Exception:
         logger.warning("Session %s: could not remove its empty file", session_id, exc_info=True)
+
+
+def _check_model_selection(session: Session) -> None:
+    """Expose the missing saved alias as an actionable protocol error."""
+    if notice := getattr(session, "model_selection_notice", None):
+        raise RequestError(-32600, notice)
 
 
 def _load_error(session_id: str, exc: BaseException) -> BaseException:
