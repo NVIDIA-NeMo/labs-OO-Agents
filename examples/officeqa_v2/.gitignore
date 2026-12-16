@@ -1,0 +1,8 @@
+# Downloaded/built data, Harbor tasks and jobs, local run results, secrets, and tool caches
+data/
+datasets/
+jobs/
+results/
+.env
+.venv/
+.ruff_cache/
