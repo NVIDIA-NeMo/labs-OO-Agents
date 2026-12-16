@@ -48,6 +48,10 @@ class TemplateStrategy(GenerationStrategy):
         - No LLM call (requires_lock = False)
         - Fast rendering (<1ms typically)
         - Appears in traces as [TEMPLATE] strategy
+
+    Placeholders are inserted whole: a template cuts nothing. Bound each value
+    before passing it in (an already-expanded docstring, a config-derived text,
+    or a value cut with ``nooa.snapshot``).
     """
 
     @property
@@ -113,8 +117,10 @@ class TemplateStrategy(GenerationStrategy):
 
         # Expand using runtime's powerful expand_variables
         # This supports Python expressions like {len(self.tools)}, {self.doc.show()}, etc.
+        # placeholder_chars=None: the callers bound what they pass in.
         return await runtime.expand_variables(
             template,
             extra_context=context,
             error_mode="raise",
+            placeholder_chars=None,
         )

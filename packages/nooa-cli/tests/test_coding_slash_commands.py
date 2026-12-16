@@ -80,7 +80,8 @@ async def test_registry_refresh_callback_observes_new_skill_commands(tmp_path):
         agent.skills.register("test.workflow", _WorkflowSkill())
         agent.skills.activate(["test.workflow"])
 
-        assert updates == [(), ("diagnose",)]
+        # /trust is the agent's own command and is always there.
+        assert updates == [("trust",), ("diagnose", "trust")]
     finally:
         registry.close()
         await agent.close()
@@ -172,6 +173,42 @@ async def test_commands_are_sorted_deduplicated_and_case_insensitive(tmp_path):
         assert names == sorted(names), names
         assert names.count("alpha") == 1, names
         assert registry.get("ALPHA") is not None, "lookup is not case-insensitive"
+    finally:
+        registry.close()
+        await agent.close()
+
+
+@pytest.mark.parametrize("raw_args", ["", 'add "two words"'])
+@pytest.mark.parametrize(
+    "postponed,annotation",
+    [
+        (False, "str"),
+        (False, '"str"'),
+        (True, "str"),
+        (True, '"str"'),
+        (True, "'str'"),
+    ],
+)
+async def test_string_args_annotation_preserves_raw_input(
+    tmp_path, raw_args, postponed, annotation
+):
+    """All direct and postponed spellings of str preserve the exact input."""
+    source = "from __future__ import annotations\n" if postponed else ""
+    source += (
+        "class StringArgsSkill(Skill):\n"
+        "    @slash_command('raw-input', output_to_agent=False)\n"
+        f"    def raw_input(self, args: {annotation}):\n"
+        '        """Return the raw command argument unchanged."""\n'
+        "        return args\n"
+    )
+    namespace = {"__name__": __name__, "Skill": Skill, "slash_command": slash_command}
+    exec(compile(source, "<raw-args-skill>", "exec", dont_inherit=True), namespace)
+    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path, libs_dir=tmp_path / "libs")
+    agent.skills.register("test.raw", namespace["StringArgsSkill"]())
+    registry = CodingSlashCommandRegistry(agent)
+    try:
+        result = await registry.invoke("raw-input", raw_args)
+        assert result.text == raw_args
     finally:
         registry.close()
         await agent.close()

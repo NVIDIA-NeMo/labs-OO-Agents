@@ -8,7 +8,7 @@ Runs in this venv (install the arcade SDK via the `arc` extra):
         --run-dir <run_dir> --game ls20
 
 Protocol (files under ``<run_dir>/ipc/``):
-- waits for ``agent_ready`` (the TUI agent's tail producer is attached),
+- waits for ``agent_ready`` (the agent's tail producer is attached),
 - resets the env and appends state lines to ``states.jsonl``,
 - polls ``actions.jsonl`` for the agent's next action batch, executes up to
   ``--max-actions-per-turn`` of them (stopping early on level completion /
@@ -291,7 +291,7 @@ def main() -> int:
     )
 
     print(f"[harness] waiting for agent_ready (timeout {args.agent_ready_timeout}s)")
-    wait_for_file(ipc / "agent_ready", args.agent_ready_timeout, "TUI agent")
+    wait_for_file(ipc / "agent_ready", args.agent_ready_timeout, "solver agent")
 
     grid = env.reset()
     env_steps = 0
@@ -499,9 +499,8 @@ def main() -> int:
                 levels_completed=levels_completed,
                 action_results=[],
                 note=f"URGENT: {kill_after:.0f}s with no action. Respond THIS "
-                "turn with ONLY self.submit_actions([...]) then "
-                "return_result(RespondReason.WAIT) — no analysis, no other "
-                "code. If you stay silent the harness will apply a default "
+                "turn with ONLY self.submit_actions([...]) — it ends the turn "
+                "by itself; no analysis, no other code. If you stay silent the harness will apply a default "
                 "action to keep the game going.",
             )
             batch = reader.next_batch(fw)

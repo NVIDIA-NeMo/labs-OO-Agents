@@ -12,8 +12,9 @@ Three-part fix verified here:
    update ToolCallEvent with error result before re-raising.
 2. Catch GenerationError in _handle_execute_python inline return_result
    path → same pattern.
-3. Defensive check in formatter: if ToolCallEvent.result is None,
-   emit a placeholder tool_result instead of skipping.
+3. Views pass history through replayable(), which gives a result=None
+   call an outcome-unknown result on a copy; the formatter rejects any
+   call that still has no result instead of repairing it.
 """
 
 import json
@@ -21,9 +22,10 @@ from typing import Any
 
 import pytest
 
-from nooa import Agent, strategy
+from nooa import Agent, replayable, strategy
 from nooa.config import CodeActConfig
 from nooa.context_blocks.events import ToolCallEvent, ToolResult
+from nooa.context_blocks.exceptions import UnsupportedContextLayout
 from nooa.context_blocks.formatter import (
     XMLBlockFormatter,
     _event_block_to_messages,
@@ -34,7 +36,7 @@ from nooa.context_blocks.models import (
 )
 from nooa.errors import GenerationError
 from nooa.events import ResultStatus
-from nooa.strategies.codeact import CodeActStrategy
+from nooa.strategies.codeact import CodeActStrategy, return_text_as_result
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # ---------------------------------------------------------------------------
@@ -50,7 +52,6 @@ def _resp(content: str, tool_calls: list | None = None) -> LLMResponse:
         content=content,
         tool_calls=tool_calls or [],
         finish_reason=finish_reason,
-        assistant_message={"role": "assistant", "content": content},
     )
 
 
@@ -143,6 +144,40 @@ class TestReturnResultToolCallPath:
             or "validation failed" in tc_event.result.content.lower()
         )
 
+    @pytest.mark.asyncio
+    async def test_calls_after_an_exhausted_return_result_get_a_result(self):
+        """The calls after the failing one are marked "Not executed" before the error."""
+
+        class TestAgent(Agent, llm=_TEST_LLM):
+            @strategy(CodeActStrategy(config=CodeActConfig(max_retries=1)))
+            async def get_number(self) -> int:
+                """Return an integer."""
+                ...
+
+        fake_llm = FakeLLMClient(
+            scripted_responses=[
+                _resp(
+                    "",
+                    tool_calls=[
+                        _return_result(call_id="call_bad", result="not_an_int"),
+                        _tool_call("x = 1", call_id="call_after"),
+                    ],
+                ),
+            ]
+        )
+        agent_instance = TestAgent(llm=fake_llm)
+        with pytest.raises(GenerationError):
+            await agent_instance.get_number()
+
+        after = [
+            e
+            for e in agent_instance.event_manager.values()
+            if e.event_type == "ToolCallEvent" and e.tool_call_id == "call_after"
+        ]
+        assert len(after) == 1 and after[0].result is not None
+        assert after[0].result.result_status == ResultStatus.ERROR
+        assert after[0].result.content.startswith("Not executed")
+
 
 # ---------------------------------------------------------------------------
 # 2. Inline return_result path (from within execute_python)
@@ -203,12 +238,20 @@ class TestInlineReturnResultPath:
 # ---------------------------------------------------------------------------
 
 
-class TestFormatterSafetyNet:
-    """_event_block_to_messages must emit a tool_result even when
-    ToolCallEvent.result is None (the belt-and-suspenders defensive check)."""
+def _replayable_blocks(*blocks):
+    """Pass block events through replayable(), as views do."""
+    events = replayable(block.event for block in blocks)
+    return [
+        block.model_copy(update={"event": event})
+        for block, event in zip(blocks, events, strict=True)
+    ]
 
-    def test_none_result_produces_placeholder_tool_result(self):
-        """ToolCallEvent with result=None → placeholder RenderedMessage(role=TOOL)."""
+
+class TestFormatterSafetyNet:
+    """The formatter rejects result=None; replayable() repairs it beforehand."""
+
+    def test_none_result_is_rejected_by_formatter(self):
+        """ToolCallEvent with result=None reaching the formatter raises."""
         block = _tool_call_block(
             tool_call_id="tc_orphan",
             name="execute_python",
@@ -216,23 +259,15 @@ class TestFormatterSafetyNet:
             result=None,  # Simulates the bug
         )
 
-        messages = _event_block_to_messages(block, wrap_content=None)
+        with pytest.raises(UnsupportedContextLayout, match="no result"):
+            _event_block_to_messages(block, wrap_content=None)
 
-        # Should produce 2 messages: assistant tool_call + tool result
-        assert len(messages) == 2, (
-            f"Expected 2 messages (tool_call + placeholder tool_result), got {len(messages)}"
-        )
-
-        tool_call_msg = messages[0]
-        assert tool_call_msg.role == Role.ASSISTANT
-        assert tool_call_msg.tool_call is not None
-        assert tool_call_msg.tool_call.id == "tc_orphan"
-
-        result_msg = messages[1]
-        assert result_msg.role == Role.TOOL
-        assert result_msg.tool_call_id == "tc_orphan"
-        assert result_msg.content is not None
-        assert "(no result recorded)" in result_msg.content
+        messages = _event_block_to_messages(_replayable_blocks(block)[0], wrap_content=None)
+        assert [call.id for call in messages[0].tool_calls] == ["tc_orphan"]
+        assert messages[1].role == Role.TOOL
+        assert messages[1].tool_call_id == "tc_orphan"
+        assert "execution outcome is unknown" in messages[1].content
+        assert block.event.result is None
 
     def test_normal_result_still_works(self):
         """Sanity check: ToolCallEvent with a proper result still works normally."""
@@ -331,8 +366,7 @@ class TestEndToEndRenderedMessageIntegrity:
                 )
                 messages = _event_block_to_messages(block, wrap_content=None)
                 for msg in messages:
-                    if msg.tool_call is not None:
-                        tool_use_ids.add(msg.tool_call.id)
+                    tool_use_ids.update(call.id for call in msg.tool_calls)
                     if msg.role == Role.TOOL and msg.tool_call_id:
                         tool_result_ids.add(msg.tool_call_id)
 
@@ -479,7 +513,6 @@ class TestTranslatedToolCallPath:
                         )
                     ],
                     finish_reason="tool_calls",
-                    assistant_message={"role": "assistant", "content": ""},
                 ),
                 # Then return the result
                 _resp("", tool_calls=[_return_result(call_id="call_ret", result=3)]),
@@ -526,7 +559,6 @@ class TestTranslatedToolCallPath:
                         )
                     ],
                     finish_reason="tool_calls",
-                    assistant_message={"role": "assistant", "content": ""},
                 ),
                 # Then return valid result
                 _resp("", tool_calls=[_return_result(call_id="call_ok", result=42)]),
@@ -550,32 +582,36 @@ class TestTranslatedToolCallPath:
 
 
 # ---------------------------------------------------------------------------
-# 8. stop_to_return_result path — synthetic return_result fails → exhausted
+# 8. stop_to_return_result path — append-only validation at exhaustion
 # ---------------------------------------------------------------------------
 
 
 class TestStopToReturnResultPath:
-    """When a text-only stop response is converted to synthetic return_result
-    and validation fails with session exhausted, ToolCallEvent must be safe."""
+    """Text-only validation does not persist a tool call the model did not make."""
 
     @pytest.mark.asyncio
-    async def test_stop_to_synthetic_return_result_exhausted(self):
-        """stop + text content → synthetic return_result → validation fails → exhausted.
+    async def test_stop_to_return_result_exhausted_is_append_only(self):
+        """stop + text content → direct return validation → failure at exhaustion.
 
         For a method returning int, a text-only stop with "hello" should be
-        routed through return_result("hello") → validation fails → exhausted.
-        The synthetic ToolCallEvent must have result != None.
+        validated as return_result("hello") and fail without fabricating a
+        provider-visible ToolCallEvent.
         """
 
         class TestAgent(Agent, llm=_TEST_LLM):
-            @strategy(CodeActStrategy(config=CodeActConfig(max_retries=1)))
+            @strategy(
+                CodeActStrategy(
+                    config=CodeActConfig(max_retries=1),
+                    on_text_only=return_text_as_result,
+                )
+            )
             async def get_number(self) -> int:
                 """Return an integer."""
                 ...
 
         fake_llm = FakeLLMClient(
             scripted_responses=[
-                # LLM returns text with stop (will be converted to synthetic return_result)
+                # LLM returns text with stop (validated as the result)
                 _resp("hello world"),  # finish_reason="stop"
             ]
         )
@@ -586,34 +622,34 @@ class TestStopToReturnResultPath:
             await agent_instance.get_number()
 
         events = agent_instance.event_manager.values()
-        # Find the synthetic return_result ToolCallEvent
+        llm_responses = [e for e in events if e.event_type == "LLMResponse"]
+        assert [e.content for e in llm_responses] == ["hello world"]
         tool_call_events = [e for e in events if e.event_type == "ToolCallEvent"]
-
-        for tc_event in tool_call_events:
-            assert tc_event.result is not None, (
-                f"Synthetic return_result ToolCallEvent {tc_event.tool_call_id!r} has "
-                f"result=None — would corrupt the next session."
-            )
+        assert tool_call_events == []
 
     @pytest.mark.asyncio
     async def test_stop_empty_content_none_return_type(self):
         """stop + no content for -> None method should succeed without corruption."""
 
         class TestAgent(Agent, llm=_TEST_LLM):
-            @strategy(CodeActStrategy(config=CodeActConfig(max_retries=1)))
+            @strategy(
+                CodeActStrategy(
+                    config=CodeActConfig(max_retries=1),
+                    on_text_only=return_text_as_result,
+                )
+            )
             async def do_something(self) -> None:
                 """Do something."""
                 ...
 
         fake_llm = FakeLLMClient(
             scripted_responses=[
-                # Empty stop → synthetic return_result(None) → should succeed for -> None
+                # Empty stop → validate None directly → should succeed for -> None
                 LLMResponse(
                     raw_response=None,
                     content="",
                     tool_calls=[],
                     finish_reason="stop",
-                    assistant_message={"role": "assistant", "content": ""},
                 ),
             ]
         )
@@ -623,9 +659,10 @@ class TestStopToReturnResultPath:
         assert result is None
 
         events = agent_instance.event_manager.values()
+        llm_responses = [e for e in events if e.event_type == "LLMResponse"]
+        assert [e.content for e in llm_responses] == [""]
         tool_call_events = [e for e in events if e.event_type == "ToolCallEvent"]
-        for tc_event in tool_call_events:
-            assert tc_event.result is not None
+        assert tool_call_events == []
 
 
 # ---------------------------------------------------------------------------
@@ -638,7 +675,7 @@ class TestFormatterFullPipeline:
     ToolCallEvent.result=None correctly."""
 
     def test_xml_formatter_handles_none_result(self):
-        """XMLBlockFormatter.format() with result=None block → valid messages."""
+        """XMLBlockFormatter.format() with a replayable result=None block → valid messages."""
         block = _tool_call_block(
             tool_call_id="tc_null",
             name="return_result",
@@ -647,7 +684,7 @@ class TestFormatterFullPipeline:
         )
 
         formatter = XMLBlockFormatter()
-        messages = formatter.format([block])
+        messages = formatter.format(_replayable_blocks(block))
 
         # Should include both the assistant tool_call and the tool result
         tool_messages = [m for m in messages if m.role == Role.TOOL]
@@ -678,9 +715,9 @@ class TestFormatterFullPipeline:
         )
 
         formatter = XMLBlockFormatter()
-        messages = formatter.format([normal_block, none_block])
+        messages = formatter.format(_replayable_blocks(normal_block, none_block))
 
-        tool_use_ids = {m.tool_call.id for m in messages if m.tool_call is not None}
+        tool_use_ids = {call.id for message in messages for call in message.tool_calls}
         tool_result_ids = {
             m.tool_call_id for m in messages if m.role == Role.TOOL and m.tool_call_id
         }

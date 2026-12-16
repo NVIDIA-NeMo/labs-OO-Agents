@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 
 from nooa.agentdoc._pformat import _pformat_to_str as _pformat
 from nooa.agentdoc._structured import format_type as _format_type_impl
+from nooa.agentdoc._structured import is_compiled_callable
 from nooa.agentdoc.doc_config import DocConfig
 from nooa.agentdoc.format import (
     format_value_summary,
@@ -34,6 +35,8 @@ def _is_documentable_collection(obj: list | tuple) -> bool:
             continue
         if inspect.isfunction(item) or inspect.ismethod(item):
             continue
+        if is_compiled_callable(item):
+            continue
         if inspect.ismodule(item):
             continue
         # Not a documentable object - treat as data collection
@@ -50,7 +53,7 @@ def doc(
         "Levels of referenced types to expand inline; 0 = none, 1 = direct (default), 2+ = transitive",
     ] = 1,
 ) -> str:
-    """Render prompt-ready API documentation for one or more Python objects.
+    """Return API documentation as str; display with print(doc(obj)).
 
     Types show their declared API and defaults. Instances show that same contract
     enriched with current values and public runtime fields. Visibility rules are
@@ -129,7 +132,12 @@ def _doc_multiple(
     for obj in objs:
         if isinstance(obj, type):
             seen_types.add(obj)
-        elif not (inspect.isfunction(obj) or inspect.ismethod(obj) or inspect.ismodule(obj)):
+        elif not (
+            inspect.isfunction(obj)
+            or inspect.ismethod(obj)
+            or inspect.ismodule(obj)
+            or is_compiled_callable(obj)
+        ):
             obj_type = type(obj)
             if obj_type.__module__ != "builtins":
                 seen_types.add(obj_type)
@@ -336,7 +344,7 @@ def variables(
 
             # Add drill-down hint if it's a complex object
             if cfg.include_hints and _should_show_hint(value):
-                line += f"  # use doc(self.{name}) for details"
+                line += f"  # use print(doc(self.{name})) for details"
 
             lines.append(line)
 
@@ -374,7 +382,7 @@ def variables(
 
                 # Append hint within the existing comment if present
                 if cfg.include_hints and _should_show_hint(attr):
-                    hint_text = f"use doc(self.{name}) for details"
+                    hint_text = f"use print(doc(self.{name})) for details"
                     if "  #" in line:
                         # Append to existing comment with semicolon
                         line += f"; {hint_text}"
@@ -394,7 +402,7 @@ def variables(
 
                 # Add hint as separate comment for non-class objects
                 if cfg.include_hints and _should_show_hint(attr):
-                    line += f"  # use doc(self.{name}) for details"
+                    line += f"  # use print(doc(self.{name})) for details"
 
             lines.append(line)
     except (TypeError, AttributeError):

@@ -15,6 +15,7 @@ Usage::
     provider.add_span_processor(SecretScrubSpanProcessor(inner_processor))
 """
 
+import json
 import logging
 import re
 import threading
@@ -47,6 +48,23 @@ _SENSITIVE_KEYS = frozenset(
     }
 )
 
+# Provider-owned replay state is not a user credential, but it has the same
+# telemetry rule: it may go back to its matching provider and nowhere else.
+# Provider adapters add their exact wire keys here as support is introduced.
+_OPAQUE_PROVIDER_STATE_KEYS = frozenset(
+    {
+        "encrypted_content",
+        "inline_thought_signature",
+        "signature",
+        "native",
+        "nooa_llm_state",
+        "thought_signature",
+        "thought_signatures",
+        "thoughtsignature",
+        "thoughtsignatures",
+    }
+)
+
 
 def _is_sensitive_key(key: Any) -> bool:
     normalized = re.sub(r"[^a-z0-9]+", "_", str(key).lower()).strip("_")
@@ -55,11 +73,29 @@ def _is_sensitive_key(key: Any) -> bool:
     )
 
 
+def _is_opaque_provider_state_key(key: Any) -> bool:
+    normalized = re.sub(r"[^a-z0-9]+", "_", str(key).lower()).strip("_")
+    return normalized in _OPAQUE_PROVIDER_STATE_KEYS
+
+
+def _redact_key(key: Any) -> str | None:
+    if _is_sensitive_key(key):
+        return "sensitive_key"
+    if _is_opaque_provider_state_key(key):
+        return "opaque_provider_state"
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Regex-based secret patterns — high precision, low false positives
 # ---------------------------------------------------------------------------
 
 _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    # LiteLLM may append Gemini thought signatures to tool-call IDs.
+    (
+        "gemini_inline_thought_signature",
+        re.compile(r"__thought__(?P<secret>[A-Za-z0-9+/=_-]+)"),
+    ),
     # AWS Access Key IDs (AKIA, ASIA, AIDA, AROA + 16 alphanumeric)
     ("aws_access_key", re.compile(r"(?P<secret>(?:AKIA|ASIA|AIDA|AROA)[A-Z0-9]{16})")),
     # AWS Secret Access Keys (40-char base64 after known prefix)
@@ -212,26 +248,57 @@ def scrub_value(value: Any) -> tuple[Any, int]:
     keys are always replaced, including short or provider-specific secrets.
     Returns ``(scrubbed_value, redaction_count)`` where the count is the
     number of secrets redacted within this value.
+
+    Recursive/cyclic structures are redacted in full. Returning the original
+    value after a recursion failure would bypass opaque-state scrubbing.
     """
+    try:
+        return _scrub_value(value)
+    except RecursionError:
+        stats.record("excessive_nesting")
+        return REDACTED, 1
+
+
+def _scrub_value(value: Any) -> tuple[Any, int]:
+    """Recursive worker; only the public entry catches recursion failures."""
     if isinstance(value, str):
-        return scrub_string(value)
+        # OpenInference records LLM inputs as JSON string span attributes.
+        # Only parse objects/arrays. Matching the prefix avoids allocating a
+        # stripped copy of a potentially large tool output just to inspect it.
+        if not re.match(r"\s*[\[{]", value):
+            return scrub_string(value)
+        try:
+            decoded = json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return scrub_string(value)
+        decoded, json_count = _scrub_value(decoded)
+        if json_count:
+            return json.dumps(decoded, separators=(",", ":"), ensure_ascii=False), json_count
+        return value, 0
     if isinstance(value, dict):
-        scrubbed: dict[Any, Any] = {}
+        scrubbed_mapping: dict[Any, Any] = {}
         count = 0
+        is_thinking = value.get("type") == "thinking"
+        is_redacted_thinking = value.get("type") == "redacted_thinking"
         for key, item in value.items():
-            if _is_sensitive_key(key):
-                scrubbed[key] = REDACTED
-                stats.record("sensitive_key")
+            reason = _redact_key(key)
+            if reason is None and is_thinking and key == "signature":
+                reason = "opaque_provider_state"
+            if reason is None and is_redacted_thinking and key == "data":
+                reason = "opaque_provider_state"
+            if reason is not None:
+                scrubbed_mapping[key] = REDACTED
+                stats.record(reason)
                 count += 1
             else:
-                scrubbed[key], n = scrub_value(item)
+                scrubbed_mapping[key], n = _scrub_value(item)
                 count += n
-        return scrubbed, count
+        return scrubbed_mapping, count
     if isinstance(value, (list, tuple)):
         new_items = []
         count = 0
         for v in value:
-            new_v, n = scrub_value(v)
+            new_v, n = _scrub_value(v)
             new_items.append(new_v)
             count += n
         return type(value)(new_items), count
@@ -242,10 +309,49 @@ def scrub_value(value: Any) -> tuple[Any, int]:
 # OpenTelemetry SpanProcessor
 # ---------------------------------------------------------------------------
 try:
+    from opentelemetry.attributes import BoundedAttributes
     from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
+    from opentelemetry.trace import Status
+
+    def _bounded_like(original: Any, scrubbed: dict[str, Any]) -> Any:
+        """Return ``scrubbed`` in the SDK container type of ``original``.
+
+        Exporters read ``.dropped`` from span and event attributes, so a plain
+        dict would break them. The dropped count of ``original`` carries over.
+        No count limit: ``original`` already met it, and the extra
+        ``secrets.redacted_count`` key must not push out a real attribute.
+        """
+        if not isinstance(original, BoundedAttributes):
+            return scrubbed
+        rebuilt = BoundedAttributes(
+            maxlen=None,
+            attributes=scrubbed,
+            immutable=getattr(original, "_immutable", True),
+            max_value_len=getattr(original, "max_value_len", None),
+        )
+        rebuilt.dropped += original.dropped
+        return rebuilt
+
+    def _scrub_attributes(attributes: Any) -> tuple[dict[str, Any], int]:
+        """Return scrubbed copies of ``attributes`` and the number of redactions."""
+        scrubbed: dict[str, Any] = {}
+        redacted_count = 0
+        for key, value in attributes.items():
+            if reason := _redact_key(key):
+                new_value, n = REDACTED, 1
+                stats.record(reason)
+            else:
+                new_value, n = scrub_value(value)
+            scrubbed[key] = new_value
+            redacted_count += n
+        return scrubbed, redacted_count
 
     class SecretScrubSpanProcessor(SpanProcessor):
-        """Wraps another SpanProcessor, scrubbing secrets from span attributes.
+        """Wraps another SpanProcessor, scrubbing secrets from exported span data.
+
+        Scrubs span attributes, the status description and event attributes
+        (for example the ``exception`` event that OpenTelemetry records when a
+        span exits with an error). Exception messages reach all three.
 
         Also adds ``secrets.redacted_count`` to each span that had secrets,
         for observability into how often scrubbing fires.
@@ -263,38 +369,50 @@ try:
             self._inner.on_start(span, parent_context)
 
         def on_end(self, span: ReadableSpan) -> None:
+            redacted_count = 0
+            scrubbed: dict[str, Any] = dict(span.attributes or {})
             if span.attributes:
-                scrubbed: dict[str, Any] = {}
-                redacted_count = 0
+                scrubbed, redacted_count = _scrub_attributes(span.attributes)
 
-                for key, value in span.attributes.items():
-                    if _is_sensitive_key(key):
-                        new_value, n = REDACTED, 1
-                        stats.record("sensitive_key")
-                    else:
-                        new_value, n = scrub_value(value)
-                    scrubbed[key] = new_value
+            description = span.status.description
+            if description:
+                new_description, n = scrub_string(description)
+                if n:
                     redacted_count += n
+                    self._set(span, "_status", Status(span.status.status_code, new_description))
 
-                if redacted_count > 0:
-                    stats.record_span()
-                    scrubbed["secrets.redacted_count"] = redacted_count
-                    if hasattr(span, "_attributes"):
-                        span._attributes = scrubbed  # type: ignore[attr-defined]
-                        logger.debug(
-                            "Scrubbed %d secrets from span %s",
-                            redacted_count,
-                            span.name,
+            for event in span.events:
+                if event.attributes:
+                    new_attributes, n = _scrub_attributes(event.attributes)
+                    if n:
+                        redacted_count += n
+                        self._set(
+                            event,
+                            "_attributes",
+                            _bounded_like(getattr(event, "_attributes", None), new_attributes),
                         )
-                    else:
-                        logger.warning(
-                            "SecretScrubSpanProcessor: span._attributes not found; "
-                            "%d secret(s) may be exported in span %s",
-                            redacted_count,
-                            span.name,
-                        )
+
+            if redacted_count > 0:
+                stats.record_span()
+                scrubbed["secrets.redacted_count"] = redacted_count
+                self._set(
+                    span, "_attributes", _bounded_like(getattr(span, "_attributes", None), scrubbed)
+                )
+                logger.debug("Scrubbed %d secrets from span %s", redacted_count, span.name)
 
             self._inner.on_end(span)
+
+        @staticmethod
+        def _set(target: Any, name: str, value: Any) -> None:
+            """Replace one private SDK field, warning if this SDK version lacks it."""
+            if hasattr(target, name):
+                setattr(target, name, value)
+            else:
+                logger.warning(
+                    "SecretScrubSpanProcessor: %s.%s not found; secrets may be exported",
+                    type(target).__name__,
+                    name,
+                )
 
         def shutdown(self) -> None:
             self._inner.shutdown()

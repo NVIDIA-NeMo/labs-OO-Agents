@@ -130,15 +130,15 @@ def test_filter_by_call_id():
     events = EventManager()
 
     t1 = Task(prompt="First")
-    t1.metadata["call_id"] = "call-1"
+    t1.call_id = "call-1"
     events.add(t1)
 
     t2 = Task(prompt="Second")
-    t2.metadata["call_id"] = "call-2"
+    t2.call_id = "call-2"
     events.add(t2)
 
     t3 = Task(prompt="Third")
-    t3.metadata["call_id"] = "call-1"
+    t3.call_id = "call-1"
     events.add(t3)
 
     result = events.filter(call_id="call-1")
@@ -149,20 +149,20 @@ def test_filter_by_call_id():
 
 def test_filter_by_call_id_and_type():
     """Test that call_id and type filters are ANDed together."""
-    from nooa.events import LLMOutput, Task
+    from nooa.events import LLMResponse, Task
 
     events = EventManager()
 
     t1 = Task(prompt="Task for call-1")
-    t1.metadata["call_id"] = "call-1"
+    t1.call_id = "call-1"
     events.add(t1)
 
-    llm1 = LLMOutput(content="LLM for call-1")
-    llm1.metadata["call_id"] = "call-1"
+    llm1 = LLMResponse(content="LLM for call-1")
+    llm1.call_id = "call-1"
     events.add(llm1)
 
     t2 = Task(prompt="Task for call-2")
-    t2.metadata["call_id"] = "call-2"
+    t2.call_id = "call-2"
     events.add(t2)
 
     # Only tasks for call-1
@@ -171,7 +171,7 @@ def test_filter_by_call_id_and_type():
     assert result[0].prompt == "Task for call-1"
 
     # LLM output for call-1
-    result = events.filter(call_id="call-1", type="LLMOutput")
+    result = events.filter(call_id="call-1", type="LLMResponse")
     assert len(result) == 1
     assert result[0].content == "LLM for call-1"
 
@@ -184,7 +184,7 @@ def test_filter_by_call_id_with_limit():
 
     for i in range(10):
         t = Task(prompt=f"Event {i}")
-        t.metadata["call_id"] = "call-1"
+        t.call_id = "call-1"
         events.add(t)
 
     result = events.filter(call_id="call-1", limit=3)

@@ -17,6 +17,7 @@ from nooa_cli.coding.activity import (
 
 from nooa.runtime.event_manager import EventManager
 from nooa.tools import ShellTools
+from nooa.tools.shell_tools import StaleMatchError
 
 
 def _observed_shell(tmp_path):
@@ -80,7 +81,23 @@ async def test_match_replace_emits_actual_before_and_after_text(tmp_path):
     assert "@@ -2 +2 @@" in edit.diff
 
 
-async def test_match_replace_at_end_of_file_reports_the_unterminated_text(tmp_path):
+async def test_stale_match_rejection_emits_no_successful_file_edit(tmp_path):
+    shell, events = _observed_shell(tmp_path)
+    path = tmp_path / "example.txt"
+    path.write_bytes(b"one\ntwo\nthree\n")
+    try:
+        match = await shell.read("example.txt", lines=(2, 2))
+        path.write_bytes(b"one\nchanged externally\nthree\n")
+        before = path.read_bytes()
+        with pytest.raises(StaleMatchError, match="No file was changed"):
+            await shell.replace(match, "replacement")
+        assert path.read_bytes() == before
+        assert not any(isinstance(event, FileEdit) for event in events)
+    finally:
+        await shell.close()
+
+
+async def test_match_replace_at_end_of_file_keeps_the_file_terminated(tmp_path):
     shell, events = _observed_shell(tmp_path)
     (tmp_path / "example.txt").write_text("one\ntwo\nthree\n")
     try:
@@ -90,9 +107,10 @@ async def test_match_replace_at_end_of_file_reports_the_unterminated_text(tmp_pa
         await shell.close()
 
     edit = next(event for event in events if isinstance(event, FileEdit))
-    # Nothing follows the region, so no newline is added and none is reported.
-    assert edit.new_text == "changed"
-    assert (tmp_path / "example.txt").read_text() == "one\ntwo\nchanged"
+    # The region reaches EOF in a file that ended with a newline, so the
+    # replacement is re-terminated — and reported as what was actually written.
+    assert edit.new_text == "changed\n"
+    assert (tmp_path / "example.txt").read_text() == "one\ntwo\nchanged\n"
 
 
 async def test_match_replace_after_cwd_change_emits_original_path(tmp_path):
@@ -111,7 +129,8 @@ async def test_match_replace_after_cwd_change_emits_original_path(tmp_path):
 
     edit = next(event for event in events if isinstance(event, FileEdit))
     assert edit.path == str(original)
-    assert original.read_text() == "after"
+    # Whole-file region at EOF keeps the file newline-terminated.
+    assert original.read_text() == "after\n"
     assert (other / "example.txt").read_text() == "wrong file\n"
 
 
@@ -208,6 +227,23 @@ async def test_run_stream_emits_output_chunks_and_finish(tmp_path):
     assert streamed[-1].kind == "done"
 
 
+async def test_run_stream_forwards_and_records_bounded_stdin(tmp_path):
+    shell, events = _observed_shell(tmp_path)
+    payload = "line\n" * 10_000
+    try:
+        streamed = [event async for event in shell.run_stream("cat", stdin=payload, timeout=5.0)]
+    finally:
+        await shell.close()
+    assert "".join(event.text for event in streamed if event.kind == "stdout") == payload
+    started = next(event for event in events if isinstance(event, TerminalCommandStarted))
+    finished = next(event for event in events if isinstance(event, TerminalCommandFinished))
+    assert started.stdin is not None
+    assert started.stdin_truncated
+    assert len(started.stdin) < len(payload)
+    assert finished.command_id == started.command_id
+    assert finished.exit_code == 0
+
+
 async def test_closing_stream_after_done_does_not_emit_a_second_finish(tmp_path):
     shell, events = _observed_shell(tmp_path)
     stream = shell.run_stream("printf 'hello\\n'")
@@ -248,15 +284,16 @@ async def test_activity_payloads_are_bounded(tmp_path):
     )
 
     assert edit.new_text.startswith("str(len=50000,")
-    assert edit.diff.startswith("<truncated-output>")
-    assert "--- a/large.txt" in edit.diff
+    assert edit.diff.startswith("--- a/large.txt\n+++ b/large.txt\n")
+    assert "chars omitted; full output not kept]\n" in edit.diff
     assert "str(len=" not in edit.diff
     assert edit.content_complete is False
     assert edit.diff_complete is False
     assert (starts[0].stdin or "").startswith("str(len=50000,")
     assert starts[0].stdin_truncated is True
     assert sum(len(event.stdout) + len(event.stderr) for event in stream_outputs) <= 31_000
-    assert stream_outputs[0].stdout.startswith("<truncated-output>")
+    assert stream_outputs[0].stdout.startswith("y" * 7_500 + "\n[... ")
+    assert "chars omitted; full output not kept]\n" in stream_outputs[0].stdout
     assert stream_finished.output_truncated is True
     assert streamed[-1].kind == "done"
 
@@ -315,12 +352,28 @@ def test_every_hunk_is_offset_not_just_the_first():
     assert complete is True
 
 
-def test_a_missing_final_newline_is_marked():
-    """Unterminated content needs the marker, or the diff is not applicable."""
-    diff, _ = activity._edit_diff("f.py", "a", "b", start_line=None)
+def test_a_missing_final_newline_is_marked_for_whole_file_diffs():
+    """Unterminated file content needs the marker, or the diff is not applicable."""
+    diff, _ = activity._edit_diff("f.py", "a", "b", start_line=None, whole_file=True)
 
     assert "-a" in diff and "+b" in diff
     assert "\\ No newline at end of file" in diff, diff
+
+
+def test_fragment_diffs_do_not_claim_a_missing_final_newline():
+    """replace() diffs fragments, not files — an unterminated fragment is
+    not a file state, so the EOF marker there was noise.
+
+    A snippet that simply stops before the file's last newline used to make
+    every edit report "\\ No newline at end of file" even though the file
+    on disk was newline-terminated.
+    """
+    diff, _ = activity._edit_diff("f.py", "a", "b", start_line=None)
+
+    assert "-a" in diff and "+b" in diff
+    assert "\\ No newline at end of file" not in diff, diff
+    # The line still ends newline-terminated so it cannot glue to a marker.
+    assert diff.endswith("+b\n"), diff
 
 
 async def test_overwriting_an_empty_file_reports_no_original_lines(tmp_path):
@@ -357,7 +410,7 @@ async def test_overwrite_reads_the_previous_content_boundedly(tmp_path):
     """The bound must be on the read, not only on what is emitted.
 
     The other activity tests assert on the emitted event, which is produced by
-    pformat/TruncatingStringIO *after* the read — so reverting to an unbounded
+    the snapshot renderers *after* the read — so reverting to an unbounded
     read_text() of a workspace-controlled file is invisible to them.
     """
     reads: list[int] = []

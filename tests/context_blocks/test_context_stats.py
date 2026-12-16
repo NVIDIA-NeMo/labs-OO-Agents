@@ -13,10 +13,9 @@ from nooa.context_blocks.formatter import OpenAIProviderFormatter, XMLBlockForma
 from nooa.context_blocks.models import (
     BlockMetadata,
     ContextWindowStats,
-    ResolvedBlock,
-    Role,
 )
 from nooa.context_blocks.renderer import RenderResult, render_context
+from nooa.context_view import Block
 
 
 class TestContextWindowStatsBasic:
@@ -34,7 +33,7 @@ class TestContextWindowStatsBasic:
 
     def test_render_leaves_prompt_tokens_none(self):
         """render_context never estimates tokens — prompt_tokens stays None."""
-        blocks = [ResolvedBlock(key="a", content="AAA")]
+        blocks = [Block(key="a", content="AAA")]
         stats = render_context(
             blocks,
             block_formatter=XMLBlockFormatter(),
@@ -48,8 +47,8 @@ class TestContextWindowStatsBasic:
     def test_context_blocks_counted(self):
         """System blocks counted in context_blocks_count; chars recorded."""
         blocks = [
-            ResolvedBlock(key="a", content="AAA"),
-            ResolvedBlock(key="b", content="BBB"),
+            Block(key="a", content="AAA"),
+            Block(key="b", content="BBB"),
         ]
         stats = render_context(
             blocks,
@@ -60,10 +59,12 @@ class TestContextWindowStatsBasic:
         assert stats.context_blocks_chars == 6  # len("AAA") + len("BBB")
 
     def test_events_counted(self):
-        """Message blocks counted in events_count; chars recorded."""
+        """Typed events are counted separately from blocks."""
+        from nooa.context_blocks.events import AssistantEvent, UserEvent
+
         blocks = [
-            ResolvedBlock(key="e1", content="hello", role=Role.USER),
-            ResolvedBlock(key="e2", content="world", role=Role.ASSISTANT),
+            UserEvent(content="hello"),
+            AssistantEvent(content="world"),
         ]
         stats = render_context(
             blocks,
@@ -71,7 +72,7 @@ class TestContextWindowStatsBasic:
             provider_formatter=OpenAIProviderFormatter(),
         ).stats
         assert stats.events_count == 2
-        assert stats.events_chars == 10  # len("hello") + len("world")
+        assert stats.events_chars >= 10
 
     def test_empty_blocks(self):
         """Stats for empty input are all zero / None."""
@@ -214,88 +215,35 @@ class TestProviderTokenAttribution:
 
 
 class TestContextWindowStatsTruncation:
-    """Tests for dropped block/event tracking (eviction still uses count_fn)."""
+    """The renderer counts blocks the view evicted but never evicts itself."""
 
-    def test_context_blocks_dropped_on_truncation(self):
+    def test_counts_blocks_the_view_marked_evicted(self):
         blocks = [
-            ResolvedBlock(key="small", content="#" * 100),
-            ResolvedBlock(key="large", content="$" * 5000),
+            Block(key="kept", content="#" * 100),
+            Block(key="evicted", content="[EVICTED]", metadata=BlockMetadata(evicted=True)),
         ]
         stats = render_context(
             blocks,
             block_formatter=XMLBlockFormatter(),
             provider_formatter=OpenAIProviderFormatter(),
-            context_limit=1000,
-            count_tokens=len,
         ).stats
         assert stats.context_blocks_dropped == 1
-        # "small" (100) survives; "large" (5000) was evicted to a short label
-        assert stats.context_blocks_chars < 1000
-
-    def test_context_blocks_dropped_multiple(self):
-        blocks = [
-            ResolvedBlock(key="tiny", content="#" * 50),
-            ResolvedBlock(key="medium", content="$" * 3000),
-            ResolvedBlock(key="huge", content="@" * 8000),
-        ]
-        stats = render_context(
-            blocks,
-            block_formatter=XMLBlockFormatter(),
-            provider_formatter=OpenAIProviderFormatter(),
-            context_limit=500,
-            count_tokens=len,
-        ).stats
-        assert stats.context_blocks_dropped == 2
-
-    def test_no_drops_when_under_budget(self):
-        blocks = [
-            ResolvedBlock(key="a", content="hello"),
-            ResolvedBlock(key="b", content="world"),
-        ]
-        stats = render_context(
-            blocks,
-            block_formatter=XMLBlockFormatter(),
-            provider_formatter=OpenAIProviderFormatter(),
-            context_limit=10000,
-            count_tokens=len,
-        ).stats
-        assert stats.context_blocks_dropped == 0
-        assert stats.events_dropped == 0
-
-    def test_all_context_blocks_dropped(self):
-        blocks = [
-            ResolvedBlock(key="a", content="x" * 5000),
-            ResolvedBlock(key="b", content="y" * 5000),
-        ]
-        stats = render_context(
-            blocks,
-            block_formatter=XMLBlockFormatter(),
-            provider_formatter=OpenAIProviderFormatter(),
-            context_limit=1,
-            count_tokens=len,
-        ).stats
-        assert stats.context_blocks_dropped == 2
-        # Blocks are retained in-place and labeled EVICTED
         assert stats.context_blocks_count == 2
 
-    def test_context_blocks_dropped_with_user_blocks(self):
-        """User blocks (from self.context) are dropped first."""
+    def test_never_drops_blocks_itself(self):
         blocks = [
-            ResolvedBlock(key="framework", content="x" * 100),
-            ResolvedBlock(
-                key="user_data",
-                content="y" * 5000,
-                metadata=BlockMetadata(user_block=True),
-            ),
+            Block(key="a", content="x" * 5000),
+            Block(key="b", content="y" * 5000),
         ]
         stats = render_context(
             blocks,
             block_formatter=XMLBlockFormatter(),
             provider_formatter=OpenAIProviderFormatter(),
-            context_limit=500,
-            count_tokens=len,
         ).stats
-        assert stats.context_blocks_dropped == 1
+        assert stats.context_blocks_dropped == 0
+        assert stats.context_blocks_count == 2
+        assert stats.context_blocks_chars == 10_000
+        assert stats.events_dropped == 0
 
 
 class TestContextWindowStatsToolCallEvents:
@@ -310,17 +258,16 @@ class TestContextWindowStatsToolCallEvents:
             arguments={"code": "1+1"},
             result=ToolResult(tool_call_id="tc_1", content="2"),
         )
-        blocks = [
-            ResolvedBlock(key="msg", content="hello", role=Role.USER),
-            ResolvedBlock(key="tc", content="", role=Role.ASSISTANT, event=event),
-        ]
+        from nooa.context_blocks.events import UserEvent
+
+        blocks = [UserEvent(content="hello"), event]
         stats = render_context(
             blocks,
             block_formatter=XMLBlockFormatter(),
             provider_formatter=OpenAIProviderFormatter(),
         ).stats
         assert stats.events_count == 2
-        assert stats.events_chars == len("hello")  # ToolCallEvent contributes 0
+        assert stats.events_chars > len("hello")  # UserEvent serialized; tool call is structural
 
 
 class TestContextWindowStatsEdgeCases:
@@ -328,15 +275,13 @@ class TestContextWindowStatsEdgeCases:
 
     def test_user_block_named_truncation_notice_no_false_positive(self):
         blocks = [
-            ResolvedBlock(key="a", content="hello"),
-            ResolvedBlock(key="truncation_notice", content="user data"),
+            Block(key="a", content="hello"),
+            Block(key="truncation_notice", content="user data"),
         ]
         stats = render_context(
             blocks,
             block_formatter=XMLBlockFormatter(),
             provider_formatter=OpenAIProviderFormatter(),
-            context_limit=10000,
-            count_tokens=len,
         ).stats
         assert stats.context_blocks_dropped == 0
         assert stats.context_blocks_count == 2
@@ -345,7 +290,7 @@ class TestContextWindowStatsEdgeCases:
         from nooa.context_blocks.models import RenderedMessage
 
         output, stats, messages = render_context(
-            [ResolvedBlock(key="sys", content="hello")],
+            [Block(key="sys", content="hello")],
             block_formatter=XMLBlockFormatter(),
             provider_formatter=OpenAIProviderFormatter(),
         )
@@ -368,6 +313,35 @@ class TestContextWindowStatsEdgeCases:
 
 class TestContextWindowStatsFormat:
     """Tests for the format() context block output."""
+
+    def test_format_is_concise_and_keeps_compaction_guidance(self):
+        stats = ContextWindowStats(
+            context_blocks_count=5,
+            events_count=12,
+            prompt_tokens=24000,
+            context_blocks_chars=10000,
+            events_chars=30000,
+            model_context_window=128000,
+            reserved_output_tokens=8000,
+        )
+        expected = (
+            "Context: 24,000 / 120,000 usable tokens (20.0%) · output reserve: 8,000\n"
+            "  Context blocks: ~6,000 tokens — 5 blocks\n"
+            "  Events:         ~18,000 tokens — 12 events\n"
+            "Compact history: self.events.collapse(start_tag, end_tag, summary_text=...); "
+            'a tag is the N shown as <sys tag="N"> in your history; '
+            "see print(doc(self.events)).\n"
+            "Add, remove, or edit context blocks: print(doc(self.context))."
+        )
+        assert stats.format() == expected
+        assert "self.events.collapse" in stats.format()
+        pending = stats.model_copy(update={"prompt_tokens": None})
+        assert pending.format().startswith("Context: awaiting first model response\n")
+        assert "self.events.collapse" in pending.format()
+
+        full = stats.model_copy(update={"prompt_tokens": 110000})
+        assert "Context is nearly full" in full.format()
+        assert "self.events.collapse" in full.format()
 
     def test_format_awaiting_first_response(self):
         """Before the first provider response, format() says so — no numbers."""
@@ -392,7 +366,8 @@ class TestContextWindowStatsFormat:
             prompt_tokens=700,
         )
         text = stats.format()
-        assert "Context usage: 700 tokens [provider-reported]" in text
+        assert "Context: 700 tokens\n" in text
+        assert "provider-reported" not in text
         assert "3 blocks" in text
         assert "8 events" in text
         assert "%" not in text  # no window → no percentage
@@ -408,7 +383,7 @@ class TestContextWindowStatsFormat:
             model_context_window=200_000,
         )
         text = stats.format()
-        assert "Context usage: 12,450 / 200,000 tokens (6.2%) [provider-reported]" in text
+        assert "Context: 12,450 / 200,000 tokens (6.2%)\n" in text
         # Breakdown is attributed (prefixed ~), only the header carries a %
         assert "Context blocks: ~" in text
         assert "Events:" in text
@@ -441,7 +416,7 @@ class TestContextWindowStatsFormat:
         )
         text = stats.format()
         assert "12,450 / 136,000 usable tokens" in text
-        assert "64,000 of the 200,000-token window reserved for output" in text
+        assert "output reserve: 64,000" in text
         # pct is against the usable window: 12450/136000 = 9.2%
         assert "(9.2%)" in text
 
@@ -461,7 +436,7 @@ class TestContextWindowStatsFormat:
         assert "Context is nearly full" in text
         assert "doc(self.events)" in text
         assert "self.context" in text
-        assert "ContextApi" in text
+        assert "doc(self.context)" in text
 
     def test_format_cleanup_guidance_when_dropped(self):
         """Cleanup guidance remains visible when blocks or events were dropped."""

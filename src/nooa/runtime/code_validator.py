@@ -71,13 +71,25 @@ import types
 from dataclasses import dataclass, field
 from typing import Annotated, Any, ForwardRef, Literal, Protocol, get_args, get_origin
 
+from nooa.errors import CodeSyntaxError
 from nooa.errors import RestrictedCodeError as ValidationError
+from nooa.errors.hints import RUN_COMMAND, lookup_hint
 from nooa.runtime.restrictions import (
     RestrictionsConfig,
     match_blocked_module,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def byte_col_to_char_index(line: str, col: int) -> int:
+    """Return the ``str`` index in ``line`` of the ``ast`` column ``col``.
+
+    ``ast`` ``col_offset``/``end_col_offset`` count UTF-8 bytes, but ``str``
+    slicing counts code points; they differ once ``line`` holds non-ASCII text.
+    """
+    return len(line.encode("utf-8")[:col].decode("utf-8", errors="ignore"))
+
 
 # Re-export ValidationError for convenience
 __all__ = [
@@ -127,8 +139,8 @@ class ValidationContext:
     blocked_modules: frozenset[str] = field(default_factory=frozenset)
     # Return type of the currently executing generation method, when known.
     # Drives ReturnTypeShadowValidator: if the generated code redefines a class
-    # whose name is part of this annotation, the resulting __repl_wrapper__-scoped
-    # class will not pass return_result Pydantic validation (see issue gl-143).
+    # whose name is part of this annotation, the cell rebinds that name to a new
+    # class that will not pass return_result Pydantic validation (see issue gl-143).
     return_type: Any = None
 
 
@@ -138,6 +150,83 @@ class Validator(Protocol):
     def validate(self, tree: ast.AST, context: ValidationContext) -> list[ValidationIssue]:
         """Validate AST and return list of issues."""
         ...
+
+
+# =============================================================================
+# Capability-aware fix hints (wording only; never changes what is allowed)
+# =============================================================================
+_PROCESS_MODULES = frozenset({"subprocess", "pty"})
+_PROCESS_CALLS = frozenset({("os", "system"), ("os", "popen")})
+_NETWORK_MODULES = frozenset(
+    {
+        "socket",
+        "http.client",
+        "urllib.request",
+        "ftplib",
+        "smtplib",
+        "imaplib",
+        "poplib",
+        "telnetlib",
+        "xmlrpc.client",
+    }
+)
+# Modules an HTTP request is usually made with (or raw sockets); httpx replaces them.
+_HTTP_MODULES = frozenset({"socket", "telnetlib", "http.client", "urllib.request", "xmlrpc.client"})
+_HTTP_HINT = "use `httpx.AsyncClient` (`async with httpx.AsyncClient() as c: r = await c.get(url)`)"
+_AWAIT_HINT = (
+    "await instead: `await asyncio.to_thread(fn)` for blocking work, "
+    "asyncio.Event/Lock/Queue to wait"
+)
+
+
+def _module_fix_hint(
+    module_name: str,
+    shell: str | None,
+    call: str | None = None,
+    denied: frozenset[str] = frozenset(),
+    unavailable: frozenset[str] = frozenset(),
+) -> str | None:
+    """Point a blocked module/call at an alternative the agent actually has.
+
+    ``shell`` is how the agent runs a command (its ``RUN_COMMAND`` hint from
+    :mod:`nooa.errors.hints`), None if it registered none.
+    ``denied``: the active deny lists; a denied ``httpx`` is not recommended.
+    ``unavailable``: modules stripped from the cell namespace (``blocked_modules``);
+    a stripped ``asyncio`` is not recommended. A merely restricted import keeps
+    the preloaded ``asyncio`` binding, so it does not belong here.
+    """
+    root = match_blocked_module(module_name, _PROCESS_MODULES)
+    if root is not None or (module_name, call) in _PROCESS_CALLS:
+        return shell
+    if match_blocked_module(module_name, _NETWORK_MODULES) is not None:
+        if match_blocked_module(module_name, _HTTP_MODULES) is None:
+            return f"curl: {shell}" if shell else None  # FTP and mail are not HTTP
+        if match_blocked_module("httpx", denied) is not None:
+            return f"curl: {shell}" if shell else None
+        return f"{_HTTP_HINT}, or curl: {shell}" if shell else _HTTP_HINT
+    if module_name == "os" and call in ("wait", "waitpid", "waitid"):
+        return shell
+    if match_blocked_module("asyncio", unavailable) is not None:
+        return None  # every hint below needs the asyncio the cell no longer has
+    if module_name == "asyncio" and call in ("run", "run_until_complete"):
+        return (
+            "cells already run inside an event loop: `await coro` directly, "
+            "or `await asyncio.gather(a(), b())` for several"
+        )
+    if module_name == "time" and call == "sleep":
+        return "`await asyncio.sleep(seconds)`"
+    if module_name in ("threading", "multiprocessing"):
+        return _AWAIT_HINT
+    return None
+
+
+def _builtin_fix_hint(name: str) -> str | None:
+    """Alternatives for forbidden builtins that have a direct, allowed equivalent."""
+    if name == "__import__":
+        return "use a normal import statement, e.g. `import json`"
+    if name in ("exec", "eval", "compile"):
+        return "write the code directly in the cell; it is already executed as Python"
+    return None
 
 
 # =============================================================================
@@ -290,6 +379,7 @@ class _SecurityVisitor(ast.NodeVisitor):
                         col=node.col_offset,
                         message=f"{func_name}() is forbidden - it blocks or allows code execution",
                         code="E001",
+                        fix_hint=_builtin_fix_hint(func_name),
                     )
                 )
             # Check aliased forbidden calls
@@ -306,6 +396,7 @@ class _SecurityVisitor(ast.NodeVisitor):
                             col=node.col_offset,
                             message=f"{func_name}() is forbidden (alias for {original})",
                             code="E001",
+                            fix_hint=_builtin_fix_hint(original),
                         )
                     )
             # Check setattr/delattr/getattr with dunder names or forbidden attr calls
@@ -557,6 +648,12 @@ class _SecurityVisitor(ast.NodeVisitor):
             col=node.col_offset,
             message=msg,
             code="E002",
+            fix_hint=_module_fix_hint(
+                module_name,
+                lookup_hint(RUN_COMMAND, self.context.agent),
+                denied=self.context.blocked_modules | self.context.restricted_imports,
+                unavailable=self.context.blocked_modules,
+            ),
         )
 
 
@@ -568,6 +665,7 @@ class REPLPolicyValidator:
 
     Checks for:
     - Missing await on async method calls
+    - Infinite ``while True`` loops
     """
 
     def validate(self, tree: ast.AST, context: ValidationContext) -> list[ValidationIssue]:
@@ -1103,9 +1201,10 @@ class ReturnTypeShadowValidator:
     3. ``Answer = ...`` — assignment overwrites the type reference (the model
        may set it to None or a wrong value, breaking later return_result calls)
 
-    Generated code runs inside ``async def __repl_wrapper__():`` (see
-    ``runtime/actor.py``), so any local binding of the return type name
-    creates a scoped shadow that breaks ``return_result()`` validation.
+    A cell's top-level bindings rebind the session's globals (in-process:
+    ``nooa.runtime.execution_namespace``; the sandbox worker's own wrapper
+    has the same effect), so any binding of the return type name replaces the
+    type ``return_result()`` validates against.
 
     The validator looks up the class names referenced by the method's declared
     return type (via ``ValidationContext.return_type``) and rejects any local
@@ -1181,7 +1280,7 @@ class ReturnTypeShadowValidator:
                         message=(
                             f"Cannot redefine '{name}' here — it is already in scope as "
                             f"the return type of this method. A local {kind} definition "
-                            f"shadows it with a __repl_wrapper__-scoped {kind}, and "
+                            f"replaces it with a new session-scoped {kind}, and "
                             f"return_result() will reject the resulting value as the wrong "
                             f"type. Use the existing '{name}' (already imported) instead."
                         ),
@@ -1242,6 +1341,7 @@ class BlockingCallValidator:
         visitor = _BlockingCallVisitor(
             exec_globals=context.exec_globals,
             restrictions=self.restrictions,
+            shell_hint=lookup_hint(RUN_COMMAND, context.agent),
         )
         visitor.visit(tree)
         return visitor.issues
@@ -1254,9 +1354,12 @@ class _BlockingCallVisitor(ast.NodeVisitor):
         self,
         exec_globals: dict[str, Any],
         restrictions: RestrictionsConfig,
+        shell_hint: str | None = None,
     ):
         self.exec_globals = exec_globals
+        self.shell_hint = shell_hint  # how the agent runs a command, if it can
         self.blocked_modules = restrictions.blocked_modules
+        self.denied_modules = restrictions.blocked_modules | restrictions.restricted_imports
         self.blocked_calls = restrictions.blocked_calls
         self.issues: list[ValidationIssue] = []
         # Track local variables assigned from constructors on blocked-call modules.
@@ -1303,6 +1406,13 @@ class _BlockingCallVisitor(ast.NodeVisitor):
                 ),
                 code="E310",
                 severity="error",
+                fix_hint=_module_fix_hint(
+                    module_name,
+                    self.shell_hint,
+                    call_name,
+                    denied=self.denied_modules,
+                    unavailable=self.blocked_modules,
+                ),
             )
         )
 
@@ -1448,10 +1558,13 @@ class UnifiedCodeValidator:
         context.code = code
 
         # Parse AST
+        cell_filename = f"Cell In[{context.execution_count}]"
         try:
-            tree = ast.parse(code)
+            tree = ast.parse(code, filename=cell_filename)
         except SyntaxError as e:
-            raise ValidationError(f"Syntax error: {e}", original_exception=e) from e
+            # Parser rejection, not a policy rejection: keep the SyntaxError so the
+            # formatter can render source line, caret and syntax hints.
+            raise CodeSyntaxError(e) from e
 
         # Run validators
         all_issues: list[ValidationIssue] = []
@@ -1500,7 +1613,21 @@ class UnifiedCodeValidator:
 # =============================================================================
 # Import Pre-processing
 # =============================================================================
-def strip_redundant_imports(code: str, available_names: set[str]) -> tuple[str, list[str]]:
+def _module_is_unresolvable(module: str | None) -> bool:
+    """True when ``module`` names no importable module (e.g. the habitual ``strategy``)."""
+    if not module:
+        return False
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(module) is None
+    except (ImportError, ValueError):
+        return True
+
+
+def strip_redundant_imports(
+    code: str, available_names: set[str], *, only_unresolvable: bool = False
+) -> tuple[str, list[str]]:
     """Remove import statements where all imported names are already in scope.
 
     LLMs habitually prepend imports (``from typing import Literal``,
@@ -1512,6 +1639,11 @@ def strip_redundant_imports(code: str, available_names: set[str]) -> tuple[str, 
     present in ``available_names``.  Imports that bring genuinely new names
     are left untouched (and will be caught by the security validator if
     the module is forbidden).
+
+    ``only_unresolvable`` (the owned execution namespace): imports are real
+    writes there, so only an import that could not run at all (its module is
+    not importable, e.g. ``from strategy import PredictStrategy``) is
+    stripped; ``from typing import Literal`` runs and rebinds as written.
 
     Returns:
         Tuple of (cleaned_code, stripped_statements) where stripped_statements
@@ -1530,7 +1662,10 @@ def strip_redundant_imports(code: str, available_names: set[str]) -> tuple[str, 
             all_present = all(
                 (alias.asname or alias.name) in available_names for alias in node.names
             )
-            if all_present:
+            if all_present and (
+                not only_unresolvable
+                or all(_module_is_unresolvable(alias.name) for alias in node.names)
+            ):
                 indices_to_remove.add(i)
 
         elif isinstance(node, ast.ImportFrom):
@@ -1540,7 +1675,9 @@ def strip_redundant_imports(code: str, available_names: set[str]) -> tuple[str, 
             all_present = all(
                 (alias.asname or alias.name) in available_names for alias in node.names
             )
-            if all_present:
+            if all_present and (
+                not only_unresolvable or (node.level == 0 and _module_is_unresolvable(node.module))
+            ):
                 indices_to_remove.add(i)
 
     if not indices_to_remove:
@@ -1583,6 +1720,7 @@ def strip_redundant_imports(code: str, available_names: set[str]) -> tuple[str, 
     # the physical line — this picks up any trailing comment as well as the
     # opening of a multi-line expression.  For preceding nodes we take the exact
     # character range [col_offset:end_col_offset] to avoid including the import.
+    # ast columns count UTF-8 bytes; byte_col_to_char_index maps them to str indexes.
     # Multi-line kept nodes: only the first line is reconstructed here;
     # continuation lines are not in lines_to_remove so they emit normally below.
     reconstructed: dict[int, list[str]] = {}
@@ -1593,7 +1731,9 @@ def strip_redundant_imports(code: str, available_names: set[str]) -> tuple[str, 
         # Effective end column on this line: multi-line nodes extend to EOL.
         def eff_end(n: ast.stmt, line: str) -> int:
             end_lineno = n.end_lineno or n.lineno
-            return len(line) if end_lineno > n.lineno else (n.end_col_offset or 0)
+            if end_lineno > n.lineno:
+                return len(line)
+            return byte_col_to_char_index(line, n.end_col_offset or 0)
 
         max_end = max(eff_end(n, raw_line) for n in tree.body if n.lineno == mixed_line)
 
@@ -1603,10 +1743,12 @@ def strip_redundant_imports(code: str, available_names: set[str]) -> tuple[str, 
             if is_rightmost_last or (node.end_lineno or node.lineno) > node.lineno:
                 # Take to end of physical line: captures trailing comment and
                 # the opening of any parenthesised multi-line expression.
-                parts.append(raw_line[node.col_offset :])
+                parts.append(raw_line[byte_col_to_char_index(raw_line, node.col_offset) :])
             else:
                 # Exact range only — more nodes follow on this line.
-                parts.append(raw_line[node.col_offset : node.end_col_offset])
+                start = byte_col_to_char_index(raw_line, node.col_offset)
+                end = byte_col_to_char_index(raw_line, node.end_col_offset or 0)
+                parts.append(raw_line[start:end])
         reconstructed[mixed_line] = parts
 
     # Reconstruct source by dropping only removed lines, preserving comments,
@@ -1658,7 +1800,7 @@ def validate_code(
         agent: Agent instance for method introspection
         return_type: Return type annotation of the executing method, used by
             ReturnTypeShadowValidator to reject local class definitions that
-            would shadow the return type in __repl_wrapper__ scope.
+            would shadow (rebind) the return type name.
 
     Raises:
         ValidationError: If validation fails

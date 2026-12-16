@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -43,15 +45,7 @@ jobs:
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install -y ripgrep
       - name: Unit tests (no live API calls)
-        run: uv run pytest -q -m "not integration and not stress and not sandbox"
-      # Sandbox containment tests fork a real worker to exercise the OS-level
-      # sandbox (Landlock, seccomp, RLIMIT, cell timeouts, broker-pipe
-      # boundary). They need no credentials and skipif-degrade on kernels
-      # without the relevant capabilities, so ubuntu-latest runs them for
-      # real. Kept out of the unit-test step because forking a worker is
-      # heavier than a unit test. See #78.
-      - name: Sandbox containment tests
-        run: uv run pytest -q -m sandbox
+        run: uv run pytest -q -m "not integration and not stress"
 
   python-313-error-compat:
     runs-on: ubuntu-latest
@@ -68,7 +62,7 @@ jobs:
       - name: Sync
         run: uv sync --all-extras --no-extra sandbox
       # Traceback source markers differ between supported CPython releases.
-      # Keep the formatter, delivery strategies, and DTO boundary compatible
+      # Keep the formatter and delivery strategies compatible
       # without duplicating the entire Python 3.12 suite.
       - name: Python 3.13 error-context compatibility
         run: |
@@ -76,33 +70,9 @@ jobs:
             tests/test_error_formatting.py \
             tests/test_error_line_numbers.py \
             tests/edge_cases/test_builtin_shadowing.py \
-            tests/runtime/sandbox/test_error_serialization.py \
             tests/strategies/test_codeact_pure_python_coverage.py \
             tests/strategies/test_strategies_coverage.py \
             tests/test_event_backend_roundtrip.py
-
-  macos-sandbox-ipc:
-    runs-on: macos-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.12"
-      - name: Sync
-        run: uv sync --all-extras --no-extra sandbox
-      # macOS cannot enforce Linux Landlock/seccomp guardrails, but the process
-      # boundary, broker, serialization, and CodeAct recovery paths are portable.
-      # Capability-marked containment checks skip individually.
-      - name: macOS sandbox process and error transport
-        run: |
-          uv run pytest -q -m sandbox \
-            tests/runtime/sandbox/test_executor.py \
-            tests/runtime/sandbox/test_codeact_sandbox.py
 
   build:
     runs-on: ubuntu-latest
@@ -119,7 +89,7 @@ jobs:
       - name: Build all packages
         run: |
           rm -rf dist
-          for pkg in nooa nooa-cli nooa-acp nooa-memory nooa-bench; do
+          for pkg in nooa nooa-cli nooa-acp nooa-memory nooa-bench nooa-atom; do
             uv build --no-sources --package "$pkg" --out-dir dist
           done
       - name: Upload wheels
@@ -234,4 +204,57 @@ jobs:
             || { echo "::error::not a git checkout — gitleaks would pass vacuously"; exit 1; }
           test "$(git rev-parse --is-shallow-repository)" = "false" \
             || { echo "::error::shallow clone — gitleaks would miss history (need fetch-depth: 0)"; exit 1; }
-          ./gitleaks git --config .gitleaks.toml --redact --no-banner .
+          # Gitleaks defaults to scanning every fetched ref. With fetch-depth: 0,
+          # checkout fetches all remote branches, so a finding on an unrelated
+          # branch can fail an otherwise-clean PR. Scan the complete history
+          # reachable from the checked-out PR merge commit instead.
+          ./gitleaks git --config .gitleaks.toml --redact --no-banner --log-opts="HEAD" .
+
+  # Native Windows is unsupported (see src/nooa/_platform.py), but with
+  # NOOA_SKIP_PLATFORM_CHECK=1 the pure-Python core and `nooa connect` are kept
+  # working: install the wheels as a user would, import every distribution, run
+  # a scripted agent (Predict + in-process CodeAct), save a model with the real
+  # CLI (output redirected), and check that POSIX-only features and the default
+  # refusal fail with the WSL 2 message. The test suite itself needs POSIX.
+  windows-core-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      # Native Windows is refused at import by default; CI opts in to test the
+      # pure-Python core and `nooa connect`. windows_smoke.py also checks that
+      # the refusal (without this variable) is one clean line.
+      NOOA_SKIP_PLATFORM_CHECK: "1"
+      # Fail instead of skipping when nooa.exe or nooa-cli is missing.
+      NOOA_SMOKE_STRICT: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # tags needed for uv-dynamic-versioning
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      # nooa-atom too: nooa-bench depends on it and it is not on PyPI, so
+      # without its wheel `uv pip install dist/*.whl` cannot resolve nooa-bench.
+      - name: Build wheels
+        run: |
+          rm -rf dist
+          for pkg in nooa nooa-cli nooa-acp nooa-memory nooa-bench nooa-atom; do
+            uv build --no-sources --package "$pkg" --out-dir dist
+          done
+      - name: Install wheels into a clean environment
+        run: |
+          uv venv .smoke
+          uv pip install --python .smoke/Scripts/python.exe dist/*.whl
+      - name: Import every distribution
+        run: .smoke/Scripts/python.exe -c "import nooa, nooa_cli, nooa_acp, nooa_memory, nooa_bench; print(nooa.__version__)"
+      - name: CLI help
+        run: .smoke/Scripts/nooa.exe --help
+      - name: Pure-Python core smoke
+        run: .smoke/Scripts/python.exe scripts/windows_smoke.py

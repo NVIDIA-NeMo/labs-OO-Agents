@@ -18,6 +18,7 @@ import pytest
 
 from nooa.agent import Agent
 from nooa.runtime.actor import ActorRuntime
+from nooa.runtime.code_validator import byte_col_to_char_index
 from nooa.unifiedllm import FakeLLMClient
 
 
@@ -67,3 +68,69 @@ async def test_unwrapped_path_regression():
     result = await runtime.execute_code("self.record('a'); self.record('b')")
     assert result.error is None
     assert agent.calls == ["a", "b"]
+
+
+# --- Non-ASCII before the final expression -----------------------------------
+# ``ast`` column offsets count UTF-8 bytes, but the rewrite slices a ``str`` by
+# code points. Any multi-byte character earlier on the final line shifted the
+# insertion point to the right: ``x = "é—ü"; print(x)`` became
+# ``x = "é—ü"; prinreturn t(x)`` (SyntaxError).
+
+_NON_ASCII = [
+    pytest.param("é", id="accent"),
+    pytest.param("“quoted” — dash", id="smart-punctuation"),
+    pytest.param("🙂", id="emoji-4-byte"),
+    pytest.param("中文字符", id="cjk"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", _NON_ASCII)
+async def test_non_ascii_before_final_expression_on_compound_line(text: str):
+    agent = _RecorderAgent()
+    runtime = ActorRuntime(agent)
+    code = f"self.record({text!r}); self.record('after')"
+    result = await runtime.execute_code(code, wrap_in_function=True)
+    assert result.error is None, f"cell errored: {result.error}"
+    assert agent.calls == [text, "after"]  # the earlier statement ran
+    assert result.returned_value == "recorded:after"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", _NON_ASCII)
+async def test_non_ascii_assignment_then_final_expression(text: str):
+    agent = _RecorderAgent()
+    runtime = ActorRuntime(agent)
+    code = f"x = {text!r}; self.record(x)"
+    result = await runtime.execute_code(code, wrap_in_function=True)
+    assert result.error is None, f"cell errored: {result.error}"
+    assert agent.calls == [text]
+    assert result.returned_value == f"recorded:{text}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", _NON_ASCII)
+async def test_multiline_cell_last_line_has_non_ascii_before_expression(text: str):
+    agent = _RecorderAgent()
+    runtime = ActorRuntime(agent)
+    code = f"self.record('first')\ny = 'ok'\nz = {text!r}; len(z) + len(y)"
+    result = await runtime.execute_code(code, wrap_in_function=True)
+    assert result.error is None, f"cell errored: {result.error}"
+    assert agent.calls == ["first"]
+    assert result.returned_value == len(text) + 2
+
+
+@pytest.mark.asyncio
+async def test_reported_repro_print_after_non_ascii_literal():
+    agent = _RecorderAgent()
+    runtime = ActorRuntime(agent)
+    result = await runtime.execute_code('x = "é—ü"; print(x)', wrap_in_function=True)
+    assert result.error is None, f"cell errored: {result.error}"
+    assert "é—ü" in result.stdout
+
+
+@pytest.mark.parametrize("text", _NON_ASCII)
+def test_byte_col_to_char_index(text: str):
+    line = f"x = {text!r}; y"
+    col = len(line.encode("utf-8")) - 1  # byte offset of the final ``y``
+    assert line[byte_col_to_char_index(line, col)] == "y"

@@ -6,7 +6,6 @@ Targets:
 - nemo_relay_middleware.py: async middleware handlers
 - config/truncation_config.py: validators
 - runtime/async_safety.py: concurrent.futures safety
-- runtime/event_query.py: event filtering
 - runtime/media_capture.py: media/image capture
 """
 
@@ -16,7 +15,6 @@ import concurrent.futures
 import importlib
 import sys
 from contextlib import contextmanager
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -53,7 +51,7 @@ async def _invoke_wrapper_for_llm(*args, **kwargs):
     await wrapper(request)
 
 
-async def _invoke_wrapper_for_tools(tool_name, args, wrapper):
+async def _invoke_wrapper_for_tools(tool_name, args, wrapper, **kwargs):
     """Default: call the wrapper with the args to simulate NeMo Relay invoking it."""
     await wrapper(args)
 
@@ -226,75 +224,6 @@ class TestNemoRelayLLMMiddleware:
             # model_name is "" because agent is None
             assert captured_calls[0] == ""
 
-    async def test_llm_middleware_response_with_raw_model_dump(self):
-        """When response has raw_response with model_dump, it is used."""
-        with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
-
-            async def execute_and_capture(*args, **kwargs):
-                wrapper = args[2]
-                request = args[1]
-                await wrapper(request)
-
-            fake_nemo_relay.llm.execute.side_effect = execute_and_capture
-
-            from nooa.runtime.middleware import LLMCallContext
-
-            raw_resp = MagicMock()
-            raw_resp.model_dump.return_value = {"choices": []}
-
-            response = MagicMock()
-            response.raw_response = raw_resp
-
-            ctx = LLMCallContext(messages=[{"role": "user", "content": "hi"}], params={})
-            inner = LLMCallContext(messages=ctx.messages, params={})
-            inner.response = response
-
-            async def nxt(c):
-                return inner
-
-            result = await nm.nemo_relay_llm_middleware(ctx, nxt)
-            assert result is inner
-            raw_resp.model_dump.assert_called_once_with(mode="json")
-
-    async def test_llm_middleware_response_with_model_dump_no_raw(self):
-        """When response has model_dump but no raw_response, model_dump is used."""
-        with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
-            from nooa.runtime.middleware import LLMCallContext
-
-            response = MagicMock(spec=["model_dump"])
-            response.raw_response = None
-            response.model_dump.return_value = {"result": "data"}
-
-            ctx = LLMCallContext(messages=[{"role": "user", "content": "hi"}], params={})
-            inner = LLMCallContext(messages=ctx.messages, params={})
-            inner.response = response
-
-            async def nxt(c):
-                return inner
-
-            await nm.nemo_relay_llm_middleware(ctx, nxt)
-            response.model_dump.assert_called_once_with(mode="json")
-
-    async def test_llm_middleware_response_assistant_message_fallback(self):
-        """When response has assistant_message, fall back to manual serialization."""
-        with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
-            from nooa.runtime.middleware import LLMCallContext
-
-            response = MagicMock(spec=["assistant_message", "usage", "finish_reason"])
-            response.assistant_message = "Hello!"
-            response.usage = {"total_tokens": 10}
-            response.finish_reason = "stop"
-
-            ctx = LLMCallContext(messages=[{"role": "user", "content": "hi"}], params={})
-            inner = LLMCallContext(messages=ctx.messages, params={})
-            inner.response = response
-
-            async def nxt(c):
-                return inner
-
-            # Should not raise
-            await nm.nemo_relay_llm_middleware(ctx, nxt)
-
     async def test_llm_middleware_response_none_returns_empty(self):
         """When response is None, wrapper returns {}."""
         with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
@@ -403,7 +332,7 @@ class TestNemoRelayToolMiddleware:
         """When nemo_relay.tools.execute() never invokes _wrapper, raise RuntimeError."""
         with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
 
-            async def blocking_execute(tool_name, args, wrapper):
+            async def blocking_execute(tool_name, args, wrapper, **kwargs):
                 pass  # don't call wrapper
 
             fake_nemo_relay.tools.execute.side_effect = blocking_execute
@@ -487,7 +416,7 @@ class TestNemoRelayToolMiddleware:
         """NeMo Relay intercept can rewrite code; it propagates to ctx."""
         with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
 
-            async def intercepting_execute(tool_name, args, wrapper):
+            async def intercepting_execute(tool_name, args, wrapper, **kwargs):
                 modified_args = {"code": "print('intercepted')", "timeout": 5}
                 await wrapper(modified_args)
 
@@ -885,139 +814,6 @@ class TestAsyncSafety:
 
 
 # ===========================================================================
-# runtime/event_query.py
-# ===========================================================================
-
-
-class TestEventQuery:
-    """Cover event_query.py filtering paths (lines 78, 87, 112, 116-122, 126)."""
-
-    def _make_event(self, class_name: str, call_id: str | None = None, content: str = "") -> Any:
-        """Create a minimal mock event."""
-        ev = MagicMock()
-        ev.__class__.__name__ = class_name
-        ev.metadata = {"call_id": call_id} if call_id else {}
-        ev.__str__ = lambda self: content
-        return ev
-
-    def test_by_type_classmethod(self):
-        from nooa.runtime.event_query import EventQuery
-
-        q = EventQuery.by_type("Task", limit=5)
-        assert q.type == "Task"
-        assert q.limit == 5
-
-    def test_last_n_classmethod(self):
-        from nooa.runtime.event_query import EventQuery
-
-        q = EventQuery.last_n(10)
-        assert q.limit == 10
-
-    def test_current_call_classmethod(self):
-        from nooa.runtime.event_query import EventQuery
-
-        q = EventQuery.current_call(limit=3)
-        assert q.call_id == "current"
-        assert q.limit == 3
-
-    def test_apply_filter_by_type(self):
-        from nooa.runtime.event_query import EventQuery
-
-        events = [
-            self._make_event("Task"),
-            self._make_event("Error"),
-            self._make_event("Task"),
-        ]
-        q = EventQuery(type="Task")
-        result = q.apply(events)
-        assert len(result) == 2
-        assert all(e.__class__.__name__ == "Task" for e in result)
-
-    def test_apply_filter_by_call_id_literal(self):
-        from nooa.runtime.event_query import EventQuery
-
-        events = [
-            self._make_event("Task", call_id="call-1"),
-            self._make_event("Task", call_id="call-2"),
-            self._make_event("Task", call_id="call-1"),
-        ]
-        q = EventQuery(call_id="call-1")
-        result = q.apply(events)
-        assert len(result) == 2
-
-    def test_apply_filter_by_call_id_current(self):
-        from nooa.runtime.event_query import EventQuery
-
-        events = [
-            self._make_event("Task", call_id="call-abc"),
-            self._make_event("Task", call_id="call-xyz"),
-        ]
-        q = EventQuery(call_id="current")
-        result = q.apply(events, current_call_id="call-abc")
-        assert len(result) == 1
-
-    def test_apply_filter_by_query_text(self):
-        from nooa.runtime.event_query import EventQuery
-
-        events = [
-            self._make_event("Task", content="find the answer"),
-            self._make_event("Task", content="calculate pi"),
-        ]
-        q = EventQuery(query="answer")
-        result = q.apply(events)
-        assert len(result) == 1
-
-    def test_apply_filter_by_query_regex(self):
-        from nooa.runtime.event_query import EventQuery
-
-        events = [
-            self._make_event("Task", content="error 404 not found"),
-            self._make_event("Task", content="success"),
-        ]
-        q = EventQuery(query=r"error \d+", regex=True)
-        result = q.apply(events)
-        assert len(result) == 1
-
-    def test_apply_limit(self):
-        from nooa.runtime.event_query import EventQuery
-
-        events = [self._make_event("Task") for _ in range(10)]
-        q = EventQuery(limit=3)
-        result = q.apply(events)
-        assert len(result) == 3
-
-    def test_apply_limit_takes_last_n(self):
-        """limit slices from the end."""
-        from nooa.runtime.event_query import EventQuery
-
-        events = [self._make_event("Task", content=f"event {i}") for i in range(5)]
-        q = EventQuery(limit=2)
-        result = q.apply(events)
-        assert result == events[-2:]
-
-    def test_apply_combined_filters(self):
-        from nooa.runtime.event_query import EventQuery
-
-        events = [
-            self._make_event("Task", call_id="c1", content="alpha"),
-            self._make_event("Error", call_id="c1", content="beta"),
-            self._make_event("Task", call_id="c2", content="gamma"),
-            self._make_event("Task", call_id="c1", content="delta"),
-        ]
-        q = EventQuery(type="Task", call_id="c1", limit=1)
-        result = q.apply(events)
-        assert len(result) == 1
-
-    def test_apply_no_filters_returns_all(self):
-        from nooa.runtime.event_query import EventQuery
-
-        events = [self._make_event("Task") for _ in range(5)]
-        q = EventQuery()
-        result = q.apply(events)
-        assert result == events
-
-
-# ===========================================================================
 # runtime/media_capture.py
 # ===========================================================================
 
@@ -1199,8 +995,6 @@ class TestMediaCapturePILAndMatplotlib:
 
     def test_try_pil_to_content_block_with_pil_image(self):
         """When PIL is available and obj is a PIL Image, returns image_url block."""
-        import importlib
-
         import nooa.runtime.media_capture as mc
 
         # Create a mock PIL Image class and instance
@@ -1217,12 +1011,13 @@ class TestMediaCapturePILAndMatplotlib:
         mock_pil_module = MagicMock()
         mock_pil_module.Image.Image = pil_cls
 
+        # The function imports PIL when called, so patching sys.modules is
+        # enough. Do not importlib.reload(mc): that makes a new
+        # _media_buffer_var and show(), while capture_scope and the actor keep
+        # the old ContextVar, so later show() calls in the same process print
+        # "called outside execution context" and capture nothing.
         with patch.dict(sys.modules, {"PIL": mock_pil_module, "PIL.Image": mock_pil_module.Image}):
-            importlib.reload(mc)
             result = mc._try_pil_to_content_block(obj)
-
-        # Reload to restore unpatched module state
-        importlib.reload(mc)
 
         assert result is not None
         assert result["type"] == "image_url"

@@ -2,7 +2,7 @@
 name = "nooa-cli"
 # Version is derived from git tags at build time by uv-dynamic-versioning.
 dynamic = ["version"]
-description = "CLI for nemo-oo-agents (`nooa` command: eval runner, trace viewer, config)"
+description = "CLI for nooa (`nooa` command: eval runner, trace viewer, config)"
 license = {text = "Apache-2.0"}
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
@@ -11,9 +11,10 @@ dependencies = [
     # starts to require a newer core API). No auto-lockstep — published
     # wheels declare what they actually need, not what was co-released.
     "nooa",
-    "click>=8.1.0",
+    "click>=8.2.1",
     # CLI config files
     "pyyaml>=6.0",
+    "prompt-toolkit>=3.0.52",
 ]
 
 [project.urls]

@@ -30,9 +30,10 @@ from nooa_cli.commands import discover_commands
 
 from nooa.context_blocks.events import ToolCallEvent
 from nooa.errors import GenerationError
-from nooa.interactive import RespondReason, RespondResult
+from nooa.interactive import Done
 from nooa.skill import Skill, slash_command
 from nooa.slash_dispatch import SlashCommandResult
+from nooa.strategies.codeact import MAX_ITERATIONS_MESSAGE, OUTPUT_TOKENS_EXHAUSTED_MESSAGE
 from nooa.unifiedllm import FakeLLMClient
 
 
@@ -91,8 +92,7 @@ def _completed_llm() -> FakeLLMClient:
         "execute_python",
         {
             "code": (
-                "self.message('ACP response')\n"
-                "return_result(RespondReason.DONE, explanation='request complete')"
+                "self.message('ACP response')\nreturn_result(Done(explanation='request complete'))"
             )
         },
     )
@@ -211,7 +211,7 @@ def _write_external_workflow_skill(workspace, skills_root) -> None:
     config_dir = workspace / ".nooa"
     config_dir.mkdir()
     (config_dir / "settings.yaml").write_text(
-        f"tui:\n  additional_skills_dirs:\n    - {skills_root}\n"
+        f"coding:\n  additional_skills_dirs:\n    - {skills_root}\n"
     )
 
 
@@ -305,9 +305,11 @@ async def test_adapter_loads_workspace_skills_and_advertises_commands(tmp_path, 
         update for update in client.updates if isinstance(update, AvailableCommandsUpdate)
     ]
     assert len(advertised) == 1
+    # /trust is the agent's own command and is always offered.
     assert [command.name for command in advertised[0].available_commands] == [
         "diagnose",
         "skill-status",
+        "trust",
     ]
     diagnose = advertised[0].available_commands[0]
     assert diagnose.description == "Diagnose the workspace."
@@ -354,7 +356,7 @@ async def test_adapter_dispatches_agent_facing_skill_command(tmp_path, monkeypat
 
     async def handle(notification):
         notifications.append(notification)
-        return RespondResult(kind=RespondReason.DONE, explanation="done")
+        return Done(explanation="done")
 
     with patch.object(runtime.agent, "handle", side_effect=handle):
         response = await adapter.prompt(
@@ -440,7 +442,7 @@ async def test_unknown_slash_command_is_forwarded_as_an_ordinary_prompt(tmp_path
     adapter.on_connect(client)  # type: ignore[arg-type]
     created = await adapter.new_session(str(tmp_path))
     runtime = await _session(adapter, created.session_id)
-    result = RespondResult(kind=RespondReason.DONE, explanation="done")
+    result = Done(explanation="done")
 
     with patch.object(
         runtime.dispatcher,
@@ -596,7 +598,7 @@ async def test_cancel_clears_agent_facing_slash_result_and_session_remains_usabl
 
     async def resumed_handle(notification):
         observed.append(notification)
-        return RespondResult(kind=RespondReason.DONE, explanation="done")
+        return Done(explanation="done")
 
     with patch.object(runtime.agent, "handle", side_effect=resumed_handle):
         resumed = await adapter.prompt(created.session_id, [text_block("continue")])
@@ -628,7 +630,7 @@ async def test_adapter_republishes_commands_after_skill_activation(tmp_path):
         update for update in client.updates if isinstance(update, AvailableCommandsUpdate)
     ]
     assert len(advertised) == 2
-    assert [command.name for command in advertised[-1].available_commands] == ["later"]
+    assert [command.name for command in advertised[-1].available_commands] == ["later", "trust"]
     await adapter.close()
 
 
@@ -670,7 +672,7 @@ async def test_adapter_replaces_advertised_commands_after_skill_reload(tmp_path,
         update for update in client.updates if isinstance(update, AvailableCommandsUpdate)
     ]
     assert len(advertised) == 1
-    assert [command.name for command in advertised[0].available_commands] == ["repair"]
+    assert [command.name for command in advertised[0].available_commands] == ["repair", "trust"]
     invoked = await runtime.commands.invoke("repair", "deep")
     assert invoked.text == "Repair using deep mode (reloaded)."
     await adapter.close()
@@ -707,6 +709,7 @@ async def test_failed_skill_reload_keeps_previous_command_and_advertisement(tmp_
     assert [command.name for command in runtime.commands.commands()] == [
         "diagnose",
         "skill-status",
+        "trust",
     ]
     invoked = await runtime.commands.invoke("diagnose", "deep")
     assert invoked.text == "Diagnose using deep mode."
@@ -736,7 +739,7 @@ async def test_adapter_preserves_prompt_whitespace(tmp_path):
 
     session = await adapter.new_session(str(tmp_path))
     runtime = await _session(adapter, session.session_id)
-    result = RespondResult(kind=RespondReason.DONE, explanation="done")
+    result = Done(explanation="done")
     submit = AsyncMock(return_value=result)
     with patch.object(runtime.dispatcher, "submit", submit):
         await adapter.prompt(session.session_id, [text_block("  indented\n")])
@@ -823,7 +826,7 @@ async def test_adapter_skips_forwarded_acp_transport_mcp_server(tmp_path):
     client = _RegistrationAwareClient()
     adapter = CodingACPAdapter(_completed_llm)
     adapter.on_connect(client)  # type: ignore[arg-type]
-    server = AcpMcpServer(name="proxied", id="server-1", type="acp")
+    server = AcpMcpServer(name="proxied", server_id="server-1", type="acp")
 
     with (
         patch(
@@ -965,8 +968,8 @@ async def test_adapter_routes_distinct_workspace_commands_to_their_sessions(tmp_
         for session_id, update in client.accepted
         if isinstance(update, AvailableCommandsUpdate)
     }
-    assert commands_by_session[alpha_session.session_id] == ["alpha"]
-    assert commands_by_session[beta_session.session_id] == ["beta"]
+    assert commands_by_session[alpha_session.session_id] == ["alpha", "trust"]
+    assert commands_by_session[beta_session.session_id] == ["beta", "trust"]
     messages = {
         session_id: update.content.text
         for session_id, update in client.accepted
@@ -1094,7 +1097,7 @@ async def test_adapter_rejects_two_prompts_for_same_session(tmp_path):
     async def submit(_text: str):
         started.set()
         await release.wait()
-        return RespondResult(kind=RespondReason.DONE, explanation="done")
+        return Done(explanation="done")
 
     with patch.object(session.dispatcher, "submit", side_effect=submit):
         first = asyncio.create_task(adapter.prompt(created.session_id, [text_block("first")]))
@@ -1268,13 +1271,14 @@ async def test_adapter_skips_duplicate_mcp_names_without_failing_startup(tmp_pat
 @pytest.mark.parametrize(
     ("message", "stop_reason"),
     [
+        (OUTPUT_TOKENS_EXHAUSTED_MESSAGE, "max_tokens"),
         (
-            "Empty response: the model used all available output tokens on reasoning; "
-            "increase `max_tokens`.",
-            "max_tokens",
+            MAX_ITERATIONS_MESSAGE.format(iterations=10, max_iterations=10, method="work"),
+            "max_turn_requests",
         ),
         (
-            "Generation failed after 10 iterations (max_iterations=10).",
+            "Generation failed after 3 errors (max_retries=3). "
+            "Unable to generate valid code for `work`.",
             "max_turn_requests",
         ),
     ],
@@ -1295,23 +1299,27 @@ async def test_adapter_maps_generation_limits_to_stop_reasons(
     await adapter.close()
 
 
-async def test_adapter_propagates_unrelated_generation_errors(tmp_path):
+async def test_adapter_propagates_generation_error_message_to_acp_client(tmp_path):
     client = _RecordingClient()
     adapter = CodingACPAdapter(_completed_llm)
     adapter.on_connect(client)  # type: ignore[arg-type]
     session = await adapter.new_session(str(tmp_path))
     runtime = await _session(adapter, session.session_id)
+    message = "LLM API error after retries: Missing credentials"
 
     with (
         patch.object(
             runtime.dispatcher,
             "submit",
-            side_effect=GenerationError("LLM API error after retries"),
+            side_effect=GenerationError(message),
         ),
-        pytest.raises(GenerationError, match="LLM API error"),
+        pytest.raises(RequestError) as raised,
     ):
         await adapter.prompt(session.session_id, [text_block("do the work")])
 
+    assert raised.value.code == -32603
+    assert str(raised.value) == message
+    assert raised.value.data == {"details": message}
     await adapter.close()
 
 
@@ -1340,7 +1348,7 @@ async def test_prompt_on_a_closing_session_is_a_clean_protocol_error(tmp_path):
 
 
 async def test_sessions_on_different_workspaces_get_separate_library_dirs(tmp_path):
-    """One ACP process serves many workspaces, so libs cannot be process-global.
+    """One ACP process serves many workspaces, so agent-written skills cannot be process-global.
 
     SkillWriting puts the directory on sys.path and activates local.*, so a
     shared one exposes code the agent wrote for one repo to a session working
@@ -1359,8 +1367,8 @@ async def test_sessions_on_different_workspaces_get_separate_library_dirs(tmp_pa
 
     first_agent = await _session(adapter, first.session_id)
     second_agent = await _session(adapter, second.session_id)
-    assert first_agent.agent.libs._path == first_root / ".nooa" / "libs"
-    assert second_agent.agent.libs._path == second_root / ".nooa" / "libs"
+    assert first_agent.agent.skill_writing._path == first_root / ".nooa" / "skills"
+    assert second_agent.agent.skill_writing._path == second_root / ".nooa" / "skills"
     await adapter.close()
 
 
@@ -1503,7 +1511,7 @@ async def test_slash_command_still_reports_generation_limits(tmp_path):
     created = await adapter.new_session(str(tmp_path))
     session = await _session(adapter, created.session_id)
 
-    boom = GenerationError("Empty response: the model used all available output tokens")
+    boom = GenerationError(OUTPUT_TOKENS_EXHAUSTED_MESSAGE)
     with (
         # The session has no workspace commands, so force the slash branch.
         patch.object(CodingACPAdapter, "_slash_invocation", return_value=("anything", "now")),
@@ -1532,7 +1540,7 @@ async def test_a_turn_that_ends_early_closes_its_open_tool_cards(tmp_path):
         session.agent.event_manager.add(
             ToolCallEvent(tool_call_id="stale", name="execute_python", arguments={"code": "x"})
         )
-        raise GenerationError("Empty response: the model used all available output tokens")
+        raise GenerationError(OUTPUT_TOKENS_EXHAUSTED_MESSAGE)
 
     with patch.object(session.dispatcher, "submit", side_effect=open_a_card_then_fail):
         await adapter.prompt(created.session_id, [text_block("do the work")])
@@ -1566,4 +1574,157 @@ async def test_bootstrap_updates_do_not_interleave_into_a_replay(tmp_path):
     assert replayed, kinds
     # The replayed turns must be contiguous — nothing wedged between them.
     assert replayed == list(range(replayed[0], replayed[0] + len(replayed))), kinds
+    await adapter.close()
+
+
+def _remembering_llm() -> FakeLLMClient:
+    return FakeLLMClient.with_tool_call(
+        "execute_python",
+        {
+            "code": (
+                "self.v.remembered = 'kept across a reload'\n"
+                "self.message('noted')\n"
+                "return_result(Done(explanation='noted'))"
+            )
+        },
+    )
+
+
+async def _session_that_remembered(tmp_path) -> tuple[CodingACPAdapter, str]:
+    """A session whose one finished turn set ``self.v.remembered``; adapter still open."""
+    adapter = CodingACPAdapter(_remembering_llm)
+    adapter.on_connect(_RecordingClient())  # type: ignore[arg-type]
+    created = await adapter.new_session(str(tmp_path))
+    await adapter.prompt(created.session_id, [text_block("remember this")])
+    return adapter, created.session_id
+
+
+async def _reload(tmp_path, session_id: str, client=None) -> tuple[CodingACPAdapter, object]:
+    adapter = CodingACPAdapter(_completed_llm)
+    adapter.on_connect(client or _RecordingClient())  # type: ignore[arg-type]
+    await adapter.load_session(str(tmp_path), session_id)
+    return adapter, await _session(adapter, session_id)
+
+
+def _count_saves(session) -> list[str]:
+    saved: list[str] = []
+    session.handle.storage.save_snapshot_json = saved.append
+    return saved
+
+
+async def test_load_session_restores_the_agent_state_from_the_last_turn(tmp_path):
+    first, session_id = await _session_that_remembered(tmp_path)
+    await first.close()
+
+    second, session = await _reload(tmp_path, session_id)
+    assert session.agent.v.remembered == "kept across a reload"
+    await second.close()
+
+
+async def test_load_session_runs_after_restore_once(tmp_path, monkeypatch):
+    """The restore itself runs after_restore() (AgentSnapshot.restore); the adapter adds no second call."""
+    from nooa_acp.server import CodingAgent
+
+    first, session_id = await _session_that_remembered(tmp_path)
+    await first.close()
+
+    calls: list[object] = []
+
+    class CountingAgent(CodingAgent):
+        def after_restore(self) -> None:
+            calls.append(self)
+            super().after_restore()
+
+    monkeypatch.setattr("nooa_acp.server.CodingAgent", CountingAgent)
+    second, session = await _reload(tmp_path, session_id)
+    assert calls == [session.agent]
+    await second.close()
+
+
+async def test_an_unchanged_state_is_not_saved_again(tmp_path):
+    adapter, session_id = await _session_that_remembered(tmp_path)
+    session = await _session(adapter, session_id)
+    saved = _count_saves(session)
+    session.checkpoint()
+    assert saved == []
+    await adapter.close()
+
+
+async def test_a_reloaded_session_does_not_save_its_unchanged_state_again(tmp_path):
+    first, session_id = await _session_that_remembered(tmp_path)
+    await first.close()
+
+    second, session = await _reload(tmp_path, session_id)
+    saved = _count_saves(session)
+    session.checkpoint()
+    assert saved == []
+    await second.close()
+
+
+async def test_a_cancelled_turn_does_not_save_its_state(tmp_path):
+    adapter, session_id = await _session_that_remembered(tmp_path)
+    session = await _session(adapter, session_id)
+    saved = _count_saves(session)
+
+    session.cancel_complete.clear()
+    async with session.saving_state():
+        session.agent.v.half_done = True
+        session.cancel_complete.set()  # what cancel() does
+    with pytest.raises(asyncio.CancelledError):
+        async with session.saving_state():
+            session.cancel_complete.clear()
+            session.agent.v.half_done = 2
+            raise asyncio.CancelledError
+    assert saved == []
+
+    session.cancel_complete.clear()
+    async with session.saving_state():
+        pass  # a turn that finishes saves what changed
+    assert len(saved) == 1
+    await adapter.close()
+
+
+async def test_load_session_with_an_unreadable_snapshot_starts_a_fresh_agent(tmp_path, caplog):
+    first, session_id = await _session_that_remembered(tmp_path)
+    (await _session(first, session_id)).handle.storage.save_snapshot_json('{"version": 999}')
+    await first.close()
+
+    client = _RecordingClient()
+    with caplog.at_level("WARNING", logger="nooa_acp.server"):
+        second, session = await _reload(tmp_path, session_id, client)
+    assert "could not restore its saved state" in caplog.text
+    assert "remembered" not in session.agent.v
+    replayed = [u.content.text for u in client.updates if isinstance(u, UserMessageChunk)]
+    assert replayed == ["remember this\n"]
+    await second.prompt(session_id, [text_block("still usable")])
+    await second.close()
+
+
+async def test_untrusted_workspace_loads_no_skills_and_tells_the_user(tmp_path, untrusted_folders):
+    """An untrusted folder: no skills from it, one message for the user, /trust loads them."""
+    workspace = tmp_path / "workspace"
+    hello = workspace / ".claude" / "skills" / "hello"
+    hello.mkdir(parents=True)
+    (hello / "SKILL.md").write_text("---\nname: hello\ndescription: Say hello.\n---\n\nHello.\n")
+    client = _RecordingClient()
+    adapter = CodingACPAdapter(_completed_llm)
+    adapter.on_connect(client)  # type: ignore[arg-type]
+    session = await adapter.new_session(str(workspace))
+    runtime = await _session(adapter, session.session_id)
+    await asyncio.sleep(0)
+    await runtime.bridge.flush()
+
+    messages = [u.content.text for u in client.updates if isinstance(u, AgentMessageChunk)]
+    assert messages == ["This folder isn't trusted, so its skills are off. Type /trust to allow."]
+    assert "cmd.hello" not in runtime.agent.skills.discovered()
+    assert "trust" not in runtime.agent.skills.status().lower()
+
+    response = await adapter.prompt(session.session_id, [text_block("/trust")])
+    await runtime.bridge.flush()
+    assert response.stop_reason == "end_turn"
+    messages = [u.content.text for u in client.updates if isinstance(u, AgentMessageChunk)]
+    assert messages[-1] == f"Trusted {workspace.resolve()}. Its skills are loaded now."
+    assert "cmd.hello" in runtime.agent.skills.discovered()
+    # The reply went to the user only: the model did not answer (no "ACP response").
+    assert "ACP response" not in messages
     await adapter.close()

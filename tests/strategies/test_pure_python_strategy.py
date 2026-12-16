@@ -20,7 +20,6 @@ def _resp(content: str) -> LLMResponse:
         content=content,
         tool_calls=[],
         finish_reason="stop",
-        assistant_message={"role": "assistant", "content": content},
     )
 
 
@@ -38,14 +37,16 @@ class TestPurePythonStrategyProperties:
         strategy = PurePythonStrategy()
         assert strategy.name == "PURE_PYTHON"
 
-    def test_block_overrides_provides_strategy_prompt(self):
-        """PurePythonStrategy.get_block_overrides() should provide strategy_prompt block."""
+    async def test_default_view_provides_strategy_prompt(self):
+        """The PurePython view owns the strategy instruction block."""
+        from nooa import Agent
+        from nooa.strategies.current_call import CurrentCall
         from nooa.strategies.pure_python import PurePythonStrategy
 
         strategy = PurePythonStrategy()
-        blocks = strategy.get_block_overrides()
-        assert "strategy_prompt" in blocks
-        assert blocks["strategy_prompt"] is not None
+        call = CurrentCall(id="test", method_name="run", decorator="strategy", strategy=strategy)
+        blocks = await strategy.default_context_view.instruction_blocks(Agent(llm=object()), call)
+        assert blocks["strategy_prompt"].value
 
 
 class TestPurePythonStrategyConfig:
@@ -213,11 +214,7 @@ class TestPurePythonStrategyExecute:
 
         # Get LLM-generated events (exclude synthetic prefill events)
         history_events = agent_instance.event_manager.values()
-        assistant_events = [
-            e
-            for e in history_events
-            if e.event_type == "LLMOutput" and not (e.metadata or {}).get("prefill")
-        ]
+        assistant_events = [e for e in history_events if e.event_type == "LLMResponse"]
 
         # Should have 2 assistant events (one per LLM call)
         assert len(assistant_events) >= 2
@@ -330,21 +327,12 @@ return x + 1
 
         assert result == 6
 
-        # Check history - the assistant message should have CLEAN code (no fences)
+        # The canonical assistant event keeps the exact provider response.
         history_events = agent_instance.event_manager.values()
-        assistant_events = [
-            e
-            for e in history_events
-            if e.event_type == "LLMOutput" and not (e.metadata or {}).get("prefill")
-        ]
+        assistant_events = [e for e in history_events if e.event_type == "LLMResponse"]
 
         assert len(assistant_events) >= 1
-        stored_code = assistant_events[0].content
-
-        # Should NOT contain fence markers
-        assert "```" not in stored_code, f"History should not contain fences: {stored_code}"
-        # Should contain the actual code
-        assert "return x + 1" in stored_code
+        assert assistant_events[0].content == fenced_code
 
 
 class TestPurePythonMalformedOutputs:
@@ -549,8 +537,8 @@ return result
         assert fake_llm.call_count == 1
 
     @pytest.mark.asyncio
-    async def test_history_stores_clean_code_after_xml_stripping(self):
-        """History should store the clean code (without XML wrapper) for LLM learning."""
+    async def test_history_retains_provider_turn_after_xml_stripping(self):
+        """Execution strips XML without rewriting canonical history."""
         from nooa.strategies.pure_python import PurePythonStrategy
 
         class TestAgent(Agent, llm=_TEST_LLM):
@@ -571,22 +559,12 @@ return x + 1
 
         assert result == 6
 
-        # Check history - should have clean code without XML tags
+        # The canonical assistant event keeps the exact provider response.
         history_events = agent_instance.event_manager.values()
-        assistant_events = [
-            e
-            for e in history_events
-            if e.event_type == "LLMOutput" and not (e.metadata or {}).get("prefill")
-        ]
+        assistant_events = [e for e in history_events if e.event_type == "LLMResponse"]
 
         assert len(assistant_events) >= 1
-        stored_code = assistant_events[0].content
-
-        # Should NOT contain XML tags
-        assert "<tool_code>" not in stored_code
-        assert "</tool_code>" not in stored_code
-        # Should contain the actual code
-        assert "return x + 1" in stored_code
+        assert assistant_events[0].content == wrapped_response
 
 
 @pytest.fixture
@@ -640,7 +618,9 @@ def mock_runtime():
             """Get the parent generation session ID."""
             return None
 
-        async def expand_variables(self, template, extra_context=None, error_mode="raise"):
+        async def expand_variables(
+            self, template, extra_context=None, error_mode="raise", placeholder_chars="config"
+        ):
             """Simple variable expansion for templates."""
             context = extra_context or {}
             result = template

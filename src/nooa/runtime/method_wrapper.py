@@ -32,6 +32,7 @@ Three behaviours differ from the non-generator wrappers, deliberately:
 import asyncio
 import inspect
 import logging
+import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from functools import wraps
@@ -39,9 +40,10 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 # These imports are safe at module level (no circular dependencies)
-from nooa.context_blocks.scoped import _scoped_blocks_var, _scoped_events_var
+from nooa.context_blocks.scoped import _scoped_blocks_var
 from nooa.events import AfterAgentCall, BeforeAgentCall
 from nooa.runtime.context_vars import (
+    _generation_call_var,
     _get_agent_call_stack,
     _in_generation_session,
     _parent_agent_var,
@@ -157,11 +159,13 @@ def create_agent_method_wrapper(
                     if _name in kwargs
                 }
                 try:
-                    _has_user_llm_param = "llm" in inspect.signature(original_func).parameters
+                    _user_params = inspect.signature(original_func).parameters
                 except (TypeError, ValueError):
-                    _has_user_llm_param = False
-                if not _has_user_llm_param and "llm" in kwargs:
-                    _fw_kwargs["llm"] = kwargs.pop("llm")
+                    _user_params = {}
+                # Call-site model overrides, unless the method declares the name.
+                for _name in ("llm", "decision_model", "context_view"):
+                    if _name not in _user_params and _name in kwargs:
+                        _fw_kwargs[_name] = kwargs.pop(_name)
             try:
                 ArgumentValidator().validate(original_func, args, kwargs, _tc)
             finally:
@@ -216,12 +220,10 @@ def create_agent_method_wrapper(
             current_parent = _parent_agent_var.get()
             is_subagent_call = current_parent is not None and current_parent is not self
 
-            # Clear scoped blocks and events only when entering a different agent
+            # Clear scoped blocks only when entering a different agent
             scoped_blocks_token = None
-            scoped_events_token = None
             if is_subagent_call:
                 scoped_blocks_token = _scoped_blocks_var.set(None)
-                scoped_events_token = _scoped_events_var.set(None)
 
             # Set parent agent context for LLM inheritance by subagents
             parent_token = _parent_agent_var.set(self)
@@ -251,13 +253,25 @@ def create_agent_method_wrapper(
                 em = self.event_manager
                 has_agent_mw = bool(em._middleware.get("agent_call"))
 
+                # Report methods the middleware chain cannot reach. Done here, at
+                # the entry point, so the gap is known before the model gets a
+                # chance to call one of them.
+                if has_agent_mw:
+                    _warn_uncovered_agent_methods(self, em)
+
                 # Shared dispatch logic used by both middleware and fast path.
                 async def _dispatch(a: tuple[Any, ...], kw: dict[str, Any]) -> Any:
                     if needs_generation:
-                        if _in_generation_session.get():
-                            return await runtime._execute_task(wrapper, a, kw)
-                        else:
-                            return await runtime._call_plan(wrapper, a, kw)
+                        # The generation call keeps this id even under @no_trace,
+                        # which only changes what the agent call stack records.
+                        call_token = _generation_call_var.set((self.event_manager, call_id))
+                        try:
+                            if _in_generation_session.get():
+                                return await runtime._execute_task(wrapper, a, kw)
+                            else:
+                                return await runtime._call_plan(wrapper, a, kw)
+                        finally:
+                            _generation_call_var.reset(call_token)
                     else:
                         return await original_func(self, *a, **kw)
 
@@ -340,11 +354,9 @@ def create_agent_method_wrapper(
                     )
                 except Exception:  # noqa: BLE001
                     logger.debug("agent-call: AfterAgentCall emission failed", exc_info=True)
-                # Reset scoped blocks/events context if we cleared it
+                # Reset scoped blocks context if we cleared it
                 if scoped_blocks_token is not None:
                     _scoped_blocks_var.reset(scoped_blocks_token)
-                if scoped_events_token is not None:
-                    _scoped_events_var.reset(scoped_events_token)
                 # Reset parent agent context
                 _parent_agent_var.reset(parent_token)
                 _pop_agent_call_id()
@@ -424,6 +436,206 @@ def create_agent_method_wrapper(
     return wrapper
 
 
+_BYPASS_REMEDY = (
+    "Guards that block, authenticate, or rate-limit will not run for them — including "
+    "when generated CodeAct Python calls them. Declare such a capability as a traced "
+    "'async def' method to bring it under middleware, or enforce the policy inside the "
+    "method body."
+)
+
+# Cap the listing so a class with many helpers still produces a readable warning.
+_BYPASS_LIST_LIMIT = 10
+
+
+def _emit_bypass_warning(message: str, stacklevel: int) -> None:
+    """Emit the bypass ``RuntimeWarning`` so it actually reaches the developer.
+
+    Two delivery hazards are handled here:
+
+    - ``logging`` is not usable. ``nooa`` attaches a ``NullHandler`` to its root
+      logger (the correct thing for a library), which means a ``logger.warning``
+      is found by that handler and discarded rather than falling through to
+      ``logging.lastResort``. An application with no logging configuration would
+      never see it.
+    - Inside a CodeAct cell, ``sys.stderr`` is a ``ContextVarStream`` pointed at a
+      capture buffer whose contents are fed back to the model as cell output. A
+      warning written there is invisible to the developer *and* pollutes the
+      model's context. Clearing the buffer contextvar for the duration of the
+      call makes ``ContextVarStream`` fall through to the real stream.
+
+    Exceptions are deliberately not caught: under ``-W error`` the warning is
+    promoted to an exception and must be allowed to propagate.
+
+    Args:
+        message: The warning text.
+        stacklevel: Passed through to ``warnings.warn``.
+    """
+    # Imported lazily: actor imports this module, so a top-level import cycles.
+    from nooa.runtime.actor import _stderr_buffer_var
+
+    token = None
+    if _stderr_buffer_var.get() is not None:
+        token = _stderr_buffer_var.set(None)
+    try:
+        warnings.warn(message, RuntimeWarning, stacklevel=stacklevel)
+    finally:
+        if token is not None:
+            _stderr_buffer_var.reset(token)
+
+
+def _is_agent_call_covered(func: Callable[..., Any]) -> bool:
+    """Whether *func* is instrumented such that ``agent_call`` middleware wraps it.
+
+    Only the async wrapper built by :func:`create_agent_method_wrapper` runs the
+    middleware chain, so coverage requires both markers: the metaclass actually
+    wrapped this attribute, and the resulting wrapper is a coroutine function.
+
+    Checking the attribute itself rather than inferring from how it was declared
+    is what makes this correct for ``@no_trace``, ``staticmethod``,
+    ``classmethod``, and methods inherited from non-Agent bases — none of which
+    the metaclass instruments, and all of which therefore bypass middleware.
+    """
+    return getattr(func, "_agent_decorator", None) is not None and inspect.iscoroutinefunction(func)
+
+
+def _uncovered_agent_methods(cls: type) -> list[str]:
+    """User-defined callables on *cls* that ``agent_call`` middleware cannot wrap.
+
+    Walks the full MRO via ``dir()`` so inherited methods are included, and uses
+    ``inspect.getattr_static`` to see ``staticmethod`` / ``classmethod``
+    descriptors as themselves rather than as bound callables.
+
+    Methods defined inside ``nooa`` itself are excluded — the agent base class
+    contributes a large amount of infrastructure that is not the caller's to fix,
+    and listing it would bury the names that matter.
+
+    Args:
+        cls: The agent class to inspect.
+
+    Returns:
+        Sorted method names, each outside ``agent_call`` middleware coverage.
+    """
+    uncovered: list[str] = []
+    for name in dir(cls):
+        if name.startswith("__"):
+            continue
+
+        raw = inspect.getattr_static(cls, name, None)
+        if isinstance(raw, staticmethod | classmethod):
+            func = raw.__func__
+        elif inspect.isfunction(raw):
+            func = raw
+        else:
+            # Properties, plain attributes, and descriptors are not agent calls.
+            continue
+
+        module = getattr(func, "__module__", "") or ""
+        if module == "nooa" or module.startswith("nooa."):
+            continue
+
+        if not _is_agent_call_covered(func):
+            uncovered.append(name)
+
+    return sorted(uncovered)
+
+
+def _warn_uncovered_agent_methods(agent: Any, event_manager: Any) -> None:
+    """Report every method on *agent*'s class that ``agent_call`` middleware misses.
+
+    Runs from the async wrapper the first time an instrumented method executes
+    with ``agent_call`` middleware registered — i.e. at the entry point, before
+    the model has had a chance to call anything. Scanning the class rather than
+    warning per-call is what closes the gaps that the sync wrapper cannot see:
+    an unwrapped method has no wrapper in which to warn.
+
+    Reported once per (event manager, class), and never for a method the
+    per-call sync path has already named. Diagnostic failures are swallowed; a
+    warning raised as an error by ``-W error`` is not.
+    """
+    cls = type(agent)
+    key = f"scan:{cls.__module__}.{cls.__qualname__}"
+    try:
+        reported = event_manager._agent_call_bypass_reported
+        if key in reported:
+            return
+        # A sync method called before any covered entry point has already been
+        # announced by the per-call path; listing it again here would report
+        # the same method twice.
+        uncovered = [
+            name
+            for name in _uncovered_agent_methods(cls)
+            if f"call:{cls.__qualname__}.{name}" not in reported
+        ]
+        if not uncovered:
+            reported.add(key)
+            return
+
+        shown = uncovered[:_BYPASS_LIST_LIMIT]
+        listing = ", ".join(shown)
+        if len(uncovered) > len(shown):
+            listing += f", and {len(uncovered) - len(shown)} more"
+        message = (
+            f"agent_call middleware is registered, but it does not apply to these "
+            f"methods on {cls.__name__}: {listing}. Middleware is async and only "
+            f"wraps async agent methods that the metaclass instruments, so synchronous "
+            f"methods, unwrapped @no_trace methods, staticmethod/classmethod, and methods "
+            f"inherited from non-Agent bases all execute outside it. {_BYPASS_REMEDY}"
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("agent-call: middleware coverage scan failed", exc_info=True)
+        return
+
+    _emit_bypass_warning(message, stacklevel=4)
+    reported.add(key)
+
+
+def _warn_if_agent_call_middleware_bypassed(
+    agent: Any,
+    original_func: Callable[..., Any],
+) -> None:
+    """Warn when a sync agent method runs while ``agent_call`` middleware is active.
+
+    Complements :func:`_warn_uncovered_agent_methods`, which only runs once an
+    instrumented async method executes. Code that calls a sync capability
+    directly — never entering an async agent method at all — would otherwise get
+    no signal, so this covers that path and points at the offending call site.
+
+    Suppressed when the class-wide scan has already reported this class, so a
+    method is never announced twice.
+
+    Args:
+        agent: The agent instance the method was called on.
+        original_func: The unwrapped sync function, used for the method name.
+    """
+    cls = type(agent)
+    try:
+        event_manager = getattr(agent, "event_manager", None)
+        if event_manager is None:
+            return
+        if not event_manager._middleware.get("agent_call"):
+            return
+
+        reported = event_manager._agent_call_bypass_reported
+        if f"scan:{cls.__module__}.{cls.__qualname__}" in reported:
+            return
+
+        key = f"call:{cls.__qualname__}.{original_func.__name__}"
+        if key in reported:
+            return
+
+        message = (
+            f"agent_call middleware is registered but does not apply to the "
+            f"synchronous method '{cls.__name__}.{original_func.__name__}'. Middleware "
+            f"is async and cannot wrap a sync calling convention. {_BYPASS_REMEDY}"
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("agent-call: sync middleware bypass warning failed", exc_info=True)
+        return
+
+    _emit_bypass_warning(message, stacklevel=4)
+    reported.add(key)
+
+
 def create_sync_agent_method_wrapper(
     original_func: Callable[..., Any],
     *,
@@ -439,6 +651,14 @@ def create_sync_agent_method_wrapper(
     - Pushes/pops the agent call stack so nested calls have correct parent linkage.
     - Skips agent_call middleware (middleware is async and would need an event loop).
     - Skips the generation path entirely (sync methods can't await an LLM).
+
+    Because ``agent_call`` middleware is documented as the authentication /
+    rate-limiting layer, silently skipping it would let a registered guard appear
+    active while a sync capability runs unchecked. To keep that gap visible, the
+    wrapper emits a ``RuntimeWarning`` (once per wrapped method) when it runs
+    while ``agent_call`` middleware is registered. Observability is unaffected:
+    tracing hooks and agent-call events still fire for sync methods — only the
+    middleware chain, the part that can *block*, does not apply.
 
     When `self.runtime` is not yet set (i.e. inside `Agent.__init__` while
     `_resolve_llm`/`_resolve_truncation`/etc. are running) the wrapper short-circuits
@@ -464,6 +684,8 @@ def create_sync_agent_method_wrapper(
         if not hasattr(self, "runtime"):
             return original_func(self, *args, **kwargs)
 
+        _warn_if_agent_call_middleware_bypassed(self, original_func)
+
         runtime = self.runtime
         call_id = str(uuid4())
         parent_call_id = runtime._agent_call_id
@@ -486,10 +708,8 @@ def create_sync_agent_method_wrapper(
         # mirrors the async wrapper so a parent's ScopedContext cannot leak
         # across agent boundaries through sync method calls.
         scoped_blocks_token = None
-        scoped_events_token = None
         if is_subagent_call:
             scoped_blocks_token = _scoped_blocks_var.set(None)
-            scoped_events_token = _scoped_events_var.set(None)
 
         # Set parent agent for LLM inheritance — subagents instantiated inside
         # this sync method can inherit the parent's LLM (mirrors async wrapper).
@@ -546,12 +766,10 @@ def create_sync_agent_method_wrapper(
                 )
             except Exception:  # noqa: BLE001
                 logger.debug("agent-call: AfterAgentCall emission failed (sync)", exc_info=True)
-            # Reset scoped blocks/events if we cleared them, then the parent
+            # Reset scoped blocks if we cleared them, then the parent
             # agent context (order mirrors the async wrapper).
             if scoped_blocks_token is not None:
                 _scoped_blocks_var.reset(scoped_blocks_token)
-            if scoped_events_token is not None:
-                _scoped_events_var.reset(scoped_events_token)
             _parent_agent_var.reset(parent_token)
             _pop_agent_call_id()
             if hook_context is not None:
@@ -631,15 +849,12 @@ def _gen_resume_context(
     current_parent = _parent_agent_var.get() if set_parent_agent else None
     is_subagent_call = current_parent is not None and current_parent is not self
     scoped_blocks_token = _scoped_blocks_var.set(None) if is_subagent_call else None
-    scoped_events_token = _scoped_events_var.set(None) if is_subagent_call else None
     parent_token = _parent_agent_var.set(self) if set_parent_agent else None
     try:
         yield
     finally:
         if parent_token is not None:
             _parent_agent_var.reset(parent_token)
-        if scoped_events_token is not None:
-            _scoped_events_var.reset(scoped_events_token)
         if scoped_blocks_token is not None:
             _scoped_blocks_var.reset(scoped_blocks_token)
         _pop_agent_call_id()

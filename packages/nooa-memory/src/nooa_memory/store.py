@@ -3,7 +3,7 @@
 """SQLite-centric memory store + pluggable vector index.
 
 Everything lives in one SQLite file selected by ``MemoryConfig.path`` or the
-embedding host. TUI defaults to one memory DB per session; other hosts may choose
+embedding host. A host may use one memory DB per session, or choose
 workspace/project paths explicitly:
 
 * ``memories``      — full record as JSON + promoted columns for filtering/sort
@@ -341,8 +341,9 @@ class MemoryStore:
                 return str(row["id"])
             if len(id_or_prefix) < 6:
                 return None
+            prefix = id_or_prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_")
             rows = self._conn.execute(
-                "SELECT id FROM memories WHERE id LIKE ? LIMIT 2", (id_or_prefix + "%",)
+                "SELECT id FROM memories WHERE id LIKE ? ESCAPE '!' LIMIT 2", (prefix + "%",)
             ).fetchall()
             if len(rows) > 1:
                 raise ValueError(f"memory id prefix {id_or_prefix!r} is ambiguous")
@@ -353,7 +354,7 @@ class MemoryStore:
 
         The promoted column is authoritative on read, so the stale ``owner``
         inside the data JSON is harmless. Used to heal legacy owner spellings
-        (e.g. the TUI's module:qualname keys) into the canonical short name.
+        (e.g. old module:qualname keys) into the canonical short name.
         """
         with self._lock:
             if old == new or not old:

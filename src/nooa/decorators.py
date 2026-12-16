@@ -14,7 +14,13 @@ from nooa.context_blocks import ScopedContext
 from nooa.ellipsis_detection import has_ellipsis_body, has_ellipsis_marker
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from pydantic import BaseModel
+
     from nooa.config.truncation_config import TruncationConfig
+    from nooa.context_view import ContextView
+    from nooa.decisions import UnifiedDecisionModel
     from nooa.strategies import GenerationStrategy as GenerationStrategyABC
     from nooa.unifiedllm import UnifiedLLM
 
@@ -26,8 +32,11 @@ def strategy(
     strategy_instance: "GenerationStrategyABC | None" = None,
     context: "ScopedContext | dict[str, Any] | None" = None,
     *,
-    llm: "UnifiedLLM | Callable[[Any], UnifiedLLM] | None" = None,
+    llm: "UnifiedLLM | str | Callable[[Any], UnifiedLLM] | None" = None,
+    decision_model: "UnifiedDecisionModel | str | Callable[[Any], UnifiedDecisionModel] | None" = None,
     truncation: "TruncationConfig | None" = None,
+    context_view: "ContextView[Any] | None" = None,
+    configs: "Iterable[BaseModel] | None" = None,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Strategy decorator for agent methods.
 
@@ -35,32 +44,56 @@ def strategy(
     1. At class definition time: Attaches metadata for AgentMeta metaclass to process
     2. At runtime (for dynamically-defined methods): Creates runtime wrapper for execution
 
+    Standalone generation functions must end with a source-verifiable ``...``.
+    For dynamically created functions, register source in ``linecache`` or
+    attach ``_generated_source`` before applying this decorator.
+
     Args:
         strategy_instance: Strategy to use (e.g., ReflexionStrategy())
         context: Context block overrides. Accepts either:
             - A plain dict ``{key: str | Context | DynamicContext | None}`` for context-only overrides.
-            - A ``ScopedContext`` instance when you also need event filtering.
-            Applied in _prepare_context() between strategy overrides and scoped blocks.
-        llm: Optional LLM override for this method. Either a ``UnifiedLLM``
-            instance (fixed at import time, shared by every instance of the
-            class) or a callable taking the agent instance and returning one
-            (resolved on each generation call, so it can vary per instance or
-            per call). Standalone functions must pass a ``UnifiedLLM`` — they
-            have no instance for a callable to bind against.
+            - A ``ScopedContext`` instance with context-block overrides.
+            The default context views add these blocks after ``self.context`` and skill
+            blocks; scoped context applied at call time takes precedence.
+        llm: Optional LLM override for this method. One of:
+            - a client compatible with the selected strategy (fixed at import
+              time and shared by every instance of the class)
+            - a registry alias or litellm model string (resolved lazily on the
+              first call per agent instance, then cached on it, so no client
+              is constructed at import time)
+            - a callable taking the agent instance and returning one (resolved
+              on each generation call, so it can vary per instance or per call)
+            Standalone functions may pass a client or an alias string, but not
+            a callable — they have no instance for one to bind against.
+        decision_model: Optional decision model for a standalone
+            ``DecideStrategy`` function or agent method. Accepts a client, a
+            configured registry alias, or (for agent methods) a callable that
+            resolves against the agent instance. For agent methods, this
+            overrides the agent's default decision model.
         truncation: Optional TruncationConfig override for this method. Fields set
             here take precedence over the agent-level truncation config. Unset fields
             inherit from the agent-level config.
+        context_view: Complete context view for this method. Replaces the strategy's
+            default view; a call-level ``context_view=`` takes precedence.
+        configs: Optional overrides of other config models for this method (a
+            package's own limits model), one instance per model, merged over
+            the agent's ``configs=`` the same way while the method runs; read
+            with ``nooa.config.effective(Model)``.
 
     Examples:
         from nooa import Context
         from nooa.context_blocks import ScopedContext
 
         # Simple context dict (recommended):
-        @strategy(CodeActStrategy(), context={"focus": "security", "self": None})
+        @strategy(CodeActStrategy(), context={"focus": "security", "notes": None})
         async def analyze(self): ...
 
-        # With event filtering (use ScopedContext):
-        @strategy(ScopedContext(context={"focus": "security"}, events=EventQuery.current_call()))
+        # Turn off a block the view builds itself, via the view's own option:
+        @strategy(context_view=CodeActView(state=False))
+        async def summarize(self): ...
+
+        # With a custom view owning event selection:
+        @strategy(context_view=ResearchView())
         async def solve_with_reflection(self, problem: str): ...
 
     Returns:
@@ -68,35 +101,40 @@ def strategy(
 
     Raises:
         ValueError: If multiple @strategy decorators are stacked
-        TypeError: If context is not a dict or ScopedContext instance
+        TypeError: If context is invalid or the decorated function cannot use a strategy
     """
 
     def decorator(func: Callable[P, R]) -> Callable[P, R]:
+        """Validate a strategy target and return its runtime wrapper."""
         # Check for duplicate @strategy decorators
         if hasattr(func, "_strategy_override"):
             raise ValueError(f"Cannot stack multiple @strategy decorators on {func.__name__}")
 
-        # Extract context and events from ScopedContext or plain dict
+        # Extract block overrides from ScopedContext or plain dict
         final_context = None
-        final_events = None
         if context is not None:
             if isinstance(context, dict):
                 final_context = context
             elif isinstance(context, ScopedContext):
                 final_context = context.context
-                final_events = context.events
             else:
                 raise TypeError(
                     f"@strategy context parameter must be a dict or ScopedContext, got {type(context).__name__}. "
-                    f"Use context={{...}} or ScopedContext(context={{...}}, events={{...}})"
+                    f"Use context={{...}} or ScopedContext(context={{...}})"
                 )
+
+        from nooa.config.effective import config_overrides
+
+        final_configs = config_overrides(configs, f"@strategy on {func.__name__}")
 
         # Attach metadata for metaclass to read (when used at class definition time)
         setattr(func, "_strategy_override", strategy_instance)  # noqa: B010
         setattr(func, "_strategy_llm", llm)  # noqa: B010
+        setattr(func, "_strategy_decision_model", decision_model)  # noqa: B010
         setattr(func, "_strategy_context", final_context)  # noqa: B010
-        setattr(func, "_strategy_events", final_events)  # noqa: B010
         setattr(func, "_strategy_truncation", truncation)  # noqa: B010
+        setattr(func, "_strategy_context_view", context_view)  # noqa: B010
+        setattr(func, "_strategy_configs", final_configs)  # noqa: B010
 
         # @strategy has a unary, single-result contract. Deterministic
         # generators need no strategy, while generated streams require a
@@ -118,19 +156,39 @@ def strategy(
         if not inspect.iscoroutinefunction(func):
             raise TypeError(f"@strategy method '{func.__name__}' must be async")
 
-        needs_gen = has_ellipsis_body(func)
-
         # Detect standalone functions (no 'self' as first parameter).
         # Each call creates a fresh agent stub — no state, no history.
         _params = list(inspect.signature(func).parameters)
         is_standalone = not _params or _params[0] != "self"
+        needs_gen = has_ellipsis_body(func, require_source=is_standalone)
+
+        if is_standalone and not needs_gen:
+            raise TypeError(
+                f"@strategy(...) on standalone function '{func.__name__}' requires a "
+                f"source-verifiable '...' body — add '...' as the function body or remove "
+                f"the decorator. For dynamically created functions, register their source "
+                f"in linecache or attach _generated_source before decoration."
+            )
+
+        if decision_model is not None:
+            from nooa.decisions.resolution import validate_decision_model_spec
+
+            validate_decision_model_spec(
+                decision_model,
+                func.__name__,
+                standalone=is_standalone,
+            )
 
         # Validate the llm spec now so a bad value points at the @strategy
         # line rather than failing mid-generation.
         if llm is not None:
             from nooa.method_llm import validate_method_llm_spec
 
-            validate_method_llm_spec(llm, func.__name__, standalone=is_standalone)
+            validate_method_llm_spec(
+                llm,
+                func.__name__,
+                standalone=is_standalone,
+            )
 
         strat = None
         if needs_gen:
@@ -142,11 +200,9 @@ def strategy(
                 strat = get_default_strategy()
 
         if is_standalone:
-            if needs_gen:
-                from nooa.standalone import create_standalone_wrapper
+            from nooa.standalone import create_standalone_wrapper
 
-                return create_standalone_wrapper(func, strat, llm)
-            return func  # type: ignore[return-value]  # non-generation standalone: nothing to wrap
+            return create_standalone_wrapper(func, strat, llm, decision_model)
 
         from nooa.runtime.method_wrapper import create_agent_method_wrapper
 
@@ -160,17 +216,36 @@ def strategy(
 
         # Attach additional metadata specific to @strategy decorator
         setattr(wrapper, "_plan_llm", llm)  # noqa: B010
+        setattr(wrapper, "_plan_decision_model", decision_model)  # noqa: B010
         setattr(wrapper, "_strategy_context", final_context)  # noqa: B010
-        setattr(wrapper, "_strategy_events", final_events)  # noqa: B010
         setattr(wrapper, "_strategy_truncation", truncation)  # noqa: B010
+        setattr(wrapper, "_strategy_context_view", context_view)  # noqa: B010
+        setattr(wrapper, "_strategy_configs", final_configs)  # noqa: B010
 
         # Also attach to original function (needed for _execute_task)
         setattr(func, "_agent_decorator", "auto")  # noqa: B010
         setattr(func, "_needs_generation", needs_gen)  # noqa: B010
         setattr(func, "_plan_llm", llm)  # noqa: B010
+        setattr(func, "_plan_decision_model", decision_model)  # noqa: B010
         if strat:
             setattr(func, "_plan_strategy", strat)  # noqa: B010
 
         return wrapper
 
     return decorator
+
+
+def _cell_names() -> dict[str, Any]:
+    """The strategy decorator and the strategy classes a generated method can pick."""
+    from nooa.strategies import cell_namespace_names
+
+    return {"strategy": strategy, **cell_namespace_names()}
+
+
+def _register_cell_names() -> None:
+    from nooa.runtime.namespace_providers import _register_builtin_provider
+
+    _register_builtin_provider("strategies", _cell_names)
+
+
+_register_cell_names()

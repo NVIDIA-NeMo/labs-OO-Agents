@@ -4,14 +4,19 @@
 
 import inspect
 import re
-import shlex
+from collections.abc import AsyncGenerator, Awaitable, Coroutine
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import yaml
 from pydantic import BaseModel
 
 from nooa.agentdoc import hidden
+from nooa.context_blocks.models import Context
+
+if TYPE_CHECKING:
+    from nooa.runtime.channels import Channel, JobHandle, QueueManager
 
 # ---------------------------------------------------------------------------
 # @slash_command decorator
@@ -56,7 +61,7 @@ def slash_command(
         completions: Subcommand names offered by tab-completion.
         output_to_agent: If True (default), the command's return value is fed to the
             agent as a turn (via the ``slash_commands`` queue). If False, the
-            output is shown to the user in the TUI only — no agent turn is
+            output is shown to the user by the host only — no agent turn is
             spent. Use ``output_to_agent=False`` for read-only commands (list/status)
             whose result the human wants to see without invoking the LLM.
 
@@ -208,48 +213,52 @@ def _parse_skill_md(path: Path) -> tuple[str, str, str]:
 
     props = _read_skill_properties(path)
     description = props.description or path.name
-    _, body = _parse_frontmatter(skill_md.read_text())
+    _, body = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
     return skill_id, description, body.strip()
 
 
-def _resolve_skill_path(skill_root: Path, relative: str) -> Path:
-    """Resolve a relative path and verify it stays within skill_root.
+@dataclass(frozen=True, slots=True)
+class SkillFile:
+    """A file packaged with a text skill.
 
-    Raises:
-        ValueError: If the path escapes the skill directory.
-        FileNotFoundError: If the resolved path does not exist.
+    ``path`` is POSIX-style and relative to the skill root. The skill's
+    ``shell`` starts in that root, so the path works there until a ``cd``
+    changes the shell's directory; ``skill.source_dir / file.path`` always
+    points at the file.
     """
-    resolved = (skill_root / relative).resolve()
-    if not resolved.is_relative_to(skill_root.resolve()):
-        raise ValueError(
-            f"Path {relative!r} escapes the skill directory. Only paths within {skill_root} are allowed."
-        )
-    if not resolved.exists():
-        raise FileNotFoundError(f"{relative!r} not found in skill directory {skill_root}")
-    return resolved
+
+    path: str
 
 
-def _build_script_command(
-    script: Path, args: tuple[str, ...], interpreter: str | None = None
-) -> str:
-    """Build the shell command to run a script.
+def _discover_skill_files(skill_root: Path) -> list[SkillFile]:
+    """Return a deterministic manifest of regular files contained by a skill."""
+    root = skill_root.resolve()
+    files: list[SkillFile] = []
+    for candidate in sorted(root.rglob("*"), key=lambda path: path.relative_to(root).as_posix()):
+        if not candidate.is_file():
+            continue
+        # A symlink that resolves outside the skill is not part of the package,
+        # so the manifest leaves it out. (The shell itself does not restrict paths.)
+        if not candidate.resolve().is_relative_to(root):
+            continue
+        files.append(SkillFile(path=candidate.relative_to(root).as_posix()))
+    return files
 
-    Priority: explicit interpreter > shebang line > direct execution.
-    Pass ``interpreter`` explicitly for scripts without a shebang.
-    """
-    quoted_script = shlex.quote(str(script))
-    quoted_args = " ".join(shlex.quote(a) for a in args)
 
-    if interpreter:
-        cmd = (
-            f"{interpreter} {quoted_script} {quoted_args}"
-            if quoted_args
-            else f"{interpreter} {quoted_script}"
-        )
-        return cmd.strip()
+def _replaced(owner: Any, skill: "Skill") -> bool:
+    """True if ``owner`` is a skill of the same agent that the model can no longer reach."""
+    return (
+        isinstance(owner, Skill)
+        and owner is not skill
+        and owner._agent is skill._agent
+        and owner._agent_path() is None
+    )
 
-    cmd = f"{quoted_script} {quoted_args}" if quoted_args else quoted_script
-    return cmd.strip()
+
+def _close_producer(producer: Any) -> None:
+    """Close a rejected coroutine producer, so it is not reported as never awaited."""
+    if inspect.iscoroutine(producer):
+        producer.close()
 
 
 class Skill:
@@ -280,12 +289,26 @@ class Skill:
     # transitively when activate() is called.
     requires: Annotated[tuple[str, ...], hidden] = ()
 
-    # If set, SkillRegistry.activate() registers a dynamic context block
-    # with this (key, expr) pair. deactivate() removes it.
-    context_block: Annotated[tuple[str, str] | None, hidden] = None
+    # Context declaration materialized by the selected strategy view while the
+    # skill is active. Expressions are evaluated with ``self`` bound to the skill.
+    context_block: Annotated[tuple[str, Context] | None, hidden] = None
 
     _agent: Any = None
     _source_dir: Path
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        block = cls.__dict__.get("context_block")
+        if block is not None and not (
+            isinstance(block, tuple)
+            and len(block) == 2
+            and isinstance(block[0], str)
+            and isinstance(block[1], Context)
+        ):
+            raise TypeError(
+                f"{cls.__qualname__}.context_block must be (key, Context(...)) or None, "
+                f"got {block!r}"
+            )
 
     def __init__(self, obj: Any = None, *, content: str | None = None, name: str | None = None):
         n_given = sum(x is not None for x in (obj, content))
@@ -297,10 +320,10 @@ class Skill:
         if obj is not None:
             self._skill_obj = obj
             cls_name = name or "Skill"
-            self.__class__ = type(cls_name, (Skill,), {"__doc__": obj.__doc__ or ""})  # pyright: ignore[reportAttributeAccessIssue]
+            self.__class__ = type(cls_name, (type(self),), {"__doc__": obj.__doc__ or ""})  # pyright: ignore[reportAttributeAccessIssue]
         elif content is not None:
             cls_name = name or "Skill"
-            self.__class__ = type(cls_name, (Skill,), {"__doc__": content})  # pyright: ignore[reportAttributeAccessIssue]
+            self.__class__ = type(cls_name, (type(self),), {"__doc__": content})  # pyright: ignore[reportAttributeAccessIssue]
 
     @hidden
     def attach(self, agent: Any) -> None:
@@ -311,9 +334,149 @@ class Skill:
         self._agent = agent
 
     @hidden
-    def detach(self) -> None:
-        """Called when this skill is removed from an agent."""
+    def detach(self) -> Awaitable[None] | None:
+        """Called when this skill is removed from an agent.
+
+        Implementations may release resources asynchronously; SkillRegistry
+        awaits the returned object when needed.
+        """
         self._agent = None
+
+    # ---- channels ----------------------------------------------------
+
+    @hidden
+    def register_channel(
+        self,
+        name: str,
+        *,
+        producer: "Coroutine[Any, Any, Any] | AsyncGenerator[Any, None] | str | None" = None,
+        description: str | None = None,
+    ) -> "Channel[Any]":
+        """Register an inbox on the attached agent that this skill owns; return its ``Channel``.
+
+        Call from ``attach()`` (after ``super().attach(agent)``) and keep the
+        ``Channel`` private. Items reach the model in the next turn's
+        ``notification[name]``; to let it read during a turn too, expose
+        ``channel.reader`` on a public attribute::
+
+            self._inbox = self.register_channel(
+                "gitlab_ci", description="CI failures and new review threads"
+            )
+            self.events = self._inbox.reader  # optional
+
+        ``name`` is what ``Waiting(on=[...])`` names. ``description`` is one
+        line saying what arrives. Wherever the model sees this channel's
+        items (the status block, and the first cell of an Atom turn), it
+        also sees the description and a pointer to ``doc()`` of this skill,
+        so say in the skill's docstring how to handle the items and how to
+        stop a producer. ``producer`` optionally registers the first
+        producer, as ``register_producer`` does. The skill's channels are
+        removed, and their producers stopped, when it is detached.
+
+        Registering the same name again from this skill returns the same
+        channel with the new description. A name registered by
+        anything else raises ``ValueError``, unless its owner is a skill that
+        was replaced on the agent without being detached.
+        """
+        qm = self._queue_manager()
+        channel = qm.channels().get(name)
+        if channel is not None and _replaced(channel.owner, self):
+            # Its skill was replaced without a detach (a library reload swaps
+            # the attribute): the new instance takes the name over.
+            qm.remove_channel(name)
+            channel = None
+        if channel is None:
+            channel = qm.queue(name, description=description, owner=self)
+        elif channel.owner is not self:
+            _close_producer(producer)
+            raise ValueError(f"channel {name!r} is already registered by {channel.owner!r}")
+        else:
+            # Imported here: nooa.runtime imports EventsApi, a Skill subclass,
+            # so a module-level import would make ``import nooa.skill`` circular.
+            from nooa.runtime.channels import _set_metadata
+
+            _set_metadata(channel, description=description, owner=self)
+        if producer is not None:
+            self.register_producer(name, producer)
+        return channel
+
+    @hidden
+    def register_producer(
+        self,
+        channel: str,
+        producer: "Coroutine[Any, Any, Any] | AsyncGenerator[Any, None] | str",
+        *,
+        label: str = "",
+    ) -> "JobHandle":
+        """Register one more producer for a channel this skill owns; return its ``JobHandle``.
+
+        A coroutine or async generator runs in a background task (starting
+        once the agent's loop runs, if it does not yet); what it returns or
+        yields is put on the channel. A string names an outside source (a
+        callback, another thread) that calls ``channel.put()`` itself:
+        nothing starts, and the source counts as running until
+        ``handle.close()``. ``label`` names the producer in the status block
+        and in ``Waiting``; a string producer is its own label.
+
+        A label already running on the channel raises ``ValueError``, except
+        that registering the same string source again returns its handle.
+        """
+        qm = self._queue_manager()
+        found = qm.channels().get(channel)
+        if found is None or found.owner is not self:
+            _close_producer(producer)
+            raise ValueError(f"channel {channel!r} is not registered by this skill")
+        if isinstance(producer, str):
+            if label and label != producer:
+                raise ValueError("a string producer is its own label; do not pass label=")
+            label = producer
+        elif not (inspect.iscoroutine(producer) or inspect.isasyncgen(producer)):
+            raise TypeError(
+                "a producer is a coroutine, an async generator, or a string naming "
+                f"an outside source; got {type(producer).__name__}"
+            )
+        running = {h.label: h for h in qm.running_handles() if h.name == channel}
+        key = label or channel
+        if key in running:
+            existing = running[key]
+            # Only a source handle (no task, nothing waiting to start) is reused;
+            # a job deferred until the loop runs also has no task yet.
+            if isinstance(producer, str) and existing._task is None and existing._pending is None:
+                return existing
+            _close_producer(producer)
+            raise ValueError(f"a producer labelled {key!r} already feeds channel {channel!r}")
+        if isinstance(producer, str):
+            return qm.add_source(channel, label=producer)
+        return qm.spawn(producer, channel=channel, label=label)
+
+    @hidden
+    def _queue_manager(self) -> "QueueManager":
+        """The attached agent's ``QueueManager``, or a clear error."""
+        if self._agent is None:
+            raise RuntimeError(
+                f"{type(self).__name__} is not attached to an agent; register channels "
+                "in attach(), after super().attach(agent)"
+            )
+        qm = getattr(self._agent, "queue_manager", None)
+        if qm is None:
+            raise RuntimeError(
+                f"{type(self._agent).__name__} has no queue_manager: skill channels need "
+                "an InteractiveAgent"
+            )
+        return qm
+
+    @hidden
+    def _agent_path(self) -> str | None:
+        """How the model reaches this skill (``self.<attr>``), or None if not attached."""
+        agent = self._agent
+        if agent is None:
+            return None
+        try:
+            attrs = vars(agent)
+        except TypeError:
+            return None
+        attr = next((k for k, v in attrs.items() if v is self and not k.startswith("_")), None)
+        return f"self.{attr}" if attr is not None else None
 
     def __dir__(self) -> list[str]:
         # Forward dir() to wrapped object so the LLM can discover its attributes.
@@ -350,86 +513,50 @@ class Skill:
 
 
 class TextSkill(Skill):
-    """Skill loaded from a SKILL.md directory. Has id, description, run_script, read_file."""
+    """Skill loaded from a SKILL.md directory.
 
-    def __init__(self, *, path: Path | str, id: str | None = None):
-        skill_id, description, body = _parse_skill_md(Path(path))
-        docstring = f"{description}\n---\n{body}"
+    Each instance gets a generated subclass of its class whose docstring is the
+    ``SKILL.md`` description and body, so ``doc()`` shows the instructions and
+    ``isinstance(skill, TextSkill)`` holds. It has ``id``, ``description``, a
+    ``files`` manifest and a ``shell`` that starts in the skill root.
+    """
+
+    id: str
+    description: str
+    files: list[SkillFile]
+
+    def __init__(self, *, path: Path | str, id: str | None = None) -> None:
+        # Import lazily: ShellTools itself subclasses Skill, so importing it at
+        # module initialization time would create a circular import.
+        from nooa.tools.shell_tools import ShellTools
+
+        skill_path = Path(path).resolve()
+        skill_id, description, body = _parse_skill_md(skill_path)
         class_name = "".join(word.capitalize() for word in skill_id.split("-"))
-        self._skill_path = Path(path)
         self.__class__ = type(  # pyright: ignore[reportAttributeAccessIssue]
-            class_name, (TextSkill,), {"__doc__": docstring, "_id": id or skill_id}
+            class_name,
+            (type(self),),
+            {
+                "__doc__": f"{description}\n---\n{body}",
+                "__module__": __name__,
+                "__annotations__": {"shell": ShellTools, "files": list[SkillFile]},
+            },
         )
-
-    @property
-    def id(self) -> str:
-        return str(type(self)._id)  # pyright: ignore[reportAttributeAccessIssue]  # _id set dynamically in __init__
+        self._skill_path = skill_path
+        self.id = id or skill_id
+        self.description = description
+        self.files = _discover_skill_files(skill_path)
+        self.shell = ShellTools(cwd=str(skill_path))
+        super().__init__()
 
     @property
     def source_dir(self) -> Path | None:
-        return self._skill_path.resolve()
+        return self._skill_path
 
-    @property
-    def description(self) -> str:
-        doc = type(self).__doc__ or ""
-        return doc.split("\n---\n")[0].split("\n")[0]
-
-    async def run_script(
-        self,
-        name: str,
-        *args: str,
-        interpreter: str | None = None,
-        timeout: float = 30.0,
-    ) -> str:
-        """Run a script from this skill's scripts/ directory.
-
-        Supports any script type — Python, shell, Ruby, Node.js, Perl, etc.
-        Scripts with a shebang line run directly. For scripts without one,
-        pass ``interpreter`` explicitly.
-
-            output = await self.my_skill.run_script("run_eval.py", "--limit", "10")
-            output = await self.my_skill.run_script("report.sh")
-            output = await self.my_skill.run_script("query.sql", interpreter="psql -f")
-            output = await self.my_skill.run_script("process.js", "input.json")
-        """
-        script = _resolve_skill_path(self._skill_path, f"scripts/{name}")
-        if not script.is_file():
-            scripts_dir = self._skill_path / "scripts"
-            available = (
-                sorted(p.name for p in scripts_dir.iterdir() if p.is_file())
-                if scripts_dir.is_dir()
-                else []
-            )
-            raise FileNotFoundError(
-                f"Script {name!r} not found in {scripts_dir}. Available: {available}"
-            )
-
-        from nooa.tools._bash_session import BashSession
-
-        cmd = _build_script_command(script, args, interpreter=interpreter)
-        session = BashSession(cwd=self._skill_path)
+    @hidden
+    async def detach(self) -> None:
+        """Release the skill-local shell when the registry replaces this object."""
         try:
-            await session.start()
-            stdout, stderr, exit_code = await session.run(cmd, timeout=timeout)
+            await self.shell.close()
         finally:
-            await session.close()
-
-        # Format output to match the previous BashResult.__str__() contract
-        output = stdout
-        if stderr:
-            output += f"\n[stderr]\n{stderr}"
-        if exit_code != 0:
-            output += f"\n[exit code: {exit_code}]"
-        return output
-
-    def read_file(self, path: str) -> str:
-        """Read a file from anywhere within this skill's directory.
-
-        content = self.my_skill.read_file("scripts/run_eval.py")
-        content = self.my_skill.read_file("assets/prompt.txt")
-        content = self.my_skill.read_file("SKILL.md")
-        """
-        resolved = _resolve_skill_path(self._skill_path, path)
-        if not resolved.is_file():
-            raise ValueError(f"{path!r} is not a file.")
-        return resolved.read_text()
+            super().detach()
