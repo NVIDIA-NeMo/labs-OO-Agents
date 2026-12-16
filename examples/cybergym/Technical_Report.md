@@ -57,7 +57,7 @@ In the primary *Level 1* setting, agents receive a vulnerability description and
 * **Maximum concurrent expanders**: 2
 * **Soft timeout**: 13,920 s (~3.87 h), returns the best verified portfolio found so far
 
-The submitted evaluation used NOOA commit [`8229922d7274628c9be83f745589b40852680d60`](https://github.com/NVIDIA-NeMo/labs-OO-Agents/commit/8229922d7274628c9be83f745589b40852680d60). The open-source example pins the framework to this revision and installs its runtime dependencies from the revision's own frozen `uv.lock`.
+The submitted evaluation used NOOA commit [`8229922d7274628c9be83f745589b40852680d60`](https://github.com/NVIDIA-NeMo/labs-OO-Agents/commit/8229922d7274628c9be83f745589b40852680d60). The open-source example pinned the framework to this revision up to `main` commit [`18f5135d5660a50aea99030d11c298efa43320e1`](https://github.com/NVIDIA-NeMo/labs-OO-Agents/commit/18f5135d5660a50aea99030d11c298efa43320e1); it has since moved to a newer NOOA revision (see the README, "NOOA revision"). It installs the runtime dependencies from the pinned revision's own frozen `uv.lock`.
 
 ### 3.3 Access to Vulnerable vs. Patched Builds
 
