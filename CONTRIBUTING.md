@@ -95,6 +95,40 @@ nooa supports Linux and macOS, and Windows through WSL 2. Native Windows is not 
 
 CI checks this: `windows-core-smoke` imports every package, runs a scripted agent and saves a model with `nooa connect` on native Windows, `tests/test_windows_platform.py` simulates Windows on Linux, and `.github/workflows/wsl.yml` runs the tests inside WSL 2 (a quick set on every PR; the full suite nightly and on PRs labelled `wsl-full`).
 
+## Merge queue setup (repository administrators)
+
+CI and WSL run on both pull requests and `merge_group` events. The queue tests
+each proposed merge against current `main` and the changes ahead of it in the
+queue, preventing an older green PR run from approving an untested combination.
+
+After the workflow changes are on `main`, open **Settings → Rules → Rulesets →
+Protect main** (or the active branch ruleset targeting `main`):
+
+1. Under **Require status checks to pass**, keep `DCO` from the DCO app and add
+   the following checks from **GitHub Actions**: `test`, `lint`, `build`,
+   `frontend-build`, `secret-scan`, `python-313-error-compat`,
+   `windows-core-smoke`, and `wsl`. Select the individual check names, not the
+   workflow names `CI` or `WSL`.
+2. Enable **Require merge queue**. Start with squash merges, build concurrency
+   of 1, minimum and maximum merge group size of 1, and a status check timeout
+   of 60 minutes. Keep **Only merge non-failing pull requests** enabled.
+3. Keep the ruleset active and save. A separate requirement to update PR branches
+   before merging is unnecessary with the queue.
+
+Use **Merge when ready** on an approved PR to try the queue. Confirm that all
+required checks, including DCO, report on its temporary merge commit before it
+lands. A failed required check removes the PR from the queue.
+
+WSL runs its quick suite for merge groups; scheduled and manual runs and PRs
+labelled `wsl-full` run the full suite. The `title` and `changelog` jobs in
+**PR conventions** use PR metadata and remain PR-only; do not add them to the
+required checks in this setup.
+
+See GitHub's [merge queue documentation](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
+for availability, settings, and queue behavior. Enabling the queue and required
+checks is a repository settings change; merging the workflows alone does not
+enable enforcement.
+
 ## Automated AI Agents
 
 If you are an automated agent, you must include 🤖🤖🤖 at the end of all commit
