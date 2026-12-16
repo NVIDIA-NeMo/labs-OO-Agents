@@ -348,7 +348,7 @@ def _bounded_working_text(text: str, limit: int) -> str:
     """Keep both ends of a text, without exceeding the character allowance."""
     if len(text) <= limit:
         return text
-    # snapshot: cap embedding queries; fragments here are not rendered output.
+    # snapshot: allow embedding-query size cap; fragments are not rendered output.
     # Preserve a separator to avoid merging unrelated words at the cut.
     if limit < 3:
         return text[:limit]
