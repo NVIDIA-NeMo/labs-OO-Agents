@@ -9,14 +9,11 @@ agent handles SWE-bench, Terminal-Bench, or any Harbor-compatible task.
 
 Core contract:
 - ``self.shell`` for persistent shell access (run/read/replace/write_file)
-- ``self.repo`` for code navigation that returns ShellTools Match anchors
 - Structured return: the agent must declare solution_description, evidence,
   and how_to_verify when finishing -- forcing reflection before return.
 """
 
 from __future__ import annotations
-
-from nooa_cli.tools.repo_tools import RepoTools
 
 from nooa import hidden as _hidden
 
@@ -167,7 +164,6 @@ class BenchAgent(
     """
 
     shell: ShellTools
-    repo: RepoTools
     methodwriting: MethodWriting
 
     def __init__(
@@ -191,7 +187,7 @@ class BenchAgent(
         self.methodwriting = MethodWriting()
         self.methodwriting.attach(self)
         self.context_manager["python_cell_tools"] = Context(
-            doc(ShellTools, RepoTools, MethodWriting), prefix=True
+            doc(ShellTools, MethodWriting), prefix=True
         )
         self.context_manager["working_directory"] = Context(
             expr="self._working_directory_context()"
@@ -207,7 +203,7 @@ class BenchAgent(
         return "Working directory for self.shell: " + escape(path[:160], quote=False)
 
     def _install_python_tools(self, cwd: str) -> None:
-        """Install shell/repo tools rooted at the same working directory.
+        """Install the shell tools rooted at the working directory.
 
         Background jobs survive shell close: benchmark verifiers run after the
         agent exits and may check servers the agent started.
@@ -217,7 +213,6 @@ class BenchAgent(
             init_command=_OPTIONAL_TESTBED_ACTIVATE,
             keep_background_on_close=True,
         )
-        self.repo = RepoTools(root=cwd, session=self.shell.session)
 
     @_hidden
     async def close(self) -> None:

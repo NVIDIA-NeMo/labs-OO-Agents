@@ -257,17 +257,11 @@ async def test_workspace_is_static_and_only_names_a_distinct_search_root(tmp_pat
         initial = agent.context["workspace_state"]
         assert agent.context_manager.is_static("workspace_state")
         assert initial == (
-            f"Workspace: {tmp_path} — files/repo/new Shells.\n"
-            "Python paths use cell cwd, not Shell cwd."
+            f"Workspace: {tmp_path} — files/new Shells.\nPython paths use cell cwd, not Shell cwd."
         )
         agent.v.changed = True
         assert agent.context["workspace_state"] == initial
-        from nooa_atom.tools.repo_tools import RepoTools
-
-        agent.repo = RepoTools(root=tmp_path / "other", session=agent._workspace_shell.session)
-        agent._install_context()
-        assert "Repository root:" in agent.context["workspace_state"]
-        assert str(tmp_path / "other") in agent.context["workspace_state"]
+        assert not hasattr(agent, "repo")
     finally:
         await agent.aclose()
 
