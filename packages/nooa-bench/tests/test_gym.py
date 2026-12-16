@@ -2555,7 +2555,10 @@ async def test_a_task_without_images_reads_as_it_did_before(tmp_path):
     finally:
         server.should_exit = True
         await task
-    assert "attachments" not in json.dumps(log[0]["body"]["input"])
+    # Only the task's own items: the system prompt is also in ``input`` and names
+    # the ``attachments`` parameter of ``solve``.
+    user_items = [item for item in log[0]["body"]["input"] if item.get("role") == "user"]
+    assert user_items and "attachments" not in json.dumps(user_items)
 
 
 def test_task_media_over_the_size_bound_is_refused_before_it_is_read(tmp_path, monkeypatch):

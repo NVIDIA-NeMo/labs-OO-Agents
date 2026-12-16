@@ -67,6 +67,20 @@ def warn_on_prefill_truncation(call: "CurrentCall") -> Iterator[None]:
         _stderr_buffer_var.reset(token)
 
 
+def with_agent(call: "CurrentCall", agent: Any) -> "CurrentCall":
+    """``call`` as a prefill plugin sees it: with ``call.agent`` set to the agent it runs on.
+
+    The runtime fills ``CurrentCall.agent`` only when it builds the model
+    request, after the prefill ran, so the strategies pass the agent here
+    for plugins that read the agent's state (Atom's ``NotificationPrefill``).
+    """
+    if agent is None or call.agent is not None:
+        return call
+    import dataclasses
+
+    return dataclasses.replace(call, agent=agent)
+
+
 def _is_media(value: Any) -> bool:
     """Check if a value is a Media instance (lazy import to avoid circular deps)."""
     try:
