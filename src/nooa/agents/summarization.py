@@ -618,8 +618,14 @@ class SummarizationAgent(Agent):
         if self.target_event_manager is None:
             return
 
+        from nooa.runtime.hooks import llm_call_purpose
+
         self._pending_range = (start_tag, end_tag)
-        self._pending_task = asyncio.create_task(self._run_summarization(None, start_tag, end_tag))
+        # The task copies this context: its model calls are observed as compaction.
+        with llm_call_purpose("compaction"):
+            self._pending_task = asyncio.create_task(
+                self._run_summarization(None, start_tag, end_tag)
+            )
 
     @hidden
     @no_trace
@@ -1092,10 +1098,14 @@ class TokenBudgetSummarizer(SummarizationAgent):
         self._pending_source = source
         self._pending_range = (start, end)
         self._pending_path = "cached" if reuse_prefix else "state"
-        if reuse_prefix:
-            self._pending_task = asyncio.create_task(self._run_cached_summary(ctx))
-        else:
-            self._pending_task = asyncio.create_task(self._run_state_summary(text, ctx.client))
+        from nooa.runtime.hooks import llm_call_purpose
+
+        # The task copies this context: its model calls are observed as compaction.
+        with llm_call_purpose("compaction"):
+            if reuse_prefix:
+                self._pending_task = asyncio.create_task(self._run_cached_summary(ctx))
+            else:
+                self._pending_task = asyncio.create_task(self._run_state_summary(text, ctx.client))
         # Match harness compaction on main: pause this invocation, but apply the
         # completed summary only at the next BeforeTurn boundary.
         await self._pending_task
@@ -1105,6 +1115,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
     @no_trace
     async def _run_cached_summary(self, ctx: Any) -> None:
         """Append a summary instruction to the completed default-view request."""
+        from nooa.runtime.hooks import LLMCallObservation
         from nooa.runtime.middleware import LLMCallContext
 
         token = _in_summary_fork.set(True)
@@ -1145,13 +1156,32 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 request.response = await request.client.acall(request.messages, **request.params)
                 return request
 
+            stack = getattr(ctx.runtime, "_generation_id_stack", None) or [""]
+
             async def ask(request: Any) -> tuple[Any, bool]:
                 """Return the response and whether the dispatched request let the model call tools."""
                 assert self.target_event_manager is not None
-                result = cast(
-                    LLMCallContext,
-                    await self.target_event_manager.run_middleware("llm_call", request, dispatch),
+                # Observed like the agent's own calls (an llm_call span), marked as compaction.
+                observation = LLMCallObservation(
+                    agent=ctx.agent,
+                    method_name="summarize",
+                    generation_id=stack[-1] or "",
+                    strategy=type(self).__name__,
+                    llm_client=request.client,
+                    retry=bool(retry["retried"]),
+                    tool_choice=str(request.params.get("tool_choice") or ""),
                 )
+                try:
+                    result = cast(
+                        LLMCallContext,
+                        await self.target_event_manager.run_middleware(
+                            "llm_call", request, dispatch
+                        ),
+                    )
+                except Exception as exc:
+                    observation.finish(exception_type=type(exc).__name__)
+                    raise
+                observation.finish(response=result.response)
                 response = result.response
                 if response is None or response.finish_reason in {"length", "error"}:
                     raise SummaryAttemptError(

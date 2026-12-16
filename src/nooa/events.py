@@ -94,12 +94,27 @@ class Reasoning(EventBase):  # type: ignore[misc]
     content: Annotated[str, Field(description="Chain-of-thought reasoning content")]
 
 
+# Characters of an event's text kept in its trace event (span event attribute).
+_TRACE_TEXT_CHARS = 1000
+
+
+def _trace_content(name: str, content: str) -> tuple[str, dict[str, Any]]:
+    """Return a trace event of ``name`` with a bounded ``content`` attribute."""
+    return name, {
+        "nooa.event.content": content[:_TRACE_TEXT_CHARS],
+        "nooa.event.content_chars": len(content),
+    }
+
+
 class Error(EventBase):  # type: ignore[misc]
     """Error for LLM retry."""
 
     _role: ClassVar[Role] = Role.USER
 
     content: Annotated[str, Field(description="Error message for LLM retry")]
+
+    def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
+        return _trace_content("nooa.error", self.content)
 
 
 class DebugTrace(EventBase):  # type: ignore[misc]
@@ -113,6 +128,9 @@ class DebugTrace(EventBase):  # type: ignore[misc]
 
     content: Annotated[str, Field(description="Debug information for trace inspection")]
 
+    def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
+        return _trace_content("nooa.debug", self.content)
+
 
 class Feedback(EventBase):  # type: ignore[misc]
     """Execution feedback when target method not yet defined."""
@@ -120,6 +138,9 @@ class Feedback(EventBase):  # type: ignore[misc]
     _role: ClassVar[Role] = Role.USER
 
     content: Annotated[str, Field(description="Execution feedback content")]
+
+    def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
+        return _trace_content("nooa.feedback", self.content)
 
 
 class TextOnlyReply(EventBase):  # type: ignore[misc]
@@ -660,6 +681,14 @@ class Summary(EventBase):  # type: ignore[misc]
     )
     doc: str = Field(default="", description="Usage hint for accessing collapsed events")
 
+    def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
+        return "nooa.compaction.applied", {
+            "nooa.compaction.summary_tag": self.summary_tag,
+            "nooa.compaction.collapsed_count": len(self.children_tags),
+            "nooa.compaction.has_summary": self.summary_text is not None,
+            "nooa.compaction.summary_chars": len(self.summary_text or ""),
+        }
+
 
 class SummaryFailed(EventBase):  # type: ignore[misc]
     """Durable record of one failed automatic summary attempt.
@@ -724,6 +753,18 @@ class SummaryFailed(EventBase):  # type: ignore[misc]
     exception_message: Annotated[
         str | None, Field(description="Message of the underlying exception, cut to 2,000 chars")
     ] = None
+
+    def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
+        prefix = "nooa.compaction."
+        fields = self.model_dump(
+            mode="json", exclude={"id", "tag", "timestamp", "status", "metadata", "event_type"}
+        )
+        calls = fields.pop("tool_calls", None) or []
+        attrs = {prefix + key: value for key, value in fields.items() if value is not None}
+        attrs[prefix + "tool_calls.names"] = [str(call.get("name", "")) for call in calls]
+        if isinstance(self.exception_message, str):
+            attrs[prefix + "exception_message"] = self.exception_message[:_TRACE_TEXT_CHARS]
+        return "nooa.compaction.failed", attrs
 
 
 class SystemPrompt(EventBase):  # type: ignore[misc]

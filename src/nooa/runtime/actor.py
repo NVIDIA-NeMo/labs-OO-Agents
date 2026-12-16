@@ -13,7 +13,6 @@ import io
 import logging
 import math
 import re as _re
-import time
 import types
 import warnings
 from collections.abc import Awaitable, Callable
@@ -77,7 +76,7 @@ from nooa.runtime.harness_metrics import (
     restore_harness_metrics,
     start_harness_metrics,
 )
-from nooa.runtime.hooks import call_after_hook, call_before_hook, call_on_llm_call
+from nooa.runtime.hooks import LLMCallObservation, call_after_hook, call_before_hook
 from nooa.runtime.request_recovery import RequestRecovery, request_recoveries_for
 
 logger = logging.getLogger(__name__)
@@ -1166,25 +1165,21 @@ class ActorRuntime:
             "turn_number": _gen_hm.turn_count if isinstance(_gen_hm.turn_count, int) else 0,
         }
 
-        _llm_started_ns = [time.time_ns()]
+        # One observation per logical call (tracing turns it into an llm_call span).
+        _llm_observation = LLMCallObservation(
+            agent=self.agent,
+            method_name=_llm_event_meta["method_name"],
+            generation_id=_llm_event_meta["generation_id"],
+            turn_number=_llm_event_meta["turn_number"],
+            strategy=_llm_event_meta["strategy"],
+            llm_client=llm_client,
+        )
 
         def _notify_llm_call(response: Any = None, exception_type: str | None = None) -> None:
-            # One observation per logical call (tracing turns it into an llm_call span).
-            call_on_llm_call(
-                agent=self.agent,
-                method_name=_llm_event_meta["method_name"],
-                generation_id=_llm_event_meta["generation_id"],
-                start_time_ns=_llm_started_ns[0],
-                end_time_ns=time.time_ns(),
-                response=response,
-                exception_type=exception_type,
-                turn_number=_llm_event_meta["turn_number"],
-                strategy=_llm_event_meta["strategy"],
-                llm_client=llm_client,
-            )
+            _llm_observation.finish(response=response, exception_type=exception_type)
 
         def _emit_llm_start() -> None:
-            _llm_started_ns[0] = time.time_ns()
+            _llm_observation.start()
             em.add(LLMCallStart(**_llm_event_meta), record=False)
 
         def _emit_llm_end(*, success: bool, exception_type: str | None = None) -> None:
