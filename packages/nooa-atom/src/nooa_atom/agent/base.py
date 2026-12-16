@@ -122,8 +122,7 @@ class AtomAgentBase(InteractiveAgent):
 
     Inspect repository instructions and relevant code before editing. Preserve
     unrelated worktree changes. Use ``self.files`` for files, ``Shell()`` for
-    commands, the repo tools for definitions and references, and todos for
-    multi-step work. The repository root bounds repo searches.
+    commands (search with ``rg``), and todos for multi-step work.
 
     Delegate bounded, context-heavy work (exploration, diagnosis, review, an
     independently verifiable change) to a child session with its own history.

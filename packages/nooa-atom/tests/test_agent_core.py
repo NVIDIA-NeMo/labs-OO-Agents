@@ -61,6 +61,20 @@ async def test_atom_agent_has_no_shell_skill_and_reads_instruction_context(tmp_p
         await agent.aclose()
 
 
+async def test_atom_does_not_offer_nooa_cli_repo_tools(tmp_path):
+    """nooa-cli's installed repo skill stays out of search, doc and activate."""
+    agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
+    try:
+        assert "nemo.repo" in agent.skills.registry.discovered()  # nooa-cli is installed
+        assert all(entry.key != "nemo.repo" for entry in agent.skills.entries())
+        assert "no such skill" in await agent.skills.activate(["repo"])
+        assert "no such skill" in await agent.skills.activate(["nemo.repo"])
+        assert not hasattr(agent, "repo")
+        assert "nemo.repo" not in agent.skills.registry.activated()
+    finally:
+        await agent.aclose()
+
+
 async def test_repository_instructions_follow_file_changes(tmp_path):
     """The block is hidden with no AGENTS.md, appears once one exists, and tracks edits."""
     import os

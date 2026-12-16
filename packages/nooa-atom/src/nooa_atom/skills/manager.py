@@ -27,6 +27,10 @@ _KIND_LABELS = {"code": "code", "text": "text", "mcp": "MCP"}
 _DESCRIPTION_WIDTH = 100
 _TOOL_MATCHES_SHOWN = 10  # tool/method-name matches a search lists
 _MCP_SERVERS_SHOWN = 8  # connected servers the MCP line names
+# Installed skills Atom never offers: search, activate and doc don't see them.
+# nooa-cli's repo tools: Atom has no ``self.repo`` (it searches with rg), and
+# a default-built RepoTools would not use the session's workspace or shell.
+_NOT_OFFERED = frozenset({"nemo.repo"})
 
 
 @dataclass(frozen=True)
@@ -551,7 +555,7 @@ class SkillManager(Skill):
             taken.add(shown)
             found.append((shown, kind, key))
 
-        keys = self.registry.discovered()
+        keys = [key for key in self.registry.discovered() if key not in _NOT_OFFERED]
         for key in keys:
             if not key.startswith(("cmd.", "mcp.")):
                 add(_leaf(key), "code", key)
