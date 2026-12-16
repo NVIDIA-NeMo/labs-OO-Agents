@@ -103,6 +103,19 @@ to follow semantic versioning.
     fails with its outcome unknown, though it never reached the server.
   - At interpreter exit no session is closed: a stdio server ends on stdin
     EOF, and an HTTP session gets no DELETE (the server expires it).
+- Skills can own channels (#664). `Skill.register_channel(name, *, producer=None,
+  description=None)` registers an inbox on the attached `InteractiveAgent`, and
+  `Skill.register_producer(channel, producer, *, label="")` adds a coroutine, an
+  async generator, or a named outside source (a string) that feeds it and
+  returns its `JobHandle`. Items arrive in `notification[name]`. Detaching the
+  skill removes its channels and stops their producers.
+  - The model sees a fixed guide for each skill channel: its description and
+    `see print(doc(self.<skill>))` for handling, under the channel in the
+    `queues` block while items are unread, and in the first cell of an Atom
+    turn that delivers them. Handling instructions belong in the skill's
+    docstring; a generic hints mechanism is expected to replace this guide.
+  - Prefill plugins now receive `call.agent`.
+
 - `BashSession.close()` now kills the processes that a cancelled timeout
   escalation still owed a SIGKILL, also with `keep_background_on_close`.
   Before, only the next command killed them, so closing the session left
@@ -784,6 +797,13 @@ to follow semantic versioning.
   write time, and a stored var that later becomes unserializable (e.g. a list
   that now contains itself) is skipped at checkpoint with a warning instead of
   dropping every var.
+- `nooa-memory`: an over-budget injected memory block is now packed record by
+  record instead of being cut at `context_char_budget`. One long memory no
+  longer crowds out the rest, `inject_open_todos="always"` survives a full
+  block, a `[type#id]` marker is never cut, and the block no longer exceeds the
+  budget. A block that fits is unchanged, and one just over budget loses only
+  the overflow. A budget too small for a section header and one marker now
+  injects nothing rather than a fragment.
 - Registry entries' `base_url`, `timeout` and `custom_llm_provider` settings
   are now passed to the clients built from them. They were ignored before, so
   configs that set them may now send requests to a different endpoint or
