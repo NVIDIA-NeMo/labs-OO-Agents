@@ -537,6 +537,16 @@ class TestFailedPayloadIsNotPartiallyWritten:
         assert other_writer_blocked == [True]
         assert {s["id"] for s in store.list_sessions()} == {"sess-1"}
 
+    def test_failed_direct_ingest_releases_the_write_lock(self, monkeypatch):
+        def fail(body, conn):
+            raise ValueError("bad payload")
+
+        monkeypatch.setattr(store, "_ingest_one", fail)
+        with pytest.raises(ValueError):
+            store.ingest(_make_body(session_id="sess-1"))
+
+        assert not store._get_db().in_transaction
+
 
 # ---------------------------------------------------------------------------
 # ingest — re-ingest (session merge)

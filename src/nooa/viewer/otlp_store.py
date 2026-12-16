@@ -787,7 +787,11 @@ def ingest(body: dict) -> dict[str, Any]:
     Use ingest_batch_write() from the writer executor thread instead.
     """
     db = _get_db()
-    result = _ingest_one_atomic(body, db)
+    try:
+        result = _ingest_one_atomic(body, db)
+    except BaseException:
+        db.rollback()
+        raise
     db.commit()
     return result
 
