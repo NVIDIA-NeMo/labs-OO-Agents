@@ -44,6 +44,11 @@ if TYPE_CHECKING:
     from nooa.runtime.restrictions import RestrictionsConfig
     from nooa.unifiedllm.limits import ContextLimits
 
+# A module reference, not a name import: when nooa.errors is imported first, it loads
+# this module (see below) before it defines SummarizationError, which is therefore
+# looked up when an error is caught.
+from nooa import errors as _errors
+
 # A module reference, not a name import: nooa.errors.formatting loads nooa.config,
 # which loads this module, so when nooa.errors is imported first the formatting
 # module is still partially initialized here.
@@ -815,6 +820,8 @@ class ActorRuntime:
         ``recover_context_window(exc)`` archives events and lowers the reply
         budget (False: re-raise). After a recovery the messages are rebuilt and
         the call made again, so each retry is covered by the other recoveries.
+        A ``SummarizationError`` (a failed history summary the caller asked to
+        see) is raised without recovery.
         """
 
         def context_window(exc: BaseException) -> bool | None:
@@ -826,6 +833,8 @@ class ActorRuntime:
         while True:
             try:
                 return await call()
+            except _errors.SummarizationError:
+                raise
             except Exception as exc:
                 for index, handler in enumerate(handlers):
                     if used[index]:

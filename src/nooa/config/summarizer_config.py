@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Summarizer configuration for TokenBudgetSummarizer and MethodSummarizer."""
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -28,6 +30,10 @@ class TokenBudgetConfig(BaseModel):
     summary_window_fraction: float = Field(default=0.25, gt=0, le=1)
     # A quoted user message longer than this may be shortened in a summary.
     quote_max_chars: int = Field(default=4000, gt=0)
+    on_failure: Literal["warn", "raise"] = "warn"
+    """What a failed summary does. ``"warn"``: log it and keep the history unchanged
+    (after two failures in a row summarizing pauses). ``"raise"``: also raise
+    ``nooa.errors.SummarizationError`` from the agent's method call."""
     summary_instructions: str | None = None
     """Text sent as one more user message after the built-in summary instruction.
 
