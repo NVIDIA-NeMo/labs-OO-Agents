@@ -13,7 +13,6 @@ import pytest
 pytest.importorskip("mcp")
 
 import anyio  # noqa: E402
-import httpx2  # noqa: E402
 from mcp import ClientSession, types  # noqa: E402
 from mcp.server.lowlevel import Server  # noqa: E402
 from mcp.types import PaginatedRequestParams  # noqa: E402
@@ -295,35 +294,16 @@ async def test_sync_factory_preserves_timeout_inside_running_loop():
         )
 
 
-def test_oauth_retry_generates_methods_from_every_page():
-    """A successful OAuth retry must use the same complete discovery path."""
-    request = httpx2.Request("POST", "https://mcp.example.test/mcp")
-    response = httpx2.Response(401, request=request)
-    unauthorized = httpx2.HTTPStatusError("unauthorized", request=request, response=response)
-
-    @asynccontextmanager
-    async def fail_to_connect():
-        """Simulate a server that requires OAuth authentication."""
-        raise unauthorized
-        yield  # pragma: no cover
-
-    first_client = SimpleNamespace(connect_to_server=fail_to_connect)
-
+def test_an_oauth_server_lists_every_page_through_its_one_provider_client(tmp_path, monkeypatch):
+    """The provider signs in within the requests: one client lists every page."""
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path))
     session = AsyncMock()
     session.list_tools.side_effect = [
         _page("page_one", next_cursor="cursor-2"),
         _page("page_two"),
     ]
-    refreshed_client = _client_for(session)
-    token = SimpleNamespace(token_type="Bearer", access_token="refreshed")
 
-    with (
-        patch(
-            "nooa.mcp.tool.create_mcp_client",
-            side_effect=[first_client, refreshed_client],
-        ),
-        patch("nooa.mcp.tool.handle_mcp_oauth", new=AsyncMock(return_value=token)),
-    ):
+    with patch("nooa.mcp.tool.create_mcp_client", return_value=_client_for(session)) as create:
         tool = MCPManager.create_from_server(
             "paged",
             url="https://mcp.example.test/mcp",
@@ -331,32 +311,34 @@ def test_oauth_retry_generates_methods_from_every_page():
             oauth_open_browser=False,
         )
 
+    assert create.call_count == 1
+    assert create.call_args.kwargs["auth"] is not None
+    assert create.call_args.kwargs["signin"] is not None
     assert tool._tool_method_names == frozenset(  # type: ignore[attr-defined]
         {"page_one", "page_two"}
     )
 
 
-def test_oauth_flow_uses_the_shared_discovery_deadline():
-    """OAuth must not reset or escape the overall discovery timeout."""
-    request = httpx2.Request("POST", "https://mcp.example.test/mcp")
-    response = httpx2.Response(401, request=request)
-    unauthorized = httpx2.HTTPStatusError("unauthorized", request=request, response=response)
+def test_oauth_flow_uses_the_shared_discovery_deadline(tmp_path, monkeypatch):
+    """A sign-in waiting for the person must not reset or escape the discovery timeout."""
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path))
+    waited = []
 
-    @asynccontextmanager
-    async def fail_to_connect():
-        """Simulate a server that requires OAuth authentication."""
-        raise unauthorized
-        yield  # pragma: no cover
+    def signing_in_client(**kwargs):
+        signin = kwargs["signin"]
 
-    async def wait_for_user(*args, **kwargs):
-        """Simulate an OAuth flow waiting indefinitely for user input."""
-        await asyncio.Event().wait()
+        @asynccontextmanager
+        async def connect():
+            """The provider's sign-in waits for the browser inside the opening."""
+            await signin.redirect("https://as.example.test/authorize?state=s")
+            waited.append(signin)
+            await signin.callback()
+            yield  # pragma: no cover
 
-    first_client = SimpleNamespace(connect_to_server=fail_to_connect)
+        return SimpleNamespace(connect_to_server=connect)
 
     with (
-        patch("nooa.mcp.tool.create_mcp_client", return_value=first_client),
-        patch("nooa.mcp.tool.handle_mcp_oauth", new=AsyncMock(side_effect=wait_for_user)) as oauth,
+        patch("nooa.mcp.tool.create_mcp_client", side_effect=signing_in_client),
         pytest.raises(RuntimeError, match="overall 0.02-second timeout"),
     ):
         MCPManager.create_from_server(
@@ -367,7 +349,8 @@ def test_oauth_flow_uses_the_shared_discovery_deadline():
             discovery_timeout=timedelta(milliseconds=20),
         )
 
-    oauth.assert_awaited_once()
+    assert len(waited) == 1
+    assert waited[0].url is None  # the deadline cancelled the waiting sign-in
 
 
 def test_oauth_timeout_cannot_exceed_discovery_timeout():

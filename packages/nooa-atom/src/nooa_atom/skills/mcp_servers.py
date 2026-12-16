@@ -796,6 +796,9 @@ class MCPServers:
                 headers=dict(config.get("headers") or {}),
                 transport=config["transport"],
                 tool_call_timeout=tool_call_timeout,
+                # Headers only: a 401 on a tool call must not fall back to an OAuth token
+                # cached for the same URL, nor refresh and write one.
+                use_oauth_cache=False,
             )
         )
         pending = _PendingSignIn(PastedSignIn(), opening, activate=True)
@@ -824,10 +827,6 @@ class MCPServers:
         if pending.stopped:
             # forget_auth ran while it opened: the server stays disconnected.
             raise _forgotten_while_connecting(name)
-        # Headers only: a 401 on a tool call must not fall back to an OAuth token
-        # cached for the same URL, nor refresh and write one.
-        if hasattr(tool, "_refresh_ctx"):
-            tool._refresh_ctx = {}
         return tool
 
     async def _discover(
@@ -875,7 +874,12 @@ class MCPServers:
             if tokens is not None and tokens.access_token:
                 headers["Authorization"] = f"Bearer {tokens.access_token}"
             listed = await MCPManager.create_url_server(
-                name, url, headers=headers, transport=transport, tool_call_timeout=tool_call_timeout
+                name,
+                url,
+                headers=headers,
+                transport=transport,
+                tool_call_timeout=tool_call_timeout,
+                use_oauth_cache=False,  # this listing uses the token just obtained, nothing else
             )
             # Same generated class, but its calls go through the OAuth provider,
             # which refreshes tokens and signs in again when the server asks.

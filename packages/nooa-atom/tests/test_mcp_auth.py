@@ -387,7 +387,7 @@ async def test_discovery_rejects_unsafe_refresh_without_sending_credentials(tmp_
             json={
                 "issuer": "https://unrelated.example/tenant" if failure == "issuer" else issuer,
                 "authorization_endpoint": f"{issuer}/authorize",
-                "token_endpoint": "https://token.example/exchange",
+                "token_endpoint": "https://issuer.example/tenant/exchange",
             },
         )
 
@@ -405,7 +405,7 @@ async def test_discovery_rejects_unsafe_refresh_without_sending_credentials(tmp_
 async def test_runtime_expiry_refresh_uses_sdk_client_auth_and_discovered_endpoint(tmp_path):
     url = "https://resource.example/mcp"
     issuer = "https://issuer.example/tenant"
-    token_endpoint = "https://token.example/exchange"
+    token_endpoint = "https://issuer.example/tenant/exchange"
     storage = FileTokenStorage(url, tmp_path / "tokens.json")
     await storage.set_client_info(
         OAuthClientInformationFull(

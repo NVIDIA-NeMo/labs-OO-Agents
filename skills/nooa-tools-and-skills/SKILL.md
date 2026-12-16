@@ -108,7 +108,7 @@ class ConfluenceAgent(Agent, llm=llm):
         ...
 ```
 
-MCP tools appear alongside regular methods — the LLM calls them like any other attribute. Servers are configured in `.mcp.json` (VS Code/Claude Code format). Transports: stdio, SSE, streamable-http; OAuth supported (`nooa.mcp.OAuthConfig`).
+MCP tools appear alongside regular methods — the LLM calls them like any other attribute. Servers are configured in `.mcp.json` (VS Code/Claude Code format). Transports: stdio, SSE, streamable-http; OAuth supported through the MCP SDK's provider (`nooa.mcp.oauth_provider`).
 
 Each returned `MCPTool` owns a client/connection. Treat it as stateful and keep
 it per agent instance, just like `ShellTools`. Over stdio and streamable HTTP
