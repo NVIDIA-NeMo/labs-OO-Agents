@@ -7,7 +7,16 @@ import asyncio
 import pytest
 from acp import RequestError, text_block
 from acp.schema import AgentMessageChunk
-from atom_test_agents import ModelFactory, plain_agent_factory, reply, until
+from atom_test_agents import ModelFactory as CustomModelFactory
+from atom_test_agents import plain_agent_factory, reply, until
+from nooa_atom.workspace.models import WorkspaceModelFactory
+
+
+class ModelFactory(CustomModelFactory):
+    """Fake clients with the standard workspace factory availability policy."""
+
+    def model_available(self, alias, workspace):
+        return WorkspaceModelFactory(self).model_available(alias, workspace)
 
 
 @pytest.fixture
@@ -47,7 +56,8 @@ async def test_removed_alias_rejects_every_prompt_without_admitting_it(
     for _ in range(2):
         with pytest.raises(RequestError) as caught:
             await adapter.prompt(session_id, [text_block("Do not queue me")])
-        assert caught.value.code == -32600
+        assert caught.value.code == -32000
+        assert caught.value.data == {"reason": "model_selection_required"}
         assert str(caught.value) == (
             "This session's model, 'retired', is no longer configured. Choose a model to continue."
         )
@@ -219,3 +229,197 @@ async def test_model_bound_command_errors_while_local_commands_still_work(
     response = await adapter.prompt(session_id, [text_block("/connect")])
     assert response.stop_reason == "end_turn"
     assert all(not llm.calls for llm in factory.made)
+
+
+@pytest.mark.parametrize("name", ["retired", "openai/gpt-4o", "gpt-4o", "custom-alias"])
+async def test_unlisted_launch_passthrough_and_custom_models_remain_usable(
+    make_adapter, workspace, name
+):
+    factory = CustomModelFactory({name: [[], [], [reply("Still available")]]})
+    build = (
+        factory
+        if name == "custom-alias"
+        else WorkspaceModelFactory(factory, launch_model=name if name == "retired" else None)
+    )
+    adapter = await make_adapter(plain_agent_factory, llm_factory=build, model=name)
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    await adapter.close_session(session_id)
+    await adapter.load_session(str(workspace), session_id)
+    session = adapter.session(session_id)
+    assert session.model_selection_notice is None
+    await adapter.set_config_option("model", session_id, name)
+    assert not session._agent.turns.paused
+    result = await adapter.prompt(session_id, [text_block("Continue")])
+    assert result.stop_reason == "end_turn"
+    assert len(factory.made[-1].calls) == 1
+
+
+@pytest.mark.parametrize("pause", ["host", "recording", "dispatch"])
+async def test_selecting_model_preserves_unrelated_pause(
+    make_adapter, workspace, configured, pause
+):
+    factory = ModelFactory()
+    session_id = await saved_session(make_adapter, workspace, factory)
+    adapter = await make_adapter(plain_agent_factory, llm_factory=factory)
+    await adapter.load_session(str(workspace), session_id)
+    session = adapter.session(session_id)
+    session.require_model_selection()
+    error = RuntimeError("Independent failure")
+    if pause == "host":
+        session.pause_dispatch()
+    elif pause == "recording":
+        session._recording_error = error
+    else:
+        session._agent.turns.dispatch_error = error
+    await session.set_model("replacement")
+    assert session._agent.turns.paused
+    if pause == "recording":
+        assert session._recording_error is error
+    elif pause == "dispatch":
+        assert session._agent.turns.dispatch_error is error
+
+
+@pytest.mark.parametrize("warm", [False, True])
+async def test_config_load_failure_is_retryable_and_never_called_a_missing_model(
+    make_adapter, workspace, monkeypatch, warm
+):
+    from nooa_atom.workspace import models
+
+    path = workspace / ".nooa" / "llm_config.yaml"
+    path.parent.mkdir(exist_ok=True)
+    healthy = "models:\n  healthy:\n    model_name: openai/gpt-4o\n"
+    path.write_text(healthy, encoding="utf-8")
+    factory = CustomModelFactory({"healthy": [[], [reply("Recovered")]]})
+    adapter = await make_adapter(
+        plain_agent_factory, llm_factory=WorkspaceModelFactory(factory), model="healthy"
+    )
+    session_id = (await adapter.new_session(str(workspace))).session_id
+    await adapter.close_session(session_id)
+    if warm:
+        assert "healthy" in models.workspace_models(workspace)
+    path.write_text("models: [", encoding="utf-8")
+    for _ in range(2):
+        with pytest.raises(RequestError) as caught:
+            await adapter.load_session(str(workspace), session_id)
+        assert caught.value.code == -32000
+        assert caught.value.data == {"reason": "model_configuration_error"}
+        assert "Repair the file and try again" in str(caught.value)
+        assert "no longer configured" not in str(caught.value)
+        assert adapter.session(session_id) is None
+    assert len(factory.made) == 1  # failure before building or acquiring a client
+    path.write_text(healthy, encoding="utf-8")
+    await adapter.load_session(str(workspace), session_id)
+    assert adapter.session(session_id).model_selection_notice is None
+    result = await adapter.prompt(session_id, [text_block("Continue")])
+    assert result.stop_reason == "end_turn"
+
+
+async def test_original_model_can_be_selected_after_config_is_repaired(
+    make_adapter, workspace, configured
+):
+    factory = ModelFactory()
+    session_id = await saved_session(make_adapter, workspace, factory)
+    del configured["retired"]
+    adapter = await make_adapter(plain_agent_factory, llm_factory=factory)
+    await adapter.load_session(str(workspace), session_id)
+    configured["retired"] = {}
+    await adapter.set_config_option("model", session_id, "retired")
+    assert adapter.session(session_id).model_selection_notice is None
+
+
+async def test_host_pause_before_start_survives_model_selection(make_session):
+    session, _ = make_session(start=False)
+    session._llm_factory = CustomModelFactory()
+    session.info.model = "retired"
+    session.require_model_selection()
+    session.pause_dispatch()
+    session.start()
+    await session.set_model("replacement")
+    assert session._agent.turns.paused
+    session.resume_dispatch()
+    assert not session._agent.turns.paused
+
+
+async def test_close_during_selection_does_not_resume_or_fail_after_saving_model(
+    make_session, monkeypatch
+):
+    session, _ = make_session()
+    factory = CustomModelFactory()
+    session._llm_factory = factory
+    session.info.model = "retired"
+    session.require_model_selection()
+    previous = factory("previous", session.options.workspace)
+    closing_old, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_close():
+        closing_old.set()
+        await release.wait()
+        previous.closed = True
+
+    monkeypatch.setattr(previous, "aclose", slow_close)
+    session._pending_model = ("previous", previous)
+    resumed = []
+    monkeypatch.setattr(session._agent.turns, "resume", lambda: resumed.append(True))
+    selecting = asyncio.create_task(session.set_model("replacement"))
+    await closing_old.wait()
+    closing = asyncio.create_task(session.close())
+    await until(lambda: session.closing)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(selecting, closing), 10)
+    assert not resumed
+    assert session.info.model == "replacement"
+    assert all(llm.closed for llm in factory.made)
+
+
+@pytest.mark.parametrize("path", ["command", "confirmation", "title", "system"])
+async def test_all_admission_errors_use_one_protocol_mapping(
+    make_adapter, workspace, configured, monkeypatch, client, path
+):
+    from types import SimpleNamespace
+
+    from nooa_atom.session.items import CommandConfirm, CommandInfo, CommandResult
+
+    factory = ModelFactory()
+    session_id = await saved_session(make_adapter, workspace, factory)
+    adapter = await make_adapter(plain_agent_factory, llm_factory=factory)
+    await adapter.load_session(str(workspace), session_id)
+    session = adapter.session(session_id)
+    before = adapter.registry_for(workspace).store.load_rows(session_id)
+
+    async def submit(*args):
+        session.require_model_selection()
+        await session.submit(
+            "Do not admit", channel="system_messages" if path == "system" else "user_messages"
+        )
+        return CommandResult(text="Unreachable")
+
+    async def confirm(*args):
+        return CommandResult(
+            text="Confirm",
+            confirm=CommandConfirm(
+                id="confirmation", title="Confirm", question="Run?", review="A test action"
+            ),
+        )
+
+    if path == "title":
+        # Model state changes after the prompt's initial check but before title admission.
+        monkeypatch.setattr(adapter, "_request_title", submit)
+        text = "First prompt"
+    else:
+        session.require_model_selection()
+        monkeypatch.setattr(session, "commands", lambda: [CommandInfo(name="test")])
+        monkeypatch.setattr(
+            session, "invoke_command", confirm if path == "confirmation" else submit
+        )
+        if path == "confirmation":
+            client.permission_answers = [
+                SimpleNamespace(outcome=SimpleNamespace(outcome="selected", option_id="approve"))
+            ]
+            monkeypatch.setattr(session, "answer_command", submit)
+        text = "/test"
+    with pytest.raises(RequestError) as caught:
+        await adapter.prompt(session_id, [text_block(text)])
+    assert caught.value.code == -32000
+    assert caught.value.data == {"reason": "model_selection_required"}
+    assert "'retired'" in str(caught.value)
+    assert adapter.registry_for(workspace).store.load_rows(session_id) == before

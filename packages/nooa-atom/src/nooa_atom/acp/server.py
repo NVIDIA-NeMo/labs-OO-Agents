@@ -17,8 +17,9 @@ import logging
 import re
 import signal
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, nullcontext, suppress
+from functools import wraps
 from pathlib import Path
 from string import Formatter
 from types import SimpleNamespace
@@ -101,6 +102,7 @@ from nooa_atom.session.registry import ChildActiveElsewhereError, SessionRegistr
 from nooa_atom.session.session import (
     PASTED_SIGN_IN_MEDIA_NOTE,
     ItemWithdrawnError,
+    ModelSelectionRequiredError,
     Session,
     SessionClosedError,
     TurnFailedError,
@@ -113,6 +115,7 @@ from nooa_atom.session.store import (
     sessions_root,
 )
 from nooa_atom.session.tracing import trace_in_relay
+from nooa_atom.workspace.models import ModelConfigurationError
 from nooa_atom.workspace.settings import load_acp_verbosity, write_settings_updates
 
 _VERBOSITY_HELP = (
@@ -353,6 +356,24 @@ def model_aliases(workspace: Path) -> list[str]:
         return []
 
 
+def _model_errors[**P, T](method: Callable[P, Awaitable[T]]) -> Callable[P, Awaitable[T]]:
+    """Map model state/configuration errors consistently at ACP boundaries."""
+
+    @wraps(method)
+    async def call(*args: P.args, **kwargs: P.kwargs) -> T:
+        try:
+            return await method(*args, **kwargs)
+        except (ModelSelectionRequiredError, ModelConfigurationError) as exc:
+            reason = (
+                "model_selection_required"
+                if isinstance(exc, ModelSelectionRequiredError)
+                else "model_configuration_error"
+            )
+            raise RequestError(-32000, str(exc), {"reason": reason}) from None
+
+    return call
+
+
 class AtomACPAgent:
     """One ACP connection's view of the sessions this process runs.
 
@@ -505,6 +526,7 @@ class AtomACPAgent:
 
     # ---- new -----------------------------------------------------------
 
+    @_model_errors
     async def new_session(
         self,
         cwd: str,
@@ -546,6 +568,7 @@ class AtomACPAgent:
 
     # ---- load ----------------------------------------------------------
 
+    @_model_errors
     async def load_session(
         self,
         cwd: str,
@@ -574,10 +597,6 @@ class AtomACPAgent:
         attached: list[ACPEventBridge] = []
 
         async def prepare(session: Session) -> None:
-            if session.info.model and session.info.model not in model_aliases(
-                session.options.workspace
-            ):
-                session.require_model_selection()
             _trace_as(session)
             trace_in_relay(session)
             bridge = self._attach(session)
@@ -695,6 +714,7 @@ class AtomACPAgent:
             await bridge.close()
         return {}
 
+    @_model_errors
     async def _inject(self, params: dict[str, Any]) -> dict[str, Any]:
         """``_nooa/session/inject``: ``{sessionId, mode: "queue"|"steer", prompt|text}``.
 
@@ -718,7 +738,6 @@ class AtomACPAgent:
         elif not text.strip():
             raise RequestError.invalid_params({"reason": "Prompt text must not be empty"})
         session, _bridge = self._followed(session_id)
-        _check_model_selection(session)
         slash = _slash_invocation(text)
         if slash is not None and slash[0] == "verbosity":
             raise RequestError.invalid_params(
@@ -734,6 +753,7 @@ class AtomACPAgent:
         self._injects.setdefault(session_id, {})[receipt.item_id] = receipt
         return {"messageId": receipt.item_id, "delivered": receipt.delivered}
 
+    @_model_errors
     async def _pool_steer(
         self, params: dict[str, Any], dialect: PoolDialect | None = None
     ) -> dict[str, Any]:
@@ -778,7 +798,6 @@ class AtomACPAgent:
             raise RequestError.invalid_params(
                 {"reason": "A slash command cannot steer a turn; send it after the turn ends"}
             )
-        _check_model_selection(session)
         # Only a valid steer says which dialect the client speaks.
         if dialect is not None:
             self._use_pool_dialect(dialect)
@@ -850,6 +869,7 @@ class AtomACPAgent:
 
     # ---- prompt and cancel ---------------------------------------------
 
+    @_model_errors
     async def prompt(self, session_id: str, prompt: list[Any], **kwargs: Any) -> PromptResponse:
         """Run a prompt; it stays open while a sign-in dialog it started is open.
 
@@ -898,7 +918,7 @@ class AtomACPAgent:
                 handled = await self._run_command(session, bridge, *slash)
                 if handled is not None:
                     return handled
-            _check_model_selection(session)
+            session.check_model_selection()
             if not await self._ask_trust(session, bridge):
                 await bridge.flush()
                 return PromptResponse(stop_reason="cancelled")
@@ -1469,6 +1489,7 @@ class AtomACPAgent:
                 return PromptResponse(stop_reason="max_turn_requests")
         raise RequestError(-32603, message, {"details": message}) from exc
 
+    @_model_errors
     async def _run_command(
         self, session: Session, bridge: ACPEventBridge, name: str, raw_args: str
     ) -> PromptResponse | None:
@@ -1516,7 +1537,13 @@ class AtomACPAgent:
             if exc.hint:
                 message += f"\n\nUsage: `/{name} {exc.hint}`"
             return await self._say(bridge, message)
-        except (GenerationError, SessionClosedError, TurnFailedError):
+        except (
+            GenerationError,
+            SessionClosedError,
+            TurnFailedError,
+            ModelSelectionRequiredError,
+            ModelConfigurationError,
+        ):
             raise
         except Exception as exc:
             # Command bodies are third-party code from workspace and installed
@@ -1528,7 +1555,7 @@ class AtomACPAgent:
         if result.confirm is not None:
             return await self._confirm_command(session, bridge, result)
         if result.output_to_agent:
-            _check_model_selection(session)
+            session.check_model_selection()
             if not result.text.strip():
                 # An empty message would spend a turn on nothing (and some
                 # providers reject empty content); ending silently hides that
@@ -1542,6 +1569,7 @@ class AtomACPAgent:
             return await self._finish(session, bridge, receipt.item_id)
         return await self._say(bridge, result.text)
 
+    @_model_errors
     async def _confirm_command(
         self, session: Session, bridge: ACPEventBridge, result: CommandResult
     ) -> PromptResponse:
@@ -1590,6 +1618,8 @@ class AtomACPAgent:
         )
         try:
             answered = await session.answer_command(confirm.id, yes)
+        except (ModelSelectionRequiredError, ModelConfigurationError):
+            raise
         except Exception as exc:
             logger.warning(
                 "A command's confirmation failed in session %s", session.id, exc_info=True
@@ -1730,6 +1760,7 @@ class AtomACPAgent:
         await session.set_mode(mode_id)
         return SetSessionModeResponse()
 
+    @_model_errors
     async def set_config_option(
         self, config_id: str, session_id: str, value: str | bool, **kwargs: Any
     ) -> SetSessionConfigOptionResponse:
@@ -1762,6 +1793,8 @@ class AtomACPAgent:
             await session.set_model(value)
         except SessionClosedError:
             raise RequestError.resource_not_found(session_id) from None
+        except (ModelSelectionRequiredError, ModelConfigurationError):
+            raise
         except Exception as exc:
             raise RequestError.invalid_params(
                 {"configId": config_id, "value": value, "reason": str(exc)}
@@ -2167,12 +2200,6 @@ async def _discard_empty(registry: SessionRegistry, session_id: str) -> None:
         await registry.delete(session_id, keep_files=False)
     except Exception:
         logger.warning("Session %s: could not remove its empty file", session_id, exc_info=True)
-
-
-def _check_model_selection(session: Session) -> None:
-    """Expose the missing saved alias as an actionable protocol error."""
-    if notice := getattr(session, "model_selection_notice", None):
-        raise RequestError(-32600, notice)
 
 
 def _load_error(session_id: str, exc: BaseException) -> BaseException:

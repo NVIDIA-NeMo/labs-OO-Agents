@@ -133,3 +133,20 @@ def test_nooa_atom_runs():
     result = subprocess.run([path, "atom", "--help"], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     assert "Serve NOOA Atom over ACP" in result.stdout
+
+
+def test_default_factory_availability_accepts_launch_and_provider_names(served, tmp_path):
+    assert _invoke([]).exit_code == 0
+    factory = served["llm_factory"]
+    assert factory.model_available("m", tmp_path)  # explicit NOOA_MODEL
+    assert factory.model_available("openai/gpt-4o", tmp_path)
+    assert factory.model_available("gpt-4o", tmp_path)
+    assert not factory.model_available("removed-alias", tmp_path)
+
+
+def test_custom_factory_keeps_its_own_model_resolution(served):
+    def custom(alias, workspace):
+        return alias
+
+    assert _invoke([], obj={"llm_factory": custom}).exit_code == 0
+    assert served["llm_factory"] is custom

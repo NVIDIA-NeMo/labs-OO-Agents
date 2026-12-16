@@ -20,7 +20,7 @@ from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel
 
@@ -140,6 +140,19 @@ class SessionClosedError(RuntimeError):
 
 class ModelSelectionRequiredError(ValueError):
     """The saved model is unavailable; the user must choose a configured alias."""
+
+
+@runtime_checkable
+class ModelAvailability(Protocol):
+    """Optional factory contract: only False proves a model cannot resolve.
+
+    A factory without this hook remains authoritative for every name it builds.
+    Configuration/credential errors must raise rather than return False.
+    """
+
+    def __call__(self, alias: str | None, workspace: Path) -> Any: ...
+
+    def model_available(self, alias: str, workspace: Path) -> bool: ...
 
 
 def type_name(value: Any) -> str:
@@ -312,6 +325,7 @@ class Session:
         handle: SessionHandle,
         owned_llm: Any = None,
         llm_factory: Callable[[str | None, Path], Any] | None = None,
+        model_available: Callable[[str, Path], bool] | None = None,
         before_close: Callable[[], Awaitable[None]] | None = None,
         llm_in_use: Callable[[Any], bool] | None = None,
     ) -> None:
@@ -345,8 +359,10 @@ class Session:
         # Whether another live session uses a client; the registry sets it.
         self.llm_in_use: Callable[[Any], bool] = llm_in_use or (lambda _llm: False)
         self._llm_factory = llm_factory
+        self._model_available = model_available
         self._pending_model: tuple[str, Any] | None = None  # (alias, built client)
         self._missing_model: str | None = None
+        self._dispatch_paused = False
         # Questions commands asked the person (CommandResult.confirm), by id,
         # until the host answers them with answer_command().
         self._command_confirms: dict[str, Any] = {}
@@ -455,8 +471,8 @@ class Session:
             if self.options.experimental_done_reflection
             else None,
         )
-        if self._missing_model is not None:
-            self.pause_dispatch()
+        if self._missing_model is not None or self._dispatch_paused:
+            self._agent.turns.pause()
 
     async def _after_turn_settled(self, event: TurnSettled) -> None:
         # _settle set this only after successful delivery and durable settlement.
@@ -615,6 +631,7 @@ class Session:
         Synchronous, so a caller can fence several sessions before its first await;
         ``resume_dispatch`` lifts the gate, ``close`` makes it permanent.
         """
+        self._dispatch_paused = True
         self._agent.turns.pause()
 
     def resume_dispatch(self) -> None:
@@ -627,6 +644,7 @@ class Session:
         self.check_model_selection()
         self._admit_leftover_steers()  # repaired ledger: explicit buffered-steer retry
         self._recording_error = None
+        self._dispatch_paused = False
         self._agent.turns.resume()
 
     async def submit(
@@ -1435,7 +1453,7 @@ class Session:
         """
         self._missing_model = self.info.model
         if self._started:
-            self.pause_dispatch()
+            self._agent.turns.pause()
 
     def check_model_selection(self) -> None:
         """Reject work while a missing saved model awaits explicit selection."""
@@ -1469,13 +1487,14 @@ class Session:
         if self._llm_factory is None:
             raise RuntimeError("set_model() needs the registry's llm_factory to build clients")
         self._ensure_open()
-        if self._missing_model is not None:
-            from nooa_atom.workspace.models import workspace_models
-
-            if alias not in workspace_models(self.options.workspace):
-                raise ValueError(
-                    f"Model alias {alias!r} is not configured. Choose a configured model."
-                )
+        if (
+            self._missing_model is not None
+            and self._model_available is not None
+            and not self._model_available(alias, self.options.workspace)
+        ):
+            raise ValueError(
+                f"Model {alias!r} is not available. Choose a configured or provider model."
+            )
         client = self._llm_factory(alias, self.options.workspace)
         # Own immediately: a metadata write failure must not orphan this client.
         self._retired_llms.append(client)
@@ -1489,12 +1508,20 @@ class Session:
         if previous is not None:
             self._retired_llms.append(previous[1])
             await _aclose(previous[1])
-            self._retired_llms.remove(previous[1])
+            # Concurrent close may already have taken this ownership list.
+            with suppress(ValueError):
+                self._retired_llms.remove(previous[1])
         self._emit(ModelChangedUpdate(session_id=self.id, model=alias))
         if self._missing_model is not None:
             self._missing_model = None
-            if self._started:
-                self.resume_dispatch()
+            if (
+                self._started
+                and not self.closing
+                and not self._dispatch_paused
+                and self._recording_error is None
+                and self._agent.turns.dispatch_error is None
+            ):
+                self._agent.turns.resume()
 
     async def _apply_pending_model(self) -> None:
         pending, self._pending_model = self._pending_model, None

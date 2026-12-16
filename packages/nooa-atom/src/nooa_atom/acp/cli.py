@@ -257,9 +257,12 @@ def command(
         return models.workspace_llm_client(name, workspace, client_type=client_type, **overrides)
 
     # A test script can run this command with its own model factory.
+    from nooa_atom.workspace.models import WorkspaceModelFactory
+
     obj = ctx.obj if isinstance(ctx.obj, dict) else {}
     run(
-        llm_factory=obj.get("llm_factory") or llm_factory,
+        llm_factory=obj.get("llm_factory")
+        or WorkspaceModelFactory(llm_factory, launch_model=model),
         model=model,
         agent_spec=agent_spec,
         sessions_dir=sessions_dir,

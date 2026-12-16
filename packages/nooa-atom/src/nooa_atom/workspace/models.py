@@ -22,18 +22,57 @@ removed or changed.
 
 from __future__ import annotations
 
-import logging
 import os
+from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-logger = logging.getLogger(__name__)
 
 _ENV_VAR = "NEMO_OO_LLM_CONFIG"
 
 _cache: dict[Path, tuple[tuple[Any, ...], dict[str, dict[str, Any]]]] = {}
 """By resolved workspace: the files' stamp and the merged entries read from them."""
+
+
+class ModelConfigurationError(ValueError):
+    """Model configuration could not be read; retry after repairing the file."""
+
+
+@dataclass
+class WorkspaceModelFactory:
+    """A workspace client builder with an explicit availability policy.
+
+    Configured aliases, the explicit launch model and LiteLLM provider names
+    are available. A custom factory without ``model_available`` decides for
+    itself which names it can build; the session never consults picker aliases.
+    """
+
+    build: Callable[[str | None, Path], Any]
+    launch_model: str | None = None
+
+    def __call__(self, alias: str | None, workspace: Path) -> Any:
+        """Build the client using the host's normal routing and overrides."""
+        return self.build(alias, workspace)
+
+    def model_available(self, alias: str, workspace: Path) -> bool:
+        """Check resolution locally, without sending a model request.
+
+        Configuration failures propagate separately from a definitive missing
+        alias. The provider lookup also accepts known bare names such as gpt-4o.
+        """
+        from litellm import get_llm_provider
+        from litellm.exceptions import BadRequestError
+
+        if alias in workspace_models(workspace) or alias == self.launch_model:
+            return True
+        try:
+            get_llm_provider(alias)
+        except BadRequestError as exc:
+            if "LLM Provider NOT provided" in str(exc):
+                return False
+            raise
+        return True
 
 
 def workspace_config_file(workspace: Path) -> Path:
@@ -71,25 +110,39 @@ def llm_config_files(workspace: Path) -> list[Path]:
 
 
 def _stamp(files: list[Path]) -> tuple[Any, ...]:
-    stamp: list[tuple[str, int, int]] = []
+    stamp: list[tuple[str, int, int, int]] = []
     for path in files:
         with suppress(OSError):
             status = path.stat()
-            stamp.append((str(path), status.st_mtime_ns, status.st_size))
+            stamp.append((str(path), status.st_mtime_ns, status.st_ctime_ns, status.st_size))
     return tuple(stamp)
 
 
 def _read_models(path: Path) -> dict[str, Any]:
-    """The ``models`` mapping of one file; empty (with a warning) when unreadable."""
+    """Read one ``models`` mapping; never turn a broken file into an empty one."""
     import yaml
 
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        logger.warning("Could not read model configuration %s: %s", path, exc)
-        return {}
-    models = data.get("models") if isinstance(data, dict) else None
-    return models if isinstance(models, dict) else {}
+        raise ModelConfigurationError(
+            f"Could not read model configuration {path}. Repair the file and try again."
+        ) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("models", {}), dict):
+        raise ModelConfigurationError(
+            f"Invalid model configuration {path}: expected a mapping with a models mapping. "
+            "Repair the file and try again."
+        )
+    models = data.get("models", {})
+    if any(
+        not isinstance(name, str) or (entry is not None and not isinstance(entry, dict))
+        for name, entry in models.items()
+    ):
+        raise ModelConfigurationError(
+            f"Invalid model configuration {path}: model aliases must map to entries or null. "
+            "Repair the file and try again."
+        )
+    return models
 
 
 def workspace_models(workspace: Path) -> dict[str, dict[str, Any]]:

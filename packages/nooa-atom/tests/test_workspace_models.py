@@ -140,3 +140,62 @@ async def test_a_headless_registry_builds_a_workspace_only_alias(workspace, tmp_
         assert root.model_info().reasoning_levels == ["low", "high"]
     finally:
         await registry.close_all()
+
+
+@pytest.mark.parametrize("content", ["models: [", "models: []", "[not, a, mapping]"])
+def test_bad_model_config_is_distinct_from_missing_alias_and_recovers(workspace, content):
+    path = write_models(workspace_file(workspace), healthy="openai/gpt-4o")
+    assert "healthy" in workspace_models(workspace)
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="model configuration"):
+        workspace_models(workspace)
+    write_models(path, healthy="openai/gpt-4o")
+    assert "healthy" in workspace_models(workspace)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_unreadable_config_is_not_cached_as_empty(workspace, monkeypatch, warm):
+    path = write_models(workspace_file(workspace), healthy="openai/gpt-4o")
+    if warm:
+        assert "healthy" in workspace_models(workspace)
+    # Invalidate a warm cache before simulating a failed read.
+    write_models(path, healthy="openai/gpt-4o", added="openai/gpt-4o")
+    read_text = Path.read_text
+
+    def unreadable(self, *args, **kwargs):
+        if self == path.resolve():
+            raise PermissionError("Temporarily unreadable")
+        return read_text(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", unreadable)
+        with pytest.raises(ValueError, match="model configuration"):
+            workspace_models(workspace)
+    assert "healthy" in workspace_models(workspace)
+
+
+def test_valid_empty_mapping_and_null_alias_removal_are_preserved(workspace, _user_dir):
+    write_models(_user_dir / "llm_config.yaml", retired="openai/gpt-4o")
+    path = workspace_file(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("models:\n  retired: null\n", encoding="utf-8")
+    assert "retired" not in workspace_models(workspace)
+    path.write_text("models: {}\n", encoding="utf-8")
+    assert "retired" in workspace_models(workspace)
+
+
+def test_provider_lookup_errors_keep_their_own_diagnosis(workspace, monkeypatch):
+    import litellm
+    from litellm.exceptions import BadRequestError
+    from nooa_atom.workspace.models import WorkspaceModelFactory
+
+    error = BadRequestError("Missing API key", model="openai/model", llm_provider="openai")
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(litellm, "get_llm_provider", fail)
+    factory = WorkspaceModelFactory(lambda alias, workspace: None)
+    with pytest.raises(BadRequestError, match="Missing API key") as caught:
+        factory.model_available("openai/model", workspace)
+    assert caught.value is error

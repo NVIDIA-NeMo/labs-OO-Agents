@@ -51,7 +51,7 @@ from nooa_atom.session.loader import AgentFactory, load_typed
 from nooa_atom.session.names import ROOT_PATH, child_path, is_valid_name
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.port import install_port
-from nooa_atom.session.session import Session, SessionClosedError
+from nooa_atom.session.session import ModelAvailability, Session, SessionClosedError
 from nooa_atom.session.store import (
     InvalidSessionIdError,
     SessionHandle,
@@ -136,6 +136,11 @@ class SessionRegistry:
         ``model_alias`` is ``options.model``, or ``None`` for the factory's
         default. The session owns that client and closes it. When the client
         has a non-empty ``alias`` attribute, it is recorded as ``info.model``.
+
+        A factory may implement ``ModelAvailability.model_available`` to
+        identify removed aliases on load. Only False gates a saved model;
+        errors retain their own diagnosis. Without that hook, the factory
+        remains the authority for every name it successfully builds.
         """
         self.store = store
         self.llm_factory = llm_factory
@@ -301,6 +306,20 @@ class SessionRegistry:
         # parent's call stack or LLM inheritance.
         owned_llm = None
         build_options = options
+        model_available = (
+            self.llm_factory.model_available
+            if isinstance(self.llm_factory, ModelAvailability)
+            else None
+        )
+        # Check before acquiring a client: an unreadable configuration must
+        # retain its own diagnosis and must not leak a half-built client.
+        missing_model = (
+            restore
+            and options.llm is None
+            and options.model is not None
+            and model_available is not None
+            and not model_available(options.model, options.workspace)
+        )
         if options.llm is None and self.llm_factory is not None:
             # A None model asks the factory for its default; the session owns
             # the client either way and closes it.
@@ -322,6 +341,7 @@ class SessionRegistry:
             handle=handle,
             owned_llm=owned_llm,
             llm_factory=self.llm_factory,
+            model_available=model_available,
             before_close=lambda: self._close_children(handle.id),
             llm_in_use=lambda llm: any(
                 other.id != handle.id and other.options.llm is llm
@@ -331,6 +351,8 @@ class SessionRegistry:
         resolved = getattr(owned_llm, "alias", None)
         if isinstance(resolved, str) and resolved:
             session.info.model = resolved
+        if missing_model:
+            session.require_model_selection()
         install_port(agent, session, self)
         return session
 

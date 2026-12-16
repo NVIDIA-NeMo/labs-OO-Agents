@@ -20,7 +20,7 @@ from nooa_atom.agent.slash_commands import SlashCommand
 from nooa_atom.session.loader import load_agent_class
 from nooa_atom.skills.reflection import CORE_BLOCKS, Reflection
 from nooa_atom.workspace.controls import behavior_commands
-from nooa_atom.workspace.models import workspace_llm_client
+from nooa_atom.workspace.models import WorkspaceModelFactory, workspace_llm_client
 from nooa_atom.workspace.options import AtomOptions, configure_session_skills
 
 if TYPE_CHECKING:
@@ -172,4 +172,4 @@ def default_llm_factory(*, workspace_default: str | None = None) -> LLMFactory:
         name = alias or workspace_default or AtomOptions.load(workspace).default_model
         return workspace_llm_client(name, workspace)
 
-    return make
+    return WorkspaceModelFactory(make, launch_model=workspace_default)
