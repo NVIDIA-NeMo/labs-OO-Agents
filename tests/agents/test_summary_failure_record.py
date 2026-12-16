@@ -1,0 +1,338 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Every failed automatic summary leaves a durable SummaryFailed record of why."""
+
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+
+from nooa import Agent, strategy
+from nooa.agents import TokenBudgetSummarizer
+from nooa.config import CodeActConfig
+from nooa.config.summarizer_config import TokenBudgetConfig
+from nooa.context_view import is_model_visible
+from nooa.errors import GenerationError
+from nooa.events import Message, SummaryFailed
+from nooa.runtime.event_backend import InMemoryBackend
+from nooa.runtime.middleware import LLMCallContext
+from nooa.storage.sqlite import SQLiteEventBackend
+from nooa.strategies.codeact import CodeActStrategy
+from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage, ToolCall
+
+TOOLS = [{"type": "function", "function": {"name": "python_cell", "parameters": {}}}]
+
+
+def cell(code, call_id="c", name="python_cell"):
+    return ToolCall(id=call_id, name=name, arguments=json.dumps({"code": code}))
+
+
+def failures(agent):
+    return [event for event in agent.event_manager.values() if isinstance(event, SummaryFailed)]
+
+
+def install(agent_messages=4):
+    agent = Agent(llm=FakeLLMClient())
+    for index in range(agent_messages):
+        agent.event_manager.add(Message(content=f"fact {index}"))
+    summarizer = TokenBudgetSummarizer.install(
+        agent, config=TokenBudgetConfig(max_tokens=100, preserve_recent=1)
+    )
+    return agent, summarizer
+
+
+async def run_cached(agent, summarizer, replies, *, tools=True):
+    """One over-budget parent call whose request carries the whole history (cached path)."""
+    agent.llm.acall = AsyncMock(side_effect=replies)
+    ctx = LLMCallContext(
+        agent=agent,
+        runtime=agent.runtime,
+        client=agent.llm,
+        messages=[{"role": "user", "content": "parent"}],
+        params={"tools": TOOLS, "tool_choice": "auto"} if tools else {},
+        event_ids=frozenset(event.id for event in agent.event_manager.values()),
+    )
+
+    async def dispatch(request):
+        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=1000))
+        return request
+
+    await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+    summarizer._apply_pending_summary()
+
+
+async def test_length_cut_reply_records_finish_reason_and_usage():
+    agent, summarizer = install()
+    try:
+        await run_cached(
+            agent,
+            summarizer,
+            [
+                LLMResponse(
+                    content="partial",
+                    finish_reason="length",
+                    usage=LLMUsage(input_tokens=900, output_tokens=4096),
+                )
+            ],
+        )
+        [failure] = failures(agent)
+        assert failure.path == "cached"
+        assert failure.reason == "length"
+        assert (failure.start_tag, failure.end_tag) == ("1", "3")
+        assert failure.finish_reason == "length"
+        assert (failure.input_tokens, failure.output_tokens) == (900, 4096)
+        assert failure.content_chars == len("partial")
+        assert failure.retried is False and failure.retry_outcome is None
+        assert (failure.consecutive_failures, failure.pause_calls) == (1, 0)
+        assert failure.exception_type == "nooa.agents.summarization.SummaryAttemptError"
+        assert failure.message == "Summary response did not complete"
+        assert not is_model_visible(failure)
+    finally:
+        await agent.aclose()
+
+
+async def test_cell_reply_then_empty_retry_records_both_attempts():
+    agent, summarizer = install()
+    code = "print(states)\nreturn_result(Done(message='x'))  " + "#" * 400
+    try:
+        await run_cached(
+            agent,
+            summarizer,
+            [
+                LLMResponse(tool_calls=[cell(code)], finish_reason="tool_calls"),
+                LLMResponse(content="  ", usage=LLMUsage(input_tokens=10, output_tokens=1)),
+            ],
+        )
+        assert agent.llm.acall.call_args_list[1].kwargs["tool_choice"] == "none"
+        [failure] = failures(agent)
+        assert failure.reason == "empty"
+        assert failure.retried is True
+        assert failure.first_reason == "tool_call"
+        assert failure.retry_outcome == "empty"
+        assert failure.content_chars == 2 and failure.output_tokens == 1
+    finally:
+        await agent.aclose()
+
+
+async def test_cell_reply_twice_records_tool_call_names_and_code_preview():
+    agent, summarizer = install()
+    code = "x = compute()\n" + "y" * 500
+    try:
+        await run_cached(
+            agent,
+            summarizer,
+            [
+                LLMResponse(tool_calls=[cell(code)], finish_reason="tool_calls"),
+                LLMResponse(tool_calls=[cell(code)], finish_reason="tool_calls"),
+            ],
+        )
+        [failure] = failures(agent)
+        assert failure.reason == "tool_call"
+        assert (failure.retried, failure.first_reason, failure.retry_outcome) == (
+            True,
+            "tool_call",
+            "tool_call",
+        )
+        assert failure.tool_calls == [{"name": "python_cell", "arguments": code[:200]}]
+        assert failure.message == "Summary requested executable tools"
+    finally:
+        await agent.aclose()
+
+
+async def test_empty_reply_without_tools_records_empty():
+    agent, summarizer = install()
+    try:
+        await run_cached(agent, summarizer, [LLMResponse(content="")], tools=False)
+        [failure] = failures(agent)
+        assert (failure.reason, failure.retried, failure.content_chars) == ("empty", False, 0)
+    finally:
+        await agent.aclose()
+
+
+async def test_client_exception_records_type_and_message_and_the_pause():
+    agent, summarizer = install()
+    try:
+        await run_cached(agent, summarizer, [ConnectionError("upstream 502 Bad Gateway")])
+        agent.event_manager.add(Message(content="more work"))
+        await run_cached(agent, summarizer, [ConnectionError("upstream 502 Bad Gateway")])
+        first, second = failures(agent)
+        assert first.reason == second.reason == "exception"
+        assert first.exception_type == "builtins.ConnectionError"
+        assert first.exception_message == "upstream 502 Bad Gateway"
+        assert first.finish_reason is None and first.tool_calls == []
+        assert (first.consecutive_failures, first.pause_calls) == (1, 0)
+        assert (second.consecutive_failures, second.pause_calls) == (2, 2)
+        assert summarizer._fork_pause == 2  # the pause logic is unchanged
+    finally:
+        await agent.aclose()
+
+
+async def test_state_path_exception_and_length_are_recorded():
+    agent, summarizer = install()
+    ctx = LLMCallContext(
+        agent=agent,
+        runtime=agent.runtime,
+        client=agent.llm,
+        messages=[{"role": "user", "content": "parent"}],
+        params={},
+    )
+
+    async def dispatch(request):
+        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=1000))
+        return request
+
+    try:
+        agent.llm.acall = AsyncMock(
+            return_value=LLMResponse(
+                content="cut", finish_reason="length", usage=LLMUsage(output_tokens=77)
+            )
+        )
+        await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+        summarizer._apply_pending_summary()
+        agent.event_manager.add(Message(content="more work"))
+        agent.llm.acall = AsyncMock(side_effect=TimeoutError("read timed out"))
+        await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+        summarizer._apply_pending_summary()
+        length, error = failures(agent)
+        assert (length.path, length.reason, length.output_tokens) == ("state", "length", 77)
+        assert (error.path, error.reason) == ("state", "exception")
+        assert "read timed out" in (error.exception_message or "")
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_summary_failed_round_trips_through_storage(backend, sqlite_conn):
+    store = InMemoryBackend() if backend == "memory" else SQLiteEventBackend(sqlite_conn)
+    event = SummaryFailed(
+        start_tag="1",
+        end_tag="9",
+        path="cached",
+        reason="tool_call",
+        tool_calls=[{"name": "python_cell", "arguments": "x = 1"}],
+        retried=True,
+        first_reason="tool_call",
+        retry_outcome="tool_call",
+        consecutive_failures=3,
+        pause_calls=4,
+    )
+    store.store("10", event)
+    if backend == "sqlite":
+        store = SQLiteEventBackend(sqlite_conn)
+    loaded = store.get("10")
+    assert type(loaded) is SummaryFailed
+    assert loaded.model_dump(exclude={"tag"}) == event.model_dump(exclude={"tag"})
+
+
+class Worker(Agent, llm=FakeLLMClient()):
+    @strategy(CodeActStrategy(config=CodeActConfig(max_retries=1, max_iterations=6)))
+    async def task(self) -> str:
+        """Do the task."""
+        ...
+
+
+def response(content="", calls=None, finish=None, tokens=50):
+    return LLMResponse(
+        content=content,
+        tool_calls=calls or [],
+        finish_reason=finish or ("tool_calls" if calls else "stop"),
+        usage=LLMUsage(input_tokens=tokens, output_tokens=10),
+    )
+
+
+async def run_worker(summary_reply):
+    """A CodeAct run whose third call goes over budget; returns the agent and every request."""
+    script = [
+        response(calls=[cell("a = 1", "c1", "execute_python")]),
+        response(calls=[cell("b = 2", "c2", "execute_python")]),
+        response(calls=[cell("c = 3", "c3", "execute_python")], tokens=5000),
+        summary_reply,
+        response(calls=[ToolCall(id="r", name="return_result", arguments='{"result": "ok"}')]),
+        response("ok"),
+    ]
+    llm = FakeLLMClient(scripted_responses=script)
+    sent = []
+    original = llm.acall
+
+    async def recording(*args, **kwargs):
+        sent.append(json.dumps([args, kwargs], default=str, sort_keys=True))
+        return await original(*args, **kwargs)
+
+    llm.acall = recording
+    agent = Worker(llm=llm)
+    TokenBudgetSummarizer.install(
+        agent, config=TokenBudgetConfig(max_tokens=1000, preserve_recent=2)
+    )
+    try:
+        await agent.task()
+    except GenerationError:
+        pass
+    return agent, sent
+
+
+async def test_failure_record_never_reaches_a_prompt():
+    agent, sent = await run_worker(response("", finish="length", tokens=5100))
+    try:
+        [failure] = failures(agent)
+        assert failure.reason == "length"
+        later = sent[4:]
+        assert later, "the run continued after the failed summary"
+        # The worker's module is shown in its context, so look for the record's own fields.
+        for body in later:
+            assert "consecutive_failures" not in body
+            assert "Summary response did not complete" not in body
+    finally:
+        await agent.aclose()
+
+
+def test_gym_records_failed_attempts_with_their_reason():
+    pytest.importorskip("nooa_bench")
+    from nooa_bench.gym import CompactionRecord, GymEpisode, _ToolHooks
+
+    agent = Agent(llm=FakeLLMClient())
+    hooks = _ToolHooks([])
+    hooks._watch(agent)
+    agent.event_manager.add(
+        SummaryFailed(
+            start_tag="1",
+            end_tag="5",
+            path="state",
+            reason="length",
+            finish_reason="length",
+            output_tokens=4096,
+            consecutive_failures=2,
+            pause_calls=2,
+        )
+    )
+    [record] = hooks.compactions
+    assert (record.outcome, record.trigger, record.summary, record.collapsed_tags) == (
+        "failed",
+        "automatic",
+        None,
+        [],
+    )
+    assert record.failure["reason"] == "length"
+    assert record.failure["range"] == ["1", "5"]
+    assert record.failure["output_tokens"] == 4096
+    assert (record.failure["consecutive_failures"], record.failure["pause_calls"]) == (2, 2)
+    hooks.close()
+
+    episode = GymEpisode(
+        output_items=[],
+        conversation=[],
+        model_calls=[],
+        tool_calls=[],
+        return_value=None,
+        stop_reason="completed",
+        compactions=[record, CompactionRecord("root", "automatic", "s", ["1"], 1.0)],
+    )
+    restored = GymEpisode.from_json(episode.to_json())
+    assert restored == episode
+    assert restored.compactions[1].outcome == "applied"
+    assert restored.compactions[1].failure is None
+    # A record written before outcome/failure existed still loads as an applied compaction.
+    legacy = json.loads(episode.to_json())
+    for item in legacy["compactions"]:
+        del item["outcome"], item["failure"]
+    old = GymEpisode.from_json(json.dumps(legacy))
+    assert [c.outcome for c in old.compactions] == ["applied", "applied"]

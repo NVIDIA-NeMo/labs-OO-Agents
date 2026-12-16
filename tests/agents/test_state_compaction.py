@@ -15,7 +15,7 @@ from nooa.config.summarizer_config import TokenBudgetConfig
 from nooa.context_blocks import ScopedContext
 from nooa.context_blocks.events import ToolCallEvent, ToolResult
 from nooa.default_context_view import PredictView
-from nooa.events import Message
+from nooa.events import Message, SummaryFailed
 from nooa.runtime.middleware import LLMCallContext
 from nooa.strategies import PredictStrategy
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage, ToolCall
@@ -56,6 +56,18 @@ async def dispatch(ctx, tokens=1000):
 
 async def trigger(agent, ctx):
     return await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+
+
+def history(agent):
+    """Tags of the stored history, without SummaryFailed records (metadata, never shown)."""
+    return [
+        tag for tag, event in agent.event_manager.items() if not isinstance(event, SummaryFailed)
+    ]
+
+
+def failures(agent):
+    """The SummaryFailed records in the agent's history, oldest first."""
+    return [event for event in agent.event_manager.values() if isinstance(event, SummaryFailed)]
 
 
 async def test_under_budget_does_not_prepare_summary_source(monkeypatch):
@@ -241,7 +253,9 @@ async def test_collapsed_source_never_replaces_history():
     agent.event_manager.collapse("2", "3", "other")
     before = agent.event_manager.keys()
     summarizer._apply_pending_summary()
-    assert agent.event_manager.keys() == before
+    assert history(agent) == before
+    [failure] = failures(agent)
+    assert (failure.reason, failure.path, failure.consecutive_failures) == ("stale", "state", 0)
     await agent.aclose()
 
 
@@ -307,7 +321,7 @@ async def test_summary_overflow_cannot_retry_without_its_source_task(caplog):
     await summarizer._pending_task
     summarizer._apply_pending_summary()
     assert ctx.client.acall.await_count == 1
-    assert agent.event_manager.keys() == ["1", "2", "3", "4"]
+    assert history(agent) == ["1", "2", "3", "4"]
     assert summarizer._pending_summary is None
     assert "Summary source task is no longer active" in caplog.text
     await agent.aclose()
@@ -353,7 +367,9 @@ async def test_bad_summary_preserves_history(bad):
     await trigger(agent, ctx)
     await summarizer._pending_task
     summarizer._apply_pending_summary()
-    assert agent.event_manager.keys() == ["1", "2", "3", "4"]
+    assert history(agent) == ["1", "2", "3", "4"]
+    [failure] = failures(agent)
+    assert failure.reason == ("exception" if isinstance(bad, Exception) else "empty")
     await agent.aclose()
 
 
@@ -431,7 +447,9 @@ async def test_truncated_valid_json_summary_preserves_history(finish):
     assert summarizer._pending_summary is None
     assert agent.llm.acall.await_count == 1
     summarizer._apply_pending_summary()
-    assert agent.event_manager.keys() == ["1", "2", "3", "4"]
+    assert history(agent) == ["1", "2", "3", "4"]
+    [failure] = failures(agent)
+    assert (failure.reason, failure.path, failure.finish_reason) == (finish, "state", finish)
     await agent.aclose()
 
 

@@ -661,6 +661,71 @@ class Summary(EventBase):  # type: ignore[misc]
     doc: str = Field(default="", description="Usage hint for accessing collapsed events")
 
 
+class SummaryFailed(EventBase):  # type: ignore[misc]
+    """Durable record of one failed automatic summary attempt.
+
+    Recorded in the summarized agent's history by ``TokenBudgetSummarizer``
+    whenever a summary attempt leaves history unchanged, so the reason
+    survives in snapshots, session storage and traces. ``Role.METADATA``: it
+    is stored but never rendered into a model prompt.
+
+    ``reason`` is one of ``length`` (the reply hit its token limit), ``error``
+    (the provider reported ``finish_reason="error"``), ``exception`` (the
+    request or its processing raised), ``tool_call`` (the reply only called
+    tools), ``empty`` (no usable text), ``stale`` (the source events changed
+    before the summary could be applied) or ``other``.
+    """
+
+    _role: ClassVar[Role] = Role.METADATA
+
+    start_tag: Annotated[str, Field(description="First tag of the range to summarize")] = ""
+    end_tag: Annotated[str, Field(description="Last tag of the range to summarize")] = ""
+    path: Annotated[
+        str,
+        Field(description="'cached' (reused the parent request) or 'state' (dedicated request)"),
+    ] = ""
+    reason: Annotated[
+        str,
+        Field(description="length | error | exception | tool_call | empty | stale | other"),
+    ] = "other"
+    message: Annotated[str, Field(description="Human-readable failure message")] = ""
+    finish_reason: Annotated[
+        str | None, Field(description="finish_reason of the last summary response, if any")
+    ] = None
+    input_tokens: Annotated[
+        int | None, Field(description="Input tokens of the last summary response, if known")
+    ] = None
+    output_tokens: Annotated[
+        int | None, Field(description="Output tokens of the last summary response, if known")
+    ] = None
+    content_chars: Annotated[
+        int | None, Field(description="Length of the last response's text content, if any")
+    ] = None
+    tool_calls: list[dict[str, str]] = Field(
+        default_factory=list,
+        description="Tool calls of the last response: name and first ~200 code/argument chars",
+    )
+    retried: Annotated[bool, Field(description="Whether the tool_choice='none' retry ran")] = False
+    first_reason: Annotated[
+        str | None, Field(description="Why the first answer was unusable, when the retry ran")
+    ] = None
+    retry_outcome: Annotated[
+        str | None, Field(description="The retry's outcome (a reason, or 'ok'), when it ran")
+    ] = None
+    consecutive_failures: Annotated[
+        int, Field(description="Consecutive failed summaries, including this one")
+    ] = 0
+    pause_calls: Annotated[
+        int, Field(description="Eligible calls summarization now skips (0: no pause)")
+    ] = 0
+    exception_type: Annotated[
+        str | None, Field(description="Qualified type of the underlying exception, if any")
+    ] = None
+    exception_message: Annotated[
+        str | None, Field(description="Message of the underlying exception, cut to 2,000 chars")
+    ] = None
+
+
 class SystemPrompt(EventBase):  # type: ignore[misc]
     """Snapshot of the static SYSTEM-role content for an LLM call.
 
@@ -716,6 +781,7 @@ Event = (
     | PythonOutput
     | Notification
     | Summary
+    | SummaryFailed
     | BeforeTurn
     | AfterTurn
     | SessionResumed

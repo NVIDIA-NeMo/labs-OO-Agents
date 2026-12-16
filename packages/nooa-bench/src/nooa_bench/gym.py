@@ -131,6 +131,11 @@ class CompactionRecord:
     at: float
     # The served response id of the summarizer's helper call, when one produced the summary.
     helper_response_id: str | None = None
+    # "applied" for a collapse; "failed" for a summary attempt that left history unchanged.
+    outcome: str = "applied"
+    # For a failed attempt: the SummaryFailed event's fields (reason, finish_reason, usage,
+    # tool calls, retry, failure count, exception). None for an applied compaction.
+    failure: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -1027,7 +1032,43 @@ class _ToolHooks:
         subscribe = getattr(manager, "on", None)
         if not callable(subscribe) or id(manager) in self._watched:
             return
-        self._watched[id(manager)] = subscribe("Summary", self._on_summary)
+        unsubscribe_summary = subscribe("Summary", self._on_summary)
+        unsubscribe_failure = subscribe("SummaryFailed", self._on_summary_failed)
+
+        def unsubscribe() -> None:
+            unsubscribe_summary()
+            unsubscribe_failure()
+
+        self._watched[id(manager)] = unsubscribe
+
+    def _on_summary_failed(self, failure: Any) -> None:
+        """Record a failed summary attempt: history stayed as it was."""
+        fields = failure.model_dump(
+            mode="json",
+            exclude={
+                "id",
+                "tag",
+                "timestamp",
+                "status",
+                "metadata",
+                "call_id",
+                "event_type",
+                "start_tag",
+                "end_tag",
+            },
+        )
+        start, end = getattr(failure, "start_tag", ""), getattr(failure, "end_tag", "")
+        self.compactions.append(
+            CompactionRecord(
+                invocation_id=_current_invocation.get(),
+                trigger="automatic",
+                summary=None,
+                collapsed_tags=[],
+                at=time.time(),
+                outcome="failed",
+                failure={"range": [start, end], **fields},
+            )
+        )
 
     def _on_summary(self, summary: Any) -> None:
         # Runs synchronously inside collapse(), so the context is the collapsing caller's.

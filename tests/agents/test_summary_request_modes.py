@@ -8,7 +8,7 @@ from nooa import Agent
 from nooa.agents import TokenBudgetSummarizer
 from nooa.agents.summarization import copy_request_structure, summary_fork_active
 from nooa.config.summarizer_config import TokenBudgetConfig
-from nooa.events import Message
+from nooa.events import Message, SummaryFailed
 from nooa.runtime.middleware import LLMCallContext
 from nooa.unifiedllm import CacheBoundary, FakeLLMClient, LLMResponse, LLMUsage, ToolCall
 
@@ -156,7 +156,12 @@ async def test_cached_summary_never_executes_tools_or_collapses_on_tool_reply():
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
         summarizer._apply_pending_summary()
-        assert agent.event_manager.keys() == ["1", "2", "3"]
+        [tag] = [t for t, e in agent.event_manager.items() if isinstance(e, SummaryFailed)]
+        assert agent.event_manager.keys() == ["1", "2", "3", tag]
+        failure = agent.event_manager[tag]
+        # The request offered no tools, so the tool_choice "none" retry could not help.
+        assert (failure.reason, failure.path, failure.retried) == ("tool_call", "cached", False)
+        assert failure.tool_calls == [{"name": "execute_python", "arguments": "raise Exception()"}]
     finally:
         await agent.aclose()
 
