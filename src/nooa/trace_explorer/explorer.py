@@ -499,13 +499,17 @@ def _normalize_otlp_span(span: dict[str, Any]) -> dict[str, Any]:
 def _load_spans(trace_path: str | Path) -> list[dict[str, Any]]:
     """Load all spans from a .jsonl file and normalize to internal format.
 
-    Handles two formats:
+    Handles three formats:
     - OTLP TracesData envelope: ``{"resourceSpans": [...]}`` (one per line)
     - Flat span objects: ``{"span_id": ..., "name": ..., ...}`` (one per line)
+    - NOOA journal files (``*.nooa.jsonl``): OTLP envelopes with LLM messages
+      stripped, plus ``nooaJournal`` block/call records that restore them
 
     Parse errors are logged to stderr but don't stop loading.
     """
-    spans = []
+    raw_spans: list[dict[str, Any]] = []
+    blocks: dict[str, str] = {}
+    calls_by_span: dict[str, dict[str, Any]] = {}
     parse_errors = 0
     with open(trace_path, encoding="utf-8") as f:
         for line_num, line in enumerate(f, 1):
@@ -513,24 +517,37 @@ def _load_spans(trace_path: str | Path) -> list[dict[str, Any]]:
             if line:
                 try:
                     raw = json.loads(line)
-                    if "resourceSpans" in raw:
+                    if "nooaJournal" in raw:
+                        journal = raw["nooaJournal"]
+                        if journal.get("type") == "blocks":
+                            blocks.update({b["hash"]: b["content"] for b in journal["blocks"]})
+                        elif journal.get("type") == "call" and journal["call"].get("span_id"):
+                            calls_by_span[journal["call"]["span_id"]] = journal["call"]
+                    elif "resourceSpans" in raw:
                         # OTLP TracesData envelope — unwrap to individual spans
                         for rs in raw.get("resourceSpans", []):
                             resource = rs.get("resource", {})
                             for ss in rs.get("scopeSpans", []):
                                 for span in ss.get("spans", []):
                                     span["_resource"] = resource
-                                    spans.append(_normalize_otlp_span(span))
+                                    raw_spans.append(span)
                     else:
                         # Legacy flat span format
-                        spans.append(_normalize_otlp_span(raw))
+                        raw_spans.append(raw)
                 except json.JSONDecodeError as e:
                     parse_errors += 1
                     if not _quiet_mode.get() and parse_errors <= 3:  # Limit noise
                         print(f"Warning: Parse error at line {line_num}: {e}", file=sys.stderr)
     if not _quiet_mode.get() and parse_errors > 3:
         print(f"Warning: {parse_errors} total JSON parse errors in trace file", file=sys.stderr)
-    return spans
+    if calls_by_span:
+        from nooa.tracing._journal_reconstruct import _augment_span_attrs
+
+        for span in raw_spans:
+            call = calls_by_span.get(span.get("spanId", ""))
+            if call is not None:
+                span["attributes"] = _augment_span_attrs(span.get("attributes", []), call, blocks)
+    return [_normalize_otlp_span(span) for span in raw_spans]
 
 
 def _build_span_index(spans: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:

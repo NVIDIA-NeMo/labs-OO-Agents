@@ -8,7 +8,7 @@ compatibility: nooa package (trace-explorer CLI ships with it); a running viewer
 
 The trace explorer (`src/nooa/trace_explorer/`) is a CLI + Python library purpose-built for **agent-driven root-cause analysis** of traces. Where the viewer is a web UI for humans, the explorer emits LLM-friendly text (or JSON) and supports search, diffing, and experiment-wide aggregation. It is not itself an Agent — it's a tool you (the coding agent) drive.
 
-Data sources: local OTLP `.jsonl` trace files, or a running viewer (per-session or per-experiment). It never opens `traces.db` directly — viewer data goes through the HTTP API.
+Data sources: local OTLP `.jsonl` trace files (including `*.nooa.jsonl` journal files, whose LLM messages are restored on load), or a running viewer (per-session or per-experiment). It never opens `traces.db` directly — viewer data goes through the HTTP API.
 
 ## Exploration strategy: progressive disclosure
 
