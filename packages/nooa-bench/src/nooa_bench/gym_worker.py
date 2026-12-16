@@ -81,6 +81,7 @@ from nooa_bench.gym import (
     bind_gym_tools,
     bind_mcp_servers,
     connect_mcp_servers,
+    is_stdio_mcp_grant,
     load_task_media,
     resource_tools,
     run_gym_episode,
@@ -357,6 +358,19 @@ async def run_payload(
             "of its own, in this process, not through the caller's shell into the task sandbox. "
             "Run it with the worker inside the sandbox, or pass allow_local_shell=True if this "
             "process is where the task may act"
+        )
+    started_here = sorted(
+        name
+        for name, grant in (payload.get("mcp_servers") or {}).items()
+        if is_stdio_mcp_grant(grant)
+    )
+    if started_here and run_command is not None and not allow_local_shell:
+        # The same hazard as a shell of the agent's own: the server would run in this process's
+        # environment, not in the task sandbox the caller's shell reaches.
+        raise ValueError(
+            f"MCP servers {started_here} are started as local commands, in this process, not in "
+            "the task sandbox. Run the worker inside the sandbox, or pass allow_local_shell=True "
+            "if this process is where the task may act"
         )
     if run_command is None:
 
