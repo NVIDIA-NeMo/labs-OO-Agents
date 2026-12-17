@@ -169,6 +169,11 @@ mcp = [
     "PyJWT[crypto]>=2.15.1",
     "cryptography>=50.0.2",
 ]
+# The google-genai adapter of nooa.llm (Gemini API and Vertex AI) calls
+# Google's official google-genai SDK directly; install with `uv sync --extra gemini`.
+gemini = [
+    "google-genai>=3.1.0",
+]
 # NeMo Relay integration (guardrails, intercepts, event subscribers, ATIF
 # export).
 # See src/nooa/nemo_relay_middleware.py and examples/quickstart/15_nemo_relay.py.

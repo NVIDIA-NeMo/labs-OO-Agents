@@ -70,3 +70,17 @@ since LiteLLM doesn't know these models take it.
 To try other models, edit `MODELS`: the OpenRouter model id, the provider
 slug to pin, the provider name `/generation` reports, and whether the model
 takes images (`GET /api/v1/models/<id>/endpoints` lists them).
+
+## Gemini at the NVIDIA inference hub
+
+`tests/llm/live/test_live_gemini_hub.py` runs the `google-genai` adapter
+against Gemini on the hub's Vertex AI route (the entry is in
+docs/model-configuration.md): a plain reply, and a tool loop that sends the
+thought signatures back and checks an implicit cache hit on a repeated
+request. It is gated the same way, with `NVIDIA_INFERENCE_API_KEY`:
+
+```sh
+NOOA_LIVE_TESTS=1 .venv/bin/python -m pytest -m live tests/llm/live/test_live_gemini_hub.py -q
+```
+
+It needs the `gemini` extra and makes four small calls.
