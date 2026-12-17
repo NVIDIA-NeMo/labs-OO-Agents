@@ -6,6 +6,10 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- Gym episodes (`nooa_bench.gym`): an applied history summary names the model call it came
+  from also when the summarizer read the text from a tool call (a `return_result` call or
+  a code cell that returns a string literal). Before, such a summary was recorded with no
+  source and its call was left over, so Gym reported it as a failed compaction.
 - Removed the legacy CodeAct OS sandbox backend and `nooa.runtime.sandbox`.
   Legacy backend/config and ARC per-cell isolation requests now fail explicitly.
   In-process cell timeouts are cooperative, without hard per-cell deadlines or
@@ -99,6 +103,19 @@ to follow semantic versioning.
     fails with its outcome unknown, though it never reached the server.
   - At interpreter exit no session is closed: a stdio server ends on stdin
     EOF, and an HTTP session gets no DELETE (the server expires it).
+- Skills can own channels (#664). `Skill.register_channel(name, *, producer=None,
+  description=None)` registers an inbox on the attached `InteractiveAgent`, and
+  `Skill.register_producer(channel, producer, *, label="")` adds a coroutine, an
+  async generator, or a named outside source (a string) that feeds it and
+  returns its `JobHandle`. Items arrive in `notification[name]`. Detaching the
+  skill removes its channels and stops their producers.
+  - The model sees a fixed guide for each skill channel: its description and
+    `see print(doc(self.<skill>))` for handling, under the channel in the
+    `queues` block while items are unread, and in the first cell of an Atom
+    turn that delivers them. Handling instructions belong in the skill's
+    docstring; a generic hints mechanism is expected to replace this guide.
+  - Prefill plugins now receive `call.agent`.
+
 - `BashSession.close()` now kills the processes that a cancelled timeout
   escalation still owed a SIGKILL, also with `keep_background_on_close`.
   Before, only the next command killed them, so closing the session left
@@ -448,6 +465,15 @@ to follow semantic versioning.
   `usage.prompt_tokens_details.cached_tokens` and reasoning tokens at
   `usage.completion_tokens_details.reasoning_tokens`, and a zero `cost_usd`
   is left out.
+- The NeMo Relay middleware ends a failed code cell's tool call as an error,
+  so its OpenTelemetry `execute_tool` span has status `ERROR`, `error.type`
+  `internal_error` and an `exception` event with the error's class. The
+  status description holds only the error message. Failed cells used to end
+  `OK` with no error. Breaking for Relay tool execution intercepts and the
+  ATIF exporter. The failed call now raises, so an intercept that retries on
+  errors runs the cell again. Relay records no result for the call, so a
+  failed cell's stdout is no longer in the span, and the ATIF trajectory has
+  no observation for it.
 - **Behaviour change:** the live `<context>` (state, todo status, context usage,
   `set_dynamic` blocks) is now **appended to the history at least every 5 turns**
   (exactly every 5 when nothing is archived) instead of being regenerated on
@@ -771,6 +797,13 @@ to follow semantic versioning.
   write time, and a stored var that later becomes unserializable (e.g. a list
   that now contains itself) is skipped at checkpoint with a warning instead of
   dropping every var.
+- `nooa-memory`: an over-budget injected memory block is now packed record by
+  record instead of being cut at `context_char_budget`. One long memory no
+  longer crowds out the rest, `inject_open_todos="always"` survives a full
+  block, a `[type#id]` marker is never cut, and the block no longer exceeds the
+  budget. A block that fits is unchanged, and one just over budget loses only
+  the overflow. A budget too small for a section header and one marker now
+  injects nothing rather than a fragment.
 - Registry entries' `base_url`, `timeout` and `custom_llm_provider` settings
   are now passed to the clients built from them. They were ignored before, so
   configs that set them may now send requests to a different endpoint or

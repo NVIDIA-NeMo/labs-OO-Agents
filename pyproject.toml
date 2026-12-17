@@ -242,6 +242,8 @@ dev = [
     # benchmarks package, which moved to nooa-dev.
     "pandas>=2.0.0",
     "matplotlib>=3.8.0",
+    "pytest-xdist>=3.8.0",
+    "pytest-fsplit>=0.1.0",
 ]
 
 [tool.pytest.ini_options]
@@ -263,6 +265,7 @@ testpaths = [
     "packages/nooa-cli/tests",
     "packages/nooa-acp/tests",
     "packages/nooa-bench/tests",
+    "packages/nooa-memory/tests",
     "packages/nooa-atom/tests",
     "tests/trace_explorer",
 ]

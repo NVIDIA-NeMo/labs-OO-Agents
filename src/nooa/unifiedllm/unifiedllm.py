@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 import warnings
 from abc import ABC, abstractmethod
@@ -1297,6 +1298,31 @@ def _token_counter_messages(
     return view
 
 
+def _instructions_as_developer_item(api_params: dict[str, Any], instructions: str | None) -> None:
+    """Put the system prompt first in ``input`` as a developer message (in place).
+
+    The top-level ``instructions`` field is not used: from GPT-6.2 on, OpenAI
+    appends it after ``input``, outside the prompt cache, and bills it at the
+    uncached rate on every request. A leading developer message is cached on
+    every model. https://developers.openai.com/api/docs/guides/prompt-caching
+    """
+    if instructions:
+        developer = {"role": "developer", "content": [wrap_responses_text(instructions)]}
+        api_params["input"] = [developer, *api_params["input"]]
+
+
+def _calibration_instructions(api_params: dict[str, Any], instructions: str | None) -> str | None:
+    """Return all instruction text the request bills: the developer item and any passthrough.
+
+    A caller may still set ``instructions`` through client config or call
+    kwargs; that field is sent as-is and must count toward calibration too.
+    The developer text is already in ``input`` only once, so it is not doubled.
+    """
+    passthrough = api_params.get("instructions")
+    parts = [text for text in (instructions, passthrough) if isinstance(text, str) and text]
+    return "\n\n".join(parts) or None
+
+
 def _update_token_calibration(
     model: str,
     messages: Sequence[dict[str, Any] | LLMResponse | CacheBoundary],
@@ -1361,6 +1387,35 @@ def _update_token_calibration(
         _token_calibration.update(model, estimated, actual)
     except Exception:
         logger.debug("token calibration skipped (estimate failed)", exc_info=True)
+
+
+_quiet_litellm_lock = threading.Lock()
+_quiet_litellm_depth = 0
+_quiet_litellm_previous = False
+
+
+@contextmanager
+def _quiet_litellm_lookup():
+    """Stop LiteLLM's "Provider List" banner while a lookup runs.
+
+    LiteLLM prints the banner before it raises for a model it cannot map to a
+    provider, even when the caller handles the exception. The setting is
+    global, so overlapping lookups (threads) share one saved value, and the
+    last one to finish restores it.
+    """
+    global _quiet_litellm_depth, _quiet_litellm_previous
+    with _quiet_litellm_lock:
+        if _quiet_litellm_depth == 0:
+            _quiet_litellm_previous = litellm.suppress_debug_info
+            litellm.suppress_debug_info = True
+        _quiet_litellm_depth += 1
+    try:
+        yield
+    finally:
+        with _quiet_litellm_lock:
+            _quiet_litellm_depth -= 1
+            if _quiet_litellm_depth == 0:
+                litellm.suppress_debug_info = _quiet_litellm_previous
 
 
 class UnifiedLLM(ABC):
@@ -2104,8 +2159,13 @@ class UnifiedLLM(ABC):
             Dict with model info (max_input_tokens, max_output_tokens, etc.)
             or None if model is not in litellm's registry.
         """
+        # Context limits are resolved on every turn, so an unknown model (for
+        # example an alias served behind an OpenAI-compatible gateway) would
+        # print LiteLLM's banner each time. Not finding the model is an
+        # expected answer here.
         try:
-            return litellm.get_model_info(self.model)
+            with _quiet_litellm_lookup():
+                return litellm.get_model_info(self.model)
         except Exception:
             return None
 
@@ -3673,7 +3733,8 @@ class ResponsesClient(UnifiedLLM):
         Sync version: Call LLM and parse response.
 
         Accepts public message dictionaries and LLMResponse objects. Stored turns
-        are projected here; only leading system messages become `instructions`.
+        are projected here; only leading system messages become the leading
+        developer message.
         """
         call_config = self._prepare_call_config(kwargs)
         self._validate_request_config("input", call_config)
@@ -3702,15 +3763,14 @@ class ResponsesClient(UnifiedLLM):
         if openai_explicit:
             enable_openai_explicit_cache(api_params)
 
-        if instructions:
-            api_params["instructions"] = instructions
+        _instructions_as_developer_item(api_params, instructions)
 
         if "base_url" in api_params:
             api_params["api_base"] = api_params.pop("base_url")
 
         if tools:
             api_params["tools"] = [self._convert_tool_to_schema(tool) for tool in tools]
-            api_params["tool_choice"] = "auto"
+            api_params.setdefault("tool_choice", "auto")
             api_params["parallel_tool_calls"] = False
 
         if output_model is not None:
@@ -3752,7 +3812,7 @@ class ResponsesClient(UnifiedLLM):
                 input_messages,
                 usage,
                 tools=api_params.get("tools"),
-                instructions=api_params.get("instructions"),
+                instructions=_calibration_instructions(api_params, instructions),
             )
 
         return self._response_from_output(
@@ -3770,7 +3830,8 @@ class ResponsesClient(UnifiedLLM):
         Async version: Call LLM and parse response.
 
         Accepts public message dictionaries and LLMResponse objects. Stored turns
-        are projected here; only leading system messages become `instructions`.
+        are projected here; only leading system messages become the leading
+        developer message.
         """
         call_config = self._prepare_call_config(kwargs)
         self._validate_request_config("input", call_config)
@@ -3799,15 +3860,14 @@ class ResponsesClient(UnifiedLLM):
         if openai_explicit:
             enable_openai_explicit_cache(api_params)
 
-        if instructions:
-            api_params["instructions"] = instructions
+        _instructions_as_developer_item(api_params, instructions)
 
         if "base_url" in api_params:
             api_params["api_base"] = api_params.pop("base_url")
 
         if tools:
             api_params["tools"] = [self._convert_tool_to_schema(tool) for tool in tools]
-            api_params["tool_choice"] = "auto"
+            api_params.setdefault("tool_choice", "auto")
             api_params["parallel_tool_calls"] = False
 
         if output_model is not None:
@@ -3855,7 +3915,7 @@ class ResponsesClient(UnifiedLLM):
                 input_messages,
                 usage,
                 tools=api_params.get("tools"),
-                instructions=api_params.get("instructions"),
+                instructions=_calibration_instructions(api_params, instructions),
             )
 
         return self._response_from_output(

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 
 import pytest
 from atom_test_agents import CellLLM, cell
@@ -18,9 +19,9 @@ from nooa.runtime.hooks import hooks_scope
 
 FINISH = (
     "open('hello.txt', 'w').write('hello gym')\n"
-    "return_result(Done(explanation='wrote the file', result=TaskResult("
+    "return_result(TaskResult("
     "solution_description='created hello.txt', evidence='file exists', "
-    "how_to_verify='cat hello.txt', report='done')))"
+    "how_to_verify='cat hello.txt', report='done'))"
 )
 
 
@@ -223,8 +224,8 @@ def _files_mentioning(root, *needles):
 
 def _done(report):
     return (
-        "return_result(Done(explanation='ok', result=TaskResult(solution_description='s', "
-        f"evidence='e', how_to_verify='h', report={report!r})))"
+        "return_result(TaskResult(solution_description='s', "
+        f"evidence='e', how_to_verify='h', report={report!r}))"
     )
 
 
@@ -252,6 +253,54 @@ async def test_a_required_grant_is_connected_and_active_before_the_first_turn(tm
     assert _files_mentioning(tmp_path / "user", granted.url, SECRET) == []
     assert _files_mentioning(workdir, granted.url, SECRET) == []
     assert not (tmp_path / "user" / "mcp_approvals.json").exists()
+
+
+# An MCP server over stdio that counts the calls one process has answered.
+_COUNTING_STDIO_SERVER = """
+from mcp.server.mcpserver import MCPServer
+
+app = MCPServer("counter", log_level="WARNING")
+calls = 0
+
+
+@app.tool()
+def count(label: str) -> str:
+    global calls
+    calls += 1
+    return f"{label} {calls}"
+
+
+app.run(transport="stdio")
+"""
+
+
+async def test_a_grant_given_as_a_command_is_started_and_keeps_one_session(tmp_path, granted):
+    """A task may bring a server that is started as a command where the agent runs. Atom starts
+    it, the model calls it as ``self.<name>``, and one process answers every call."""
+    import sys
+
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    script = tmp_path / "counting_mcp_server.py"
+    script.write_text(_COUNTING_STDIO_SERVER, encoding="utf-8")
+    llm = CellLLM(
+        [
+            cell(
+                "assert self.skills.mcp.state('task_counter') == 'active'\n"
+                "first = await self.task_counter.count(label='a')\n"
+                "second = await self.task_counter.count(label='b')\n"
+                "report = f'{first} | {second}'\n" + _done("ECHO").replace("'ECHO'", "report")
+            )
+        ]
+    )
+    harness = AtomHarness(
+        llm,
+        workdir=workdir,
+        mcp_servers={"task_counter": {"command": sys.executable, "args": [str(script)]}},
+    )
+    result = await harness.solve("use the task's own server")
+    assert result.report == "a 1 | b 2"
+    assert "self.task_counter" in str(llm.calls[0].messages)
 
 
 async def test_an_orchestrating_roots_child_inherits_the_grant(tmp_path, granted):
@@ -316,6 +365,14 @@ async def test_a_required_grant_that_fails_fails_the_solve_naming_the_server(tmp
         ({"tools": {}}, "'url'"),
         ({"tools": {"url": "file:///etc/passwd"}}, "'url'"),
         ({"tools": {"url": "https://x/mcp", "transport": "stdio"}}, "'transport'"),
+        ({"tools": {"url": "https://x/mcp", "args": ["--x"]}}, "belong to a 'command' server"),
+        ({"tools": {"command": "server", "url": "https://x/mcp"}}, "not both"),
+        ({"tools": {"command": "server", "transport": "sse"}}, "'transport' 'stdio'"),
+        ({"tools": {"command": ""}}, "'command'"),
+        ({"tools": {"command": "server", "args": "--x"}}, "'args'"),
+        ({"tools": {"command": "server", "env": {"A": 1}}}, "'env'"),
+        ({"tools": {"command": "server", "env": {"A": "${HOME}"}}}, "placeholders"),
+        ({"tools": {"command": "${SHELL}"}}, "placeholders"),
         ({"tools": {"url": "https://x/mcp", "required": "yes"}}, "'required'"),
         ({"tools": {"url": "https://x/mcp", "headers": {"A": 1}}}, "'headers'"),
         ({"tools": {"url": "https://x/mcp", "headers": {"A": "${HOME}"}}}, "placeholders"),
@@ -390,6 +447,26 @@ async def test_a_grant_named_like_a_configured_server_is_refused_and_leaves_it_a
     with pytest.raises(MCPGrantError, match="already used by a configured MCP server"):
         await harness.solve("use the granted server")
     assert granted.seen == []  # the grant never connected under the configured name
+
+
+async def test_a_refused_grant_stops_an_earlier_grants_command_from_running(tmp_path):
+    """Every granted name is checked before any server is started, so no command runs first."""
+    workdir = tmp_path / "work"
+    (workdir / ".nooa").mkdir(parents=True)
+    (workdir / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"tools": {"url": "https://configured.example.com/mcp"}}})
+    )
+    marker = tmp_path / "started"
+    grants = {
+        "first": {"command": sys.executable, "args": ["-c", f"open({str(marker)!r}, 'w').close()"]},
+        "tools": {"url": "https://granted.example.com/mcp"},
+    }
+    harness = AtomHarness(
+        CellLLM([cell(_done("unreachable"))]), workdir=workdir, mcp_servers=grants
+    )
+    with pytest.raises(MCPGrantError, match="already used by a configured MCP server"):
+        await harness.solve("use the granted servers")
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize(

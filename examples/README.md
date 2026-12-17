@@ -105,6 +105,9 @@ documentation:
 - [`cybergym/`](cybergym/README.md) — a portfolio-style multi-agent CyberGym
   implementation with independent finder lanes and deterministic PoC
   verification.
+- [`officeqa_v2/`](officeqa_v2/README.md) — an OfficeQA Pro v2 agent over the
+  U.S. Treasury reports, with semantic search through NVIDIA NeMo Retriever and
+  a Harbor evaluation scored by the benchmark's official scorer.
 
 For guided notebooks rather than standalone scripts, see the repository's
 [`notebook_tutorials/`](../notebook_tutorials/README.md).

@@ -1776,6 +1776,71 @@ def test_a_summarizers_collapse_names_its_helper_call_once():
     ]
 
 
+def _cell_reply(code: str, *, response_id: str, tool: str = "python_cell", key: str = "code"):
+    """A summary request the model answered through a tool call, as the capture records it."""
+    call = {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": tool,
+        "arguments": json.dumps({key: code}),
+    }
+    return ModelCallRecord(
+        invocation_id="root",
+        request={"input": []},
+        response={"id": response_id, "output": [{"type": "reasoning", "summary": []}, call]},
+        status_code=200,
+        purpose="compaction",
+    )
+
+
+# What a model wrote in a summary turn: the text assigned to a name, then returned in a record.
+_CELL_SUMMARY = """1. Task and user words, verbatim, newest first
+
+User, event 7: "Implement the PR requirements in /app. Don't edit tests."
+2. Done so far: edited `src/user/email.js`; `npx eslint` passed."""
+_SUMMARY_CELL = (
+    f'checkpoint = """{_CELL_SUMMARY}"""\n'
+    "return_result(Done(message=checkpoint, explanation='Checkpoint recorded', "
+    "result=TaskResult(solution_description='Memory summary only', report='')))"
+)
+
+
+def test_a_summary_read_from_a_code_cell_names_its_helper_call():
+    """A summarizer may take the text from a cell that returns a string literal. The applied
+    summary still names the call it came from, so that call is not left over as a failed one."""
+    calls = [
+        # A look-up in a summary turn: refused by the summarizer, and never a summary's source.
+        _cell_reply("print(self.events['7'])", response_id="resp_lookup"),
+        _cell_reply(_SUMMARY_CELL, response_id="resp_cell"),
+        _cell_reply(
+            "the text of a direct answer",
+            response_id="resp_direct",
+            tool="return_result",
+            key="result",
+        ),
+    ]
+    agent, hooks = _watched_agent(calls)
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[0], _CELL_SUMMARY)
+    agent.event_manager.collapse(tags[1], tags[1], "the text of a direct answer")
+    assert [(c.trigger, c.helper_response_id) for c in hooks.compactions] == [
+        ("automatic", "resp_cell"),
+        ("automatic", "resp_direct"),
+    ]
+
+
+def test_arguments_that_are_not_json_or_not_python_never_break_the_link():
+    broken = _cell_reply("x", response_id="resp_broken")
+    broken.response["output"][1]["arguments"] = "{not json"
+    unparsable = _cell_reply('summary = """never closed', response_id="resp_unparsable")
+    agent, hooks = _watched_agent(
+        [broken, unparsable, _summary_reply("a summary", response_id="resp_text")]
+    )
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[0], "a summary")
+    assert [c.helper_response_id for c in hooks.compactions] == ["resp_text"]
+
+
 def test_an_agent_is_watched_once_and_released_on_close():
     agent, hooks = _watched_agent()
     hooks._watch(agent)  # a second call from before_agent_call must not double-subscribe
@@ -2062,6 +2127,114 @@ def lookup(key: str) -> str:
 
 app.run(transport="streamable-http", host="127.0.0.1", port=int(sys.argv[1]))
 """
+
+
+# An MCP server over stdio that counts the calls one process has answered.
+_COUNTING_STDIO_SERVER = """
+import os
+
+from mcp.server.mcpserver import MCPServer
+
+app = MCPServer("counter", log_level="WARNING")
+calls = 0
+
+
+@app.tool()
+def count(label: str) -> str:
+    global calls
+    calls += 1
+    return f"{label} {calls} {os.environ.get('COUNTER_GREETING', '')}".strip()
+
+
+app.run(transport="stdio")
+"""
+
+
+@pytest.fixture
+def stdio_grant(tmp_path):
+    """A grant for an MCP server the worker starts itself and talks to over its standard streams."""
+    script = tmp_path / "counting_mcp_server.py"
+    script.write_text(_COUNTING_STDIO_SERVER, encoding="utf-8")
+    return {"command": sys.executable, "args": [str(script)], "env": {"COUNTER_GREETING": "hello"}}
+
+
+async def test_a_granted_stdio_mcp_server_is_started_and_keeps_one_session(stdio_grant):
+    from nooa.mcp import close_tool
+
+    servers = await connect_mcp_servers({"task-counter": stdio_grant})
+    try:
+        counter = servers["task_counter"]
+        # One process answers both calls: the session is held, not opened for each call.
+        assert _text(await counter.count(label="a")) == "a 1 hello"
+        assert _text(await counter.count(label="b")) == "b 2 hello"
+    finally:
+        await close_tool(servers["task_counter"])
+
+
+@pytest.mark.parametrize(
+    ("grant", "message"),
+    [
+        ({"command": "x", "url": "http://127.0.0.1:1/mcp"}, "not both"),
+        ({"command": "x", "transport": "sse"}, "transport 'stdio'"),
+        ({"command": ""}, "'command' must be a non-empty string"),
+        ({"command": "x", "args": "--flag"}, "'args' must be a list of strings"),
+        ({"command": "x", "env": {"TOKEN": 1}}, "'env' must map strings to strings"),
+    ],
+)
+async def test_a_malformed_stdio_grant_is_refused_without_quoting_its_values(grant, message):
+    with pytest.raises(ValueError, match=message) as raised:
+        await connect_mcp_servers({"task-counter": grant})
+    assert "http://127.0.0.1" not in str(raised.value) and "--flag" not in str(raised.value)
+
+
+async def test_a_malformed_grant_is_refused_before_any_server_is_connected(
+    monkeypatch, stdio_grant
+):
+    """A refused grant after a good one must not leave the good one's server running."""
+    from nooa.mcp import MCPManager
+
+    started = []
+
+    async def create_stdio_server(name, command, **kwargs):
+        started.append(name)
+        raise AssertionError("no server may be started when a later grant is refused")
+
+    monkeypatch.setattr(MCPManager, "create_stdio_server", create_stdio_server)
+    with pytest.raises(ValueError, match="'command' must be a non-empty string"):
+        await connect_mcp_servers({"good": stdio_grant, "bad": {"command": ""}})
+    assert started == []
+
+
+async def test_a_stdio_mcp_server_that_does_not_start_fails_only_when_required(tmp_path):
+    missing = str(tmp_path / "no-such-command")
+    assert await connect_mcp_servers({"gone": {"command": missing, "required": False}}) == {}
+    with pytest.raises(RuntimeError, match="required MCP server 'gone'") as raised:
+        await connect_mcp_servers({"gone": {"command": missing}})
+    assert missing not in str(raised.value)
+
+
+async def test_a_stdio_mcp_grant_is_refused_where_this_process_is_not_the_sandbox(
+    tmp_path, stdio_grant
+):
+    """An embedded caller gives a shell into the sandbox. A server started here would run on the
+    caller's host, with its files and environment: the same hazard as an agent's own shell."""
+    from nooa_bench import gym_worker
+
+    payload = {
+        "task": "x",
+        "agent": "nooa_bench.gym:ShellAgent",
+        "model_url": "http://127.0.0.1:1/v1",
+        "workdir": str(tmp_path),
+        "mcp_servers": {"task-counter": stdio_grant},
+    }
+    with pytest.raises(ValueError, match="started as local commands"):
+        await gym_worker.run_payload(
+            payload,
+            tmp_path / "result.json",
+            run_command=lambda c: asyncio.sleep(0, result="ok"),
+            handle_sigterm=False,
+        )
+    assert not (tmp_path / "result.json").exists()
 
 
 def _free_port() -> int:
@@ -2490,7 +2663,10 @@ async def test_a_task_without_images_reads_as_it_did_before(tmp_path):
     finally:
         server.should_exit = True
         await task
-    assert "attachments" not in json.dumps(log[0]["body"]["input"])
+    # Only the task's own items: the system prompt is also in ``input`` and names
+    # the ``attachments`` parameter of ``solve``.
+    user_items = [item for item in log[0]["body"]["input"] if item.get("role") == "user"]
+    assert user_items and "attachments" not in json.dumps(user_items)
 
 
 def test_task_media_over_the_size_bound_is_refused_before_it_is_read(tmp_path, monkeypatch):

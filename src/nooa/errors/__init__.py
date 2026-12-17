@@ -155,6 +155,17 @@ class NemoOOAgentsRuntimeError(NemoOOAgentsError):
     pass
 
 
+class SummarizationError(NemoOOAgentsRuntimeError):
+    """A history summary failed and the summarizer is configured to raise.
+
+    Raised by ``TokenBudgetSummarizer`` with ``on_failure="raise"``; the failed
+    summary request is the ``__cause__``. History is unchanged. Strategies do not
+    retry it: the method call ends and the caller decides what to do.
+    """
+
+    pass
+
+
 class DynamicMethodAdditionError(AttributeError):
     """Attempt to attach a method-like callable to an agent instance or class.
 

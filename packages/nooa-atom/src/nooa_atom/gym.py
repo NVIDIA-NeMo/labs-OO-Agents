@@ -22,7 +22,7 @@ import keyword
 import logging
 import re
 import shutil
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import mkdtemp
@@ -49,14 +49,36 @@ TURN_METHODS = ("handle_batch", "handle_orchestrate")
 
 logger = logging.getLogger(__name__)
 
-_GRANT_KEYS = frozenset({"url", "headers", "transport", "required"})
-_GRANT_TRANSPORTS = ("streamable-http",)
+_GRANT_KEYS = frozenset({"url", "headers", "transport", "required", "command", "args", "env"})
+# What a grant given by address may speak; a grant given as a command is always stdio.
+_GRANT_TRANSPORTS = ("streamable-http", "sse")
 # Plain names only: connect() takes glob patterns, and the name becomes self.<name>.
 _GRANT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 
 
 class MCPGrantError(RuntimeError):
     """A required MCP server granted to the rollout did not connect."""
+
+
+def _parse_additional_skills_dirs(
+    dirs: Sequence[str | Path] | None, workspace: Path
+) -> tuple[Path, ...]:
+    """Validate and resolve ``additional_skills_dirs`` against ``workspace``."""
+    if dirs is None:
+        return ()
+    if isinstance(dirs, (str, bytes, bytearray, Path)) or not isinstance(dirs, Sequence):
+        raise ValueError(
+            f"additional_skills_dirs must be a sequence of str or Path, not {type(dirs).__name__}"
+        )
+    resolved: list[Path] = []
+    for item in dirs:
+        if not isinstance(item, (str, Path)):
+            raise ValueError(
+                f"additional_skills_dirs entries must be str or Path, not {type(item).__name__}"
+            )
+        candidate = Path(item).expanduser()
+        resolved.append((candidate if candidate.is_absolute() else workspace / candidate).resolve())
+    return tuple(dict.fromkeys(resolved))
 
 
 def _http_url(url: str) -> bool:
@@ -97,29 +119,13 @@ def _parse_mcp_grants(
         unknown = sorted(str(key) for key in set(grant) - _GRANT_KEYS)
         if unknown:
             raise ValueError(f"MCP server {name!r}: unknown keys {unknown}")
-        url = grant.get("url")
-        if not isinstance(url, str) or not _http_url(url):
-            raise ValueError(f"MCP server {name!r}: 'url' must be an http(s) URL")
-        headers = grant.get("headers")
-        if headers is None:
-            headers = {}
-        if not isinstance(headers, Mapping) or not all(
-            isinstance(key, str) and isinstance(value, str) for key, value in headers.items()
-        ):
-            raise ValueError(f"MCP server {name!r}: 'headers' must map strings to strings")
-        # MCPServers resolves ${VAR} from the host environment after approval;
-        # a grant must not pull host secrets into a request to the granted server.
-        if "${" in url or any("${" in key or "${" in value for key, value in headers.items()):
-            raise ValueError(f"MCP server {name!r}: '${{...}}' placeholders are not allowed")
-        transport = grant.get("transport", "streamable-http")
-        if transport not in _GRANT_TRANSPORTS:
-            raise ValueError(f"MCP server {name!r}: 'transport' must be one of {_GRANT_TRANSPORTS}")
         required = grant.get("required", True)
         if not isinstance(required, bool):
             raise ValueError(f"MCP server {name!r}: 'required' must be a bool")
-        definition: dict[str, Any] = {"url": url, "transport": transport}
-        if headers:
-            definition["headers"] = dict(headers)
+        if grant.get("command") is not None:
+            definition = _stdio_definition(name, grant)
+        else:
+            definition = _url_definition(name, grant)
         attribute = name.replace("-", "_")
         if attribute in attributes:
             raise ValueError(
@@ -128,6 +134,69 @@ def _parse_mcp_grants(
         attributes[attribute] = name
         parsed[name] = (definition, required)
     return parsed
+
+
+def _url_definition(name: str, grant: Mapping[str, Any]) -> dict[str, Any]:
+    """A grant given by address: its URL, transport and headers."""
+    if grant.get("args") is not None or grant.get("env") is not None:
+        raise ValueError(f"MCP server {name!r}: 'args' and 'env' belong to a 'command' server")
+    url = grant.get("url")
+    if not isinstance(url, str) or not _http_url(url):
+        raise ValueError(f"MCP server {name!r}: 'url' must be an http(s) URL")
+    headers = grant.get("headers")
+    if headers is None:
+        headers = {}
+    if not isinstance(headers, Mapping) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in headers.items()
+    ):
+        raise ValueError(f"MCP server {name!r}: 'headers' must map strings to strings")
+    # MCPServers resolves ${VAR} from the host environment after approval;
+    # a grant must not pull host secrets into a request to the granted server.
+    if "${" in url or any("${" in key or "${" in value for key, value in headers.items()):
+        raise ValueError(f"MCP server {name!r}: '${{...}}' placeholders are not allowed")
+    transport = grant.get("transport", "streamable-http")
+    if transport not in _GRANT_TRANSPORTS:
+        raise ValueError(f"MCP server {name!r}: 'transport' must be one of {_GRANT_TRANSPORTS}")
+    definition: dict[str, Any] = {"url": url, "transport": transport}
+    if headers:
+        definition["headers"] = dict(headers)
+    return definition
+
+
+def _stdio_definition(name: str, grant: Mapping[str, Any]) -> dict[str, Any]:
+    """A grant given as a command: a server this process starts and talks to over stdio.
+
+    It runs with this process's files and environment. The Gym worker hands such a grant to
+    the harness only where this process is the place the task may act in (the task sandbox).
+    """
+    if grant.get("url") is not None or grant.get("headers") is not None:
+        raise ValueError(f"MCP server {name!r}: give 'url' or 'command', not both")
+    if grant.get("transport", "stdio") != "stdio":
+        raise ValueError(f"MCP server {name!r}: a 'command' server has 'transport' 'stdio'")
+    command = grant["command"]
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError(f"MCP server {name!r}: 'command' must be a non-empty string")
+    arguments = grant.get("args")
+    if arguments is None:
+        arguments = []
+    if not isinstance(arguments, list) or not all(isinstance(item, str) for item in arguments):
+        raise ValueError(f"MCP server {name!r}: 'args' must be a list of strings")
+    environment = grant.get("env")
+    if environment is None:
+        environment = {}
+    if not isinstance(environment, Mapping) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in environment.items()
+    ):
+        raise ValueError(f"MCP server {name!r}: 'env' must map strings to strings")
+    texts = [command, *arguments, *environment, *environment.values()]
+    if any("${" in text for text in texts):
+        raise ValueError(f"MCP server {name!r}: '${{...}}' placeholders are not allowed")
+    definition: dict[str, Any] = {"command": command, "transport": "stdio"}
+    if arguments:
+        definition["args"] = list(arguments)
+    if environment:
+        definition["env"] = dict(environment)
+    return definition
 
 
 async def _connect_mcp_grants(
@@ -146,22 +215,42 @@ async def _connect_mcp_grants(
     servers = getattr(getattr(session._agent, "skills", None), "mcp", None)
     if servers is None:
         raise MCPGrantError("the Atom session has no MCP servers to connect granted servers to")
+    # Check every name before connecting any server: a required grant refused for its name must
+    # not come after an earlier grant's command has already run.
+    refused: dict[str, str] = {}
+    for name in grants:
+        # A name the workspace already configures (or a server already connected) is not the
+        # grant: refuse it rather than shadow or disconnect that server.
+        if name in servers.discovered() or name in servers.connected():
+            refused[name] = f"the name {name!r} is already used by a configured MCP server"
+            continue
+        try:
+            # Refuses a name the agent already uses (self.skills, self.llm, ...); its message
+            # carries names only.
+            servers._validate_attach_name(name)
+        except ValueError as clash:
+            refused[name] = str(clash)
+    for name, reason in refused.items():
+        if grants[name][1]:
+            raise MCPGrantError(
+                f"required MCP server {name!r} granted to this rollout did not connect: {reason}"
+            )
+        logger.warning(
+            "Optional MCP server %r granted to this rollout did not connect: %s; continuing",
+            name,
+            reason,
+        )
     for name, (definition, required) in grants.items():
+        if name in refused:
+            continue
         registered = False
         try:
-            # A name the workspace already configures (or a server already connected)
-            # is not the grant: refuse it rather than shadow or disconnect that server.
-            if name in servers.discovered() or name in servers.connected():
-                raise MCPGrantError(f"the name {name!r} is already used by a configured MCP server")
-            try:
-                # Refuses a name the agent already uses (self.skills, self.llm, ...);
-                # its message carries names only.
-                servers._validate_attach_name(name)
-            except ValueError as clash:
-                raise MCPGrantError(str(clash)) from None
             servers.register(
                 name,
-                url=definition["url"],
+                url=definition.get("url"),
+                command=definition.get("command"),
+                args=definition.get("args"),
+                env=definition.get("env"),
                 headers=definition.get("headers"),
                 transport=definition["transport"],
             )
@@ -248,6 +337,7 @@ class AtomHarness(Agent):
         reflection: bool | None = None,
         render_config: RenderConfig | Mapping[str, Any] | None = None,
         preload: list[str] | dict[str, str] | None = None,
+        additional_skills_dirs: Sequence[str | Path] | None = None,
         mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
         trust_workspace: bool | None = None,
         task_tools_presentation: str = "prefix",
@@ -255,8 +345,10 @@ class AtomHarness(Agent):
     ) -> None:
         if turn_method not in TURN_METHODS:
             raise ValueError(f"turn_method must be one of {TURN_METHODS}, got {turn_method!r}")
-        # Validated before any benchmark receipt work, so a bad grant fails construction.
+        # Validated before any benchmark receipt work, so bad inputs fail construction.
         mcp_grants = _parse_mcp_grants(mcp_servers)
+        workspace = Path(workdir or Path.cwd()).resolve()
+        parsed_skills_dirs = _parse_additional_skills_dirs(additional_skills_dirs, workspace)
         super().__init__(llm=llm)
         unknown = [key for key in extra if key.startswith(("experimental_", "benchmark_"))]
         # The benchmark policy guard is opt-in: any benchmark key (or a receipt path)
@@ -299,9 +391,13 @@ class AtomHarness(Agent):
                     trust_workspace = True
                 if type(trust_workspace) is not bool:
                     raise ValueError("trust_workspace must be True or False")
-                self.benchmark_guard.record_inputs(
-                    trust_workspace=trust_workspace, mcp_servers=sorted(mcp_grants)
-                )
+                inputs: dict[str, Any] = {
+                    "trust_workspace": trust_workspace,
+                    "mcp_servers": sorted(mcp_grants),
+                }
+                if parsed_skills_dirs:
+                    inputs["additional_skills_dirs"] = [str(p) for p in parsed_skills_dirs]
+                self.benchmark_guard.record_inputs(**inputs)
             except BaseException:
                 self.benchmark_guard.violate("construction_configuration_invalid")
                 self.benchmark_guard.finish(None, "construction_error")
@@ -323,7 +419,8 @@ class AtomHarness(Agent):
         # The media the task carries, set by solve().
         self._attachments: list[Any] = []
         self.turn_method = turn_method
-        self.workspace = Path(workdir or Path.cwd()).resolve()
+        self.workspace = workspace
+        self.additional_skills_dirs: tuple[Path, ...] = parsed_skills_dirs
         # Session records (<id>.db) live under sessions_dir. A directory the harness created for
         # one rollout is removed after solve(); a caller-supplied one is left alone.
         self._owned_root: Path | None = None
@@ -345,6 +442,7 @@ class AtomHarness(Agent):
             render_config=render_config,
             # Libraries every cell sees, e.g. ["from pxr import Usd, UsdGeom"].
             preload=preload,
+            additional_skills_dirs=list(self.additional_skills_dirs) or None,
             experimental_reflection_min_turns=experimental_reflection_min_turns,
             experimental_reflection_min_seconds=experimental_reflection_min_seconds,
             **config,
