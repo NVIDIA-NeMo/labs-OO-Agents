@@ -22,7 +22,7 @@ import keyword
 import logging
 import re
 import shutil
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import mkdtemp
@@ -58,6 +58,27 @@ _GRANT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 
 class MCPGrantError(RuntimeError):
     """A required MCP server granted to the rollout did not connect."""
+
+
+def _parse_additional_skills_dirs(
+    dirs: Sequence[str | Path] | None, workspace: Path
+) -> tuple[Path, ...]:
+    """Validate and resolve ``additional_skills_dirs`` against ``workspace``."""
+    if dirs is None:
+        return ()
+    if isinstance(dirs, (str, bytes, bytearray, Path)) or not isinstance(dirs, Sequence):
+        raise ValueError(
+            f"additional_skills_dirs must be a sequence of str or Path, not {type(dirs).__name__}"
+        )
+    resolved: list[Path] = []
+    for item in dirs:
+        if not isinstance(item, (str, Path)):
+            raise ValueError(
+                f"additional_skills_dirs entries must be str or Path, not {type(item).__name__}"
+            )
+        candidate = Path(item).expanduser()
+        resolved.append((candidate if candidate.is_absolute() else workspace / candidate).resolve())
+    return tuple(dict.fromkeys(resolved))
 
 
 def _http_url(url: str) -> bool:
@@ -316,6 +337,7 @@ class AtomHarness(Agent):
         reflection: bool | None = None,
         render_config: RenderConfig | Mapping[str, Any] | None = None,
         preload: list[str] | dict[str, str] | None = None,
+        additional_skills_dirs: Sequence[str | Path] | None = None,
         mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
         trust_workspace: bool | None = None,
         task_tools_presentation: str = "prefix",
@@ -323,8 +345,10 @@ class AtomHarness(Agent):
     ) -> None:
         if turn_method not in TURN_METHODS:
             raise ValueError(f"turn_method must be one of {TURN_METHODS}, got {turn_method!r}")
-        # Validated before any benchmark receipt work, so a bad grant fails construction.
+        # Validated before any benchmark receipt work, so bad inputs fail construction.
         mcp_grants = _parse_mcp_grants(mcp_servers)
+        workspace = Path(workdir or Path.cwd()).resolve()
+        parsed_skills_dirs = _parse_additional_skills_dirs(additional_skills_dirs, workspace)
         super().__init__(llm=llm)
         unknown = [key for key in extra if key.startswith(("experimental_", "benchmark_"))]
         # The benchmark policy guard is opt-in: any benchmark key (or a receipt path)
@@ -367,9 +391,13 @@ class AtomHarness(Agent):
                     trust_workspace = True
                 if type(trust_workspace) is not bool:
                     raise ValueError("trust_workspace must be True or False")
-                self.benchmark_guard.record_inputs(
-                    trust_workspace=trust_workspace, mcp_servers=sorted(mcp_grants)
-                )
+                inputs: dict[str, Any] = {
+                    "trust_workspace": trust_workspace,
+                    "mcp_servers": sorted(mcp_grants),
+                }
+                if parsed_skills_dirs:
+                    inputs["additional_skills_dirs"] = [str(p) for p in parsed_skills_dirs]
+                self.benchmark_guard.record_inputs(**inputs)
             except BaseException:
                 self.benchmark_guard.violate("construction_configuration_invalid")
                 self.benchmark_guard.finish(None, "construction_error")
@@ -391,7 +419,8 @@ class AtomHarness(Agent):
         # The media the task carries, set by solve().
         self._attachments: list[Any] = []
         self.turn_method = turn_method
-        self.workspace = Path(workdir or Path.cwd()).resolve()
+        self.workspace = workspace
+        self.additional_skills_dirs: tuple[Path, ...] = parsed_skills_dirs
         # Session records (<id>.db) live under sessions_dir. A directory the harness created for
         # one rollout is removed after solve(); a caller-supplied one is left alone.
         self._owned_root: Path | None = None
@@ -413,6 +442,7 @@ class AtomHarness(Agent):
             render_config=render_config,
             # Libraries every cell sees, e.g. ["from pxr import Usd, UsdGeom"].
             preload=preload,
+            additional_skills_dirs=list(self.additional_skills_dirs) or None,
             experimental_reflection_min_turns=experimental_reflection_min_turns,
             experimental_reflection_min_seconds=experimental_reflection_min_seconds,
             **config,

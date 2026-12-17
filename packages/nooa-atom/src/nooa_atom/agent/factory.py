@@ -78,6 +78,14 @@ def create_session_agent(options: SessionOptions, storage: StorageManager) -> In
         parameters = inspect.signature(agent_class).parameters
         accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
         workspace = Path(atom_options.working_dir)
+        if options.additional_skills_dirs:
+            extra_skills_dirs = [
+                (p if p.is_absolute() else workspace / p).resolve()
+                for p in (Path(entry).expanduser() for entry in options.additional_skills_dirs)
+            ]
+            atom_options.skills_dirs = list(
+                dict.fromkeys([*atom_options.skills_dirs, *extra_skills_dirs])
+            )
         missing = []
         settings: dict[str, Any] = {
             "cwd": workspace,
