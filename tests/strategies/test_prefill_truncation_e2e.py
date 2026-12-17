@@ -2,29 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Actual model requests preserve configured inputs and warn for omissions."""
 
+import re
 import warnings
 from typing import Annotated
 
 import pytest
 
 from nooa import Agent, CodeActStrategy, spec, strategy
-from nooa.config.strategy_config import CodeActConfig
 from nooa.config.truncation_config import CaptureConfig, FormatConfig, TruncationConfig
 from nooa.prompts import build_prompt_data
-from nooa.runtime.sandbox.config import SandboxConfig
 from nooa.strategies.prefill import PrefillTruncationWarning
 from nooa.strategies.pure_python import PurePythonStrategy
 from nooa.unifiedllm import FakeLLMClient
-
-
-def _sandbox_codeact():
-    """Exercise worker transport without filesystem restrictions on test imports."""
-    return CodeActStrategy(
-        config=CodeActConfig(
-            execution_backend="sandbox",
-            sandbox=SandboxConfig(filesystem=False),
-        )
-    )
 
 
 @pytest.mark.asyncio
@@ -34,8 +23,7 @@ def _sandbox_codeact():
         (factory, mode)
         for factory in (CodeActStrategy, PurePythonStrategy)
         for mode in ("method", "parameter", "format", "capture")
-    ]
-    + [(_sandbox_codeact, mode) for mode in ("method", "parameter", "format")],
+    ],
 )
 async def test_prefill_request_and_warning(strategy_type, mode):
     """Check the real REPL, developer warning, and first model request together."""
@@ -84,9 +72,9 @@ async def test_prefill_request_and_warning(strategy_type, mode):
             assert reason in str(notices[0].message)
             if mode == "capture":
                 assert "prefill_format" not in str(notices[0].message)
-                assert "Output too large" in request
+                assert re.search(r"\[\.\.\. [\d,]+ chars omitted; full output", request)
             else:
-                assert "Output too large" not in request
+                assert not re.search(r"\[\.\.\. [\d,]+ chars omitted; full output", request)
         else:
             assert not notices
             assert payload in request

@@ -20,9 +20,9 @@ import threading
 import time
 from urllib.parse import parse_qs, urlencode
 
-import httpx
+import httpx2
 import uvicorn
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
@@ -63,21 +63,21 @@ class FakeOAuthServer:
 
     def consent(self, authorization_url: str) -> str:
         """Open the sign-in link as a browser would; return the redirect it ends on."""
-        response = httpx.get(authorization_url, follow_redirects=False, trust_env=False)
+        response = httpx2.get(authorization_url, follow_redirects=False, trust_env=False)
         assert response.status_code == 302, response.text
         return response.headers["location"]
 
     # ---- endpoints ---------------------------------------------------
 
     def _app(self):
-        mcp = FastMCP("fake", stateless_http=True, json_response=True)
+        mcp = MCPServer("fake")
 
         @mcp.tool()
         def echo(text: str) -> str:
             """Return the text unchanged."""
             return text
 
-        app = mcp.streamable_http_app()
+        app = mcp.streamable_http_app(stateless_http=True, json_response=True)
         app.router.routes.extend(
             [
                 Route("/.well-known/oauth-protected-resource/mcp", self._resource_metadata),
@@ -217,3 +217,45 @@ class FakeOAuthServer:
             self._server.should_exit = True
         if self._thread is not None:
             self._thread.join(timeout=10)
+
+
+class FakeHeaderMCPServer(FakeOAuthServer):
+    """The same ``echo`` MCP server without OAuth: ``/mcp`` wants one static header.
+
+    Requests without ``header: value`` get 403 (no sign-in offered). ``seen``
+    records the header value of each ``/mcp`` request.
+    """
+
+    def __init__(self, header: str = "x-api-key", value: str = "secret-token") -> None:
+        super().__init__()
+        self.header = header.lower()
+        self.value = value
+        # The status of a refused request (a test sets 401 for an expired token).
+        self.status = 403
+        self.seen: list[str | None] = []
+        # The Authorization header of each /mcp request (None when absent).
+        self.authorization: list[str | None] = []
+
+    def _app(self):
+        mcp = MCPServer("fake")
+
+        @mcp.tool()
+        def echo(text: str) -> str:
+            """Return the text unchanged."""
+            return text
+
+        app = mcp.streamable_http_app(stateless_http=True, json_response=True)
+        server = self
+
+        async def guarded(scope, receive, send):
+            if scope["type"] == "http" and scope["path"].startswith("/mcp"):
+                given = dict(scope["headers"]).get(server.header.encode())
+                server.seen.append(given.decode() if given is not None else None)
+                auth = dict(scope["headers"]).get(b"authorization")
+                server.authorization.append(auth.decode() if auth is not None else None)
+                if given is None or given.decode() != server.value:
+                    await Response(status_code=server.status)(scope, receive, send)
+                    return
+            await app(scope, receive, send)
+
+        return guarded

@@ -1,25 +1,40 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The MCP skills raise the installed SDK's error type, whichever SDK line is installed."""
+"""The MCP skills raise the SDK's error type, with the SDK's request-timeout code."""
 
-import mcp.shared.exceptions as sdk_exceptions
-from mcp.types import ErrorData
+import pytest
+from mcp.shared.exceptions import MCPError
+from mcp.types import REQUEST_TIMEOUT
 from nooa_atom.skills import mcp_auth, mcp_servers
 
 
-def test_timeout_error_is_the_installed_sdks_exception_with_its_error_data():
-    error = mcp_auth.mcp_error(ErrorData(code=408, message="timed out"))
-    installed = getattr(sdk_exceptions, "McpError", None) or sdk_exceptions.MCPError
-    assert isinstance(error, installed) and isinstance(error, Exception)
-    assert error.error.code == 408 and error.error.message == "timed out"
-    assert "timed out" in str(error)
-
-
 def test_both_mcp_skill_modules_agree_on_the_error_class():
-    assert mcp_servers.McpError is mcp_auth.McpError
+    assert mcp_servers.MCPError is mcp_auth.MCPError is MCPError
 
 
-def test_timeout_code_matches_the_installed_sdks_request_timeout():
-    """mcp 1.x reports 408 for its own response timeout; mcp 2.x reserves -32001 for request timeouts."""
-    expected = 408 if hasattr(sdk_exceptions, "McpError") else -32001
-    assert mcp_auth.MCP_TIMEOUT_CODE == expected
+async def test_the_sign_in_response_timeout_is_the_sdks_request_timeout():
+    """The timeout nooa-atom enforces itself reads like the SDK's own: like the SDK's, it fails
+    the call alone (``nooa.mcp.tool.MCPCallOutcomeUnknown`` says so)."""
+
+    class _Budget:
+        def expired(self) -> bool:
+            return True
+
+    class _SignIn:
+        def response_budget(self, seconds):
+            class _Scope:
+                async def __aenter__(self):
+                    return _Budget()
+
+                async def __aexit__(self, *exc):
+                    raise TimeoutError
+
+            return _Scope()
+
+    session = mcp_auth._AuthorizedSession.__new__(mcp_auth._AuthorizedSession)
+    session._signin = _SignIn()
+    session._response_seconds = 7.0
+    with pytest.raises(MCPError) as raised:
+        await session.send_request(object(), object())
+    assert raised.value.error.code == REQUEST_TIMEOUT
+    assert "Timed out waiting for an MCP response after 7 seconds" in str(raised.value)

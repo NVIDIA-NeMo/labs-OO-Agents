@@ -11,7 +11,6 @@ from nooa_atom.workspace.options import AtomOptions
 from nooa_atom.workspace.settings import resolve_behavior_settings
 
 from nooa.context_blocks import AppendedLiveContext, DynamicLiveContext, NoLiveContext, RenderConfig
-from nooa.context_blocks.renderers.cached import CachedBlockFormatter
 from nooa.storage import InMemoryStorageManager
 from nooa.unifiedllm import FakeLLMClient
 
@@ -39,9 +38,7 @@ async def _close(agent):
 
 
 def _policy_of(agent):
-    formatter = agent.render_config.block_formatter
-    assert isinstance(formatter, CachedBlockFormatter)
-    return formatter.live_context
+    return agent.render_config.live_context
 
 
 def test_workspace_settings_carry_a_render_config():

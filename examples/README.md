@@ -47,9 +47,34 @@ features. Each file is standalone and includes its exact run command.
 | 14 | [`14_atif_trajectory.py`](quickstart/14_atif_trajectory.py) | Exporting ATIF trajectories for evals and downstream tooling | — |
 | 15 | [`15_nemo_relay.py`](quickstart/15_nemo_relay.py) | NeMo Relay intercepts, guardrails, events, and nested generation | `uv sync --extra nemo-relay` |
 | 16 | [`16_decisions.py`](quickstart/16_decisions.py) | A decision-only agent: choice, thresholded abstention, and batched questions with `DecideStrategy` | A decisions endpoint, e.g. `OPENROUTER_API_KEY` |
+| 17 | [`17_custom_context.py`](quickstart/17_custom_context.py) | An independent context API and assembly policy in ordinary Python | — |
 
 If you are new to NOOA, run examples 1–6 in order. After that, choose by the
 capability you need rather than treating the remaining files as required steps.
+
+### Text skill API
+
+`TextSkill(path=...)` loads a skill whose documentation comes from `SKILL.md`.
+Use its root-relative file manifest and its `ShellTools`, which starts in the
+skill root (paths are not restricted to it):
+
+```python
+skill = TextSkill(path=ASSETS / "frontend-design")
+try:
+    print([file.path for file in skill.files])
+    content = (await skill.shell.read("assets/prompt.txt")).text
+    output = await skill.shell.run("python3 scripts/check.py")
+finally:
+    await skill.detach()  # closes the skill's shell
+```
+
+The former `read_file()` and `run_script()` helpers are removed. The shell
+keeps its state between calls, including the directory: after
+`shell.run("cd scripts")`, root-relative paths no longer resolve, so use
+`skill.source_dir / file.path` when you need a stable path. A skill you create
+yourself needs `await skill.detach()` once its shell has run; skills in a
+`SkillRegistry` are detached by the registry, and registry reloads rebuild the
+documentation, file manifest and shell.
 
 ## Advanced mechanics
 
