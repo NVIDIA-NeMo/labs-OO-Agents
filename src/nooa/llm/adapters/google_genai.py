@@ -23,7 +23,7 @@ How the request maps onto ``generateContent``:
   adds nothing). One exception keeps the order valid: a text or media part
   after a ``function_response`` part opens the next ``user`` content, since
   Vertex AI rejects a content with text after a function response ("Requests
-  ending with a model turn are not supported", measured on the hub). So the
+  ending with a model turn are not supported", measured on a Vertex AI gateway). So the
   trailing live-context ``Input`` after tool results is its own, last, user
   content.
 - Text is a ``text`` part (empty text is left out). Media become
@@ -106,6 +106,7 @@ import base64
 import binascii
 import hashlib
 import json
+import uuid
 from collections.abc import Mapping
 from typing import Any
 
@@ -186,7 +187,9 @@ _REFUSALS = frozenset(
         "IMAGE_RECITATION",
     }
 )
-_MALFORMED = frozenset({"MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE"})
+_MALFORMED = frozenset(
+    {"MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS"}
+)
 
 
 class ThinkingConfig(BaseModel):
@@ -676,8 +679,11 @@ def _parts(
             native: dict[str, Any] = dict(signature)
             call_id = call.id
             if not call_id:
-                seed = f"{reply.response_id}|{index}|{call.name}|{arguments}"
-                call_id = "call_" + hashlib.sha256(seed.encode()).hexdigest()[:24]
+                if reply.response_id:
+                    seed = f"{reply.response_id}|{index}|{call.name}|{arguments}"
+                    call_id = "call_" + hashlib.sha256(seed.encode()).hexdigest()[:24]
+                else:  # no reply id to tell two replies apart
+                    call_id = "call_" + uuid.uuid4().hex[:24]
                 native["generated_id"] = True
             parts.append(
                 ToolCall(
@@ -728,7 +734,7 @@ def _check_finish(
             reason=detail,
             partial=response,
         )
-    if reason in _MALFORMED:
+    if reason in _MALFORMED or (reason == "OTHER" and not parts):
         raise Transient(
             f"{ADAPTER_NAME}: the model wrote a malformed reply ({reason}): "
             f"{candidate.finish_message or ''}".rstrip(": ")
