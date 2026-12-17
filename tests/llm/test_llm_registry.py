@@ -32,6 +32,7 @@ REAL = {
         "AnthropicMessagesAdapter",
         "AnthropicMessagesSettings",
     ),
+    "google-genai": ("google_genai", "GoogleGenAIAdapter", "GoogleGenAISettings"),
     "litellm-chat": ("litellm_chat", "LiteLLMChatAdapter", "LiteLLMChatSettings"),
     "litellm-responses": (
         "litellm_responses",
@@ -102,6 +103,7 @@ def test_rows_say_which_adapters_have_shared_clients():
         "openai-chat": "nooa.llm.adapters.openai_chat:connection_options",
         "openai-responses": "nooa.llm.adapters.openai_responses:connection_options",
         "anthropic-messages": "nooa.llm.adapters.anthropic_messages:connection_options",
+        "google-genai": "nooa.llm.adapters.google_genai:connection_options",
         "litellm-chat": None,  # LiteLLM pools connections on its own
         "litellm-responses": None,
     }
