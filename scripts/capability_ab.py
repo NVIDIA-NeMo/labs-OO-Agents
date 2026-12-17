@@ -89,6 +89,7 @@ class ArmResults:
     reused: bool = False
     config_digest: str | None = None
     fixture_digest: str | None = None
+    shared_input_digests: dict[str, str] = field(default_factory=dict)
     by_case: dict[CaseKey, list[bool]] = field(default_factory=lambda: defaultdict(list))
     case_tier: dict[CaseKey, str] = field(default_factory=dict)
     by_task: dict[TaskKey, list[bool]] = field(default_factory=lambda: defaultdict(list))
@@ -758,7 +759,13 @@ def _prepare_tree(
         )
 
 
-def _runtime_fingerprint(tree: Path, extra_packages: list[str]) -> str | None:
+@dataclass(frozen=True)
+class _Fingerprint:
+    digest: str
+    shared_files: dict[str, str] = field(default_factory=dict)
+
+
+def _runtime_fingerprint(tree: Path, extra_packages: list[str]) -> _Fingerprint | None:
     """Identify prepared dependencies and registry files without storing secrets.
 
     Editable external source directories cannot be pinned by version metadata;
@@ -809,13 +816,19 @@ def _runtime_fingerprint(tree: Path, extra_packages: list[str]) -> str | None:
         paths = discovered.get("registry")
         if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
             return None
+        registry = [
+            (Path(p).resolve(), hashlib.sha256(Path(p).read_bytes()).hexdigest()) for p in paths
+        ]
         fingerprint = {
             "packages": sorted(frozen.replace(str(tree), "<WORKTREE>").splitlines()),
-            "registry": [hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths],
+            "registry": [digest for _, digest in registry],
             "extra_packages": artifacts,
             "python": discovered["python"],
         }
-        return hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
+        return _Fingerprint(
+            hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest(),
+            {str(p): digest for p, digest in registry if not p.is_relative_to(tree.resolve())},
+        )
     except (CapabilityABError, OSError, ValueError, TypeError):
         return None
 
@@ -828,13 +841,14 @@ def _config_digest(config: Path) -> str:
     return hashlib.sha256(config.read_bytes()).hexdigest()[:16]
 
 
-def _fixture_digest(config: Path, tree: Path) -> str | None:
+def _fixture_fingerprint(config: Path, tree: Path) -> _Fingerprint | None:
     """Hash fixtures using the evaluator's config-relative then cwd lookup."""
     try:
         document = yaml.safe_load(config.read_text(encoding="utf-8"))
         if not isinstance(document, dict) or not isinstance(document.get("test_suite", []), list):
             return None
         digests = []
+        shared_files = {}
         for test in document.get("test_suite", []):
             if not isinstance(test, dict) or not isinstance(test.get("data_file"), str):
                 return None
@@ -842,8 +856,11 @@ def _fixture_digest(config: Path, tree: Path) -> str | None:
             if not fixture.exists():
                 fixture = tree / test["data_file"]
             with fixture.open("rb") as source:
-                digests.append(hashlib.file_digest(source, "sha256").hexdigest())
-        return hashlib.sha256(json.dumps(digests).encode()).hexdigest()
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+            digests.append(digest)
+            if not fixture.resolve().is_relative_to(tree.resolve()):
+                shared_files[str(fixture.resolve())] = digest
+        return _Fingerprint(hashlib.sha256(json.dumps(digests).encode()).hexdigest(), shared_files)
     except (OSError, ValueError, TypeError, yaml.YAMLError):
         return None
 
@@ -915,12 +932,19 @@ def _run_arm(
         raise CapabilityABError(f"{label}: config does not exist: {resolved_config}")
     output_dir.mkdir(parents=True, exist_ok=True)
     marker = output_dir / "run.json"
-    runtime_fingerprint = _runtime_fingerprint(tree, extra_packages or [])
-    fixture_digest = _fixture_digest(resolved_config, tree)
+    runtime_inputs = _runtime_fingerprint(tree, extra_packages or [])
+    fixture_inputs = _fixture_fingerprint(resolved_config, tree)
+    runtime_fingerprint = runtime_inputs.digest if runtime_inputs else None
+    fixture_digest = fixture_inputs.digest if fixture_inputs else None
+    shared_inputs = {
+        **(runtime_inputs.shared_files if runtime_inputs else {}),
+        **(fixture_inputs.shared_files if fixture_inputs else {}),
+    }
     signature = {
-        "format_version": 4,
+        "format_version": 5,
         "runtime_fingerprint": runtime_fingerprint,
         "fixture_digest": fixture_digest,
+        "shared_input_digests": shared_inputs,
         "revision": revision,
         "config": str(config),
         "config_digest": _config_digest(resolved_config),
@@ -959,6 +983,7 @@ def _run_arm(
                 arm.reused = True
                 arm.config_digest = signature["config_digest"]
                 arm.fixture_digest = fixture_digest
+                arm.shared_input_digests = shared_inputs
                 arm.lock_sha256 = recorded.get("lock_sha256")
                 return arm
 
@@ -1005,8 +1030,8 @@ def _run_arm(
     try:
         inputs_unchanged = (
             _config_digest(resolved_config) == signature["config_digest"]
-            and _fixture_digest(resolved_config, tree) == fixture_digest
-            and _runtime_fingerprint(tree, extra_packages or []) == runtime_fingerprint
+            and _fixture_fingerprint(resolved_config, tree) == fixture_inputs
+            and _runtime_fingerprint(tree, extra_packages or []) == runtime_inputs
         )
     except OSError:
         inputs_unchanged = False
@@ -1014,6 +1039,7 @@ def _run_arm(
         raise CapabilityABError(f"{label}: inputs changed during evaluation; results not cached")
     arm.config_digest = signature["config_digest"]
     arm.fixture_digest = fixture_digest
+    arm.shared_input_digests = shared_inputs
     lock = tree / "uv.lock"
     arm.lock_sha256 = hashlib.sha256(lock.read_bytes()).hexdigest() if lock.exists() else None
     _write_json_atomic(
@@ -1135,6 +1161,12 @@ def run_ab(
             "shared config or fixtures changed between arms; refusing comparison"
         )
 
+    for path in base.shared_input_digests.keys() & head.shared_input_digests.keys():
+        if base.shared_input_digests[path] != head.shared_input_digests[path]:
+            raise CapabilityABError(
+                f"shared inputs changed between arms: {path}; refusing comparison"
+            )
+
     diff = compare(
         base,
         head,
@@ -1164,6 +1196,8 @@ def run_ab(
         "head_config_digest": head.config_digest,
         "base_fixture_digest": base.fixture_digest,
         "head_fixture_digest": head.fixture_digest,
+        "base_shared_input_digests": base.shared_input_digests,
+        "head_shared_input_digests": head.shared_input_digests,
         "base_counts": base.counts(),
         "head_counts": head.counts(),
         "base_reused": base.reused,

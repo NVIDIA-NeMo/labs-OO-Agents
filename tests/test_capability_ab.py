@@ -99,7 +99,9 @@ def test_task_clustered_bootstrap_reports_uniform_improvement(tmp_path):
 
 def test_eval_command_options_are_recorded_in_cache_signature(tmp_path, monkeypatch):
     """A changed run option must not silently reuse an incompatible result."""
-    monkeypatch.setattr(capability_ab, "_runtime_fingerprint", lambda *a: "test-runtime")
+    monkeypatch.setattr(
+        capability_ab, "_runtime_fingerprint", lambda *a: capability_ab._Fingerprint("test-runtime")
+    )
     tree = tmp_path / "tree"
     tree.mkdir()
     config = tree / "config.yaml"
@@ -167,7 +169,9 @@ def test_eval_command_options_are_recorded_in_cache_signature(tmp_path, monkeypa
 
 @pytest.fixture
 def arm_options(tmp_path, monkeypatch):
-    monkeypatch.setattr(capability_ab, "_runtime_fingerprint", lambda *a: "test-runtime")
+    monkeypatch.setattr(
+        capability_ab, "_runtime_fingerprint", lambda *a: capability_ab._Fingerprint("test-runtime")
+    )
     tree = tmp_path / "tree"
     tree.mkdir()
     (tree / "config.yaml").write_text("agent_models: [model-a]\n", encoding="utf-8")
@@ -331,7 +335,11 @@ def test_run_ab_uses_candidate_config_and_cleans_real_worktrees(tmp_path, monkey
         )
 
     monkeypatch.setattr(capability_ab, "_prepare_tree", lambda *a, **kw: None)
-    monkeypatch.setattr(capability_ab, "_runtime_fingerprint", lambda *a, **kw: "test-runtime")
+    monkeypatch.setattr(
+        capability_ab,
+        "_runtime_fingerprint",
+        lambda *a, **kw: capability_ab._Fingerprint("test-runtime"),
+    )
     monkeypatch.setattr(capability_ab, "_run_arm", fake_arm)
     options = {
         "repo": repo,
@@ -497,7 +505,11 @@ def test_invalid_marker_paths_trigger_fresh_runs(arm_options, monkeypatch, inval
 def test_runtime_provenance_changes_invalidate_reuse(arm_options, monkeypatch):
     calls = []
     runtime = ["one"]
-    monkeypatch.setattr(capability_ab, "_runtime_fingerprint", lambda *a: runtime[0])
+    monkeypatch.setattr(
+        capability_ab,
+        "_runtime_fingerprint",
+        lambda *a: capability_ab._Fingerprint(runtime[0]) if runtime[0] else None,
+    )
 
     def fake_run(command, **kwargs):
         calls.append(command)
@@ -523,18 +535,20 @@ def test_runtime_fingerprint_tracks_registry_dependencies_and_wheels(tmp_path, m
     wheel.write_bytes(b"first-wheel")
     freeze = ["dependency==1.0"]
     python_version = ["3.12"]
+    registry_paths = [str(registry)]
 
     def fake_run(command, **kwargs):
         output = (
             freeze[0]
             if "freeze" in command
-            else json.dumps({"registry": [str(registry)], "python": python_version[0]})
+            else json.dumps({"registry": registry_paths, "python": python_version[0]})
         )
         return subprocess.CompletedProcess(command, 0, output, "")
 
     monkeypatch.setattr(capability_ab, "_run", fake_run)
     first = capability_ab._runtime_fingerprint(tmp_path, [str(wheel)])
     assert first and capability_ab._runtime_fingerprint(tmp_path, [str(wheel)]) == first
+    assert first.shared_files == {}  # Project registries may differ by revision.
     registry.write_text("models: {a: {model_name: second}}", encoding="utf-8")
     second = capability_ab._runtime_fingerprint(tmp_path, [str(wheel)])
     assert second != first
@@ -546,6 +560,21 @@ def test_runtime_fingerprint_tracks_registry_dependencies_and_wheels(tmp_path, m
     assert fourth != third
     python_version[0] = "3.13"
     assert capability_ab._runtime_fingerprint(tmp_path, [str(wheel)]) != fourth
+    external = tmp_path.parent / f"{tmp_path.name}-external.yaml"
+    external.write_text("models: {}")
+    registry_paths.append(str(external))
+    shared = capability_ab._runtime_fingerprint(tmp_path, [str(wheel)])
+    assert set(shared.shared_files) == {str(external.resolve())}
+    registry.write_text("models: {project: changed}")
+    assert (
+        capability_ab._runtime_fingerprint(tmp_path, [str(wheel)]).shared_files
+        == shared.shared_files
+    )
+    external.write_text("models: {external: changed}")
+    assert (
+        capability_ab._runtime_fingerprint(tmp_path, [str(wheel)]).shared_files
+        != shared.shared_files
+    )
     assert capability_ab._runtime_fingerprint(tmp_path, [str(tmp_path)]) is None
 
 
@@ -590,7 +619,8 @@ def test_shared_fixture_changes_or_missing_provenance_prevent_reuse(
         _write_results(dest / "result.noo-eval.jsonl", [{"model": "model-a", "passed": True}])
 
     monkeypatch.setattr(capability_ab, "_run", fake_run)
-    capability_ab._run_arm(**arm_options)
+    first = capability_ab._run_arm(**arm_options)
+    assert set(first.shared_input_digests) == {str(fixture.resolve())}
     assert capability_ab._run_arm(**arm_options).reused
     fixture.write_text('{"input":"changed"}\n', encoding="utf-8")
     assert not capability_ab._run_arm(**arm_options).reused
@@ -607,7 +637,11 @@ def test_inputs_changed_during_evaluation_are_not_cached(arm_options, monkeypatc
     fixture.write_text('{"input":"before"}\n', encoding="utf-8")
     config.write_text("agent_models: [model-a]\ntest_suite:\n  - data_file: data.jsonl\n")
     runtime = ["before"]
-    monkeypatch.setattr(capability_ab, "_runtime_fingerprint", lambda *a: runtime[0])
+    monkeypatch.setattr(
+        capability_ab,
+        "_runtime_fingerprint",
+        lambda *a: capability_ab._Fingerprint(runtime[0]) if runtime[0] else None,
+    )
 
     def fake_run(command, **kwargs):
         dest = Path(command[command.index("--output-dir") + 1])
@@ -766,3 +800,34 @@ def test_terminal_explains_findings_even_when_overall_rate_is_unchanged(tmp_path
     terminal = capsys.readouterr().out
     assert "old-good" in terminal and "TimeoutError" in terminal
     assert diff.floor_breach in terminal
+
+
+@pytest.mark.parametrize("kind", ["registry", "fixture"])
+@pytest.mark.parametrize("reused", [False, True])
+def test_shared_file_drift_is_rejected_with_revision_relative_yaml(
+    tmp_path, monkeypatch, kind, reused
+):
+    from contextlib import nullcontext
+
+    shared = str(tmp_path / f"shared-{kind}.yaml")
+    arms = []
+    for label, digest in [("base", "before"), ("head", "after")]:
+        arm = capability_ab.parse_results(
+            _write_results(tmp_path / label, [{"model": "a", "passed": True}]), label
+        )
+        arm.shared_input_digests = {shared: digest}
+        arm.reused = reused
+        arms.append(arm)
+    monkeypatch.setattr(capability_ab, "_git", lambda *a, **kw: "abc")
+    monkeypatch.setattr(capability_ab, "isolated_worktree", lambda *a: nullcontext(tmp_path))
+    monkeypatch.setattr(capability_ab, "_prepare_tree", lambda *a, **kw: None)
+    monkeypatch.setattr(capability_ab, "_run_arm", lambda *a, **kw: arms.pop())
+    with pytest.raises(capability_ab.CapabilityABError, match="shared inputs changed"):
+        capability_ab.run_ab(
+            repo=tmp_path,
+            base_ref="base",
+            head_ref="head",
+            models=["a"],
+            extra_packages=[],
+            bootstrap_samples=10,
+        )
