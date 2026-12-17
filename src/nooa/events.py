@@ -94,14 +94,19 @@ class Reasoning(EventBase):  # type: ignore[misc]
     content: Annotated[str, Field(description="Chain-of-thought reasoning content")]
 
 
-# Characters of an event's text kept in its trace event (span event attribute).
-_TRACE_TEXT_CHARS = 1000
+def _bound_trace_text(text: str) -> str:
+    """Shorten ``text`` for a trace span event to ``TruncationConfig.trace_event_text_chars``."""
+    from nooa._bounded_text import cut_text
+    from nooa.config import TruncationConfig, effective
+
+    limit = effective(TruncationConfig).trace_event_text_chars
+    return text if limit is None else cut_text(text, limit)
 
 
 def _trace_content(name: str, content: str) -> tuple[str, dict[str, Any]]:
     """Return a trace event of ``name`` with a bounded ``content`` attribute."""
     return name, {
-        "nooa.event.content": content[:_TRACE_TEXT_CHARS],
+        "nooa.event.content": _bound_trace_text(content),
         "nooa.event.content_chars": len(content),
     }
 
@@ -732,7 +737,10 @@ class SummaryFailed(EventBase):  # type: ignore[misc]
     ] = None
     tool_calls: list[dict[str, str]] = Field(
         default_factory=list,
-        description="Tool calls of the last response: name and first ~200 code/argument chars",
+        description=(
+            "Tool calls of the last response: name and code/arguments bounded by "
+            "TruncationConfig.summary_failure_argument_chars"
+        ),
     )
     retried: Annotated[bool, Field(description="Whether the tool_choice='none' retry ran")] = False
     first_reason: Annotated[
@@ -751,7 +759,13 @@ class SummaryFailed(EventBase):  # type: ignore[misc]
         str | None, Field(description="Qualified type of the underlying exception, if any")
     ] = None
     exception_message: Annotated[
-        str | None, Field(description="Message of the underlying exception, cut to 2,000 chars")
+        str | None,
+        Field(
+            description=(
+                "Message of the underlying exception, bounded by "
+                "TruncationConfig.summary_failure_message_chars"
+            )
+        ),
     ] = None
 
     def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
@@ -762,8 +776,11 @@ class SummaryFailed(EventBase):  # type: ignore[misc]
         calls = fields.pop("tool_calls", None) or []
         attrs = {prefix + key: value for key, value in fields.items() if value is not None}
         attrs[prefix + "tool_calls.names"] = [str(call.get("name", "")) for call in calls]
+        attrs[prefix + "message"] = _bound_trace_text(self.message)
+        attrs[prefix + "message_chars"] = len(self.message)
         if isinstance(self.exception_message, str):
-            attrs[prefix + "exception_message"] = self.exception_message[:_TRACE_TEXT_CHARS]
+            attrs[prefix + "exception_message"] = _bound_trace_text(self.exception_message)
+            attrs[prefix + "exception_message_chars"] = len(self.exception_message)
         return "nooa.compaction.failed", attrs
 
 

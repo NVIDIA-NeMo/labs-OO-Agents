@@ -63,16 +63,24 @@ _TOOLS_OFF_MAX_CACHE_DROP = 0.10
 # unusable and retried with tool calls off. A validation bound, not a limit on
 # text a model reads.
 _MIN_CELL_CHECKPOINT_CHARS = 200
-# Characters of each tool call's code or arguments kept in a SummaryFailed record.
-_FAILURE_ARGUMENT_CHARS = 200
-# Characters of an exception message kept in a SummaryFailed record.
-_FAILURE_MESSAGE_CHARS = 2000
+
+
+def _bound_diagnostic(text: str, limit: int | None) -> str:
+    """Shorten ``text`` for a SummaryFailed record via ``nooa.snapshot`` (``None``: whole)."""
+    if limit is None:
+        return text
+    from nooa._bounded_text import cut_text
+
+    return cut_text(text, limit)
 
 
 def _response_details(response: Any) -> dict[str, Any]:
     """Return what a SummaryFailed record keeps of a summary response (empty for None)."""
     if response is None:
         return {}
+    from nooa.config import TruncationConfig, effective
+
+    arg_limit = effective(TruncationConfig).summary_failure_argument_chars
     usage = getattr(response, "usage", None)
     content = getattr(response, "content", None)
     calls: list[dict[str, str]] = []
@@ -81,12 +89,15 @@ def _response_details(response: Any) -> dict[str, Any]:
         preview = arguments if isinstance(arguments, str) else json.dumps(arguments, default=str)
         try:
             decoded = json.loads(preview)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             decoded = None
         if isinstance(decoded, dict) and isinstance(decoded.get("code"), str):
             preview = decoded["code"]
         calls.append(
-            {"name": str(getattr(call, "name", "")), "arguments": preview[:_FAILURE_ARGUMENT_CHARS]}
+            {
+                "name": str(getattr(call, "name", "")),
+                "arguments": _bound_diagnostic(preview, arg_limit),
+            }
         )
     finish = getattr(response, "finish_reason", None)
     return {
@@ -98,13 +109,39 @@ def _response_details(response: Any) -> dict[str, Any]:
     }
 
 
+def _root_cause(exc: BaseException) -> BaseException:
+    """Return the innermost ``__cause__`` / ``__context__`` of ``exc`` (or ``exc`` itself)."""
+    seen: set[int] = set()
+    current: BaseException = exc
+    while id(current) not in seen:
+        seen.add(id(current))
+        nxt = current.__cause__ or current.__context__
+        if nxt is None or id(nxt) in seen:
+            return current
+        current = nxt
+    return current
+
+
+def _safe_exception_message(exc: BaseException) -> str:
+    """``str(exc)``, falling back to its type name when formatting raises."""
+    try:
+        return str(exc)
+    except Exception:
+        return f"{type(exc).__name__} (message could not be formatted)"
+
+
 class SummaryAttemptError(RuntimeError):
-    """A summary attempt failed for a known ``reason``; ``details`` describe its last response."""
+    """A summary attempt failed for a known ``reason``; ``response`` is its last response."""
 
     def __init__(self, message: str, reason: str, response: Any = None) -> None:
         super().__init__(message)
         self.reason = reason
-        self.details = _response_details(response)
+        self.response = response
+
+    @property
+    def details(self) -> dict[str, Any]:
+        """Snapshot-bounded response details under the effective ``TruncationConfig``."""
+        return _response_details(self.response)
 
 
 def _unusable_reason(response: Any) -> str:
@@ -953,12 +990,16 @@ class TokenBudgetSummarizer(SummarizationAgent):
     _fork_pause: Annotated[int, hidden] = 0
     # "cached" or "state": the path of the pending summary, for its failure record.
     _pending_path: Annotated[str, hidden] = ""
+    # Retry metadata of the pending summary attempt, kept until it is applied or discarded.
+    _pending_retry: Annotated[dict[str, Any] | None, hidden] = None
     # Per summarizer (so per session), not persisted: a restored session measures again.
     _summary_tools_off: Annotated[bool, hidden] = False
     _summary_tools_on_share: Annotated[float | None, hidden] = None
     # The provider error of the summary request in flight, kept only until that
     # summary ends, so a later check can name it as the cause.
     _dispatch_error: Annotated[BaseException | None, hidden] = None
+    # Completed response of the state summary in flight, so an empty-text failure keeps its usage.
+    _last_state_response: Annotated[Any, hidden] = None
     _automatic_context_budget: Annotated[bool, hidden] = False
     _automatic_context_budget_percent: Annotated[float, hidden] = 0.8
 
@@ -996,6 +1037,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 "other" if ctx.response is None else str(ctx.response.finish_reason),
                 ctx.response,
             )
+        self._last_state_response = ctx.response
         return ctx
 
     @hidden
@@ -1021,6 +1063,8 @@ class TokenBudgetSummarizer(SummarizationAgent):
             self._unsub_llm()
             self._unsub_llm = None
         self._pending_source = None
+        self._pending_retry = None
+        self._last_state_response = None
         super()._uninstall()
 
     @hidden
@@ -1131,6 +1175,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
         self._pending_source = source
         self._pending_range = (start, end)
         self._pending_path = "cached" if reuse_prefix else "state"
+        self._pending_retry = None
         from nooa.runtime.hooks import llm_call_purpose
 
         # The task copies this context: its model calls are observed as compaction.
@@ -1282,7 +1327,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 # one retry, which may change what the provider caches.
                 logger.info("Summary answer was unusable; retrying without tool calls")
                 retry["first_reason"] = _unusable_reason(response)
-                retry["first_details"] = _response_details(response)
+                retry["first_response"] = response
                 retry["retried"] = True
                 response, offered_tools = await ask(attempt({"tool_choice": "none"}))
                 self._note_tools_off_cache(response)
@@ -1293,7 +1338,10 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 )
             if not isinstance(text, str) or not text.strip():
                 raise SummaryAttemptError("Summary must be nonempty text", "empty", response)
+            if retry.get("retried"):
+                retry["retry_outcome"] = "ok"
             self._pending_summary = text
+            self._pending_retry = retry
             self._failed_summaries = 0
         except Exception as exc:
             logger.warning("Cache-sharing summary failed; history is unchanged", exc_info=True)
@@ -1315,13 +1363,16 @@ class TokenBudgetSummarizer(SummarizationAgent):
         decorator_token = _decorator_context_var.set(None)
         scoped_token = _scoped_blocks_var.set(None)
         self._dispatch_error = None
+        self._last_state_response = None
         try:
             # summarize() counts characters; about four per token.
             summary = await self.summarize(
                 text, 4 * self._summary_budget_tokens(client), self.config.quote_max_chars
             )
             if not isinstance(summary, str) or not summary.strip():
-                raise SummaryAttemptError("Summary must be nonempty text", "empty")
+                raise SummaryAttemptError(
+                    "Summary must be nonempty text", "empty", self._last_state_response
+                )
             self._pending_summary = summary
             self._failed_summaries = 0
         except Exception as exc:
@@ -1335,6 +1386,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
             _in_summary_fork.reset(activity_token)
             self._summary_llm_override.reset(token)
             self._dispatch_error = None
+            self._last_state_response = None
             self.event_manager.clear()
 
     @hidden
@@ -1375,6 +1427,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
         from nooa.runtime.harness_metrics import get_harness_metrics
 
         self._pending_summary = None
+        self._pending_retry = None
         self._failed_summaries += 1
         reason = _failure_reason(exc) if exc is not None else "unknown summary failure"
         metrics = get_harness_metrics()
@@ -1406,6 +1459,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
         message: str | None = None,
     ) -> None:
         """Record a SummaryFailed event in the target history; never raises."""
+        from nooa.config import TruncationConfig, effective
         from nooa.events import SummaryFailed
 
         try:
@@ -1416,24 +1470,31 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 reason = known.reason if known is not None else "exception"
             if reason not in {"length", "error", "tool_call", "empty", "stale"}:
                 reason = "exception" if known is None and exc is not None else "other"
-            details = dict(known.details) if known is not None else {}
+            details = _response_details(known.response) if known is not None else {}
             retry = retry or {}
             retried = bool(retry.get("retried"))
-            if retried and not details:
+            retry_outcome = retry.get("retry_outcome", reason) if retried else None
+            if retried and not details and retry_outcome != "ok":
                 # The retry raised before it had a response; keep the first answer's.
-                details = dict(retry.get("first_details") or {})
+                details = _response_details(retry.get("first_response"))
             start, end = self._pending_range or ("", "")
-            cause = exc
+            cause = _root_cause(exc) if exc is not None else None
+            message_limit = effective(TruncationConfig).summary_failure_message_chars
+            raw_message = (
+                message
+                if message is not None
+                else (_failure_reason(exc) if exc is not None else "")
+            )
             self.target_event_manager.add(
                 SummaryFailed(
                     start_tag=str(start),
                     end_tag=str(end),
                     path=path,
                     reason=reason,
-                    message=message if message is not None else str(exc or ""),
+                    message=_bound_diagnostic(raw_message, message_limit),
                     retried=retried,
                     first_reason=retry.get("first_reason"),
-                    retry_outcome=reason if retried else None,
+                    retry_outcome=retry_outcome,
                     consecutive_failures=self._failed_summaries,
                     pause_calls=self._fork_pause,
                     exception_type=(
@@ -1442,7 +1503,9 @@ class TokenBudgetSummarizer(SummarizationAgent):
                         else f"{type(cause).__module__}.{type(cause).__qualname__}"
                     ),
                     exception_message=(
-                        None if cause is None else str(cause)[:_FAILURE_MESSAGE_CHARS]
+                        None
+                        if cause is None
+                        else _bound_diagnostic(_safe_exception_message(cause), message_limit)
                     ),
                     **details,
                 )
@@ -1466,11 +1529,13 @@ class TokenBudgetSummarizer(SummarizationAgent):
                         self._add_failure_event(
                             self._pending_path,
                             None,
+                            self._pending_retry,
                             reason="stale",
                             message="Discarded summary: source events changed",
                         )
                     self._pending_summary = None
             self._pending_source = None
+            self._pending_retry = None
         super()._apply_pending_summary()
 
     @classmethod

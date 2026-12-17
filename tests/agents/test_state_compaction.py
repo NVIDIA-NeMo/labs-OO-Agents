@@ -884,7 +884,11 @@ async def test_a_recovered_summary_overflow_names_the_provider_error(caplog, on_
     assert "Summary source task is no longer active" in detail
     assert "maximum context length is 10000 tokens" in detail
     assert history_keys(agent) == ["1", "2", "3", "4"]
-    assert len(failure_events(agent)) == 1
+    [failure] = failure_events(agent)
+    assert "Summary source task is no longer active" in failure.message
+    assert "maximum context length is 10000 tokens" in failure.message
+    assert failure.exception_type == "builtins.RuntimeError"
+    assert "maximum context length is 10000 tokens" in (failure.exception_message or "")
     await agent.aclose()
 
 

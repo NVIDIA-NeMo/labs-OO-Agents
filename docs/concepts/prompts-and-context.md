@@ -114,6 +114,9 @@ method's `@strategy(...)`.
 | `overflow_files` | `True` | whether cut output may go to a file |
 | `placeholder_chars` | 50,000 | one docstring `{expr}` placeholder (method docstrings, Task prompts, the system prompt) |
 | `trace_code_preview_chars` | 10,000 | each string of a `code_execution` trace span's input preview (the executed code) |
+| `trace_event_text_chars` | 1,000 | event text (`Error`, `DebugTrace`, `Feedback`, `SummaryFailed` messages) in trace span events |
+| `summary_failure_argument_chars` | 200 | each tool call's code or arguments in a `SummaryFailed` record |
+| `summary_failure_message_chars` | 2,000 | failure and exception messages in a `SummaryFailed` record |
 | `capture.max_stdout` / `max_stderr` / `max_error` | 50,000 / 2,000 / 10,000 | one `execute_python` cell's streams and error |
 | `capture.tail` | `None` (half) | tail share of the three cell streams above |
 | `capture.max_shell_output` | 30,000 | each stream of a shell command result (`ShellTools`, `BashSession`; the nooa-atom terminal card shows the same, the nooa-cli card half) |

@@ -85,7 +85,7 @@ async def test_length_cut_reply_records_finish_reason_and_usage():
         assert failure.retried is False and failure.retry_outcome is None
         assert (failure.consecutive_failures, failure.pause_calls) == (1, 0)
         assert failure.exception_type == "nooa.agents.summarization.SummaryAttemptError"
-        assert failure.message == "Summary response did not complete"
+        assert failure.message == "SummaryAttemptError: Summary response did not complete"
         assert not is_model_visible(failure)
     finally:
         await agent.aclose()
@@ -133,8 +133,11 @@ async def test_cell_reply_twice_records_tool_call_names_and_code_preview():
             "tool_call",
             "tool_call",
         )
-        assert failure.tool_calls == [{"name": "python_cell", "arguments": code[:200]}]
-        assert failure.message == "Summary requested executable tools"
+        from nooa._bounded_text import cut_text
+
+        assert failure.tool_calls == [{"name": "python_cell", "arguments": cut_text(code, 200)}]
+        assert "chars omitted; full output not kept" in failure.tool_calls[0]["arguments"]
+        assert failure.message == "SummaryAttemptError: Summary requested executable tools"
     finally:
         await agent.aclose()
 
@@ -336,3 +339,161 @@ def test_gym_records_failed_attempts_with_their_reason():
         del item["outcome"], item["failure"]
     old = GymEpisode.from_json(json.dumps(legacy))
     assert [c.outcome for c in old.compactions] == ["applied", "applied"]
+
+
+async def test_empty_state_summary_keeps_response_finish_reason_and_usage():
+    """A state summary that returns whitespace in structured output retains its response details."""
+    agent, summarizer = install()
+    ctx = LLMCallContext(
+        agent=agent,
+        runtime=agent.runtime,
+        client=agent.llm,
+        messages=[{"role": "user", "content": "parent"}],
+        params={},
+    )
+
+    async def dispatch(request):
+        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=1000))
+        return request
+
+    raw = json.dumps({"value": "   "})
+    try:
+        agent.llm.acall = AsyncMock(
+            return_value=LLMResponse(
+                content=raw,
+                finish_reason="stop",
+                usage=LLMUsage(input_tokens=420, output_tokens=15),
+            )
+        )
+        await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+        summarizer._apply_pending_summary()
+        [failure] = failures(agent)
+        assert (failure.path, failure.reason, failure.finish_reason) == ("state", "empty", "stop")
+        assert (failure.input_tokens, failure.output_tokens) == (420, 15)
+        assert failure.content_chars == len(raw)
+    finally:
+        await agent.aclose()
+
+
+async def test_stale_summary_after_tools_off_retry_keeps_retry_metadata():
+    """When a tools-off retry succeeds and is later discarded as stale, retry metadata survives."""
+    agent, summarizer = install()
+    good_summary = "Checkpoint: facts 0..2 recorded with enough length to apply cleanly."
+    agent.llm.acall = AsyncMock(
+        side_effect=[
+            LLMResponse(tool_calls=[cell("print(1)")], finish_reason="tool_calls"),
+            LLMResponse(content=good_summary, usage=LLMUsage(input_tokens=50, output_tokens=20)),
+        ]
+    )
+    ctx = LLMCallContext(
+        agent=agent,
+        runtime=agent.runtime,
+        client=agent.llm,
+        messages=[{"role": "user", "content": "parent"}],
+        params={"tools": TOOLS, "tool_choice": "auto"},
+        event_ids=frozenset(event.id for event in agent.event_manager.values()),
+    )
+
+    async def dispatch(request):
+        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=1000))
+        return request
+
+    try:
+        await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+        # Mutate the source range before BeforeTurn applies the pending summary.
+        agent.event_manager.collapse("1", "2", "agent collapsed early")
+        summarizer._apply_pending_summary()
+        [failure] = failures(agent)
+        assert failure.reason == "stale"
+        assert failure.retried is True
+        assert failure.first_reason == "tool_call"
+        assert failure.retry_outcome == "ok"
+        assert failure.tool_calls == []
+    finally:
+        await agent.aclose()
+
+
+async def test_diagnostic_limits_follow_truncation_config_and_use_snapshot_markers():
+    """SummaryFailed argument and message bounds come from effective(TruncationConfig)."""
+    from nooa.config import TruncationConfig
+    from nooa.config.effective import _current_truncation_config_var
+
+    for field in (
+        "summary_failure_argument_chars",
+        "summary_failure_message_chars",
+        "trace_event_text_chars",
+    ):
+        with pytest.raises(ValueError, match=field):
+            TruncationConfig(**{field: 0})
+
+    code = "START_CODE_" + "a" * 200 + "_END_CODE"
+    err_text = "START_ERR_" + "b" * 200 + "_END_ERR"
+    agent, summarizer = install()
+    token = _current_truncation_config_var.set(
+        TruncationConfig(summary_failure_argument_chars=40, summary_failure_message_chars=60)
+    )
+    try:
+        await run_cached(
+            agent,
+            summarizer,
+            [
+                LLMResponse(tool_calls=[cell(code)], finish_reason="tool_calls"),
+                LLMResponse(tool_calls=[cell(code)], finish_reason="tool_calls"),
+            ],
+        )
+        agent.event_manager.add(Message(content="another"))
+        await run_cached(agent, summarizer, [ConnectionError(err_text)])
+        arg_fail, err_fail = failures(agent)
+        preview = arg_fail.tool_calls[0]["arguments"]
+        assert preview.startswith("START_CODE_") and preview.endswith("_END_CODE")
+        assert "chars omitted; full output not kept" in preview
+        assert (err_fail.exception_message or "").startswith("START_ERR_")
+        assert (err_fail.exception_message or "").endswith("_END_ERR")
+        assert "chars omitted; full output not kept" in (err_fail.exception_message or "")
+        assert "chars omitted; full output not kept" in err_fail.message
+    finally:
+        _current_truncation_config_var.reset(token)
+        await agent.aclose()
+
+    # None disables the cut and keeps the whole diagnostic text.
+    agent2, summarizer2 = install()
+    token = _current_truncation_config_var.set(
+        TruncationConfig(summary_failure_argument_chars=None, summary_failure_message_chars=None)
+    )
+    try:
+        await run_cached(
+            agent2,
+            summarizer2,
+            [
+                LLMResponse(tool_calls=[cell(code)], finish_reason="tool_calls"),
+                LLMResponse(tool_calls=[cell(code)], finish_reason="tool_calls"),
+            ],
+        )
+        [fail] = failures(agent2)
+        assert fail.tool_calls[0]["arguments"] == code
+    finally:
+        _current_truncation_config_var.reset(token)
+        await agent2.aclose()
+
+
+async def test_deeply_nested_tool_arguments_never_block_tools_off_retry():
+    """Overly nested JSON in tool arguments must not crash before the tools-off retry runs."""
+    nested = "[" * 2000 + "]" * 2000
+    bad_calls = [
+        ToolCall(id="c1", name="python_cell", arguments=nested),
+        ToolCall(id="c2", name="python_cell", arguments=nested),
+    ]
+    agent, summarizer = install()
+    try:
+        await run_cached(
+            agent,
+            summarizer,
+            [
+                LLMResponse(tool_calls=bad_calls, finish_reason="tool_calls"),
+                LLMResponse(content="Checkpoint: recovered via tools-off retry."),
+            ],
+        )
+        assert agent.llm.acall.await_count == 2
+        assert failures(agent) == []
+    finally:
+        await agent.aclose()

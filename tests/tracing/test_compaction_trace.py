@@ -298,3 +298,44 @@ async def test_generation_error_is_recorded_on_the_generation_span(traced):
         assert len(span_events(traced, "nooa.feedback")) >= 1
     finally:
         await agent.aclose()
+
+
+def test_trace_event_text_uses_snapshot_and_truncation_config():
+    from nooa.config import TruncationConfig
+    from nooa.config.effective import _current_truncation_config_var
+
+    long_content = "HEAD_DBG_" + "x" * 120 + "_TAIL_DBG"
+    long_msg = "HEAD_MSG_" + "m" * 120 + "_TAIL_MSG"
+    long_exc = "HEAD_EXC_" + "e" * 120 + "_TAIL_EXC"
+    token = _current_truncation_config_var.set(TruncationConfig(trace_event_text_chars=40))
+    try:
+        name, dbg_attrs = DebugTrace(content=long_content)._trace_event()
+        assert name == "nooa.debug"
+        assert dbg_attrs["nooa.event.content"].startswith("HEAD_DBG_")
+        assert dbg_attrs["nooa.event.content"].endswith("_TAIL_DBG")
+        assert "chars omitted; full output not kept" in dbg_attrs["nooa.event.content"]
+        assert dbg_attrs["nooa.event.content_chars"] == len(long_content)
+
+        fname, fail_attrs = SummaryFailed(
+            reason="exception", message=long_msg, exception_message=long_exc
+        )._trace_event()
+        assert fname == "nooa.compaction.failed"
+        assert fail_attrs["nooa.compaction.message"].startswith("HEAD_MSG_")
+        assert fail_attrs["nooa.compaction.message"].endswith("_TAIL_MSG")
+        assert "chars omitted; full output not kept" in fail_attrs["nooa.compaction.message"]
+        assert fail_attrs["nooa.compaction.message_chars"] == len(long_msg)
+        assert fail_attrs["nooa.compaction.exception_message"].startswith("HEAD_EXC_")
+        assert fail_attrs["nooa.compaction.exception_message"].endswith("_TAIL_EXC")
+        assert (
+            "chars omitted; full output not kept" in fail_attrs["nooa.compaction.exception_message"]
+        )
+        assert fail_attrs["nooa.compaction.exception_message_chars"] == len(long_exc)
+    finally:
+        _current_truncation_config_var.reset(token)
+
+    token = _current_truncation_config_var.set(TruncationConfig(trace_event_text_chars=None))
+    try:
+        _, dbg_attrs = DebugTrace(content=long_content)._trace_event()
+        assert dbg_attrs["nooa.event.content"] == long_content
+    finally:
+        _current_truncation_config_var.reset(token)
