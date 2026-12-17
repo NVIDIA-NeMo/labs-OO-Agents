@@ -48,6 +48,8 @@ dependencies = [
     # native Windows (no fcntl there). Only filelock's Windows lock is used, so
     # CVE-2026-112940 (ReadWriteLock) and CVE-2026-112909 (UnixFileLock) do not apply.
     "filelock>=3.29.4; sys_platform == 'win32'",
+    # the anthropic-messages adapter of nooa.llm calls the Anthropic SDK directly
+    "anthropic>=2.8.0",
     # Security floors for transitive runtime deps (via httpx/openai and
     # requests), so installs that don't use our uv.lock skip the versions
     # nSpect flags: anyio<4.15.1 (CVE-2026-63374) and urllib3<2.8.0
