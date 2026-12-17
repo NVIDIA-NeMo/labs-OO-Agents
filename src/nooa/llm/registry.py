@@ -132,6 +132,12 @@ _ADAPTERS: dict[str, AdapterSpec] = {
         connect_listing="anthropic",
         connect_label="Anthropic Messages",
     ),
+    "google-genai": AdapterSpec(
+        adapter="nooa.llm.adapters.google_genai:GoogleGenAIAdapter",
+        settings="nooa.llm.adapters.google_genai:GoogleGenAISettings",
+        endpoint="base_url",
+        connections="nooa.llm.adapters.google_genai:connection_options",
+    ),
     "litellm-chat": AdapterSpec(
         adapter="nooa.llm.adapters.litellm_chat:LiteLLMChatAdapter",
         settings="nooa.llm.adapters.litellm_chat:LiteLLMChatSettings",
