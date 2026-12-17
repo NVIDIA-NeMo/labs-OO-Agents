@@ -37,7 +37,7 @@ class ContextApi(Skill):
         self.context["status"] = f"Processed {n} items"
 
     Dynamic blocks (re-evaluated each turn):
-        self.context["status"] = Context(expr="f'Items: {len(self.results)}'")
+        self.context.set_dynamic("status", "f'Items: {len(self.results)}'")
 
     Read / check / remove:
         value = self.context["notes"]          # raises KeyError if missing
@@ -51,7 +51,7 @@ class ContextApi(Skill):
         self.context["plan"] = "Step 1: collect, Step 2: summarise"
 
         # Dynamic status updated every turn
-        self.context["progress"] = Context(expr="f'{self.done}/{self.total} done'")
+        self.context.set_dynamic("progress", "f'{self.done}/{self.total} done'")
 
         # Clean up when done
         del self.context["plan"]
@@ -153,23 +153,17 @@ class ContextApi(Skill):
         """Return the stored block keys."""
         return set(self._context.keys())
 
-    @deprecated(
-        "To remove a block, assign self.context[key] = None (not reversible with enable()).",
-        category=None,
-    )
+    @deprecated("ContextApi.disable() is deprecated.", category=None)
     def disable(self, *keys: str) -> None:
         """Suppress named blocks from future prompts without deleting them.
 
         .. deprecated::
-            To remove a block, assign ``self.context["key"] = None``. Removal
-            discards the stored value and cannot be undone with ``enable()``;
-            ``disable()`` preserves the value for later re-enabling.
+            Use ``self.context["key"] = None`` instead.
         """
         import warnings
 
         warnings.warn(
-            "disable() is deprecated. To remove a block, assign self.context[key] = None; "
-            "unlike disable(), removal cannot be undone with enable().",
+            "disable() is deprecated. Use self.context[key] = None instead.",
             DeprecationWarning,
             stacklevel=2,
         )

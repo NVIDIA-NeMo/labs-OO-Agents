@@ -29,13 +29,13 @@ class BlockSyntaxError(BlockError):
 
     Example:
         # WRONG - plain text, not a Python expression
-        self.context["event"] = Context(expr="A comet streaks across the sky")
+        self.context.set_dynamic("event", "A comet streaks across the sky")
 
         # CORRECT - use a string directly for static content
         self.context["event"] = "A comet streaks across the sky"
 
         # CORRECT - variable reference for dynamic content
-        self.context["event"] = Context(expr="self.current_event")
+        self.context.set_dynamic("event", "self.current_event")
     """
 
     def __init__(self, key: str, expr: str, original_error: Exception):

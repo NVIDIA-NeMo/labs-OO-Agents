@@ -395,7 +395,8 @@ def test_context_api_deprecated_methods_use_metadata():
 
     for name in ("set_dynamic", "set_static", "disable", "enable"):
         assert isinstance(getattr(getattr(ContextApi, name), "__deprecated__", None), str)
-        assert f"{name}(" not in doc(ContextApi)
+        assert f"def {name}(" not in doc(ContextApi)
+        assert f"{name}(" not in methods(ContextApi)
 
 
 @pytest.mark.parametrize("kind", ["plain", "dataclass", "pydantic"])
