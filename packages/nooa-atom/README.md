@@ -665,24 +665,6 @@ A hung old-client close is cancellable preparation with input still queued and o
 cleanup ownership retained. Final resource close requires cooperative clients; there
 is no timeout/forced-disposal policy in this change.
 
-When the standard workspace factory opens a saved session whose model alias no
-longer resolves, its history and model picker remain available. Every ordinary
-prompt returns an error
-naming the saved alias and asking the user to choose a model; rejected prompts
-are not queued or recorded. Restart notices and previously queued work wait for
-selection too. There is no automatic fallback to `NOOA_MODEL` or a default model.
-Choosing an available model saves the new selection and allows turns to resume.
-With no configured models, run `nooa connect` in a terminal, then choose its alias
-in the session's model picker.
-
-An explicit launch model (`NOOA_MODEL`) and LiteLLM provider model names remain
-valid without a workspace alias entry. Custom factories remain authoritative for
-names they build; a factory may opt into removed-alias detection with a
-`model_available(alias, workspace) -> bool` method. An unreadable or malformed
-configuration produces a configuration error asking for repair and retry, rather
-than claiming that the saved model was removed. Failed reads are not cached.
-Selecting a model preserves unrelated host pauses and recording/dispatch errors.
-
 ### Compatibility and scope
 
 The prototype `before_turn(notification)` was new, unpublished and had no external

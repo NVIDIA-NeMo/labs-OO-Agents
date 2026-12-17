@@ -361,7 +361,8 @@ class Session:
         self._llm_factory = llm_factory
         self._model_available = model_available
         self._pending_model: tuple[str, Any] | None = None  # (alias, built client)
-        self._missing_model: str | None = None
+        # The saved alias awaiting replacement; None means no selection is required.
+        self._missing_model_alias: str | None = None
         self._dispatch_paused = False
         # Questions commands asked the person (CommandResult.confirm), by id,
         # until the host answers them with answer_command().
@@ -471,7 +472,7 @@ class Session:
             if self.options.experimental_done_reflection
             else None,
         )
-        if self._missing_model is not None or self._dispatch_paused:
+        if self._missing_model_alias is not None or self._dispatch_paused:
             self._agent.turns.pause()
 
     async def _after_turn_settled(self, event: TurnSettled) -> None:
@@ -1438,10 +1439,10 @@ class Session:
     @property
     def model_selection_notice(self) -> str | None:
         """Why a loaded session needs a model selection, or None when ready."""
-        if self._missing_model is None:
+        if self._missing_model_alias is None:
             return None
         return (
-            f"This session's model, {self._missing_model!r}, is no longer configured. "
+            f"This session's model, {self._missing_model_alias!r}, is no longer configured. "
             "Choose a model to continue."
         )
 
@@ -1451,7 +1452,7 @@ class Session:
         History and the saved alias remain intact. Internal/replayed inputs
         stay queued until a successful explicit model selection.
         """
-        self._missing_model = self.info.model
+        self._missing_model_alias = self.info.model
         if self._started:
             self._agent.turns.pause()
 
@@ -1488,7 +1489,7 @@ class Session:
             raise RuntimeError("set_model() needs the registry's llm_factory to build clients")
         self._ensure_open()
         if (
-            self._missing_model is not None
+            self._missing_model_alias is not None
             and self._model_available is not None
             and not self._model_available(alias, self.options.workspace)
         ):
@@ -1512,8 +1513,8 @@ class Session:
             with suppress(ValueError):
                 self._retired_llms.remove(previous[1])
         self._emit(ModelChangedUpdate(session_id=self.id, model=alias))
-        if self._missing_model is not None:
-            self._missing_model = None
+        if self._missing_model_alias is not None:
+            self._missing_model_alias = None
             if (
                 self._started
                 and not self.closing
