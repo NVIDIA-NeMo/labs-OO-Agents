@@ -313,13 +313,15 @@ async def test_fixed_part_above_target_archives_only_to_fit():
     # schema alone is above it, so reaching the target would archive every event; the guard
     # archives only enough to fit the window instead.
     agent, llm = make_agent(WINDOW, 40)
-    await generate(agent, llm, tools=[big_tool(16_000)], max_tokens=MAX_TOKENS)
+    tools = [big_tool(16_000)]
+    await generate(agent, llm, tools=tools, max_tokens=MAX_TOKENS)
     [summary] = guard_summaries(agent)
     assert "fixed part exceeds the target" in summary.summary_text
     assert 0 < len(summary.children_tags) < 40
     assert len(non_summary_events(agent)) >= 5  # events kept beyond the new reply
     margin = max(int(WINDOW * 0.02), 256)
-    assert llm.sent_chars[-1] / 4 + MAX_TOKENS + margin <= WINDOW
+    schema_chars = len(str(tools))
+    assert (llm.sent_chars[-1] + schema_chars) / 4 + MAX_TOKENS + margin <= WINDOW
 
 
 # --- passes, no-op archive, reserve -------------------------------------------------------------
@@ -375,6 +377,26 @@ def test_archive_of_a_single_summary_history_is_a_no_op():
     assert archived == 0
     assert agent.event_manager.keys() == [tag]
     assert agent.event_manager[tag].summary_text == "S" * 48_000
+
+
+def test_guard_archive_keeps_the_newest_event():
+    # Even when the shed would take every event, the guard keeps the newest one: the
+    # input this call is meant to process is never replaced by a sizing marker.
+    agent, _ = make_agent(WINDOW, 4)
+    tags = agent.event_manager.keys()
+    archived = agent.runtime._archive_oldest_to_target(
+        WINDOW,
+        50_000,
+        events_tok=48_000,
+        reserved_output_tokens=MAX_TOKENS,
+        fit_tok=WINDOW - MAX_TOKENS - 256,
+        keep_newest=1,
+        reason="context_guard",
+        summary_prefix="test",
+        log_prefix="test",
+    )
+    assert archived == len(tags) - 1
+    assert agent.event_manager.keys()[-1] == tags[-1]
 
 
 def test_collapse_oldest_skips_a_single_summary():

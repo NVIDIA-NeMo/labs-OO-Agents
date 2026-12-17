@@ -883,6 +883,7 @@ class ActorRuntime:
         summary_prefix: str,
         log_prefix: str,
         fit_tok: int | None = None,
+        keep_newest: int = 0,
     ) -> int:
         """Archive the oldest active events until ``total_tok`` would reach the archive target.
 
@@ -895,6 +896,9 @@ class ActorRuntime:
         ``fit_tok`` (the largest input that fits the window) bounds the shed when
         the fixed part alone already reaches the target: the target is then out of
         reach, so only enough events to fit are archived instead of all of them.
+
+        ``keep_newest`` active events are never archived (the pre-dispatch guard
+        keeps the newest event, the input this call is meant to process).
 
         Records one ``Summary`` (``reason`` marks the fallback) and the
         ``context_limits_*`` metrics. Returns the number of events archived.
@@ -926,7 +930,7 @@ class ActorRuntime:
             avg_event_tok = total_tok / max(1, n_active)
         n_to_archive = min(
             int(math.ceil(tokens_to_shed / max(1, avg_event_tok))),
-            n_active,
+            n_active - max(0, keep_newest),
         )
         if n_to_archive <= 0:
             return 0
@@ -1009,6 +1013,7 @@ class ActorRuntime:
                 events_tok=events_tok,
                 reserved_output_tokens=reserve,
                 fit_tok=fit_tok,
+                keep_newest=1,
                 reason="context_guard",
                 summary_prefix=f"context-window guard before sending: {sizing}",
                 log_prefix="context-guard-archival",
@@ -1456,6 +1461,7 @@ class ActorRuntime:
                 )
 
                 async def _core_llm(ctx: LLMCallContext) -> LLMCallContext:
+                    nonlocal sent_request_chars
                     self._update_context_limits(ctx.client, ctx.params)
                     # Tracing hook fires AFTER middleware pre-processing,
                     # so it sees the final (possibly modified) messages.
@@ -1478,6 +1484,9 @@ class ActorRuntime:
                         _derive_prompt_cache_key(self.agent._agent_id, _mw_strategy_tag),
                     )
                     call_params["prompt_cache_key"] = ctx.params["prompt_cache_key"]
+                    # Count exactly what this attempt sends (middleware may edit the
+                    # request after the call returns); a short-circuit leaves it at 0.
+                    sent_request_chars = _request_chars(ctx.messages, call_params.get("tools"))
                     ctx.response = await llm_client.acall(
                         ctx.messages,
                         output_model=om,
@@ -1535,8 +1544,6 @@ class ActorRuntime:
                         "llm_call middleware returned without setting ctx.response. "
                         "Short-circuiting middleware must set ctx.response before returning."
                     )
-                # Middleware may have edited the messages or tools: count what was sent.
-                sent_request_chars = _request_chars(ctx.messages, ctx.params.get("tools"))
             else:
                 # Fast path — no middleware registered
                 call_before_hook(
