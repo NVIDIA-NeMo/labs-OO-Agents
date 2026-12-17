@@ -46,8 +46,9 @@ scorers are part of the revision being reviewed.
 
 An absolute `--config` path shares the same YAML file between arms and permits
 private model definitions without committing them. It does not pin the entire
-harness: imported agents and scorers still come from each revision, and data
-paths follow the evaluator's normal config-relative/working-directory lookup.
+harness: the evaluator also searches beside the config for agent and scorer
+modules, and data paths follow its config-relative/working-directory lookup.
+Use a revision-relative config to keep those imports within each worktree.
 Use absolute data paths to share fixtures. To isolate framework or prompt
 changes, compare revisions with identical capability agents, scorers, and data.
 
@@ -70,6 +71,9 @@ Each signature names its exact result file; cached results are validated again
 before comparison. Reports identify reused arms.
 Inputs are fingerprinted immediately before and after each evaluation; detected
 changes reject the arm without caching its results.
+Absolute shared configs always run fresh because adjacent Python modules can
+change independently of the YAML. Shared config and fixture digests must agree
+between arms before a comparison is published.
 
 Select the same named experiment and output root to reuse an earlier run:
 

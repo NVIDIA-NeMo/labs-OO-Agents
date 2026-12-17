@@ -6,7 +6,7 @@ Both revisions execute in isolated worktrees against the same model endpoints
 and credentials. A relative config path is resolved inside each revision so
 test-harness changes remain part of the comparison; an absolute config path is
 shared verbatim between arms when the configuration must be held constant.
-Imported agents and scorers still come from each revision.
+The evaluator also searches beside the config for agent and scorer modules.
 
 Examples:
 
@@ -87,6 +87,8 @@ class ArmResults:
     result_path: str | None = None
     lock_sha256: str | None = None
     reused: bool = False
+    config_digest: str | None = None
+    fixture_digest: str | None = None
     by_case: dict[CaseKey, list[bool]] = field(default_factory=lambda: defaultdict(list))
     case_tier: dict[CaseKey, str] = field(default_factory=dict)
     by_task: dict[TaskKey, list[bool]] = field(default_factory=lambda: defaultdict(list))
@@ -181,6 +183,29 @@ def _run(
     if not capture:
         print(f"  {DIM}$ {' '.join(command)}{RESET}", flush=True)
     environment = os.environ.copy()
+    if command and command[0] == "git":
+        # Git hooks can export repository-local overrides that take precedence
+        # over cwd. Preserve unrelated settings such as GIT_SSH_COMMAND.
+        for name in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_PREFIX",
+            "GIT_INTERNAL_SUPER_PREFIX",
+            "GIT_SHALLOW_FILE",
+            "GIT_GRAFT_FILE",
+            "GIT_NAMESPACE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+        ):
+            environment.pop(name, None)
     if command and command[0] == "uv":
         # Each isolated checkout owns its own project environment. Inheriting
         # the caller's VIRTUAL_ENV makes uv warn and risks targeting the wrong
@@ -201,10 +226,8 @@ def _run(
         check=False,
     )
     if check and process.returncode != 0:
-        detail = (process.stderr or process.stdout or "").strip()
-        raise CapabilityABError(
-            f"command failed ({process.returncode}): {' '.join(command)}\n{detail}"
-        )
+        # Dependency arguments and captured diagnostics may contain credentials.
+        raise CapabilityABError(f"{command[0]} command failed ({process.returncode})")
     return process
 
 
@@ -421,6 +444,13 @@ def compare(
             continue
         before_rate, after_rate = base.rate(key), head.rate(key)
         display = f"{model}/{test_name}/{test_case}"
+        previous_errors = set(base.errors.get(key, {}))
+        for error_type, count in head.errors.get(key, {}).items():
+            if error_type not in previous_errors:
+                diff.new_errors.append(
+                    f"| `{test_name}` | `{test_case}` | {model} | {count}× `{error_type}` | "
+                    "0 before |"
+                )
         if before_rate is None:
             diff.added.append(display)
             continue
@@ -432,13 +462,6 @@ def compare(
                 f"| `{test_name}` | `{test_case}` | {model} | {before_rate:.0%} | "
                 f"{after_rate:.0%} | {(after_rate - before_rate) * 100:+.1f}% ❌ |"
             )
-        previous_errors = set(base.errors.get(key, {}))
-        for error_type, count in head.errors.get(key, {}).items():
-            if error_type not in previous_errors:
-                diff.new_errors.append(
-                    f"| `{test_name}` | `{test_case}` | {model} | {count}× `{error_type}` | "
-                    "0 before |"
-                )
 
     if delta_points < -policy.aggregate_noise_points:
         diff.beyond_noise.append(
@@ -641,8 +664,19 @@ def print_comparison(base: ArmResults, head: ArmResults, diff: Diff) -> None:
             f"{head_models[model]:>6.1%}  {model_delta:+5.1f}"
         )
     verdict = "OK" if diff.clean else "REVIEW REQUIRED"
+    for label, findings in (
+        ("CASE COLLAPSES", diff.regressions),
+        ("NEW ERRORS", diff.new_errors),
+        ("BEYOND NOISE", diff.beyond_noise),
+        ("REMOVED CASES", diff.removed),
+    ):
+        if findings:
+            print(f"\n {label}")
+            for finding in findings:
+                print(f"   {finding}")
     if diff.floor_breach:
         verdict = "BLOCKED"
+        print(f"\n {diff.floor_breach}")
     print(f"\n{BOLD} VERDICT: {verdict}{RESET}")
 
 
@@ -899,9 +933,13 @@ def _run_arm(
         "no_cache": no_cache,
         "trace_files": trace_files,
     }
-    can_reuse = runtime_fingerprint is not None and fixture_digest is not None
+    # Absolute configs can import untracked Python modules beside the YAML.
+    # Prefer fresh execution over trying to discover their transitive imports.
+    can_reuse = (
+        not config.is_absolute() and runtime_fingerprint is not None and fixture_digest is not None
+    )
     if reuse and not can_reuse:
-        print(f"  {label}: reuse disabled because runtime or fixture provenance is unavailable")
+        print(f"  {label}: reuse disabled for shared configs or unavailable provenance")
     if reuse and can_reuse and marker.exists():
         try:
             recorded = json.loads(marker.read_text(encoding="utf-8"))
@@ -919,6 +957,8 @@ def _run_arm(
                 print(f"  {GREEN}✓{RESET} {label}: reusing {existing.name}")
                 arm = _validate_arm(parse_results(existing, label), models, max_error_rate)
                 arm.reused = True
+                arm.config_digest = signature["config_digest"]
+                arm.fixture_digest = fixture_digest
                 arm.lock_sha256 = recorded.get("lock_sha256")
                 return arm
 
@@ -972,6 +1012,8 @@ def _run_arm(
         inputs_unchanged = False
     if not inputs_unchanged:
         raise CapabilityABError(f"{label}: inputs changed during evaluation; results not cached")
+    arm.config_digest = signature["config_digest"]
+    arm.fixture_digest = fixture_digest
     lock = tree / "uv.lock"
     arm.lock_sha256 = hashlib.sha256(lock.read_bytes()).hexdigest() if lock.exists() else None
     _write_json_atomic(
@@ -1085,6 +1127,14 @@ def run_ab(
         else:
             base, head = run_base(), run_head()
 
+    if config.is_absolute() and (base.config_digest, base.fixture_digest) != (
+        head.config_digest,
+        head.fixture_digest,
+    ):
+        raise CapabilityABError(
+            "shared config or fixtures changed between arms; refusing comparison"
+        )
+
     diff = compare(
         base,
         head,
@@ -1110,6 +1160,10 @@ def run_ab(
         "parallel": parallel,
         "base_result": str(base.result_path),
         "head_result": str(head.result_path),
+        "base_config_digest": base.config_digest,
+        "head_config_digest": head.config_digest,
+        "base_fixture_digest": base.fixture_digest,
+        "head_fixture_digest": head.fixture_digest,
         "base_counts": base.counts(),
         "head_counts": head.counts(),
         "base_reused": base.reused,

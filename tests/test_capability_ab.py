@@ -299,13 +299,13 @@ def test_reused_arms_are_identified_in_report(tmp_path):
 
 
 def test_run_ab_uses_candidate_config_and_cleans_real_worktrees(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "foreign.git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "foreign-worktree"))
     repo = tmp_path / "repo"
     repo.mkdir()
 
     def git(*args):
-        return subprocess.run(
-            ["git", *args], cwd=repo, check=True, capture_output=True, text=True
-        ).stdout.strip()
+        return capability_ab._git(repo, *args)
 
     git("init")
     git("config", "user.name", "Test")
@@ -625,7 +625,8 @@ def test_inputs_changed_during_evaluation_are_not_cached(arm_options, monkeypatc
     assert not (arm_options["output_dir"] / "run.json").exists()
 
 
-def test_experiment_lock_rejects_another_process_and_releases_after_error(tmp_path):
+def test_experiment_lock_rejects_another_process_and_releases_after_error(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     # Use a separate process: contention must protect independent CLI invocations.
     script = (
         "import sys; from pathlib import Path; from scripts.capability_ab import "
@@ -635,11 +636,11 @@ def test_experiment_lock_rejects_another_process_and_releases_after_error(tmp_pa
     command = [sys.executable, "-c", script, str(tmp_path)]
     with pytest.raises(RuntimeError, match="interrupted"):
         with capability_ab._experiment_lock(tmp_path):
-            child = subprocess.run(command, capture_output=True, text=True)
+            child = subprocess.run(command, cwd=capability_ab.REPO, capture_output=True, text=True)
             assert child.returncode != 0
             assert "already running" in child.stderr
             raise RuntimeError("interrupted")
-    subprocess.run(command, check=True, capture_output=True, text=True)
+    subprocess.run(command, cwd=capability_ab.REPO, check=True, capture_output=True, text=True)
 
 
 def test_failed_json_publication_preserves_previous_record(tmp_path):
@@ -651,3 +652,117 @@ def test_failed_json_publication_preserves_previous_record(tmp_path):
     assert list(tmp_path.iterdir()) == [marker]
     capability_ab._write_json_atomic(marker, {"complete": True})
     assert json.loads(marker.read_text()) == {"complete": True}
+
+
+@pytest.mark.parametrize("error_type", [None, "TimeoutError"])
+def test_errors_in_added_cases_require_review(tmp_path, error_type):
+    rows = [
+        {"model": "a", "test_name": "test", "test_case": str(i), "passed": True} for i in range(20)
+    ]
+    added = {"model": "a", "test_name": "test", "test_case": "added", "passed": not error_type}
+    if error_type:
+        added["error_type"] = error_type
+    base = capability_ab.parse_results(_write_results(tmp_path / "base", rows), "base")
+    head = capability_ab.parse_results(_write_results(tmp_path / "head", [*rows, added]), "head")
+    diff = capability_ab.compare(base, head, "base", "head", bootstrap_samples=10)
+    assert bool(diff.new_errors) == bool(error_type)
+    assert diff.clean == (error_type is None)
+
+
+def test_absolute_config_does_not_reuse_untracked_sibling_modules(arm_options, monkeypatch):
+    arm_options["config"] = arm_options["tree"] / "config.yaml"
+    sibling = arm_options["tree"] / "shared_agent.py"
+    sibling.write_text('VALUE = "first"\n')
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        dest = Path(command[command.index("--output-dir") + 1])
+        _write_results(dest / "result.noo-eval.jsonl", [{"model": "model-a", "passed": True}])
+
+    monkeypatch.setattr(capability_ab, "_run", fake_run)
+    capability_ab._run_arm(**arm_options)
+    sibling.write_text('VALUE = "changed"\n')
+    assert not capability_ab._run_arm(**arm_options).reused
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_comparison_rejects_changes_between_arms_only_for_shared_configs(
+    arm_options, monkeypatch, tmp_path, shared
+):
+    from contextlib import nullcontext
+
+    config = arm_options["tree"] / "config.yaml"
+    original_run_arm = capability_ab._run_arm
+    calls = []
+
+    def fake_run(command, **kwargs):
+        dest = Path(command[command.index("--output-dir") + 1])
+        _write_results(dest / "result.noo-eval.jsonl", [{"model": "model-a", "passed": True}])
+
+    def run_arm(*args, **kwargs):
+        arm = original_run_arm(*args, **kwargs)
+        calls.append(arm)
+        config.write_text(config.read_text() + "# changed between arms\n")
+        return arm
+
+    monkeypatch.setattr(capability_ab, "_git", lambda *a, **kw: "abc")
+    monkeypatch.setattr(
+        capability_ab, "isolated_worktree", lambda *a: nullcontext(arm_options["tree"])
+    )
+    monkeypatch.setattr(capability_ab, "_prepare_tree", lambda *a, **kw: None)
+    monkeypatch.setattr(capability_ab, "_run", fake_run)
+    monkeypatch.setattr(capability_ab, "_run_arm", run_arm)
+    options = {
+        "repo": tmp_path,
+        "base_ref": "base",
+        "head_ref": "head",
+        "extra_packages": [],
+        "config": config if shared else Path("config.yaml"),
+        "bootstrap_samples": 10,
+    }
+    if shared:
+        with pytest.raises(capability_ab.CapabilityABError, match="shared config or fixtures"):
+            capability_ab.run_ab(**options)
+    else:
+        assert capability_ab.run_ab(**options).diff.clean
+    assert len(calls) == 2
+
+
+def test_subprocess_failure_does_not_expose_dependency_credentials(tmp_path, monkeypatch):
+    url = "https://private-user:synthetic-secret@example.test/package.whl"
+    monkeypatch.setattr(
+        capability_ab.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 7, "", f"Could not download {url}"),
+    )
+    with pytest.raises(capability_ab.CapabilityABError) as caught:
+        capability_ab._run(["uv", "pip", "install", url], cwd=tmp_path)
+    assert "7" in str(caught.value)
+    assert "uv" in str(caught.value)
+    assert "synthetic-secret" not in str(caught.value)
+    assert url not in str(caught.value)
+
+
+def test_terminal_explains_findings_even_when_overall_rate_is_unchanged(tmp_path, capsys):
+    rows = [
+        {"model": "a", "test_name": "test", "test_case": "old-good", "passed": True},
+        {"model": "a", "test_name": "test", "test_case": "old-bad", "passed": False},
+    ]
+    base = capability_ab.parse_results(_write_results(tmp_path / "base", rows), "base")
+    head = capability_ab.parse_results(
+        _write_results(
+            tmp_path / "head",
+            [
+                {**rows[0], "passed": False, "error_type": "TimeoutError"},
+                {**rows[1], "passed": True},
+            ],
+        ),
+        "head",
+    )
+    diff = capability_ab.compare(base, head, "base", "head", bootstrap_samples=10)
+    capability_ab.print_comparison(base, head, diff)
+    terminal = capsys.readouterr().out
+    assert "old-good" in terminal and "TimeoutError" in terminal
+    assert diff.floor_breach in terminal
