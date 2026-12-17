@@ -359,10 +359,12 @@ def test_deprecated_properties_stay_hidden_with_explicit_opt_in(kind, descriptor
 @pytest.mark.parametrize("deprecated_child", [False, True])
 def test_deprecated_property_overrides_follow_python_lookup(kind, descriptor, deprecated_child):
     def parent_status(self) -> str:
+        """Retired base status."""
         return "parent"
 
-    def child_status(self) -> str:
-        return "child"
+    def child_status(self) -> int:
+        """Live derived status."""
+        return 42
 
     deprecated("Use current_status", category=None)(
         child_status if deprecated_child else parent_status
@@ -380,8 +382,12 @@ def test_deprecated_property_overrides_follow_python_lookup(kind, descriptor, de
     instance = child()
     for target in (child, instance):
         spec(target, "status", hidden=False)
-        assert ("status: str" in doc(target)) is not deprecated_child
-    assert instance.status == "child"
+        rendered = doc(target)
+        assert ("status: int" in rendered) is not deprecated_child
+        assert ("Live derived status." in rendered) is not deprecated_child
+        assert "status: str" not in rendered
+        assert "Retired base status." not in rendered
+    assert instance.status == 42
 
 
 def test_context_api_deprecated_methods_use_metadata():
@@ -407,3 +413,49 @@ def test_deprecated_cached_property_does_not_reappear_after_access(kind):
     spec(Tools, "old_status", hidden=False)
     spec(instance, "old_status", hidden=False)
     assert "old_status" not in doc(instance)
+
+
+@pytest.mark.parametrize("mark_instance", [False, True])
+def test_deprecated_class_metadata_does_not_hide_callable_objects(mark_instance):
+    @deprecated("Use NewHelper", category=None)
+    class OldHelper:
+        def __call__(self) -> str:
+            return "live"
+
+    class NewHelper(OldHelper):
+        pass
+
+    helper = NewHelper()
+    if mark_instance:
+        deprecated("Use another helper", category=None)(helper)
+    module = types.ModuleType("callable_helpers")
+    module.OldHelper = OldHelper
+    module.NewHelper = NewHelper
+    module.helper = helper
+    visible = filter_module_globals(module)
+    assert visible["OldHelper"] is OldHelper
+    assert visible["NewHelper"] is NewHelper
+    assert visible["helper"]() == "live"
+    assert not is_hidden_method(NewHelper)
+    assert not is_hidden_method(helper)
+
+
+@pytest.mark.parametrize("kind", ["plain", "dataclass"])
+@pytest.mark.parametrize("descriptor", [property, cached_property])
+def test_live_method_masks_deprecated_base_property(kind, descriptor):
+    class Parent:
+        @descriptor
+        @deprecated("Use a method instead", category=None)
+        def status(self) -> str:
+            return "old"
+
+    class Child(Parent):
+        def status(self) -> int:
+            return 42
+
+    if kind == "dataclass":
+        Child = dataclass(Child)
+    for target in (Child, Child()):
+        rendered = doc(target)
+        assert "status(" in rendered
+        assert "status:" not in rendered

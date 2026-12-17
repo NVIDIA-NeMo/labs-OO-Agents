@@ -153,17 +153,23 @@ class ContextApi(Skill):
         """Return the stored block keys."""
         return set(self._context.keys())
 
-    @deprecated("Use self.context[key] = None instead.", category=None)
+    @deprecated(
+        "To remove a block, assign self.context[key] = None (not reversible with enable()).",
+        category=None,
+    )
     def disable(self, *keys: str) -> None:
         """Suppress named blocks from future prompts without deleting them.
 
         .. deprecated::
-            Use ``self.context["key"] = None`` instead.
+            To remove a block, assign ``self.context["key"] = None``. Removal
+            discards the stored value and cannot be undone with ``enable()``;
+            ``disable()`` preserves the value for later re-enabling.
         """
         import warnings
 
         warnings.warn(
-            "disable() is deprecated. Use self.context[key] = None instead.",
+            "disable() is deprecated. To remove a block, assign self.context[key] = None; "
+            "unlike disable(), removal cannot be undone with enable().",
             DeprecationWarning,
             stacklevel=2,
         )

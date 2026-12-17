@@ -798,10 +798,11 @@ def _extract_dataclass_fields(obj: type) -> list[FieldInfo]:
     for klass in reversed(obj.__mro__):
         if klass is object:
             continue
-        for name, value in klass.__dict__.items():
+        for name in klass.__dict__:
+            value = inspect.getattr_static(obj, name)
             if not isinstance(value, (property, functools.cached_property)):
                 continue
-            if _is_deprecated_callable(inspect.getattr_static(obj, name)):
+            if _is_deprecated_callable(value):
                 continue
             if name.startswith("_"):
                 continue
@@ -1229,10 +1230,11 @@ def _extract_plain_class_fields(obj: type) -> list[FieldInfo]:
     for klass in reversed(obj.__mro__):
         if klass is object:
             continue
-        for name, value in klass.__dict__.items():
+        for name in klass.__dict__:
+            value = inspect.getattr_static(obj, name)
             if not isinstance(value, (property, functools.cached_property)):
                 continue
-            if _is_deprecated_callable(inspect.getattr_static(obj, name)):
+            if _is_deprecated_callable(value):
                 continue
             if name.startswith("_"):
                 continue

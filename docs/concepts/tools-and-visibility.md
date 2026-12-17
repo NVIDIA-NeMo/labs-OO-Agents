@@ -102,7 +102,8 @@ stay hidden even with `spec(..., hidden=False)`. This applies to ordinary classe
 agents, and skills; deprecated module functions are also excluded from
 generated-code globals. Python callers
 can still call the original functions, with their existing warning behavior.
-Types remain available for API annotations and structured results.
+Classes and callable objects remain available, even when their classes carry
+deprecation metadata. Types remain available for API annotations and structured results.
 Docstrings, including Sphinx deprecation directives, do not control visibility.
 
 ## Progressive disclosure with `doc()`

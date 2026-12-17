@@ -89,8 +89,12 @@ def _is_dunder(name: str) -> bool:
 
 
 def _is_deprecated_callable(func: Any) -> bool:
-    """Inspect deprecation separately so explicit visibility can override @hidden."""
-    if isinstance(getattr(func, "__deprecated__", None), str):
+    """Inspect explicit deprecation on routines and supported descriptors only."""
+    if not inspect.isroutine(func) and not isinstance(
+        func, (property, functools.cached_property, classmethod, staticmethod)
+    ):
+        return False
+    if isinstance(getattr(func, "__dict__", {}).get("__deprecated__"), str):
         return True
     if isinstance(func, property) and func.fget is not None:
         return _is_deprecated_callable(func.fget)
