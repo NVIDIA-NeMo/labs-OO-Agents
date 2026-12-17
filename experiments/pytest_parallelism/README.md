@@ -73,7 +73,9 @@ serial: **10.31× faster**. This is the best tested local setting.
 **869.99s (14m30s)** versus **1,690.64s (28m11s)** serial: **1.94× faster**.
 Every higher hosted worker count failed at least one repetition. Two repetitions
 do not establish that a setting can never flake; they support this initial choice.
-The regular CI test command is unchanged by this benchmark PR.
+These measurements informed the subsequent CI implementation: four independent
+GitHub-hosted shards with two workers per runner. The tables below measure a
+single runner; they do not claim a measured four-runner speedup.
 
 ### Local workstation
 
@@ -150,8 +152,8 @@ The gym retry test remained unchanged and still cost roughly 82 seconds.
 ## Hosted workflow
 
 `.github/workflows/test-parallel-benchmark.yml` runs independently of the regular
-CI test job. Its PR trigger watches the benchmark driver, aggregator and workflow;
-README result updates do not launch another sweep. Each matrix job syncs locked
+CI test job. It is manually dispatched so ordinary PRs do not rerun the expensive
+sweep, including the configurations that exposed failures. Each matrix job syncs locked
 CI dependencies, installs ripgrep and uploads logs/JUnit/JSON even when pytest
 fails. The aggregation job verifies the source commit and complete test list
 against the contemporaneous serial baseline.

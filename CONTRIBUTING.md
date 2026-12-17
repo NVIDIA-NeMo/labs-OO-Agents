@@ -86,6 +86,30 @@ in the history.
 For substantial features, open an issue first to discuss the design before investing
 in a large PR.
 
+## Running tests
+
+Run the complete offline suite locally with:
+
+```bash
+uv run pytest -q -m "not integration and not stress"
+```
+
+CI divides that same selection across four GitHub-hosted runners using
+`pytest-split`. Each runner executes its shard with two `pytest-xdist` workers.
+To reproduce a shard locally, choose a group from 1 through 4:
+
+```bash
+uv run pytest -q -m "not integration and not stress" \
+  --splits 4 --group 1 --splitting-algorithm least_duration \
+  -n 2 --dist worksteal
+```
+
+Without a stored timing file, `least_duration` distributes tests evenly by count
+and preserves relative order within each shard. New tests are assigned
+automatically. CI uploads one JUnit report per shard; the required `test` check
+passes only after all four shards succeed. The historical scaling measurements
+are in [the parallelism experiment](experiments/pytest_parallelism/README.md).
+
 ## Platform support
 
 nooa supports Linux and macOS, and Windows through WSL 2. Native Windows is not supported: `import nooa` stops with an error pointing to WSL 2 unless `NOOA_SKIP_PLATFORM_CHECK=1` is set. With that override, the pure-Python core and `nooa connect` are kept working and tested in CI; nothing else is, and we do not accept changes that port POSIX-only features to native Windows. When you add code that needs POSIX (`fcntl`, `resource`, `termios`, POSIX signals, `os.killpg`, `start_new_session`, `pass_fds`, `/bin/bash`, fork):

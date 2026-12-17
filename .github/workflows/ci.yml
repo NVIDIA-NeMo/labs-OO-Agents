@@ -29,8 +29,16 @@ jobs:
       - name: SPDX license headers
         run: uv run python scripts/check_license_headers.py
 
-  test:
+  test-shard:
+    name: test shard ${{ matrix.shard }}/4
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@v4
       - name: Install uv
@@ -45,7 +53,29 @@ jobs:
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install -y ripgrep
       - name: Unit tests (no live API calls)
-        run: uv run pytest -q -m "not integration and not stress"
+        run: |
+          uv run pytest -q -m "not integration and not stress" \
+            --splits 4 --group "$SHARD" --splitting-algorithm least_duration \
+            -n 2 --dist worksteal \
+            --junitxml="$RUNNER_TEMP/pytest-shard-$SHARD.xml"
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/pytest-shard-${{ matrix.shard }}.xml
+          retention-days: 7
+
+  # Preserve the required "test" check while each shard gets its own runner.
+  test:
+    if: always()
+    needs: test-shard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every test shard to pass
+        env:
+          SHARD_RESULT: ${{ needs.test-shard.result }}
+        run: test "$SHARD_RESULT" = success
 
   python-313-error-compat:
     runs-on: ubuntu-latest
