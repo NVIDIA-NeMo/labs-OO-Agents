@@ -32,6 +32,7 @@ from nooa.config.effective import (
     layer_configs,
 )
 from nooa.context_blocks import ContextAssemblyError, render_context
+from nooa.context_blocks.events import ToolCallEvent
 from nooa.context_blocks.scoped import _scoped_blocks_var
 from nooa.snapshot import SharedTextStream, render_output
 
@@ -285,6 +286,35 @@ def _tool_call_chars(event: Any) -> int:
     return len(event.name) + len(arguments) + len(result or "")
 
 
+def _replay_safe_cut(event_manager: Any, active_tags: list[str], n: int, limit: int) -> int:
+    """Return a cut near ``n`` (archive ``active_tags[:cut]``) that splits no replay unit.
+
+    A replay unit is a tool-call ``LLMResponse`` plus the ``ToolCallEvent``s whose
+    ``llm_response_id`` names it. The cut moves forward past a unit it splits,
+    or back to before that unit when moving forward would pass ``limit``.
+    """
+    spans: dict[str, list[int]] = {}
+    for index, tag in enumerate(active_tags):
+        event = event_manager[tag]
+        if isinstance(event, LLMResponse) and event.replay_tool_calls:
+            unit = event.id
+        elif isinstance(event, ToolCallEvent) and event.llm_response_id is not None:
+            unit = event.llm_response_id
+        else:
+            continue
+        span = spans.setdefault(unit, [index, index])
+        span[0] = min(span[0], index)
+        span[1] = max(span[1], index)
+
+    def split_by(cut: int) -> list[int] | None:
+        return next((s for s in spans.values() if s[0] < cut <= s[1]), None)
+
+    cut = n
+    while cut > 0 and (span := split_by(cut)) is not None:
+        cut = span[1] + 1 if span[1] + 1 <= limit else span[0]
+    return cut
+
+
 def _collapse_oldest(
     event_manager: Any,
     active_tags: list[str],
@@ -293,11 +323,18 @@ def _collapse_oldest(
     *,
     log_prefix: str = "collapse",
     reason: str | None = None,
+    limit: int | None = None,
 ) -> int:
     """Collapse the *target* oldest active events in one shot.
 
     Collapses a single contiguous range from the start of active_tags,
     producing one summary event instead of many tiny fragments.
+
+    The range never ends inside a replay unit (a tool-call ``LLMResponse`` and
+    the ``ToolCallEvent``s linked to it; see ``_replay_safe_cut``): it grows to
+    the unit's end, or, when that would pass ``limit`` (most events the caller
+    allows, default all), shrinks to before the unit. Otherwise ``replayable()``
+    would drop the kept half and the model would lose an executed action.
 
     Returns the number of events actually archived. A range that is a single
     existing ``Summary`` archives nothing (``EventManager.collapse`` would only
@@ -305,7 +342,8 @@ def _collapse_oldest(
     """
     if target <= 0:
         return 0
-    n = min(target, len(active_tags))
+    limit = len(active_tags) if limit is None else min(limit, len(active_tags))
+    n = _replay_safe_cut(event_manager, active_tags, min(target, limit), limit)
     if n <= 0:
         return 0
     if n == 1 and isinstance(event_manager[active_tags[0]], Summary):
@@ -944,6 +982,7 @@ class ActorRuntime:
             summary_text,
             log_prefix=log_prefix,
             reason=reason,
+            limit=n_active - max(0, keep_newest),
         )
         if archived:
             hm = get_harness_metrics()
@@ -981,6 +1020,11 @@ class ActorRuntime:
         An unknown window does nothing. A request that still does not fit is sent
         as is: the error-driven recovery handles a rejection.
         """
+        # The reserve comes from the caller's params: llm_call middleware runs
+        # after the guard and its param edits are unknown here. A middleware that
+        # lowers max_tokens can make the guard archive a request that would have
+        # fit (conservative); one that raises it is left to error-driven recovery.
+        # Callers set the effective reply cap in the generate() call.
         for _ in range(_CONTEXT_GUARD_MAX_PASSES):
             stats = request.stats
             ctx_window = stats.model_context_window
@@ -1379,7 +1423,8 @@ class ActorRuntime:
         if [recovery for recovery in self._request_recoveries if recovery.before_send()]:
             request = await build()
         # Both the middleware and the fast path send this request (middleware may
-        # still edit it; its own params are not visible before it runs).
+        # still edit it; its own params, e.g. a lower max_tokens, are not visible
+        # before it runs, so the guard sizes the reply reserve from kwargs).
         request = await self._guard_context_window(request, build)
         _gen_hm = get_harness_metrics()
 
