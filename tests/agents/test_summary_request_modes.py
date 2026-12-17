@@ -235,6 +235,31 @@ def test_recorded_assign_then_return_cells_give_the_assigned_summary():
         assert _final_text_from_tool_calls([python_cell(cell["code"])]) == summary
 
 
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        # nano35-sft's first summary answer in SWE-bench Pro capture run 24454176.
+        (
+            "# Let me write the context checkpoint as plain text\n"
+            'checkpoint = """CONTEXT CHECKPOINT (events 1-638) TASK: fix"""',
+            "CONTEXT CHECKPOINT (events 1-638) TASK: fix",
+        ),
+        ("checkpoint = 'text'", "text"),
+        ("checkpoint = 'a'\ns = 'b'", None),
+        ("checkpoint = 'a'\nprint(checkpoint)", None),
+        ("checkpoint = f'{x}'", None),
+        ("checkpoint: str = 'a'", None),
+        ("a = b = 'x'", None),
+        ("x.checkpoint = 'a'", None),
+        ("checkpoint = 1", None),
+    ],
+)
+def test_codeact_v2_lone_string_assignment_is_the_answer(code, expected):
+    from nooa.agents.summarization import _final_text_from_tool_calls
+
+    assert _final_text_from_tool_calls([python_cell(code)]) == expected
+
+
 def test_only_code_tools_and_single_calls_carry_a_final_answer():
     from nooa.agents.summarization import _final_text_from_tool_calls
 

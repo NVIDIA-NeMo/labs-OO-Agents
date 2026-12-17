@@ -176,7 +176,9 @@ def _literal_final_text(code: str) -> str | None:
     ``explanation``, so a one-line message cannot replace a checkpoint bound
     elsewhere. Anything else (other statements, attributes, f-strings,
     lower-case calls, ``**``, unbound names, a tie between candidate texts)
-    returns None.
+    returns None. A cell that is only one such assignment, with no
+    ``return_result``, also counts: models often store the checkpoint in a
+    variable (``checkpoint = \"\"\"...\"\"\"``) instead of writing it as text.
     """
     try:
         tree = ast.parse(code)
@@ -184,6 +186,15 @@ def _literal_final_text(code: str) -> str | None:
         # Code too deeply nested to parse is not a literal answer either.
         return None
     *assignments, final = tree.body or [None]
+    if (
+        not assignments
+        and isinstance(final, ast.Assign)
+        and len(final.targets) == 1
+        and isinstance(final.targets[0], ast.Name)
+        and isinstance(final.value, ast.Constant)
+        and isinstance(final.value.value, str)
+    ):
+        return final.value.value
     bound: dict[str, str] = {}
     for statement in assignments:
         if not (
