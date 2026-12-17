@@ -98,13 +98,15 @@ CI divides that same selection across four GitHub-hosted runners using
 `pytest-fsplit`. Each runner executes its shard with two `pytest-xdist` workers.
 Whole files stay together both across runners and within a runner so module
 fixtures and the order of tests in each file are preserved.
+File scheduling retains collection order instead of prioritizing files by test
+count, reducing changes to the suite's existing execution order.
 To reproduce a shard locally, choose a group from 1 through 4:
 
 ```bash
 uv run pytest -q -m "not integration and not stress" \
   --fsplits 4 --fgroup 1 \
   --fsplit-durations-path .github/pytest-file-durations.json \
-  -n 2 --dist loadfile
+  -n 2 --dist loadfile --no-loadscope-reorder
 ```
 
 The committed file timings balance shards by measured runtime, rather than test
