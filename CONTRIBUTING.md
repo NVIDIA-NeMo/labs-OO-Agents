@@ -88,6 +88,10 @@ in a large PR.
 
 ## Running tests
 
+Sync the test dependencies with `uv sync --all-extras --no-extra sandbox` and
+ensure ripgrep (`rg`) is installed on `PATH`. Without ripgrep, the shell-tool
+tests that require it skip; CI installs it before running the suite.
+
 Run the complete offline suite locally in parallel with `pytest-xdist`.
 For example, on a workstation with 32 available CPUs:
 
@@ -123,7 +127,8 @@ and aggregate its durations by file:
 
 ```bash
 uv run pytest -q -m "not integration and not stress" \
-  --fsplit-store-durations --fsplit-durations-path /tmp/test-durations.json
+  --fsplit-store-durations --fsplit-clean-durations \
+  --fsplit-durations-path /tmp/test-durations.json
 uv run python - <<'PY'
 import json
 from pathlib import Path
