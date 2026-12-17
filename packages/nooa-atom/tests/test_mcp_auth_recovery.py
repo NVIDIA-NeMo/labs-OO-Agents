@@ -54,24 +54,36 @@ async def seed(storage, *, expired=True, issuer="https://resource.example/"):
         storage._update(expires_at=0)
 
 
+@pytest.mark.parametrize("bound", [True, False])
 @pytest.mark.parametrize("expired", [True, False])
-async def test_absent_prm_same_origin_completes_manual_tool_call(server, tmp_path, expired):
+async def test_absent_prm_same_origin_completes_manual_tool_call(server, tmp_path, expired, bound):
+    """Without PRM, a token bound to the validated same-origin AS is refreshed there (#797 [8]);
+    an unbound one (nothing proves who issued it) signs in again."""
     tokens = tmp_path / "tokens.json"
     await auth_fixtures._sign_in(server, tokens)
     data = json.loads(tokens.read_text())
     if expired:
         data[server.url]["expires_at"] = 0
+    if not bound:
+        data[server.url].pop("issuer", None)
     tokens.write_text(json.dumps(data))
     server.expire_all_tokens()
     server.missing_resource_metadata = True
     server.requests.clear()
-    await auth_fixtures._sign_in(server, tokens)
+    if bound:
+        signin = PastedSignIn()
+        async with auth_fixtures._client(server, signin, tokens).connect_to_server() as session:
+            assert [tool.name for tool in (await session.list_tools()).tools] == ["echo"]
+        assert signin.url is None  # refreshed, no sign-in
+    else:
+        await auth_fixtures._sign_in(server, tokens)
     signin = PastedSignIn()
     client = auth_fixtures._client(server, signin, tokens)
     async with client.connect_to_server() as session:
         result = await session.call_tool("echo", {"text": "legacy recovery"})
     assert result.content[0].text == "legacy recovery"
-    assert server.grant_attempts == ["authorization_code", "authorization_code"]
+    second = "refresh_token" if bound else "authorization_code"
+    assert server.grant_attempts == ["authorization_code", second]
     assert server.registrations == 1
     assert server.requests.index(
         ("GET", "/.well-known/oauth-authorization-server")
@@ -91,7 +103,9 @@ async def test_cancelled_manual_persists_token_only_invalidation(tmp_path, expir
         requests.append(request)
         if request.method == "POST":
             assert b"grant_type=refresh_token" in request.content
-            assert not absent  # A guessed refresh must never hit the transport.
+            # Never a guessed endpoint: also without PRM (``absent``), the refresh of a token
+            # bound to the validated same-origin AS goes to that AS's token endpoint (#797 [8]).
+            assert str(request.url) == "https://resource.example/token"
             return httpx2.Response(400, json={"error": "invalid_grant"})
         if str(request.url) == url:
             return httpx2.Response(401)
@@ -339,7 +353,11 @@ async def test_forget_auth_drains_live_alias_and_disables_old_provider(
     client = AuthorizedHTTPClient(url, provider=provider, signin=signin)
 
     def respond(request):
-        assert request.method == "GET"
+        if request.method == "POST":
+            # The bound token's refresh at the validated same-origin AS (#797 [8]), refused:
+            # the provider then waits on a sign-in.
+            assert str(request.url) == "https://resource.example/token"
+            return httpx2.Response(400, json={"error": "invalid_grant"})
         if str(request.url) == url:
             return httpx2.Response(401)
         if "oauth-protected-resource" in request.url.path:
@@ -524,6 +542,9 @@ async def test_absent_prm_resumes_correct_sdk_yield_and_never_sends_guessed_refr
     url = "https://resource.example/mcp"
     storage = FileTokenStorage(url, tmp_path / "tokens.json")
     await seed(storage, expired=expired)
+    # The token's issuer is unknown (only the registration is bound): without PRM it is not
+    # refreshed (#797 [8] allows that only for a token bound to the validated AS).
+    storage._update(issuer=None)
     signin = PastedSignIn()
     requests = []
     authorized = False

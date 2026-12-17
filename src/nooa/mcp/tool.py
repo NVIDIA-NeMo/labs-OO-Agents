@@ -2164,6 +2164,18 @@ class MCPManager:
         # configured one, else one on the MCP server's own origin.
         oauth_client_secret = config_server.get("oauth_client_secret")
         oauth_authorization_server = config_server.get("oauth_authorization_server")
+        # ``oauth_grant: "client_credentials"``: a machine client (configured ID and secret)
+        # renews its token unattended; never mixed with an authorization-code sign-in.
+        oauth_grant = config_server.get("oauth_grant") or "authorization_code"
+        if oauth_grant not in ("authorization_code", "client_credentials"):
+            raise ValueError(
+                f"Unsupported oauth_grant {oauth_grant!r} for MCP server {server_name!r}"
+            )
+        if oauth_grant == "client_credentials" and not (oauth_client_id and oauth_client_secret):
+            raise ValueError(
+                f"MCP server {server_name!r}: oauth_grant 'client_credentials' needs "
+                "oauth_client_id and oauth_client_secret"
+            )
         oauth_open_browser = bool(
             oauth_open_browser
             if oauth_open_browser is not None
@@ -2201,6 +2213,7 @@ class MCPManager:
                 client_id=oauth_client_id,
                 client_secret=oauth_client_secret,
                 authorization_server=oauth_authorization_server,
+                grant=oauth_grant,
                 redirect_uri=(
                     oauth_redirect_uri
                     if urlsplit(oauth_redirect_uri).port not in (None, 0)
@@ -2212,6 +2225,7 @@ class MCPManager:
                 storage,
                 scope=oauth_scope,
                 authorization_server=oauth_authorization_server,
+                grant=oauth_grant,
             )
             provider.before_sign_in = functools.partial(signin.prepare, provider)
             oauth = {"auth": provider, "signin": signin}

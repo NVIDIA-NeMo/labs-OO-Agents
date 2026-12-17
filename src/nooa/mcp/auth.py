@@ -45,10 +45,12 @@ import re
 import tempfile
 import threading
 import time
+import uuid
 import webbrowser
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -60,6 +62,7 @@ from mcp import ClientSession
 from mcp.client.auth import OAuthClientProvider
 from mcp.client.auth import utils as oauth_utils
 from mcp.client.auth.exceptions import OAuthFlowError
+from mcp.client.auth.extensions.client_credentials import ClientCredentialsOAuthProvider
 from mcp.client.auth.utils import (
     build_oauth_authorization_server_metadata_discovery_urls,
     build_protected_resource_metadata_discovery_urls,
@@ -85,6 +88,7 @@ from nooa.paths import get_user_dir
 from .client import MCPBaseClient, SessionWatch, open_watched_session
 from .oauth import (
     _check_authorization_server,
+    _full_path,
     _is_secure_url,
     _normalize_pasted_callback,
     _origin,
@@ -105,6 +109,86 @@ SIGN_IN_TIMEOUT_SECONDS = 600.0
 def token_file() -> Path:
     """The user's MCP token file: ``~/.config/nooa/mcp_oauth.json``."""
     return get_user_dir("mcp_oauth.json")
+
+
+# The OAuth grants a cache entry can belong to. ``client_credentials`` is a machine identity
+# (configured client ID and secret, no person); an entry never switches from one to the other.
+OAuthGrant = Literal["authorization_code", "client_credentials"]
+GRANTS: tuple[str, ...] = ("authorization_code", "client_credentials")
+
+
+def _bound_issuer(value: Any) -> str | None:
+    """An issuer binding as read from the cache: ``None`` unless a non-blank string.
+
+    An empty or whitespace-only ``issuer`` proves nothing about who issued a credential, so
+    it counts as no binding at all (never as a binding that every check then skips).
+    """
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _entry_generation(entry: dict[str, Any]) -> str | None:
+    """The credential generation of a cache entry: ``None`` for no entry at all.
+
+    An entry written before generations existed has ``""``: it still differs from a
+    forgotten (deleted) entry and from any later registration's generation.
+    """
+    if not entry:
+        return None
+    generation = entry.get("generation")
+    return generation if isinstance(generation, str) and generation else ""
+
+
+def _entry_grant(entry: dict[str, Any]) -> str | None:
+    """The grant whose credentials an entry holds; ``None`` if it holds none yet.
+
+    Entries from before grants were recorded hold authorization-code credentials.
+    """
+    grant = entry.get("grant")
+    if grant in GRANTS:
+        return grant
+    if entry.get("tokens") or entry.get("client_info"):
+        return "authorization_code"
+    return None
+
+
+def as_metadata_discovery_urls(auth_server_url: str | None, server_url: str) -> list[str]:
+    """Where to look for authorisation-server metadata, in order, for sign-in and refresh.
+
+    ``auth_server_url`` is the issuer (``None`` without protected-resource metadata: the MCP
+    server's origin, the 2025-03-26 legacy path). The RFC 8414 §3.1 URL first (well-known
+    segment inserted before the issuer's path, ``;`` path parameters kept), then OpenID
+    Connect discovery inserted the same way, then the legacy appended forms (OAuth before
+    OpenID Connect). The SDK's own list drops ``;`` parameters and the appended OAuth form.
+    """
+    issuer = auth_server_url or _origin_issuer(server_url)
+    parsed = urlsplit(issuer)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    path = _full_path(issuer).rstrip("/")
+    urls = [f"{origin}/.well-known/oauth-authorization-server{path}"]
+    if path:
+        urls.append(f"{origin}/.well-known/openid-configuration{path}")
+    urls += [
+        f"{origin}{path}/.well-known/oauth-authorization-server",
+        f"{origin}{path}/.well-known/openid-configuration",
+    ]
+    return list(dict.fromkeys(urls))
+
+
+_UNCHECKED: Any = object()  # bind_token_writes: no generation check (a direct caller)
+
+
+@dataclass
+class _TokenWrite:
+    """What a provider binds a token save to (``FileTokenStorage.bind_token_writes``)."""
+
+    issuer: str | None
+    client_id: str | None
+    generation: Any
+    saved: dict[str, Any]
+
+
+def _new_generation() -> str:
+    return uuid.uuid4().hex
 
 
 class FileTokenStorage:
@@ -134,17 +218,29 @@ class FileTokenStorage:
         redirect_uri: str = DEFAULT_REDIRECT_URI,
         client_secret: str | None = None,
         authorization_server: str | None = None,
+        grant: OAuthGrant = "authorization_code",
     ) -> None:
+        if grant not in GRANTS:
+            raise ValueError(f"Unsupported OAuth grant {grant!r}; use one of {GRANTS}")
+        if grant == "client_credentials" and (not client_id or not client_secret):
+            raise ValueError(
+                "The client_credentials OAuth grant needs a configured client ID and secret"
+            )
         self.server_url = server_url
         self.path = path or token_file()
+        self.grant = grant
         self._client_id = client_id
         self._client_secret = client_secret if client_id is not None else None
         # The issuer a configured secret belongs to: the pinned authorisation server, else
         # one on the MCP server's own origin.
         self._client_issuer = authorization_server or _origin_issuer(server_url)
         self.redirect_uri = redirect_uri
-        self._token_write: ContextVar[tuple[str | None, str | None, dict[str, Any]] | None] = (
-            ContextVar("mcp_token_write", default=None)
+        self._token_write: ContextVar[_TokenWrite | None] = ContextVar(
+            "mcp_token_write", default=None
+        )
+        # Where a provider's flow learns the generation its own registration created.
+        self._registration_write: ContextVar[dict[str, Any] | None] = ContextVar(
+            "mcp_registration_write", default=None
         )
 
     def _read(self) -> dict[str, Any]:
@@ -217,22 +313,42 @@ class FileTokenStorage:
             return self._update_locked(**fields)
 
     @contextmanager
-    def bind_token_writes(self, issuer: str | None, client_id: str | None = None):
+    def bind_token_writes(
+        self, issuer: str | None, client_id: str | None = None, *, generation: Any = _UNCHECKED
+    ):
         """Bind an SDK token save and capture its exact published snapshot.
 
         ``client_id``: the client the tokens were issued to. The save is refused
         (``TokenRegistrationChanged``) when the stored registration is another
         client's by then (a concurrent sign-in registered again).
 
+        ``generation``: the credential generation the provider loaded (or its own
+        registration created). The save is refused when the entry's generation is no
+        longer that one: it was forgotten (deleted) or replaced by a new registration
+        meanwhile, so a late renewal can neither republish deleted credentials nor merge
+        into a successor's entry.
+
         This context holds no file lock. ContextVar isolates providers sharing
         storage, and set_tokens takes the short transaction only when saving.
         """
         saved: dict[str, Any] = {}
-        token = self._token_write.set((issuer, client_id, saved))
+        token = self._token_write.set(
+            _TokenWrite(_bound_issuer(issuer), client_id, generation, saved)
+        )
         try:
             yield saved
         finally:
             self._token_write.reset(token)
+
+    @contextmanager
+    def capture_registration(self):
+        """Capture the generation a registration saved in this context creates (``generation``)."""
+        captured: dict[str, Any] = {}
+        token = self._registration_write.set(captured)
+        try:
+            yield captured
+        finally:
+            self._registration_write.reset(token)
 
     def _write(self, data: dict[str, Any]) -> None:
         """Replace a transaction's snapshot; callers must hold the sidecar lock."""
@@ -313,43 +429,74 @@ class FileTokenStorage:
 
     def get_issuer(self) -> str | None:
         """Issuer binding for credentials saved by Atom; older caches have none."""
-        issuer = self._entry().get("issuer")
-        return issuer if isinstance(issuer, str) else None
+        return _bound_issuer(self._entry().get("issuer"))
 
     def get_client_issuer(self) -> str | None:
         """Preserve SDK-native binding even when loading through an older model."""
         client_info = self._entry().get("client_info")
-        issuer = client_info.get("issuer") if isinstance(client_info, dict) else None
-        return issuer if isinstance(issuer, str) else None
+        return _bound_issuer(client_info.get("issuer") if isinstance(client_info, dict) else None)
+
+    def get_generation(self) -> str | None:
+        """This URL's credential generation (``None``: no entry; ``""``: an older entry)."""
+        return _entry_generation(self._entry())
+
+    def check_grant(self, entry: dict[str, Any]) -> None:
+        """Refuse an entry holding another grant's credentials: grants are never switched."""
+        held = _entry_grant(entry)
+        if held is not None and held != self.grant:
+            raise OAuthFlowError(
+                f"The cached OAuth sign-in for {self.server_url!r} was made with the {held} "
+                f"grant, not the configured {self.grant}; forget it before switching grants."
+            )
 
     async def set_tokens(self, tokens: OAuthToken) -> None:
         # ``expires_in=0`` is an immediate deadline; only an omitted one means none.
         expires_at = time.time() + tokens.expires_in if tokens.expires_in is not None else None
-        fields = {"tokens": tokens.model_dump(mode="json"), "expires_at": expires_at}
+        fields = {
+            "tokens": tokens.model_dump(mode="json"),
+            "expires_at": expires_at,
+            "grant": self.grant,
+        }
         binding = self._token_write.get()
-        if binding and binding[0] is not None:
-            fields["issuer"] = binding[0]
+        if binding and binding.issuer is not None:
+            fields["issuer"] = binding.issuer
         async with self._async_transaction():
-            if binding and binding[1] is not None:
-                current = self._client_from_entry(self._entry())
-                if current is None or current.client_id != binding[1]:
+            current_entry = self._entry()
+            if binding and binding.generation is not _UNCHECKED:
+                if _entry_generation(current_entry) != binding.generation:
+                    # Forgotten, or replaced by a new registration, since it was loaded.
+                    raise TokenRegistrationChanged(
+                        "These sign-in credentials were forgotten or replaced meanwhile; "
+                        "the tokens were not saved"
+                    )
+            if binding and binding.client_id is not None:
+                current = self._client_from_entry(current_entry)
+                if current is None or current.client_id != binding.client_id:
                     # Tokens are stored only with the registration that obtained them.
                     raise TokenRegistrationChanged(
                         "Another sign-in replaced the client registration meanwhile; "
                         "these tokens were not saved"
                     )
+            self.check_grant(current_entry)
+            if not _entry_generation(current_entry):
+                fields["generation"] = _new_generation()
             entry = self._update_locked(**fields)
         if binding:
-            binding[2]["entry"] = entry
+            binding.saved["entry"] = entry
 
     async def get_client_info(self) -> OAuthClientInformationFull | None:
         return self._client_from_entry(self._entry())
 
     def _client_from_entry(self, entry: dict[str, Any]) -> OAuthClientInformationFull | None:
-        try:
-            return OAuthClientInformationFull.model_validate(entry["client_info"])
-        except (KeyError, ValueError):
-            pass
+        stored = entry.get("client_info")
+        if self.grant != "client_credentials" and isinstance(stored, dict):
+            # A blank issuer is no binding: the SDK must see ``None``, not an issuer "".
+            if "issuer" in stored and _bound_issuer(stored.get("issuer")) is None:
+                stored = {**stored, "issuer": None}
+            try:
+                return OAuthClientInformationFull.model_validate(stored)
+            except ValueError:
+                pass
         if self._client_id is None:
             return None
         if self._client_secret is None:
@@ -370,28 +517,48 @@ class FileTokenStorage:
     async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
         async with self._async_transaction():
             entry = self._entry()
-            fields: dict[str, Any] = {"client_info": client_info.model_dump(mode="json")}
+            self.check_grant(entry)
+            fields: dict[str, Any] = {
+                "client_info": client_info.model_dump(mode="json"),
+                "grant": self.grant,
+            }
             tokens = entry.get("tokens")
             previous = entry.get("client_info")
-            previous_issuer = previous.get("issuer") if isinstance(previous, dict) else None
+            previous_issuer = _bound_issuer(
+                previous.get("issuer") if isinstance(previous, dict) else None
+            )
             if (
                 previous_issuer
                 and previous.get("client_id") == client_info.client_id
-                and not fields["client_info"].get("issuer")
+                and not _bound_issuer(fields["client_info"].get("issuer"))
             ):
                 # An older SDK model must not erase the native issuer when
                 # round-tripping the very same registration.
                 fields["client_info"]["issuer"] = previous_issuer
+            new_registration = not isinstance(previous, dict) or (
+                previous.get("client_id") != client_info.client_id
+            )
             if isinstance(previous, dict) and previous.get("client_id") != client_info.client_id:
                 # A new registration (use_redirect_uri dropped the old one):
                 # the old client's tokens must not be refreshed with its id.
                 fields.update(tokens=None, expires_at=None)
-            if isinstance(tokens, dict) and tokens.get("refresh_token") and not entry.get("issuer"):
+            if (
+                isinstance(tokens, dict)
+                and tokens.get("refresh_token")
+                and not _bound_issuer(entry.get("issuer"))
+            ):
                 # SDK step-up may persist a registration before new tokens.
                 # Derive this binding from the same locked snapshot we update.
                 if previous_issuer:
                     fields["issuer"] = previous_issuer
-            self._update_locked(**fields)
+            if new_registration or not _entry_generation(entry):
+                # A new registration starts a new credential generation: a provider holding
+                # the previous one can no longer save tokens here.
+                fields["generation"] = _new_generation()
+            saved = self._update_locked(**fields)
+        captured = self._registration_write.get()
+        if captured is not None:
+            captured["generation"] = _entry_generation(saved)
 
 
 def _origin_issuer(server_url: str) -> str:
@@ -923,6 +1090,16 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         super().__init__(*args, **kwargs)
         self.authorization_server = authorization_server
         self.interactive = interactive
+        storage = self.context.storage
+        # The grant comes with the storage: an entry holds one grant's credentials only.
+        self.grant: OAuthGrant = (
+            storage.grant if isinstance(storage, FileTokenStorage) else "authorization_code"
+        )
+        # client_credentials: token requests only from metadata for the configured secret's
+        # issuer (the pinned AS, else the MCP server's origin), as the SDK's provider does.
+        self._issuer = storage._client_issuer if isinstance(storage, FileTokenStorage) else None
+        # The credential generation this provider loaded or its registration created.
+        self._generation: str | None = None
         self._checked_metadata: Any = None
         # HTTP status of the last refresh that failed without refusing the credentials.
         self._refresh_failed_status: int | None = None
@@ -1001,11 +1178,14 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         # All credential components must come from one atomically published
         # snapshot, not tokens from A and registration/expiry from B.
         entry = storage._entry()
+        storage.check_grant(entry)  # never use (or replace) another grant's credentials
         self._credentials_entry = entry
+        self._generation = _entry_generation(entry)
         tokens = storage._tokens_from_entry(entry)
         client = entry.get("client_info")
-        bound = isinstance(entry.get("issuer"), str) or (
-            isinstance(client, dict) and isinstance(client.get("issuer"), str)
+        # A blank issuer is no binding (``_bound_issuer``), on the token and the registration.
+        bound = _bound_issuer(entry.get("issuer")) is not None or (
+            isinstance(client, dict) and _bound_issuer(client.get("issuer")) is not None
         )
         if tokens is not None and tokens.refresh_token and not bound:
             # A refresh token with no recorded issuer (an older cache: neither the
@@ -1038,15 +1218,11 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
             entry = storage._entry()
         client = entry.get("client_info")
         native = client.get("issuer") if isinstance(client, dict) else None
-        issuer = entry.get("issuer")
-        return (
-            issuer if isinstance(issuer, str) else None,
-            native if isinstance(native, str) else None,
-        )
+        return _bound_issuer(entry.get("issuer")), _bound_issuer(native)
 
     def _validate_cached_issuer(self, expected: str, *, refresh: bool) -> None:
         token_issuer, cached_native_issuer = self._cached_issuer_bindings()
-        native_issuer = getattr(self.context.client_info, "issuer", None)
+        native_issuer = _bound_issuer(getattr(self.context.client_info, "issuer", None))
         if self.context.client_info is not None and not oauth_utils.credentials_match_issuer(
             self.context.client_info, expected, self.context.client_metadata_url
         ):
@@ -1114,6 +1290,8 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
             return False
         if entry.get("client_info") != self._credentials_entry.get("client_info"):
             return False
+        if _entry_generation(entry) != self._generation:
+            return False  # forgotten and signed in again, or registered again, meanwhile
         expected = str(self.context.oauth_metadata.issuer)
         client = entry.get("client_info")
         # Raw None == None (or equal malformed entries) cannot prove who the
@@ -1129,10 +1307,11 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         ):
             return False
         native = client.get("issuer") if isinstance(client, dict) else None
-        bindings = [value for value in (entry.get("issuer"), native) if value is not None]
+        bindings = [
+            value for value in (entry.get("issuer"), native) if _bound_issuer(value) is not None
+        ]
         if not bindings or any(
-            not isinstance(value, str) or not oauth_utils.issuers_match(value, expected)
-            for value in bindings
+            not oauth_utils.issuers_match(value, expected) for value in bindings
         ):
             return False
         tokens = storage._tokens_from_entry(entry)
@@ -1154,6 +1333,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         self.context.current_tokens = tokens
         self.context.token_expiry_time = expiry
         self._credentials_entry = entry
+        self._generation = _entry_generation(entry)
         return True
 
     @staticmethod
@@ -1203,6 +1383,10 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                 f"MCP server {self.context.server_url!r} is not HTTPS; refusing OAuth for it."
             )
         self._check_metadata()
+        if self.grant == "client_credentials":
+            # The SDK's client_credentials token request: no browser, no registration. It is
+            # built only from metadata for the configured secret's issuer.
+            return await ClientCredentialsOAuthProvider._exchange_token_client_credentials(self)  # type: ignore[arg-type]
         return await super()._perform_authorization()
 
     async def _refresh_token(self) -> httpx2.Request:
@@ -1237,10 +1421,19 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                 str(self.context.oauth_metadata.issuer) if self.context.oauth_metadata else None
             )
             client_id = self.context.client_info.client_id if self.context.client_info else None
-            with storage.bind_token_writes(issuer, client_id) as saved:
-                refreshed = await super()._handle_refresh_response(response)
+            try:
+                with storage.bind_token_writes(
+                    issuer, client_id, generation=self._generation
+                ) as saved:
+                    refreshed = await super()._handle_refresh_response(response)
+            except TokenRegistrationChanged:
+                # Forgotten or replaced meanwhile: this renewal is not saved; reload next time.
+                self.context.clear_tokens()
+                self._initialized = False
+                raise
             if refreshed:
                 self._credentials_entry = saved["entry"]
+                self._generation = _entry_generation(saved["entry"])
             elif await self._refresh_rejects_credentials(response):
                 refreshed = await self._clear_tokens(reuse_winner=True)
             else:
@@ -1265,7 +1458,9 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
             )
             client_id = self.context.client_info.client_id if self.context.client_info else None
             try:
-                with storage.bind_token_writes(issuer, client_id) as saved:
+                with storage.bind_token_writes(
+                    issuer, client_id, generation=self._generation
+                ) as saved:
                     await super()._handle_token_response(response)
             except TokenRegistrationChanged:
                 # Another sign-in won; reload its registration and tokens next time.
@@ -1273,6 +1468,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                 self._initialized = False
                 raise
             self._credentials_entry = saved["entry"]
+            self._generation = _entry_generation(saved["entry"])
         else:
             await super()._handle_token_response(response)
 
@@ -1312,7 +1508,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         # resource origin. Both bindings must match even for portable CIMD IDs.
         self._validate_cached_issuer(expected, refresh=True)
 
-        for url in build_oauth_authorization_server_metadata_discovery_urls(
+        for url in as_metadata_discovery_urls(
             self.context.auth_server_url, self.context.server_url
         ):
             response = yield create_oauth_metadata_request(url)
@@ -1324,9 +1520,17 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         if self.context.oauth_metadata is None:
             raise OAuthFlowError("Cannot refresh without authorization-server metadata")
         if absent_prm:
-            # Validate the legacy AS too before invalidating cached tokens. The
-            # SDK will rediscover it during its normal PKCE/state/manual flow.
-            raise RefreshMetadataAbsent("Protected-resource metadata is absent")
+            # A legacy server without PRM: its same-origin AS metadata was validated above
+            # (issuer, endpoints, pin). The refresh token goes there only when it is bound to
+            # exactly that issuer; an unbound one (nothing proves who issued it) signs in again.
+            token_issuer, _ = self._cached_issuer_bindings()
+            if token_issuer is None or not oauth_utils.issuers_match(
+                token_issuer, str(self.context.oauth_metadata.issuer)
+            ):
+                raise RefreshMetadataAbsent("Protected-resource metadata is absent")
+            pinned = self.authorization_server
+            if pinned and not _same_server(pinned, str(self.context.oauth_metadata.issuer)):
+                raise RefreshMetadataAbsent("Protected-resource metadata is absent")
 
     # The SDK's ``async_auth_flow`` wraps ``_auth_flow`` with its redirect-origin guard: keep it.
     def _auth_flow(
@@ -1413,6 +1617,20 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                 if any(self._cached_issuer_bindings()):
                     raise OAuthFlowError("Cannot authorize bound credentials without AS metadata")
 
+    async def _resume(
+        self, flow: AsyncGenerator[httpx2.Request, httpx2.Response], response: httpx2.Response
+    ) -> httpx2.Request:
+        """Resume the SDK flow; adopt the generation a registration it saves creates."""
+        storage = self.context.storage
+        if not isinstance(storage, FileTokenStorage):
+            return await flow.asend(response)
+        with storage.capture_registration() as captured:
+            try:
+                return await flow.asend(response)
+            finally:
+                if "generation" in captured:
+                    self._generation = captured["generation"]
+
     async def _drive_sdk_flow(
         self, request: httpx2.Request, flow: AsyncGenerator[httpx2.Request, httpx2.Response]
     ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
@@ -1421,6 +1639,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         started = False
         prm_urls: list[str] = []
         asm_urls: list[str] = []
+        asm_probed = False  # this discovery's AS metadata candidates were probed
         try:
             pending = await anext(flow)  # SDK initialization and lock acquisition.
             started = True  # Only this flow may clean up state while owning the SDK lock.
@@ -1447,12 +1666,29 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                     # This refresh request was NEVER sent. Resume the SDK with
                     # a failed refresh, then send its actual unauthenticated
                     # resource yield and feed back that resource's real response.
-                    pending = await flow.asend(httpx2.Response(400, request=pending))
+                    pending = await self._resume(flow, httpx2.Response(400, request=pending))
                 else:
                     pending = await self._refresh_token()
 
             while True:
-                response = yield pending
+                if pending is not request and asm_urls and str(pending.url) == asm_urls[0]:
+                    # The SDK's AS metadata request (its URL list drops ``;`` path parameters
+                    # and the appended OAuth form): probe the shared candidate list instead,
+                    # and hand the SDK the first answer that is not "not found" (its parser
+                    # and issuer check, and ``_guard_full_discovery``, judge it). Its other
+                    # candidates get "not found" without a request.
+                    response = httpx2.Response(404, request=pending)
+                    if not asm_probed:
+                        asm_probed = True
+                        for url in as_metadata_discovery_urls(
+                            self.context.auth_server_url, self.context.server_url
+                        ):
+                            probe = yield create_oauth_metadata_request(url)
+                            if probe.status_code not in (404, 410):
+                                response = probe
+                                break
+                else:
+                    response = yield pending
                 if (
                     pending is request
                     and response.status_code == 401
@@ -1513,11 +1749,15 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                         )
                     ]
                     asm_urls.clear()
+                    asm_probed = False
                 else:
                     await self._guard_full_discovery(pending, response, prm_urls, asm_urls)
                 if (
                     pending is request
                     and not self.interactive
+                    # A machine grant needs nobody: it renews unattended (no browser, no
+                    # registration: a configured client ID and secret).
+                    and self.grant != "client_credentials"
                     and (
                         response.status_code == 401
                         or (
@@ -1535,6 +1775,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                 if (
                     pending is request
                     and self.before_sign_in is not None
+                    and self.grant != "client_credentials"
                     and (
                         response.status_code == 401
                         or (
@@ -1547,7 +1788,7 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                     # The SDK registers (if needed) and builds the link next.
                     await self.before_sign_in()
                 # Failed refresh or a repeated 401 goes to the SDK's manual flow.
-                pending = await flow.asend(response)
+                pending = await self._resume(flow, response)
                 if pending is request and not self.context.current_tokens:
                     request.headers.pop("Authorization", None)
         except StopAsyncIteration:
@@ -1571,20 +1812,39 @@ def oauth_provider(
     scope: str | None = None,
     authorization_server: str | None = None,
     interactive: bool = True,
+    grant: OAuthGrant | None = None,
 ) -> DiscoveringOAuthClientProvider:
     """The SDK provider for ``storage.server_url``, signing in through ``signin``.
 
     ``authorization_server`` pins the only authorisation server it uses; pass the one
     ``storage``'s configured client secret belongs to. ``interactive=False``: never sign in.
+
+    ``grant``: ``storage.grant`` by default, and must equal it. ``"client_credentials"``
+    (the storage's configured client ID and secret) gets machine tokens without a person,
+    also with ``interactive=False``; its secret goes only to the pinned authorisation
+    server, else one on the MCP server's own origin.
     """
-    metadata = OAuthClientMetadata(
-        client_name="NOOA",
-        redirect_uris=[storage.redirect_uri],  # type: ignore[list-item]
-        grant_types=["authorization_code", "refresh_token"],
-        response_types=["code"],
-        token_endpoint_auth_method="none",
-        scope=scope,
-    )
+    if grant is not None and grant != storage.grant:
+        raise ValueError(
+            f"oauth_provider grant {grant!r} differs from its storage's grant {storage.grant!r}"
+        )
+    if storage.grant == "client_credentials":
+        metadata = OAuthClientMetadata(
+            client_name="NOOA",
+            redirect_uris=None,
+            grant_types=["client_credentials"],
+            token_endpoint_auth_method="client_secret_post",
+            scope=scope,
+        )
+    else:
+        metadata = OAuthClientMetadata(
+            client_name="NOOA",
+            redirect_uris=[storage.redirect_uri],  # type: ignore[list-item]
+            grant_types=["authorization_code", "refresh_token"],
+            response_types=["code"],
+            token_endpoint_auth_method="none",
+            scope=scope,
+        )
     return DiscoveringOAuthClientProvider(
         server_url=storage.server_url,
         client_metadata=metadata,

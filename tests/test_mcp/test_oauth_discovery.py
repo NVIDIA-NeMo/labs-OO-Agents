@@ -930,3 +930,377 @@ def test_create_from_server_keeps_an_explicit_authorization_header(monkeypatch):
         )
     finally:
         asyncio.run(close_tool(tool))
+
+
+# --- #797 second review round ---------------------------------------------------------------------
+
+
+async def _blank_bindings(
+    storage: FileTokenStorage, *, token: str | None, registration: str | None
+):
+    """Overwrite the token's and the registration's issuer binding as an older writer left them."""
+    entry = storage._entry()
+    fields: dict = {}
+    if token is not None:
+        fields["issuer"] = token
+    if registration is not None:
+        fields["client_info"] = {**entry["client_info"], "issuer": registration}
+    await storage.update(**fields)
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+async def test_a_blank_issuer_on_token_and_registration_is_no_binding(tmp_path, blank):
+    """A: ``issuer: ""`` (or whitespace) proves nothing: the refresh token is never sent."""
+    storage = _storage(tmp_path)
+    await _seed_tokens(storage, AS, expired=True)
+    await _blank_bindings(storage, token=blank, registration=blank)
+    world, signin = World(), AutoSignIn()
+
+    with pytest.raises(SignInRequired):
+        await _get(oauth_provider(signin, storage, interactive=False), world)
+
+    assert world.posts == [] and signin.links == []
+    assert not any(_carries(request, "old-refresh", "earlier-secret") for request in world.seen)
+    assert storage.get_issuer() is None and storage.get_client_issuer() is None
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+async def test_a_blank_registration_issuer_does_not_block_a_bound_tokens_refresh(tmp_path, blank):
+    """A: a blank registration issuer is unbound (as the SDK's ``None``), not "another issuer"."""
+    storage = _storage(tmp_path)
+    await _seed_tokens(storage, AS, expired=True)
+    await _blank_bindings(storage, token=None, registration=blank)
+    world = World()
+
+    assert (
+        await _get(oauth_provider(AutoSignIn(), storage, interactive=False), world)
+    ).status_code == 200
+
+    assert [(url, form["grant_type"]) for url, form in world.posts] == [
+        (f"{AS}/token", ["refresh_token"])
+    ]
+
+
+class ExactAsWorld(World):
+    """``World`` whose AS metadata answers at exactly one URL; every other probe is a 404."""
+
+    def __init__(self, asm_url: str | None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.asm_url = asm_url
+        self.asm_probes: list[str] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        url = str(request.url)
+        if request.method == "GET" and (
+            "/.well-known/oauth-authorization-server" in url
+            or "/.well-known/openid-configuration" in url
+        ):
+            self.seen.append(request)
+            self.asm_probes.append(url)
+            return (
+                httpx2.Response(200, json=self.asm) if url == self.asm_url else httpx2.Response(404)
+            )
+        return super().__call__(request)
+
+
+PARAMETER_AS = "https://as.example/tenant;region=us"
+
+
+@pytest.mark.parametrize(
+    ("issuer", "asm_url"),
+    [
+        # RFC 8414 §3.1, the issuer's ``;`` path parameter kept.
+        (
+            PARAMETER_AS,
+            "https://as.example/.well-known/oauth-authorization-server/tenant;region=us",
+        ),
+        # The legacy appended OAuth form.
+        (AS, f"{AS}/.well-known/oauth-authorization-server"),
+    ],
+)
+async def test_as_metadata_is_found_at_the_full_path_and_appended_urls_for_sign_in_and_refresh(
+    tmp_path, issuer, asm_url
+):
+    """B (#797 [7]): sign-in and refresh probe the same candidates."""
+    storage = _storage(tmp_path)
+    world, signin = ExactAsWorld(asm_url, issuer=issuer), AutoSignIn()
+
+    assert (await _get(oauth_provider(signin, storage), world)).status_code == 200
+    assert [url for url, _ in world.posts] == [f"{issuer}/register", f"{issuer}/token"]
+    assert storage.get_issuer() == issuer
+
+    await storage.update(expires_at=time.time() - 60)  # a restart after the token expired
+    world.posts.clear()
+    provider = oauth_provider(AutoSignIn(), storage, interactive=False)
+    assert (await _get(provider, world)).status_code == 200
+    assert [(url, form["grant_type"]) for url, form in world.posts] == [
+        (f"{issuer}/token", ["refresh_token"])
+    ]
+
+
+@pytest.mark.parametrize("flow", ["sign-in", "refresh"])
+async def test_as_metadata_candidates_are_probed_in_order(tmp_path, flow):
+    """B: inserted RFC 8414, inserted OIDC, then appended OAuth before appended OIDC."""
+    storage = _storage(tmp_path)
+    if flow == "refresh":
+        await _seed_tokens(storage, PARAMETER_AS, expired=True)
+    world = ExactAsWorld(None, issuer=PARAMETER_AS)
+
+    with pytest.raises(Exception):  # noqa: B017 - no metadata anywhere: either flow stops
+        await _get(oauth_provider(AutoSignIn(), storage, interactive=flow == "sign-in"), world)
+
+    assert world.asm_probes == [
+        "https://as.example/.well-known/oauth-authorization-server/tenant;region=us",
+        "https://as.example/.well-known/openid-configuration/tenant;region=us",
+        f"{PARAMETER_AS}/.well-known/oauth-authorization-server",
+        f"{PARAMETER_AS}/.well-known/openid-configuration",
+    ]
+    assert not any(_carries(request, "old-refresh", "earlier-secret") for request in world.seen)
+
+
+LEGACY = "https://mcp.example"  # a legacy server: no PRM, its AS on its own origin
+
+
+@pytest.mark.parametrize("pinned", [None, LEGACY])
+@pytest.mark.parametrize("expired", [True, False])
+async def test_without_prm_a_token_bound_to_the_validated_same_origin_as_is_refreshed(
+    tmp_path, pinned, expired
+):
+    """C (#797 [8]): unattended renewal at a legacy server, only at its validated own AS."""
+    storage = _storage(tmp_path)
+    await _seed_tokens(storage, LEGACY, expired=expired)
+    world, signin = World(issuer=LEGACY, prm={}), AutoSignIn()
+    provider = oauth_provider(signin, storage, authorization_server=pinned, interactive=False)
+
+    assert (await _get(provider, world)).status_code == 200
+
+    assert [(url, form["grant_type"]) for url, form in world.posts] == [
+        (f"{LEGACY}/token", ["refresh_token"])
+    ]
+    assert signin.links == []
+
+
+async def test_without_prm_a_token_with_an_unknown_issuer_is_not_refreshed(tmp_path):
+    """C: the registration's binding alone does not say who issued the refresh token."""
+    storage = _storage(tmp_path)
+    await _seed_tokens(storage, LEGACY, expired=True)
+    await storage.update(issuer=None)
+    world = World(issuer=LEGACY, prm={})
+
+    with pytest.raises(SignInRequired):
+        await _get(oauth_provider(AutoSignIn(), storage, interactive=False), world)
+
+    assert world.posts == []
+
+
+def _machine_storage(tmp_path, **kwargs) -> FileTokenStorage:
+    return _storage(
+        tmp_path,
+        client_id="machine",
+        client_secret="machine-secret",
+        grant="client_credentials",
+        **kwargs,
+    )
+
+
+async def test_a_machine_client_renews_its_token_unattended(tmp_path):
+    """D (#797 [10]): ``client_credentials``, configured explicitly, needs nobody."""
+    storage = _machine_storage(tmp_path, authorization_server=AS)
+    world, signin = World(), AutoSignIn()
+
+    provider = oauth_provider(signin, storage, authorization_server=AS, interactive=False)
+    assert (await _get(provider, world)).status_code == 200
+
+    assert [url for url, _ in world.posts] == [f"{AS}/token"]
+    form = world.posts[0][1]
+    assert form["grant_type"] == ["client_credentials"]
+    assert form["client_id"] == ["machine"] and form["client_secret"] == ["machine-secret"]
+    assert signin.links == [] and storage._entry()["grant"] == "client_credentials"
+
+    # Expired, without a refresh token: a new process gets a new machine token by itself.
+    tokens = {**storage._entry()["tokens"], "refresh_token": None}
+    await storage.update(tokens=tokens, expires_at=time.time() - 60)
+    world.posts.clear()
+    provider = oauth_provider(AutoSignIn(), storage, authorization_server=AS, interactive=False)
+    assert (await _get(provider, world)).status_code == 200
+    assert [(url, form["grant_type"]) for url, form in world.posts] == [
+        (f"{AS}/token", ["client_credentials"])
+    ]
+
+
+async def test_a_machine_secret_never_goes_to_an_as_that_is_not_its_own(tmp_path):
+    """D, protection 7: unpinned, the secret belongs to the MCP server's origin only."""
+    world, signin = World(), AutoSignIn()  # PRM names the cross-origin AS
+
+    with pytest.raises(OAuthFlowError, match="another issuer"):
+        await _get(oauth_provider(signin, _machine_storage(tmp_path), interactive=False), world)
+
+    assert world.posts == [] and signin.links == []
+    assert not any(_carries(request, "machine-secret") for request in world.seen)
+
+
+async def test_a_grant_never_takes_over_another_grants_cached_sign_in(tmp_path):
+    """D: a machine identity never replaces a person's sign-in, nor the other way round."""
+    person = _storage(tmp_path)
+    await _seed_tokens(person, AS, expired=True)
+    before = person._entry()
+    world = World()
+
+    machine = _machine_storage(tmp_path, authorization_server=AS)
+    with pytest.raises(OAuthFlowError, match="grant"):
+        await _get(oauth_provider(AutoSignIn(), machine, authorization_server=AS), world)
+    assert world.posts == [] and person._entry() == before
+
+    machine.forget_auth()
+    assert (
+        await _get(oauth_provider(AutoSignIn(), machine, authorization_server=AS), world)
+    ).status_code == 200
+    world.posts.clear()
+    await person.update(expires_at=time.time() - 60)
+    with pytest.raises(OAuthFlowError, match="grant"):
+        await _get(oauth_provider(AutoSignIn(), _storage(tmp_path), interactive=False), world)
+    assert world.posts == []
+
+
+def test_the_machine_grant_needs_a_configured_client_id_and_secret(tmp_path):
+    from nooa.mcp import MCPManager
+
+    with pytest.raises(ValueError, match="client ID and secret"):
+        _storage(tmp_path, client_id="machine", grant="client_credentials")
+    with pytest.raises(ValueError, match="oauth_client_secret"):
+        MCPManager.create_from_server(
+            "svc",
+            servers={
+                "svc": {
+                    "url": SERVER,
+                    "transport": "streamable-http",
+                    "oauth_grant": "client_credentials",
+                    "oauth_client_id": "machine",
+                }
+            },
+        )
+
+
+def test_create_from_server_reads_oauth_grant_and_renews_without_a_person(monkeypatch):
+    from nooa.mcp import MCPManager, close_tool
+    from nooa.mcp import client as client_module
+
+    world = World()
+    original = httpx2.AsyncClient
+
+    def mocked(*args, **kwargs):
+        kwargs.pop("transport", None)
+        return original(*args, **kwargs, transport=httpx2.MockTransport(_mcp_world(world)))
+
+    monkeypatch.setattr(client_module.httpx2, "AsyncClient", mocked)
+
+    async def no_person(url: str) -> str:
+        raise AssertionError("a machine client never asks a person")
+
+    tool = MCPManager.create_from_server(
+        "svc",
+        oauth_code_prompt=no_person,
+        oauth_manual=True,
+        servers={
+            "svc": {
+                "url": SERVER,
+                "transport": "streamable-http",
+                "oauth_grant": "client_credentials",
+                "oauth_client_id": "machine",
+                "oauth_client_secret": "machine-secret",
+                "oauth_authorization_server": AS,
+            }
+        },
+        discovery_timeout=timedelta(seconds=30),
+    )
+    try:
+        assert tool._tool_method_names == frozenset({"echo"})  # type: ignore[attr-defined]
+        assert [(url, form.get("grant_type")) for url, form in world.posts] == [
+            (f"{AS}/token", ["client_credentials"])
+        ]
+    finally:
+        asyncio.run(close_tool(tool))
+
+
+async def _seed_configured(storage: FileTokenStorage) -> None:
+    """Tokens of a client configured in advance (no stored registration), bound to ``AS``."""
+    with storage.bind_token_writes(AS):
+        await storage.set_tokens(
+            OAuthToken(
+                access_token="old-access",
+                refresh_token="old-refresh",
+                token_type="Bearer",
+                expires_in=3600,
+            )
+        )
+    await storage.update(expires_at=time.time() - 60)
+
+
+def _configured_storage(tmp_path) -> FileTokenStorage:
+    return _storage(
+        tmp_path, client_id="configured", client_secret="configured-secret", authorization_server=AS
+    )
+
+
+class RenewalRace(World):
+    """``World`` that runs ``during_refresh`` while the token endpoint answers a refresh."""
+
+    def __init__(self, during_refresh, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.during_refresh = during_refresh
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST" and b"grant_type=refresh_token" in request.content:
+            self.during_refresh()
+        return super().__call__(request)
+
+
+async def test_a_late_renewal_does_not_republish_forgotten_credentials(tmp_path):
+    """E: Forget (another owner) while a renewal is on the wire: the renewal is not saved."""
+    storage = _configured_storage(tmp_path)
+    await _seed_configured(storage)
+    world = RenewalRace(storage.forget_auth)
+
+    with pytest.raises(OAuthFlowError, match="forgotten or replaced"):
+        await _get(oauth_provider(AutoSignIn(), storage, authorization_server=AS), world)
+
+    assert [form["grant_type"] for _, form in world.posts] == [["refresh_token"]]
+    assert storage._entry() == {}  # still forgotten
+
+
+async def test_a_late_renewal_does_not_merge_into_a_successors_sign_in(tmp_path):
+    """E: forgotten and signed in again meanwhile: the successor's tokens stay."""
+    storage = _configured_storage(tmp_path)
+    await _seed_configured(storage)
+
+    def forget_and_sign_in_again() -> None:
+        storage.forget_auth()
+        # The successor's sign-in, published with its own generation.
+        storage._update(
+            tokens={"access_token": "successor", "token_type": "Bearer"},
+            issuer=AS,
+            grant="authorization_code",
+            generation="successor-generation",
+        )
+
+    world = RenewalRace(forget_and_sign_in_again)
+    with pytest.raises(OAuthFlowError, match="forgotten or replaced"):
+        await _get(oauth_provider(AutoSignIn(), storage, authorization_server=AS), world)
+
+    assert storage._entry()["tokens"]["access_token"] == "successor"
+
+
+async def test_the_generation_changes_on_forget_and_on_a_new_registration(tmp_path):
+    storage = _storage(tmp_path)
+    assert storage.get_generation() is None
+    client = OAuthClientInformationFull(
+        client_id="a", redirect_uris=[DEFAULT_REDIRECT_URI], token_endpoint_auth_method="none"
+    )
+    await storage.set_client_info(client)
+    first = storage.get_generation()
+    await storage.set_client_info(client)  # the same registration, saved again
+    assert first and storage.get_generation() == first
+    await storage.set_client_info(client.model_copy(update={"client_id": "b"}))
+    assert storage.get_generation() not in (None, first)
+    storage.forget_auth()
+    assert storage.get_generation() is None
