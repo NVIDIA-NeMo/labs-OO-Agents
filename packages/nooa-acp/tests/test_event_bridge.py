@@ -448,6 +448,87 @@ async def test_bare_expression_result_is_shown_not_reported_as_no_output(tmp_pat
     await bridge.close()
 
 
+# A client's WebSocket default (1 MiB) closed the session on multi-megabyte
+# Out[n] cards (#685); one value card stays far below it.
+_VALUE_CARD_BUDGET = 64 * 1024
+
+
+def _wrapped(value: Any, depth: int) -> Any:
+    """``value`` inside ``depth`` one-item lists: small as data, wide once indented."""
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        list(range(1_000_000)),
+        {f"k{i}": i for i in range(200_000)},
+        [[i] for i in range(100_000)],
+        dict.fromkeys(range(500), "y" * 9_000),
+        ["\u20ac\U0001f600" * 5_000] * 200,
+        _wrapped(list(range(950)), 15),
+    ],
+    ids=[
+        "long_list",
+        "wide_dict",
+        "nested_lists",
+        "medium_strings",
+        "multibyte_strings",
+        "deep_layout",
+    ],
+)
+async def test_a_large_value_card_is_bounded_as_a_whole(tmp_path, value):
+    """Every string being capped is not enough: a container is bounded in total."""
+    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    client = _RecordingClient()
+    bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
+
+    agent.event_manager.add(
+        ToolCallEvent(tool_call_id="t1", name="execute_python", arguments={"code": "x"})
+    )
+    agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="t1",
+            execution_status=ResultStatus.COMPLETE,
+            execution_count=1,
+            value=value,
+        )
+    )
+    await bridge.flush()
+
+    card = next(u for _, u in client.updates if isinstance(u, ToolCallProgress))
+    wire = card.model_dump_json(by_alias=True, exclude_none=True).encode()
+    assert len(wire) <= _VALUE_CARD_BUDGET, len(wire)
+    text = "".join(str(update) for _, update in client.updates)
+    assert "Out[1]: " in text and ("len=" in text or "omitted" in text), text[-500:]
+    await bridge.close()
+
+
+async def test_a_small_value_card_shows_the_whole_value(tmp_path):
+    agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    client = _RecordingClient()
+    bridge = ACPEventBridge(agent, client, "session-1")  # type: ignore[arg-type]
+
+    agent.event_manager.add(
+        ToolCallEvent(tool_call_id="t1", name="execute_python", arguments={"code": "x"})
+    )
+    agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="t1",
+            execution_status=ResultStatus.COMPLETE,
+            execution_count=1,
+            value={"a": 1, "b": [1, 2, 3], "c": "text"},
+        )
+    )
+    await bridge.flush()
+
+    text = "".join(str(update) for _, update in client.updates)
+    assert "Out[1]: {'a': 1, 'b': [1, 2, 3], 'c': 'text'}" in text, text
+    await bridge.close()
+
+
 async def test_synthetic_text_replies_are_not_rendered_as_python_runs(tmp_path):
     """codeact turns a prose-only reply into a synthetic execute_python call.
 

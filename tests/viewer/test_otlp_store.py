@@ -469,6 +469,85 @@ class TestIngestNewSession:
         }
 
 
+class TestFailedPayloadIsNotPartiallyWritten:
+    """A payload that raises partway through must leave no rows behind."""
+
+    def test_failed_payload_does_not_inflate_span_count(self):
+        """_ingest_one writes the session row before the spans; if the span
+        insert then fails, the session row must not survive the next commit."""
+        store.ingest(_make_body(session_id="sess-1"))
+
+        bad = _make_body(session_id="sess-1")
+        # sqlite3 cannot bind a dict, so this raises at the span insert —
+        # after the sessions row has already been updated.
+        bad["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["kind"] = {"unbindable": True}
+        with pytest.raises(sqlite3.Error):
+            store.ingest(bad)
+
+        # An unrelated, valid payload: its commit is what would otherwise
+        # flush the failed payload's leftovers to disk.
+        store.ingest(_make_body(session_id="sess-2"))
+
+        counts = {s["id"]: s["span_count"] for s in store.list_sessions()}
+        assert counts["sess-1"] == len(store.get_session_spans("sess-1"))
+
+    def test_batch_commits_once_and_skips_only_the_failed_payload(self, monkeypatch):
+        bad = _make_body(session_id="sess-bad")
+        bad["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["kind"] = {"unbindable": True}
+        db = store._get_write_db()
+        in_transaction_after_each = []
+        real_ingest_one_atomic = store._ingest_one_atomic
+
+        def ingest_and_record(body, conn):
+            try:
+                return real_ingest_one_atomic(body, conn)
+            finally:
+                in_transaction_after_each.append(conn.in_transaction)
+
+        monkeypatch.setattr(store, "_ingest_one_atomic", ingest_and_record)
+        store.ingest_batch_write(
+            [_make_body(session_id="sess-1"), bad, _make_body(session_id="sess-2")]
+        )
+
+        assert in_transaction_after_each == [True, True, True]
+        assert not db.in_transaction
+        assert {s["id"] for s in store.list_sessions()} == {"sess-1", "sess-2"}
+
+    def test_batch_holds_the_write_lock_before_reading_the_session(self, monkeypatch):
+        """Another connection's commit between the session read and the first write would
+        make the batch's WAL snapshot stale, and SQLite would refuse the write."""
+        other_writer_blocked = []
+        real_ingest_one = store._ingest_one
+
+        def ingest_while_another_connection_writes(body, conn):
+            other = sqlite3.connect(str(store.DB_PATH), timeout=0)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+                other_writer_blocked.append(False)
+            except sqlite3.OperationalError:
+                other_writer_blocked.append(True)
+            finally:
+                other.close()
+            return real_ingest_one(body, conn)
+
+        monkeypatch.setattr(store, "_ingest_one", ingest_while_another_connection_writes)
+        store.ingest_batch_write([_make_body(session_id="sess-1")])
+
+        assert other_writer_blocked == [True]
+        assert {s["id"] for s in store.list_sessions()} == {"sess-1"}
+
+    def test_failed_direct_ingest_releases_the_write_lock(self, monkeypatch):
+        def fail(body, conn):
+            raise ValueError("bad payload")
+
+        monkeypatch.setattr(store, "_ingest_one", fail)
+        with pytest.raises(ValueError):
+            store.ingest(_make_body(session_id="sess-1"))
+
+        assert not store._get_db().in_transaction
+
+
 # ---------------------------------------------------------------------------
 # ingest — re-ingest (session merge)
 # ---------------------------------------------------------------------------
@@ -1019,6 +1098,73 @@ class TestStartupLockCheck:
         finally:
             blocker.execute("ROLLBACK")
             blocker.close()
+
+
+class TestSchemaConnectionLifecycle:
+    """``init_db`` must not leak the schema connection it replaces."""
+
+    def test_reinit_closes_the_previous_schema_connection(self, tmp_path, monkeypatch):
+        """A second init_db() at a new path closes the first connection."""
+        first = store._db
+        monkeypatch.setattr(store, "DB_PATH", tmp_path / "second.db")
+
+        store.init_db()
+
+        assert store._db is not first
+        with pytest.raises(sqlite3.ProgrammingError):
+            first.execute("SELECT 1")
+
+
+class TestReadConnectionShutdown:
+    """``close_db`` must release read connections held by other threads."""
+
+    @staticmethod
+    def _run_on(pool, fn):
+        return pool.submit(fn).result(timeout=10)
+
+    def test_close_db_closes_read_connection_of_a_live_thread(self):
+        """A route thread that is still alive loses its connection on close_db()."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            conn = self._run_on(pool, store._get_db)
+
+            store.close_db()
+
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
+    def test_thread_reopens_after_close_and_reinit(self):
+        """After close_db() + init_db(), the same thread gets a fresh, working connection."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = self._run_on(pool, store._get_db)
+
+            store.close_db()
+            store.init_db()
+
+            second = self._run_on(pool, store._get_db)
+            assert second is not first
+            assert self._run_on(pool, lambda: second.execute("SELECT 1").fetchone()[0]) == 1
+
+    def test_read_connection_is_released_when_its_thread_exits(self):
+        """An exited worker's connection is closed and untracked before close_db().
+
+        anyio retires idle worker threads; their connections must not pile up
+        in ``_read_conns`` until shutdown.
+        """
+        import threading
+
+        box = {}
+        worker = threading.Thread(target=lambda: box.setdefault("conn", store._get_db()))
+        worker.start()
+        worker.join()
+        conn = box.pop("conn")
+
+        assert conn not in store._read_conns
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
 
 
 class TestExistingSessionEvalEnrichment:

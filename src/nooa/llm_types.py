@@ -17,6 +17,10 @@ from nooa.context_blocks.events import EventBase
 from nooa.context_blocks.roles import Role
 from nooa.snapshot import capture, object_like
 
+# Provider stop reasons meaning the provider refused or filtered the request.
+# LiteLLM reports Anthropic's ``refusal`` stop reason as ``content_filter``.
+REFUSAL_FINISH_REASONS = frozenset({"content_filter", "refusal"})
+
 
 class CacheBoundary(BaseModel):
     """End the stable prefix in a UnifiedLLM message list.
@@ -262,6 +266,14 @@ class LLMResponse(EventBase):
             "finish reasons are deliberately collapsed into these four portable values"
         ),
     )
+    provider_finish_reason: str | None = Field(
+        default=None,
+        repr=False,
+        description=(
+            "The provider's own stop reason before normalization (e.g. 'content_filter', "
+            "'refusal', 'max_output_tokens'); None when the provider reported none"
+        ),
+    )
     usage: LLMUsage | None = Field(
         default=None,
         repr=False,
@@ -367,6 +379,11 @@ class LLMResponse(EventBase):
     @property
     def tool_calls(self) -> list[ToolCall]:
         return [part for part in self.parts if isinstance(part, ToolCall)]
+
+    @property
+    def refused(self) -> bool:
+        """True when the provider refused or filtered this request (finish_reason is "error")."""
+        return self.provider_finish_reason in REFUSAL_FINISH_REASONS
 
     @property
     def replay_tool_calls(self) -> tuple[ToolCall, ...]:

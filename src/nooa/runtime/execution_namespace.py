@@ -11,9 +11,7 @@ an agent overrides the hook to share one across calls (Atom's ``handle`` keeps
 one per live session). PurePython always gets a fresh namespace per call.
 Caller ``_session_locals`` seed the namespace as user globals and are written
 back when the call ends: "session_locals seeding and write-back" in
-``nooa/runtime/README.md``. The sandbox backend keeps one owned globals
-dictionary per session in its worker; it seeds from ``_session_locals`` but
-never writes back.
+``nooa/runtime/README.md``.
 
 The async wrapper preserves Python's return/await/finally semantics. Only its
 bindings are lifted into one authoritative globals dictionary. Runtime names
@@ -35,10 +33,11 @@ import weakref
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 from nooa.runtime import cells
+from nooa.snapshot import cut
 
 _INTERNAL = "_nooa_ns_"
 _SOURCE = _INTERNAL + "source"
@@ -125,7 +124,7 @@ class _CellBindings(ast.NodeVisitor):
             if value is not None:
                 self.visit(value)
 
-    def visit_FunctionDef(self, node):
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef):
         self.names.add(node.name)
         self._defaults(node.args)
         for decorator in node.decorator_list:
@@ -170,7 +169,7 @@ class _CellBindings(ast.NodeVisitor):
 class _LocalAnnotations(ast.NodeTransformer):
     """Normalize only cell-local name annotations before global lifting."""
 
-    def visit_FunctionDef(self, node):
+    def visit_FunctionDef(self, node: ast.AST):
         return node
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -194,7 +193,7 @@ class _ScopeGlobals(ast.NodeVisitor):
     def visit_Global(self, node):
         self.names.update(node.names)
 
-    def visit_FunctionDef(self, node):
+    def visit_FunctionDef(self, node: ast.AST):
         pass
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -222,7 +221,7 @@ class _GlobalDeletes(ast.NodeTransformer):
                 return "_" + prefix + name
         return name
 
-    def visit_FunctionDef(self, node):
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
         previous = self.global_names
         declarations = _ScopeGlobals()
         for statement in node.body:
@@ -272,7 +271,7 @@ class _GlobalDeletes(ast.NodeTransformer):
 
 
 class _SourceMetadata(ast.NodeTransformer):
-    def visit_FunctionDef(self, node):
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef):
         source = ast.unparse(node)
         self.generic_visit(node)
         # Innermost: user decorator expressions still evaluate in source order;
@@ -322,7 +321,10 @@ def compile_cell(source: str, filename: str, reserved: frozenset[str]) -> Compil
     # and escaped newlines. Move the original nodes, including their locations,
     # into a synthetic async function so await/return keep function semantics.
     tree = ast.parse(source, filename=filename)
-    wrapper = ast.parse("async def " + name + "(): pass", filename=filename).body[0]
+    wrapper = cast(
+        ast.AsyncFunctionDef,
+        ast.parse("async def " + name + "(): pass", filename=filename).body[0],
+    )
     wrapper.body = tree.body or wrapper.body
     wrapper.end_lineno = wrapper.body[-1].end_lineno
     wrapper.end_col_offset = wrapper.body[-1].end_col_offset
@@ -426,7 +428,7 @@ def _in_context(context: contextvars.Context, function):
         # shares the same capture buffers, so output still lands in the cell.
         return context.copy().run(function, *args, **kwargs)
 
-    run.__wrapped__ = function
+    run.__dict__["__wrapped__"] = function
     run.__doc__ = getattr(function, "__doc__", None)
     return run
 
@@ -503,7 +505,7 @@ def write_back_session_locals(call: Any) -> None:
 
     The rules are "session_locals seeding and write-back" in
     ``nooa/runtime/README.md``. What changed also joins the namespace's user
-    names (``inventory``). The sandbox backend (no ``call.execution_namespace``)
+    names (``inventory``). A call without an execution namespace
     never writes back. Called once, when the call ends: it clears the entry
     snapshot.
     """
@@ -527,6 +529,36 @@ def write_back_session_locals(call: Any) -> None:
                 session_locals[name] = value
     call.seeded_locals = {}
     call.namespace_before = {}
+
+
+def helper_summary(value: Any, *, max_chars: int = 100) -> str:
+    """The first docstring line of a ``def`` or ``class`` bound in a cell, else ``""``.
+
+    Reads only the value's real type and, through the built-in descriptors,
+    the function's ``__doc__`` or the class's own ``__dict__``: no
+    ``__class__``, metaclass property or ``__getattr__`` of the value runs.
+    Unreadable metadata gives ``""``. The line is cut with ``nooa.snapshot.cut``.
+    """
+    kind = type(value)
+    try:
+        if kind is types.FunctionType:
+            doc = _FUNCTION_DOC.__get__(value, kind)
+        elif issubclass(kind, type):
+            doc = _CLASS_DICT.__get__(value, kind).get("__doc__")
+        else:
+            return ""
+    except Exception:
+        return ""
+    if not isinstance(doc, str):
+        return ""
+    line = next((part.strip() for part in doc.strip().splitlines() if part.strip()), "")
+    text = cut(line, head=max(max_chars - 1, 0), tail=0)
+    return text.head if text.complete else f"{text.head}…"
+
+
+# The built-in descriptors themselves, so a subclass or metaclass cannot replace them.
+_FUNCTION_DOC = types.FunctionType.__dict__["__doc__"]
+_CLASS_DICT = type.__dict__["__dict__"]
 
 
 class ExecutionNamespace:
@@ -766,7 +798,11 @@ class ExecutionNamespace:
         return changed
 
     def inventory(self) -> dict[str, Any]:
-        """Bounded names/types only, newest binding first; no repr, deep walks or callbacks."""
+        """Bounded names/types, newest binding first; no repr, deep walks or callbacks.
+
+        A ``def`` or ``class`` with a docstring shows as ``"function: <first
+        docstring line>"`` so the model can find its own helpers again.
+        """
         bound_in = self._bound_in
         names = sorted(
             (name for name in self.user_names if name in self.globals),
@@ -776,7 +812,11 @@ class ExecutionNamespace:
         budget = 1800  # leaves room for dict punctuation and omitted count (<2 KB)
         for index, name in enumerate(names[:20]):
             label = name if len(name) <= 80 else name[:70] + f"…#{index}"
-            kind = type.__getattribute__(type(self.globals[name]), "__name__")[:80]
+            value = self.globals[name]
+            kind = type.__getattribute__(type(value), "__name__")[:80]
+            summary = helper_summary(value)
+            if summary:
+                kind = f"{kind}: {summary}"
             cost = len(label) + len(kind) + 8
             if cost > budget:
                 break

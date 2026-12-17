@@ -12,6 +12,8 @@ Each test class has two sections:
 2. Patterns to ALLOW (should NOT raise)
 """
 
+import ast
+
 import pytest
 
 from nooa.runtime.code_validator import (
@@ -1944,6 +1946,19 @@ class TestStripRedundantImports:
         assert "from typing" not in result
         assert "from strategy" not in result
         assert "x = 1" in result
+
+    @pytest.mark.parametrize("text", ["é", "“quoted” — dash", "🙂", "中文字符"])
+    def test_semicolon_line_after_import_with_non_ascii(self, text):
+        """ast columns are UTF-8 bytes; slicing must use character indexes."""
+        code = f"from typing import Literal; s = {text!r}; t = 1"
+        result, _ = strip_redundant_imports(code, {"Literal", "typing"})
+        assert "from typing" not in result
+        assert result.split()  # non-empty
+        assert ast.parse(result)  # still valid Python
+        namespace: dict = {}
+        exec(result, namespace)
+        assert namespace["s"] == text
+        assert namespace["t"] == 1
 
     def test_preserves_non_import_code(self):
         code = "from typing import Literal\n\n@strategy(PredictStrategy())\nasync def classify(self, t: str) -> Literal['a']:\n    ...\n\nresults = []"

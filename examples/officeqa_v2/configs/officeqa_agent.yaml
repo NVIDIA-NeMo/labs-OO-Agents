@@ -1,0 +1,13 @@
+# OfficeQAAgent, the generic prompt, on all 90 questions, with Harbor:
+#
+#   uv run --env-file .env python scripts/write_harbor_tasks.py --config configs/officeqa_agent.yaml
+#   uv run --env-file .env harbor run -c jobs/harbor.yaml
+#
+# The model and its endpoint come from LLM_MODEL and LLM_BASE_URL, which .env sets.
+
+agent: OfficeQAAgent            # or OfficeQAAgentWithRules
+concurrency: 8                  # questions at a time
+model: ${LLM_MODEL}             # a LiteLLM model name: openai/<model> for any OpenAI-compatible endpoint
+api_base: ${LLM_BASE_URL}       # OpenAI Responses API by default; set client_type: completion for Chat Completions
+reasoning_effort: xhigh         # omit for non-reasoning models
+max_tokens: 32768               # per model reply

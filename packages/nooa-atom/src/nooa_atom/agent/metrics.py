@@ -51,6 +51,8 @@ class AtomHarnessMetrics(HarnessMetricsExtension):
     name_error_hints: list[str] = Field(default_factory=list)
     mcp_tool_name_hints: list[str] = Field(default_factory=list)
     module_not_found_hints: list[str] = Field(default_factory=list)
+    # Preload entries (AtomAgent(preload=...)) that did not import and were skipped
+    preload_failures: list[str] = Field(default_factory=list)
 
     span_schema: ClassVar[tuple[SchemaEntry, ...]] = (
         SchemaEntry(
@@ -161,6 +163,19 @@ class AtomHarnessMetrics(HarnessMetricsExtension):
             lambda m: m.module_not_found_hints,
             True,
         ),
+        SchemaEntry(
+            "preload_failure.count",
+            "Preloaded python_cell names skipped because they did not import",
+            "Code Validation",
+            lambda m: len(m.preload_failures),
+        ),
+        SchemaEntry(
+            "preload_failure.entries",
+            "Preload entries skipped because they did not import",
+            "Code Validation",
+            lambda m: m.preload_failures,
+            True,
+        ),
     )
 
     def waiting_on_person_rejected(self, role: str) -> None:
@@ -212,6 +227,10 @@ class AtomHarnessMetrics(HarnessMetricsExtension):
     def module_not_found_hint(self, module: str) -> None:
         """A cell's ModuleNotFoundError got the pointer to the task's python3 behind a Shell."""
         self._append(self.module_not_found_hints, module)
+
+    def preload_failed(self, entry: str) -> None:
+        """A preload entry did not import; the agent started without it."""
+        self._append(self.preload_failures, entry)
 
 
 def atom_metrics() -> AtomHarnessMetrics:

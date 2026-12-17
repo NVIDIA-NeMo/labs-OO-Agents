@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 import warnings
 from abc import ABC, abstractmethod
@@ -21,6 +22,7 @@ import litellm
 from pydantic import BaseModel, RootModel
 
 from nooa.llm_types import (
+    REFUSAL_FINISH_REASONS,
     AssistantReasoning,
     AssistantText,
     CacheBoundary,
@@ -1296,6 +1298,31 @@ def _token_counter_messages(
     return view
 
 
+def _instructions_as_developer_item(api_params: dict[str, Any], instructions: str | None) -> None:
+    """Put the system prompt first in ``input`` as a developer message (in place).
+
+    The top-level ``instructions`` field is not used: from GPT-6.2 on, OpenAI
+    appends it after ``input``, outside the prompt cache, and bills it at the
+    uncached rate on every request. A leading developer message is cached on
+    every model. https://developers.openai.com/api/docs/guides/prompt-caching
+    """
+    if instructions:
+        developer = {"role": "developer", "content": [wrap_responses_text(instructions)]}
+        api_params["input"] = [developer, *api_params["input"]]
+
+
+def _calibration_instructions(api_params: dict[str, Any], instructions: str | None) -> str | None:
+    """Return all instruction text the request bills: the developer item and any passthrough.
+
+    A caller may still set ``instructions`` through client config or call
+    kwargs; that field is sent as-is and must count toward calibration too.
+    The developer text is already in ``input`` only once, so it is not doubled.
+    """
+    passthrough = api_params.get("instructions")
+    parts = [text for text in (instructions, passthrough) if isinstance(text, str) and text]
+    return "\n\n".join(parts) or None
+
+
 def _update_token_calibration(
     model: str,
     messages: Sequence[dict[str, Any] | LLMResponse | CacheBoundary],
@@ -1360,6 +1387,35 @@ def _update_token_calibration(
         _token_calibration.update(model, estimated, actual)
     except Exception:
         logger.debug("token calibration skipped (estimate failed)", exc_info=True)
+
+
+_quiet_litellm_lock = threading.Lock()
+_quiet_litellm_depth = 0
+_quiet_litellm_previous = False
+
+
+@contextmanager
+def _quiet_litellm_lookup():
+    """Stop LiteLLM's "Provider List" banner while a lookup runs.
+
+    LiteLLM prints the banner before it raises for a model it cannot map to a
+    provider, even when the caller handles the exception. The setting is
+    global, so overlapping lookups (threads) share one saved value, and the
+    last one to finish restores it.
+    """
+    global _quiet_litellm_depth, _quiet_litellm_previous
+    with _quiet_litellm_lock:
+        if _quiet_litellm_depth == 0:
+            _quiet_litellm_previous = litellm.suppress_debug_info
+            litellm.suppress_debug_info = True
+        _quiet_litellm_depth += 1
+    try:
+        yield
+    finally:
+        with _quiet_litellm_lock:
+            _quiet_litellm_depth -= 1
+            if _quiet_litellm_depth == 0:
+                litellm.suppress_debug_info = _quiet_litellm_previous
 
 
 class UnifiedLLM(ABC):
@@ -2103,8 +2159,13 @@ class UnifiedLLM(ABC):
             Dict with model info (max_input_tokens, max_output_tokens, etc.)
             or None if model is not in litellm's registry.
         """
+        # Context limits are resolved on every turn, so an unknown model (for
+        # example an alias served behind an OpenAI-compatible gateway) would
+        # print LiteLLM's banner each time. Not finding the model is an
+        # expected answer here.
         try:
-            return litellm.get_model_info(self.model)
+            with _quiet_litellm_lookup():
+                return litellm.get_model_info(self.model)
         except Exception:
             return None
 
@@ -2463,22 +2524,60 @@ def _map_completion_finish_reason(
 
     litellm/OpenAI report the provider's stop condition on
     ``raw_response.choices[0].finish_reason``. We surface ``"length"`` (output
-    tokens exhausted) and ``"error"`` (e.g. ``content_filter``) so downstream
-    logic (e.g. CodeAct's max-tokens abort) can react.
+    tokens exhausted) and ``"error"`` (e.g. ``content_filter``, ``refusal``) so
+    downstream logic (e.g. CodeAct's max-tokens abort) can react.
     """
-    raw = None
-    try:
-        raw = raw_response.choices[0].finish_reason
-    except (AttributeError, IndexError, TypeError):
-        raw = None
-
+    raw = _raw_completion_finish_reason(raw_response)
     if raw == "length":
         return "length"
     if raw == "tool_calls":
         return "tool_calls"
-    if raw in ("content_filter", "error"):
+    if raw == "error" or raw in REFUSAL_FINISH_REASONS:
         return "error"
     return "stop"
+
+
+def _raw_completion_finish_reason(raw_response: Any) -> str | None:
+    """The provider's own Chat-Completions finish_reason, or None if absent.
+
+    OpenAI reports a refusal as ``finish_reason="stop"`` with the refusal text in
+    ``message.refusal`` (LiteLLM keeps it in ``provider_specific_fields``); that
+    is reported as ``"refusal"``.
+    """
+    from .chat_parts import chat_message_refusal
+
+    try:
+        choice = raw_response.choices[0]
+    except (AttributeError, IndexError, TypeError):
+        return None
+    if chat_message_refusal(getattr(choice, "message", None)):
+        return "refusal"
+    raw = getattr(choice, "finish_reason", None)
+    return raw if isinstance(raw, str) else None
+
+
+def _raw_responses_finish_reason(raw_response: Any) -> str | None:
+    """The provider's own Responses-API stop reason, or None for a normal completion.
+
+    An incomplete response reports why in ``incomplete_details.reason``
+    (e.g. ``max_output_tokens``, ``content_filter``); otherwise a status other
+    than ``completed`` (e.g. ``failed``) is the most specific reason available.
+    A ``completed`` response whose message holds a ``refusal`` content block is
+    reported as ``"refusal"``.
+    """
+    status = getattr(raw_response, "status", None)
+    if _responses_output_has_refusal(raw_response):
+        return "refusal"
+    if status == "incomplete":
+        details = getattr(raw_response, "incomplete_details", None)
+        reason = getattr(details, "reason", None)
+        if reason is None and isinstance(details, dict):
+            reason = details.get("reason")
+        if isinstance(reason, str):
+            return reason
+    if isinstance(status, str) and status != "completed":
+        return status
+    return None
 
 
 def _map_responses_finish_reason(
@@ -2488,11 +2587,13 @@ def _map_responses_finish_reason(
 
     The Responses API reports truncation via ``status == "incomplete"`` with
     ``incomplete_details.reason == "max_output_tokens"`` (rather than a
-    per-choice finish_reason). A ``status == "failed"`` response is surfaced as
-    ``"error"``.
+    per-choice finish_reason). A ``status == "failed"`` response, or a message
+    holding a ``refusal`` content block, is surfaced as ``"error"``.
     """
     status = getattr(raw_response, "status", None)
 
+    if _responses_output_has_refusal(raw_response):
+        return "error"
     if status == "incomplete":
         details = getattr(raw_response, "incomplete_details", None)
         reason = getattr(details, "reason", None)
@@ -2504,6 +2605,22 @@ def _map_responses_finish_reason(
     if status == "failed":
         return "error"
     return "stop"
+
+
+def _responses_output_has_refusal(raw_response: Any) -> bool:
+    """True when a Responses-API output message contains a ``refusal`` content block."""
+    output = getattr(raw_response, "output", None)
+    if not isinstance(output, (list, tuple)):
+        return False
+    for item in output:
+        if replay_state.response_item_type(item) != "message":
+            continue
+        content = item.get("content") if isinstance(item, dict) else getattr(item, "content", None)
+        if isinstance(content, (list, tuple)) and any(
+            replay_state.response_item_type(block) == "refusal" for block in content
+        ):
+            return True
+    return False
 
 
 def _finish_reason_for_tool_calls(
@@ -2985,8 +3102,13 @@ class CompletionClient(UnifiedLLM):
             parts=capture_chat_parts(raw_response.choices[0].message, scope),
             replay_scope=scope,
             finish_reason=_map_completion_finish_reason(raw_response),
+            provider_finish_reason=_raw_completion_finish_reason(raw_response),
             usage=usage,
         )
+        if turn.refused:
+            # A refusal is not JSON: return it so callers see the refusal
+            # instead of a structured-output parse error.
+            return turn
         if native_output and output_model is not None:
             if turn.finish_reason != "stop" or turn.tool_calls or not turn.content.strip():
                 raise ValueError(
@@ -3240,8 +3362,14 @@ class CompletionClient(UnifiedLLM):
             reasoning, _ = _extract_reasoning_and_usage(raw_response)
             text_content = raw_response.choices[0].message.content or ""  # type: ignore[union-attr]
 
-            # Raise EmptyContentError to trigger retry if configured
-            if not text_content and reasoning and retry_on_empty:
+            # Raise EmptyContentError to trigger retry if configured. A refusal
+            # is not retried: resending it is refused again.
+            if (
+                not text_content
+                and reasoning
+                and retry_on_empty
+                and _raw_completion_finish_reason(raw_response) not in REFUSAL_FINISH_REASONS
+            ):
                 raise EmptyContentError(reasoning)
 
             return raw_response
@@ -3374,8 +3502,14 @@ class CompletionClient(UnifiedLLM):
             reasoning, _ = _extract_reasoning_and_usage(raw_response)
             text_content = raw_response.choices[0].message.content or ""  # type: ignore[union-attr]
 
-            # Raise EmptyContentError to trigger retry if configured
-            if not text_content and reasoning and retry_on_empty:
+            # Raise EmptyContentError to trigger retry if configured. A refusal
+            # is not retried: resending it is refused again.
+            if (
+                not text_content
+                and reasoning
+                and retry_on_empty
+                and _raw_completion_finish_reason(raw_response) not in REFUSAL_FINISH_REASONS
+            ):
                 raise EmptyContentError(reasoning)
 
             return raw_response
@@ -3599,7 +3733,8 @@ class ResponsesClient(UnifiedLLM):
         Sync version: Call LLM and parse response.
 
         Accepts public message dictionaries and LLMResponse objects. Stored turns
-        are projected here; only leading system messages become `instructions`.
+        are projected here; only leading system messages become the leading
+        developer message.
         """
         call_config = self._prepare_call_config(kwargs)
         self._validate_request_config("input", call_config)
@@ -3628,15 +3763,14 @@ class ResponsesClient(UnifiedLLM):
         if openai_explicit:
             enable_openai_explicit_cache(api_params)
 
-        if instructions:
-            api_params["instructions"] = instructions
+        _instructions_as_developer_item(api_params, instructions)
 
         if "base_url" in api_params:
             api_params["api_base"] = api_params.pop("base_url")
 
         if tools:
             api_params["tools"] = [self._convert_tool_to_schema(tool) for tool in tools]
-            api_params["tool_choice"] = "auto"
+            api_params.setdefault("tool_choice", "auto")
             api_params["parallel_tool_calls"] = False
 
         if output_model is not None:
@@ -3678,7 +3812,7 @@ class ResponsesClient(UnifiedLLM):
                 input_messages,
                 usage,
                 tools=api_params.get("tools"),
-                instructions=api_params.get("instructions"),
+                instructions=_calibration_instructions(api_params, instructions),
             )
 
         return self._response_from_output(
@@ -3696,7 +3830,8 @@ class ResponsesClient(UnifiedLLM):
         Async version: Call LLM and parse response.
 
         Accepts public message dictionaries and LLMResponse objects. Stored turns
-        are projected here; only leading system messages become `instructions`.
+        are projected here; only leading system messages become the leading
+        developer message.
         """
         call_config = self._prepare_call_config(kwargs)
         self._validate_request_config("input", call_config)
@@ -3725,15 +3860,14 @@ class ResponsesClient(UnifiedLLM):
         if openai_explicit:
             enable_openai_explicit_cache(api_params)
 
-        if instructions:
-            api_params["instructions"] = instructions
+        _instructions_as_developer_item(api_params, instructions)
 
         if "base_url" in api_params:
             api_params["api_base"] = api_params.pop("base_url")
 
         if tools:
             api_params["tools"] = [self._convert_tool_to_schema(tool) for tool in tools]
-            api_params["tool_choice"] = "auto"
+            api_params.setdefault("tool_choice", "auto")
             api_params["parallel_tool_calls"] = False
 
         if output_model is not None:
@@ -3781,7 +3915,7 @@ class ResponsesClient(UnifiedLLM):
                 input_messages,
                 usage,
                 tools=api_params.get("tools"),
-                instructions=api_params.get("instructions"),
+                instructions=_calibration_instructions(api_params, instructions),
             )
 
         return self._response_from_output(
@@ -3811,7 +3945,12 @@ class ResponsesClient(UnifiedLLM):
             replay_scope=scope if any(part.native for part in parts) else None,
             usage=usage,
             finish_reason=_map_responses_finish_reason(raw_response),
+            provider_finish_reason=_raw_responses_finish_reason(raw_response),
         )
+        if response.refused:
+            # A refusal is not JSON: return it so callers see the refusal
+            # instead of a structured-output parse error.
+            return response
         if response.tool_calls:
             response.finish_reason = _finish_reason_for_tool_calls(response.finish_reason)
         elif output_model:

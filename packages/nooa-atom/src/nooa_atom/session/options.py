@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Options a session is created with, and how a child inherits them."""
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -80,6 +81,13 @@ class SessionOptions(BaseModel):
     """The agent's ``RenderConfig`` for this run (for example a live-context policy):
     ``None`` keeps the workspace's ``atom.render_config``, else the agent class's
     default. A mapping is accepted. Children inherit it."""
+    preload: list[str] | dict[str, str] | None = None
+    """Libraries preloaded into ``python_cell`` for this run (``AtomAgent(preload=...)``):
+    ``None`` keeps the workspace's ``atom.preload``. Children inherit it."""
+    additional_skills_dirs: list[Path] | None = None
+    """Extra skill directories discovered alongside the workspace's skill directories
+    for this run: relative paths resolve against ``options.workspace``; ``None`` adds
+    none. Children inherit it."""
 
     @field_validator("experimental_reflection_min_turns", mode="before")
     @classmethod
@@ -90,6 +98,25 @@ class SessionOptions(BaseModel):
     @classmethod
     def _reflection_seconds(cls, value: Any) -> float:
         return reflection_min_seconds(value)
+
+    @field_validator("additional_skills_dirs", mode="before")
+    @classmethod
+    def _additional_skills_dirs(cls, value: Any) -> list[Path] | None:
+        if value is None:
+            return None
+        if isinstance(value, (str, bytes, bytearray, Path)) or not isinstance(value, Sequence):
+            raise ValueError(
+                "additional_skills_dirs must be a sequence of str or Path, "
+                f"not {type(value).__name__}"
+            )
+        paths: list[Path] = []
+        for item in value:
+            if not isinstance(item, (str, Path)):
+                raise ValueError(
+                    f"additional_skills_dirs entries must be str or Path, not {type(item).__name__}"
+                )
+            paths.append(Path(item).expanduser())
+        return paths
 
     @model_validator(mode="before")
     @classmethod

@@ -39,6 +39,14 @@ def test_view_block_names_are_ordinary_user_blocks():
     assert "system_prompt" not in ctx
 
 
+def test_setitem_accepts_dynamic_context_value():
+    from nooa.context_blocks import DynamicContext
+
+    ctx = _ctx()
+    ctx["dynamic"] = DynamicContext("'expr'")
+    assert ctx["dynamic"] == Context(expr="'expr'")
+
+
 @pytest.mark.parametrize("name", ["set_dynamic", "set_static", "disable", "enable"])
 def test_deprecated_helpers_are_removed(name):
     assert not hasattr(_ctx(), name)

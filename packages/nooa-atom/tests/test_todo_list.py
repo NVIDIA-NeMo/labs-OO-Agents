@@ -18,8 +18,8 @@ from nooa.tools.todo import Todo as CoreTodo
 UNIFIED = "nooa_atom.agent:AtomAgent"
 TIMEOUT = 60
 WORK_RESULT = (
-    "return_result(Done(explanation='{e}', result=TaskResult(solution_description='s', "
-    "evidence='e', how_to_verify='v', report='{r}')))"
+    "return_result(TaskResult(solution_description='s', "
+    "evidence='e', how_to_verify='v', report='{r}'))"
 )
 
 

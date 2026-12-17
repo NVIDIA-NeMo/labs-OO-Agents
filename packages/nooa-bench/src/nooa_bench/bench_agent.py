@@ -9,14 +9,11 @@ agent handles SWE-bench, Terminal-Bench, or any Harbor-compatible task.
 
 Core contract:
 - ``self.shell`` for persistent shell access (run/read/replace/write_file)
-- ``self.repo`` for code navigation that returns ShellTools Match anchors
 - Structured return: the agent must declare solution_description, evidence,
   and how_to_verify when finishing -- forcing reflection before return.
 """
 
 from __future__ import annotations
-
-from nooa_cli.tools.repo_tools import RepoTools
 
 from nooa import hidden as _hidden
 
@@ -42,7 +39,9 @@ with _hidden:
     from nooa.context_view import Block
     from nooa.default_context_view import CodeActV2View
     from nooa.interactive import SummarizationConfig, install_summarizer
+    from nooa.media import Media
     from nooa.strategies import CodeActV2
+    from nooa.strategies.prefill import InspectInputsPrefill
     from nooa.unifiedllm import FakeLLMClient
 
     # The task text is rendered in full; other inputs keep the default bounds.
@@ -61,6 +60,38 @@ with _hidden:
                 for block in blocks
                 if block.key not in {"state", "python_cell_state"}
             )
+
+    class _AttachmentsPrefill(InspectInputsPrefill):
+        """Input inspection that also shows the media a task brings in ``supplied_context``.
+
+        A Gym task's images arrive as a list in ``supplied_context``. The cell prints the inputs
+        as ``InspectInputsPrefill`` does, then shows each medium of that list, so the model sees
+        the images with the task. Nothing else is searched, and a call without such media gets
+        the same cell as before.
+        """
+
+        def get_code(self, call: Any, config: Any = None) -> str | None:
+            code = super().get_code(call, config)
+            supplied = call.kwargs.get("supplied_context")
+            if not code or not isinstance(supplied, (list, tuple)):
+                return code
+            shows = [
+                f"show(supplied_context[{index}])"
+                for index, item in enumerate(supplied)
+                if isinstance(item, Media)
+            ]
+            if not shows:
+                return code
+            lines = code.split("\n")
+            after = next(
+                (
+                    i + 1
+                    for i, line in enumerate(lines)
+                    if line.startswith("pprint(supplied_context,")
+                ),
+                len(lines),
+            )
+            return "\n".join([*lines[:after], *shows, *lines[after:]])
 
     def _concise_interface(owner: Any) -> Block:
         return Block(
@@ -85,7 +116,12 @@ _OPTIONAL_TESTBED_ACTIVATE = (
 )
 
 _SOLVE_STRATEGY = CodeActV2(
-    config=CodeActConfig(max_retries=10, cell_timeout=1800.0, loop_guard=LoopGuardConfig())
+    config=CodeActConfig(
+        max_retries=10,
+        cell_timeout=1800.0,
+        loop_guard=LoopGuardConfig(),
+        prefill=_AttachmentsPrefill(),
+    )
 )
 _SOLVE_VIEW = _BenchView()
 _SOLVE_CONTEXT = {
@@ -128,7 +164,6 @@ class BenchAgent(
     """
 
     shell: ShellTools
-    repo: RepoTools
     methodwriting: MethodWriting
 
     def __init__(
@@ -152,7 +187,7 @@ class BenchAgent(
         self.methodwriting = MethodWriting()
         self.methodwriting.attach(self)
         self.context_manager["python_cell_tools"] = Context(
-            doc(ShellTools, RepoTools, MethodWriting), prefix=True
+            doc(ShellTools, MethodWriting), prefix=True
         )
         self.context_manager["working_directory"] = Context(
             expr="self._working_directory_context()"
@@ -168,7 +203,7 @@ class BenchAgent(
         return "Working directory for self.shell: " + escape(path[:160], quote=False)
 
     def _install_python_tools(self, cwd: str) -> None:
-        """Install shell/repo tools rooted at the same working directory.
+        """Install the shell tools rooted at the working directory.
 
         Background jobs survive shell close: benchmark verifiers run after the
         agent exits and may check servers the agent started.
@@ -178,7 +213,6 @@ class BenchAgent(
             init_command=_OPTIONAL_TESTBED_ACTIVATE,
             keep_background_on_close=True,
         )
-        self.repo = RepoTools(root=cwd, session=self.shell.session)
 
     @_hidden
     async def close(self) -> None:

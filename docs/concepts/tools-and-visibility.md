@@ -112,6 +112,14 @@ Well-typed APIs render best. Prefer named types, field descriptions, compact
 defaults, and public method docstrings. Types referenced by a public signature
 should be defined or imported at module level.
 
+For class descriptions, `doc()` uses the class's own nonempty docstring, or
+falls back to the first meaningful base-class docstring in Python's method
+resolution order. Generated dataclass signatures and inherited boilerplate
+from `Agent`, Pydantic's `BaseModel`, and the `builtins`, `enum`, and `typing`
+modules are skipped. Documenting those framework types directly still shows
+their own docstrings. These rules apply to both `doc(MyClass)` and
+`doc(my_instance)`.
+
 ## Expose the smallest useful surface
 
 Public visibility is convenient, but every visible name costs attention and can

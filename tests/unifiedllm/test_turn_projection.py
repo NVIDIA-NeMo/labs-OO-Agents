@@ -424,7 +424,10 @@ async def test_mocked_dispatch_resume_and_changing_live_suffix(monkeypatch, tmp_
             }
             for call_id in ("call_1", "call_2")
         ]
-        assert captured[-1][:-1] == expected
+        developer, *history = captured[-1][:-1]
+        assert developer["role"] == "developer"
+        assert "Stable instructions" in developer["content"][0]["text"]
+        assert history == expected
         assert "live 2" in captured[-1][-1]["content"][0]["text"]
     finally:
         await client.aclose()

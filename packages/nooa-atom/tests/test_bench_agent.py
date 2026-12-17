@@ -15,9 +15,9 @@ from nooa_bench.agents import available_agents, load_agent
 from nooa.unifiedllm import LLMUsage
 
 RESULT = (
-    "return_result(Done(explanation='solved', result=TaskResult("
+    "return_result(TaskResult("
     "solution_description='wrote hello.py', evidence='it printed hello', "
-    "how_to_verify='python hello.py', report='hello.py prints hello')))"
+    "how_to_verify='python hello.py', report='hello.py prints hello'))"
 )
 
 

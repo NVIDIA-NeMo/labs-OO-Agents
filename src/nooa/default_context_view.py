@@ -575,7 +575,7 @@ class ManagedContextView(ContextView["Agent"]):
 class CodeActView(ManagedContextView):
     """Execution protocol, environment, agent context, and active history."""
 
-    block_order = ("system_prompt", "strategy_prompt", "sandbox", "execution_context", "self")
+    block_order = ("system_prompt", "strategy_prompt", "execution_context", "self")
 
     async def instruction_blocks(self, owner: "Agent", call: "CurrentCall") -> Mapping[str, Any]:
         strategy, runtime = call.strategy, owner.runtime
@@ -589,16 +589,7 @@ class CodeActView(ManagedContextView):
                 await _guarded("execution_context", lambda: strategy.execution_context(runtime)),
                 prefix=True,
             ),
-            **await _sandbox_block(strategy, runtime),
         }
-
-
-async def _sandbox_block(strategy: Any, runtime: Any) -> dict[str, Context]:
-    config = strategy.config
-    if config.execution_backend == "sandbox" and config.sandbox.context_block:
-        sandbox = await _guarded("sandbox", lambda: strategy.sandbox_context(runtime))
-        return {"sandbox": Context(sandbox, prefix=True)}
-    return {}
 
 
 class PredictView(ManagedContextView):
@@ -627,13 +618,12 @@ class PurePythonView(PredictView):
 class CodeActV2View(CodeActView):
     """Single-tool execution context; protocol instructions live on the tool."""
 
-    block_order = ("system_prompt", "sandbox", "python_cell_context", "python_cell_state", "self")
+    block_order = ("system_prompt", "python_cell_context", "python_cell_state", "self")
 
     async def instruction_blocks(self, owner: "Agent", call: "CurrentCall") -> Mapping[str, Any]:
         strategy, runtime = call.strategy, owner.runtime
         assert strategy is not None
         return {
-            **await _sandbox_block(strategy, runtime),
             "python_cell_context": Context(
                 await _guarded(
                     "python_cell_context", lambda: strategy.python_cell_context(runtime)

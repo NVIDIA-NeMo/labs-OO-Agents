@@ -140,6 +140,28 @@ def test_cell_state_uses_rebound_input_type(replacement):
     assert state["cell_locals"]["value"] == type(replacement).__name__
 
 
+def test_cell_state_lists_cell_helpers_with_their_docstring():
+    from nooa.strategies.current_call import CurrentCall
+
+    cell: dict = {"__name__": "__cell__"}
+    exec(
+        "def merge(rows):\n"
+        '    """Return the rows merged by id.\n\n    More detail.\n    """\n'
+        "    return rows\n"
+        "def bare():\n    return 1\n"
+        'class Plan:\n    """Steps left to do."""\n',
+        cell,
+    )
+    cell["dumps"] = json.dumps  # imported, not a helper of this cell
+    call = CurrentCall(id="id", method_name="answer", decorator="strategy", kwargs={})
+    call.execution_locals = cell
+    state = CodeActV2._cell_state(call)["cell_locals"]
+    assert state["merge"] == "function: Return the rows merged by id."
+    assert state["bare"] == "function"
+    assert state["Plan"] == "type: Steps left to do."
+    assert "dumps" not in state
+
+
 @pytest.mark.asyncio
 async def test_opaque_return_validation_hint_names_python_cell():
     llm = FakeLLMClient(
