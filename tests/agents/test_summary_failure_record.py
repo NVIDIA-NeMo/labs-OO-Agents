@@ -409,6 +409,54 @@ async def test_stale_summary_after_tools_off_retry_keeps_retry_metadata():
         assert failure.first_reason == "tool_call"
         assert failure.retry_outcome == "ok"
         assert failure.tool_calls == []
+        # The discarded retry's finish reason and usage survive on the stale record.
+        assert (failure.finish_reason, failure.input_tokens, failure.output_tokens) == (
+            "stop",
+            50,
+            20,
+        )
+        assert failure.content_chars == len(good_summary)
+    finally:
+        await agent.aclose()
+
+
+async def test_stale_state_summary_keeps_response_finish_reason_and_usage():
+    """A completed state summary discarded as stale keeps its response details."""
+    agent, summarizer = install()
+    ctx = LLMCallContext(
+        agent=agent,
+        runtime=agent.runtime,
+        client=agent.llm,
+        messages=[{"role": "user", "content": "parent"}],
+        params={},
+    )
+
+    async def dispatch(request):
+        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=1000))
+        return request
+
+    raw = json.dumps({"value": "Checkpoint: facts 0..2 recorded with enough length."})
+    try:
+        agent.llm.acall = AsyncMock(
+            return_value=LLMResponse(
+                content=raw,
+                finish_reason="stop",
+                usage=LLMUsage(input_tokens=300, output_tokens=12),
+            )
+        )
+        await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+        await summarizer._pending_task
+        agent.event_manager.collapse("1", "2", "agent collapsed early")
+        summarizer._apply_pending_summary()
+        [failure] = failures(agent)
+        assert (failure.path, failure.reason) == ("state", "stale")
+        assert (failure.finish_reason, failure.input_tokens, failure.output_tokens) == (
+            "stop",
+            300,
+            12,
+        )
+        assert failure.content_chars == len(raw)
+        assert summarizer._pending_response is None
     finally:
         await agent.aclose()
 

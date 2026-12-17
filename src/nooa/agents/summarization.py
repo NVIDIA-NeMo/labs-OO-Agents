@@ -992,6 +992,8 @@ class TokenBudgetSummarizer(SummarizationAgent):
     _pending_path: Annotated[str, hidden] = ""
     # Retry metadata of the pending summary attempt, kept until it is applied or discarded.
     _pending_retry: Annotated[dict[str, Any] | None, hidden] = None
+    # Completed response of the pending summary, kept until it is applied or discarded.
+    _pending_response: Annotated[Any, hidden] = None
     # Per summarizer (so per session), not persisted: a restored session measures again.
     _summary_tools_off: Annotated[bool, hidden] = False
     _summary_tools_on_share: Annotated[float | None, hidden] = None
@@ -1064,6 +1066,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
             self._unsub_llm = None
         self._pending_source = None
         self._pending_retry = None
+        self._pending_response = None
         self._last_state_response = None
         super()._uninstall()
 
@@ -1342,6 +1345,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 retry["retry_outcome"] = "ok"
             self._pending_summary = text
             self._pending_retry = retry
+            self._pending_response = response
             self._failed_summaries = 0
         except Exception as exc:
             logger.warning("Cache-sharing summary failed; history is unchanged", exc_info=True)
@@ -1374,6 +1378,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
                     "Summary must be nonempty text", "empty", self._last_state_response
                 )
             self._pending_summary = summary
+            self._pending_response = self._last_state_response
             self._failed_summaries = 0
         except Exception as exc:
             logger.warning("Summary failed; history is unchanged", exc_info=True)
@@ -1428,6 +1433,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
 
         self._pending_summary = None
         self._pending_retry = None
+        self._pending_response = None
         self._failed_summaries += 1
         reason = _failure_reason(exc) if exc is not None else "unknown summary failure"
         metrics = get_harness_metrics()
@@ -1457,8 +1463,13 @@ class TokenBudgetSummarizer(SummarizationAgent):
         *,
         reason: str | None = None,
         message: str | None = None,
+        response: Any = None,
     ) -> None:
-        """Record a SummaryFailed event in the target history; never raises."""
+        """Record a SummaryFailed event in the target history; never raises.
+
+        ``response`` is a completed summary response when ``exc`` carries none
+        (a summary discarded as stale); its finish reason and usage are kept.
+        """
         from nooa.config import TruncationConfig, effective
         from nooa.events import SummaryFailed
 
@@ -1471,6 +1482,8 @@ class TokenBudgetSummarizer(SummarizationAgent):
             if reason not in {"length", "error", "tool_call", "empty", "stale"}:
                 reason = "exception" if known is None and exc is not None else "other"
             details = _response_details(known.response) if known is not None else {}
+            if not details and response is not None:
+                details = _response_details(response)
             retry = retry or {}
             retried = bool(retry.get("retried"))
             retry_outcome = retry.get("retry_outcome", reason) if retried else None
@@ -1532,10 +1545,12 @@ class TokenBudgetSummarizer(SummarizationAgent):
                             self._pending_retry,
                             reason="stale",
                             message="Discarded summary: source events changed",
+                            response=self._pending_response,
                         )
                     self._pending_summary = None
             self._pending_source = None
             self._pending_retry = None
+            self._pending_response = None
         super()._apply_pending_summary()
 
     @classmethod
