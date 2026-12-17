@@ -14,7 +14,11 @@ The config field accepts:
 
 from __future__ import annotations
 
-from nooa.config.strategy_config import CodeActConfig
+import pytest
+from pydantic import ValidationError
+
+from nooa.config.strategy_config import CodeActConfig, Prefill
+from nooa.strategies import prefill as prefill_module
 from nooa.strategies.prefill import InspectInputsPrefill
 
 
@@ -67,6 +71,26 @@ class TestPrefillConfigCustom:
         custom = CustomPrefill()
         merged = CodeActConfig().merge_with(CodeActConfig(prefill=custom))
         assert merged.prefill is custom
+
+
+class TestPrefillProtocol:
+    """``CodeActConfig.prefill`` is typed ``Prefill | None``, a runtime-checkable Protocol."""
+
+    def test_the_default_satisfies_the_protocol(self):
+        assert isinstance(InspectInputsPrefill(), Prefill)
+        assert prefill_module.Prefill is Prefill
+
+    def test_a_plain_object_with_get_code_is_accepted(self):
+        class Plain:
+            def get_code(self, call, config=None):
+                return None
+
+        assert isinstance(Plain(), Prefill)
+        assert isinstance(CodeActConfig(prefill=Plain()).prefill, Plain)
+
+    def test_an_object_without_get_code_is_rejected(self):
+        with pytest.raises(ValidationError):
+            CodeActConfig(prefill=object())
 
 
 class TestStrategyPromptOverrideUsesExistingAPI:

@@ -36,7 +36,7 @@ from nooa_atom.agent.instructions import RepositoryInstructions
 from nooa_atom.agent.jobs import JobInfo, JobsApi, JobUpdate  # noqa: F401  (visible to cells)
 from nooa_atom.agent.prefill import NotificationPrefill as _NotificationPrefill
 from nooa_atom.agent.slash_commands import SlashCommandRegistry
-from nooa_atom.agent.task_message import TaskOnce as _TaskOnce
+from nooa_atom.agent.task_message import once_per_prompt as _once_per_prompt
 
 # Visible to generated cells (cells see this module's globals): the model
 # builds TaskResult for unattended turns, matches what arrives on the
@@ -87,6 +87,10 @@ with hidden:
                 _concise_interface(owner) if block.key == "self" else block
                 for block in await super().view_blocks(owner, call)
             )
+
+        def history(self, owner: Any, call: Any) -> tuple[Any, ...]:
+            # handle() records the same Task every turn; show its text once.
+            return _once_per_prompt(super().history(owner, call))
 
     def _concise_interface(owner: Any) -> Block:
         return Block(
@@ -724,8 +728,6 @@ class AtomAgentBase(InteractiveAgent):
                 cell_timeout=1800.0,
                 postconditions=[require_running_wait],
                 prefill=_NotificationPrefill(),
-                # handle() runs once per turn; show its task text once, not every turn.
-                task_message=_TaskOnce(),
             )
         ),
         context_view=_ATOM_VIEW,

@@ -3,7 +3,7 @@
 """Strategy configuration for CodeAct, Predict, and Reflexion strategies."""
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -15,10 +15,35 @@ from nooa.strategy_validation import (
 )
 
 if TYPE_CHECKING:
-    from nooa.strategies.prefill import Prefill  # noqa: F401
+    from nooa.strategies.current_call import CurrentCall
 
 
-def _default_prefill() -> Any:
+@runtime_checkable
+class Prefill(Protocol):
+    """Protocol for prefill plugins (``CodeActConfig.prefill``).
+
+    Prefill generates code to execute before the main generation loop.
+    The code runs through the strategy's normal execution path (validation,
+    helpers, namespace) and results persist in session_locals.
+
+    Defined here, not in ``nooa.strategies.prefill`` (which re-exports it),
+    so the config can type its field without an import cycle.
+    """
+
+    def get_code(self, call: "CurrentCall", config: Any = None) -> str | None:
+        """Generate prefill code for the given call.
+
+        Args:
+            call: CurrentCall with method details and arguments
+            config: Optional truncation config (for parameter inspection)
+
+        Returns:
+            Python code to execute, or None to skip prefill
+        """
+        ...
+
+
+def _default_prefill() -> Prefill:
     """Lazy default-factory for ``CodeActConfig.prefill``.
 
     Imports inside the function so we avoid the
@@ -175,26 +200,11 @@ class CodeActConfig(BaseModel):
     #
     #     @strategy(CodeActStrategy(), context_view=LeanView())
     #     async def my_method(self, ...): ...
-    # Typed as ``Any`` to sidestep Pydantic's forward-reference resolution for
-    # the ``Prefill`` protocol (which lives in ``strategies.prefill`` and would
-    # create an import cycle if eagerly resolved here). The runtime contract
-    # is ``Prefill | None`` — a duck-typed object with a ``get_code`` method
-    # or ``None`` to disable.
-    prefill: Any = Field(default_factory=_default_prefill)
-
-    # Task-message plugin, the counterpart of ``prefill`` for the task prompt
-    # recorded at the start of a call.
     #
-    #   * ``None`` (default) — record the method's task prompt on every call.
-    #   * A plugin — an object with one method::
-    #
-    #         def get_text(self, call, text, runtime) -> str | None: ...
-    #
-    #     ``text`` is the task prompt the strategy built. Return it, or another
-    #     text, to record that; return ``None`` to record no task message for
-    #     this call (for example when the same prompt is already in the
-    #     transcript of an agent that runs one method once per turn).
-    task_message: Any = None
+    # ``Prefill`` is a runtime-checkable Protocol, so with
+    # ``arbitrary_types_allowed`` Pydantic accepts any object with a
+    # ``get_code`` method and rejects one without it.
+    prefill: Prefill | None = Field(default_factory=_default_prefill)
 
     def merge_with(self, other: "CodeActConfig") -> "CodeActConfig":
         if not other.model_fields_set:

@@ -18,7 +18,9 @@ import typing
 import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
+
+from nooa.config.strategy_config import Prefill  # noqa: F401  (re-exported)
 
 if TYPE_CHECKING:
     from nooa.strategies.current_call import CurrentCall
@@ -138,27 +140,6 @@ def _get_complex_type(annotation: Any) -> type | None:
         return annotation
 
     return None
-
-
-class Prefill(Protocol):
-    """Protocol for prefill plugins.
-
-    Prefill generates code to execute before the main generation loop.
-    The code runs through the strategy's normal execution path (validation,
-    helpers, namespace) and results persist in session_locals.
-    """
-
-    def get_code(self, call: "CurrentCall", config: Any = None) -> str | None:
-        """Generate prefill code for the given call.
-
-        Args:
-            call: CurrentCall with method details and arguments
-            config: Optional truncation config (for parameter inspection)
-
-        Returns:
-            Python code to execute, or None to skip prefill
-        """
-        ...
 
 
 class InspectInputsPrefill:
