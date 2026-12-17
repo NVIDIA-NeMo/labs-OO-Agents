@@ -167,7 +167,10 @@ def test_class_metadata_can_show_hidden_method(inherited):
     assert tools().action() == "parent"
 
 
-def test_deprecated_module_functions_filtered_without_changing_module():
+@pytest.mark.parametrize("explicit_exports", [False, True])
+def test_deprecated_module_functions_filtered_without_changing_module(explicit_exports):
+    from nooa.agentdoc._structured import extract_module_info
+
     module = types.ModuleType("legacy_tools")
     exec(
         '''
@@ -182,6 +185,14 @@ def current():
     )
     deprecated("Use current", category=None)(module.old)
     module.marked = deprecated("Use current", category=None)(lambda: "marked")
+    if explicit_exports:
+        module.__all__ = ["old", "current", "marked"]
+    rendered = doc(module)
+    assert "def old(" not in rendered
+    assert "def current(" in rendered
+    info = extract_module_info(module)
+    assert [function.name for function in info.functions] == ["current"]
+    assert info.ordered_names == ["current"]
     visible = filter_module_globals(module)
     assert "old" not in visible
     assert "marked" not in visible

@@ -372,6 +372,8 @@ def extract_module_info(obj: Any) -> ModuleInfo:
     Returns:
         ModuleInfo with module name, docstring, and categorised exports
     """
+    from nooa.agentdoc._visibility import _is_deprecated_callable
+
     name = getattr(obj, "__name__", "module")
     docstring = inspect.getdoc(obj)
 
@@ -396,6 +398,8 @@ def extract_module_info(obj: Any) -> ModuleInfo:
         except AttributeError:
             continue
 
+        if _is_deprecated_callable(attr):
+            continue
         resolved_names.add(sym_name)
 
         if inspect.ismodule(attr):
