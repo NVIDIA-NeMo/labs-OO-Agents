@@ -242,7 +242,7 @@ dev = [
     "pandas>=2.0.0",
     "matplotlib>=3.8.0",
     "pytest-xdist>=3.8.0",
-    "pytest-split>=0.11.0",
+    "pytest-fsplit>=0.1.0",
 ]
 
 [tool.pytest.ini_options]

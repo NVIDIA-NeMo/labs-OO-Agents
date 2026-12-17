@@ -95,18 +95,40 @@ uv run pytest -q -m "not integration and not stress"
 ```
 
 CI divides that same selection across four GitHub-hosted runners using
-`pytest-split`. Each runner executes its shard with two `pytest-xdist` workers.
+`pytest-fsplit`. Each runner executes its shard with two `pytest-xdist` workers.
+Whole files stay together both across runners and within a runner so module
+fixtures and the order of tests in each file are preserved.
 To reproduce a shard locally, choose a group from 1 through 4:
 
 ```bash
 uv run pytest -q -m "not integration and not stress" \
-  --splits 4 --group 1 --splitting-algorithm least_duration \
-  -n 2 --dist worksteal
+  --fsplits 4 --fgroup 1 \
+  --fsplit-durations-path .github/pytest-file-durations.json \
+  -n 2 --dist loadfile
 ```
 
-Without a stored timing file, `least_duration` distributes tests evenly by count
-and preserves relative order within each shard. New tests are assigned
-automatically. CI uploads one JUnit report per shard; the required `test` check
+The committed file timings balance shards by measured runtime, rather than test
+count. They were seeded from the serial CI benchmark; new files use a median
+fallback and deleted files are ignored. New tests are assigned automatically.
+To refresh the timings after major suite changes, record a full unsharded run
+and aggregate its durations by file:
+
+```bash
+uv run pytest -q -m "not integration and not stress" \
+  --fsplit-store-durations --fsplit-durations-path /tmp/test-durations.json
+uv run python - <<'PY'
+import json
+from pathlib import Path
+from pytest_fsplit.durations import load_file_durations
+
+durations = load_file_durations(Path("/tmp/test-durations.json"))
+Path(".github/pytest-file-durations.json").write_text(
+    json.dumps(durations, indent=2, sort_keys=True) + "\n"
+)
+PY
+```
+
+CI uploads one JUnit report per shard; the required `test` check
 passes only after all four shards succeed. The historical scaling measurements
 are in [the parallelism experiment](experiments/pytest_parallelism/README.md).
 

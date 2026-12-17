@@ -55,8 +55,9 @@ jobs:
       - name: Unit tests (no live API calls)
         run: |
           uv run pytest -q -m "not integration and not stress" \
-            --splits 4 --group "$SHARD" --splitting-algorithm least_duration \
-            -n 2 --dist worksteal \
+            --fsplits 4 --fgroup "$SHARD" \
+            --fsplit-durations-path .github/pytest-file-durations.json \
+            -n 2 --dist loadfile \
             --junitxml="$RUNNER_TEMP/pytest-shard-$SHARD.xml"
       - name: Upload test results
         if: always()
