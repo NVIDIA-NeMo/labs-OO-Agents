@@ -88,11 +88,17 @@ in a large PR.
 
 ## Running tests
 
-Run the complete offline suite locally with:
+Run the complete offline suite locally in parallel with `pytest-xdist`.
+For example, on a workstation with 32 available CPUs:
 
 ```bash
-uv run pytest -q -m "not integration and not stress"
+uv run pytest -q -m "not integration and not stress" -n 32 --dist worksteal
 ```
+
+Use a smaller worker count on smaller machines, or `-n auto` to let xdist choose
+based on the available CPUs. The `worksteal` scheduler queues tests across the
+workers and moves pending tests to workers that become available. The best
+worker count depends on the machine; CI uses two workers per runner.
 
 CI divides that same selection across four GitHub-hosted runners using
 `pytest-fsplit`. Each runner executes its shard with two `pytest-xdist` workers.
@@ -131,8 +137,7 @@ PY
 ```
 
 CI uploads one JUnit report per shard; the required `test` check
-passes only after all four shards succeed. The historical scaling measurements
-are in [the parallelism experiment](experiments/pytest_parallelism/README.md).
+passes only after all four shards succeed.
 
 ## Platform support
 
