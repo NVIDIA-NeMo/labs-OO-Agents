@@ -662,7 +662,14 @@ class EventManager:
 
     # === Archive Operations ===
 
-    def collapse(self, start_tag: str, end_tag: str, summary_text: str | None = None) -> str:
+    def collapse(
+        self,
+        start_tag: str,
+        end_tag: str,
+        summary_text: str | None = None,
+        *,
+        reason: str | None = None,
+    ) -> str:
         """Archive a range of events and create a Summary marker.
 
         This is the primary method for both truncation and summarization:
@@ -681,6 +688,8 @@ class EventManager:
                 summary. Re-collapsing an active summary's exact range preserves
                 its text when omitted or None; a string replaces its text.
                 Pass an empty string to clear an active summary's text.
+            reason: Runtime fallback that made this collapse (``Summary.reason``,
+                e.g. ``"context_guard"``); stored on a new Summary only.
 
         Returns:
             The tag of the created or reused Summary (e.g., "2..40").
@@ -763,6 +772,7 @@ class EventManager:
             replaced_range=(actual_start, actual_end),
             children_tags=tags_to_collapse,
             summary_text=summary_text,
+            reason=reason,
             # Keep recovery instructions independent of the generated summary.
             doc=(
                 "Search original events (including archived): "

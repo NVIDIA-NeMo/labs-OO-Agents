@@ -235,6 +235,7 @@ def _collapse_oldest(
     summary_text: str,
     *,
     log_prefix: str = "collapse",
+    reason: str | None = None,
 ) -> int:
     """Collapse the *target* oldest active events in one shot.
 
@@ -249,7 +250,12 @@ def _collapse_oldest(
     if n <= 0:
         return 0
     try:
-        event_manager.collapse(active_tags[0], active_tags[n - 1], summary_text=summary_text)
+        if reason is None:
+            event_manager.collapse(active_tags[0], active_tags[n - 1], summary_text=summary_text)
+        else:
+            event_manager.collapse(
+                active_tags[0], active_tags[n - 1], summary_text=summary_text, reason=reason
+            )
         return n
     except Exception as exc:  # noqa: BLE001
         logger.debug(
@@ -263,6 +269,16 @@ def _collapse_oldest(
 # ---------------------------------------------------------------------------
 
 _MIN_RECOVERY_OUTPUT_TOKENS = 1024
+
+# Pre-dispatch guard: archive-and-rebuild passes before sending a request that
+# is estimated not to fit (input + reply reserve + margin > window). Bounded;
+# if it still does not fit, the request is sent and error-driven recovery runs.
+_CONTEXT_GUARD_MAX_PASSES = 3
+
+
+def _context_window_margin(ctx_window: int) -> int:
+    """Safety margin under the context window: 2% of it, at least 256 tokens."""
+    return max(int(ctx_window * 0.02), 256)
 
 
 _PROMPT_TOKENS_RE = _re.compile(
@@ -366,7 +382,7 @@ def _compute_reduced_max_tokens(
     """
     prompt_tok = _parse_prompt_tokens(exc)
     if ctx_window and prompt_tok:
-        margin = max(int(ctx_window * 0.02), 256)
+        margin = _context_window_margin(ctx_window)
         reduced = ctx_window - prompt_tok - margin
     elif ctx_window and original_max_tokens:
         reduced = original_max_tokens // 2
@@ -762,9 +778,46 @@ class ActorRuntime:
                 # average event instead of no-op'ing and retrying the same prompt.
                 avg_event_guess = math.ceil(max(1, events_tok) / max(1, n_active))
                 total_tok = target_tok + max(1, avg_event_guess)
+        self._archive_oldest_to_target(
+            ctx_window,
+            total_tok,
+            stats=stats,
+            reason="context_error",
+            summary_prefix=f"context-window API error: total_tokens={total_tok:,}",
+            log_prefix="context-error-archival",
+        )
+
+    def _archive_oldest_to_target(
+        self,
+        ctx_window: int,
+        total_tok: int,
+        *,
+        stats: "ContextWindowStats",
+        reason: str,
+        summary_prefix: str,
+        log_prefix: str,
+    ) -> int:
+        """Archive the oldest active events until ``total_tok`` would reach the archive target.
+
+        The target is ``_ARCHIVE_TARGET_UTILIZATION`` of 70% of the usable window
+        (``ctx_window`` minus ``stats.reserved_output_tokens``). Per-event size comes
+        from ``stats`` (provider-attributed event tokens, else chars × the calibrated
+        ratio). Records one ``Summary`` (``reason`` marks the fallback) and the
+        ``context_limits_*`` metrics. Returns the number of events archived.
+        """
+        active_tags = list(self.event_manager.keys())
+        n_active = len(active_tags)
+        if n_active == 0:
+            return 0
+        usable_window = max(1, ctx_window - (stats.reserved_output_tokens or 0))
+        cap = int(usable_window * 0.70)
+        target_tok = int(cap * _ARCHIVE_TARGET_UTILIZATION)
+        events_tok = stats.events_tokens
+        if events_tok is None:
+            events_tok = round(stats.events_chars * self._tokens_per_char)
         tokens_to_shed = max(0, total_tok - target_tok)
         if tokens_to_shed == 0:
-            return
+            return 0
         # Only event tokens are archiveable. total_tok may include fixed
         # tool-schema tokens, and archiving events cannot remove those; using
         # total_tok - context_blocks here would overestimate per-event size and
@@ -780,23 +833,93 @@ class ActorRuntime:
             int(math.ceil(tokens_to_shed / max(1, avg_event_tok))),
             n_active,
         )
-        if n_to_archive > 0:
-            summary_text = (
-                f"context-window API error: total_tokens={total_tok:,}, "
-                f"cap={cap:,}, archiving {n_to_archive} events to reach "
-                f"{_ARCHIVE_TARGET_UTILIZATION:.0%} utilization"
-            )
-            _collapse_oldest(
-                self.event_manager,
-                active_tags,
-                n_to_archive,
-                summary_text,
-                log_prefix="context-error-archival",
-            )
+        if n_to_archive <= 0:
+            return 0
+        summary_text = (
+            f"{summary_prefix}, cap={cap:,}, archiving {n_to_archive} events to reach "
+            f"{_ARCHIVE_TARGET_UTILIZATION:.0%} utilization"
+        )
+        archived = _collapse_oldest(
+            self.event_manager,
+            active_tags,
+            n_to_archive,
+            summary_text,
+            log_prefix=log_prefix,
+            reason=reason,
+        )
+        if archived:
             hm = get_harness_metrics()
             if isinstance(hm, HarnessMetrics):
-                hm.context_limits_events_collapsed += n_to_archive
-                hm.context_limits_tokens_archived += int(n_to_archive * avg_event_tok)
+                hm.context_limits_events_collapsed += archived
+                hm.context_limits_tokens_archived += int(archived * avg_event_tok)
+        return archived
+
+    async def _guard_context_window(
+        self,
+        request: _BuiltRequest,
+        build: Callable[[], Awaitable[_BuiltRequest]],
+    ) -> _BuiltRequest:
+        """Archive oldest events before sending a request that would not fit; return the request.
+
+        A request fits when its estimated input plus the reply reserve plus a
+        safety margin (2%, at least 256 tokens) stays within the context window.
+        The input estimate is the request's characters × the chars→tokens ratio
+        calibrated from the last provider response (``_tokens_per_char``); tool
+        schemas carry no characters of their own and are covered only through
+        that ratio. A reserve that is a planning fallback (no reply cap known) is
+        left out: the provider then sizes the reply to what remains.
+
+        Each archive is recorded as a ``Summary`` with ``reason="context_guard"``
+        (trace span event ``nooa.compaction.applied``) and a WARNING log, then the
+        request is rebuilt and checked again, up to ``_CONTEXT_GUARD_MAX_PASSES``.
+        An unknown window does nothing. A request that still does not fit is sent
+        as is: the error-driven recovery handles a rejection.
+        """
+        for _ in range(_CONTEXT_GUARD_MAX_PASSES):
+            stats = request.stats
+            ctx_window = stats.model_context_window
+            if not ctx_window:
+                return request
+            reserve = 0 if stats.output_reserve_is_fallback else stats.reserved_output_tokens or 0
+            estimated = round(
+                (stats.context_blocks_chars + stats.events_chars) * self._tokens_per_char
+            )
+            margin = _context_window_margin(ctx_window)
+            if estimated + reserve + margin <= ctx_window:
+                return request
+            archived = self._archive_oldest_to_target(
+                ctx_window,
+                estimated,
+                stats=stats,
+                reason="context_guard",
+                summary_prefix=(
+                    "context-window guard before sending: estimated input "
+                    f"{estimated:,} + reply reserve {reserve:,} + margin {margin:,} "
+                    f"> window {ctx_window:,}"
+                ),
+                log_prefix="context-guard-archival",
+            )
+            if not archived:
+                logger.warning(
+                    "context-window guard: estimated input %d + reply reserve %d + margin %d "
+                    "> window %d, but no events could be archived; sending anyway",
+                    estimated,
+                    reserve,
+                    margin,
+                    ctx_window,
+                )
+                return request
+            logger.warning(
+                "context-window guard: estimated input %d + reply reserve %d + margin %d "
+                "> window %d; archived %d oldest events before sending",
+                estimated,
+                reserve,
+                margin,
+                ctx_window,
+                archived,
+            )
+            request = await build()
+        return request
 
     def _included_event_ids(self) -> frozenset[str] | None:
         """IDs of the events the selected view put in the last request.
@@ -1118,9 +1241,10 @@ class ActorRuntime:
         from nooa.unifiedllm.limits import context_limits_for, reduced_reply_params
 
         # Build messages from context + events (timers inside _build_messages).
-        # No proactive clamping — recovery is error-driven. If the API rejects
-        # with ContextWindowExceededError, the except handler archives events,
-        # rebuilds messages, and retries.
+        # Before sending, _guard_context_window archives oldest events when the
+        # estimated input plus reply reserve would not fit the window. If the
+        # API still rejects with ContextWindowExceededError, the recovery in
+        # _call_with_recovery archives events, rebuilds messages, and retries.
         # Each build replaces the whole request: messages, event ids, trailing
         # context and stats always come from the same render.
         async def build(
@@ -1143,6 +1267,9 @@ class ActorRuntime:
         # this request under it. Recoveries see the events the view selected.
         if [recovery for recovery in self._request_recoveries if recovery.before_send()]:
             request = await build()
+        # Both the middleware and the fast path send this request (middleware may
+        # still edit it; its own params are not visible before it runs).
+        request = await self._guard_context_window(request, build)
         _gen_hm = get_harness_metrics()
 
         # Get LLM client from context var (set by _execute_with_generation)

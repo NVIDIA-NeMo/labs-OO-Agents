@@ -685,14 +685,29 @@ class Summary(EventBase):  # type: ignore[misc]
         default=None, description="LLM-generated summary, or None for truncation"
     )
     doc: str = Field(default="", description="Usage hint for accessing collapsed events")
+    reason: str | None = Field(
+        default=None,
+        repr=False,
+        description=(
+            "Why the runtime collapsed this range on its own: 'context_guard' (the request "
+            "would not fit the context window, archived before sending) or 'context_error' "
+            "(the provider rejected the request as too long). None for summaries and for "
+            "collapses an agent or summarizer made."
+        ),
+    )
 
     def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
-        return "nooa.compaction.applied", {
+        attrs: dict[str, Any] = {
             "nooa.compaction.summary_tag": self.summary_tag,
             "nooa.compaction.collapsed_count": len(self.children_tags),
             "nooa.compaction.has_summary": self.summary_text is not None,
             "nooa.compaction.summary_chars": len(self.summary_text or ""),
         }
+        if self.reason is not None:
+            # A runtime fallback: its marker text carries the sizing that triggered it.
+            attrs["nooa.compaction.reason"] = self.reason
+            attrs["nooa.compaction.message"] = _bound_trace_text(self.summary_text or "")
+        return "nooa.compaction.applied", attrs
 
 
 class SummaryFailed(EventBase):  # type: ignore[misc]
