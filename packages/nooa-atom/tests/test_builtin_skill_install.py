@@ -13,7 +13,6 @@ from nooa_atom.tools.todo_list import TodoList
 from nooa.storage.json_snapshot import snapshot_from_json, snapshot_to_json
 
 _BUILTINS = {
-    "nemo.repo": "repo",
     "nemo.todo": "todo",
     "nemo.skill_writing": "skill_writing",
 }
@@ -31,7 +30,8 @@ def _assert_registry_holds_builtins(agent) -> None:
         assert name in registry.loaded()
         assert registry._attr_map[name] == attr
     assert "nemo.shell" not in registry.loaded()
-    assert agent.repo.session is agent._workspace_shell.session
+    assert "nemo.repo" not in registry.loaded()
+    assert not hasattr(agent, "repo")
 
 
 @pytest.mark.parametrize("cls", [AtomAgentBase, AtomAgent])
@@ -47,7 +47,7 @@ async def test_fresh_agent_installs_builtins_without_overwrite_warning(cls, tmp_
         await agent.aclose()
 
 
-@pytest.mark.parametrize("name", ["repo", "todo"])
+@pytest.mark.parametrize("name", ["methodwriting", "todo"])
 async def test_a_saved_skill_named_like_a_builtin_does_not_break_install(name, tmp_path):
     skills_dir = tmp_path / "skills"
     (skills_dir / name).mkdir(parents=True)

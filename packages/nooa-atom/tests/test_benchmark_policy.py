@@ -14,11 +14,12 @@ from nooa_atom.benchmark_policy import POLICY, BenchmarkPolicyGuard, BenchmarkPo
 from nooa_atom.gym import AtomHarness
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.registry import SessionRegistry
+from nooa_atom.session.session import TurnFailedError
 from nooa_bench.gym import _current_invocation, _RecordingClient, _ToolHooks
 
 from nooa.runtime.hooks import hooks_scope
 
-DONE = "return_result(Done(explanation='done', result=TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='accepted')))"
+DONE = "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='accepted'))"
 
 
 class PolicyFake(CellLLM):
@@ -1229,7 +1230,8 @@ async def test_an_episode_that_ends_on_a_closing_refusal_keeps_its_session_recor
 
 async def test_records_are_kept_when_a_refusal_was_handled_but_no_result_came(tmp_path):
     # A child was refused while closing and the parent handled it, but the root then ended
-    # without a TaskResult. No exception was captured, yet the rollout did not succeed.
+    # without a TaskResult. Its Done is not what an unattended turn returns (TaskResult |
+    # Waiting), so the agent rejects it and, with no further scripted reply, the turn fails.
     parent = (
         "job = self.jobs.launch(Subagent('work').run('task'), name='kid')\n"
         "try:\n await job\nexcept BaseException:\n pass\n"
@@ -1248,7 +1250,7 @@ async def test_records_are_kept_when_a_refusal_was_handled_but_no_result_came(tm
     )
     owned = h._owned_root
     try:
-        with pytest.raises(RuntimeError, match="without a TaskResult"):
+        with pytest.raises(TurnFailedError):
             await solve(h)
         assert h.benchmark_guard.closing_refusals > 0
         assert owned.exists()

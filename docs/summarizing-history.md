@@ -55,11 +55,57 @@ other tool call, or its result is not a nonempty string, it is asked once more
 with the same messages and tools but `tool_choice="none"`. That retry changes
 the request, so the provider may not reuse its cached copy.
 
-If a summary comes back empty, incomplete or fails, history stays unchanged.
+## When a summary fails
+
+If a summary comes back empty, incomplete or fails, history stays unchanged
+and the summarizer logs a warning.
 After two failures in a row, automatic summaries pause, with a warning, to
 avoid paying again and again for unusable summaries. The pause counts calls
 that would have been summarized: 2 after the second failure, then 4, 8 and so
-on up to 32. A successful summary resets it.
+on up to 32. A successful summary resets it. The pause warning names the
+reason for the last failure.
+
+To stop the agent at the first failed summary, set `on_failure="raise"`:
+
+```python
+from nooa.errors import SummarizationError
+
+TokenBudgetSummarizer.install(
+    agent, config=TokenBudgetConfig(max_tokens=80_000, on_failure="raise")
+)
+try:
+    await agent.run(task)
+except SummarizationError as error:
+    ...  # error.__cause__ is the failed summary request; history is unchanged
+```
+
+The method call that sent the over-budget request ends with
+`SummarizationError`. Strategies do not retry it, and the runtime's request
+recoveries (for example the context-window recovery) do not handle it. When
+that method was called from a cell of another method, the cell gets the error
+like any other exception and the outer method continues. The outer method
+ends with `SummarizationError` only when a summary of one of its own requests
+fails. When prefill code called that method, the error ends the outer method
+at once, as the other terminal errors do (see
+[LLM admission control](concepts/llm-admission-control.md)). The
+option covers the summary request and the check of its reply, including the
+retry with `tool_choice="none"`: a summary counts as failed only when its last
+attempt fails. If the
+summarizer cannot prepare the events to summarize (this can happen with a
+custom view), it only logs a warning, sends no summary request and does not
+count a failure. The default,
+`on_failure="warn"`, keeps the behaviour described above.
+`SummarizationConfig(on_failure=...)` sets the same option for interactive
+agents.
+
+In both modes, the harness metrics of the method call record the failures as
+span attributes:
+
+| Attribute | Value |
+|-----------|-------|
+| `harness.summarization.failures` | number of failed summaries |
+| `harness.summarization.failure_details` | the error chain of each failed summary; a long one keeps its start and its end (the innermost cause), and the warning log has it whole |
+| `harness.summarization.pauses` | number of times summaries paused after two or more failures in a row |
 
 ## Summary instructions
 

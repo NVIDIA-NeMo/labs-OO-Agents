@@ -469,6 +469,85 @@ class TestIngestNewSession:
         }
 
 
+class TestFailedPayloadIsNotPartiallyWritten:
+    """A payload that raises partway through must leave no rows behind."""
+
+    def test_failed_payload_does_not_inflate_span_count(self):
+        """_ingest_one writes the session row before the spans; if the span
+        insert then fails, the session row must not survive the next commit."""
+        store.ingest(_make_body(session_id="sess-1"))
+
+        bad = _make_body(session_id="sess-1")
+        # sqlite3 cannot bind a dict, so this raises at the span insert —
+        # after the sessions row has already been updated.
+        bad["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["kind"] = {"unbindable": True}
+        with pytest.raises(sqlite3.Error):
+            store.ingest(bad)
+
+        # An unrelated, valid payload: its commit is what would otherwise
+        # flush the failed payload's leftovers to disk.
+        store.ingest(_make_body(session_id="sess-2"))
+
+        counts = {s["id"]: s["span_count"] for s in store.list_sessions()}
+        assert counts["sess-1"] == len(store.get_session_spans("sess-1"))
+
+    def test_batch_commits_once_and_skips_only_the_failed_payload(self, monkeypatch):
+        bad = _make_body(session_id="sess-bad")
+        bad["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["kind"] = {"unbindable": True}
+        db = store._get_write_db()
+        in_transaction_after_each = []
+        real_ingest_one_atomic = store._ingest_one_atomic
+
+        def ingest_and_record(body, conn):
+            try:
+                return real_ingest_one_atomic(body, conn)
+            finally:
+                in_transaction_after_each.append(conn.in_transaction)
+
+        monkeypatch.setattr(store, "_ingest_one_atomic", ingest_and_record)
+        store.ingest_batch_write(
+            [_make_body(session_id="sess-1"), bad, _make_body(session_id="sess-2")]
+        )
+
+        assert in_transaction_after_each == [True, True, True]
+        assert not db.in_transaction
+        assert {s["id"] for s in store.list_sessions()} == {"sess-1", "sess-2"}
+
+    def test_batch_holds_the_write_lock_before_reading_the_session(self, monkeypatch):
+        """Another connection's commit between the session read and the first write would
+        make the batch's WAL snapshot stale, and SQLite would refuse the write."""
+        other_writer_blocked = []
+        real_ingest_one = store._ingest_one
+
+        def ingest_while_another_connection_writes(body, conn):
+            other = sqlite3.connect(str(store.DB_PATH), timeout=0)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+                other_writer_blocked.append(False)
+            except sqlite3.OperationalError:
+                other_writer_blocked.append(True)
+            finally:
+                other.close()
+            return real_ingest_one(body, conn)
+
+        monkeypatch.setattr(store, "_ingest_one", ingest_while_another_connection_writes)
+        store.ingest_batch_write([_make_body(session_id="sess-1")])
+
+        assert other_writer_blocked == [True]
+        assert {s["id"] for s in store.list_sessions()} == {"sess-1"}
+
+    def test_failed_direct_ingest_releases_the_write_lock(self, monkeypatch):
+        def fail(body, conn):
+            raise ValueError("bad payload")
+
+        monkeypatch.setattr(store, "_ingest_one", fail)
+        with pytest.raises(ValueError):
+            store.ingest(_make_body(session_id="sess-1"))
+
+        assert not store._get_db().in_transaction
+
+
 # ---------------------------------------------------------------------------
 # ingest — re-ingest (session merge)
 # ---------------------------------------------------------------------------
