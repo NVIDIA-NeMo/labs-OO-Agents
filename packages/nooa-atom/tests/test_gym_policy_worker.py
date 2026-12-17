@@ -14,7 +14,7 @@ from nooa_atom.benchmark_policy import POLICY
 from nooa_bench.gym import GymEpisode, _RecordingClient
 from nooa_bench.gym_worker import main
 
-DONE = "return_result(Done(explanation='done', result=TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='accepted')))"
+DONE = "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='accepted'))"
 
 
 class IgnoringHarness:
