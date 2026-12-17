@@ -13,6 +13,7 @@ import sys
 import textwrap
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -632,11 +633,14 @@ def test_disconnect_closes_the_session_of_a_server_this_view_opened_not_a_shared
 
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
     released = []
-    monkeypatch.setattr(mcp_tool._SessionOwner, "submit", _recording(released))
 
     class _Tool:
         def __init__(self):
             self._session_owner = mcp_tool._SessionOwner("probe", object())
+            # Unrelated tool finalizers can run here; record only this test's owners.
+            monkeypatch.setattr(
+                self._session_owner, "submit", partial(_recording(released), self._session_owner)
+            )
 
     parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
     tool = _Tool()
@@ -660,11 +664,14 @@ def test_a_tool_this_view_connects_while_the_parents_is_shared_is_its_own_to_clo
 
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
     released = []
-    monkeypatch.setattr(mcp_tool._SessionOwner, "submit", _recording(released))
 
     class _Tool:
         def __init__(self):
             self._session_owner = mcp_tool._SessionOwner("probe", object())
+            # Unrelated tool finalizers can run here; record only this test's owners.
+            monkeypatch.setattr(
+                self._session_owner, "submit", partial(_recording(released), self._session_owner)
+            )
 
     parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
     shared = _Tool()
