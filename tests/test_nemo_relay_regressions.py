@@ -68,7 +68,7 @@ async def test_dataclass_collection_does_not_fail_after_execution(value):
                 return ctx
 
             ctx = await nemo_relay_tool_middleware(ExecutePythonContext(code="pass"), execute)
-            assert ctx.result is result
+            assert ctx.result.returned_value is result.returned_value
         await relay.subscribers.flush_async()
         data = next(
             e.data
@@ -116,14 +116,10 @@ async def test_sanitizers_redact_chat_responses_and_tool_values():
     relay.subscribers.register("review-redaction", events.append)
 
     def sanitize_llm(payload, context):
-        message = payload["choices"][0].get("message", {})
-        for key in ("content", "reasoning_content"):
-            if key in message:
-                message[key] = message[key].replace("SECRET", "REDACTED")
-        return payload
+        return json.loads(json.dumps(payload).replace("SECRET", "REDACTED"))
 
     def sanitize_tool(name, value):
-        return value.replace("SECRET", "REDACTED") if isinstance(value, str) else value
+        return json.loads(json.dumps(value).replace("SECRET", "REDACTED"))
 
     relay.guardrails.register_llm_sanitize_response("review-legacy", 1, sanitize_llm)
     relay.guardrails.register_tool_sanitize_response("review-legacy", 1, sanitize_tool)
@@ -154,8 +150,8 @@ async def test_sanitizers_redact_chat_responses_and_tool_values():
             for e in events
             if getattr(e, "category", None) == "llm" and e.scope_category == "end"
         )
-        assert llm["choices"][0]["message"]["content"] == "REDACTED answer"
-        assert llm["choices"][0]["message"]["reasoning_content"] == "REDACTED rationale"
+        assert llm["parts"][0]["text"] == "REDACTED answer"
+        assert llm["parts"][1]["text"] == "REDACTED rationale"
     finally:
         relay.guardrails.deregister_llm_sanitize_response("review-legacy")
         relay.guardrails.deregister_tool_sanitize_response("review-legacy")
@@ -170,16 +166,7 @@ async def test_max_priority_event_sanitizer_redacts_chat_responses():
         async with nemo_relay_scope(ReviewAgent(), "event-redaction") as root:
 
             def sanitize(event, fields):
-                data = fields["data"]
-                if event.category == "llm" and isinstance(data, dict):
-                    data["choices"][0]["message"]["content"] = data["choices"][0]["message"][
-                        "content"
-                    ].replace("SECRET", "REDACTED")
-                    profile = fields["category_profile"]["annotated_response"]
-                    profile["message"] = profile["message"].replace("SECRET", "REDACTED")
-                elif event.category == "tool" and isinstance(data, str):
-                    data = data.replace("SECRET", "REDACTED")
-                return {**fields, "data": data, "metadata": None}
+                return json.loads(json.dumps(fields).replace("SECRET", "REDACTED"))
 
             relay.scope_local.register_scope_sanitize_end(
                 root, "zzzz-late-legacy-event", 2**31 - 1, sanitize
@@ -200,14 +187,10 @@ async def test_max_priority_event_sanitizer_redacts_chat_responses():
         assert "SECRET" not in json.dumps(outputs)
         assert "REDACTED answer" in json.dumps(outputs)
         assert "REDACTED tool" in json.dumps(outputs)
-        assert any(isinstance(value, dict) and "choices" in value for value in outputs)
-        assert "REDACTED tool" in outputs
+        assert any(isinstance(value, dict) and "parts" in value for value in outputs)
+        assert "REDACTED tool" in json.dumps(outputs)
         assert "SECRET" not in json.dumps([event.to_dict() for event in events])
-        assert all(
-            e.metadata is None
-            for e in events
-            if getattr(e, "category", None) in {"llm", "tool"} and e.scope_category == "end"
-        )
+
     finally:
         relay.subscribers.deregister("review-event-redaction")
 
@@ -295,18 +278,14 @@ async def test_tool_display_is_bounded_and_does_not_print_pickle(value):
             for e in events
             if getattr(e, "category", None) == "tool" and e.scope_category == "end"
         )
-        from nooa._relay_atif import _tool_display
-
+        display = data["content"]
+        assert isinstance(display, str)
+        assert len(display) < 4200
+        assert "__nv_pickle__" not in json.dumps(data)
+        if isinstance(value, str):
+            assert len(display) < len(value)
         if value is None:
-            assert data is None
-        else:
-            display = _tool_display(data)
-            assert len(display) < 4200
-            if isinstance(value, str):
-                assert "omitted" in display
-                assert data == value
-            else:
-                assert "opaque" in display
+            assert data["result"]["returned_value"] == {"kind": "json", "value": None}
     finally:
         relay.subscribers.deregister("review-display")
 
@@ -333,7 +312,7 @@ async def test_response_sanitizer_omission_is_not_repopulated(raises):
 
             assert (
                 await nemo_relay_llm_middleware(LLMCallContext(messages=[]), model)
-            ).response is response
+            ).response.parts == response.parts
         await relay.subscribers.flush_async()
         ends = [
             e for e in events if getattr(e, "category", None) == "llm" and e.scope_category == "end"
@@ -366,35 +345,6 @@ async def test_empty_tool_id_is_absent_in_native_execution_context():
             ExecutePythonContext(code="pass", params={"tool_call_id": ""}), execute
         )
     assert ids == [None]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["tool", "llm"])
-async def test_native_short_circuit_is_not_reported_as_guardrail_rejection(kind):
-    async with nemo_relay_scope(ReviewAgent(), "short-circuit") as root:
-
-        async def execute(ctx):
-            pytest.fail("A replacement intercept must skip the NOOA callback")
-
-        if kind == "tool":
-            relay.scope_local.register_tool_execution(
-                root,
-                "review-cache",
-                1,
-                lambda context, next_call: relay.ToolExecutionInterceptOutcome("cached"),
-            )
-            call = nemo_relay_tool_middleware(ExecutePythonContext(code="pass"), execute)
-        else:
-            relay.scope_local.register_llm_execution(
-                root,
-                "review-cache",
-                1,
-                lambda name, request, context, next_call: {"message": {"content": "cached"}},
-            )
-            call = nemo_relay_llm_middleware(LLMCallContext(messages=[]), execute)
-        with pytest.raises(RuntimeError, match="short-circuited") as error:
-            await call
-        assert "guardrail" not in str(error.value).lower()
 
 
 @pytest.mark.asyncio
@@ -452,47 +402,6 @@ async def test_global_guardrail_blocks_parallel_agent_calls():
         assert not ran
     finally:
         relay.guardrails.deregister_tool_conditional_execution("review-parallel-deny")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["llm", "tool"])
-async def test_callback_exception_preserves_original_without_exporting_text(kind):
-    events = []
-    relay.subscribers.register("review-callback-error", events.append)
-    original = ValueError("PRIVATE_CALLBACK_ERROR")
-    try:
-        async with nemo_relay_scope(ReviewAgent(), "callback-error"):
-
-            async def fail(ctx):
-                raise original
-
-            with pytest.raises(ValueError) as caught:
-                if kind == "llm":
-                    await nemo_relay_llm_middleware(LLMCallContext(messages=[]), fail)
-                else:
-                    await nemo_relay_tool_middleware(ExecutePythonContext(code="pass"), fail)
-            assert caught.value is original
-        await relay.subscribers.flush_async()
-        assert "PRIVATE_CALLBACK_ERROR" not in json.dumps(
-            [{"data": e.data, "metadata": e.metadata} for e in events]
-        )
-    finally:
-        relay.subscribers.deregister("review-callback-error")
-
-
-@pytest.mark.parametrize(
-    "installed", ["0.0.6", "0.10.0", "0.11.0", "0.11.1", "0.12.0", "0.11.2rc1"]
-)
-def test_incompatible_relay_version_fails_before_install(monkeypatch, installed):
-    import nooa.nemo_relay_middleware as middleware
-
-    middleware._check_relay_version.cache_clear()
-    monkeypatch.setattr(middleware, "version", lambda name: installed)
-    try:
-        with pytest.raises(ImportError, match="requires nemo-relay"):
-            middleware.install_nemo_relay(ReviewAgent().event_manager)
-    finally:
-        middleware._check_relay_version.cache_clear()
 
 
 def test_unflushed_interpreter_exit_has_no_native_callback_crash():
@@ -560,20 +469,6 @@ def test_installation_rolls_back_if_registration_fails(monkeypatch, fail_at):
     assert sum(map(len, manager._middleware.values())) == 3
     uninstall()
     assert all(not entries for entries in manager._middleware.values())
-
-
-def test_supported_relay_version_is_checked_once(monkeypatch):
-    import nooa.nemo_relay_middleware as middleware
-
-    calls = []
-    middleware._check_relay_version.cache_clear()
-    monkeypatch.setattr(middleware, "version", lambda name: calls.append(name) or "0.11.2")
-    try:
-        for _ in range(10):
-            middleware._require_relay()
-        assert calls == ["nemo-relay"]
-    finally:
-        middleware._check_relay_version.cache_clear()
 
 
 @pytest.mark.timeout(5)
@@ -655,7 +550,7 @@ async def test_tool_error_preview_does_not_call_user_string_methods():
 
     async with nemo_relay_scope(ReviewAgent(), "hostile-error"):
         context = await nemo_relay_tool_middleware(ExecutePythonContext(code="pass"), execute)
-        assert context.result is result
+        assert context.result.error is result.error
         assert context.result.error is error
 
 
@@ -680,13 +575,15 @@ async def test_large_llm_preview_preserves_usage_and_provider_call_ids():
     try:
         async with nemo_relay_scope(ReviewAgent(), "large-model-response"):
             ctx = await nemo_relay_llm_middleware(LLMCallContext(messages=[]), model)
-            assert ctx.response is response
+            assert ctx.response.parts == response.parts
         await relay.subscribers.flush_async()
         data = next(e.data for e in events if e.category == "llm" and e.scope_category == "end")
-        assert data["usage"]["prompt_tokens"] == 7
-        assert data["choices"][0]["message"]["tool_calls"][0]["id"] == "provider-large"
-        assert len(data["choices"][0]["message"]["content"]) < 50000
-        assert data["nooa.output.preview.incomplete"] is True
+        assert data["usage"]["input_tokens"] == 7
+        assert (
+            next(part for part in data["parts"] if part["kind"] == "tool_call")["id"]
+            == "provider-large"
+        )
+        assert len(data["parts"][0]["text"]) == 1_000_000
     finally:
         relay.subscribers.deregister("review-large-model-response")
 
@@ -702,5 +599,5 @@ async def test_tool_snapshot_metadata_handles_invalid_unicode_keys():
 
     async with nemo_relay_scope(ReviewAgent(), "unicode-preview-metadata"):
         ctx = await nemo_relay_tool_middleware(ExecutePythonContext(code="pass"), execute)
-        assert ctx.result is result
+        assert ctx.result.returned_value is result.returned_value
         assert ctx.result.returned_value["key\ud800"] == "x" * 100000

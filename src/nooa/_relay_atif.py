@@ -8,7 +8,7 @@ import json
 import math
 from typing import Any
 
-from nooa.snapshot import Limits, Text, Unavailable, capture, render_output, render_trace
+from nooa.snapshot import Limits, Text, capture, render_output, render_trace
 
 
 def _objects(value: Any) -> list[dict[str, Any]]:
@@ -17,20 +17,11 @@ def _objects(value: Any) -> list[dict[str, Any]]:
 
 def _tool_preview(value: Any) -> tuple[str, dict[str, Any]]:
     limits = Limits(max_chars=4096)
-    snapshot = (
-        Unavailable("opaque", "Python value")
-        if isinstance(value, dict) and "__nv_pickle__" in value
-        else capture(value, limits)
-    )
+    snapshot = capture(value, limits)
     text, attributes = render_trace(snapshot, direction="output", max_chars=limits.max_chars)
     if value is None:
         return "", attributes
     return (render_output(snapshot) if isinstance(snapshot, Text) else text), attributes
-
-
-def _tool_display(value: Any) -> str:
-    """Render a sanitized value through the standard bounded snapshot model."""
-    return _tool_preview(value)[0]
 
 
 def _reject_json_constant(value: str) -> Any:
@@ -83,6 +74,28 @@ def _normalize_atif(trajectory: dict[str, Any]) -> dict[str, Any]:
         extra = step.get("extra")
         response = extra.get("llm_response", {}) if isinstance(extra, dict) else {}
         message = response.get("message") if isinstance(response, dict) else None
+        if isinstance(response, dict) and isinstance(response.get("parts"), list):
+            parts = _objects(response["parts"])
+            message = {
+                "content": "".join(
+                    part["text"]
+                    for part in parts
+                    if part.get("kind") == "text" and isinstance(part.get("text"), str)
+                ),
+                "reasoning_content": "\n".join(
+                    part["text"]
+                    for part in parts
+                    if part.get("kind") == "reasoning" and isinstance(part.get("text"), str)
+                ),
+                "tool_calls": [
+                    {
+                        "id": part.get("id"),
+                        "function": {"name": part.get("name"), "arguments": part.get("arguments")},
+                    }
+                    for part in parts
+                    if part.get("kind") == "tool_call"
+                ],
+            }
         if isinstance(response, dict) and isinstance(response.get("choices"), list):
             choices = _objects(response["choices"])
             message = choices[0].get("message") if choices else None
@@ -134,6 +147,10 @@ def _normalize_atif(trajectory: dict[str, Any]) -> dict[str, Any]:
                 extra = {}
                 observation["extra"] = extra
             annotation = extra.get("tool_result_annotation")
+            payload = extra.get("tool_result")
+            if isinstance(payload, dict) and payload.get("schema") == "nemo.relay.tool_result@1":
+                if isinstance(payload.get("is_error"), bool):
+                    extra["is_error"] = payload["is_error"]
             if isinstance(annotation, dict) and isinstance(annotation.get("is_error"), bool):
                 extra["is_error"] = annotation["is_error"]
             preview_keys = tuple(

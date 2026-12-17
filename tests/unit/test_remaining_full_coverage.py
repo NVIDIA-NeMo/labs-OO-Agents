@@ -811,41 +811,6 @@ class TestSQLiteModuleLevelAssertions:
 # =============================================================================
 
 
-class TestNemoRelayMiddlewareModelExtraction:
-    """Lines 99-101: model_name extracted from ctx.agent._llm.model."""
-
-    @pytest.mark.asyncio
-    async def test_model_name_from_agent_llm(self):
-        """nemo_relay_llm_middleware extracts model_name from ctx.agent._llm.model."""
-        fake_nemo_relay, _ = _make_fake_nemo_relay_for_test()
-
-        import nooa.nemo_relay_middleware as nm
-
-        # Patch only the adapter references, avoiding reload pollution of later
-        # real-Relay tests when the fake sys.modules entry is restored.
-        with (
-            patch.object(nm, "nemo_relay", fake_nemo_relay),
-            patch.object(nm, "_HAS_NEMO_RELAY", True),
-            patch.object(nm, "version", return_value="0.11.2"),
-            patch.object(nm, "LLMRequest", fake_nemo_relay.LLMRequest),
-        ):
-            mock_agent = MagicMock()
-            mock_agent._llm.model = "gpt-4-test"
-            ctx = MagicMock()
-            ctx.agent = mock_agent
-            ctx.client = None
-            ctx.params = {"temperature": 0.5}
-            ctx.messages = [{"role": "user", "content": "hi"}]
-            ctx.response = None
-
-            async def mock_nxt(c):
-                c.response = None
-                return c
-
-            await nm.nemo_relay_llm_middleware(ctx, mock_nxt)
-            assert fake_nemo_relay.llm.execute.call_args[0][0] == "gpt-4-test"
-
-
 def _make_fake_nemo_relay_for_test():
     """Build a fake nemo_relay module for testing."""
     fake = MagicMock()

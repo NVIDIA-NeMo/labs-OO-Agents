@@ -51,8 +51,3 @@ def inspection_snapshot(value: Any) -> tuple[Any, dict[str, Any]]:
             Unavailable("error", "Python value"), direction="output", max_chars=limits.max_chars
         )
         return json.loads(text), _bridge_json(attributes)
-
-
-def inspection_value(value: Any) -> Any:
-    """Return the JSON portion of :func:`inspection_snapshot`."""
-    return inspection_snapshot(value)[0]

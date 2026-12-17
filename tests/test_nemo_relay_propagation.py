@@ -369,6 +369,22 @@ async def test_nested_method_keeps_scope_local_tool_guardrail(relay_events):
     assert checked == ["execute_python"]
 
 
+async def test_native_scope_inside_managed_scope_parents_same_task_method(relay_events):
+    agent = Agent(llm=MagicMock())
+
+    async def body(ctx):
+        ctx.result = 42
+        return ctx
+
+    async with nemo_relay_scope(agent, "managed"):
+        with relay.scope.scope("native-parent", relay.ScopeType.Function) as parent:
+            assert (await _call(agent, "child", body)).result == 42
+    events = await _function_events(relay_events)
+    child = [event for event in events if event["name"] == "Agent.child"]
+    assert len(child) == 2
+    assert all(event["parent_uuid"] == str(parent.uuid) for event in child)
+
+
 @pytest.mark.parametrize("failure", [ValueError, asyncio.CancelledError])
 async def test_same_task_failure_keeps_parent_locals(relay_events, failure):
     agent = Agent(llm=MagicMock())

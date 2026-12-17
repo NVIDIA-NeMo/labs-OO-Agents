@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E402
 """Native transport tests for operation-local identity and lifetime."""
 
 import asyncio
@@ -6,13 +9,16 @@ import weakref
 from dataclasses import dataclass
 from uuid import uuid4
 
-import nemo_relay as relay
 import pytest
 
-from experiments.relay_codec import adapter
-from experiments.relay_codec.adapter import Values, llm_middleware, tool_middleware
+relay = pytest.importorskip("nemo_relay")
+
+from nooa import nemo_relay_middleware as adapter
+from nooa._relay_codec import LocalValues as Values
 from nooa.events import ExecutionResult
 from nooa.llm_types import LLMResponse
+from nooa.nemo_relay_middleware import nemo_relay_llm_middleware as llm_middleware
+from nooa.nemo_relay_middleware import nemo_relay_tool_middleware as tool_middleware
 from nooa.runtime.middleware import ExecutePythonContext, LLMCallContext
 
 
@@ -40,7 +46,7 @@ def tables(monkeypatch):
             observed.append(self)
 
     # Instrument lifetime only; Relay and its callbacks are real.
-    monkeypatch.setattr(adapter, "Values", ObservedValues)
+    monkeypatch.setattr(adapter, "LocalValues", ObservedValues)
     return observed
 
 

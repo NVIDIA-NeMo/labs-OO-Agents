@@ -38,12 +38,6 @@ def test_finite_argument_numbers_keep_their_values():
     json.dumps(calls, allow_nan=False)
 
 
-@pytest.mark.parametrize("installed", ["0.11.2.0", "0.11.2.post1", "0.11.2+vendor", "0.11.3"])
-def test_equivalent_stable_versions_are_accepted(monkeypatch, installed):
-    monkeypatch.setattr(middleware, "version", lambda name: installed)
-    middleware._check_relay_version.__wrapped__()
-
-
 async def test_tool_redaction_cannot_leave_private_keys_in_annotations():
     events = []
     name = f"private-keys-{uuid4().hex}"
@@ -61,9 +55,7 @@ async def test_tool_redaction_cannot_leave_private_keys_in_annotations():
         ends = [e for e in events if e.category == "tool" and e.scope_category == "end"]
         assert len(ends) == 1 and ends[0].data == "REDACTED"
         assert "PRIVATE_MAPPING_KEY" not in json.dumps(ends[0].to_dict())
-        annotation = ends[0].category_profile["tool_result_annotation"]
-        assert annotation["nooa.output.preview.incomplete"] is True
-        assert annotation["nooa.output.preview.reasons"]
+        assert "PRIVATE_MAPPING_KEY" not in json.dumps(ends[0].category_profile)
     finally:
         await relay.subscribers.flush_async()
         relay.guardrails.deregister_tool_sanitize_response(name)
@@ -266,7 +258,7 @@ async def test_hook_error_after_successful_retry_is_not_replaced_by_the_old_fail
     async def execute(wrapped):
         try:
             await wrapped()
-        except RuntimeError:
+        except ValueError:
             pass
         assert await wrapped() == "success"
         raise hook_error

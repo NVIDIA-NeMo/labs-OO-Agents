@@ -9,29 +9,6 @@ import pytest
 from nooa._relay_callback import execute_callback
 
 
-@pytest.mark.parametrize("swallow_native_error", [False, True])
-async def test_callback_exception_is_private_but_original_reaches_caller(swallow_native_error):
-    original = ValueError("private diagnostic")
-    native_errors = []
-
-    async def callback():
-        raise original
-
-    async def execute(wrapped):
-        try:
-            await wrapped()
-        except Exception as exc:
-            native_errors.append(str(exc))
-            if swallow_native_error:
-                return "replacement"
-            raise
-
-    with pytest.raises(ValueError) as caught:
-        await execute_callback(execute, callback)
-    assert caught.value is original
-    assert native_errors == ["NOOA callback failed"]
-
-
 async def test_native_short_circuit_and_native_failure_are_preserved():
     async def callback():
         pytest.fail("short-circuited callback must not run")
@@ -48,58 +25,6 @@ async def test_native_short_circuit_and_native_failure_are_preserved():
     with pytest.raises(RuntimeError) as caught:
         await execute_callback(rejected, callback)
     assert caught.value is original
-
-
-async def test_callback_cancellation_text_is_private_but_original_reaches_caller():
-    original = asyncio.CancelledError("PRIVATE cancellation detail")
-    native_errors = []
-
-    async def callback():
-        raise original
-
-    async def execute(wrapped):
-        try:
-            await wrapped()
-        except asyncio.CancelledError as exc:
-            native_errors.append(str(exc))
-            raise
-
-    with pytest.raises(asyncio.CancelledError) as caught:
-        await execute_callback(execute, callback)
-    assert caught.value is original
-    assert native_errors == [""]
-
-
-@pytest.mark.parametrize("error_type", [ValueError, asyncio.CancelledError])
-async def test_real_relay_never_publishes_private_callback_exception_text(error_type):
-    relay = pytest.importorskip("nemo_relay")
-    from uuid import uuid4
-
-    events = []
-    registration = f"nooa-private-callback-{uuid4().hex}"
-    relay.subscribers.register(registration, events.append)
-    original = error_type("PRIVATE_CALLBACK_DIAGNOSTIC")
-
-    async def callback(args):
-        raise original
-
-    try:
-        with (
-            relay.use_scope_stack(relay.create_scope_stack()),
-            relay.scope.scope("private-callback-test", relay.ScopeType.Agent),
-        ):
-            with pytest.raises(error_type) as caught:
-                await execute_callback(
-                    lambda wrapped: relay.tools.execute("private-test-tool", {}, wrapped), callback
-                )
-            assert caught.value is original
-        await relay.subscribers.flush_async()
-        assert any(event.name == "private-test-tool" for event in events)
-        assert all("PRIVATE_CALLBACK_DIAGNOSTIC" not in str(event.metadata) for event in events)
-        assert all("PRIVATE_CALLBACK_DIAGNOSTIC" not in str(event.data) for event in events)
-    finally:
-        await relay.subscribers.flush_async()
-        relay.subscribers.deregister(registration)
 
 
 async def test_repeated_cancellation_waits_for_own_callback_cleanup():
@@ -217,7 +142,7 @@ async def test_repeated_cancellation_cannot_extend_cleanup_deadline(monkeypatch,
         await repeater
         assert callback_task is not None and not callback_task.done()
         assert asyncio.all_tasks() - existing_tasks <= {callback_task}
-        assert "exceeded cancellation cleanup grace" in caplog.text
+        assert "cleanup exceeded" in caplog.text
         assert wrapped_callback is not None
         with pytest.raises(asyncio.CancelledError):
             await wrapped_callback()

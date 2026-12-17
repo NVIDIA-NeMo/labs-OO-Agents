@@ -12,79 +12,30 @@ from unittest.mock import MagicMock
 import pytest
 
 import nooa.nemo_relay_middleware as nm
-from nooa.unifiedllm import AssistantReasoning, AssistantText, LLMResponse, LLMUsage, ToolCall
+from nooa.unifiedllm import AssistantReasoning, AssistantText, LLMResponse, LLMUsage
 
 
-def test_canonical_response_projects_to_relay_shape_without_private_state():
-    response = LLMResponse(
-        raw_response=object(),
-        parts=(
-            AssistantText(text="hello"),
-            AssistantReasoning(text="plain reasoning", native={"opaque": "provider-only"}),
-            ToolCall(id="call-1", name="search", arguments='{"q":"x"}'),
-        ),
-        parsed={"value": 42},
-        finish_reason="tool_calls",
-        usage=LLMUsage(input_tokens=12, output_tokens=3, cached_input_tokens=8),
-    )
+def test_complete_response_roundtrip_keeps_opaque_parts_and_live_values():
+    from nooa._relay_codec import LocalValues, decode_response, encode_response
 
-    payload = nm._relay_response(response, "test-model")
-
-    assert payload["model"] == "test-model"
-    assert payload["choices"][0]["finish_reason"] == "tool_calls"
-    assert payload["choices"][0]["message"] == {
-        "role": "assistant",
-        "content": "hello",
-        "reasoning_content": "plain reasoning",
-        "tool_calls": [
-            {
-                "id": "call-1",
-                "type": "function",
-                "function": {"name": "search", "arguments": '{"q":"x"}'},
-            }
-        ],
-    }
-    assert payload["usage"]["prompt_tokens"] == 12
-    assert payload["usage"]["prompt_tokens_details"] == {"cached_tokens": 8}
-    assert "llm_state" not in payload
-    assert "raw_response" not in payload
-    assert "parsed" not in payload
-
-
-def test_canonical_response_never_exposes_private_raw_response_to_relay():
-    raw = MagicMock()
-    raw.model_dump.return_value = {"encrypted_content": "provider-secret"}
+    raw = object()
     response = LLMResponse(
         raw_response=raw,
         parts=(
-            AssistantText(text="public answer"),
-            AssistantReasoning(text="", native={"encrypted_content": "provider-secret"}),
+            AssistantReasoning(text="reasoning", native={"encrypted_content": "opaque"}),
+            AssistantText(text="answer"),
         ),
+        parsed={"value": 42},
+        usage=LLMUsage(input_tokens=12, output_tokens=3),
     )
-
-    payload = nm._relay_response(response)
-
-    assert payload["choices"][0]["message"]["content"] == "public answer"
-    assert "provider-secret" not in repr(payload)
-    raw.model_dump.assert_not_called()
-
-
-def test_no_cost_estimate_is_not_sent_as_a_cost():
-    payload = nm._relay_response(
-        LLMResponse(content="hi", usage=LLMUsage(input_tokens=1, output_tokens=1))
-    )
-
-    assert "cost_usd" not in payload["usage"]
-    assert "model" not in payload
-
-
-def test_state_only_response_does_not_create_a_relay_message():
-    payload = nm._relay_response(
-        LLMResponse(parts=(AssistantReasoning(text="", native={"opaque": "provider-only"}),))
-    )
-
-    assert "message" not in payload["choices"][0]
-    assert "provider-only" not in repr(payload)
+    with LocalValues() as values:
+        payload = encode_response(response, values)
+        assert payload["parts"][0]["native"] == {"encrypted_content": "opaque"}
+        restored = decode_response(payload, values)
+        assert restored.parts == response.parts
+        assert restored.raw_response is raw
+        assert restored.parsed is response.parsed
+        assert restored.usage == response.usage
 
 
 @pytest.fixture()

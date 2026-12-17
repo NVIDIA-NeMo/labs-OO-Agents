@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E402
 """Native Relay checks; downstream callbacks here are deliberately synthetic."""
 
 import asyncio
@@ -5,28 +8,169 @@ import copy
 import math
 from uuid import uuid4
 
-import nemo_relay as relay
 import pytest
 
-from experiments.relay_codec.adapter import (
+relay = pytest.importorskip("nemo_relay")
+
+from nooa._relay_codec import (
+    LocalValues as Values,
+)
+from nooa._relay_codec import (
     NooaCodec,
-    Values,
     decode_execution,
     decode_message,
     decode_response,
     encode_execution,
     encode_message,
     encode_response,
-    llm_middleware,
-    tool_middleware,
     tool_payload,
 )
 from nooa.events import ExecutionResult
 from nooa.llm_types import AssistantReasoning, AssistantText, CacheBoundary, LLMResponse, ToolCall
+from nooa.nemo_relay_middleware import nemo_relay_llm_middleware as llm_middleware
+from nooa.nemo_relay_middleware import nemo_relay_tool_middleware as tool_middleware
 from nooa.runtime.middleware import ExecutePythonContext, LLMCallContext
 from nooa.strategies.codeact import _ReturnResultSignal
 from nooa.unifiedllm.chat_parts import project_chat_turn
 from nooa.unifiedllm.response_parts import project_turn
+
+
+@pytest.mark.parametrize("change", ["replace", "delete"])
+async def test_request_parameters_headers_routing_and_history_ids(change):
+    import json
+
+    from pydantic import BaseModel
+
+    from nooa.unifiedllm import CompletionClient, Tool
+
+    class Output(BaseModel):
+        answer: int
+
+    def work(value: int) -> int:
+        return value
+
+    tools = [Tool(name="work", description="Do work", callable=work)]
+    client = CompletionClient("openai/default", api_key="local-client-key")
+    ctx = LLMCallContext(
+        client=client,
+        messages=[{"role": "user", "content": "keep"}, {"role": "user", "content": "remove"}],
+        event_ids=frozenset({"keep", "remove"}),
+        params={
+            "model": "openai/prior-override",
+            "extra_headers": {"keep": "old", "remove": "gone"},
+            "temperature": 0.2,
+            "stop": ["STOP"],
+            "tools": tools,
+            "output_model": Output,
+            "api_key": "operation-secret",
+            "api_base": "local-base",
+            "base_url": "local-url",
+        },
+    )
+
+    def edit(name, request, annotated):
+        assert annotated is None
+        content = request.content
+        assert content["model"] == "openai/prior-override"
+        assert "operation-secret" not in json.dumps(content)
+        assert content["schemas"]["tools"][0]["name"] == "work"
+        assert "answer" in content["schemas"]["output"]["properties"]
+        content["model"] = "openai/selected"
+        content["messages"].pop()
+        content["event_ids"] = ["keep"]
+        content["params"]["stop"] = Values.json(["NEW"])
+        if change == "delete":
+            content["params"].pop("temperature")
+        else:
+            content["params"]["temperature"] = Values.json(0.9)
+        return relay.LLMRequestInterceptOutcome(relay.LLMRequest({"keep": "changed"}, content))
+
+    async def downstream(ctx):
+        assert ctx.client is client
+        assert ctx.params["model"] == "openai/selected"
+        assert ctx.params["extra_headers"]["keep"] == "changed"
+        assert "remove" not in ctx.params["extra_headers"]
+        assert ctx.event_ids == frozenset({"keep"})
+        assert ctx.messages == [{"role": "user", "content": "keep"}]
+        assert ctx.params["api_key"] == "operation-secret"
+        assert ctx.params["api_base"] == "local-base"
+        assert ctx.params["base_url"] == "local-url"
+        assert ctx.params["tools"] is tools
+        assert ctx.params["output_model"] is Output
+        assert ctx.params["stop"] == ["NEW"]
+        assert ctx.params.get("temperature") == (None if change == "delete" else 0.9)
+        ctx.response = LLMResponse(content="done", model_name="openai/selected")
+        return ctx
+
+    name = uuid4().hex
+    relay.intercepts.register_llm_request(name, 1, False, edit)
+    try:
+        assert (await llm_middleware(ctx, downstream)).response.model_name == "openai/selected"
+    finally:
+        relay.intercepts.deregister_llm_request(name)
+
+
+async def test_code_timeout_and_other_execution_parameters_are_editable():
+    checked = []
+
+    def edit(name, args):
+        args["code"] = "changed"
+        args["params"]["timeout"] = Values.json(12)
+        args["params"]["wrap_in_function"] = Values.json(False)
+        return args
+
+    async def downstream(ctx):
+        checked.append((ctx.code, ctx.params["timeout"], ctx.params["wrap_in_function"]))
+        ctx.result = ExecutionResult(stdout="done")
+        return ctx
+
+    name = uuid4().hex
+    relay.intercepts.register_tool_request(name, 1, False, edit)
+    try:
+        await tool_middleware(
+            ExecutePythonContext(code="original", params={"timeout": 1}), downstream
+        )
+        assert checked == [("changed", 12, False)]
+    finally:
+        relay.intercepts.deregister_tool_request(name)
+
+
+@pytest.mark.parametrize("error", [ValueError("failed"), ValueError("bad\udcff")])
+async def test_failed_cell_preserves_error_identity_and_marks_native_result(error):
+    events = []
+    name = uuid4().hex
+    relay.subscribers.register(name, lambda event: events.append(event.to_dict()))
+
+    async def downstream(ctx):
+        ctx.result = ExecutionResult(stdout="before failure", error=error)
+        return ctx
+
+    try:
+        result = await tool_middleware(ExecutePythonContext(code="raise error"), downstream)
+        assert result.result.error is error
+        assert result.result.stdout == "before failure"
+        await relay.subscribers.flush_async()
+        end = next(
+            event
+            for event in events
+            if event["category"] == "tool" and event["scope_category"] == "end"
+        )
+        assert end["data"]["is_error"] is True
+        assert end["data"]["result"]["error"]["kind"] == "python_ref"
+    finally:
+        relay.subscribers.deregister(name)
+
+
+@pytest.mark.parametrize("field", ["returned_value", "stdout", "stderr"])
+async def test_python_text_outside_native_unicode_domain_roundtrips(field):
+    text = "filename-\udcff"
+
+    async def downstream(ctx):
+        ctx.result = ExecutionResult(**{field: text})
+        return ctx
+
+    result = await tool_middleware(ExecutePythonContext(code="pass"), downstream)
+    assert getattr(result.result, field) == text
 
 
 @pytest.fixture(autouse=True)
@@ -76,15 +220,15 @@ def test_opaque_parts_roundtrip(provider):
 
 
 @pytest.mark.asyncio
-async def test_request_codec_edits_reach_callback():
+async def test_request_edits_reach_callback():
     turn = LLMResponse(parts=(AssistantText(text="old"),))
     ctx = LLMCallContext(messages=[turn])
 
     def edit(name, request, annotated):
-        messages = copy.deepcopy(annotated.messages)
-        messages[0]["value"]["parts"][0]["text"] = "changed"
-        annotated.messages = [{"role": "system", "content": "injected"}, *messages]
-        return relay.LLMRequestInterceptOutcome(request, annotated)
+        content = copy.deepcopy(request.content)
+        content["messages"][0]["parts"][0]["text"] = "changed"
+        content["messages"].insert(0, {"role": "system", "content": "injected"})
+        return relay.LLMRequestInterceptOutcome(relay.LLMRequest(request.headers, content))
 
     async def downstream(ctx):
         assert ctx.messages[0]["content"] == "injected"
@@ -168,7 +312,7 @@ async def test_tool_can_replace_or_skip_result(skip):
         else:
             result = await nxt(context.args)
             data = result.result
-            data["result"]["stdout"] = "replacement"
+            data["result"]["stdout"] = Values.json("replacement")
         return relay.ToolExecutionInterceptOutcome(data)
 
     name = uuid4().hex

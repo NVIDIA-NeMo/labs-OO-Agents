@@ -148,7 +148,7 @@ class ReturnTypeDemoAgent(Agent, llm=llm):
 
 
 # ---------------------------------------------------------------------------
-# 1. Attach a correlation header to Relay events
+# 1. Attach a correlation header to model requests
 # ---------------------------------------------------------------------------
 
 
@@ -157,7 +157,7 @@ def _add_tracing_header(
     request: nemo_relay.LLMRequest,
     annotated: nemo_relay.AnnotatedLLMRequest | None,
 ) -> nemo_relay.LLMRequestInterceptOutcome:
-    """Attach a correlation header to Relay telemetry, not the HTTP transport."""
+    """Attach a correlation header to the model request and Relay telemetry."""
     updated = nemo_relay.LLMRequest(
         {**request.headers, "X-NemoOO-Trace": "quickstart-15"}, request.content
     )
@@ -233,7 +233,9 @@ def _capture_tool_output(event: nemo_relay.Event) -> None:
         and event.scope_category == "end"
         and event.data is not None
     ):
-        _captured_tool_outputs.append({"tool": event.name, "output": event.data})
+        payload = event.data
+        output = payload.get("content", payload) if isinstance(payload, dict) else payload
+        _captured_tool_outputs.append({"tool": event.name, "output": output})
 
 
 nemo_relay.subscribers.register("tool-output-capture", _capture_tool_output)
@@ -317,7 +319,7 @@ async def run_demo():
         print(f"\n  {method_name}() → Python value: {value_preview}")
         if relay_output is not None:
             relay_view = render_json(capture(relay_output, Limits(max_chars=120)), max_chars=120)
-            print(f"  NeMo Relay sees (bounded JSON inspection): {relay_view}")
+            print(f"  Relay preview: {relay_view}")
         else:
             print("  NeMo Relay sees: (no tool output captured)")
 

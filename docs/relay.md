@@ -1,9 +1,16 @@
 # NeMo Relay integration design
 
-This is the design contract for the simplified integration being explored in
-`experiments/relay_codec/`. It describes the intended behavior; the production
-adapter has not yet migrated to this contract. The experiment README records
-implementation coverage and measured results.
+Use `install_nemo_relay()` to register middleware or `nemo_relay_scope()` to
+register it for one run. Install the optional dependency with
+`uv sync --extra nemo-relay`. The complete runnable example is
+[`examples/quickstart/15_nemo_relay.py`](../examples/quickstart/15_nemo_relay.py).
+
+```python
+from nooa.nemo_relay_middleware import nemo_relay_scope
+
+async with nemo_relay_scope(agent, "research"):
+    result = await agent.research(topic)
+```
 
 ## Responsibility boundary
 
@@ -35,17 +42,63 @@ Keep one authoritative representation. Do not store independently editable
 copies of the same answer in both `content` and `parts`. Middleware editing the
 canonical representation must understand its format.
 
-Relay provides the codec extension mechanism. Its built-in request codec can
-preserve unfamiliar messages as `provider_native`. A small NOOA response codec
-derives normalized text, calls and usage for observability and ATIF. Derived
-inspection views do not become a second execution result.
+Request intercepts edit canonical JSON directly. A small NOOA response codec
+derives normalized text, calls and usage for Relay observability and ATIF.
+Generic middleware expecting assistant messages with only `content` needs to
+understand the ordered-parts format. Derived inspection views do not become a
+second execution result.
 
 The complete event archive, agent and runtime objects need not be sent to Relay.
 Only the conversation and operation inputs being used by the intercepted call
 belong at this boundary. Executable tools and output-model classes remain local;
-their schemas can be exposed as JSON. Routing and schema edits require explicit
-translation into the underlying client contract; merely exposing them does not
-implement those edits.
+their schemas are exposed as inspection data. Model routing and HTTP-header
+edits are forwarded to the effective client; that client and context view remain
+the objects selected by NOOA.
+
+## Wire format and request edits
+
+An LLM request exposes these authoritative fields:
+
+| Location | Meaning |
+| --- | --- |
+| `request.headers` | HTTP `extra_headers`, including edits and deletions |
+| `request.content.model` | Model override for the effective client |
+| `request.content.messages` | Conversation dictionaries, canonical assistant parts and cache markers |
+| `request.content.params` | Parameter names mapped to JSON/reference envelopes |
+| `request.content.event_ids` | History IDs represented by the messages, used by compaction |
+| `request.content.schemas` | Descriptive tool/output schemas; edits here do not change execution |
+
+Original credentials stay local. Middleware removing history content also
+updates `event_ids`; NOOA does not infer compaction coverage from edited text.
+Parameter edits and deletions replace the explicit per-call parameters. Client
+defaults still apply through normal NOOA client behavior. Executable `tools` and
+`output_model` values use local references; retaining, omitting or selecting
+those values controls execution. A schema alone cannot recreate Python code or
+a model class.
+
+The returned LLM object carries `parts`, `replay_scope`, `finish_reason`,
+`model_name`, normalized `usage`, generation metadata and envelopes for live
+`parsed` and `raw_response` values. A synthetic response can omit optional
+fields. For example, a Predict method expecting `{"answer": 42}` can consume:
+
+```python
+{"parts": [{"kind": "text", "text": '{"answer": 42}'}]}
+```
+
+Python requests expose `code` and `params`, with an envelope for each parameter.
+They represent a complete cell, not each helper called inside that cell. The
+returned native `nemo.relay.tool_result@1` wrapper contains:
+
+- `content`: bounded readable presentation.
+- `is_error`: whether the cell failed or was cancelled.
+- `result`: the execution record, including `has_return`, enveloped
+  `returned_value`, `stdout`, `stderr`, `error` and `defined_methods`, plus
+  ordinary flags and media fields. A `return_result()` signal is represented as
+  `{"kind": "return_result", "result": <envelope>}`.
+
+To replace an inline CodeAct completion with 99, an execution intercept can set
+that signal's `result` to `{"kind": "json", "value": {"result": 99}}` and update
+the presentation. A malformed result raises the usual decoding/validation error.
 
 ## Local Python values
 
@@ -106,11 +159,18 @@ Relay's sanitize-response guardrails affect telemetry. Execution intercepts
 control the result returned to NOOA. Original exceptions should remain visible
 to execution middleware; applications choose their Relay redaction policy.
 
-Use Relay's native result wrapper for readable tool observations. Its `result`
-is execution data and `content` is presentation. Middleware changing both
-updates both explicitly. Native ATIF still misattributes observations in some
-interleaved sequences, so verified attribution corrections remain necessary.
-Schema validation alone does not establish correct call/observation ownership.
+Use `await export_nemo_relay_atif(exporter)` to flush events and obtain readable
+ATIF. The helper uses sanitized data and correlates unique model-issued call
+IDs to repair native interleaved observation placement. It does not guess
+ownership for missing/repeated IDs or host-generated prefill cells. Direct
+`exporter.export_json()` retains native placement. Schema validation alone does
+not establish correct call/observation ownership.
+
+Relay receives opaque provider data as well as readable text. Sanitization is
+application policy. Scope-end event sanitizers cover both raw canonical data and
+the derived `category_profile.annotated_response`; sanitizing just one copy can
+leave the other in telemetry. Returning `None` from a sanitize-response guardrail
+omits its observability payload without changing the actual operation result.
 
 The accepted scope behavior is documented separately in the current
 `nemo_relay_scope()` API: isolated task boundaries preserve trace parentage but
@@ -118,11 +178,11 @@ do not transfer every scope-local registration. Shared policies should use the
 supported shared registration mechanism. The adapter does not promise stronger
 inheritance than Relay provides.
 
-## Criteria for adopting the POC
+## Validation
 
-The POC should demonstrate lossless provider continuation, authoritative Relay
-returns, identity-preserving local references, isolated concurrent operations,
-bounded callback cleanup and reference release. Verification includes native
-Relay tests, real CodeAct and Predict runs, and ATIF schema and semantic checks.
-Code size is a measurement, not a reason to drop these ordinary lifecycle and
-serialization responsibilities.
+The native Relay suites cover lossless provider continuation, authoritative
+returns, reference identity and release, concurrent operations, cancellation,
+registration and scope restoration. Run `uv run --extra nemo-relay pytest`.
+The opt-in live test in `tests/integration/test_nemo_relay_live.py` covers actual
+CodeAct/Predict calls, a cyclic live object, replacement results and cache bypass.
+Its artifacts are also checked for ATIF schema and model/tool ownership.

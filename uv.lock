@@ -1529,7 +1529,6 @@ dependencies = [
     { name = "httpx" },
     { name = "litellm" },
     { name = "openinference-instrumentation-litellm" },
-    { name = "packaging" },
     { name = "pydantic" },
     { name = "urllib3" },
 ]
@@ -1646,7 +1645,6 @@ requires-dist = [
     { name = "openshell", marker = "extra == 'sandbox'" },
     { name = "opentelemetry-api", marker = "extra == 'tracing'", specifier = ">=1.20.0" },
     { name = "opentelemetry-sdk", marker = "extra == 'tracing'", specifier = ">=1.20.0" },
-    { name = "packaging", specifier = ">=26.3" },
     { name = "pillow", marker = "extra == 'arc'", specifier = ">=10.0" },
     { name = "pydantic", specifier = ">=2.14.2" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'mcp'", specifier = ">=2.15.1" },

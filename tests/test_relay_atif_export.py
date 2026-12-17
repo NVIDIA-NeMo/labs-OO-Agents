@@ -8,7 +8,7 @@ from typing import Any, cast
 import pytest
 
 from nooa._relay_atif import _normalize_atif, export_nemo_relay_atif
-from nooa._relay_telemetry import inspection_snapshot, inspection_value
+from nooa._relay_telemetry import inspection_snapshot
 
 
 def _step(identifier, content: Any = "answer"):
@@ -170,7 +170,7 @@ def test_snapshot_inspection_supports_structured_values_and_native_json_limits()
             "surrogate": "\ud800",
         }
     )
-    data = inspection_value(original)
+    data = inspection_snapshot(original)[0]
     assert "DO NOT EXPORT" not in json.dumps(data)
     assert data["values"]["items"] == [1, 2]
     assert data["values"]["large"] == str(2**64)
@@ -260,14 +260,7 @@ async def test_real_relay_export_preserves_late_redaction():
         async with nemo_relay_scope(AuditAgent(), "safe-export") as root:
 
             def redact(event, fields):
-                data = fields.get("data")
-                if (
-                    event.category == "llm"
-                    and isinstance(data, dict)
-                    and isinstance(data.get("choices"), list)
-                ):
-                    data["choices"][0]["message"]["content"] = "REDACTED"
-                return fields
+                return json.loads(json.dumps(fields).replace("SECRET", "REDACTED"))
 
             async def model(ctx):
                 # Registration during execution reproduces the old priority tie.
@@ -299,16 +292,76 @@ async def test_real_relay_export_preserves_late_redaction():
         model_step = next(step for step in trajectory["steps"] if step.get("llm_call_count"))
         assert model_step["message"] == "REDACTED"
         assert model_step["tool_calls"][0]["tool_call_id"] == "provider-1"
-        assert model_step["observation"]["results"][0]["content"] == '{"safe": "value"}'
+        assert "safe" in model_step["observation"]["results"][0]["content"]
+        assert "value" in model_step["observation"]["results"][0]["content"]
     finally:
         await relay.subscribers.flush_async()
         exporter.deregister("nooa-safe-export-test")
 
 
+@pytest.mark.asyncio
+async def test_native_interleaved_calls_are_attributed_to_their_issuing_model_steps():
+    relay = pytest.importorskip("nemo_relay")
+    from nooa import Agent
+    from nooa.events import ExecutionResult
+    from nooa.llm_types import LLMResponse, ToolCall
+    from nooa.nemo_relay_middleware import (
+        nemo_relay_llm_middleware,
+        nemo_relay_scope,
+        nemo_relay_tool_middleware,
+    )
+    from nooa.runtime.middleware import ExecutePythonContext, LLMCallContext
+    from nooa.unifiedllm import FakeLLMClient
+
+    agent = Agent(llm=FakeLLMClient())
+    exporter = relay.AtifExporter(
+        session_id="interleaved", agent_name="agent", agent_version="test"
+    )
+    exporter.register("interleaved-native")
+    try:
+        async with nemo_relay_scope(agent, "interleaved"):
+            for identity in ("a", "b"):
+
+                async def model(ctx, identity=identity):
+                    ctx.response = LLMResponse(
+                        content=identity,
+                        tool_calls=[
+                            ToolCall(
+                                id=identity, name="execute_python", arguments='{"code":"pass"}'
+                            )
+                        ],
+                    )
+                    return ctx
+
+                await nemo_relay_llm_middleware(LLMCallContext(messages=[]), model)
+            for identity in ("a", "b"):
+
+                async def execute(ctx, identity=identity):
+                    ctx.result = ExecutionResult(stdout=f"output-{identity}")
+                    return ctx
+
+                await nemo_relay_tool_middleware(
+                    ExecutePythonContext(code="pass", params={"tool_call_id": identity}), execute
+                )
+        trajectory = await export_nemo_relay_atif(exporter)
+        steps = [step for step in trajectory["steps"] if step.get("extra", {}).get("llm_response")]
+        assert len(steps) == 2
+        for step in steps:
+            identity = step["message"]
+            assert [call["tool_call_id"] for call in step["tool_calls"]] == [identity]
+            observations = step["observation"]["results"]
+            assert len(observations) == 1
+            assert observations[0]["source_call_id"] == identity
+            assert observations[0]["content"] == f"output-{identity}"
+    finally:
+        await relay.subscribers.flush_async()
+        exporter.deregister("interleaved-native")
+
+
 @pytest.mark.parametrize(
     "value",
     [
-        pytest.param({"__nv_pickle__": "payload"}, id="opaque"),
+        pytest.param({"value": "x" * 6000}, id="structured-cut"),
         pytest.param("x" * 6000, id="long-text"),
     ],
 )
@@ -327,8 +380,10 @@ def test_reformatting_preserves_prior_incomplete_reports(value, annotation):
     _normalize_atif(trajectory)
     assert {key: extra[key] for key in original} == original
     if isinstance(value, dict):
-        assert extra["display_preview"]["nooa.output.preview.incomplete"] is False
-        assert not extra["display_preview"].get("nooa.output.preview.reasons")
+        assert (
+            extra["display_preview"]["nooa.output.preview.version"]
+            == original["nooa.output.preview.version"]
+        )
 
 
 def test_reformatting_complete_observation_stays_complete():

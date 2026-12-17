@@ -1,25 +1,21 @@
-"""Experimental Relay adapter. Not imported by NOOA's production integration."""
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Lossless Relay conversation data and operation-local Python values."""
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
 from math import isfinite
 from typing import Any
 from uuid import uuid4
 
-import nemo_relay as relay
-
-from nooa._relay_telemetry import inspection_snapshot
+from nooa._relay_telemetry import _bridge_json, inspection_snapshot
 from nooa.events import _NO_RETURN, ExecutionResult
-from nooa.llm_types import CacheBoundary, LLMResponse
-from nooa.nemo_relay_middleware import nemo_relay_agent_call_middleware
-from nooa.snapshot import capture, render_python
+from nooa.llm_types import CacheBoundary, LLMResponse, LLMUsage
+from nooa.snapshot import Limits, Text, capture, render_output, render_python
 from nooa.strategies.codeact import _ReturnResultSignal
 
-from .callbacks import execute_with_cleanup
 
-
-class Values:
+class LocalValues:
     """Keep whole Python values alive during one intercepted operation.
 
     A reference is a transport mechanism, not durable serialization. Middleware
@@ -114,10 +110,19 @@ def encode_response(response, values):
 
 
 def decode_response(data, values):
-    response = LLMResponse.model_validate(data)
-    response.parsed = values.decode(data.get("parsed", Values.json(None)))
-    response.raw_response = values.decode(data.get("raw_response", Values.json(None)))
+    response = _response(data)
+    response.parsed = values.decode(data.get("parsed", LocalValues.json(None)))
+    response.raw_response = values.decode(data.get("raw_response", LocalValues.json(None)))
     return response
+
+
+def _response(data):
+    # The wire usage is already normalized; don't normalize zero-valued fields
+    # a second time through LLMResponse's provider-input adapter.
+    data = dict(data)
+    if data.get("usage") is not None:
+        data["usage"] = LLMUsage.model_validate(data["usage"])
+    return LLMResponse.model_validate(data)
 
 
 class NooaCodec:
@@ -128,7 +133,7 @@ class NooaCodec:
     """
 
     def decode_response(self, data):
-        response = LLMResponse.model_validate(data)
+        response = _response(data)
         usage = response.usage
         completion = {
             "model": response.model_name,
@@ -149,62 +154,9 @@ class NooaCodec:
                 "completion_tokens_details": {"reasoning_tokens": usage.reasoning_tokens},
                 "cache_creation_input_tokens": usage.cache_write_input_tokens,
             }
+        import nemo_relay as relay  # type: ignore[import]
+
         return relay.codecs.OpenAIChatCodec().decode_response(completion)
-
-
-async def llm_middleware(ctx, nxt):
-    with Values() as values:
-        return await _llm_operation(ctx, nxt, values)
-
-
-async def _llm_operation(ctx, nxt, values):
-    # Credentials and the executable output contract stay local. Other live
-    # parameters have references; serializable parameters travel in full.
-    local = {
-        key: value
-        for key, value in ctx.params.items()
-        if key in {"api_key", "api_base", "base_url", "output_model", "tools"}
-    }
-    params = {key: values.encode(value) for key, value in ctx.params.items() if key not in local}
-    tools = [
-        {
-            "name": tool.name,
-            "description": tool.description,
-            "parameters": tool.get_parameter_schema(),
-        }
-        for tool in (local.get("tools") or [])
-    ]
-    request = relay.LLMRequest(
-        {},
-        {
-            "model": ctx.client.model if ctx.client else "prototype",
-            "messages": [encode_message(message) for message in ctx.messages],
-            "params": params,
-            "tool_schemas": tools,
-            "output_schema": local["output_model"].model_json_schema()
-            if local.get("output_model")
-            else None,
-        },
-    )
-
-    async def execute(request):
-        ctx.messages = [decode_message(message) for message in request.content["messages"]]
-        ctx.params = {
-            **local,
-            **{key: values.decode(value) for key, value in request.content["params"].items()},
-        }
-        completed = await nxt(ctx)
-        return encode_response(completed.response, values)
-
-    codec = NooaCodec()
-    result = await execute_with_cleanup(
-        lambda callback: relay.llm.execute(
-            "nooa", request, callback, codec=relay.codecs.OpenAIChatCodec(), response_codec=codec
-        ),
-        execute,
-    )
-    ctx.response = decode_response(result, values)
-    return ctx
 
 
 def encode_execution(result, values):
@@ -213,7 +165,6 @@ def encode_execution(result, values):
         for key in (
             "stdout",
             "stderr",
-            "truncation_reasons",
             "explicit_return",
             "images",
             "wrapper_line_offset",
@@ -221,6 +172,8 @@ def encode_execution(result, values):
         )
     }
     data["has_return"] = result.has_return
+    for field in ("stdout", "stderr"):
+        data[field] = values.encode(getattr(result, field))
     data["returned_value"] = values.encode(result.returned_value) if result.has_return else None
     data["error"] = values.encode(result.error)
     if isinstance(result.signal, _ReturnResultSignal):
@@ -228,13 +181,15 @@ def encode_execution(result, values):
     else:
         data["signal"] = values.encode(result.signal)
     data["defined_methods"] = (
-        values.encode(result.defined_methods) if result.defined_methods else Values.json({})
+        values.encode(result.defined_methods) if result.defined_methods else LocalValues.json({})
     )
     return data
 
 
 def decode_execution(data, values):
     data = dict(data)
+    for field in ("stdout", "stderr"):
+        data[field] = values.decode(data[field])
     data["returned_value"] = (
         values.decode(data["returned_value"]) if data.pop("has_return") else _NO_RETURN
     )
@@ -245,66 +200,25 @@ def decode_execution(data, values):
         if isinstance(signal, dict) and signal.get("kind") == "return_result"
         else values.decode(signal)
     )
-    data["defined_methods"] = values.decode(data.get("defined_methods", Values.json({})))
+    data["defined_methods"] = values.decode(data.get("defined_methods", LocalValues.json({})))
     return ExecutionResult.model_validate(data)
 
 
 def tool_payload(result, values):
     """Relay's native readable-result envelope, separate from executable data."""
     visible = result.stdout
-    if result.signal is not None:
+    if result.error is not None:
+        visible = result.error
+    elif result.signal is not None:
         visible = getattr(result.signal, "result", result.signal)
     elif result.has_return:
         visible = result.returned_value
+    snapshot = capture(visible, Limits(max_chars=4096))
     return {
         "schema": "nemo.relay.tool_result@1",
-        "content": render_python(capture(visible)),
+        "content": _bridge_json(
+            render_output(snapshot) if isinstance(snapshot, Text) else render_python(snapshot)
+        ),
         "result": encode_execution(result, values),
         "is_error": not result.success,
     }
-
-
-async def tool_middleware(ctx, nxt):
-    with Values() as values:
-        return await _tool_operation(ctx, nxt, values)
-
-
-async def _tool_operation(ctx, nxt, values):
-
-    async def execute(request):
-        ctx.code = request["code"]
-        ctx.params = {key: values.decode(value) for key, value in request["params"].items()}
-        completed = await nxt(ctx)
-        return relay.ToolExecutionResult(tool_payload(completed.result, values))
-
-    result = await execute_with_cleanup(
-        lambda callback: relay.tools.execute(
-            "execute_python",
-            {
-                "code": ctx.code,
-                "params": {key: values.encode(value) for key, value in ctx.params.items()},
-            },
-            callback,
-            tool_call_id=ctx.params.get("tool_call_id") or None,
-        ),
-        execute,
-    )
-    ctx.result = decode_execution(result.result["result"], values)
-    return ctx
-
-
-@contextmanager
-def installed(agent):
-    """Reuse production method scopes; replace only the two data adapters."""
-    with ExitStack() as cleanup:
-        for kind, fn in (
-            ("agent_call", nemo_relay_agent_call_middleware),
-            ("llm_call", llm_middleware),
-            ("execute_python", tool_middleware),
-        ):
-            cleanup.callback(agent.event_manager.intercept(kind, fn))
-        with (
-            relay.use_scope_stack(relay.create_scope_stack()),
-            relay.scope.scope("codec-prototype", relay.ScopeType.Agent),
-        ):
-            yield
