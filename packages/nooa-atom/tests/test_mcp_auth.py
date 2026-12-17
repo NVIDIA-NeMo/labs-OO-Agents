@@ -329,17 +329,20 @@ async def test_repeated_401_after_refresh_does_not_refresh_again(alternate_serve
     assert issuer.grant_attempts == ["authorization_code", "refresh_token", "authorization_code"]
 
 
-async def test_legacy_cache_gets_issuer_binding_after_refresh(alternate_server, tmp_path):
+async def test_legacy_cache_without_issuer_binding_signs_in_again(alternate_server, tmp_path):
+    """A refresh token with no recorded issuer is never refreshed: nothing proves who issued it."""
     resource, issuer = alternate_server
     tokens = tmp_path / "tokens.json"
     await _sign_in(resource, tokens)
     data = json.loads(tokens.read_text())
-    data[resource.url].pop("issuer")
+    data[resource.url].pop("issuer")  # neither the token nor its registration is bound
+    data[resource.url]["client_info"].pop("issuer", None)
     data[resource.url]["expires_at"] = 0
     tokens.write_text(json.dumps(data))
     issuer.expire_all_tokens()
-    signin = PastedSignIn(timeout=0.2)
-    assert await asyncio.wait_for(_tool_names(_client(resource, signin, tokens)), 5) == ["echo"]
+    signin = await _sign_in(resource, tokens)  # a new sign-in, not a refresh
+    assert signin.url.startswith(f"{issuer.base}/authorize?")
+    assert "refresh_token" not in issuer.grant_attempts
     saved_issuer = FileTokenStorage(resource.url, tokens).get_issuer()
     assert oauth_utils.issuers_match(saved_issuer, issuer.base)
 
@@ -366,8 +369,10 @@ async def test_discovery_rejects_unsafe_refresh_without_sending_credentials(tmp_
         )
     )
     storage._update(expires_at=0)
-    if failure == "bound_issuer":
-        storage._update(issuer="https://previous-issuer.example/tenant")
+    # Bound tokens: an unbound refresh token is never refreshed at all.
+    storage._update(
+        issuer="https://previous-issuer.example/tenant" if failure == "bound_issuer" else issuer
+    )
     requests = []
 
     def respond(request):
@@ -402,7 +407,10 @@ async def test_discovery_rejects_unsafe_refresh_without_sending_credentials(tmp_
     assert not provider.context.lock.locked()
 
 
-async def test_runtime_expiry_refresh_uses_sdk_client_auth_and_discovered_endpoint(tmp_path):
+@pytest.mark.parametrize("bound", [True, False])
+async def test_runtime_expiry_refresh_uses_sdk_client_auth_and_discovered_endpoint(tmp_path, bound):
+    """A token and registration bound to the issuer refresh there; an unbound legacy pair never
+    sends a refresh POST (it must sign in again)."""
     url = "https://resource.example/mcp"
     issuer = "https://issuer.example/tenant"
     token_endpoint = "https://issuer.example/tenant/exchange"
@@ -413,16 +421,18 @@ async def test_runtime_expiry_refresh_uses_sdk_client_auth_and_discovered_endpoi
             client_secret="test-secret",
             redirect_uris=["http://localhost/callback"],
             token_endpoint_auth_method="client_secret_basic",
+            issuer=issuer if bound else None,
         )
     )
-    await storage.set_tokens(
-        OAuthToken(
-            access_token="test-access",
-            refresh_token="test-refresh",
-            token_type="Bearer",
-            expires_in=3600,
+    with storage.bind_token_writes(issuer if bound else None):
+        await storage.set_tokens(
+            OAuthToken(
+                access_token="test-access",
+                refresh_token="test-refresh",
+                token_type="Bearer",
+                expires_in=3600,
+            )
         )
-    )
     methods = []
 
     def respond(request):
@@ -461,7 +471,7 @@ async def test_runtime_expiry_refresh_uses_sdk_client_auth_and_discovered_endpoi
             time.time() - 1
         )  # Simulate this provider's clock expiring.
         await client.get(url)
-    assert methods.count("POST") == 1
+    assert methods.count("POST") == (1 if bound else 0)
     assert signin.url is None
 
 
@@ -524,7 +534,7 @@ async def test_cancelled_discovery_releases_lock_and_concurrent_requests_refresh
             expires_in=1,
         )
     )
-    storage._update(expires_at=0)
+    storage._update(expires_at=0, issuer=issuer)
     entered = asyncio.Event()
     resume = asyncio.Event()
     refreshes = []
@@ -755,14 +765,15 @@ async def test_cancelled_native_sdk_step_up_preserves_refresh_binding_on_restart
             token_endpoint_auth_method="none",
         )
     )
-    await storage.set_tokens(
-        OAuthToken(
-            access_token="old-access",
-            refresh_token="old-refresh",
-            token_type="Bearer",
-            expires_in=3600,
+    with storage.bind_token_writes("https://old-issuer.example/tenant"):
+        await storage.set_tokens(
+            OAuthToken(
+                access_token="old-access",
+                refresh_token="old-refresh",
+                token_type="Bearer",
+                expires_in=3600,
+            )
         )
-    )
     posts = []
     step_up = True
 

@@ -488,6 +488,10 @@ def create_mcp_client(
     """
     if url is None and command is None:
         raise ValueError("Either url or command must be provided")
+    if transport not in ("stdio", "sse", "streamable-http"):
+        raise ValueError(
+            f"Unsupported transport type: {transport}. Use 'stdio', 'sse', or 'streamable-http'"
+        )
     if (auth is not None or signin is not None) and transport == "stdio":
         raise ValueError("auth applies to the HTTP transports only")
     if signin is not None:

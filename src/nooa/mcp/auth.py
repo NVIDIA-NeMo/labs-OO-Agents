@@ -143,8 +143,8 @@ class FileTokenStorage:
         # one on the MCP server's own origin.
         self._client_issuer = authorization_server or _origin_issuer(server_url)
         self.redirect_uri = redirect_uri
-        self._token_write: ContextVar[tuple[str | None, dict[str, Any]] | None] = ContextVar(
-            "mcp_token_write", default=None
+        self._token_write: ContextVar[tuple[str | None, str | None, dict[str, Any]] | None] = (
+            ContextVar("mcp_token_write", default=None)
         )
 
     def _read(self) -> dict[str, Any]:
@@ -217,14 +217,18 @@ class FileTokenStorage:
             return self._update_locked(**fields)
 
     @contextmanager
-    def bind_token_writes(self, issuer: str | None):
+    def bind_token_writes(self, issuer: str | None, client_id: str | None = None):
         """Bind an SDK token save and capture its exact published snapshot.
+
+        ``client_id``: the client the tokens were issued to. The save is refused
+        (``TokenRegistrationChanged``) when the stored registration is another
+        client's by then (a concurrent sign-in registered again).
 
         This context holds no file lock. ContextVar isolates providers sharing
         storage, and set_tokens takes the short transaction only when saving.
         """
         saved: dict[str, Any] = {}
-        token = self._token_write.set((issuer, saved))
+        token = self._token_write.set((issuer, client_id, saved))
         try:
             yield saved
         finally:
@@ -319,14 +323,24 @@ class FileTokenStorage:
         return issuer if isinstance(issuer, str) else None
 
     async def set_tokens(self, tokens: OAuthToken) -> None:
-        expires_at = time.time() + tokens.expires_in if tokens.expires_in else None
+        # ``expires_in=0`` is an immediate deadline; only an omitted one means none.
+        expires_at = time.time() + tokens.expires_in if tokens.expires_in is not None else None
         fields = {"tokens": tokens.model_dump(mode="json"), "expires_at": expires_at}
         binding = self._token_write.get()
         if binding and binding[0] is not None:
             fields["issuer"] = binding[0]
-        entry = await self.update(**fields)
+        async with self._async_transaction():
+            if binding and binding[1] is not None:
+                current = self._client_from_entry(self._entry())
+                if current is None or current.client_id != binding[1]:
+                    # Tokens are stored only with the registration that obtained them.
+                    raise TokenRegistrationChanged(
+                        "Another sign-in replaced the client registration meanwhile; "
+                        "these tokens were not saved"
+                    )
+            entry = self._update_locked(**fields)
         if binding:
-            binding[1]["entry"] = entry
+            binding[2]["entry"] = entry
 
     async def get_client_info(self) -> OAuthClientInformationFull | None:
         return self._client_from_entry(self._entry())
@@ -391,6 +405,10 @@ def same_state(expected: str | None, state: str | None) -> bool:
     if not expected or not state:
         return False
     return hmac.compare_digest(expected.encode(), state.encode())
+
+
+class TokenRegistrationChanged(OAuthFlowError):
+    """A token response belongs to a client registration that is no longer the stored one."""
 
 
 class SignInTimeoutError(TimeoutError):
@@ -465,6 +483,8 @@ class PastedSignIn:
         self._waiting = False
         # The loopback listener catching this sign-in's redirect, if any.
         self.listener: LoopbackCallback | None = None
+        # When the current flow's link was handed out: ``timeout`` counts from there.
+        self._started: float | None = None
         # A URL-mode sign-in was tried for this handler pair (only its first one).
         self.url_mode_tried = False
         self._budgets: dict[asyncio.Timeout, float] = {}
@@ -495,8 +515,24 @@ class PastedSignIn:
         # its own pasted address, never the previous flow's code and state.
         if self._pasted.done():
             self._pasted = concurrent.futures.Future()
+        self._started = time.monotonic()
         self.url = url
         self.url_ready.set()
+
+    def _remaining(self) -> float:
+        """Seconds left of this flow's ``timeout`` (one deadline from ``redirect`` on)."""
+        if self._started is None:
+            return self._timeout
+        return max(0.0, self._timeout - (time.monotonic() - self._started))
+
+    def _timed_out(self) -> SignInTimeoutError:
+        self.cancel()
+        minutes = self._timeout / 60
+        waited = f"{minutes:g} minutes" if minutes >= 1 else f"{self._timeout:g} seconds"
+        return SignInTimeoutError(
+            f"the sign-in was not finished within {waited}; approve or connect the "
+            "server again for a new sign-in link"
+        )
 
     async def callback(self) -> AuthorizationCodeResult:
         self._waiting = True
@@ -510,17 +546,11 @@ class PastedSignIn:
                 budget.reschedule(None)
         try:
             code, state, issuer = await asyncio.wait_for(
-                asyncio.shield(asyncio.wrap_future(self._pasted)), self._timeout
+                asyncio.shield(asyncio.wrap_future(self._pasted)), self._remaining()
             )
             return AuthorizationCodeResult(code=code, state=state, iss=issuer)
         except TimeoutError:
-            self.cancel()
-            minutes = self._timeout / 60
-            waited = f"{minutes:g} minutes" if minutes >= 1 else f"{self._timeout:g} seconds"
-            raise SignInTimeoutError(
-                f"the sign-in was not finished within {waited}; approve or connect the "
-                "server again for a new sign-in link"
-            ) from None
+            raise self._timed_out() from None
         except asyncio.CancelledError:
             self.cancel()
             raise
@@ -797,7 +827,11 @@ class BrowserSignIn(PastedSignIn):
         opened = False
         if self._browser_open is not None:
             try:
-                opened = await self._browser_open(url)
+                # The hook's time counts against the sign-in's one deadline.
+                async with asyncio.timeout(self._remaining()):
+                    opened = await self._browser_open(url)
+            except TimeoutError:
+                raise self._timed_out() from None
             except Exception as exc:
                 logger.warning("browser_open hook failed: %s", type(exc).__name__)
         if not opened and self._open_browser:
@@ -890,6 +924,8 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         self.authorization_server = authorization_server
         self.interactive = interactive
         self._checked_metadata: Any = None
+        # HTTP status of the last refresh that failed without refusing the credentials.
+        self._refresh_failed_status: int | None = None
 
     def _select_authorization_server(self, advertised: list[str]) -> str:
         """The pinned authorisation server if one is set (it must be advertised), else the
@@ -966,7 +1002,19 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         # snapshot, not tokens from A and registration/expiry from B.
         entry = storage._entry()
         self._credentials_entry = entry
-        self.context.current_tokens = storage._tokens_from_entry(entry)
+        tokens = storage._tokens_from_entry(entry)
+        client = entry.get("client_info")
+        bound = isinstance(entry.get("issuer"), str) or (
+            isinstance(client, dict) and isinstance(client.get("issuer"), str)
+        )
+        if tokens is not None and tokens.refresh_token and not bound:
+            # A refresh token with no recorded issuer (an older cache: neither the
+            # token nor its registration is bound) is never refreshed: nothing
+            # proves which AS issued it. It signs in again.
+            tokens = tokens.model_copy(update={"refresh_token": None})
+            if not tokens.access_token:
+                tokens = None
+        self.context.current_tokens = tokens
         self.context.client_info = storage._client_from_entry(entry)
         expiry = entry.get("expires_at")
         self.context.token_expiry_time = expiry if isinstance(expiry, int | float) else None
@@ -1025,9 +1073,21 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
             [str(server) for server in metadata.authorization_servers]
         )
 
+    def _check_pin(self, issuer: str) -> None:
+        """Refuse ``issuer`` when another authorisation server is pinned (the no-PRM path)."""
+        pinned = self.authorization_server
+        if pinned and not _same_server(pinned, issuer):
+            raise OAuthFlowError(
+                f"MCP server {self.context.server_url!r} publishes no protected-resource "
+                f"metadata, so its own origin {issuer!r} would be the OAuth authorization "
+                f"server, not the configured {pinned!r}; refusing to use it."
+            )
+
     def _expected_issuer(self) -> str:
         """Validate before the SDK's automatic issuer-clearing/registration step."""
         expected = super()._expected_issuer()
+        if self.context.auth_server_url is None:
+            self._check_pin(expected)
         self._validate_cached_issuer(expected, refresh=False)
         return expected
 
@@ -1176,7 +1236,8 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
             issuer = (
                 str(self.context.oauth_metadata.issuer) if self.context.oauth_metadata else None
             )
-            with storage.bind_token_writes(issuer) as saved:
+            client_id = self.context.client_info.client_id if self.context.client_info else None
+            with storage.bind_token_writes(issuer, client_id) as saved:
                 refreshed = await super()._handle_refresh_response(response)
             if refreshed:
                 self._credentials_entry = saved["entry"]
@@ -1187,6 +1248,8 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                 # Retain the exact persisted deadline/scope/refresh token for
                 # a later connection, without an automatic refresh retry here.
                 self.context.clear_tokens()
+                self._initialized = False  # A later connection reloads the saved tokens.
+                self._refresh_failed_status = response.status_code
         else:
             refreshed = await super()._handle_refresh_response(response)
         # Reading/parsing/saving the response is part of the owning refresh.
@@ -1200,8 +1263,15 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
             issuer = (
                 str(self.context.oauth_metadata.issuer) if self.context.oauth_metadata else None
             )
-            with storage.bind_token_writes(issuer) as saved:
-                await super()._handle_token_response(response)
+            client_id = self.context.client_info.client_id if self.context.client_info else None
+            try:
+                with storage.bind_token_writes(issuer, client_id) as saved:
+                    await super()._handle_token_response(response)
+            except TokenRegistrationChanged:
+                # Another sign-in won; reload its registration and tokens next time.
+                self.context.clear_tokens()
+                self._initialized = False
+                raise
             self._credentials_entry = saved["entry"]
         else:
             await super()._handle_token_response(response)
@@ -1236,6 +1306,8 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         expected = self.context.auth_server_url or self.context.get_authorization_base_url(
             self.context.server_url
         )
+        if absent_prm:
+            self._check_pin(expected)
         # No PRM is not evidence that an alternate cached issuer moved to the
         # resource origin. Both bindings must match even for portable CIMD IDs.
         self._validate_cached_issuer(expected, refresh=True)
@@ -1267,18 +1339,32 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
     async def _guard_requests(
         self, request: httpx2.Request, flow: AsyncGenerator[httpx2.Request, httpx2.Response]
     ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        """Check each OAuth request (``_check_outgoing``) before it is sent."""
+        """Check each OAuth request (``_check_outgoing``) before it is sent, and that the
+        resource request carries the provider's bearer token only over HTTPS (or loopback)."""
         try:
             outgoing = await anext(flow)
             while True:
                 if outgoing is not request:
                     self._check_outgoing(outgoing)
+                elif self._carries_our_token(outgoing) and not _is_secure_url(str(outgoing.url)):
+                    raise OAuthFlowError(
+                        f"MCP server {_origin(str(outgoing.url)) or str(outgoing.url)!r} is not "
+                        "HTTPS; refusing to send it an OAuth access token."
+                    )
                 response = yield outgoing
                 outgoing = await flow.asend(response)
         except StopAsyncIteration:
             return
         finally:
             await flow.aclose()
+
+    def _carries_our_token(self, request: httpx2.Request) -> bool:
+        tokens = self.context.current_tokens
+        return bool(
+            tokens
+            and tokens.access_token
+            and request.headers.get("Authorization") == f"Bearer {tokens.access_token}"
+        )
 
     async def _guard_full_discovery(
         self,
@@ -1391,10 +1477,19 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                         await self._clear_tokens()
                         request.headers.pop("Authorization", None)
                     else:
+                        self._refresh_failed_status = None
                         refresh_response = yield await self._refresh_token()
                         if await self._handle_refresh_response(refresh_response):
                             self._add_auth_header(request)
                             response = yield request
+                        elif self._refresh_failed_status is not None:
+                            # A token endpoint outage, not a refused credential: report
+                            # it (the saved tokens reload on the next connection)
+                            # rather than start a sign-in.
+                            raise OAuthFlowError(
+                                "The OAuth token refresh failed: HTTP "
+                                f"{self._refresh_failed_status}; try again later."
+                            )
                         else:
                             request.headers.pop("Authorization", None)
                     # Here the SDK is still suspended at its RESOURCE yield:

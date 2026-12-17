@@ -197,8 +197,8 @@ def _check_authorization_server(issuer_id: str, metadata: dict[str, Any]) -> Non
     """Reject an authorization server whose metadata is not its own, or not served securely.
 
     RFC 8414 §3.3: the metadata's ``issuer`` must be the authorization server it
-    was fetched for (metadata without one is tolerated: it was fetched from that
-    server). Every endpoint must be HTTPS (or loopback http), and the token
+    was fetched for. It is required: metadata without one is refused (the MCP
+    SDK's metadata model cannot parse it either). Every endpoint must be HTTPS (or loopback http), and the token
     endpoint, which receives codes, secrets and refresh tokens, must be on the
     authorization server's own origin.
     """
@@ -208,9 +208,7 @@ def _check_authorization_server(issuer_id: str, metadata: dict[str, Any]) -> Non
             f"OAuth authorization server {auth_server!r} is not HTTPS; refusing to use it."
         )
     issuer = metadata.get("issuer")
-    if issuer is not None and (
-        not isinstance(issuer, str) or not _issuers_match(issuer, issuer_id)
-    ):
+    if not isinstance(issuer, str) or not _issuers_match(issuer, issuer_id):
         raise RuntimeError(
             f"OAuth authorization server metadata names issuer {issuer!r}, "
             f"not {issuer_id!r} (RFC 8414 §3.3); refusing to use it."

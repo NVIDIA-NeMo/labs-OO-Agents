@@ -2183,7 +2183,10 @@ class MCPManager:
         # and retries within the request; later it refreshes the token the same way.
         provider = None
         oauth: dict[str, Any] = {}
-        if transport != "stdio" and url:
+        # An explicit Authorization header is the caller's identity: no cached OAuth token
+        # may replace it (as in ``create_url_server``).
+        has_authorization = any(key.lower() == "authorization" for key in headers)
+        if transport != "stdio" and url and not has_authorization:
             signin = BrowserSignIn(
                 redirect_uri=oauth_redirect_uri,
                 open_browser=oauth_open_browser,

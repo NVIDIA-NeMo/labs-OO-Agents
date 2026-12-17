@@ -762,3 +762,171 @@ def test_create_from_server_signs_in_through_the_provider_and_never_again_on_a_c
         assert not any(url.endswith("/register") for url, _ in world.posts[1:])
     finally:
         asyncio.run(close_tool(tool))
+
+
+# --- #797 review follow-ups ----------------------------------------------------------------------
+
+
+async def test_a_zero_second_expiry_is_saved_as_expired(tmp_path):
+    storage = _storage(tmp_path)
+    await storage.set_tokens(
+        OAuthToken(access_token="a", refresh_token="r", token_type="Bearer", expires_in=0)
+    )
+
+    expiry = storage.get_token_expiry()
+    assert expiry is not None and expiry <= time.time()
+    assert (await storage.get_tokens()).access_token == ""  # refreshed, never sent
+
+
+async def test_an_unbound_legacy_refresh_token_is_never_refreshed(tmp_path):
+    """No recorded issuer: nothing proves which AS issued it, so it signs in again."""
+    storage = _storage(tmp_path)
+    await _seed_tokens(storage, AS, expired=True)
+    # An older cache: neither the token nor its registration records an issuer.
+    await storage.update(
+        issuer=None, client_info={**storage._entry()["client_info"], "issuer": None}
+    )
+    world, signin = World(), AutoSignIn()
+
+    with pytest.raises(SignInRequired):
+        await _get(oauth_provider(signin, storage, interactive=False), world)
+
+    assert world.posts == []
+    assert not any(_carries(request, "old-refresh", "earlier-secret") for request in world.seen)
+
+
+async def test_tokens_are_not_saved_with_a_registration_a_concurrent_sign_in_replaced(tmp_path):
+    storage = _storage(tmp_path)
+
+    class RacedSignIn(AutoSignIn):
+        async def redirect(self, url: str) -> None:
+            # Another provider registers again for this server while the person signs in here.
+            await storage.set_client_info(
+                OAuthClientInformationFull(
+                    client_id="client-b",
+                    redirect_uris=[DEFAULT_REDIRECT_URI],
+                    token_endpoint_auth_method="none",
+                    issuer=AS,
+                )
+            )
+            await super().redirect(url)
+
+    with pytest.raises(OAuthFlowError, match="replaced the client registration"):
+        await _get(oauth_provider(RacedSignIn(), storage), World())
+
+    entry = storage._entry()
+    assert entry["client_info"]["client_id"] == "client-b"
+    assert not entry.get("tokens")  # never client A's tokens with client B's registration
+
+
+async def test_the_browser_hook_counts_against_the_sign_in_timeout(tmp_path):
+    from nooa.mcp.auth import SignInTimeoutError
+
+    async def slow_browser(url: str) -> bool:
+        await asyncio.sleep(30)
+        return True
+
+    signin = BrowserSignIn(browser_open=slow_browser, open_browser=False, timeout=0.3)
+    provider = oauth_provider(signin, _storage(tmp_path))
+    provider.before_sign_in = lambda: signin.prepare(provider)
+
+    with pytest.raises(SignInTimeoutError):
+        await asyncio.wait_for(_get(provider, World()), 5)
+    assert signin.listener is not None and signin.listener.closed
+
+
+async def test_without_prm_a_pinned_as_refuses_the_servers_own_origin(tmp_path):
+    origin = "https://mcp.example"
+    world, signin = World(issuer=origin, prm={}), AutoSignIn()
+
+    with pytest.raises(OAuthFlowError, match="not the configured"):
+        await _get(oauth_provider(signin, _storage(tmp_path), authorization_server=AS), world)
+
+    assert world.posts == [] and signin.links == []
+
+
+async def test_without_prm_a_pinned_as_refuses_a_refresh_at_the_servers_own_origin(tmp_path):
+    origin = "https://mcp.example"
+    storage = _storage(tmp_path)
+    await _seed_tokens(storage, origin, expired=True)
+    world, signin = World(issuer=origin, prm={}), AutoSignIn()
+
+    with pytest.raises(OAuthFlowError, match="not the configured"):
+        await _get(oauth_provider(signin, storage, authorization_server=AS), world)
+
+    assert world.posts == [] and signin.links == []
+
+
+async def test_a_token_endpoint_outage_is_reported_and_the_next_connection_refreshes(tmp_path):
+    storage = _storage(tmp_path)
+    await _seed_tokens(storage, AS, expired=False)  # valid, but the server refuses it
+    world = World(refresh_status=503)
+    provider = oauth_provider(AutoSignIn(), storage, interactive=False)
+
+    with pytest.raises(OAuthFlowError, match="HTTP 503") as raised:
+        await _get(provider, world)
+    assert not isinstance(raised.value, SignInRequired)
+
+    world.refresh_status = 200  # the token endpoint is back
+    assert (await _get(provider, world)).status_code == 200
+    assert storage._entry()["tokens"]["access_token"] == world.good
+
+
+async def test_a_cached_token_is_never_sent_to_a_plain_http_mcp_server(tmp_path):
+    server = "http://mcp.example/mcp"
+    storage = _storage(tmp_path, server)
+    await _seed_tokens(storage, "http://mcp.example", expired=False)
+    world = World(server=server)
+
+    with pytest.raises(OAuthFlowError, match="not HTTPS"):
+        await _get(oauth_provider(AutoSignIn(), storage), world, server)
+
+    assert not any(request.headers.get("authorization") for request in world.seen)
+
+
+def test_an_unsupported_transport_with_signin_is_refused(tmp_path):
+    from nooa.mcp.client import create_mcp_client
+
+    signin = PastedSignIn()
+    provider = oauth_provider(signin, _storage(tmp_path))
+    with pytest.raises(ValueError, match="Unsupported transport"):
+        create_mcp_client("websocket", url=SERVER, auth=provider, signin=signin)  # type: ignore[arg-type]
+
+
+def test_as_metadata_without_an_issuer_is_refused():
+    metadata = _as_metadata(AS)
+    del metadata["issuer"]
+    with pytest.raises(RuntimeError, match="issuer"):
+        oauth._check_authorization_server(AS, metadata)
+
+
+def test_create_from_server_keeps_an_explicit_authorization_header(monkeypatch):
+    from nooa.mcp import MCPManager, close_tool
+    from nooa.mcp import client as client_module
+
+    asyncio.run(_seed_tokens(FileTokenStorage(SERVER), AS, expired=False))
+    world = World()
+    world.good = "callers-own"
+    original = httpx2.AsyncClient
+
+    def mocked(*args, **kwargs):
+        kwargs.pop("transport", None)
+        return original(*args, **kwargs, transport=httpx2.MockTransport(_mcp_world(world)))
+
+    monkeypatch.setattr(client_module.httpx2, "AsyncClient", mocked)
+
+    tool = MCPManager.create_from_server(
+        "svc",
+        url=SERVER,
+        transport="streamable-http",
+        headers={"authorization": "Bearer callers-own"},
+        discovery_timeout=timedelta(seconds=30),
+    )
+    try:
+        assert tool._tool_method_names == frozenset({"echo"})  # type: ignore[attr-defined]
+        assert world.posts == []
+        assert not any(
+            request.headers.get("authorization") == "Bearer old-access" for request in world.seen
+        )
+    finally:
+        asyncio.run(close_tool(tool))
