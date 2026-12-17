@@ -53,7 +53,6 @@ from nooa_atom.session.items import (
 )
 from nooa_atom.session.registry import DepthLimitError
 from nooa_atom.skills.manager import SkillManager
-from nooa_atom.tools.repo_tools import RepoTools
 
 with hidden:
     from nooa.agents import TokenBudgetSummarizer
@@ -123,8 +122,7 @@ class AtomAgentBase(InteractiveAgent):
 
     Inspect repository instructions and relevant code before editing. Preserve
     unrelated worktree changes. Use ``self.files`` for files, ``Shell()`` for
-    commands, the repo tools for definitions and references, and todos for
-    multi-step work. The repository root bounds repo searches.
+    commands (search with ``rg``), and todos for multi-step work.
 
     Delegate bounded, context-heavy work (exploration, diagnosis, review, an
     independently verifiable change) to a child session with its own history.
@@ -198,11 +196,10 @@ class AtomAgentBase(InteractiveAgent):
     _command_registry: Annotated[Any, hidden, nosnapshot]
     _system_messages_in: Annotated[Channel, hidden, nosnapshot]
     system_messages: Annotated[Any, nosnapshot]
-    repo: Annotated[RepoTools, nosnapshot]
     todo: TodoManager
     skill_writing: Annotated[SkillWriting, nosnapshot]
     skills: Annotated[SkillManager, nosnapshot]
-    # The workspace shell behind self.repo, skill_writing.run_tests() and
+    # The workspace shell behind skill_writing.run_tests() and
     # AtomAgent's self.files; it reports commands and edits as activity events.
     # The model runs its own commands in Shell()s, never in this one.
     _workspace_shell: Annotated[ActivityShellTools, hidden, nosnapshot]
@@ -266,11 +263,10 @@ class AtomAgentBase(InteractiveAgent):
         # SkillManager so its skills are in the registry (self.skills.search).
         skills_dir = libs_dir or get_project_dir("skills")
         # Built-in tools are installed only through the registry, which sets
-        # self.repo, self.todo and self.skill_writing. Assigning them here as
+        # self.todo and self.skill_writing. Assigning them here as
         # well would make register() report an overwrite.
         self.skills.registry.activate(
             {
-                "nemo.repo": RepoTools(root=self.cwd, session=self._workspace_shell.session),
                 "nemo.todo": TodoManager(),
                 "nemo.methodwriting": MethodWriting(),
             }
@@ -293,14 +289,15 @@ class AtomAgentBase(InteractiveAgent):
         # surface. Load them so hosts can expose ``@slash_command`` methods,
         # but leave them inactive until the user opts in with ``/skills``.
         # Memory integration is deferred; do not auto-load its entry point.
-        # Also ignore producers (core already sets ``self.producers``) and
-        # core's shell (the model runs commands in its own Shell()s).
+        # Also ignore producers (core already sets ``self.producers``),
+        # core's shell (the model runs commands in its own Shell()s) and
+        # nooa-cli's repo tools (Atom has no ``self.repo``; it searches with rg).
         loaded = set(self.skills.loaded())
         installed = []
         for name in self.skills.discovered():
             attr_name = name.rsplit(".", 1)[-1].replace("-", "_")
             if (
-                name in {"nemo.memory", "nemo.producers", "nemo.shell"}
+                name in {"nemo.memory", "nemo.producers", "nemo.shell", "nemo.repo"}
                 or name in loaded
                 or hasattr(self, attr_name)
             ):
@@ -313,7 +310,7 @@ class AtomAgentBase(InteractiveAgent):
         self.slash_commands = SlashCommandRegistry(self, skills_dirs=skills_dirs or ())
 
         self.context["python_cell_tools"] = Context(
-            doc(RepoTools, TodoManager, JobsApi, concise=True),
+            doc(TodoManager, JobsApi, concise=True),
             prefix=True,
         )
         self.context["todo_status"] = Context(expr="self.todo.status()")
@@ -384,11 +381,10 @@ class AtomAgentBase(InteractiveAgent):
             text = str(path).replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
             return escape(text[:159] + "…" if len(text) > 160 else text, quote=False)
 
-        cwd, root = shown(self.repo.cwd), shown(self.repo.root)
+        cwd = shown(self._workspace_shell.cwd)
         count = len(self.vars)
         return (
-            f"Working directory (already active for `self.files`, `self.repo` and new `Shell()`s; persists across cells and turns): {cwd}\n"
-            f"Repository root (the boundary for repo searches): {root}\n"
+            f"Working directory (already active for `self.files` and new `Shell()`s; persists across cells and turns): {cwd}\n"
             "Use relative paths; call `cd` only to intentionally change directories.\n"
             f"`self.v`: {count} persistent vars — list: `print(dict(self.vars))`; "
             "remove one: `del self.v.<name>`; clear all: `self.vars.clear()`"

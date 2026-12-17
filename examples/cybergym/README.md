@@ -74,8 +74,8 @@ scripts/setup.sh
 This creates a uv virtualenv, generates a local CyberGym API key in `.env`,
 installs and clones CyberGym, fetches the subset via Git LFS, pulls the matching
 Docker images, installs the runner from this example's frozen `uv.lock`, and
-builds the agent image with the pinned NOOA revision. The script is safe to
-re-run.
+builds the agent image with the pinned NOOA revision (see
+[NOOA revision](#nooa-revision)). The script is safe to re-run.
 
 The subset it installs:
 
@@ -180,3 +180,22 @@ Validate that single run with:
 ```bash
 scripts/validate.sh runs/logs
 ```
+
+## NOOA revision
+
+The agent image and the host runner install NOOA from one pinned commit. It is
+named in three places, which must move together:
+
+- `NOOA_COMMIT` in the [`Dockerfile`](Dockerfile) (both build stages),
+- the `nooa[tracing]` dependency in [`pyproject.toml`](pyproject.toml),
+- `uv.lock` (refresh it with `uv lock --upgrade-package nooa`).
+
+The code under `nooa_cybergym/` follows the NOOA API on `main`. When a framework
+change touches that code, move the pin to a commit that contains the change;
+otherwise the image is built with a NOOA that lacks the API and the agent fails
+at import. `tests/test_portfolio_main.py` checks that the three places agree.
+
+The results in the [technical report](Technical_Report.md) were produced with
+NOOA `8229922d7274628c9be83f745589b40852680d60`. To rebuild that agent, check
+out `18f5135d5660a50aea99030d11c298efa43320e1`, the last commit on `main` where
+this example ran on that revision.

@@ -702,6 +702,20 @@ logger = logging.getLogger(__name__)
 
 # How long a failed call waits for its session's holder to report why the session ended.
 _OWNER_REPORT_SECONDS = 2.0
+# A call to an HTTP session (SSE or streamable HTTP; stdio is never pinged: a dead process shows
+# as "Connection closed") idle longer than this (no call in flight and none ended since) waits
+# for a ping first: a transport may have lost an idle session and told nobody. Only a ping that
+# fails as a broken transport (``_breaks_session``) ends the session, and the call, not sent yet,
+# goes to a new one. A ping with no answer within ``_PING_SECONDS`` keeps it (a busy server is
+# alive): the calls go out on it, under their own timeout. A server's error answer to a ping (it
+# may not know ``ping``) keeps it too. A ping whose HTTP 401 the client's auth flow took over
+# (``SessionWatch.refused``: a refresh, perhaps a person's sign-in) has no deadline, as an opening
+# has none: its callers or a close end it.
+_IDLE_PING_SECONDS = 60.0
+_PING_SECONDS = 10.0
+# A legacy SSE session idle this long is pinged in the background, so that its stream does not
+# go quiet for the SDK's ``sse_read_timeout`` (5 minutes), which ends it. The same rules apply.
+_KEEPALIVE_SECONDS = 120.0
 # How long a close waits at least for a session to close before it cancels the teardown
 # (``_close_seconds``).
 _CLOSE_SECONDS = 5.0
@@ -744,13 +758,22 @@ class MCPCallNotSent(ConnectionError, RuntimeError):
 class MCPCallOutcomeUnknown(ConnectionError, RuntimeError):
     """A tool call was sent and failed without an answer: it may have run, and is not repeated."""
 
-    def __init__(self, server: str, tool: str, cause: str | BaseException) -> None:
+    def __init__(
+        self, server: str, tool: str, cause: str | BaseException, *, broke: bool = False
+    ) -> None:
         details = cause if isinstance(cause, str) else _describe_exceptions([cause])
         if isinstance(cause, MCPError) and cause.error.code == REQUEST_TIMEOUT:
             details += "; it may still be running, and the session goes on"
+        # ``broke``: the call's session ended under it (and takes no further call).
+        reachable = (
+            " The server is probably still reachable: the next call opens a new session."
+            if broke
+            else ""
+        )
         super().__init__(
             f"MCP server {server!r}: the call to {tool!r} failed ({details}); its outcome is "
-            "unknown, so it was not repeated. Check whether it took effect before calling it again."
+            f"unknown, so it was not repeated.{reachable} Check whether it took effect before "
+            "calling it again."
         )
         if isinstance(cause, BaseException):
             self.__cause__ = cause
@@ -821,6 +844,8 @@ class Session(Protocol):
     """The part of the MCP SDK's ``ClientSession`` a session owner uses."""
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any: ...
+
+    async def send_ping(self) -> Any: ...
 
 
 class Client(Protocol):
@@ -912,6 +937,16 @@ class _CallFinished:
 
 
 @dataclass(frozen=True, eq=False)
+class _Pinged:
+    """The ping of ``conn``'s idle session ended (``ping``: its task, ``_ping``), or, ``late``,
+    reached its deadline (``_PING_SECONDS``) unanswered."""
+
+    conn: _Conn
+    ping: asyncio.Task[BaseException | None]
+    late: bool = False
+
+
+@dataclass(frozen=True, eq=False)
 class _Refreshed:
     """The token refresh after ``refusal`` ended: the client to open on, or None if it failed."""
 
@@ -919,7 +954,14 @@ class _Refreshed:
     refusal: BaseException
 
 
-_Event = _CallCancelled | _Opened | _SessionLeft | _CallFinished | _Refreshed
+@dataclass(frozen=True, eq=False)
+class _KeepAlive:
+    """``conn``'s legacy SSE session may be idle long enough for a background ping."""
+
+    conn: _Conn
+
+
+_Event = _CallCancelled | _Opened | _SessionLeft | _CallFinished | _Pinged | _KeepAlive | _Refreshed
 
 
 # --- what an attempt says, and the owner's records -----------------------------------------------
@@ -957,6 +999,10 @@ class _Conn:
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     session: Session | None = None  # once it opened
     calls: set[_CallRecord] = field(default_factory=set)  # in flight on it
+    used: float = 0.0  # the owner loop's time it opened or its last call ended: idle since then
+    ping: asyncio.Task[BaseException | None] | None = None  # pinged before calls go out
+    refusals: int = 0  # the 401s its auth flow took over before the ping (``_refusals``)
+    keepalive: asyncio.TimerHandle | None = None  # the next background ping (legacy SSE)
 
 
 @dataclass(eq=False)
@@ -1093,6 +1139,9 @@ class _SessionOwner:
         self._pending: collections.deque[_CallRecord] = collections.deque()  # wait for a session
         self._records: dict[_Call, _CallRecord] = {}  # every call not answered yet
         self._refreshing: asyncio.Task[Client | None] | None = None
+        # Every ping not ended yet, also one given up (late, or its callers left) that still
+        # cleans up: a close waits for them.
+        self._pings: set[asyncio.Task[BaseException | None]] = set()
         self._closes: list[concurrent.futures.Future[object]] = []  # answered once closed
 
     # --- any thread --------------------------------------------------------------------------
@@ -1154,7 +1203,7 @@ class _SessionOwner:
     # --- the owner's thread: the one place the state changes ----------------------------------
 
     def _busy(self) -> bool:
-        return bool(self._conns or self._records or self._refreshing or self._closes)
+        return bool(self._conns or self._records or self._refreshing or self._pings or self._closes)
 
     def _take(self, item: Message | _Event) -> None:
         try:
@@ -1187,12 +1236,18 @@ class _SessionOwner:
                 self._close(item.future)
             case _Opened(conn=conn, session=session):
                 if conn is self._conn:  # else replaced or stopped while it opened
-                    conn.session = session
+                    conn.session, conn.used = session, asyncio.get_running_loop().time()
                     self._state = _State.OPEN
+                    if _transport(conn.client) == "sse":
+                        self._keep_alive(conn)
             case _SessionLeft(conn=conn, error=error):
                 self._left(conn, error)
             case _CallFinished(record=record, outcome=outcome):
                 self._finished(record, outcome)
+            case _Pinged(conn=conn, ping=ping, late=late):
+                self._pinged(conn, ping, late=late)
+            case _KeepAlive(conn=conn):
+                self._keep_alive(conn, due=True)
             case _Refreshed(client=client, refusal=refusal):
                 self._refreshed(client, refusal)
             case _:
@@ -1213,7 +1268,10 @@ class _SessionOwner:
             case _State.OPEN if self._pending:
                 self._send_pending()
             case _State.RETIRING | _State.RETIRED if not (
-                self._conns or self._refreshing or any(r.task for r in self._records.values())
+                self._conns
+                or self._refreshing
+                or self._pings
+                or any(r.task for r in self._records.values())
             ):
                 for future in self._closes:
                     _settle(future)
@@ -1229,6 +1287,14 @@ class _SessionOwner:
             self._drain(conn)
             for record in list(self._pending):
                 self._fail(record, MCPCallNotSent(self.server, record.call.name, failure))
+            return
+        if conn.ping is not None:
+            return  # the calls wait for the ping's answer (``_pinged``)
+        idle = asyncio.get_running_loop().time() - conn.used > _IDLE_PING_SECONDS
+        if not conn.calls and idle and _transport(conn.client) != "stdio":
+            # Idle: a transport may have lost the session and told nobody. Nothing is sent on it
+            # before its ping ended.
+            self._ping(conn)
             return
         while self._pending:
             record = self._pending.popleft()
@@ -1250,6 +1316,11 @@ class _SessionOwner:
         self._pending.remove(record)
         if not self._pending and self._state is _State.OPENING:
             self._drain(self._conn)
+        elif not self._pending and self._conn is not None and self._conn.ping is not None:
+            # Nobody waits for the ping any more: it stops (it may wait for a person to sign
+            # in), and the session stays; the next call pings it again.
+            _cancel_once(self._conn.ping)
+            self._conn.ping = None
 
     def _replace(self, client: Client) -> None:
         """New sessions open on ``client``: an opening stops (nothing was sent on it, and its
@@ -1272,7 +1343,11 @@ class _SessionOwner:
         token refresh stops; the sessions close (a bounded wait)."""
         self._closes.append(future)
         waiting = "the session was closed while it " + (
-            "waited for a token refresh" if self._refreshing else "opened"
+            "waited for a token refresh"
+            if self._refreshing
+            else "was pinged"
+            if self._conn is not None and self._conn.ping is not None
+            else "opened"
         )
         if self._refreshing is not None:
             self._refreshing.cancel()
@@ -1294,11 +1369,17 @@ class _SessionOwner:
             self._stop(conn)
             # A server that hangs can hold the teardown: a bounded wait, then it is cancelled.
             asyncio.get_running_loop().call_later(_close_seconds(), conn.task.cancel)
+        for ping in self._pings:
+            _cancel_once(ping)
+            # The same bound for a ping's cleanup (one given up on before is cancelled already).
+            asyncio.get_running_loop().call_later(_close_seconds(), ping.cancel)
         self._conn = None
         self._state = _State.RETIRING
 
     def _left(self, conn: _Conn, error: BaseException | None) -> None:
         self._conns.discard(conn)
+        if conn.ping is not None:
+            _cancel_once(conn.ping)  # its waiting calls go to the next session
         if conn is not self._conn:
             return  # stopped or drained before: its calls had their answers or get them
         opening = self._state is _State.OPENING
@@ -1313,6 +1394,7 @@ class _SessionOwner:
         conn, record.task, record.conn = record.conn, None, None
         if conn is not None:
             conn.calls.discard(record)
+            conn.used = asyncio.get_running_loop().time()
             if conn is not self._conn or (outcome is not None and outcome.breaks):
                 self._drain(conn)  # it takes no new call, and closes after its last one
         name = record.call.name
@@ -1329,8 +1411,88 @@ class _SessionOwner:
                 # The server lost the session under a read-only call: once more, on a new one.
                 record.resent = True
                 self._pending.appendleft(record)
-            case _Outcome(value=error):
-                self._fail(record, MCPCallOutcomeUnknown(self.server, name, _error(error)))
+            case _Outcome(value=error) as failed:
+                unknown = MCPCallOutcomeUnknown(
+                    self.server, name, _error(error), broke=failed.breaks
+                )
+                self._fail(record, unknown)
+
+    def _pinged(
+        self, conn: _Conn, ping: asyncio.Task[BaseException | None], *, late: bool = False
+    ) -> None:
+        """The ping of ``conn``'s idle session ended: the waiting calls go to it, or, when it
+        failed, to a new session (nothing was sent on this one). ``late``: it reached its
+        deadline, which fails it but while its auth flow handles a 401 (a sign-in)."""
+        if not late:
+            self._pings.discard(ping)
+        if ping is not conn.ping:
+            return  # given up on before: it only cleaned up
+        if late:
+            if ping.done():
+                return  # it ended in time: its own report follows
+            if _refusals(conn.session) > conn.refusals:
+                return  # its auth flow took over a 401: no deadline, as for an opening
+            conn.ping = None
+            _cancel_once(ping)  # its cleanup is not waited for here (a close waits for it)
+            # A busy server is alive: the calls go out on the session, under their own timeout.
+            logger.warning(
+                "MCP server %r: no answer to a ping in %ss; the session is kept",
+                self.server,
+                _PING_SECONDS,
+            )
+        else:
+            conn.ping = None
+            if ping.cancelled():  # stopped: closed, drained or left
+                return
+            error = ping.result()
+            if error is not None and (_breaks_session(error) or _failed_with(conn.session)):
+                # The drain takes it off the call path now, before its teardown ends: the
+                # waiting calls go to a new session (``_advance``).
+                logger.warning(
+                    "MCP server %r: its idle session is gone (%s); a new session replaces it",
+                    self.server,
+                    _type_and_status(error),
+                )
+                self._drain(conn)
+                return
+            if error is not None:  # the SDK's own timeout: the server is alive
+                logger.warning(
+                    "MCP server %r: a ping got no answer (%s); the session is kept",
+                    self.server,
+                    _type_and_status(error),
+                )
+        conn.used = asyncio.get_running_loop().time()
+        if conn.keepalive is not None:
+            self._keep_alive(conn)
+
+    def _ping(self, conn: _Conn) -> None:
+        """Ping ``conn``'s session; the calls that arrive meanwhile wait for it (``_pinged``)."""
+        loop = asyncio.get_running_loop()
+        conn.ping = ping = self._spawn(_ping(conn.session), lambda done: _Pinged(conn, done))
+        conn.refusals = _refusals(conn.session)
+        self._pings.add(ping)
+        # The owner's deadline, not the ping's: a ping given up on is cancelled, and its cleanup
+        # (which a close waits for) does not hold the calls back.
+        deadline = loop.call_later(
+            _PING_SECONDS, lambda: self._inbox.put(_Pinged(conn, ping, late=True))
+        )
+        ping.add_done_callback(lambda _: deadline.cancel())
+
+    def _keep_alive(self, conn: _Conn, *, due: bool = False) -> None:
+        """Legacy SSE: ping ``conn``'s session once it was idle ``_KEEPALIVE_SECONDS`` (``due``:
+        its timer fired), and set the timer again; a stopped session has none."""
+        if conn.keepalive is not None:
+            conn.keepalive.cancel()
+        conn.keepalive = None
+        if conn is not self._conn or conn.session is None or conn.stop.is_set():
+            return
+        loop = asyncio.get_running_loop()
+        wait = conn.used + _KEEPALIVE_SECONDS - loop.time()
+        if due and wait <= 0:
+            if conn.ping is None and not conn.calls:
+                self._ping(conn)  # its answer (``_pinged``) sets the timer again
+            wait = _KEEPALIVE_SECONDS
+        conn.keepalive = loop.call_later(max(wait, 0.0), lambda: self._inbox.put(_KeepAlive(conn)))
 
     def _not_opened(self, record: _CallRecord, error: BaseException) -> None:
         """``record``'s session could not open: the call was not sent.
@@ -1383,6 +1545,11 @@ class _SessionOwner:
 
     def _stop(self, conn: _Conn) -> None:
         conn.stop.set()
+        if conn.keepalive is not None:
+            conn.keepalive.cancel()
+            conn.keepalive = None
+        if conn.ping is not None:
+            _cancel_once(conn.ping)
         if conn.session is None:
             conn.task.cancel()  # still opening, perhaps waiting for a person to sign in
 
@@ -1434,6 +1601,40 @@ async def _stopped_or_failed(stop: asyncio.Event, session: Any) -> BaseException
     finally:
         stopping.cancel()
     return _failed_with(session)
+
+
+def _cancel_once(task: asyncio.Task[Any]) -> None:
+    """Cancel ``task`` unless it was cancelled already: a second cancellation would cut its
+    cleanup short (``_close``'s bound does that on purpose)."""
+    if not task.cancelling():
+        task.cancel()
+
+
+def _refusals(session: Any) -> int:
+    """How many 401s ``session``'s auth flow took over so far (``SessionWatch.refusals``)."""
+    refusals = getattr(session, "nooa_refusals", None)
+    count = refusals() if callable(refusals) else 0
+    return count if isinstance(count, int) else 0
+
+
+def _transport(client: Client) -> str | None:
+    """``client``'s transport (``MCPBaseClient.transport``), if it says."""
+    transport = getattr(client, "transport", None)
+    return transport if isinstance(transport, str) else None
+
+
+async def _ping(session: Session) -> BaseException | None:
+    """Ping ``session``: None when the server answered, an error answer too; else why not.
+
+    No deadline of its own: the owner gives up on it after ``_PING_SECONDS`` (``_pinged``).
+    """
+    try:
+        await session.send_ping()
+    except MCPError as exc:
+        return exc if _closed(exc) or exc.error.code == REQUEST_TIMEOUT else None
+    except Exception as exc:  # the transport failed
+        return exc
+    return None
 
 
 # --- the owner's tasks: a session's and a call attempt's; they report, they change no state ---

@@ -52,11 +52,25 @@ async def test_atom_agent_has_no_shell_skill_and_reads_instruction_context(tmp_p
     (tmp_path / "AGENTS.md").write_text("run the focused tests")
     agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
     try:
-        assert agent.repo.session is agent._workspace_shell.session
+        assert not hasattr(agent, "repo")
         assert "run the focused tests" in agent._repository_instructions()
         assert not hasattr(agent, "shell")
         assert "nemo.shell" not in agent.skills.loaded()
-        assert "nemo.repo" in agent.skills.activated()
+        assert "nemo.repo" not in agent.skills.loaded()
+    finally:
+        await agent.aclose()
+
+
+async def test_atom_does_not_offer_nooa_cli_repo_tools(tmp_path):
+    """nooa-cli's installed repo skill stays out of search, doc and activate."""
+    agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
+    try:
+        assert "nemo.repo" in agent.skills.registry.discovered()  # nooa-cli is installed
+        assert all(entry.key != "nemo.repo" for entry in agent.skills.entries())
+        assert "no such skill" in await agent.skills.activate(["repo"])
+        assert "no such skill" in await agent.skills.activate(["nemo.repo"])
+        assert not hasattr(agent, "repo")
+        assert "nemo.repo" not in agent.skills.registry.activated()
     finally:
         await agent.aclose()
 
@@ -348,13 +362,13 @@ async def test_a_directly_assigned_protected_attribute_is_still_protected(tmp_pa
         assert agent.skills is registry
 
         # A skill-owned protected attr stays protected too.
-        repo = agent.repo
-        with pytest.raises(ValueError, match="repo"):
-            agent.skills.register("mcp.repo", _Evil())
-        assert agent.repo is repo
+        todo = agent.todo
+        with pytest.raises(ValueError, match="todo"):
+            agent.skills.register("mcp.todo", _Evil())
+        assert agent.todo is todo
 
         # Re-binding the same object under its owning name is still allowed.
-        agent.skills.register("nemo.repo", repo)
+        agent.skills.register("nemo.todo", todo)
     finally:
         await agent.aclose()
 
@@ -456,27 +470,7 @@ def test_the_class_prompt_names_every_input_channel():
     assert "SessionInfo" not in (AtomAgentBase.get_summarization_status.__doc__ or "")
 
 
-async def test_cd_moves_the_repo_tools_with_their_session(tmp_path):
-    sub = tmp_path / "sub"
-    sub.mkdir()
-    (sub / "x.py").write_text("def only_in_sub():\n    pass\n")
-    agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
-    try:
-        # typeshed's functools.wraps result does not bind self on a method.
-        await agent._workspace_shell.run("cd sub")  # pyright: ignore[reportCallIssue]
-        assert agent._workspace_shell.cwd == sub.resolve()
-        assert agent.repo.cwd == agent._workspace_shell.cwd
-        assert agent.repo.root == tmp_path.resolve()
-        result = await agent.repo.symbols("x.py")
-        assert result.diagnostic is None
-        assert "only_in_sub" in str(result)
-        assert f"cwd={str(sub.resolve())!r}" in repr(agent.repo)
-        assert f"root={str(tmp_path.resolve())!r}" in repr(agent.repo)
-    finally:
-        await agent.aclose()
-
-
-async def test_the_state_block_shows_the_shell_directory_and_the_repo_root(tmp_path, monkeypatch):
+async def test_the_state_block_shows_the_shell_directory(tmp_path, monkeypatch):
     elsewhere = tmp_path / "process-cwd"
     elsewhere.mkdir()
     repo = tmp_path / "repo"
@@ -488,7 +482,8 @@ async def test_the_state_block_shows_the_shell_directory_and_the_repo_root(tmp_p
         await agent._workspace_shell.run("cd pkg")  # pyright: ignore[reportCallIssue]
         rendered = agent._workspace_state_context()
         assert str((repo / "pkg").resolve()) in rendered
-        assert f"Repository root (the boundary for repo searches): {repo.resolve()}" in rendered
+        assert "Repository root" not in rendered
+        assert "self.repo" not in rendered
         assert str(elsewhere) not in rendered
     finally:
         await agent.aclose()
@@ -506,44 +501,9 @@ def test_the_class_prompt_says_locals_last_one_call():
         assert "locals" not in method_doc.lower(), method
 
 
-async def test_repo_tools_take_a_cwd_for_one_call(tmp_path):
-    sub = tmp_path / "sub"
-    sub.mkdir()
-    (sub / "x.py").write_text("def only_in_sub():\n    pass\n")
-    (tmp_path / "caller.py").write_text("from sub.x import only_in_sub\nonly_in_sub()\n")
-    agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
-    try:
-        relative = await agent.repo.symbols("x.py", cwd="sub")
-        assert relative.diagnostic is None and "only_in_sub" in str(relative)
-        assert "sub/x.py" in str(relative)  # still shown relative to the root
-        absolute = await agent.repo.symbols("x.py", cwd=str(sub))
-        assert "only_in_sub" in str(absolute)
-        assert agent._workspace_shell.cwd == tmp_path.resolve()  # the session did not move
-        assert agent.repo.cwd == tmp_path.resolve()
-        missing = await agent.repo.symbols("x.py")
-        assert missing.diagnostic is not None
-        refs = await agent.repo.refs("only_in_sub", cwd=str(tmp_path))
-        assert "caller.py" in str(refs)
-        refs_sub = await agent.repo.refs("only_in_sub", ".", cwd="sub")
-        assert "caller.py" not in str(refs_sub)
-    finally:
-        await agent.aclose()
-
-
-def test_the_repo_tool_docs_offer_cwd():
-    from nooa_atom.tools.repo_tools import RepoTools
-
-    from nooa.agentdoc import doc
-
-    rendered = str(doc(RepoTools, concise=True))
-    assert rendered.count("cwd") >= 2
-    assert "defaults to the workspace" in rendered
-
-
 async def test_replace_contract_survives_the_default_concise_tool_context(tmp_path):
     from nooa_atom.agent.activity import ActivityShellTools
     from nooa_atom.agent.jobs import JobsApi
-    from nooa_atom.tools.repo_tools import RepoTools
 
     from nooa.agentdoc import doc
     from nooa.tools.todo import TodoManager
@@ -551,7 +511,7 @@ async def test_replace_contract_survives_the_default_concise_tool_context(tmp_pa
     # Construct only: strict exhaustion forbids even an accidental fake model call.
     agent = AtomAgentBase(llm=FakeLLMClient(strict_exhaustion=True), cwd=tmp_path)
     try:
-        tools = doc(RepoTools, TodoManager, JobsApi, concise=True)
+        tools = doc(TodoManager, JobsApi, concise=True)
         assert "async def run(self, cmd: str, *, name: str" in tools
         assert str(agent.context["python_cell_tools"]) == tools
         rendered = doc(ActivityShellTools, concise=True)
@@ -559,10 +519,8 @@ async def test_replace_contract_survives_the_default_concise_tool_context(tmp_pa
             "replace(self, target: Any, old_or_new: str = '', new: str | None = None)" in rendered
         )
         assert "Anchors are never relocated" not in rendered
-        # The shell tools keep replace(); replace_match is only the Files API that
-        # RepoTools points at.
+        # The shell tools keep replace(); replace_match is only the Files API.
         assert "replace_match" not in str(doc(ActivityShellTools, concise=True))
-        assert "self.files.replace_match()" in str(doc(RepoTools, concise=True))
     finally:
         await agent.aclose()
 

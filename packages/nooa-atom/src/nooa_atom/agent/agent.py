@@ -38,7 +38,6 @@ from nooa_atom.agent.work_shell import CommandResult, Shell
 from nooa_atom.agent.work_subagent import Question, Subagent, note_running_job
 from nooa_atom.session.items import TaskResult  # noqa: F401
 from nooa_atom.skills.manager import SkillManager, call_form
-from nooa_atom.tools.repo_tools import RepoTools
 from nooa_atom.tools.todo_list import Todo, TodoList  # noqa: F401
 
 with hidden:
@@ -95,7 +94,7 @@ class Files:
         return await self._shell.replace(path, old, new)
 
     async def replace_match(self, match: Match, new: str) -> FileWrite:
-        """Rewrite the lines a ``Match`` covers (from ``read`` or ``self.repo``)."""
+        """Rewrite the lines a ``Match`` covers (from ``read``)."""
         return await self._shell.replace(match, new)
 
     async def write_file(self, path: str, content: str) -> FileWrite:
@@ -656,8 +655,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
     install or provision what the task needs) is approval; otherwise ask
     before destructive or outside-the-workspace actions.
 
-    ``self.files`` reads and edits files, ``self.repo`` finds definitions and
-    references, ``self.todo`` is your plan for multi-step work (activate the
+    ``self.files`` reads and edits files, ``self.todo`` is your plan for multi-step work (activate the
     item you work on, append findings and checks to its ``comments``, complete
     it), and ``self.v`` keeps
     durable facts across restarts (handle locals last this live session). Run a
@@ -858,7 +856,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
             (
                 doc(doc, runtime_pprint, concise=True, inline_depth=0)
                 + "\n"
-                + doc(RepoTools, Files, TodoList, SkillManager, concise=True)
+                + doc(Files, TodoList, SkillManager, concise=True)
                 + "\n"
                 + _WORK_EXAMPLES
                 + doc(
@@ -934,13 +932,10 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
         def shown(path: object) -> str:
             return escape(_bounded(str(path), 160), quote=False)
 
-        text = (
-            f"Workspace: {shown(self.cwd)} — files/repo/new Shells.\n"
+        return (
+            f"Workspace: {shown(self.cwd)} — files/new Shells.\n"
             "Python paths use cell cwd, not Shell cwd."
         )
-        if self.repo.root != self.cwd:
-            text += f"\nRepository root: {shown(self.repo.root)} (search boundary)."
-        return text
 
     @hidden
     @no_trace
