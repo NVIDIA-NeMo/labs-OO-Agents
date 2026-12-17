@@ -48,6 +48,7 @@ Each adapter speaks one API. Pick the one the endpoint's documentation names:
 | `openai-chat` | OpenAI Chat Completions, and servers compatible with it (vLLM, SGLang, Ollama, NVIDIA, OpenRouter, Gemini's OpenAI endpoint) | `base_url` |
 | `openai-responses` | OpenAI Responses | `base_url` |
 | `anthropic-messages` | Anthropic Messages, and gateways that speak it | `base_url` (the server root, without `/v1`) |
+| `google-genai` | Gemini `generateContent` through Google's `google-genai` SDK: the Gemini API, Vertex AI and gateways on their routes (extra `gemini`) | `base_url` (the API root; the SDK adds the version) |
 | `litellm-chat` | any model LiteLLM routes, in the Chat Completions format | `api_base` |
 | `litellm-responses` | models LiteLLM routes, with Responses API items | `api_base` |
 | `systemone-decisions` | System One decision endpoints (decision models) | `endpoint` (the full URL) |
@@ -69,6 +70,57 @@ print(adapter_settings_schema("openai-chat")["properties"].keys())
 
 The adapter's module docstring (for example `nooa.llm.adapters.openai_chat`)
 explains each setting.
+
+### Gemini (`google-genai`)
+
+Install the SDK with the `gemini` extra (`uv sync --extra gemini`). The
+settings are the SDK's names: `vertexai`, `project`, `location`,
+`base_url`, `api_version`, `headers`, and the `GenerateContentConfig`
+fields (`temperature`, `thinking_config`, `safety_settings`, ...). The key
+is read from `api_key_env` (default `GEMINI_API_KEY`); with
+`api_key_env: null`, `access_token_env` names a variable whose value is
+sent as `Authorization: Bearer` (Vertex AI), and with neither, Vertex AI
+uses Google's application default credentials.
+
+Two things to know for prompt caching:
+
+- The adapter leaves `systemInstruction` empty and sends the system prompt
+  as the first `user` content, in order. On Vertex AI a long
+  `systemInstruction` gets no implicit cache hits
+  ([python-genai#1880](https://github.com/googleapis/python-genai/issues/1880));
+  as user content it is cached.
+- `thinking_config` (so the reasoning level) is part of Gemini's cache key
+  ([python-genai#3412](https://github.com/googleapis/python-genai/issues/3412)):
+  keep the reasoning level fixed for a session to keep cache hits.
+
+Thought signatures (Gemini 3 and later) are kept in each part's replay data
+and sent back unchanged. Text after tool results goes in its own `user`
+content: Vertex AI rejects text after a function response in one content.
+
+An entry for Gemini on the NVIDIA inference hub's Vertex AI route (the
+model is the hub id `gcp/google/<model>`, given as a full
+`publishers/google/models/...` name so the SDK keeps the slashes):
+
+```yaml
+gemini-4-neon:
+  adapter: google-genai
+  model: publishers/google/models/gcp/google/gemini-4-neon
+  vertexai: true
+  project: p
+  location: global
+  base_url: https://inference-api.nvidia.com/vertex_ai
+  api_version: v1
+  api_key_env: null
+  access_token_env: NVIDIA_INFERENCE_API_KEY
+  capabilities:
+    tools: true
+    reasoning_levels: [minimal, low, medium, high]
+    context_window: 1048576
+    max_output_tokens: 65536
+```
+
+The hub serves only this route: its Gemini API paths (`/v1beta`) answer 403
+and explicit `cachedContents` 401, so only implicit caching applies.
 
 ## Capabilities
 
