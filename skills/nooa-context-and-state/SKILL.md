@@ -165,6 +165,8 @@ TokenBudgetSummarizer.install(agent, config=TokenBudgetConfig(max_tokens=context
 
 Summarizers are themselves agents; they inherit the host agent's LLM by default. `agent.context_stats` reports context-window usage.
 
+`TokenBudgetConfig(summary_instructions=...)` adds task-specific text to the summary request; see `docs/summarizing-history.md`.
+
 Token-budget compaction summarizes stored events independently of the context view.
 Views may separately compress selected prompt content without replacing stored history.
 

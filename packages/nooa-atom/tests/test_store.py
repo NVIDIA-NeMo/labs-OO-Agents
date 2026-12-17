@@ -3,7 +3,9 @@
 """SessionStore: durable session files, their metadata and listing."""
 
 import json
+import shutil
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -33,6 +35,33 @@ def test_sessions_live_in_the_workspace_by_default(tmp_path):
     store = SessionStore(sessions_root(tmp_path))
     with store.create(workspace=str(tmp_path)) as handle:
         assert handle.path.parent == tmp_path / ".nooa" / "sessions"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_a_workspace_session_store_stays_out_of_git(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    store = SessionStore(sessions_root(tmp_path))
+    with store.create(workspace=str(tmp_path)):
+        pass
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert status.stdout == ""
+
+
+def test_opening_a_session_writes_a_missing_ignore_file(tmp_path):
+    store = SessionStore(sessions_root(tmp_path))
+    with store.create(workspace=str(tmp_path)) as handle:
+        session_id = handle.id
+    ignore = store.root / ".gitignore"
+    ignore.unlink()
+    with store.open(session_id):
+        pass
+    assert ignore.read_text(encoding="utf-8").splitlines()[-1] == "*"
 
 
 def test_nooa_sessions_dir_names_one_shared_directory(tmp_path, monkeypatch):

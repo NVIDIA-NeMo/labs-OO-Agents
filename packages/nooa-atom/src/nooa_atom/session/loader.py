@@ -16,7 +16,14 @@ from typing import Any
 from pydantic import BaseModel
 
 from nooa.interactive import InteractiveAgent
+from nooa.media import Media
 from nooa.storage.manager import StorageManager
+from nooa_atom.session.media_items import (
+    MEDIA_MESSAGE_TYPE,
+    media_from_record,
+    parts_from_record,
+    parts_without_media,
+)
 from nooa_atom.session.options import SessionOptions
 
 logger = logging.getLogger(__name__)
@@ -193,6 +200,15 @@ def load_typed(type_name: str | None, data: Any) -> Any:
     if not type_name:
         return value
     module_name, _, qualname = type_name.partition(":")
+    if type_name == MEDIA_MESSAGE_TYPE:
+        # A message with media: a tuple of its text and its pictures.
+        parts = parts_from_record(value)
+        if parts is None:
+            # A medium's class no longer resolves, or the record is damaged. The recorded data
+            # must not become ordinary input: the text is kept and each medium is a notice.
+            logger.warning("A recorded message with media could not be restored")
+            return parts_without_media(value)
+        return parts
     if module_name == "builtins" or not qualname:
         return value
     module_name = canonical_module(module_name)
@@ -203,6 +219,13 @@ def load_typed(type_name: str | None, data: Any) -> Any:
     except (ImportError, AttributeError):
         logger.warning("Cannot import %s; keeping the value as JSON data", type_name)
         return value
+    if isinstance(target, type) and issubclass(target, Media):
+        # A picture (or other medium) that was sent to the session as an item.
+        try:
+            return media_from_record(target, value)
+        except ValueError:
+            logger.warning("Recorded data is not a %s; keeping JSON data", type_name)
+            return value
     if not (isinstance(target, type) and issubclass(target, BaseModel)):
         return value
     try:

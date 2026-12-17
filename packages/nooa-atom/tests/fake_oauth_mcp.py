@@ -20,9 +20,9 @@ import threading
 import time
 from urllib.parse import parse_qs, urlencode
 
-import httpx
+import httpx2
 import uvicorn
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
@@ -63,21 +63,21 @@ class FakeOAuthServer:
 
     def consent(self, authorization_url: str) -> str:
         """Open the sign-in link as a browser would; return the redirect it ends on."""
-        response = httpx.get(authorization_url, follow_redirects=False, trust_env=False)
+        response = httpx2.get(authorization_url, follow_redirects=False, trust_env=False)
         assert response.status_code == 302, response.text
         return response.headers["location"]
 
     # ---- endpoints ---------------------------------------------------
 
     def _app(self):
-        mcp = FastMCP("fake", stateless_http=True, json_response=True)
+        mcp = MCPServer("fake")
 
         @mcp.tool()
         def echo(text: str) -> str:
             """Return the text unchanged."""
             return text
 
-        app = mcp.streamable_http_app()
+        app = mcp.streamable_http_app(stateless_http=True, json_response=True)
         app.router.routes.extend(
             [
                 Route("/.well-known/oauth-protected-resource/mcp", self._resource_metadata),
@@ -237,14 +237,14 @@ class FakeHeaderMCPServer(FakeOAuthServer):
         self.authorization: list[str | None] = []
 
     def _app(self):
-        mcp = FastMCP("fake", stateless_http=True, json_response=True)
+        mcp = MCPServer("fake")
 
         @mcp.tool()
         def echo(text: str) -> str:
             """Return the text unchanged."""
             return text
 
-        app = mcp.streamable_http_app()
+        app = mcp.streamable_http_app(stateless_http=True, json_response=True)
         server = self
 
         async def guarded(scope, receive, send):

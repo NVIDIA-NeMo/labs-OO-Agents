@@ -323,6 +323,11 @@ class HarnessMetrics(BaseModel):
     context_limits_events_collapsed: int = 0
     context_limits_tokens_archived: int = 0
 
+    # ── Summarization (history summaries that failed; see TokenBudgetSummarizer) ──
+    summary_failures: int = 0
+    summary_failure_errors: list[str] = Field(default_factory=list)
+    summary_pauses: int = 0
+
     # ── Timing (TimingStat tracks count / total / min / max / samples) ──
     # Per-session (typically one sample)
     time_session_init: TimingStat = Field(default_factory=TimingStat)
@@ -653,6 +658,24 @@ class HarnessMetrics(BaseModel):
 
     def record_turn(self) -> None:
         self.turn_count += 1
+
+    # Summarization
+    def summary_failure(self, detail: str) -> None:
+        """Record a failed history summary and its error.
+
+        A long ``detail`` keeps its start and its end (the innermost cause).
+        """
+        from nooa.snapshot import cut, render_output
+
+        self.summary_failures += 1
+        half = _MAX_STRING_CHARS // 2
+        bounded = cut(detail, head=half, tail=half)
+        note = "The whole error is in the summarizer's warning log."
+        self._append_item(self.summary_failure_errors, render_output(bounded, note=note))
+
+    def record_summary_pause(self) -> None:
+        """Record that summarizing paused after consecutive failures."""
+        self.summary_pauses += 1
 
     # ── OTLP export ─────────────────────────────────────────────────
 
@@ -1340,6 +1363,26 @@ _SPAN_SCHEMA: tuple[SchemaEntry, ...] = (
         "Tokens archived",
         "L4 Eviction",
         lambda m: m.context_limits_tokens_archived,
+    ),
+    # Summarization
+    SchemaEntry(
+        "harness.summarization.failures",
+        "Summary failures",
+        "Summarization",
+        lambda m: m.summary_failures,
+    ),
+    SchemaEntry(
+        "harness.summarization.failure_details",
+        "Summary failure details",
+        "Summarization",
+        lambda m: m.summary_failure_errors,
+        True,
+    ),
+    SchemaEntry(
+        "harness.summarization.pauses",
+        "Summary pauses",
+        "Summarization",
+        lambda m: m.summary_pauses,
     ),
 )
 

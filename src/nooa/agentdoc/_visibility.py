@@ -287,7 +287,7 @@ def _filter_module_globals(module: types.ModuleType, *, include_deprecated: bool
             # unwrapping applies to class-member discovery instead.
             if getattr(v, "_agentdoc_hidden", False) is True:
                 continue
-            # API types remain available for annotations and sandbox transport.
+            # API types remain available for annotations and generated code.
             if not include_deprecated and not isinstance(v, type) and _is_deprecated_callable(v):
                 continue
         if is_hidden_module_variable(module, k):
@@ -349,7 +349,7 @@ def _filter_mro_module_globals(agent_class: type, *, include_deprecated: bool) -
     for module in iter_agent_mro_modules(agent_class):
         # Private bindings never replace public parents. Retain otherwise-visible
         # deprecated bindings through the whole merge, so later overrides keep
-        # their original insertion position (also used for sandbox type priority).
+        # their original insertion position in the execution namespace.
         result.update(_filter_module_globals(module, include_deprecated=True))
     if include_deprecated:
         return result

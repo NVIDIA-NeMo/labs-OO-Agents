@@ -208,11 +208,16 @@ class UsageAttributed(Metadata):
 
 
 class SnapshotRestoreFailed(Metadata):
-    """The saved agent state could not be restored when the session was loaded."""
+    """The saved agent state could not be restored (or only in part) when the session was loaded.
+
+    ``partial`` is True when the snapshot was restored but some parts of it
+    (static context blocks) were skipped; ``error`` then names them.
+    """
 
     _role: ClassVar[Role] = Role.METADATA
 
     error: str = ""
+    partial: bool = False
 
 
 class SessionRecovered(EventBase):

@@ -22,9 +22,13 @@ from nooa.storage.json_snapshot import snapshot_from_json, snapshot_to_json
 from nooa.unifiedllm import FakeLLMClient
 
 TIMEOUT = 30
-WORK = (
+LEGACY_WORK = (  # AtomAgentBase.handle_batch (a custom agent) still returns Done
     "return_result(Done(explanation='done', result=TaskResult(solution_description='s', "
     "evidence='e', how_to_verify='v', report='R')))"
+)
+WORK = (
+    "return_result(TaskResult(solution_description='s', "
+    "evidence='e', how_to_verify='v', report='R'))"
 )
 
 
@@ -193,7 +197,8 @@ async def test_a_one_shot_child_may_not_ask_and_must_report(options):
         child_calls = models.llms["check"].calls
         last = "\n".join(str(message.get("content", "")) for message in child_calls[-1].messages)
         asked = last.index("can't answer a one-shot worker")
-        assert last.index("A worker turn must end with Done(explanation=...") > asked
+        # A Done is not what a child turn returns: the return type names TaskResult.
+        assert last.index("Call it as one of: return_result(TaskResult(") > asked
         first = "\n".join(str(message.get("content", "")) for message in child_calls[0].messages)
         assert ROLE_INSTRUCTIONS["child"] in first
         [child] = registry.children(root.id)
@@ -228,7 +233,7 @@ async def test_custom_agents_keep_their_turn_method(options):
     from atom_test_agents import ScriptedModels
 
     models = ScriptedModels()
-    models.scripts[None] = [cell(WORK)]
+    models.scripts[None] = [cell(LEGACY_WORK)]
     registry = SessionRegistry(SessionStore(options.sessions_dir), agent_factory=models)
     try:
         root = await registry.create(
@@ -257,17 +262,11 @@ async def test_workspace_is_static_and_only_names_a_distinct_search_root(tmp_pat
         initial = agent.context["workspace_state"]
         assert agent.context_manager.is_static("workspace_state")
         assert initial == (
-            f"Workspace: {tmp_path} — files/repo/new Shells.\n"
-            "Python paths use cell cwd, not Shell cwd."
+            f"Workspace: {tmp_path} — files/new Shells.\nPython paths use cell cwd, not Shell cwd."
         )
         agent.v.changed = True
         assert agent.context["workspace_state"] == initial
-        from nooa_atom.tools.repo_tools import RepoTools
-
-        agent.repo = RepoTools(root=tmp_path / "other", session=agent._workspace_shell.session)
-        agent._install_context()
-        assert "Repository root:" in agent.context["workspace_state"]
-        assert str(tmp_path / "other") in agent.context["workspace_state"]
+        assert not hasattr(agent, "repo")
     finally:
         await agent.aclose()
 

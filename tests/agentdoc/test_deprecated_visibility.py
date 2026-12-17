@@ -227,10 +227,8 @@ def test_module_override_visibility(monkeypatch, marker):
 
 
 @pytest.mark.parametrize("marker", ["metadata", "directive"])
-def test_deprecated_data_type_keeps_sandbox_registration(monkeypatch, marker):
+def test_deprecated_data_type_remains_available_in_module_globals(monkeypatch, marker):
     from dataclasses import dataclass
-
-    from nooa.runtime.sandbox import wire
 
     @dataclass
     class Ancestor:
@@ -256,14 +254,9 @@ def test_deprecated_data_type_keeps_sandbox_registration(monkeypatch, marker):
 
     assert filter_module_globals(leaf)["Result"] is Result
     assert filter_mro_module_globals(leaf.Tools)["Result"] is Result
-    agent = leaf.Tools()
-    codec = wire.Codec(wire.agent_types(agent))
-    value = Result(3)
-    assert codec.loads(codec.dumps(value)) == value
-
     hidden(Result)
     assert "Result" not in filter_module_globals(leaf)
-    assert wire.type_key(Result) not in wire.agent_types(agent)
+    assert filter_mro_module_globals(leaf.Tools)["Result"] is Ancestor
 
 
 @pytest.mark.parametrize("descriptor", [classmethod, staticmethod])
@@ -286,14 +279,13 @@ def test_pep702_metadata_on_either_side_of_descriptor(descriptor, outer):
     assert tools.old() == "old"
 
 
-def test_intermediate_deprecation_preserves_codec_type_priority(monkeypatch):
+def test_intermediate_deprecation_preserves_module_binding_order(monkeypatch):
     from dataclasses import make_dataclass
-
-    from nooa.runtime.sandbox import wire
 
     first = make_dataclass("Result", [("value", int)], namespace={"__module__": "result_types"})
     second = make_dataclass("Result", [("value", int)], namespace={"__module__": "result_types"})
-    assert wire.type_key(first) == wire.type_key(second)
+    assert first.__module__ == second.__module__
+    assert first.__qualname__ == second.__qualname__
     modules = [types.ModuleType(f"codec_order_{i}") for i in range(3)]
     parent = object
     for module in modules:
@@ -307,15 +299,10 @@ def test_intermediate_deprecation_preserves_codec_type_priority(monkeypatch):
     leaf.Result = first
     agent = leaf.Tools()
     before = filter_mro_module_globals(type(agent))
-    registry = wire.agent_types(agent)
-    assert registry[wire.type_key(first)] is second
+    assert before["Result"] is first
+    assert before["Rival"] is second
+    assert list(before).index("Result") < list(before).index("Rival")
 
     deprecated("Use the leaf binding", category=None)(middle.Result)
     after = filter_mro_module_globals(type(agent))
     assert list(after.items()) == list(before.items())
-    assert wire.agent_types(agent)[wire.type_key(first)] is second
-    codec = wire.Codec(wire.agent_types(agent))
-    value = second(3)
-    decoded = codec.loads(codec.dumps(value))
-    assert type(decoded) is second
-    assert decoded == value

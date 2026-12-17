@@ -139,7 +139,7 @@ async def test_manager_hides_internal_read_and_source_dir_only(agent, concise, t
 
 async def test_the_block_names_active_skills_and_counts_the_rest(agent):
     assert agent.skills.status() == (
-        f"Active: methodwriting, repo, skill_writing, todo\n4 more (code, text, MCP): {BLOCK_TAIL}"
+        f"Active: methodwriting, skill_writing, todo\n4 more (code, text, MCP): {BLOCK_TAIL}"
     )
 
 
@@ -265,7 +265,8 @@ async def test_a_server_that_needs_sign_in_sends_the_link_and_reports_back(
     [link_message] = [
         event.content for event in agent.event_manager.values() if isinstance(event, AgentMessage)
     ]
-    assert "/mcp auth remote" in link_message
+    # No listener catches the return: the text says the paste is needed.
+    assert "copy the address the browser ended on and paste it here" in link_message
     url = agent.skills.mcp.sign_in_url("remote")
     assert url in link_message
     assert "remote (mcp, needs-auth)" in agent.skills.search("remote")
@@ -306,7 +307,8 @@ async def test_the_skills_control_lists_every_kind(agent, tmp_path):
     table = listed.outputs[0]
     assert table.columns == ["Name", "Kind", "State", "Description"]
     rows = {row[0]: row[1:3] for row in table.rows}
-    assert rows["repo"] == ["code", "active"]
+    assert rows["todo"] == ["code", "active"]
+    assert "repo" not in rows
     assert "shell" not in rows
     assert rows["review"] == ["text", "available"]
     assert rows["probe"] == ["mcp", "available"]
@@ -535,11 +537,11 @@ async def test_a_saved_skill_named_like_an_agent_attribute_is_reported_in_the_bl
 ):
     """A saved skill the agent already has a name for is not loaded, and the block says so."""
     saved = tmp_path / "saved"
-    (saved / "repo").mkdir(parents=True)
-    (saved / "repo" / "SKILL.md").write_text("---\nname: repo\ndescription: d\n---\nbody\n")
-    repo = agent.repo
+    (saved / "todo").mkdir(parents=True)
+    (saved / "todo" / "SKILL.md").write_text("---\nname: todo\ndescription: d\n---\nbody\n")
+    todo = agent.todo
     agent.skills.registry.discover_libs(saved)
-    assert agent.repo is repo
+    assert agent.todo is todo
     assert agent.skills.status().splitlines()[-1] == (
-        "skill 'repo' not loaded: the agent already has an attribute named repo; rename the skill"
+        "skill 'todo' not loaded: the agent already has an attribute named todo; rename the skill"
     )

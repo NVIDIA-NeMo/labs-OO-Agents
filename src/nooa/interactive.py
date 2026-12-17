@@ -326,6 +326,9 @@ class SummarizationConfig(BaseModel):
     ``max_tokens=None`` uses ``threshold_fraction`` of the usable input window
     (model window minus the effective reply reserve), resolved for each completed
     request. Set an explicit integer to pin a threshold across model switches.
+
+    ``summary_instructions`` passes through to ``TokenBudgetConfig``: text added
+    after the built-in summary instruction. It is unset by default.
     """
 
     policy: Literal["token_budget", "none"] = "token_budget"
@@ -333,6 +336,9 @@ class SummarizationConfig(BaseModel):
     threshold_fraction: float = Field(default=0.75, gt=0, lt=1)
     preserve_recent: int = 10
     target_chars: int = 4000
+    on_failure: Literal["warn", "raise"] = "warn"
+    """See ``TokenBudgetConfig.on_failure``."""
+    summary_instructions: str | None = None
 
 
 # Default model used when an agent class is defined without an explicit LLM
@@ -421,6 +427,8 @@ def install_summarizer(config: SummarizationConfig, agent: Agent) -> None:
             max_tokens=summarizer_max,
             preserve_recent=config.preserve_recent,
             target_chars=config.target_chars,
+            on_failure=config.on_failure,
+            summary_instructions=config.summary_instructions,
         ),
     )
     summarizer._automatic_context_budget = config.max_tokens is None
@@ -539,6 +547,20 @@ class InteractiveAgent(Agent, llm=_DEFAULT_LLM):
         return self.queue_manager.status(
             read_hints={"user_messages": "await self.user_messages.get()"}
         )
+
+    @hidden
+    @no_trace
+    def _channel_guide(self, notification: Any) -> str | None:
+        """Guide lines for the skill-owned channels in ``notification``, or None.
+
+        A turn's first cell can print this after the notification: by then the
+        items have left their channels, so the ``queues`` block no longer
+        describes them. Atom's ``NotificationPrefill`` does; see
+        ``QueueManager.guide``.
+        """
+        if not isinstance(notification, dict):
+            return None
+        return self.queue_manager.guide(k for k in notification if isinstance(k, str))
 
     @property
     def v(self) -> SnapshotVars:

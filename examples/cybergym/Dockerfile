@@ -24,7 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 FROM base AS nooa-lock
 
-ARG NOOA_COMMIT=8229922d7274628c9be83f745589b40852680d60
+ARG NOOA_COMMIT=0489a5d7496474ca35d926015f01fdcb19a00423
 RUN git clone --filter=blob:none https://github.com/NVIDIA-NeMo/labs-OO-Agents.git /opt/nooa \
     && git -C /opt/nooa checkout --detach "$NOOA_COMMIT"
 WORKDIR /opt/nooa
@@ -34,7 +34,7 @@ RUN uv export --frozen --no-dev --extra tracing --package nooa \
 
 FROM base
 
-ARG NOOA_COMMIT=8229922d7274628c9be83f745589b40852680d60
+ARG NOOA_COMMIT=0489a5d7496474ca35d926015f01fdcb19a00423
 COPY --from=nooa-lock /tmp/nooa-requirements.txt /tmp/nooa-requirements.txt
 RUN uv pip install --system --require-hashes -r /tmp/nooa-requirements.txt \
     && uv pip install --system --no-deps \

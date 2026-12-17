@@ -549,14 +549,30 @@ class SQLiteEventBackend:
     def insert_active_tag(self, tag: str, index: int) -> None:
         with self._lock:
             with self._conn:
-                # Shift existing positions >= index up by 1
+                # ``index`` is a list index into active_tags() (as in the
+                # in-memory backend), not a stored position: positions have
+                # gaps once a collapse removed tags. Insert at the position of
+                # the tag now at ``index`` (after the last tag when past the end).
+                # Same index rules as list.insert: negative counts from the end.
+                count, last = self._conn.execute(
+                    "SELECT COUNT(*), MAX(position) FROM active_tags"
+                ).fetchone()
+                if index < 0:
+                    index = max(count + index, 0)
+                if index >= count:
+                    position = last + 1 if count else 0
+                else:
+                    position = self._conn.execute(
+                        "SELECT position FROM active_tags ORDER BY position LIMIT 1 OFFSET ?",
+                        (index,),
+                    ).fetchone()[0]
                 self._conn.execute(
                     "UPDATE active_tags SET position = position + 1 WHERE position >= ?",
-                    (index,),
+                    (position,),
                 )
                 self._conn.execute(
                     "INSERT INTO active_tags (position, tag) VALUES (?, ?)",
-                    (index, tag),
+                    (position, tag),
                 )
 
     def remove_active_tag(self, tag: str) -> bool:
@@ -997,7 +1013,7 @@ class SQLiteStorageManager:
                 )
         return snapshot_id
 
-    def restore_snapshot(self, snapshot_id: str, agent: Agent) -> None:
+    def restore_snapshot(self, snapshot_id: str, agent: Agent) -> dict[str, str]:
         from nooa.errors.storage import SnapshotNotFoundError
 
         with self._db_lock:
@@ -1008,7 +1024,7 @@ class SQLiteStorageManager:
                 raise SnapshotNotFoundError(f"Snapshot '{snapshot_id}' not found")
             data = json.loads(row[0])
         snapshot = snapshot_from_dict(data)
-        snapshot.restore(agent)
+        return snapshot.restore(agent)
 
     def get_latest_snapshot_id(self) -> str | None:
         """Return the snapshot_id of the most recently saved snapshot, or None."""

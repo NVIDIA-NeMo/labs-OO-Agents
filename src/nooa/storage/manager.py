@@ -87,7 +87,7 @@ class StorageManager(Protocol):
         """
         ...
 
-    def restore_snapshot(self, snapshot_id: str, agent: "Agent") -> None:
+    def restore_snapshot(self, snapshot_id: str, agent: "Agent") -> dict[str, str]:
         """Restore agent state from a previously saved snapshot.
 
         The implementation reads the snapshot from storage and applies
@@ -101,6 +101,13 @@ class StorageManager(Protocol):
         Args:
             snapshot_id: The ID returned by ``save_snapshot()``.
             agent: The freshly constructed agent to restore into.
+
+        Returns:
+            What was skipped, as ``AgentSnapshot.restore`` reports it:
+            attribute names and ``"context:<key>"`` entries mapped to a
+            short reason. Empty when everything was restored. Callers that
+            report a resume (e.g. a session host) should surface a partial
+            restore instead of calling it complete.
 
         Raises:
             SnapshotNotFoundError: If snapshot_id is not found in storage.

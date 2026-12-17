@@ -134,7 +134,8 @@ async def test_the_model_sees_the_turn_types_but_not_the_port(
             for line in rendered.splitlines()
             if re.match(r"^    \w+:", line)
         }
-        assert {"repo", "todo", "delegates"} <= fields  # the check sees the fields
+        assert {"todo", "delegates"} <= fields
+        assert "repo" not in fields  # the check sees the fields
         assert "session" not in fields
         assert "session_port_visible" not in fields
         assert "SessionPort" not in rendered

@@ -238,6 +238,10 @@ def load_acp_verbosity(workspace: str | Path) -> Literal["silent", "concise", "v
     return "verbose"
 
 
+# Settings that, when invalid, are dropped alone instead of resetting every setting.
+_ISOLATED_SETTINGS = frozenset({"render_config", "preload"})
+
+
 def load_behavior_settings(
     workspace: str | Path, *, include_project: bool = True
 ) -> dict[str, Any]:
@@ -247,7 +251,8 @@ def load_behavior_settings(
 
     A value of the wrong type (``active_skills: "one"``) must not stop a
     session from starting: a warning names the settings file and the error,
-    and every setting falls back to its default.
+    and every setting falls back to its default. An invalid ``render_config``
+    or ``preload`` is dropped alone, keeping the other settings.
     """
     from pydantic import ValidationError
 
@@ -260,16 +265,19 @@ def load_behavior_settings(
             for error in exc.errors()
         )
         files = ", ".join(_invalid_settings_files(workspace)) or "the merged settings"
-        if all(error["loc"] and error["loc"][0] == "render_config" for error in exc.errors()):
-            # Only the render config is wrong: keep every other saved setting.
+        bad = {error["loc"][0] for error in exc.errors() if error["loc"]}
+        if all(error["loc"] for error in exc.errors()) and bad <= _ISOLATED_SETTINGS:
+            # Only these settings are wrong: keep every other saved setting.
             logger.warning(
-                "Invalid Atom render_config in %s (%s); ignoring it and keeping the other settings",
+                "Invalid Atom %s in %s (%s); ignoring it and keeping the other settings",
+                " and ".join(sorted(bad)),
                 files,
                 errors,
             )
             section = data.get(SETTINGS_SECTION)
             if isinstance(section, dict):
-                section.pop("render_config", None)
+                for key in bad:
+                    section.pop(key, None)
             try:
                 return resolve_behavior_settings(data)
             except ValidationError:

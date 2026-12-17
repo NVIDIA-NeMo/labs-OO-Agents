@@ -19,6 +19,7 @@ from threading import RLock
 from nooa._platform import require_posix
 from nooa.runtime.event_manager import EventManager
 from nooa.storage import read_lock_owner
+from nooa.storage.git_ignore import ignore_in_git
 from nooa.storage.sqlite import (
     SessionAlreadyActiveError,
     SQLiteStorageManager,
@@ -41,6 +42,7 @@ from nooa_atom.session.items import (
     TranscriptEntry,
     Usage,
 )
+from nooa_atom.session.media_items import media_marker
 
 logger = logging.getLogger(__name__)
 
@@ -141,13 +143,16 @@ def _connect_read_only(path: Path) -> sqlite3.Connection:
     return connection
 
 
-def _item_text(item_json: str) -> str:
-    """Text of an admitted item: the string itself, else its JSON."""
+def _item_text(item_json: str, item_type: str = "") -> str:
+    """Text of an admitted item: the string itself, a short line for a medium, else its JSON."""
     try:
         value = json.loads(item_json)
     except (TypeError, json.JSONDecodeError):
         return item_json
-    return value if isinstance(value, str) else item_json
+    if isinstance(value, str):
+        return value
+    # A picture reads as its kind and type, not as its data.
+    return media_marker(value, item_type) or item_json
 
 
 def _optional_str(value: object) -> str | None:
@@ -388,7 +393,7 @@ def _recovery_note(
     if pending:
         lines.append("These queued items had not been read and were not carried over:")
         lines += [
-            f"- [{raw.get('channel', '')}] {_preview(_item_text(str(raw.get('item_json', ''))))}"
+            f"- [{raw.get('channel', '')}] {_preview(_item_text(str(raw.get('item_json', '')), str(raw.get('item_type', ''))))}"
             for raw in pending.values()
         ]
     if children:
@@ -600,6 +605,7 @@ class SessionStore:
         # older hosts wrote) names no directory once the process has moved.
         workspace = _normalise_workspace(workspace)
         self.root.mkdir(parents=True, exist_ok=True)
+        ignore_in_git(self.root)
         path = self.path_for(session_id)
         if path.exists():
             raise FileExistsError(f"Session {session_id!r} already exists")
@@ -655,6 +661,7 @@ class SessionStore:
         info = self._read_info(path)
         if info is None:
             raise SessionNotFoundError(f"Session {session_id!r} was not found or is invalid")
+        ignore_in_git(self.root)
         foreign = self.foreign_owner(session_id)
         if foreign is not None:
             pid, host = foreign
@@ -769,7 +776,9 @@ class SessionStore:
                 entries.append(
                     TranscriptEntry(
                         role="user",
-                        content=_item_text(str(raw.get("item_json", ""))),
+                        content=_item_text(
+                            str(raw.get("item_json", "")), str(raw.get("item_type", ""))
+                        ),
                         item_id=item_id,
                         timestamp=timestamp,
                     )
@@ -802,16 +811,14 @@ class SessionStore:
                     )
                 )
             elif event_type == "SnapshotRestoreFailed":
-                entries.append(
-                    TranscriptEntry(
-                        role="note",
-                        content=(
-                            f"The saved agent state could not be restored "
-                            f"({raw.get('error', '')}); the session went on from an empty state."
-                        ),
-                        timestamp=timestamp,
-                    )
+                content = (
+                    f"The saved agent state was restored only in part ({raw.get('error', '')}); "
+                    "the session went on without the skipped parts."
+                    if raw.get("partial")
+                    else f"The saved agent state could not be restored "
+                    f"({raw.get('error', '')}); the session went on from an empty state."
                 )
+                entries.append(TranscriptEntry(role="note", content=content, timestamp=timestamp))
         return entries
 
     def is_active(self, session_id: str) -> bool:

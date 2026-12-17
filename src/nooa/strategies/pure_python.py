@@ -43,7 +43,6 @@ from nooa.runtime.execution_namespace import (
     write_back_session_locals,
 )
 from nooa.runtime.harness_metrics import get_harness_metrics
-from nooa.runtime.sandbox.errors import SandboxExecutionError
 from nooa.strategies.base import RuntimeServices
 from nooa.strategies.codeact_errors import format_validation_error
 from nooa.strategies.composite import CompositeStrategy
@@ -443,11 +442,7 @@ class PurePythonStrategy(CompositeStrategy):
                         execution_count=session.execution_count,
                         line_offset=getattr(result, "wrapper_line_offset", 0),
                     )
-                    turn_exception = (
-                        result.error.original_type
-                        if isinstance(result.error, SandboxExecutionError)
-                        else type(result.error).__name__
-                    )
+                    turn_exception = type(result.error).__name__
                     continue
 
                 session.record_iteration()
@@ -549,7 +544,9 @@ class PurePythonStrategy(CompositeStrategy):
             return
 
         truncation_config = self._get_truncation_config(runtime)
-        code = self.prefill.get_code(call, config=truncation_config)
+        from nooa.strategies.prefill import with_agent
+
+        code = self.prefill.get_code(with_agent(call, runtime.agent), config=truncation_config)
         if not code:
             logger.debug("[PURE_PYTHON] Prefill returned no code, skipping")
             return
