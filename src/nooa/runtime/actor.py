@@ -10,16 +10,19 @@ import dataclasses
 import hashlib
 import inspect
 import io
+import json
 import logging
 import math
 import re as _re
 import types
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
+
+from pydantic import BaseModel
 
 from nooa.agentdoc.introspect import methods, variables
 from nooa.config.effective import (
@@ -61,6 +64,7 @@ from nooa.events import (
     ExecutionSignal,
     LLMCallEnd,
     LLMCallStart,
+    Summary,
     SystemPrompt,
 )
 from nooa.llm_types import CacheBoundary, LLMResponse, LLMUsage
@@ -228,6 +232,59 @@ _ARCHIVE_TARGET_UTILIZATION = 0.60
 _DEFAULT_TOKENS_PER_CHAR = 0.25
 
 
+def _payload_chars(value: Any) -> int:
+    """Characters of the text in one serialized request value (messages, parts, tool calls).
+
+    Counts string values (dict keys and wire syntax are not counted: the calibrated
+    ratio absorbs that constant overhead). Inline ``data:`` URLs and bytes (images,
+    files) count 0: providers bill them by size class, not by characters.
+    """
+    if isinstance(value, str):
+        return 0 if value.startswith("data:") else len(value)
+    if value is None or isinstance(value, (bool, bytes, bytearray, CacheBoundary)):
+        return 0
+    if isinstance(value, Mapping):
+        return sum(_payload_chars(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(_payload_chars(item) for item in value)
+    if isinstance(value, BaseModel):
+        return _payload_chars(value.model_dump(mode="json"))
+    return len(str(value))
+
+
+def _tool_schema_chars(tool: Any) -> int:
+    """Characters of one tool's schema as sent: name, description and JSON parameter schema."""
+    try:
+        if isinstance(tool, Mapping):
+            return len(json.dumps(tool, default=str))
+        get_schema = getattr(tool, "get_parameter_schema", None)
+        if get_schema is not None:
+            return (
+                len(getattr(tool, "name", "") or "")
+                + len(getattr(tool, "description", "") or "")
+                + len(json.dumps(get_schema(), default=str))
+            )
+    except Exception:  # noqa: BLE001 - sizing must never fail a request
+        pass
+    return len(str(tool))
+
+
+def _request_chars(messages: Any, tools: Any) -> int:
+    """Characters of a request as sent: message text (tool-call arguments and results included)
+    plus tool schemas. The pre-dispatch guard's size basis (see ``_guard_context_window``)."""
+    return _payload_chars(messages) + sum(_tool_schema_chars(tool) for tool in tools or ())
+
+
+def _tool_call_chars(event: Any) -> int:
+    """Characters of a ToolCallEvent's call and result, which its rendered block leaves out."""
+    try:
+        arguments = json.dumps(event.arguments, default=str)
+    except Exception:  # noqa: BLE001
+        arguments = str(event.arguments)
+    result = event.result.content if event.result is not None else ""
+    return len(event.name) + len(arguments) + len(result or "")
+
+
 def _collapse_oldest(
     event_manager: Any,
     active_tags: list[str],
@@ -242,12 +299,16 @@ def _collapse_oldest(
     Collapses a single contiguous range from the start of active_tags,
     producing one summary event instead of many tiny fragments.
 
-    Returns the number of events actually archived.
+    Returns the number of events actually archived. A range that is a single
+    existing ``Summary`` archives nothing (``EventManager.collapse`` would only
+    rewrite that summary's text), so it is left alone and 0 is returned.
     """
     if target <= 0:
         return 0
     n = min(target, len(active_tags))
     if n <= 0:
+        return 0
+    if n == 1 and isinstance(event_manager[active_tags[0]], Summary):
         return 0
     try:
         if reason is None:
@@ -555,6 +616,12 @@ class _BuiltRequest:
     # The trailing context, as recorded on the response for tracing.
     dynamic_context: str
     stats: "ContextWindowStats"
+    # The pre-dispatch guard's size basis (``_request_chars``): characters of the
+    # messages as sent (tool-call arguments and results included) plus tool schemas.
+    request_chars: int = 0
+    # The events' share of ``request_chars``: rendered event text plus each
+    # ToolCallEvent's call and result (its rendered block is empty).
+    events_chars: int = 0
 
 
 class _TopLevelReturnFinder(ast.NodeVisitor):
@@ -662,6 +729,13 @@ class ActorRuntime:
         # chars × this ratio, anchored to the real provider count. Defaults to
         # the ~4-chars-per-token heuristic before the first response.
         self._tokens_per_char: float = _DEFAULT_TOKENS_PER_CHAR
+        # Chars→tokens ratio on the pre-dispatch guard's basis: provider
+        # input_tokens / ``_request_chars`` of the request that produced them.
+        # Unlike ``_tokens_per_char`` its char count includes tool-call content and
+        # tool schemas, so a tool-heavy history does not inflate it.
+        self._request_tokens_per_char: float = _DEFAULT_TOKENS_PER_CHAR
+        # The last built request, for sizing a context-error archive on the same basis.
+        self._last_built_request: _BuiltRequest | None = None
         # Compact decision provenance keyed by generation_id, added to the
         # generation span when that generation ends.
         self._decision_trace_attributes: dict[str, dict[str, Any]] = {}
@@ -753,20 +827,30 @@ class ActorRuntime:
         # COLD-START context error (the first call IS the overflow, so no prior
         # response has reported usage), stats.total_tokens is None — prefer the
         # authoritative token count the error itself reports; if the error text
-        # omits a parseable count, fall back to chars × the calibrated ratio
-        # (the same chars→tokens estimate used everywhere else) to size the shed.
-        usable_window = max(1, ctx_window - (stats.reserved_output_tokens or 0))
+        # omits a parseable count, fall back to a chars × ratio estimate.
+        reserve = stats.reserved_output_tokens or 0
+        usable_window = max(1, ctx_window - reserve)
         cap = int(usable_window * 0.70)
         target_tok = int(cap * _ARCHIVE_TARGET_UTILIZATION)
         # Char-based estimates used only when no provider token count exists.
-        events_tok = stats.events_tokens
-        if events_tok is None:
-            events_tok = round(stats.events_chars * self._tokens_per_char)
-        total_tok = stats.total_tokens
-        if total_tok is None:
-            total_tok = round(
+        # The request these stats came from (normally the one just rejected) gives
+        # them on the guard's basis, which counts tool-call content; otherwise use
+        # the rendered-block chars × ``_tokens_per_char``.
+        built = self._last_built_request
+        if built is not None and built.stats is stats and built.request_chars > 0:
+            ratio = self._request_tokens_per_char
+            events_tok = round(built.events_chars * ratio)
+            estimated_total = round(built.request_chars * ratio)
+        else:
+            events_tok = stats.events_tokens
+            if events_tok is None:
+                events_tok = round(stats.events_chars * self._tokens_per_char)
+            estimated_total = round(
                 (stats.context_blocks_chars + stats.events_chars) * self._tokens_per_char
             )
+        total_tok = stats.total_tokens
+        if total_tok is None:
+            total_tok = estimated_total
         if exc is not None:
             reported = _parse_prompt_tokens(exc)
             if reported and reported > total_tok:
@@ -781,7 +865,8 @@ class ActorRuntime:
         self._archive_oldest_to_target(
             ctx_window,
             total_tok,
-            stats=stats,
+            events_tok=events_tok,
+            reserved_output_tokens=reserve,
             reason="context_error",
             summary_prefix=f"context-window API error: total_tokens={total_tok:,}",
             log_prefix="context-error-archival",
@@ -792,39 +877,49 @@ class ActorRuntime:
         ctx_window: int,
         total_tok: int,
         *,
-        stats: "ContextWindowStats",
+        events_tok: int,
+        reserved_output_tokens: int,
         reason: str,
         summary_prefix: str,
         log_prefix: str,
+        fit_tok: int | None = None,
     ) -> int:
         """Archive the oldest active events until ``total_tok`` would reach the archive target.
 
         The target is ``_ARCHIVE_TARGET_UTILIZATION`` of 70% of the usable window
-        (``ctx_window`` minus ``stats.reserved_output_tokens``). Per-event size comes
-        from ``stats`` (provider-attributed event tokens, else chars × the calibrated
-        ratio). Records one ``Summary`` (``reason`` marks the fallback) and the
+        (``ctx_window`` minus ``reserved_output_tokens``). ``events_tok`` is the
+        archivable (event) part of ``total_tok``; the rest is fixed (context
+        blocks, tool schemas). Per-event size is ``events_tok`` over the active
+        events.
+
+        ``fit_tok`` (the largest input that fits the window) bounds the shed when
+        the fixed part alone already reaches the target: the target is then out of
+        reach, so only enough events to fit are archived instead of all of them.
+
+        Records one ``Summary`` (``reason`` marks the fallback) and the
         ``context_limits_*`` metrics. Returns the number of events archived.
         """
         active_tags = list(self.event_manager.keys())
         n_active = len(active_tags)
         if n_active == 0:
             return 0
-        usable_window = max(1, ctx_window - (stats.reserved_output_tokens or 0))
+        usable_window = max(1, ctx_window - reserved_output_tokens)
         cap = int(usable_window * 0.70)
         target_tok = int(cap * _ARCHIVE_TARGET_UTILIZATION)
-        events_tok = stats.events_tokens
-        if events_tok is None:
-            events_tok = round(stats.events_chars * self._tokens_per_char)
-        tokens_to_shed = max(0, total_tok - target_tok)
+        goal_tok = target_tok
+        goal_text = f"{_ARCHIVE_TARGET_UTILIZATION:.0%} utilization"
+        if fit_tok is not None and total_tok - events_tok >= target_tok:
+            goal_tok = max(target_tok, fit_tok)
+            goal_text = f"an input of {goal_tok:,} tokens (fixed part exceeds the target)"
+        tokens_to_shed = max(0, total_tok - goal_tok)
         if tokens_to_shed == 0:
             return 0
         # Only event tokens are archiveable. total_tok may include fixed
         # tool-schema tokens, and archiving events cannot remove those; using
         # total_tok - context_blocks here would overestimate per-event size and
         # under-archive for tool-heavy agents. If attribution says events are
-        # zero-token but active events exist (e.g. structured ToolCallEvents
-        # rendered with content=""), fall back to a prompt-wide average so one
-        # context error does not collapse the entire active history.
+        # zero-token but active events exist, fall back to a prompt-wide average
+        # so one context error does not collapse the entire active history.
         if events_tok > 0:
             avg_event_tok = events_tok / max(1, n_active)
         else:
@@ -836,8 +931,7 @@ class ActorRuntime:
         if n_to_archive <= 0:
             return 0
         summary_text = (
-            f"{summary_prefix}, cap={cap:,}, archiving {n_to_archive} events to reach "
-            f"{_ARCHIVE_TARGET_UTILIZATION:.0%} utilization"
+            f"{summary_prefix}, cap={cap:,}, archiving {n_to_archive} events to reach {goal_text}"
         )
         archived = _collapse_oldest(
             self.event_manager,
@@ -863,11 +957,19 @@ class ActorRuntime:
 
         A request fits when its estimated input plus the reply reserve plus a
         safety margin (2%, at least 256 tokens) stays within the context window.
-        The input estimate is the request's characters × the chars→tokens ratio
-        calibrated from the last provider response (``_tokens_per_char``); tool
-        schemas carry no characters of their own and are covered only through
-        that ratio. A reserve that is a planning fallback (no reply cap known) is
-        left out: the provider then sizes the reply to what remains.
+        The input estimate is ``request.request_chars`` (message text including
+        tool-call arguments and results, plus tool schemas) × the ratio
+        calibrated on that same count from the last provider response
+        (``_request_tokens_per_char``; 4 chars per token before any response).
+        A reserve that is a planning fallback (no reply cap known) is left out:
+        the provider then sizes the reply to what remains. The same reserve sizes
+        the archive target, so trigger and target agree.
+
+        When the fixed part (everything but events) plus reserve and margin
+        alone exceeds the window, archiving cannot help: a WARNING is logged and
+        the request is sent as is. Otherwise ``_archive_oldest_to_target``
+        archives toward the shared target, or only as much as needed to fit when
+        the fixed part alone reaches that target.
 
         Each archive is recorded as a ``Summary`` with ``reason="context_guard"``
         (trace span event ``nooa.compaction.applied``) and a WARNING log, then the
@@ -881,41 +983,45 @@ class ActorRuntime:
             if not ctx_window:
                 return request
             reserve = 0 if stats.output_reserve_is_fallback else stats.reserved_output_tokens or 0
-            estimated = round(
-                (stats.context_blocks_chars + stats.events_chars) * self._tokens_per_char
-            )
+            ratio = self._request_tokens_per_char
+            estimated = round(request.request_chars * ratio)
+            events_tok = min(estimated, round(request.events_chars * ratio))
             margin = _context_window_margin(ctx_window)
-            if estimated + reserve + margin <= ctx_window:
+            fit_tok = ctx_window - reserve - margin
+            if estimated <= fit_tok:
+                return request
+            sizing = (
+                f"estimated input {estimated:,} + reply reserve {reserve:,} + margin {margin:,} "
+                f"> window {ctx_window:,}"
+            )
+            fixed_tok = estimated - events_tok
+            if fixed_tok > fit_tok:
+                logger.warning(
+                    "context-window guard: %s, but the non-event part alone (%d) does not fit; "
+                    "archiving cannot help, sending anyway",
+                    sizing,
+                    fixed_tok,
+                )
                 return request
             archived = self._archive_oldest_to_target(
                 ctx_window,
                 estimated,
-                stats=stats,
+                events_tok=events_tok,
+                reserved_output_tokens=reserve,
+                fit_tok=fit_tok,
                 reason="context_guard",
-                summary_prefix=(
-                    "context-window guard before sending: estimated input "
-                    f"{estimated:,} + reply reserve {reserve:,} + margin {margin:,} "
-                    f"> window {ctx_window:,}"
-                ),
+                summary_prefix=f"context-window guard before sending: {sizing}",
                 log_prefix="context-guard-archival",
             )
             if not archived:
                 logger.warning(
-                    "context-window guard: estimated input %d + reply reserve %d + margin %d "
-                    "> window %d, but no events could be archived; sending anyway",
-                    estimated,
-                    reserve,
-                    margin,
-                    ctx_window,
+                    "context-window guard: %s, but no events could be archived; sending anyway",
+                    sizing,
                 )
                 return request
             logger.warning(
-                "context-window guard: estimated input %d + reply reserve %d + margin %d "
-                "> window %d; archived %d oldest events before sending",
-                estimated,
-                reserve,
-                margin,
-                ctx_window,
+                "context-window guard: %s; archived %d oldest events before sending",
+                sizing,
                 archived,
             )
             request = await build()
@@ -1327,6 +1433,8 @@ class ActorRuntime:
                 _notify_llm_call(exception_type=exception_type)
 
         has_mw = bool(em._middleware.get("llm_call"))
+        # _request_chars of the request that was actually sent, to calibrate the guard's ratio.
+        sent_request_chars = 0
         with _gen_hm.timer("time_llm_call"):
             if has_mw:
                 from nooa.runtime.middleware import LLMCallContext
@@ -1427,6 +1535,8 @@ class ActorRuntime:
                         "llm_call middleware returned without setting ctx.response. "
                         "Short-circuiting middleware must set ctx.response before returning."
                     )
+                # Middleware may have edited the messages or tools: count what was sent.
+                sent_request_chars = _request_chars(ctx.messages, ctx.params.get("tools"))
             else:
                 # Fast path — no middleware registered
                 call_before_hook(
@@ -1508,6 +1618,7 @@ class ActorRuntime:
                     _emit_llm_end(success=False, exception_type=type(_exc).__name__)
                     raise
                 _emit_llm_end(success=True)
+                sent_request_chars = request.request_chars
 
         # UnifiedLLM creates the canonical response. Enrich that same object
         # with runtime correlation data and persist it once as the assistant
@@ -1540,6 +1651,9 @@ class ActorRuntime:
                 total_chars = stats.context_blocks_chars + stats.events_chars
                 if total_chars > 0:
                     self._tokens_per_char = usage.input_tokens / total_chars
+            # The guard's ratio, on its own basis (tool-call content and schemas counted).
+            if sent_request_chars > 0:
+                self._request_tokens_per_char = usage.input_tokens / sent_request_chars
         event_id = self.event_manager.add(response)
 
         return response, event_id
@@ -3335,6 +3449,8 @@ class ActorRuntime:
         # generate() writes that actual value back into _last_context_stats after
         # the call. Until then, keep render_context's local estimate as a fallback
         # for diagnostics and context-window error recovery.
+        from nooa.context_blocks.events import ToolCallEvent
+
         request = _BuiltRequest(
             messages=result.output,
             event_ids=frozenset(item.id for item in blocks if isinstance(item, EventBase)),
@@ -3345,9 +3461,13 @@ class ActorRuntime:
                     "output_reserve_is_fallback": limits.reserve_is_fallback,
                 }
             ),
+            request_chars=_request_chars(result.output, tools),
+            events_chars=result.stats.events_chars
+            + sum(_tool_call_chars(item) for item in blocks if isinstance(item, ToolCallEvent)),
         )
         # Mirrors of the latest request for agent.context_stats and recoveries.
         self._last_context_event_ids = request.event_ids
         self._last_context_stats = request.stats
+        self._last_built_request = request
         self._last_prompt_tokens_actual = None
         return request

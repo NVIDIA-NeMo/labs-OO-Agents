@@ -58,11 +58,11 @@ def make_agent(window: int | None, events: int) -> tuple[A, RecordingLLM]:
     return agent, llm
 
 
-async def generate(agent: A, llm: RecordingLLM, **kwargs) -> None:
+async def generate(agent: A, llm: RecordingLLM, tools: list | None = None, **kwargs) -> None:
     llm_token = _current_llm_var.set(llm)
     method_token = _current_method_var.set(type(agent).respond)
     try:
-        await agent.runtime.generate(tools=[], **kwargs)
+        await agent.runtime.generate(tools=tools or [], **kwargs)
     finally:
         _current_llm_var.reset(llm_token)
         _current_method_var.reset(method_token)
@@ -216,3 +216,194 @@ def test_error_driven_archive_is_marked_context_error():
     [summary] = summaries
     assert summary.reason == "context_error"
     assert summary.summary_text.startswith("context-window API error")
+
+
+# --- size basis: tool-call content counts ------------------------------------------------------
+
+TOOL_WINDOW = 64_000
+TOOL_REPLY = 4_000
+
+
+def add_tool_calls(agent: A, count: int, result_chars: int = 4_000) -> None:
+    from nooa.context_blocks.events import ToolCallEvent, ToolResult
+
+    for i in range(count):
+        agent.event_manager.add(
+            ToolCallEvent(
+                tool_call_id=f"c{i}",
+                name="execute_python",
+                arguments={"code": f"x = {i}"},
+                result=ToolResult(tool_call_id=f"c{i}", content="y" * result_chars),
+            )
+        )
+
+
+def tool_heavy_agent() -> tuple[A, RecordingLLM]:
+    """30 tool calls with ~4,000-char results, a short message; one calibrated round trip."""
+    llm = RecordingLLM(TOOL_WINDOW)
+    agent = A(llm=llm)
+    add_tool_calls(agent, 30)
+    agent.event_manager.add(Message(content="hello"))
+    return agent, llm
+
+
+def non_summary_events(agent: A) -> list[str]:
+    return [
+        t for t in agent.event_manager.keys() if not isinstance(agent.event_manager[t], Summary)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tool_heavy_history_that_fits_is_not_archived():
+    # Reviewer repro: tool-call content is invisible to the rendered-block char counts, so a
+    # ratio calibrated on them is inflated (~4.7 tokens/char) and one 20,000-char message made
+    # the guard estimate ~128k for a real ~38k request and archive the whole history.
+    agent, llm = tool_heavy_agent()
+    await generate(agent, llm, max_tokens=TOOL_REPLY)
+    assert not guard_summaries(agent)
+    agent.event_manager.add(Message(content="z" * 20_000))
+    await generate(agent, llm, max_tokens=TOOL_REPLY)
+    assert not guard_summaries(agent)
+    assert len(llm.sent_chars) == 2
+    # The guard's ratio is on the request's own basis: close to the fake's ~4 chars per token.
+    assert 0.2 < agent.runtime._request_tokens_per_char < 0.35
+
+
+@pytest.mark.asyncio
+async def test_tool_heavy_history_that_does_not_fit_archives_only_part():
+    agent, llm = tool_heavy_agent()
+    await generate(agent, llm, max_tokens=TOOL_REPLY)
+    agent.event_manager.add(Message(content="z" * 120_000))  # ~30k more tokens: ~64k > window
+    before = len(non_summary_events(agent))
+    await generate(agent, llm, max_tokens=TOOL_REPLY)
+    [summary] = guard_summaries(agent)
+    archived = len(summary.children_tags)
+    assert 0 < archived < before - 1  # part of the history, not all of it
+    margin = max(int(TOOL_WINDOW * 0.02), 256)
+    assert llm.sent_chars[-1] / 4 + TOOL_REPLY + margin <= TOOL_WINDOW  # the request sent fits
+
+
+# --- fixed (non-event) part ---------------------------------------------------------------------
+
+
+def big_tool(description_chars: int) -> dict:
+    """A tool schema whose description is ``description_chars`` long (fixed, non-event input)."""
+    return {
+        "type": "function",
+        "function": {"name": "big", "description": "d" * description_chars, "parameters": {}},
+    }
+
+
+@pytest.mark.asyncio
+async def test_fixed_part_alone_too_large_sends_without_archiving(caplog):
+    agent, llm = make_agent(WINDOW, 10)
+    before = agent.event_manager.keys()
+    with caplog.at_level("WARNING", logger="nooa.runtime.actor"):
+        # ~10,000 tokens of tool schema alone: no archive can make the request fit.
+        await generate(agent, llm, tools=[big_tool(40_000)], max_tokens=MAX_TOKENS)
+    assert len(llm.sent_chars) == 1
+    assert not guard_summaries(agent)
+    assert agent.event_manager.keys()[: len(before)] == before
+    assert any("archiving cannot help" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_fixed_part_above_target_archives_only_to_fit():
+    # Archive target: 60% of 70% of (10,000 - 2,000) = 3,360 tokens. The ~4,000-token tool
+    # schema alone is above it, so reaching the target would archive every event; the guard
+    # archives only enough to fit the window instead.
+    agent, llm = make_agent(WINDOW, 40)
+    await generate(agent, llm, tools=[big_tool(16_000)], max_tokens=MAX_TOKENS)
+    [summary] = guard_summaries(agent)
+    assert "fixed part exceeds the target" in summary.summary_text
+    assert 0 < len(summary.children_tags) < 40
+    assert len(non_summary_events(agent)) >= 5  # events kept beyond the new reply
+    margin = max(int(WINDOW * 0.02), 256)
+    assert llm.sent_chars[-1] / 4 + MAX_TOKENS + margin <= WINDOW
+
+
+# --- passes, no-op archive, reserve -------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_guard_stops_after_the_pass_cap(monkeypatch, caplog):
+    from nooa.runtime.actor import _CONTEXT_GUARD_MAX_PASSES
+
+    agent, llm = make_agent(WINDOW, 40)
+    calls: list[int] = []
+
+    def archive_nothing_but_claim_one(*args, **kwargs) -> int:
+        calls.append(1)
+        return 1  # never shrinks the request
+
+    monkeypatch.setattr(agent.runtime, "_archive_oldest_to_target", archive_nothing_but_claim_one)
+    with caplog.at_level("WARNING", logger="nooa.runtime.actor"):
+        await generate(agent, llm, max_tokens=MAX_TOKENS)
+    assert len(calls) == _CONTEXT_GUARD_MAX_PASSES
+    assert len(llm.sent_chars) == 1  # still sent once, as is
+    archived_logs = [r for r in caplog.records if "oldest events before sending" in r.getMessage()]
+    assert len(archived_logs) == _CONTEXT_GUARD_MAX_PASSES
+
+
+@pytest.mark.asyncio
+async def test_guard_warns_and_sends_when_no_events_could_be_archived(monkeypatch, caplog):
+    agent, llm = make_agent(WINDOW, 40)
+    monkeypatch.setattr(agent.runtime, "_archive_oldest_to_target", lambda *a, **k: 0)
+    with caplog.at_level("WARNING", logger="nooa.runtime.actor"):
+        await generate(agent, llm, max_tokens=MAX_TOKENS)
+    assert len(llm.sent_chars) == 1
+    assert any("no events could be archived" in r.getMessage() for r in caplog.records)
+
+
+def test_archive_of_a_single_summary_history_is_a_no_op():
+    # The whole history is one large summary: collapsing its own range would archive nothing
+    # and overwrite its text, so the shared archive reports 0 and leaves the text alone.
+    agent, _ = make_agent(WINDOW, 40)
+    tags = agent.event_manager.keys()
+    tag = agent.event_manager.collapse(tags[0], tags[-1], summary_text="S" * 48_000)
+    assert agent.event_manager.keys() == [tag]
+    archived = agent.runtime._archive_oldest_to_target(
+        WINDOW,
+        14_000,
+        events_tok=12_000,
+        reserved_output_tokens=MAX_TOKENS,
+        fit_tok=WINDOW - MAX_TOKENS - 256,
+        reason="context_guard",
+        summary_prefix="test",
+        log_prefix="test",
+    )
+    assert archived == 0
+    assert agent.event_manager.keys() == [tag]
+    assert agent.event_manager[tag].summary_text == "S" * 48_000
+
+
+def test_collapse_oldest_skips_a_single_summary():
+    from nooa.runtime.actor import _collapse_oldest
+
+    agent, _ = make_agent(WINDOW, 4)
+    tags = agent.event_manager.keys()
+    tag = agent.event_manager.collapse(tags[0], tags[-1], summary_text="kept")
+    assert tag == "1..4"
+    assert _collapse_oldest(agent.event_manager, [tag], 1, "replaced") == 0
+    assert agent.event_manager[tag].summary_text == "kept"
+    # A single plain event is still archived (into a one-event summary).
+    agent.event_manager.add(Message(content="later"))
+    later = agent.event_manager.keys()[-1]
+    assert _collapse_oldest(agent.event_manager, [later], 1, "one") == 1
+
+
+@pytest.mark.asyncio
+async def test_max_tokens_unset_leaves_the_fallback_reserve_out():
+    # Without max_tokens the reserve is a planning fallback: neither the trigger nor the
+    # archive target counts it. ~7,500 tokens fit 10,000 without it (not with a 4,096 reserve).
+    agent, llm = make_agent(WINDOW, 30)
+    await generate(agent, llm)
+    assert agent.runtime._last_context_stats.output_reserve_is_fallback
+    assert not guard_summaries(agent)
+    # Too large even without a reserve: the target uses the whole window (cap = 70% of it).
+    for _ in range(20):
+        agent.event_manager.add(Message(content="w" * EVENT_CHARS))
+    await generate(agent, llm)
+    [summary] = guard_summaries(agent)
+    assert "reply reserve 0" in summary.summary_text
+    assert f"cap={int(WINDOW * 0.70):,}" in summary.summary_text

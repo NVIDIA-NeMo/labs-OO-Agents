@@ -184,7 +184,13 @@ class GymEpisode:
             source = replace(
                 self, model_calls=[replace(call, request={}) for call in self.model_calls]
             )
-        return json.dumps(asdict(source), default=default)
+        data = asdict(source)
+        for record in data["compactions"]:
+            # Older readers build CompactionRecord(**record) without a ``reason`` field:
+            # write it only when set, so episodes without runtime fallbacks stay readable.
+            if record.get("reason") is None:
+                record.pop("reason", None)
+        return json.dumps(data, default=default)
 
     @classmethod
     def from_json(cls, text: str) -> GymEpisode:
