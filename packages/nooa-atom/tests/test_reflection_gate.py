@@ -596,7 +596,7 @@ async def test_standalone_enabled_positive_control_proves_runtime_canary_livenes
         await registry.close_all()
 
 
-_WORK_DONE = "return_result(Done(explanation='child', result=TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='child')))"
+_WORK_DONE = "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='child'))"
 
 
 async def test_benchmark_policy_explicit_off_root_child_has_zero_live_reflection_attempts(tmp_path):

@@ -20,9 +20,9 @@ from nooa.runtime.hooks import hooks_scope
 
 FINISH = (
     "open('hello.txt', 'w').write('hello gym')\n"
-    "return_result(Done(explanation='wrote the file', result=TaskResult("
+    "return_result(TaskResult("
     "solution_description='created hello.txt', evidence='file exists', how_to_verify='cat hello.txt', "
-    "report='done')))"
+    "report='done'))"
 )
 
 
@@ -172,7 +172,11 @@ async def test_harness_removes_its_session_directory_when_solve_fails(tmp_path, 
 
 
 async def test_harness_refuses_a_done_without_a_task_result(tmp_path, monkeypatch):
-    """Done.result may carry anything; only a TaskResult is a successful rollout for Gym."""
+    """Done.result may carry anything; only a TaskResult is a successful rollout for Gym.
+
+    An unattended Atom turn's return type is TaskResult | Waiting, so the agent itself
+    rejects the Done; with no further scripted reply the rollout fails.
+    """
     monkeypatch.chdir(tmp_path)
     llm = CellLLM(
         [python_cell("return_result(Done(explanation='finished', result='done'))", "call-1")]
@@ -180,8 +184,10 @@ async def test_harness_refuses_a_done_without_a_task_result(tmp_path, monkeypatc
     harness = _harness(
         llm, turn_method="handle_batch", workdir=tmp_path, sessions_dir=tmp_path / "s"
     )
-    with pytest.raises(RuntimeError, match="without a TaskResult.*Done carrying str"):
+    with pytest.raises(TurnFailedError):
         await _solve(harness, "task")
+    retry = "\n".join(str(message.get("content", "")) for message in llm.calls[1].messages)
+    assert "Call it as one of: return_result(TaskResult(" in retry
 
 
 async def test_solve_cancels_and_rejects_children_with_unfinished_work_when_the_root_answers():
@@ -256,8 +262,8 @@ async def test_a_guarded_harness_connects_granted_mcp_servers_before_the_first_t
     try:
         code = (
             "report = await self.tools.echo(text='guarded')\n"
-            "return_result(Done(explanation='ok', result=TaskResult(solution_description='s', "
-            "evidence='e', how_to_verify='h', report=report)))"
+            "return_result(TaskResult(solution_description='s', "
+            "evidence='e', how_to_verify='h', report=report))"
         )
         llm = CellLLM([python_cell(code, "call-1")])
         grants = {"tools": {"url": server.url, "headers": {"X-Api-Key": "guarded-secret"}}}

@@ -11,7 +11,7 @@ import asyncio
 from typing import cast
 
 import pytest
-from atom_test_agents import AtomModels, ask, cell, done, work_done
+from atom_test_agents import AtomModels, ask, cell, done, task_done
 from nooa_atom.agent.roles import ROLE_INSTRUCTIONS, TurnPolicy
 from nooa_atom.agent.work_shell import CommandResult, Shell
 from nooa_atom.agent.work_subagent import Question
@@ -37,8 +37,8 @@ LIVE_NAMES_LINE = (
 )
 
 WORK_RESULT = (
-    "return_result(Done(explanation='{e}', result=TaskResult(solution_description='s', "
-    "evidence='e', how_to_verify='v', report='{r}')))"
+    "return_result(TaskResult(solution_description='s', "
+    "evidence='e', how_to_verify='v', report='{r}'))"
 )
 
 
@@ -211,7 +211,7 @@ async def test_background_request_arrives_once_and_waiting_checks_targets(
         ),
         done("finished"),
     ]
-    models.scripts["review"] = [work_done("done", report="BG")]
+    models.scripts["review"] = [task_done(report="BG")]
     root = await registry.create(options)
     outcome = await asyncio.wait_for(root.prompt("go"), TIMEOUT)
     assert outcome == Done(explanation="finished")
@@ -262,7 +262,7 @@ async def test_cancelling_a_request_stops_the_childs_turn_and_it_takes_more_work
             "return_result(Done(explanation='ok'))"
         )
     ]
-    models.scripts["review"] = [cell(_SLOW_CHILD), work_done("again", report="AFTER-CANCEL")]
+    models.scripts["review"] = [cell(_SLOW_CHILD), task_done(report="AFTER-CANCEL")]
     root = await registry.create(options)
     assert await asyncio.wait_for(root.prompt("go"), TIMEOUT) == Done(explanation="ok")
     assert root._agent.v.report == "AFTER-CANCEL"
@@ -315,8 +315,8 @@ async def test_cancelling_the_resource_closes_the_child_and_session_close_ends_w
             "return_result(Done(explanation='ok'))"
         )
     ]
-    models.scripts["review"] = [work_done(report="T1")]
-    models.scripts["keep"] = [work_done(report="T2")]
+    models.scripts["review"] = [task_done(report="T1")]
+    models.scripts["keep"] = [task_done(report="T2")]
     root = await registry.create(options)
     assert await asyncio.wait_for(root.prompt("go"), TIMEOUT) == Done(explanation="ok")
     statuses = {c.name: c.status for c in registry.children(root.id)}
@@ -424,7 +424,7 @@ async def test_unattended_done_waits_for_running_work(registry, options, models)
     outcome = await asyncio.wait_for(root.prompt("task"), TIMEOUT)
     assert outcome.result.report == "R"
     feedback = _prompt(models, None, 1)
-    assert "Done while work still runs: \\'nap\\'." in feedback  # the idle shell may stay
+    assert "TaskResult while work still runs: \\'nap\\'." in feedback  # the idle shell may stay
 
 
 async def test_interactive_done_may_leave_background_work(registry, options, models):
@@ -934,7 +934,7 @@ async def test_a_request_queued_behind_a_note_turn_gets_its_own_result(registry,
         cell(_SEE_ITEM),
     ]
     models.scripts["review"] = [
-        work_done("one", report="R-1"),
+        task_done(report="R-1"),
         cell(
             "assert 'NOTE-IDLE' in str(notification)\n"
             + _child_gate(2)
@@ -970,7 +970,7 @@ async def test_cancelling_a_queued_request_takes_its_input_back_and_spares_the_n
         cell(_SEE_ITEM),
     ]
     models.scripts["review"] = [
-        work_done("one", report="R-1"),
+        task_done(report="R-1"),
         cell(_child_gate(2) + WORK_RESULT.format(e="n", r="R-NOTE")),
         cell(
             "assert 'TASK-X' not in str(notification) and 'TASK-3' in str(notification)\n"
@@ -1045,7 +1045,7 @@ async def test_a_failed_note_turn_is_a_visible_item(registry, options, models):
         ),
         cell(_SEE_ITEM),
     ]
-    models.scripts["review"] = [work_done(report="R-1")]  # the note's turn has no script: fails
+    models.scripts["review"] = [task_done(report="R-1")]  # the note's turn has no script: fails
     root = await registry.create(options)
     assert await asyncio.wait_for(root.prompt("go"), TIMEOUT) == Done(explanation="ok")
     for _ in range(1200):  # the model client retries (with backoff) before the turn fails
@@ -1077,7 +1077,7 @@ async def test_a_request_queued_behind_a_note_turn_that_asks_still_gets_its_resu
         cell(_SEE_ITEM),
     ]
     models.scripts["review"] = [
-        work_done("one", report="R-1"),
+        task_done(report="R-1"),
         cell(_child_gate(2) + "print('held')"),
         ask("NOTE-QUESTION which one?"),  # the note's turn ends with a question
         cell("assert 'TASK-2' in str(notification)\n" + WORK_RESULT.format(e="two", r="R-2")),
