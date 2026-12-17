@@ -99,6 +99,7 @@ def test_task_clustered_bootstrap_reports_uniform_improvement(tmp_path):
 
 def test_eval_command_options_are_recorded_in_cache_signature(tmp_path, monkeypatch):
     """A changed run option must not silently reuse an incompatible result."""
+    monkeypatch.setattr(capability_ab, "_runtime_fingerprint", lambda *a: "test-runtime")
     tree = tmp_path / "tree"
     tree.mkdir()
     config = tree / "config.yaml"
@@ -165,7 +166,8 @@ def test_eval_command_options_are_recorded_in_cache_signature(tmp_path, monkeypa
 
 
 @pytest.fixture
-def arm_options(tmp_path):
+def arm_options(tmp_path, monkeypatch):
+    monkeypatch.setattr(capability_ab, "_runtime_fingerprint", lambda *a: "test-runtime")
     tree = tmp_path / "tree"
     tree.mkdir()
     (tree / "config.yaml").write_text("agent_models: [model-a]\n", encoding="utf-8")
@@ -185,7 +187,6 @@ def arm_options(tmp_path):
         "trace_files": False,
         "reuse": True,
         "max_error_rate": 0.5,
-        "runtime_fingerprint": "test-runtime",
     }
 
 
@@ -320,7 +321,7 @@ def test_run_ab_uses_candidate_config_and_cleans_real_worktrees(tmp_path, monkey
     def fake_arm(tree, *, models, output_dir, label, **kwargs):
         trees.append(tree)
         assert models == ["candidate-model"]
-        output_dir.mkdir(parents=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
         return capability_ab.parse_results(
             _write_results(
                 output_dir / "result.noo-eval.jsonl",
@@ -332,17 +333,40 @@ def test_run_ab_uses_candidate_config_and_cleans_real_worktrees(tmp_path, monkey
     monkeypatch.setattr(capability_ab, "_prepare_tree", lambda *a, **kw: None)
     monkeypatch.setattr(capability_ab, "_runtime_fingerprint", lambda *a, **kw: "test-runtime")
     monkeypatch.setattr(capability_ab, "_run_arm", fake_arm)
-    result = capability_ab.run_ab(
-        repo=repo,
-        base_ref=candidate,
-        head_ref=candidate,
-        config=Path("config.yaml"),
-        extra_packages=[],
-        bootstrap_samples=50,
-    )
+    options = {
+        "repo": repo,
+        "base_ref": candidate,
+        "head_ref": candidate,
+        "config": Path("config.yaml"),
+        "extra_packages": [],
+        "bootstrap_samples": 50,
+        "experiment": "same-experiment",
+    }
+    result = capability_ab.run_ab(**options)
     assert result.diff.clean
     assert result.report_path.is_file() and result.summary_path.is_file()
     assert len(trees) == 2 and trees[0] != trees[1]
+    assert all(not tree.exists() for tree in trees)
+
+    original_report = result.report_path.read_bytes()
+    original_summary = result.summary_path.read_bytes()
+    second = capability_ab.run_ab(**options)
+    assert second.report_path != result.report_path
+    assert second.summary_path != result.summary_path
+    assert second.report_path.parent == second.summary_path.parent
+
+    write_json = capability_ab._write_json_atomic
+
+    def interrupted_write(path, *args, **kwargs):
+        if path.name == "summary.json":
+            raise OSError("interrupted publication")
+        return write_json(path, *args, **kwargs)
+
+    monkeypatch.setattr(capability_ab, "_write_json_atomic", interrupted_write)
+    with pytest.raises(OSError, match="interrupted publication"):
+        capability_ab.run_ab(**options)
+    assert result.report_path.read_bytes() == original_report
+    assert result.summary_path.read_bytes() == original_summary
     assert all(not tree.exists() for tree in trees)
 
 
@@ -472,6 +496,8 @@ def test_invalid_marker_paths_trigger_fresh_runs(arm_options, monkeypatch, inval
 
 def test_runtime_provenance_changes_invalidate_reuse(arm_options, monkeypatch):
     calls = []
+    runtime = ["one"]
+    monkeypatch.setattr(capability_ab, "_runtime_fingerprint", lambda *a: runtime[0])
 
     def fake_run(command, **kwargs):
         calls.append(command)
@@ -479,12 +505,14 @@ def test_runtime_provenance_changes_invalidate_reuse(arm_options, monkeypatch):
         _write_results(dest / "result.noo-eval.jsonl", [{"model": "model-a", "passed": True}])
 
     monkeypatch.setattr(capability_ab, "_run", fake_run)
-    capability_ab._run_arm(**{**arm_options, "runtime_fingerprint": "one"})
-    assert capability_ab._run_arm(**{**arm_options, "runtime_fingerprint": "one"}).reused
-    assert not capability_ab._run_arm(**{**arm_options, "runtime_fingerprint": "two"}).reused
+    capability_ab._run_arm(**arm_options)
+    assert capability_ab._run_arm(**arm_options).reused
+    runtime[0] = "two"
+    assert not capability_ab._run_arm(**arm_options).reused
     assert len(calls) == 2
-    capability_ab._run_arm(**{**arm_options, "runtime_fingerprint": None})
-    capability_ab._run_arm(**{**arm_options, "runtime_fingerprint": None})
+    runtime[0] = None
+    capability_ab._run_arm(**arm_options)
+    capability_ab._run_arm(**arm_options)
     assert len(calls) == 4
 
 
@@ -570,3 +598,56 @@ def test_shared_fixture_changes_or_missing_provenance_prevent_reuse(
     assert not capability_ab._run_arm(**arm_options).reused
     assert not capability_ab._run_arm(**arm_options).reused
     assert len(calls) == 4
+
+
+@pytest.mark.parametrize("changed", ["config", "fixture", "runtime"])
+def test_inputs_changed_during_evaluation_are_not_cached(arm_options, monkeypatch, changed):
+    config = arm_options["tree"] / "config.yaml"
+    fixture = arm_options["tree"] / "data.jsonl"
+    fixture.write_text('{"input":"before"}\n', encoding="utf-8")
+    config.write_text("agent_models: [model-a]\ntest_suite:\n  - data_file: data.jsonl\n")
+    runtime = ["before"]
+    monkeypatch.setattr(capability_ab, "_runtime_fingerprint", lambda *a: runtime[0])
+
+    def fake_run(command, **kwargs):
+        dest = Path(command[command.index("--output-dir") + 1])
+        _write_results(dest / "result.noo-eval.jsonl", [{"model": "model-a", "passed": True}])
+        if changed == "config":
+            config.write_text(config.read_text() + "# changed\n")
+        elif changed == "fixture":
+            fixture.write_text('{"input":"after"}\n')
+        else:
+            runtime[0] = "after"
+
+    monkeypatch.setattr(capability_ab, "_run", fake_run)
+    with pytest.raises(capability_ab.CapabilityABError, match="inputs changed"):
+        capability_ab._run_arm(**arm_options)
+    assert not (arm_options["output_dir"] / "run.json").exists()
+
+
+def test_experiment_lock_rejects_another_process_and_releases_after_error(tmp_path):
+    # Use a separate process: contention must protect independent CLI invocations.
+    script = (
+        "import sys; from pathlib import Path; from scripts.capability_ab import "
+        "_experiment_lock; "
+        "\nwith _experiment_lock(Path(sys.argv[1])): pass"
+    )
+    command = [sys.executable, "-c", script, str(tmp_path)]
+    with pytest.raises(RuntimeError, match="interrupted"):
+        with capability_ab._experiment_lock(tmp_path):
+            child = subprocess.run(command, capture_output=True, text=True)
+            assert child.returncode != 0
+            assert "already running" in child.stderr
+            raise RuntimeError("interrupted")
+    subprocess.run(command, check=True, capture_output=True, text=True)
+
+
+def test_failed_json_publication_preserves_previous_record(tmp_path):
+    marker = tmp_path / "run.json"
+    marker.write_text('{"previous":true}')
+    with pytest.raises(TypeError):
+        capability_ab._write_json_atomic(marker, {"partial": object()})
+    assert json.loads(marker.read_text()) == {"previous": True}
+    assert list(tmp_path.iterdir()) == [marker]
+    capability_ab._write_json_atomic(marker, {"complete": True})
+    assert json.loads(marker.read_text()) == {"complete": True}

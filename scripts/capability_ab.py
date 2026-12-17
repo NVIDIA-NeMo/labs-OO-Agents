@@ -830,6 +830,33 @@ def _validate_arm(arm: ArmResults, models: list[str], max_error_rate: float) -> 
     return arm
 
 
+@contextmanager
+def _experiment_lock(directory: Path) -> Iterator[None]:
+    from nooa._platform import require_posix
+
+    require_posix("capability A/B experiment locking")
+    import fcntl
+
+    # Keep the file: unlinking it could let callers lock different inodes.
+    with (directory / ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise CapabilityABError(f"experiment already running: {directory}") from error
+        yield
+
+
+def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as destination:
+            json.dump(value, destination, indent=2, sort_keys=True)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _run_arm(
     tree: Path,
     *,
@@ -847,16 +874,17 @@ def _run_arm(
     trace_files: bool,
     reuse: bool,
     max_error_rate: float,
-    runtime_fingerprint: str | None = None,
+    extra_packages: list[str] | None = None,
 ) -> ArmResults:
     resolved_config = _config_for_tree(config, tree)
     if not resolved_config.exists():
         raise CapabilityABError(f"{label}: config does not exist: {resolved_config}")
     output_dir.mkdir(parents=True, exist_ok=True)
     marker = output_dir / "run.json"
+    runtime_fingerprint = _runtime_fingerprint(tree, extra_packages or [])
     fixture_digest = _fixture_digest(resolved_config, tree)
     signature = {
-        "format_version": 3,
+        "format_version": 4,
         "runtime_fingerprint": runtime_fingerprint,
         "fixture_digest": fixture_digest,
         "revision": revision,
@@ -877,7 +905,7 @@ def _run_arm(
     if reuse and can_reuse and marker.exists():
         try:
             recorded = json.loads(marker.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+        except (OSError, json.JSONDecodeError):
             recorded = {}
         result_name = recorded.get("result") if isinstance(recorded, dict) else None
         if (
@@ -934,19 +962,25 @@ def _run_arm(
     if not produced:
         raise CapabilityABError(f"{label}: no .noo-eval.jsonl produced under {output_dir}")
     arm = _validate_arm(parse_results(produced, label), models, max_error_rate)
+    try:
+        inputs_unchanged = (
+            _config_digest(resolved_config) == signature["config_digest"]
+            and _fixture_digest(resolved_config, tree) == fixture_digest
+            and _runtime_fingerprint(tree, extra_packages or []) == runtime_fingerprint
+        )
+    except OSError:
+        inputs_unchanged = False
+    if not inputs_unchanged:
+        raise CapabilityABError(f"{label}: inputs changed during evaluation; results not cached")
     lock = tree / "uv.lock"
     arm.lock_sha256 = hashlib.sha256(lock.read_bytes()).hexdigest() if lock.exists() else None
-    marker.write_text(
-        json.dumps(
-            {
-                "signature": signature,
-                "result": str(produced.relative_to(output_dir)),
-                "lock_sha256": arm.lock_sha256,
-            },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
+    _write_json_atomic(
+        marker,
+        {
+            "signature": signature,
+            "result": str(produced.relative_to(output_dir)),
+            "lock_sha256": arm.lock_sha256,
+        },
     )
     return arm
 
@@ -1003,6 +1037,7 @@ def run_ab(
     env_file = env_file or repo / ".env"
 
     with ExitStack() as stack:
+        stack.enter_context(_experiment_lock(experiment_dir))
         base_tree = stack.enter_context(isolated_worktree(repo, base_sha, "base"))
         head_tree = stack.enter_context(isolated_worktree(repo, head_sha, "head"))
         selected_models = models or configured_models(_config_for_tree(config, head_tree))
@@ -1011,8 +1046,6 @@ def run_ab(
         print(f"{BOLD}Preparing isolated worktrees{RESET}", flush=True)
         _prepare_tree(base_tree, env_file=env_file, extra_packages=packages)
         _prepare_tree(head_tree, env_file=env_file, extra_packages=packages)
-        base_fingerprint = _runtime_fingerprint(base_tree, packages)
-        head_fingerprint = _runtime_fingerprint(head_tree, packages)
 
         arguments = {
             "config": config,
@@ -1026,6 +1059,7 @@ def run_ab(
             "trace_files": trace_files,
             "reuse": reuse,
             "max_error_rate": policy.max_error_rate,
+            "extra_packages": packages,
         }
 
         def run_base() -> ArmResults:
@@ -1034,7 +1068,6 @@ def run_ab(
                 label=f"BASE ({base_ref}@{base_sha[:8]})",
                 revision=base_sha,
                 output_dir=experiment_dir / "base",
-                runtime_fingerprint=base_fingerprint,
                 **arguments,
             )
 
@@ -1044,7 +1077,6 @@ def run_ab(
                 label=f"HEAD ({head_ref}@{head_sha[:8]})",
                 revision=head_sha,
                 output_dir=experiment_dir / "head",
-                runtime_fingerprint=head_fingerprint,
                 **arguments,
             )
 
@@ -1063,10 +1095,12 @@ def run_ab(
         bootstrap_samples=bootstrap_samples,
         seed=seed,
     )
-    report_path = experiment_dir / "capability-report.md"
-    summary_path = experiment_dir / "summary.json"
+    comparison_dir = Path(tempfile.mkdtemp(prefix="comparison-", dir=experiment_dir))
+    report_path = comparison_dir / "capability-report.md"
+    summary_path = comparison_dir / "summary.json"
     report_path.write_text(diff.markdown, encoding="utf-8")
     summary = {
+        "report": report_path.name,
         "base_ref": base_ref,
         "base_sha": base_sha,
         "head_ref": head_ref,
@@ -1088,7 +1122,8 @@ def run_ab(
         "statistics": diff.statistics,
         "policy": asdict(policy),
     }
-    summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+    # Written last: a complete summary commits this invocation's report pair.
+    _write_json_atomic(summary_path, summary)
     print_comparison(base, head, diff)
     print(f"\n  markdown: {report_path}")
     print(f"  summary:  {summary_path}")

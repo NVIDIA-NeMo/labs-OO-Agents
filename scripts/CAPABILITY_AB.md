@@ -68,6 +68,8 @@ or unavailable provenance force a fresh run. Candidate-first order matches the
 release workflow; use `--base-first` when desired and record the choice.
 Each signature names its exact result file; cached results are validated again
 before comparison. Reports identify reused arms.
+Inputs are fingerprinted immediately before and after each evaluation; detected
+changes reject the arm without caching its results.
 
 Select the same named experiment and output root to reuse an earlier run:
 
@@ -77,6 +79,9 @@ uv run python scripts/capability_ab.py BASE_SHA HEAD --experiment my-comparison 
 ```
 
 Without `--experiment`, each invocation selects a new timestamped directory.
+Each comparison writes reports under its own `comparison-*` subdirectory;
+`summary.json` is published last and identifies the completed report and arm results.
+Concurrent writers to the same experiment are rejected before arm preparation.
 
 The runner copies `--env-file` (by default the caller's `.env`, if present)
 into each temporary worktree with mode `0600`. Worktrees and their copied
