@@ -50,7 +50,7 @@ async def test_request_parameters_headers_routing_and_history_ids(change):
         return value
 
     tools = [Tool(name="work", description="Do work", callable=work)]
-    client = CompletionClient("openai/default", api_key="local-client-key")
+    client = CompletionClient("openai/default", api_key="test")
     ctx = LLMCallContext(
         client=client,
         messages=[{"role": "user", "content": "keep"}, {"role": "user", "content": "remove"}],
