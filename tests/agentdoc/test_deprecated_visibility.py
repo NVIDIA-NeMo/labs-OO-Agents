@@ -4,8 +4,11 @@
 
 import sys
 import types
+from dataclasses import dataclass
+from functools import cached_property
 
 import pytest
+from pydantic import BaseModel
 from typing_extensions import deprecated
 
 from nooa import Agent, Skill
@@ -20,26 +23,23 @@ from nooa.unifiedllm import FakeLLMClient
 
 
 class _LegacyTools:
+    @deprecated("Use current instead", category=None)
     def old_sync(self) -> str:
-        """Old entry point.
-
-        .. deprecated:: 1.0
-            Use current instead.
-        """
+        """Old entry point."""
         return "old"
 
+    @deprecated("Use current instead", category=None)
     async def old_async(self) -> str:
-        """.. deprecated:: 1.0"""
         return "async old"
 
     @classmethod
+    @deprecated("Use current instead", category=None)
     def old_class(cls) -> str:
-        """.. deprecated:: 1.0"""
         return "class old"
 
     @staticmethod
+    @deprecated("Use current instead", category=None)
     def old_static() -> str:
-        """.. deprecated:: 1.0"""
         return "static old"
 
     @deprecated("Use current instead")
@@ -91,8 +91,8 @@ def test_deprecated_override_does_not_expose_parent_method():
             return "parent"
 
     class Child(Parent):
+        @deprecated("Use current instead", category=None)
         def action(self) -> str:
-            """.. deprecated:: 1.0"""
             return "child"
 
     assert "action(" not in doc(Child)
@@ -172,7 +172,6 @@ def test_deprecated_module_functions_filtered_without_changing_module():
     exec(
         '''
 def old():
-    """.. deprecated:: 1.0"""
     return "old"
 
 def current():
@@ -181,6 +180,7 @@ def current():
 ''',
         module.__dict__,
     )
+    deprecated("Use current", category=None)(module.old)
     module.marked = deprecated("Use current", category=None)(lambda: "marked")
     visible = filter_module_globals(module)
     assert "old" not in visible
@@ -190,7 +190,7 @@ def current():
     assert module.marked() == "marked"
 
 
-@pytest.mark.parametrize("marker", ["metadata", "directive", "hidden", "descriptor"])
+@pytest.mark.parametrize("marker", ["metadata", "hidden", "descriptor"])
 def test_module_override_visibility(monkeypatch, marker):
     base = types.ModuleType("deprecated_visibility_base")
     leaf = types.ModuleType("deprecated_visibility_leaf")
@@ -206,8 +206,6 @@ def test_module_override_visibility(monkeypatch, marker):
 
     if marker == "metadata":
         action = deprecated("Use current", category=None)(action)
-    elif marker == "directive":
-        action.__doc__ = ".. deprecated:: 1.0"
     elif marker == "descriptor":
         action = staticmethod(hidden(action))
     else:
@@ -226,10 +224,7 @@ def test_module_override_visibility(monkeypatch, marker):
     assert leaf.action() == "leaf"
 
 
-@pytest.mark.parametrize("marker", ["metadata", "directive"])
-def test_deprecated_data_type_remains_available_in_module_globals(monkeypatch, marker):
-    from dataclasses import dataclass
-
+def test_deprecated_data_type_remains_available_in_module_globals(monkeypatch):
     @dataclass
     class Ancestor:
         value: int
@@ -238,10 +233,7 @@ def test_deprecated_data_type_remains_available_in_module_globals(monkeypatch, m
     class Result:
         value: int
 
-    if marker == "metadata":
-        deprecated("Use a newer result type", category=None)(Result)
-    else:
-        Result.__doc__ = ".. deprecated:: 1.0"
+    deprecated("Use a newer result type", category=None)(Result)
 
     base = types.ModuleType("deprecated_type_base")
     leaf = types.ModuleType("deprecated_type_leaf")
@@ -306,3 +298,112 @@ def test_intermediate_deprecation_preserves_module_binding_order(monkeypatch):
     deprecated("Use the leaf binding", category=None)(middle.Result)
     after = filter_mro_module_globals(type(agent))
     assert list(after.items()) == list(before.items())
+
+
+@pytest.mark.parametrize(
+    "docstring",
+    [
+        ".. deprecated:: 1.0",
+        "Summary.\n\n.. deprecated:: 1.0\n    Use current.",
+        "Summary.\n\nParameters\n----------\nb : int\n    .. deprecated:: 1.0",
+    ],
+)
+def test_docstring_directives_do_not_control_visibility(docstring):
+    def action(b: int = 0) -> int:
+        return b
+
+    action.__doc__ = docstring
+    module = types.ModuleType("docstring_only_deprecation")
+    module.action = action
+    tools = type("Tools", (), {"action": staticmethod(action)})
+    assert not is_hidden_method(action)
+    assert filter_module_globals(module)["action"] is action
+    for target in (tools, tools()):
+        assert "action(" in doc(target)
+        assert "action(" in methods(target)
+
+
+@pytest.mark.parametrize("kind", ["plain", "dataclass", "pydantic"])
+@pytest.mark.parametrize("descriptor", [property, cached_property])
+def test_deprecated_properties_stay_hidden_with_explicit_opt_in(kind, descriptor):
+    def old(self) -> str:
+        raise AssertionError("deprecated getters must not run during discovery")
+
+    def current(self) -> str:
+        return "ready"
+
+    tools = type(
+        "Tools",
+        (BaseModel if kind == "pydantic" else object,),
+        {
+            "old_status": descriptor(deprecated("Use current_status", category=None)(old)),
+            "current_status": descriptor(current),
+        },
+    )
+    if kind == "dataclass":
+        tools = dataclass(tools)
+    instance = tools()
+    assert is_hidden_method(tools.__dict__["old_status"])
+    for target in (tools, instance):
+        assert "old_status:" not in doc(target)
+        assert "current_status: str" in doc(target)
+    spec(tools, "old_status", hidden=False)
+    spec(instance, "old_status", hidden=False)
+    for target in (tools, instance):
+        assert "old_status:" not in doc(target)
+        assert "current_status: str" in doc(target)
+
+
+@pytest.mark.parametrize("kind", ["plain", "dataclass", "pydantic"])
+@pytest.mark.parametrize("descriptor", [property, cached_property])
+@pytest.mark.parametrize("deprecated_child", [False, True])
+def test_deprecated_property_overrides_follow_python_lookup(kind, descriptor, deprecated_child):
+    def parent_status(self) -> str:
+        return "parent"
+
+    def child_status(self) -> str:
+        return "child"
+
+    deprecated("Use current_status", category=None)(
+        child_status if deprecated_child else parent_status
+    )
+    parent = type(
+        "Parent",
+        (BaseModel if kind == "pydantic" else object,),
+        {
+            "status": descriptor(parent_status),
+        },
+    )
+    child = type("Child", (parent,), {"status": descriptor(child_status)})
+    if kind == "dataclass":
+        child = dataclass(child)
+    instance = child()
+    for target in (child, instance):
+        spec(target, "status", hidden=False)
+        assert ("status: str" in doc(target)) is not deprecated_child
+    assert instance.status == "child"
+
+
+def test_context_api_deprecated_methods_use_metadata():
+    from nooa.runtime.context import ContextApi
+
+    for name in ("set_dynamic", "set_static", "disable", "enable"):
+        assert isinstance(getattr(getattr(ContextApi, name), "__deprecated__", None), str)
+        assert f"{name}(" not in doc(ContextApi)
+
+
+@pytest.mark.parametrize("kind", ["plain", "dataclass", "pydantic"])
+def test_deprecated_cached_property_does_not_reappear_after_access(kind):
+    class Tools(BaseModel if kind == "pydantic" else object):
+        @cached_property
+        @deprecated("Use current_status", category=None)
+        def old_status(self) -> str:
+            return "ready"
+
+    if kind == "dataclass":
+        Tools = dataclass(Tools)
+    instance = Tools()
+    assert instance.old_status == "ready"
+    spec(Tools, "old_status", hidden=False)
+    spec(instance, "old_status", hidden=False)
+    assert "old_status" not in doc(instance)

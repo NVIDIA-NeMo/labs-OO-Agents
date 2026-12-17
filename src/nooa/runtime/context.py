@@ -11,6 +11,8 @@ ContextApi wraps agent.context_manager (ContextManager) — the state always liv
 from collections.abc import Iterator, Set
 from typing import TYPE_CHECKING, Any
 
+from typing_extensions import deprecated
+
 from nooa.runtime.context_manager import ContextManager
 from nooa.skill import Skill
 
@@ -35,7 +37,7 @@ class ContextApi(Skill):
         self.context["status"] = f"Processed {n} items"
 
     Dynamic blocks (re-evaluated each turn):
-        self.context.set_dynamic("status", "f'Items: {len(self.results)}'")
+        self.context["status"] = Context(expr="f'Items: {len(self.results)}'")
 
     Read / check / remove:
         value = self.context["notes"]          # raises KeyError if missing
@@ -49,7 +51,7 @@ class ContextApi(Skill):
         self.context["plan"] = "Step 1: collect, Step 2: summarise"
 
         # Dynamic status updated every turn
-        self.context.set_dynamic("progress", "f'{self.done}/{self.total} done'")
+        self.context["progress"] = Context(expr="f'{self.done}/{self.total} done'")
 
         # Clean up when done
         del self.context["plan"]
@@ -72,6 +74,9 @@ class ContextApi(Skill):
         """
         self._context[key] = value
 
+    @deprecated(
+        "Use self.context[key] = Context(expr=...) or a literal value instead.", category=None
+    )
     def set_dynamic(self, key: str, expr: str | None = None, *, value: Any = _MISSING) -> None:
         """Set a dynamic context block (placed in the volatile suffix).
 
@@ -97,6 +102,7 @@ class ContextApi(Skill):
         else:
             self._context.set_dynamic(key, expr)
 
+    @deprecated("Use self.context[key] = Context(value, prefix=True) instead.", category=None)
     def set_static(self, key: str, value: Any = _MISSING, *, expr: str | None = None) -> None:
         """Set a static context block (placed in the cacheable prefix).
 
@@ -147,6 +153,7 @@ class ContextApi(Skill):
         """Return the stored block keys."""
         return set(self._context.keys())
 
+    @deprecated("Use self.context[key] = None instead.", category=None)
     def disable(self, *keys: str) -> None:
         """Suppress named blocks from future prompts without deleting them.
 
@@ -162,6 +169,9 @@ class ContextApi(Skill):
         )
         self._context.disable(*keys)
 
+    @deprecated(
+        "Assign self.context[key] = Context(...) or a literal value instead.", category=None
+    )
     def enable(self, *keys: str) -> None:
         """Re-enable a previously suppressed block.
 

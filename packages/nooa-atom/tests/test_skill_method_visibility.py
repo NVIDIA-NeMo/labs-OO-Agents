@@ -30,7 +30,7 @@ def test_skill_method_override_masks_parent(marker):
     elif marker == "hidden":
         hidden(Child.action)
 
-    expected = ["action", "unrelated"] if marker == "current" else ["unrelated"]
+    expected = ["action", "unrelated"] if marker in ("current", "directive") else ["unrelated"]
     assert _public_methods(Child()) == expected
     assert Child().action() == "child"
 
@@ -58,7 +58,7 @@ def test_class_opt_in_only_restores_nondeprecated_skill_method(marker, inherited
     tools = Leaf if inherited else Child
     spec(tools, "action", hidden=False)
 
-    assert _public_methods(tools()) == (["action"] if marker == "hidden" else [])
+    assert _public_methods(tools()) == ([] if marker == "deprecated" else ["action"])
     assert tools().action() == "child"
 
 

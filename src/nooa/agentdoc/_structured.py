@@ -714,7 +714,11 @@ def _extract_pydantic_properties(obj: type, seen_names: set[str]) -> list[FieldI
     """Document accessors without making them serialized model fields."""
     from pydantic import BaseModel
 
-    from nooa.agentdoc._visibility import explicit_field_visibility, is_hidden_field
+    from nooa.agentdoc._visibility import (
+        _is_deprecated_callable,
+        explicit_field_visibility,
+        is_hidden_field,
+    )
 
     fields = []
     # Derived definitions win, including non-property overrides. BaseModel's
@@ -727,6 +731,8 @@ def _extract_pydantic_properties(obj: type, seen_names: set[str]) -> list[FieldI
             if klass in (BaseModel, object) or name.startswith("_"):
                 continue
             if not isinstance(value, (property, functools.cached_property)):
+                continue
+            if _is_deprecated_callable(inspect.getattr_static(obj, name)):
                 continue
             # An unhide declared on a base class holds for its subclasses too.
             explicitly_unhidden = explicit_field_visibility(obj, name) is False
@@ -782,7 +788,11 @@ def _extract_dataclass_fields(obj: type) -> list[FieldInfo]:
         )
 
     # Also extract @property and @cached_property descriptors (same as _extract_plain_class_fields step 4)
-    from nooa.agentdoc._visibility import explicit_field_visibility, is_hidden_field
+    from nooa.agentdoc._visibility import (
+        _is_deprecated_callable,
+        explicit_field_visibility,
+        is_hidden_field,
+    )
 
     seen_names = {f.name for f in fields}
     for klass in reversed(obj.__mro__):
@@ -790,6 +800,8 @@ def _extract_dataclass_fields(obj: type) -> list[FieldInfo]:
             continue
         for name, value in klass.__dict__.items():
             if not isinstance(value, (property, functools.cached_property)):
+                continue
+            if _is_deprecated_callable(inspect.getattr_static(obj, name)):
                 continue
             if name.startswith("_"):
                 continue
@@ -1208,13 +1220,19 @@ def _extract_plain_class_fields(obj: type) -> list[FieldInfo]:
             seen_names.add(field.name)
 
     # 4. Extract @property and @cached_property descriptors across the MRO
-    from nooa.agentdoc._visibility import explicit_field_visibility, is_hidden_field
+    from nooa.agentdoc._visibility import (
+        _is_deprecated_callable,
+        explicit_field_visibility,
+        is_hidden_field,
+    )
 
     for klass in reversed(obj.__mro__):
         if klass is object:
             continue
         for name, value in klass.__dict__.items():
             if not isinstance(value, (property, functools.cached_property)):
+                continue
+            if _is_deprecated_callable(inspect.getattr_static(obj, name)):
                 continue
             if name.startswith("_"):
                 continue

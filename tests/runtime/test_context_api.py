@@ -186,3 +186,20 @@ def test_pop_raises_for_missing_without_default():
     ctx = _ctx()
     with pytest.raises(KeyError):
         ctx.pop("missing")
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("set_dynamic", ("legacy", "'value'")),
+        ("set_static", ("legacy", "value")),
+        ("disable", ("legacy",)),
+        ("enable", ("legacy",)),
+    ],
+)
+def test_deprecation_metadata_preserves_single_runtime_warning(name, args):
+    ctx = _ctx()
+    ctx["legacy"] = "value"
+    with pytest.warns(DeprecationWarning, match=f"{name}.*is deprecated") as caught:
+        getattr(ctx, name)(*args)
+    assert len(caught) == 1

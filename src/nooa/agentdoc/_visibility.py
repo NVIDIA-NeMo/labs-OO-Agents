@@ -10,8 +10,8 @@ Explicitly hide with:
 - Annotated[T, hidden] on variables (module-level or fields)
 - ``with hidden:`` for imports and unannotated names at module level.
 
-Deprecated callables are also excluded, using PEP 702 metadata or Sphinx
-deprecation directives rather than an additional visibility annotation.
+Deprecated callables are also excluded using PEP 702 metadata rather than an
+additional visibility annotation.
 
 filter_module_globals() returns all module names except those hidden by the above.
 Blocked modules are still stripped by the runtime after filtering.
@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import functools
 import inspect
-import re
 import sys
 import threading
 import types
@@ -93,11 +92,6 @@ def _is_deprecated_callable(func: Any) -> bool:
     """Inspect deprecation separately so explicit visibility can override @hidden."""
     if isinstance(getattr(func, "__deprecated__", None), str):
         return True
-    docstring = getattr(func, "__doc__", None)
-    if isinstance(docstring, str) and re.search(
-        r"^\s*\.\. deprecated::(?:\s|$)", docstring, re.MULTILINE
-    ):
-        return True
     if isinstance(func, property) and func.fget is not None:
         return _is_deprecated_callable(func.fget)
     if isinstance(func, functools.cached_property):
@@ -123,10 +117,9 @@ def _is_explicitly_hidden_callable(func: Any) -> bool:
 def is_hidden_method(func: Any) -> bool:
     """Check if a callable is explicitly hidden or deprecated.
 
-    Deprecation is declared through PEP 702's ``__deprecated__`` metadata or
-    a Sphinx ``.. deprecated::`` docstring directive. Ordinary mentions of
-    deprecated inputs do not affect visibility. Descriptors are inspected
-    through their underlying functions without invoking them.
+    Deprecation is declared through PEP 702's ``__deprecated__`` metadata.
+    Docstrings do not affect visibility. Descriptors are inspected through
+    their underlying functions without invoking them.
     """
     return _is_explicitly_hidden_callable(func) or _is_deprecated_callable(func)
 
@@ -152,7 +145,10 @@ def explicit_field_visibility(obj: Any, name: str) -> bool | None:
 
 
 def is_hidden_field(cls: Any, name: str) -> bool:
-    """Check if a field is hidden via Annotated[T, hidden] or spec() imperative annotation.
+    """Check field visibility, including deprecated properties.
+
+    Deprecated properties are always hidden, including cached values on instances.
+    Other fields use Annotated[T, hidden] or spec() imperative annotations.
 
     Accepts both types and instances. Priority:
     1. Instance-level spec(self, "field", hidden=True/False) — highest priority.
@@ -167,6 +163,13 @@ def is_hidden_field(cls: Any, name: str) -> bool:
     just the target field's annotation in the declaring class's module.
     """
     from nooa.agentdoc._metadata import get_field_metadata
+
+    owner = cls if isinstance(cls, type) else type(cls)
+    descriptor = inspect.getattr_static(owner, name, None)
+    if isinstance(descriptor, (property, functools.cached_property)) and _is_deprecated_callable(
+        descriptor
+    ):
+        return True
 
     # Instance-level override: spec(self, "field", hidden=False/True) in __init__
     if not isinstance(cls, type):
