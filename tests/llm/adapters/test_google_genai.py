@@ -565,6 +565,38 @@ def test_a_malformed_function_call_is_transient() -> None:
         adapter.send(LLMRequest(turns=[ask("x")], tools=[LOOKUP]))
 
 
+@pytest.mark.parametrize("reason", ["UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS"])
+def test_tool_call_finish_reasons_are_transient(reason: str) -> None:
+    """A tool call against ``must_not``, or too many calls, is no successful reply."""
+    adapter, _ = make([reply(text(""), finish_reason=reason)])
+    request = LLMRequest(turns=[ask("x")], tools=[LOOKUP], tool_use="must_not")
+    with pytest.raises(Transient, match=reason):
+        adapter.send(request)
+
+
+def test_other_with_nothing_to_read_is_transient() -> None:
+    adapter, _ = make([reply(text(""), finish_reason="OTHER")])
+    with pytest.raises(Transient, match="OTHER"):
+        adapter.send(LLMRequest(turns=[ask("x")]))
+
+
+def test_other_with_text_is_a_reply() -> None:
+    adapter, _ = make([reply(text("Hi"), finish_reason="OTHER")])
+    [part] = adapter.send(LLMRequest(turns=[ask("x")])).output.parts
+    assert isinstance(part, Text) and part.text == "Hi"
+
+
+def test_made_up_call_ids_differ_without_a_response_id() -> None:
+    """Without ``responseId`` the same call in two replies still gets two ids."""
+    body = reply(function_call(call_id=None), response_id="")
+    adapter, _ = make([body, body])
+    request = LLMRequest(turns=[ask("x")], tools=[LOOKUP])
+    one = adapter.send(request).output.parts[0]
+    two = adapter.send(request).output.parts[0]
+    assert isinstance(one, ToolCall) and isinstance(two, ToolCall)
+    assert one.id.startswith("call_") and two.id.startswith("call_") and one.id != two.id
+
+
 def test_structured_output_without_structured_outputs_asks_in_an_instruction() -> None:
     from tests.llm.contract.suite import Answer
 
