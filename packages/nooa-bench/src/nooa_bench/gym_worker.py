@@ -550,6 +550,11 @@ async def run_payload(
             # The stop already wrote the deadline result, with the policy's verdict. A call that
             # ends while the run winds down must not replace it with a save that carries none.
             return
+        if policy_required and episode.runtime.get("benchmark_policy_violations"):
+            # An earlier checkpoint knows nothing of the broken rule. It is removed before the
+            # new one is written, so a save that fails, or a kill before it lands, leaves no
+            # result at all and never one that reads as a run that only ran out of time.
+            output_path.unlink(missing_ok=True)
         write(episode, lean=True)
         checkpointed = True
 

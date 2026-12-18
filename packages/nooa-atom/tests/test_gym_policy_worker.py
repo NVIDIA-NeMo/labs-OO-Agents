@@ -379,6 +379,46 @@ async def test_a_checkpoint_under_a_policy_stays_a_checkpoint_unless_a_rule_was_
         assert "benchmark_policy_violations" not in saved.runtime
 
 
+async def test_a_failed_save_of_a_broken_rule_does_not_leave_the_earlier_checkpoint(
+    tmp_path, wire, monkeypatch
+):
+    """The checkpoint before the violation says nothing of it. If the save that records the
+    violation fails and the worker is then killed, that earlier checkpoint must not be what Gym
+    reads: it would be graded as a run that only ran out of time."""
+    from pathlib import Path
+
+    scripts, calls, clients = wire
+    scripts.extend(
+        [
+            "print('working')",
+            "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\nawait asyncio.sleep(1000)",
+        ]
+    )
+    _, inputs, output = payload(tmp_path)
+    original = Path.write_text
+    clean: list[str] = []
+
+    def failing(self, data, *args, **kwargs):
+        if self.parent == output.parent and self.name.startswith(f".{output.name}."):
+            if "benchmark_policy_violations" in data:
+                raise OSError("disk full")
+            clean.append(GymEpisode.from_json(data).stop_reason)
+        return original(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", failing)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while scripts or clients[0]._required_episode_policy.counts["rename"] == 0:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+        assert clean and set(clean) == {"checkpoint"}  # a clean checkpoint was on disk before
+        assert not output.exists()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_worker_missing_final_verdict_interface_cannot_be_replaced_by_done(
     tmp_path, wire, monkeypatch
 ):
