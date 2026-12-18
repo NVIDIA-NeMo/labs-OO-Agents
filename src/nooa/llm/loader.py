@@ -616,6 +616,9 @@ def load_llm(
     against the capabilities when it is built. Unmet ``require`` and every
     other problem are ``ConfigError``s naming the model; the endpoint is not
     contacted.
+    Overriding entry values (including the endpoint or model) is the
+    caller's responsibility: the capabilities are not adjusted, and a mismatch
+    shows up as the provider's error at call time.
 
     An SDK adapter gets the HTTP clients cached for its adapter, endpoint
     address and values of its ``connection_settings`` (see
