@@ -117,6 +117,14 @@ class EventBase(BaseModel):
         """The provider role this event renders as (the ``_role`` class variable)."""
         return type(self)._role
 
+    def _trace_event(self) -> "tuple[str, dict[str, Any]] | None":
+        """Return the trace event name and flat attributes this event adds to a trace, or None.
+
+        ``EventManager.add`` passes a non-None value to the ``on_trace_event``
+        instrumentation hook (tracing adds it as a span event). Default: None.
+        """
+        return None
+
     @property
     def is_empty(self) -> bool:
         """Whether this event has nothing to contribute to model context.
