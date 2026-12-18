@@ -127,7 +127,8 @@ enable_tracing(exporters=[exporters.jsonl("traces")])
 with context_diagnostics():
     result = await agent.task()
 
-flush_traces()
+if not flush_traces():
+    raise TimeoutError("Trace export did not finish; retry before inspecting the file")
 ```
 
 The scope adds `context_diagnostics` and `context_operation` spans to ordinary
@@ -287,19 +288,32 @@ spans retain the same dispatcher. When first attaching NOOA to an externally
 configured provider, finish externally running processor callbacks before
 attachment; the gate cannot account for dispatches already in progress before
 it was installed. Direct calls to individual SDK processors bypass this gate.
+Retries share an unfinished batch flush, but require another flush if span
+dispatch reopened since that flush started. A previous drain cannot acknowledge
+spans admitted after a refused switch.
 
 Commit publishes the complete processor tuple before any terminal SDK shutdown
 flag is set. If subsequent retirement raises, the replacement stays active;
 the exception carries a note explaining that state. Span dispatch resumes
-before retirement starts, so old shutdown code can emit spans to the replacement
+before retirement starts, and idle-file reservations are released before shutdown
+callbacks, so old shutdown code can emit spans to the replacement
 and a slow shutdown does not itself block span-end dispatch. The reconfiguration
 call still waits for shutdown code and holds its lifecycle lock. Failed cleanup
 is retained and retried after the next replacement commits, or during provider
 shutdown; cleanup success is not a prerequisite for a later replacement. Provider
-shutdown also tracks failed live processors and retries their exporters directly
-after an SDK processor becomes terminal. A successful
+shutdown also tracks failed live processors. Cleanup retries the processor unless
+an SDK batch is known terminal and can only retry cleanup at the exporter.
+Concurrent SDK dispatchers retain parallel shutdown and track each failure.
+A successful
 switch closes the retired JSONL exporters before announcing the replacement
 destination. Pass fresh exporter instances when retrying.
+
+`flush_traces(timeout_millis=30000)` returns whether the flush completed. The
+deadline includes time spent waiting for the lifecycle lock; a positive remainder
+below one millisecond permits a nonblocking SDK attempt without rounding the
+deadline upward. `False` means callers should retry before relying on complete
+trace files. With no tracing provider, there is no pending work and it returns
+`True`.
 
 Rejected-candidate cleanup attempts to release worker threads and journal
 subscriptions.

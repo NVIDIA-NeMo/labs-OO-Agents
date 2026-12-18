@@ -5,20 +5,29 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from time import monotonic_ns
 from typing import Any
 
+from opentelemetry.sdk.trace import ConcurrentMultiSpanProcessor
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+
+def _terminal_batch(processor: Any) -> Any:
+    """Return known terminal SDK batch state, whose shutdown cannot retry cleanup."""
+    inner = getattr(processor, "inner", processor)
+    if isinstance(inner, BatchSpanProcessor):
+        batch = getattr(inner, "_batch_processor", None)
+        if getattr(batch, "_shutdown", False) is True:
+            return batch
+    return None
 
 
 def _stopped_and_drained_batch(processor: Any) -> bool:
     """A terminal SDK batch cannot flush again; require its worker and queue to be empty."""
-    inner = getattr(processor, "inner", processor)
-    if not isinstance(inner, BatchSpanProcessor):
-        return False
-    batch = getattr(inner, "_batch_processor", None)
+    batch = _terminal_batch(processor)
     worker = getattr(batch, "_worker_thread", None)
     queue = getattr(batch, "_queue", None)
     return (
@@ -32,6 +41,7 @@ def _stopped_and_drained_batch(processor: Any) -> bool:
 
 @dataclass
 class _PendingFlush:
+    admission_epoch: int
     done: threading.Event = field(default_factory=threading.Event)
     failure: BaseException | None = None
 
@@ -52,6 +62,7 @@ class DispatchGate:
         self._idle = threading.Condition()
         self._switching = False
         self._active = 0
+        self._admission_epoch = 0
         self.retired: list[Any] = []
         self._flush_lock = threading.Lock()
         self._pending_flushes: dict[Any, _PendingFlush] = {}
@@ -86,6 +97,7 @@ class DispatchGate:
             yield
         finally:
             with self._idle:
+                self._admission_epoch += 1
                 self._switching = False
                 self._idle.notify_all()
 
@@ -95,53 +107,63 @@ class DispatchGate:
         if not self._lifecycle_lock.acquire(timeout=remaining / 1_000_000_000):
             return False
         try:
-            remaining_millis = (deadline - monotonic_ns()) // 1_000_000
-            if remaining_millis <= 0:
+            remaining = deadline - monotonic_ns()
+            if remaining <= 0:
                 return False
-            return self._flush(remaining_millis)
+            # SDK timeouts are whole milliseconds: a positive fractional
+            # remainder permits a nonblocking attempt, never an extra millisecond.
+            return self._flush(remaining // 1_000_000)
         finally:
             self._lifecycle_lock.release()
 
     def flush_before_handoff(self, processor: Any, timeout_millis: int) -> None:
         """Bound each wait and share one unfinished SDK flush per processor."""
         deadline = monotonic_ns() + timeout_millis * 1_000_000
-        with self._flush_lock:
-            pending = self._pending_flushes.get(processor)
-            if pending is None:
-                pending = _PendingFlush()
-                self._pending_flushes[processor] = pending
+        while True:
+            remaining = deadline - monotonic_ns()
+            if remaining <= 0:
+                raise TimeoutError(
+                    "Timed out flushing file spans; tracing reconfiguration was not completed"
+                )
+            with self._flush_lock:
+                pending = self._pending_flushes.get(processor)
+                if pending is None:
+                    pending = _PendingFlush(self._admission_epoch)
+                    self._pending_flushes[processor] = pending
+                    budget = remaining // 1_000_000
 
-                def flush() -> None:
+                    def flush(pending: _PendingFlush = pending, budget: int = budget) -> None:
+                        try:
+                            if not processor.force_flush(budget) and not _stopped_and_drained_batch(
+                                processor
+                            ):
+                                raise TimeoutError(
+                                    "File span processor could not flush before reconfiguration"
+                                )
+                        except BaseException as exc:
+                            pending.failure = exc
+                        finally:
+                            with self._flush_lock:
+                                self._pending_flushes.pop(processor, None)
+                                pending.done.set()
+
+                    # Share unfinished SDK work, but not its acknowledgment
+                    # across a window in which dispatch could admit more spans.
+                    worker = threading.Thread(target=flush, name="trace-file-handoff", daemon=True)
                     try:
-                        if not processor.force_flush(
-                            timeout_millis
-                        ) and not _stopped_and_drained_batch(processor):
-                            raise TimeoutError(
-                                "File span processor could not flush before reconfiguration"
-                            )
-                    except BaseException as exc:
-                        pending.failure = exc
-                    finally:
-                        with self._flush_lock:
-                            self._pending_flushes.pop(processor, None)
-                            pending.done.set()
-
-                # SDKs may ignore the timeout argument or wait on an export
-                # lock indefinitely. A timed-out handoff leaves this single
-                # operation owned here; retries wait on it with a fresh budget.
-                worker = threading.Thread(target=flush, name="trace-file-handoff", daemon=True)
-                try:
-                    worker.start()
-                except BaseException:
-                    self._pending_flushes.pop(processor, None)
-                    raise
-        remaining = max(0, deadline - monotonic_ns()) / 1_000_000_000
-        if not pending.done.wait(remaining):
-            raise TimeoutError(
-                "Timed out flushing file spans; tracing reconfiguration was not completed"
-            )
-        if pending.failure is not None:
-            raise pending.failure
+                        worker.start()
+                    except BaseException:
+                        self._pending_flushes.pop(processor, None)
+                        raise
+            remaining_seconds = max(0, deadline - monotonic_ns()) / 1_000_000_000
+            if not pending.done.wait(remaining_seconds):
+                raise TimeoutError(
+                    "Timed out flushing file spans; tracing reconfiguration was not completed"
+                )
+            if pending.failure is not None:
+                raise pending.failure
+            if pending.admission_epoch == self._admission_epoch:
+                return
 
     def retire(self, processors: tuple[Any, ...] | list[Any]) -> None:
         """Attempt all shutdowns and retain failures for direct exporter retry.
@@ -156,25 +178,42 @@ class DispatchGate:
         for processor, retry in attempts:
             if not retry:
                 self.retired.append(processor)
+
+        def cleanup(attempt: tuple[Any, bool]) -> BaseException | None:
+            processor, retry = attempt
             inner = getattr(processor, "inner", processor)
             exporter = getattr(inner, "span_exporter", None)
             try:
                 # SDK BatchSpanProcessor.shutdown returns immediately after
                 # its first attempt, even if the exporter shutdown raised.
-                cleanup = (
+                target = (
                     exporter
-                    if exporter is not None and (retry or _stopped_and_drained_batch(processor))
+                    if exporter is not None
+                    and _terminal_batch(processor) is not None
+                    and (retry or _stopped_and_drained_batch(processor))
                     else processor
                 )
-                cleanup.shutdown()
+                target.shutdown()
                 if exporter is not None and getattr(exporter, "is_shutdown", None) is False:
                     # Also handle an adopted processor that was already
                     # terminal before NOOA first observed its failed drain.
                     exporter.shutdown()
             except BaseException as exc:
-                failures.append(exc)
-            else:
+                return exc
+            return None
+
+        if attempts and isinstance(self._multi, ConcurrentMultiSpanProcessor):
+            # Shutdown callbacks can end spans on the replacement. Keep the
+            # dispatch executor available while preserving its configured width.
+            with ThreadPoolExecutor(max_workers=self._multi._executor._max_workers) as pool:
+                results = list(pool.map(cleanup, attempts))
+        else:
+            results = map(cleanup, attempts)
+        for (processor, _), failure in zip(attempts, results, strict=True):
+            if failure is None:
                 self.retired.remove(processor)
+            else:
+                failures.append(failure)
         if failures:
             raise failures[0]
 

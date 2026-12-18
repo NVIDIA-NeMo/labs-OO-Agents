@@ -637,6 +637,10 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
                         multi._span_processors = keep + tuple(prepared)
                     committed = True
 
+                # Retired shutdown callbacks may write directly to another
+                # retired exporter; release every reservation before calling them.
+                handoff.close()
+
                 # Reopen dispatch before calling arbitrary exporter code. A
                 # shutdown may itself end spans or remain blocked on external
                 # I/O; the replacement must already be available to callers.
@@ -766,10 +770,13 @@ def emit_status(message: str, attributes: dict[str, Any] | None = None) -> None:
         span.add_event("status_update", attributes={**(attributes or {}), "message": message})
 
 
-def flush_traces(timeout_millis: int = 30000) -> None:
-    """Force-flush all pending spans across all exporters."""
-    if _provider:
-        _provider.force_flush(timeout_millis)
+def flush_traces(timeout_millis: int = 30000) -> bool:
+    """Flush pending spans; return False if the deadline or an exporter prevented it.
+
+    A missing provider has no pending work and returns True. Check this result
+    before reading trace files that require a completed flush.
+    """
+    return _provider.force_flush(timeout_millis) if _provider is not None else True
 
 
 def shutdown_traces() -> None:
