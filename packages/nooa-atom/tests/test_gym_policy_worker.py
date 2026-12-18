@@ -425,6 +425,50 @@ async def test_a_failed_save_of_a_broken_rule_does_not_leave_the_earlier_checkpo
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_a_rule_broken_after_the_stop_takes_back_the_result_the_stop_saved(
+    tmp_path, wire, monkeypatch
+):
+    """The stop at the time budget saves a result Gym may grade. A rule the agent breaks while it
+    winds down comes after that save. If the worker is then killed before its final write, the
+    stop's clean result must not be what Gym reads."""
+    import signal
+
+    scripts, calls, clients = wire
+    callbacks = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.__setitem__(sig, fn))
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: callbacks.pop(sig, None))
+    scripts.append(
+        "try:\n await asyncio.sleep(1000)\nexcept asyncio.CancelledError:\n pass\n"
+        "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\n"
+        "await asyncio.sleep(2)"  # the run is still winding down while the test looks
+    )
+    _, inputs, output = payload(tmp_path)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while not calls:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)  # the cell is asleep
+            callbacks[signal.SIGTERM]()
+            saved, _ = read(output)
+            assert saved.stop_reason == "timeout_exceeded"  # gradable, as no rule was broken
+            while clients[0]._required_episode_policy.counts["rename"] == 0:
+                await asyncio.sleep(0.01)
+        # The worker has not ended: the cell sleeps on. This is what a kill would leave.
+        assert not task.done()
+        left = GymEpisode.from_json(output.read_text())
+        assert left.stop_reason == "error"
+        assert left.runtime["benchmark_policy_violations"]
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    episode, receipt = read(output)
+    assert episode.stop_reason == "error" and receipt["verdict"] == "fail"
+
+
 async def test_a_model_that_only_replies_in_plain_text_ends_as_a_named_stop(tmp_path, wire):
     """The model's own failure to act is a stop Gym can grade, like an iteration limit: the worker
     names it, and the policy still passes. It used to be reported as a plain error, which Gym

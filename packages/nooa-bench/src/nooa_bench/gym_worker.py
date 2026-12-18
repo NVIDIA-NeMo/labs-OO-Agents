@@ -626,13 +626,15 @@ async def run_payload(
 
     def checkpoint(episode) -> None:
         nonlocal checkpointed
-        if stop["signal"]:
-            # The stop already wrote the deadline result, with the policy's verdict. A call that
-            # ends while the run winds down must not replace it with a save that carries none.
+        violated = policy_required and bool(episode.runtime.get("benchmark_policy_violations"))
+        if stop["signal"] and not violated:
+            # The stop already wrote the deadline result. A call that ends while the run winds
+            # down must not replace it with a save that carries no verdict.
             return
-        if policy_required and episode.runtime.get("benchmark_policy_violations"):
-            # An earlier checkpoint knows nothing of the broken rule. It is removed before the
-            # new one is written, so a save that fails, or a kill before it lands, leaves no
+        if violated:
+            # What is on disk knows nothing of the broken rule: an earlier checkpoint, or the
+            # stop's own result when the rule was broken while the run wound down. It is removed
+            # before the new save, so a save that fails, or a kill before it lands, leaves no
             # result at all and never one that reads as a run that only ran out of time.
             output_path.unlink(missing_ok=True)
         write(episode, lean=True)
@@ -666,6 +668,7 @@ async def run_payload(
             # After every model call, without the request bodies: a worker that is killed
             # without warning still leaves the work so far in the result file.
             checkpoint=checkpoint,
+            discard_checkpoint=lambda: output_path.unlink(missing_ok=True),
             policy_required=policy_required,
             policy_path=policy_path,
         )
