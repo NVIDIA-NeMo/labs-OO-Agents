@@ -3,7 +3,8 @@
 """Agent-facing MCP per-server tool base and factory.
 
 Dynamic per-server tool classes inherit from MCPTool. Each instance keeps its own sessions with
-its server, opened through its client (a token refresh replaces the client; copies share it).
+its server, opened through its client (copies share it). An OAuth client's provider (the MCP
+SDK's ``OAuthClientProvider``, ``nooa.mcp.auth``) refreshes its token within the request.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import contextlib
 import contextvars
 import copy
 import enum
+import functools
 import inspect
 import json
 import logging
@@ -29,6 +31,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol, assert_never
+from urllib.parse import urlsplit
 
 import anyio
 import httpx2
@@ -36,8 +39,14 @@ import mcp.client.stdio as sdk_stdio
 from mcp.shared.exceptions import MCPError
 from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, PaginatedRequestParams
 
+from .auth import (
+    DEFAULT_REDIRECT_URI,
+    BrowserSignIn,
+    FileTokenStorage,
+    SignInRequired,
+    oauth_provider,
+)
 from .client import SessionExpired, create_mcp_client
-from .oauth import handle_mcp_oauth
 
 _MAX_MCP_TOOL_DISCOVERY_PAGES = 10_000
 _DEFAULT_MCP_TOOL_DISCOVERY_TIMEOUT = timedelta(minutes=5)
@@ -634,8 +643,7 @@ def _make_dynamic_class(
         "_tool_method_names",
         "_tool_output_schemas",
         "_tool_read_only",
-        "_server_name",  # these three: what MCPTool.__init__ sets on the instance
-        "_refresh_ctx",
+        "_server_name",  # these two: what MCPTool.__init__ sets on the instance
         "_session_owner",
         *dir(MCPTool),
     }
@@ -1121,12 +1129,13 @@ class _SessionOwner:
         self, server: str, client: Client, refresh: Refresh | None = None, *, retired: bool = False
     ) -> None:
         self.server = server
-        # The tool and its shallow copies (``adopt``), weakly: by default a token refresh goes
-        # through any of them still alive (``_refresher``).
+        # The tool and its shallow copies (``adopt``), weakly.
         # By identity: a subclass may define ``__eq__`` without ``__hash__``, and equal shallow
         # copies are still users of their own.
         self._tools: weakref.WeakValueDictionary[int, MCPTool] = weakref.WeakValueDictionary()
-        self._refresh = refresh if refresh is not None else _refresher(self._tools)
+        # A hook for clients whose token lives outside an ``httpx2.Auth``: none is built in. An
+        # OAuth client's provider refreshes within the request, so its 401s never reach here.
+        self._refresh = refresh
         self._inbox: _Inbox[Message | _Event] = _Inbox(f"mcp-{server}", self._take, self._busy)
         self._lock = threading.RLock()  # for ``_shut`` and ``_users``, which any thread uses
         self._shut = retired  # a close was submitted: later calls are answered at once
@@ -1786,30 +1795,21 @@ class MCPTool:
     >>>         return await self._call_tool("definition", {"filepath": filepath, "line": line})
     """
 
-    def __init__(
-        self,
-        client: Any,
-        server_name: str,
-        refresh_ctx: dict[str, Any] | None = None,
-    ) -> None:
+    def __init__(self, client: Any, server_name: str) -> None:
         """Initialize with client and server name.
 
         Args:
-            client: MCP client for this tool instance
+            client: MCP client for this tool instance. An OAuth client
+                (``nooa.mcp.auth.AuthorizedHTTPClient``) refreshes its token itself.
             server_name: Name of the server this tool instance targets
-            refresh_ctx: Optional context for auto-refreshing OAuth on a 401
-                during a tool call (server_url + oauth params + transport bits).
-                When present, a session refused with 401 while it opens refreshes the
-                access token and opens again; the call had not been sent.
         """
         self._server_name = server_name
-        self._refresh_ctx = refresh_ctx or {}
         self._session_owner = _SessionOwner(server_name, client)
         self._session_owner.adopt(self)
 
     @property
     def _client(self) -> Any:
-        """The client sessions open on: its owner's (a token refresh replaces it)."""
+        """The client sessions open on: its owner's."""
         return self._owner().client
 
     @_client.setter
@@ -1864,6 +1864,13 @@ class MCPTool:
             # Surface the *real* cause: a streaming MCP transport otherwise masks a 401 behind
             # ResponseNotRead / an opaque TaskGroup ExceptionGroup.
             details = _describe_exceptions(_flatten_exceptions(exc))
+            if any(isinstance(leaf, SignInRequired) for leaf in _flatten_exceptions(exc)):
+                raise MCPCallNotSent(
+                    self._server_name,
+                    tool_name,
+                    "the server needs a new OAuth sign-in, which a tool call does not start. "
+                    f"Re-authenticate with `/mcp connect {self._server_name}`. [{details}]",
+                ) from exc
             if _unauthorized(exc):
                 # The owner reports a 401 after sending as outcome unknown: this one refused the
                 # opening (after a refresh, or with none), so the call was not sent.
@@ -1956,73 +1963,16 @@ class MCPTool:
             fresh.adopt(clone)
         return clone
 
-    async def _refresh_access_token(self) -> Client | None:
-        """Refresh the OAuth access token: a client that carries it, or None if that failed.
-
-        Uses the cached refresh token via ``handle_mcp_oauth`` (use_cache=True),
-        so no human interaction is needed when a valid refresh token exists. The tool's owner
-        calls it after an opening was refused with HTTP 401 (``_refresher``) and opens on it.
-        """
-        ctx = self._refresh_ctx
-        server_url = ctx.get("server_url")
-        if not server_url:
-            return None
-        try:
-            token = await handle_mcp_oauth(
-                server_url=server_url,
-                redirect_uri=ctx.get("redirect_uri", "http://localhost:0/callback"),
-                client_id=ctx.get("client_id"),
-                scope=ctx.get("scope"),
-                open_browser=False,  # unattended refresh — never launch a browser
-                manual=False,
-                use_cache=True,
-            )
-            headers = dict(ctx.get("headers") or {})
-            headers["Authorization"] = f"{token.token_type} {token.access_token}"
-            # Without the configured timeout the rebuilt client silently falls
-            # back to the 60s factory default, so a server deliberately given a
-            # longer one starts failing after its first token refresh.
-            timeout = ctx.get("tool_call_timeout")
-            return create_mcp_client(
-                transport=ctx.get("transport"),
-                url=server_url,
-                command=ctx.get("command"),
-                args=ctx.get("args"),
-                env=ctx.get("env"),
-                headers=headers,
-                **({"tool_call_timeout": timeout} if timeout is not None else {}),
-            )
-        except Exception:
-            return None
-
-
-def _refresher(tools: weakref.WeakValueDictionary[int, MCPTool]) -> Refresh:
-    """An owner's ``refresh``: ``_refresh_access_token`` of any of its ``tools`` still alive that
-    has a refresh context (a shallow copy that outlived the original too). Weakly: the owner must
-    not keep its tools alive, as a dropped tool closes its session."""
-
-    async def refresh() -> Client | None:
-        for tool in list(tools.values()):
-            if tool._refresh_ctx:
-                return await tool._refresh_access_token()
-        return None
-
-    return refresh
-
 
 def _create_tool_instance(
     server_name: str,
     client: Any,
     tools_result: Any,
-    refresh_ctx: dict[str, Any] | None = None,
 ) -> MCPTool:
     """Build the dynamic per-server tool class from a completed ``list_tools``.
 
     Shared by the sync and async factories: from here on the work is pure CPU
     on an already-connected client, so it is identical either way.
-
-    ``refresh_ctx`` is stashed on the instance so that a 401 can refresh the OAuth token:
-    cached access tokens can expire between connect and call.
     """
     tool_specs = []
     for tool in tools_result.tools:
@@ -2041,7 +1991,7 @@ def _create_tool_instance(
 
     dynamic_class = _make_dynamic_class(server_name, tool_specs, MCPTool)
     instance = object.__new__(dynamic_class)
-    instance.__init__(client, server_name, refresh_ctx=refresh_ctx)
+    instance.__init__(client, server_name)
     return instance
 
 
@@ -2271,15 +2221,7 @@ class MCPManager:
             tool_call_timeout=tool_call_timeout,
         )
         tools_result = await _list_server_tools(server_name, client, discovery_timeout)
-        refresh_ctx = {
-            "server_url": "",
-            "tool_call_timeout": tool_call_timeout,
-            "transport": "stdio",
-            "command": command,
-            "args": args,
-            "env": env,
-        }
-        return _create_tool_instance(server_name, client, tools_result, refresh_ctx)
+        return _create_tool_instance(server_name, client, tools_result)
 
     @staticmethod
     async def create_url_server(
@@ -2298,30 +2240,35 @@ class MCPManager:
         from their client. This async factory connects and lists tools without
         routing through the synchronous config/OAuth wrapper.
 
-        ``use_oauth_cache=False`` gives the tool no token refresh: a 401 reaches the caller
-        as the server's refusal, and the process's OAuth cache is never looked up. Use it
-        when ``headers`` carry an identity the calls must never leave (a grant for one
-        principal, such as a Gym rollout's).
+        Without an ``Authorization`` header and with ``use_oauth_cache`` (the default), the
+        client uses the user's MCP sign-in (``nooa.mcp.auth.token_file()``) for ``url`` through
+        a non-interactive provider: a cached token is sent and refreshed, but a 401 that needs
+        a new sign-in fails (``SignInRequired``), never opening a browser or registering a
+        client. ``use_oauth_cache=False`` (or an ``Authorization`` header) gives the tool no
+        OAuth at all: a 401 reaches the caller as the server's refusal, and the cache is never
+        looked up. Use it when ``headers`` carry an identity the calls must never leave (a
+        grant for one principal, such as a Gym rollout's).
         """
         if transport not in ("sse", "streamable-http"):
             raise ValueError(f"Unsupported URL MCP transport {transport!r}")
         resolved_headers = dict(headers or {})
+        has_authorization = any(key.lower() == "authorization" for key in resolved_headers)
+        oauth: dict[str, Any] = {}
+        if use_oauth_cache and not has_authorization:
+            signin = BrowserSignIn(server_name=server_name)
+            oauth = {
+                "auth": oauth_provider(signin, FileTokenStorage(url), interactive=False),
+                "signin": signin,
+            }
         client = create_mcp_client(
             transport=transport,
             url=url,
             headers=resolved_headers,
             tool_call_timeout=tool_call_timeout,
+            **oauth,
         )
         tools_result = await _list_server_tools(server_name, client, discovery_timeout)
-        if not use_oauth_cache:
-            return _create_tool_instance(server_name, client, tools_result, None)
-        refresh_ctx = {
-            "server_url": url,
-            "tool_call_timeout": tool_call_timeout,
-            "headers": resolved_headers,
-            "transport": transport,
-        }
-        return _create_tool_instance(server_name, client, tools_result, refresh_ctx)
+        return _create_tool_instance(server_name, client, tools_result)
 
     @staticmethod
     def create_from_server(
@@ -2364,9 +2311,9 @@ class MCPManager:
             oauth_open_browser: Whether to automatically open browser for OAuth. Defaults to config, then True.
             oauth_manual: Use out-of-band OAuth (link + pasted code). Defaults to config, then False.
             oauth_browser_open: Async hook to open the auth URL in a reachable browser (host handoff).
-            oauth_timeout: Maximum seconds allowed for the OAuth flow itself.
-                When set, it must not exceed ``discovery_timeout`` and may have
-                less time available after the initial connection attempt.
+            oauth_timeout: Maximum seconds a sign-in waits for the browser or the pasted
+                address. When set, it must not exceed ``discovery_timeout``, which also
+                bounds the sign-in.
             mcp_file: Path to .mcp.json file (default: .mcp.json in cwd)
             servers: Optional inline server config from the host's settings.
             tool_call_timeout: How long one tool call may take before it fails.
@@ -2414,6 +2361,22 @@ class MCPManager:
             "oauth_redirect_uri", "http://127.0.0.1:0/callback"
         )
         oauth_scope = oauth_scope or config_server.get("oauth_scope")
+        # A pre-registered client's secret goes only to its authorization server: the
+        # configured one, else one on the MCP server's own origin.
+        oauth_client_secret = config_server.get("oauth_client_secret")
+        oauth_authorization_server = config_server.get("oauth_authorization_server")
+        # ``oauth_grant: "client_credentials"``: a machine client (configured ID and secret)
+        # renews its token unattended; never mixed with an authorization-code sign-in.
+        oauth_grant = config_server.get("oauth_grant") or "authorization_code"
+        if oauth_grant not in ("authorization_code", "client_credentials"):
+            raise ValueError(
+                f"Unsupported oauth_grant {oauth_grant!r} for MCP server {server_name!r}"
+            )
+        if oauth_grant == "client_credentials" and not (oauth_client_id and oauth_client_secret):
+            raise ValueError(
+                f"MCP server {server_name!r}: oauth_grant 'client_credentials' needs "
+                "oauth_client_id and oauth_client_secret"
+            )
         oauth_open_browser = bool(
             oauth_open_browser
             if oauth_open_browser is not None
@@ -2423,12 +2386,54 @@ class MCPManager:
             oauth_manual if oauth_manual is not None else config_server.get("oauth_manual", False)
         )
 
-        # Create one deadline shared by initial discovery, OAuth, and retry.
+        # Create one deadline shared by connection, OAuth sign-in and discovery.
         deadline, timeout_seconds = _tool_discovery_deadline(discovery_timeout)
         if oauth_timeout is not None and oauth_timeout > timeout_seconds:
             raise ValueError("oauth_timeout must not exceed discovery_timeout")
 
-        # Create client and connect
+        # An HTTP server signs in through the MCP SDK's OAuth provider: on a 401 it
+        # discovers the authorization server, registers a client if needed, signs in
+        # and retries within the request; later it refreshes the token the same way.
+        provider = None
+        oauth: dict[str, Any] = {}
+        # An explicit Authorization header is the caller's identity: no cached OAuth token
+        # may replace it (as in ``create_url_server``).
+        has_authorization = any(key.lower() == "authorization" for key in headers)
+        if transport != "stdio" and url and not has_authorization:
+            signin = BrowserSignIn(
+                redirect_uri=oauth_redirect_uri,
+                open_browser=oauth_open_browser,
+                manual=oauth_manual,
+                code_prompt=oauth_code_prompt,
+                browser_open=oauth_browser_open,
+                server_name=server_name,
+                **({"timeout": oauth_timeout} if oauth_timeout is not None else {}),
+            )
+            storage = FileTokenStorage(
+                url,
+                client_id=oauth_client_id,
+                client_secret=oauth_client_secret,
+                authorization_server=oauth_authorization_server,
+                grant=oauth_grant,
+                redirect_uri=(
+                    oauth_redirect_uri
+                    if urlsplit(oauth_redirect_uri).port != 0
+                    else DEFAULT_REDIRECT_URI
+                ),
+            )
+            provider = oauth_provider(
+                signin,
+                storage,
+                scope=oauth_scope,
+                authorization_server=oauth_authorization_server,
+                grant=oauth_grant,
+            )
+            provider.before_sign_in = functools.partial(signin.prepare, provider)
+            # A sign-in that ends before its callback (discovery failed, cancelled) must not
+            # leave the loopback listener ``prepare`` bound.
+            provider.after_sign_in = signin.close_listener
+            oauth = {"auth": provider, "signin": signin}
+
         client = create_mcp_client(
             transport=transport,
             url=url,
@@ -2437,10 +2442,12 @@ class MCPManager:
             env=env,
             headers=headers,
             tool_call_timeout=tool_call_timeout,
+            **oauth,
         )
 
-        # Connect and list tools (with OAuth retry if needed)
-        tools_result = None
+        # Connect and list tools. The provider's lock and sign-in wait are taken on
+        # this ``_run_sync`` loop, then left: the tool's session owner uses them next,
+        # on its own loop, never both at once.
         try:
             tools_result = _run_sync(
                 _run_before_discovery_deadline(
@@ -2449,81 +2456,12 @@ class MCPManager:
                     timeout_seconds=timeout_seconds,
                 )
             )
-        except Exception as e:
-            exceptions = e.exceptions if isinstance(e, ExceptionGroup) else [e]
-
-            auth_exceptions = [
-                ex
-                for ex in exceptions
-                if isinstance(ex, httpx2.HTTPStatusError) and ex.response.status_code == 401
-            ]
-            non_auth_exceptions = [ex for ex in exceptions if ex not in auth_exceptions]
-
-            if auth_exceptions:
-                try:
-                    token = _run_sync(
-                        _run_before_discovery_deadline(
-                            lambda: handle_mcp_oauth(
-                                server_url=url or config_server.get("url") or "",
-                                redirect_uri=oauth_redirect_uri,
-                                client_id=oauth_client_id,
-                                scope=oauth_scope,
-                                open_browser=oauth_open_browser,
-                                manual=oauth_manual,
-                                code_prompt=oauth_code_prompt,
-                                browser_open=oauth_browser_open,
-                                timeout=oauth_timeout,
-                            ),
-                            deadline=deadline,
-                            timeout_seconds=timeout_seconds,
-                        )
-                    )
-                    headers["Authorization"] = f"{token.token_type} {token.access_token}"
-
-                    client = create_mcp_client(
-                        transport=transport,
-                        url=url,
-                        command=command,
-                        args=args,
-                        env=env,
-                        headers=headers,
-                        tool_call_timeout=tool_call_timeout,
-                    )
-
-                    tools_result = _run_sync(
-                        _run_before_discovery_deadline(
-                            lambda: _connect_and_list_all_tools(client),
-                            deadline=deadline,
-                            timeout_seconds=timeout_seconds,
-                        )
-                    )
-                except Exception as retry_error:
-                    all_exceptions = auth_exceptions + [retry_error] + non_auth_exceptions
-                    details = _describe_exceptions(all_exceptions)
-                    raise RuntimeError(
-                        "Connection failed after OAuth authentication"
-                        + (f": {details}" if details else "")
-                    ) from retry_error
-
-            if non_auth_exceptions:
-                if len(non_auth_exceptions) == 1:
-                    raise non_auth_exceptions[0] from e
-                raise ExceptionGroup(
-                    "Non-authentication errors during connection", non_auth_exceptions
-                ) from e
-
-        # Parse tools
-        assert tools_result is not None, "tools_result must be set by connect or OAuth retry"
-        refresh_ctx = {
-            "server_url": url or config_server.get("url") or "",
-            "tool_call_timeout": tool_call_timeout,
-            "redirect_uri": oauth_redirect_uri,
-            "client_id": oauth_client_id,
-            "scope": oauth_scope,
-            "headers": headers,
-            "transport": transport,
-            "command": command,
-            "args": args,
-            "env": env,
-        }
-        return _create_tool_instance(server_name, client, tools_result, refresh_ctx)
+        except ExceptionGroup as e:
+            if len(e.exceptions) == 1:
+                raise e.exceptions[0] from e
+            raise
+        if provider is not None:
+            # Later sessions refresh the token, but never start a sign-in nobody may be
+            # there to answer: a reconnect does that.
+            provider.interactive = False
+        return _create_tool_instance(server_name, client, tools_result)

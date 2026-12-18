@@ -544,7 +544,10 @@ ordinary message. `/mcp auth NAME ADDRESS` still works. The agent is told
 when the server connects.
 Tokens are kept in `~/.config/nooa/mcp_oauth.json`, readable only by the
 user, so later connections need no sign-in. The `oauth_open_browser` and
-`oauth_manual` server settings are accepted but no longer used.
+`oauth_manual` server settings are accepted but no longer used. The core
+library's `oauth_grant`, `oauth_client_secret` and `oauth_authorization_server`
+settings (see `skills/nooa-tools-and-skills/SKILL.md`) are not supported here: a
+server definition with them is rejected as having unsupported fields.
 
 When the ACP client advertises URL elicitation (`clientCapabilities.elicitation.url`),
 nothing usually needs pasting: NOOA opens a one-off listener on `127.0.0.1:<ephemeral port>/callback`, uses it as that

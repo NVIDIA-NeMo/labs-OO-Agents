@@ -2662,15 +2662,18 @@ async def test_a_granted_mcp_server_never_falls_back_to_this_process_s_oauth_cac
     mcp_urls, monkeypatch
 ):
     """A 401 on a grant is reported. It is not retried with a token of another principal."""
-    from nooa.mcp import oauth
+    from nooa.mcp import AuthorizedHTTPClient, FileTokenStorage
 
-    async def never(**kwargs):
+    def never(*args, **kwargs):
         raise AssertionError("the OAuth cache was consulted for a Gym grant")
 
-    monkeypatch.setattr(oauth, "handle_mcp_oauth", never)
+    monkeypatch.setattr(FileTokenStorage, "__init__", never)
     servers = await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}})
-    # Built with `use_oauth_cache=False`: the tool has nothing to refresh a token with.
-    assert await servers["docs"]._refresh_access_token() is None
+    # Built with `use_oauth_cache=False`: no OAuth provider, and no refresh hook either.
+    tool = servers["docs"]
+    assert not isinstance(tool._client, AuthorizedHTTPClient)
+    assert getattr(tool._client, "_auth", None) is None
+    assert tool._session_owner._refresh is None
 
 
 async def test_a_tool_loop_calls_a_granted_mcp_tool(mcp_urls):
