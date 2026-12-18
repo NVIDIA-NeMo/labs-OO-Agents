@@ -104,7 +104,7 @@ async def wire(monkeypatch):
     def init(client, *args, **kwargs):
         original(client, *args, **kwargs)
         clients.append(client)
-        http = client._http.httpx_async
+        http = client._http
         transports.extend([http._transport, *[t for t in http._mounts.values() if t is not None]])
         mock = httpx.MockTransport(respond)
         http._transport = mock

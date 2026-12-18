@@ -272,10 +272,7 @@ class BenchmarkPolicyGuard(InstrumentationHooks):
 
         async def llm_call(ctx, nxt):
             self.check_session(session, require_ready=True)
-            # TODO(remove-unifiedllm): legacy_llm wraps an old client in the LLM the runtime calls.
-            from nooa.runtime._legacy_llm import legacy_llm
-
-            if ctx.client is not legacy_llm(self._client):
+            if ctx.client is not self._client:
                 self.refuse("policy_client_drift", session_id=sid)
             self.check_model(None, ctx.request.output_type)
             return await nxt(ctx)
