@@ -1620,27 +1620,79 @@ async def test_an_exception_during_cleanup_keeps_the_timeout_classification(tmp_
     assert episode.runtime["teardown"].startswith("error: RuntimeError: teardown failed")
 
 
+def _cell_report(text, call_id="c1"):
+    return {"role": "user", "content": f"PythonOutput(tool_call_id='{call_id}', stdout='{text}')"}
+
+
+def _cell_ack(call_id="c1"):
+    return {"type": "function_call_output", "call_id": call_id, "output": "accepted"}
+
+
+def _outputs(items):
+    return [item["output"] for item in items if item.get("type") == "function_call_output"]
+
+
 def test_a_reused_call_id_keeps_each_executions_own_output():
     """A call id is the model's, and a later turn can use one again. Each execution's output item
-    carries the report of that execution, in order, and never an earlier one's."""
+    carries the report that follows it, and never another execution's."""
     from nooa_bench.gym import _with_cell_outputs
 
-    def report(text):
-        return {"role": "user", "content": f"PythonOutput(tool_call_id='c1', stdout='{text}')"}
+    first, second = _cell_report("first"), _cell_report("second")
+    seen = [first, first, second]  # every later request repeats the earlier messages
+    history = [_cell_ack(), first, _cell_ack(), second]
+    assert _outputs(_with_cell_outputs(history, seen)) == [first["content"], second["content"]]
 
-    def output():
-        return {"type": "function_call_output", "call_id": "c1", "output": "accepted"}
 
-    first, second = report("first"), report("second")
-    # Every later request repeats the earlier messages.
-    seen = [first, first, second]
-    history = [output(), first, output(), second]
-    shown = [item["output"] for item in _with_cell_outputs(history, seen) if "output" in item]
-    assert shown == [first["content"], second["content"]]
-    # A second execution whose report was never shown keeps its acknowledgement: its result is
-    # not known, and it is never given the first one's.
-    late = [item["output"] for item in _with_cell_outputs([output(), output()], [first])]
-    assert late == [first["content"], "accepted"]
+def test_executions_that_report_the_same_text_are_still_told_apart():
+    from nooa_bench.gym import _with_cell_outputs
+
+    a, b = _cell_report("A"), _cell_report("B")
+    history = [_cell_ack(), a, _cell_ack(), dict(a), _cell_ack(), b]
+    shown = _outputs(_with_cell_outputs(history, [a, a, a, b]))
+    assert shown == [a["content"], a["content"], b["content"]]
+
+
+def test_an_execution_without_a_report_is_never_given_anothers():
+    from nooa_bench.gym import _with_cell_outputs
+
+    first = _cell_report("first")
+    # The second execution's report was never shown: the run ended first.
+    assert _outputs(_with_cell_outputs([_cell_ack(), first, _cell_ack()], [first])) == [
+        first["content"],
+        "accepted",
+    ]
+    # A collapse dropped the report messages. One execution and one report: they belong together.
+    assert _outputs(_with_cell_outputs([_cell_ack()], [first])) == [first["content"]]
+    # Two executions and one report left: which one it belongs to is not known.
+    assert _outputs(_with_cell_outputs([_cell_ack(), _cell_ack()], [first])) == [
+        "accepted",
+        "accepted",
+    ]
+
+
+def test_reasoning_of_calls_that_share_an_id_stays_with_its_own_call():
+    from nooa_bench.gym import _with_reasoning
+
+    def call(text):
+        return [
+            {"type": "reasoning", "id": f"rs_{text}", "summary": [{"text": text}]},
+            {"type": "function_call", "call_id": "c1", "name": "python_cell", "arguments": "{}"},
+        ]
+
+    earlier = [
+        _record([{"role": "user", "content": "t"}], call("one"), response_id="r1"),
+        _record([{"role": "user", "content": "t"}], call("two"), response_id="r2"),
+    ]
+    history = [call("one")[1], _cell_ack(), call("two")[1], _cell_ack()]
+    merged = _with_reasoning(history, earlier)
+    assert [item.get("id") or item["type"] for item in merged] == [
+        "rs_one",
+        "function_call",
+        "function_call_output",
+        "rs_two",
+        "function_call",
+        "function_call_output",
+    ]
 
 
 def test_model_call_settings_come_from_the_payload():

@@ -1313,10 +1313,14 @@ def _with_reasoning(history: list[dict], earlier: list[ModelCallRecord]) -> list
     earlier call's response still holds it: place every reasoning item right before the tool
     call it preceded in that response, matched on ``call_id``. Reasoning the history already
     holds (replayed, or carried by an earlier request) is not added twice, and reasoning whose
-    tool call the history no longer holds, or that no tool call followed, is left out.
+    tool call the history no longer holds, or that no tool call followed, is left out. Calls
+    that share a call id are matched in the order they were made.
     """
     held = {_item_key(item) for item in history if _is_reasoning(item)}
-    before: dict[str, list[dict]] = {}
+    # One group of reasoning items for each earlier tool call, in the order the calls were made.
+    # A call id can come up again, so the groups of one id are kept apart.
+    before: dict[str, list[list[dict]]] = {}
+    found = False
     for record in earlier:
         pending: list[dict] = []
         response = record.response
@@ -1326,14 +1330,18 @@ def _with_reasoning(history: list[dict], earlier: list[ModelCallRecord]) -> list
                 pending.append(item)
             elif _is_tool_call(item):
                 fresh = [r for r in pending if _item_key(r) not in held]
-                before.setdefault(item["call_id"], []).extend(fresh)
+                before.setdefault(item["call_id"], []).append(fresh)
+                found = found or bool(fresh)
                 pending = []
-    if not before:
+    if not found:
         return history
     merged: list[dict] = []
     for item in history:
         if _is_tool_call(item):
-            merged.extend(before.pop(item["call_id"], []))
+            # The n-th call with this id in the history takes the n-th call's reasoning.
+            groups = before.get(item["call_id"])
+            if groups:
+                merged.extend(groups.pop(0))
         merged.append(item)
     return merged
 
@@ -1358,46 +1366,54 @@ def _with_cell_outputs(history: list[dict], seen: list[dict]) -> list[dict]:
     call id would keep only the acknowledgement, so the output item carries the reported text.
 
     A call id is the model's and can come up again, in a later turn of the same agent or within
-    one. The reports of one id are kept in the order they were first shown, and the executions
-    with that id take them in the same order, so a later execution never gets an earlier one's
-    output. An execution without a report of its own keeps its acknowledgement: its result is not
-    known from these records. Two executions under one id that reported the very same text are
-    one report here, so the second keeps its acknowledgement too.
+    one, so the id alone does not say which execution a report belongs to. Position does: in the
+    history a report follows the acknowledgement of its execution, so each report goes to the
+    oldest execution with that id that has none yet. A collapse drops report messages; an
+    execution left without one takes a report from ``seen`` (every request's input) only when
+    exactly one execution and exactly one unused report with that id remain. Otherwise it keeps
+    its acknowledgement: its result is not known from these records, and it is never given
+    another execution's.
     """
-    shown: dict[str, list[str]] = {}
-    for item in seen:
+
+    def reports_in(item: Any) -> tuple[str, list[str]]:
         if not (isinstance(item, dict) and item.get("role") == "user"):
-            continue
+            return "", []
         content = item.get("content")
         text = (
             content
             if isinstance(content, str)
             else "".join(str(p.get("text", "")) for p in content or [] if isinstance(p, dict))
         )
-        for call_id in _CELL_OUTPUT.findall(text):
-            # Every later request repeats the message: the same text is one report, not two.
-            reports = shown.setdefault(call_id, [])
-            if text not in reports:
+        return text, _CELL_OUTPUT.findall(text)
+
+    waiting: dict[str, list[int]] = {}  # executions without a report yet, oldest first
+    assigned: dict[int, str] = {}
+    used: dict[str, set[str]] = {}
+    for index, item in enumerate(history):
+        if isinstance(item, dict) and item.get("type") == "function_call_output":
+            waiting.setdefault(str(item.get("call_id")), []).append(index)
+            continue
+        text, call_ids = reports_in(item)
+        for call_id in call_ids:
+            if waiting.get(call_id):
+                assigned[waiting[call_id].pop(0)] = text
+                used.setdefault(call_id, set()).add(text)
+    unused: dict[str, list[str]] = {}
+    for item in seen:
+        text, call_ids = reports_in(item)
+        for call_id in call_ids:
+            reports = unused.setdefault(call_id, [])
+            if text not in reports and text not in used.get(call_id, ()):
                 reports.append(text)
-    if not shown:
+    for call_id, indexes in waiting.items():
+        if len(indexes) == 1 and len(unused.get(call_id, ())) == 1:
+            assigned[indexes[0]] = unused[call_id][0]
+    if not assigned:
         return history
-    taken: dict[str, int] = {}
-    result: list[dict] = []
-    for item in history:
-        if (
-            isinstance(item, dict)
-            and item.get("type") == "function_call_output"
-            and item.get("call_id") in shown
-        ):
-            reports = shown[item["call_id"]]
-            # The n-th execution under this id takes the n-th report. One that has none (its report
-            # was not shown before the run ended) is left as it is, never given another's.
-            position = taken.get(item["call_id"], 0)
-            taken[item["call_id"]] = position + 1
-            if position < len(reports):
-                item = {**item, "output": reports[position]}
-        result.append(item)
-    return result
+    return [
+        {**item, "output": assigned[index]} if index in assigned else item
+        for index, item in enumerate(history)
+    ]
 
 
 def _missing_policy_receipt(path: str | Path | None) -> dict[str, Any]:
