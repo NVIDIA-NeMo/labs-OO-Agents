@@ -15,7 +15,7 @@ from nooa import (
 )
 from nooa.config import CodeActConfig
 from nooa.context_blocks import ToolCallEvent
-from nooa.errors import GenerationError
+from nooa.errors import GenerationError, TextOnlyLimitExceeded
 from nooa.events import PythonOutput, TextOnlyReply
 from nooa.runtime.event_manager import EventManager
 from nooa.runtime.harness_metrics import HarnessMetrics
@@ -285,7 +285,8 @@ async def test_text_only_backstop_still_aborts():
     agent = TestAgent(
         llm=FakeLLMClient(scripted_responses=[_resp("still chatting") for _ in range(4)])
     )
-    with pytest.raises(GenerationError, match="plain text without a tool call"):
+    # Its own type, so a host can tell this ending from other generation errors without the text.
+    with pytest.raises(TextOnlyLimitExceeded, match="plain text without a tool call"):
         await agent.my_task()
 
     diagnostics = _events(agent, TextOnlyReply)

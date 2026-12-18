@@ -48,7 +48,10 @@ from nooa.errors import (
     GenerationError,
     IterationLimitExceeded,
     LoopDetectedError,
+    OutputTokensExhausted,
+    ResultValidationLimitExceeded,
     RetryLimitExceeded,
+    TextOnlyLimitExceeded,
 )
 from nooa.events import BeforeTurn, Task
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
@@ -142,7 +145,7 @@ class GymEpisode:
     model_calls: list[ModelCallRecord]
     tool_calls: list[ToolCallRecord]
     return_value: Any
-    stop_reason: str  # completed | policy_budget_exceeded | max_output_tokens_exceeded | max_iterations_exceeded | loop_detected | retry_limit_exceeded | timeout_exceeded | error
+    stop_reason: str  # completed | policy_budget_exceeded | max_output_tokens_exceeded | max_iterations_exceeded | loop_detected | retry_limit_exceeded | text_only_limit_exceeded | result_validation_limit_exceeded | timeout_exceeded | error
     error: str | None = None
     # The served ``response.id`` of the root agent's last completed model call. Gym attributes
     # the rollout's main chain to it; sub-agent chains end elsewhere and never claim it.
@@ -1173,6 +1176,11 @@ _STOP_REASONS: tuple[tuple[type[BaseException], str], ...] = (
     (IterationLimitExceeded, "max_iterations_exceeded"),
     (LoopDetectedError, "loop_detected"),
     (RetryLimitExceeded, "retry_limit_exceeded"),
+    # Three endings the model itself causes. NOOA gives up on the turn; what the sandbox holds is
+    # still the agent's work on the task.
+    (OutputTokensExhausted, "max_output_tokens_exceeded"),
+    (TextOnlyLimitExceeded, "text_only_limit_exceeded"),
+    (ResultValidationLimitExceeded, "result_validation_limit_exceeded"),
 )
 
 

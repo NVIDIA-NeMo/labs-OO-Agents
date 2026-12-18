@@ -38,7 +38,14 @@ from nooa_bench.gym import (
 )
 
 from nooa import Agent, strategy
-from nooa.errors import IterationLimitExceeded, LoopDetectedError, RetryLimitExceeded
+from nooa.errors import (
+    IterationLimitExceeded,
+    LoopDetectedError,
+    OutputTokensExhausted,
+    ResultValidationLimitExceeded,
+    RetryLimitExceeded,
+    TextOnlyLimitExceeded,
+)
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 from nooa.unifiedllm.cache_policy import CacheBoundary
 
@@ -125,6 +132,9 @@ async def test_unknown_tool_is_reported_to_the_model_not_raised():
         (IterationLimitExceeded("x"), "max_iterations_exceeded"),
         (LoopDetectedError("x"), "loop_detected"),
         (RetryLimitExceeded("x"), "retry_limit_exceeded"),
+        (OutputTokensExhausted("x"), "max_output_tokens_exceeded"),
+        (TextOnlyLimitExceeded("x"), "text_only_limit_exceeded"),
+        (ResultValidationLimitExceeded("x"), "result_validation_limit_exceeded"),
         (ValueError("x"), "error"),
     ],
 )
