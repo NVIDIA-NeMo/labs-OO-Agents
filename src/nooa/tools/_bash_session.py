@@ -399,7 +399,9 @@ class BashSession:
         # b64encode, not encodebytes: the latter wraps at 76 characters, and a
         # newline inside the here-string would split the payload across lines.
         blob = base64.b64encode(command.encode()).decode()
-        return f'eval "$(base64 -d <<<{blob})" </dev/null\n{protocol}'
+        # 3>&-: a job the command starts must not hold the control fd, or EOF never
+        # comes when bash exits (``exit``, ``set -e``) and the call waits out its timeout.
+        return f'eval "$(base64 -d <<<{blob})" </dev/null 3>&-\n{protocol}'
 
     def _ensure_lock_on_current_loop(self) -> None:
         """Recreate the locks if the event loop changed since they were created.
