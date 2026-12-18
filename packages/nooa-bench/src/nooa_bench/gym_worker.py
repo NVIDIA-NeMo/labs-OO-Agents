@@ -488,7 +488,9 @@ async def run_payload(
     run = asyncio.current_task()
     assert run is not None
 
-    def write(episode, *, lean: bool = False) -> None:
+    def write(episode, *, lean: bool = False) -> bool:
+        """Save ``episode`` as the result. False when it was not saved because it is out of date:
+        a rule was broken after it was built, and it does not name one."""
         # A checkpoint is the work so far, not a result: it has no verdict yet, and Gym recognises
         # it by its stop reason when the worker was killed (at its time budget that is a gradable
         # stop). So it stays a checkpoint, unless a rule was already broken. Every other save is
@@ -558,8 +560,14 @@ async def run_payload(
         tmp = output_path.with_name(f".{output_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
         keep_requests = not lean and not payload.get("omit_requests", False)
         try:
+            # Built and written before the lock is taken: a large result takes time, and a
+            # broken rule must not wait for it to remove what is on disk.
             tmp.write_text(episode.to_json(requests=keep_requests), encoding="utf-8")
-            tmp.replace(output_path)
+            with saving:
+                if rule_broken.is_set() and not _names_a_violation(episode):
+                    return False
+                tmp.replace(output_path)
+            return True
         finally:
             tmp.unlink(missing_ok=True)
 
@@ -571,15 +579,7 @@ async def run_payload(
         # write refreshes it in full when the run winds down in time.
         def deadline_save() -> None:
             nonlocal deadline_saved
-            if not render:
-                return
-            # Rendered before the lock is taken: rendering asks the policy guard, and the lock
-            # is never held while another lock is taken.
-            episode = render[0]("timeout_exceeded")
-            with saving:
-                if rule_broken.is_set() and not _names_a_violation(episode):
-                    return  # the violation's own save owns the file
-                write(episode, lean=True)
+            if render and write(render[0]("timeout_exceeded"), lean=True):
                 deadline_saved = True
 
         _checkpoint_then_cancel(deadline_save, run.cancel)
@@ -632,9 +632,10 @@ async def run_payload(
     checkpointed = False
     deadline_saved = False  # the stop's own result reached the file
     # Model code can break a rule on a thread of its own, while this thread saves. `saving` is
-    # held only while the result file is written or removed, never while another lock is taken.
-    # `rule_broken` is set before the first rule is recorded; from then on no result is written
-    # that does not name a violation, so a clean result cannot follow the removal.
+    # held only while the result file is renamed into place or removed: never while another lock
+    # is taken, and never while a result is built or written to its staging file.
+    # `rule_broken` is set before the first rule is recorded; from then on `write` saves no
+    # result that does not name a violation, so a clean result cannot follow the removal.
     saving = threading.Lock()
     rule_broken = threading.Event()
 
@@ -653,17 +654,14 @@ async def run_payload(
             # The stop already wrote the deadline result. A call that ends while the run winds
             # down must not replace it with a save that carries no verdict.
             return
-        with saving:
-            if rule_broken.is_set() and not violated:
-                return  # rendered before the rule was recorded; the violation's save follows
-            if violated:
-                # What is on disk knows nothing of the broken rule: an earlier checkpoint, or
-                # the stop's own result when the rule was broken while the run wound down. It
-                # is removed before the new save, so a save that fails, or a kill before it
-                # lands, leaves no result at all and never one that reads as a run that only
-                # ran out of time.
+        if violated:
+            # What is on disk knows nothing of the broken rule: an earlier checkpoint, or the
+            # stop's own result when the rule was broken while the run wound down. It is removed
+            # before the new save, so a save that fails, or a kill before it lands, leaves no
+            # result at all and never one that reads as a run that only ran out of time.
+            with saving:
                 output_path.unlink(missing_ok=True)
-            write(episode, lean=True)
+        if write(episode, lean=True):
             checkpointed = True
 
     loop = asyncio.get_running_loop()
@@ -718,7 +716,15 @@ async def run_payload(
             for server in connected.values():
                 release_tool(server)
     try:
-        write(episode)
+        if not write(episode):
+            # A rule was broken after the final result was built (model code on a thread that
+            # outlived the turn). The result is not a clean run, and it says so.
+            episode.stop_reason, episode.return_value = "error", None
+            episode.error = "a benchmark rule was broken after the result was built"
+            episode.runtime["benchmark_policy_violations"] = (
+                episode.runtime.get("benchmark_policy_violations") or "recorded_after_result"
+            )
+            write(episode)
     except BaseException:
         if checkpointed and not deadline_saved:
             output_path.unlink(missing_ok=True)

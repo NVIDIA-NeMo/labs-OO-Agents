@@ -496,28 +496,39 @@ async def test_the_stop_does_not_save_a_clean_result_while_a_broken_rule_is_bein
         ]
     )
     _, inputs, output = payload(tmp_path)
-    written: list[str] = []
+    published: list[str] = []
     original_write, original_unlink = Path.write_text, Path.unlink
-    stopped = threading.Event()
+    original_replace = Path.replace
+    stopped, built = threading.Event(), threading.Event()
     threads: list[threading.Thread] = []
 
     def write_text(self, data, *args, **kwargs):
-        if self.parent == output.parent and self.name.startswith(f".{output.name}."):
-            written.append(GymEpisode.from_json(data).stop_reason)
-        return original_write(self, data, *args, **kwargs)
+        result = original_write(self, data, *args, **kwargs)
+        staged = self.parent == output.parent and self.name.startswith(f".{output.name}.")
+        if staged and threads and threading.current_thread() is threads[0]:
+            built.set()  # the stop's result is built, from a state without the rule
+        return result
+
+    def replace(self, target, *args, **kwargs):
+        if Path(target) == output:
+            published.append(GymEpisode.from_json(self.read_text()).stop_reason)
+        return original_replace(self, target, *args, **kwargs)
 
     def unlink(self, *args, **kwargs):
         result = original_unlink(self, *args, **kwargs)
         guard = clients[0]._required_episode_policy if clients else None
         if self == output and guard is not None and not guard.failed and not stopped.is_set():
-            # The earlier checkpoint is gone and the rule is not recorded yet: the stop lands.
+            # The earlier checkpoint is gone and the rule is not recorded yet: the stop lands,
+            # and its result is built in full before the rule is recorded.
             stopped.set()
             thread = threading.Thread(target=callbacks[signal.SIGTERM])
-            thread.start()
             threads.append(thread)
+            thread.start()
+            assert built.wait(timeout=10)
         return result
 
     monkeypatch.setattr(Path, "write_text", write_text)
+    monkeypatch.setattr(Path, "replace", replace)
     monkeypatch.setattr(Path, "unlink", unlink)
     task = asyncio.create_task(main(inputs, output))
     try:
@@ -529,12 +540,38 @@ async def test_the_stop_does_not_save_a_clean_result_while_a_broken_rule_is_bein
         for thread in threads:
             thread.join(timeout=10)
             assert not thread.is_alive()
-        assert "timeout_exceeded" not in written
+        assert published and "timeout_exceeded" not in published
         left = GymEpisode.from_json(output.read_text())
         assert left.stop_reason == "error" and left.runtime["benchmark_policy_violations"]
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_rule_broken_after_the_final_result_was_built_is_not_saved_as_a_clean_run(
+    tmp_path, wire, monkeypatch
+):
+    """Model code can leave a thread behind that breaks a rule after the turn has ended. If
+    that happens between building the final result and saving it, the result is out of date:
+    it must not be saved as the clean, finished run it describes."""
+    scripts, calls, clients = wire
+    scripts.append(DONE)
+    _, inputs, output = payload(tmp_path)
+    original = GymEpisode.to_json
+    late: list[str] = []
+
+    def to_json(self, *args, **kwargs):
+        if self.stop_reason == "completed" and not late:
+            late.append("broken")
+            clients[0]._required_episode_policy.violate("title_mutation")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(GymEpisode, "to_json", to_json)
+    await main(inputs, output)
+    assert late
+    left = GymEpisode.from_json(output.read_text())
+    assert left.stop_reason == "error" and left.return_value is None
+    assert left.runtime["benchmark_policy_violations"]
 
 
 async def test_two_threads_that_break_rules_at_once_do_not_block_each_other(
