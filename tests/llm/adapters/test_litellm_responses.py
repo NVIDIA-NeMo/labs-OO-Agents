@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
 import litellm
@@ -30,6 +31,8 @@ from nooa.llm import (
     Input,
     Instructions,
     LLMRequest,
+    LLMResponse,
+    LLMUsage,
     MediaLimit,
     MediaSupport,
     ModelError,
@@ -48,6 +51,7 @@ from nooa.llm.adapters._shared import tool_schema
 from nooa.llm.adapters.litellm_responses import (
     LiteLLMResponsesAdapter,
     LiteLLMResponsesSettings,
+    _check_complete,
     _cost,
     _schema_name,
     _strict_schema,
@@ -356,6 +360,10 @@ def test_unknown_level_and_high_ceiling_are_config() -> None:
         adapter(capabilities=capped, max_output_tokens=2000)
     with pytest.raises(ConfigError, match="extra_body"):
         adapter(capabilities=LEVELS, reasoning_settings={"low": {"extra_body": {"input": []}}})
+    with pytest.raises(ConfigError, match="extra_body can't set background"):
+        adapter(
+            capabilities=LEVELS, reasoning_settings={"low": {"extra_body": {"background": True}}}
+        )
 
 
 async def test_the_connection_is_passed_and_no_level_can_change_it(
@@ -898,6 +906,29 @@ async def test_incomplete_without_a_reason_below_the_ceiling(
     assert type(await fail(ceiling.adapter, request())) is OutputLimit
 
 
+def test_incomplete_without_a_reason_or_an_output_count_is_bad_request() -> None:
+    partial = LLMResponse(
+        output=Output(parts=(Text(text="Once"),)),
+        usage=LLMUsage(output_tokens=None),
+        model_name=OPENAI_MODEL,
+    )
+    reply = SimpleNamespace(status="incomplete", incomplete_details=None)
+    with pytest.raises(ModelError) as caught:
+        _check_complete(reply, partial, "", 8)
+    assert type(caught.value) is BadRequest
+
+
+async def test_media_of_an_earlier_output_is_not_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    image = Image.from_bytes(PNG, media_type="image/png")
+    wire = Wire(monkeypatch, OPENAI, [response()])
+    await wire.adapter.asend(
+        request(ask(), Output(parts=(image, Text(text="Here it is."))), ask("Again"))
+    )
+    items = wire.body["input"]
+    assert [item.get("role") for item in items] == ["user", "assistant", "user"]
+    assert "Here it is." in json.dumps(items[1]) and PNG_BASE64 not in json.dumps(items)
+
+
 async def test_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
     refused = {
         "type": "message",
@@ -1116,8 +1147,8 @@ async def test_litellm_errors_without_http(monkeypatch: pytest.MonkeyPatch) -> N
     assert [type(f) for f in failures] == [ConfigError, ConfigError, ContextExceeded, Transient]
 
 
-async def test_failure_inside_litellm_is_bad_request(monkeypatch: pytest.MonkeyPatch) -> None:
-    """LiteLLM wraps its own bugs into its own errors; those are not retried."""
+async def test_failure_inside_litellm_is_transient(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LiteLLM wraps its own bugs into its connection error, mapped by class: retried."""
 
     def broken(*args: Any, **kwargs: Any) -> Any:
         raise KeyError("output")
@@ -1127,8 +1158,8 @@ async def test_failure_inside_litellm_is_bad_request(monkeypatch: pytest.MonkeyP
     wire = Wire(monkeypatch, OPENAI, [response()])
     monkeypatch.setattr(OpenAIResponsesAPIConfig, "transform_response_api_response", broken)
     failure = await fail(wire.adapter, request())
-    assert type(failure) is BadRequest
-    assert "LiteLLM failed" in failure.message and "'output'" in failure.message
+    assert type(failure) is Transient
+    assert "APIConnectionError" in failure.message and "'output'" in failure.message
 
 
 async def test_through_llm_retries_once_per_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1251,7 +1282,18 @@ def test_prompt_cache_key_is_not_a_litellm_param() -> None:
 
 
 @pytest.mark.parametrize(
-    "key", ["model", "input", "tools", "tool_choice", "store", "text", "reasoning", "messages"]
+    "key",
+    [
+        "model",
+        "input",
+        "tools",
+        "tool_choice",
+        "store",
+        "text",
+        "reasoning",
+        "messages",
+        "background",
+    ],
 )
 def test_extra_body_cannot_set_what_the_adapter_sets(key: str) -> None:
     with pytest.raises(ModelError) as caught:
@@ -1269,16 +1311,33 @@ async def test_extra_body_keeps_other_fields(monkeypatch: pytest.MonkeyPatch) ->
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("model", [OPENAI, ANTHROPIC])
-async def test_a_reply_body_that_is_not_json_is_a_bad_request(
+async def test_a_reply_body_that_is_not_json_maps_as_litellm_classifies_it(
     monkeypatch: pytest.MonkeyPatch, model: str, mode: str
 ) -> None:
+    """The decoding error: BadRequest (openai), or LiteLLM's APIConnectionError: Transient."""
     wire = Wire(monkeypatch, model, [{"status": 200, "content": b'{"id": "x", "outp'}])
     with pytest.raises(ModelError) as caught:
         if mode == "sync":
             wire.adapter.send(request())
         else:
             await wire.adapter.asend(request())
-    assert type(caught.value) is BadRequest
+    assert type(caught.value) is (BadRequest if model == OPENAI else Transient)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_a_dropped_connection_on_gemini_is_transient(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """LiteLLM raises its APIConnectionError for a failure without a status code."""
+    wire = Wire(monkeypatch, GEMINI, [{"raise": "connection"}, {"raise": "connection"}])
+    with pytest.raises(ModelError) as caught:
+        if mode == "sync":
+            wire.adapter.send(request())
+        else:
+            await wire.adapter.asend(request())
+    assert type(caught.value) is Transient
+    assert isinstance(caught.value.__cause__, litellm.exceptions.APIConnectionError)
+    assert 1 <= len(wire.replay.requests) <= 2  # LiteLLM's own client may reconnect once
 
 
 async def test_an_answer_beside_a_call_is_parsed_under_must_not(
