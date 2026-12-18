@@ -23,6 +23,8 @@ classifiers = [
 ]
 dependencies = [
     "pydantic>=2.14.2",
+    # nooa.runtime.cell_state saves cell variables as MessagePack (Apache-2.0).
+    "msgpack>=1.0",
     # context_blocks + unifiedllm now ship as nooa.context_blocks /
     # nooa.unifiedllm subpackages — pull their formerly-external deps in.
     # >=1.97.0: routes GPT-5.4 tool calls through Responses and replays reasoning_items;
