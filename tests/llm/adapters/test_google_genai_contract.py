@@ -13,6 +13,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+import httpx2
 import pytest
 
 from nooa.llm import Capabilities, MediaSupport, OutputLimit
@@ -72,6 +73,22 @@ class TestGoogleGenAIContract(AdapterContract):
 
     def wire_tool_choices(self, body: Any) -> list[Any]:
         return _tool_configs(body)
+
+    def make_raw_adapter(
+        self, reply: bytes | Exception, capabilities: Capabilities
+    ) -> GoogleGenAIAdapter:
+        def handle(request: httpx2.Request) -> httpx2.Response:
+            if isinstance(reply, Exception):
+                raise reply
+            return httpx2.Response(200, content=reply, headers={"content-type": "application/json"})
+
+        transport = httpx2.MockTransport(handle)
+        return GoogleGenAIAdapter(
+            GoogleGenAISettings(model=MODEL, api_key_env=KEY_ENV, max_output_tokens=8192),
+            capabilities,
+            http_client=httpx2.AsyncClient(transport=transport),
+            sync_http_client=httpx2.Client(transport=transport),
+        )
 
 
 def test_recordings_are_json() -> None:

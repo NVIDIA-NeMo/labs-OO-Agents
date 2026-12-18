@@ -400,6 +400,10 @@ class GoogleGenAIAdapter:
             )
         except (genai_errors.APIError, httpx2.HTTPError) as exc:
             raise _failure(exc, request) from exc
+        except ValueError as exc:  # a reply body the SDK could not decode
+            raise _invalid_reply(exc) from exc
+        except Exception as exc:  # anything else the SDK or its transport raised
+            raise _unexpected(exc) from exc
         return self._response(request, reply)
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
@@ -411,6 +415,10 @@ class GoogleGenAIAdapter:
             )
         except (genai_errors.APIError, httpx2.HTTPError) as exc:
             raise _failure(exc, request) from exc
+        except ValueError as exc:  # a reply body the SDK could not decode
+            raise _invalid_reply(exc) from exc
+        except Exception as exc:  # anything else the SDK or its transport raised
+            raise _unexpected(exc) from exc
         return self._response(request, reply)
 
     # ---- request ----
@@ -801,6 +809,16 @@ _CONTEXT_PHRASES = (
 _MEDIA_WORDS = ("image", "pdf", "document", "audio", "video", "inline_data", "file_data")
 _LIMIT_WORDS = ("too large", "too many", "exceed", "maximum", "too big")
 _REJECT_WORDS = ("invalid", "not valid", "could not", "unable to", "unsupported", "corrupt")
+
+
+def _invalid_reply(exc: ValueError) -> BadRequest:
+    """The failure for a reply body the SDK could not decode, such as one that is not JSON."""
+    return BadRequest(f"{ADAPTER_NAME}: invalid reply: {type(exc).__name__}: {exc}")
+
+
+def _unexpected(exc: Exception) -> BadRequest:
+    """The failure for an exception no known SDK or transport error covers; it is not retried."""
+    return BadRequest(f"{ADAPTER_NAME}: unexpected {type(exc).__name__} during the call: {exc}")
 
 
 def _failure(exc: genai_errors.APIError | httpx2.HTTPError, request: LLMRequest) -> ModelError:
