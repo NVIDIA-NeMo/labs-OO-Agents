@@ -932,8 +932,6 @@ async def test_a_granted_tool_never_tries_oauth_on_a_later_401(servers, monkeypa
     """A host grant authenticates with its headers only, for the tool's whole lifetime."""
     from fake_oauth_mcp import FakeHeaderMCPServer
 
-    from nooa.mcp.tool import MCPTool
-
     for name in (
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -943,13 +941,6 @@ async def test_a_granted_tool_never_tries_oauth_on_a_later_401(servers, monkeypa
         "all_proxy",
     ):
         monkeypatch.delenv(name, raising=False)
-    refreshes = []
-
-    async def refresh(self):
-        refreshes.append(self)
-        return self._client
-
-    monkeypatch.setattr(MCPTool, "_refresh_access_token", refresh)
     server = FakeHeaderMCPServer(value="granted-key").start()
     try:
         # A cached user token for the same URL must not be used either.
@@ -961,12 +952,14 @@ async def test_a_granted_tool_never_tries_oauth_on_a_later_401(servers, monkeypa
         servers._trust("granted")
         await servers.connect(["granted"])
         tool = servers.tool("granted")
+        # No OAuth provider and no refresh hook: the headers are all it sends.
+        assert not isinstance(tool._client, AuthorizedHTTPClient)
+        assert tool._session_owner._refresh is None
         server.value, server.status = "rotated", 401  # the header no longer works
         with pytest.raises(RuntimeError, match="401"):
             await tool._call_tool("echo", {"text": "hi"})
     finally:
         server.stop()
-    assert refreshes == []
     assert servers._token_path.read_text() == cached  # nothing written
     assert len(server.authorization) >= 2  # discovery and the refused call
     assert not any("cached-user-token" in (auth or "") for auth in server.authorization)
