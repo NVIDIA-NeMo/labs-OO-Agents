@@ -40,11 +40,6 @@ ALLOWED = {
     "src/nooa/decisions/": "Decisions client",
     # TODO(remove-unifiedllm): the deprecated ACP package.
     "packages/nooa-acp/src/": "deprecated nooa-acp package",
-    # TODO(remove-unifiedllm): the gym policy client wraps the old Responses client.
-    "packages/nooa-bench/src/nooa_bench/gym.py": "bench gym",
-    # TODO(remove-unifiedllm): the gym worker's model_call settings are the old client's
-    # HttpConfig and RetryConfig.
-    "packages/nooa-bench/src/nooa_bench/gym_worker.py": "bench gym worker",
     # TODO(remove-unifiedllm): the trace viewer's playground re-run calls LiteLLM with the
     # old registry's API key lookup; it moves to load_llm_from_entry.
     "src/nooa/viewer/trace_routes.py": "viewer playground re-run",

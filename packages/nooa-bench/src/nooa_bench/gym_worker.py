@@ -86,7 +86,6 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from nooa.unifiedllm import HttpConfig, RetryConfig
 from nooa_bench.gym import (
     GymEpisode,
     accepts_attachments,
@@ -306,25 +305,27 @@ def _enable_artifacts(payload: dict[str, Any]) -> dict[str, str]:
 PAYLOAD_VERSION = 1
 
 
-def _model_call_settings(payload: dict[str, Any]) -> tuple[HttpConfig | None, RetryConfig | None]:
-    """The client settings the payload's ``model_call`` asks for; ``None`` leaves the default."""
+def _model_call_settings(payload: dict[str, Any]) -> tuple[float | None, int | None]:
+    """The read timeout (seconds) and retry count the payload's ``model_call`` asks for.
+
+    ``None`` leaves the default.
+    """
     settings = payload.get("model_call")
     if settings is None:
         return None, None
     if not isinstance(settings, dict) or set(settings) - {"read_timeout_seconds", "retries"}:
         raise ValueError("model_call takes 'read_timeout_seconds' and 'retries' only")
-    http_config = retry_config = None
+    read_timeout: float | None = None
     timeout = settings.get("read_timeout_seconds")
     if timeout is not None:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
             raise ValueError("model_call.read_timeout_seconds must be a positive number")
-        http_config = HttpConfig(read_timeout=float(timeout), request_timeout=None)
+        read_timeout = float(timeout)
     retries = settings.get("retries")
     if retries is not None:
         if type(retries) is not int or retries < 0:
             raise ValueError("model_call.retries must be a whole number, 0 or more")
-        retry_config = RetryConfig(max_retries=retries)
-    return http_config, retry_config
+    return read_timeout, retries
 
 
 async def run_payload(
@@ -468,7 +469,7 @@ async def run_payload(
     # Only the supervisor's SIGTERM (sent at the agent's time budget) makes a cancelled run a
     # `timeout_exceeded` episode. Any other cancellation, and SIGINT, propagate and leave no result,
     # so they stay failures on the Gym side instead of becoming a gradable timeout.
-    http_config, retry_config = _model_call_settings(payload)
+    read_timeout, retries = _model_call_settings(payload)
     model_call_applied = ",".join(
         f"{key}={value}" for key, value in sorted((payload.get("model_call") or {}).items())
     )
@@ -616,8 +617,8 @@ async def run_payload(
             model_url=payload["model_url"],
             model_name=payload.get("model_name", "gym-policy"),
             max_policy_calls=payload.get("max_policy_calls"),
-            http_config=http_config,
-            retry_config=retry_config,
+            **({"timeout": read_timeout} if read_timeout is not None else {}),
+            max_retries=retries,
             extra_headers=payload.get("headers") or {},
             # A copy: the episode writes the model server's cookies back into its mapping, and
             # a caller that reuses one payload for several episodes must not carry them over.
