@@ -60,6 +60,7 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import importlib.metadata
 import itertools
 import logging
 import math
@@ -67,7 +68,6 @@ import os
 import shlex
 import signal
 import sys
-import sysconfig
 import tempfile
 import weakref
 from dataclasses import dataclass
@@ -266,10 +266,15 @@ def _new_overflow_dir(per_file: int) -> OverflowDir | None:
 def _rg_dir() -> tempfile.TemporaryDirectory[str] | None:
     """A folder holding only the ``rg`` that ``ripgrep-bin`` installed; None without one.
 
-    Not the whole scripts folder: it also holds this runtime's ``python`` and ``pip``.
+    Not the whole folder rg is in: in a venv it also holds this runtime's ``python`` and ``pip``.
     """
-    rg = Path(sysconfig.get_path("scripts"), "rg")
-    if not rg.is_file():
+    # The package's file list, not the scripts folder: `pip install --target` puts rg elsewhere.
+    try:
+        files = importlib.metadata.files("ripgrep-bin") or ()
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    rg = next((Path(f.locate()).resolve() for f in files if f.name == "rg"), None)
+    if rg is None or not rg.is_file():
         return None
     try:
         folder = tempfile.TemporaryDirectory(prefix="nooa-rg-")
