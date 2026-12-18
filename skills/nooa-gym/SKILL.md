@@ -93,12 +93,18 @@ base URL of a server that implements the OpenAI Responses API.
 ```sh
 mkdir -p /tmp/gym-try
 uv run python -m nooa_bench.gym_worker payload.json result.json
-uv run python -c "
+uv run python read_result.py
+```
+
+`read_result.py`:
+
+```python
 from pathlib import Path
+
 from nooa_bench.gym import GymEpisode
-e = GymEpisode.from_json(Path('result.json').read_text())
-print(e.stop_reason, e.error, len(e.model_calls), 'model calls')
-"
+
+episode = GymEpisode.from_json(Path("result.json").read_text())
+print(episode.stop_reason, episode.error, len(episode.model_calls), "model calls")
 ```
 
 - The agent's commands run on this machine, in `workdir`, with your
@@ -107,7 +113,7 @@ print(e.stop_reason, e.error, len(e.model_calls), 'model calls')
   step 1 is not done. The worker exits with 0 when it wrote a result; read the
   result, not the exit code.
 - The module text of `nooa_bench.gym_worker` lists every payload key
-  (`uv run python -c "import nooa_bench.gym_worker as w; print(w.__doc__)"`).
+  (`uv run python -m pydoc nooa_bench.gym_worker`).
 
 ## Step 3: Select the agent in Gym
 

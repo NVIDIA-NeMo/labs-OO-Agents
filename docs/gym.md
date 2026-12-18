@@ -100,12 +100,18 @@ of any server that implements the OpenAI Responses API.
 ```sh
 mkdir -p /tmp/gym-try
 uv run python -m nooa_bench.gym_worker payload.json result.json
-uv run python -c "
+uv run python read_result.py
+```
+
+`read_result.py`:
+
+```python
 from pathlib import Path
+
 from nooa_bench.gym import GymEpisode
-e = GymEpisode.from_json(Path('result.json').read_text())
-print(e.stop_reason, e.error, len(e.model_calls), 'model calls')
-"
+
+episode = GymEpisode.from_json(Path("result.json").read_text())
+print(episode.stop_reason, episode.error, len(episode.model_calls), "model calls")
 ```
 
 Commands run on your machine, in `workdir`, with your permissions. Use a
