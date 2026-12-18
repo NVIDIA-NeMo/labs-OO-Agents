@@ -104,8 +104,9 @@ async def test_cancelled_manual_persists_token_only_invalidation(tmp_path, expir
         if request.method == "POST":
             assert b"grant_type=refresh_token" in request.content
             # Never a guessed endpoint: also without PRM (``absent``), the refresh of a token
-            # bound to the validated same-origin AS goes to that AS's token endpoint (#797 [8]).
-            assert str(request.url) == "https://resource.example/token"
+            # bound to the validated same-origin AS goes to that AS's token endpoint (#797 [8]),
+            # which is not the SDK's ``/token`` guess.
+            assert str(request.url) == "https://resource.example/exchange"
             return httpx2.Response(400, json={"error": "invalid_grant"})
         if str(request.url) == url:
             return httpx2.Response(401)
@@ -124,7 +125,7 @@ async def test_cancelled_manual_persists_token_only_invalidation(tmp_path, expir
             json={
                 "issuer": "https://resource.example/",
                 "authorization_endpoint": "https://resource.example/authorize",
-                "token_endpoint": "https://resource.example/token",
+                "token_endpoint": "https://resource.example/exchange",
             },
         )
 
@@ -355,8 +356,8 @@ async def test_forget_auth_drains_live_alias_and_disables_old_provider(
     def respond(request):
         if request.method == "POST":
             # The bound token's refresh at the validated same-origin AS (#797 [8]), refused:
-            # the provider then waits on a sign-in.
-            assert str(request.url) == "https://resource.example/token"
+            # the provider then waits on a sign-in. The discovered endpoint, not the SDK's guess.
+            assert str(request.url) == "https://resource.example/exchange"
             return httpx2.Response(400, json={"error": "invalid_grant"})
         if str(request.url) == url:
             return httpx2.Response(401)
@@ -367,7 +368,7 @@ async def test_forget_auth_drains_live_alias_and_disables_old_provider(
             json={
                 "issuer": "https://resource.example/",
                 "authorization_endpoint": "https://resource.example/authorize",
-                "token_endpoint": "https://resource.example/token",
+                "token_endpoint": "https://resource.example/exchange",
             },
         )
 

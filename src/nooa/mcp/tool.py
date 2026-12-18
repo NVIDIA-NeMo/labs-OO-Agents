@@ -2216,7 +2216,7 @@ class MCPManager:
                 grant=oauth_grant,
                 redirect_uri=(
                     oauth_redirect_uri
-                    if urlsplit(oauth_redirect_uri).port not in (None, 0)
+                    if urlsplit(oauth_redirect_uri).port != 0
                     else DEFAULT_REDIRECT_URI
                 ),
             )
@@ -2228,6 +2228,9 @@ class MCPManager:
                 grant=oauth_grant,
             )
             provider.before_sign_in = functools.partial(signin.prepare, provider)
+            # A sign-in that ends before its callback (discovery failed, cancelled) must not
+            # leave the loopback listener ``prepare`` bound.
+            provider.after_sign_in = signin.close_listener
             oauth = {"auth": provider, "signin": signin}
 
         client = create_mcp_client(

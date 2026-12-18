@@ -321,8 +321,27 @@ def test_an_oauth_server_lists_every_page_through_its_one_provider_client(tmp_pa
 
 def test_oauth_flow_uses_the_shared_discovery_deadline(tmp_path, monkeypatch):
     """A sign-in waiting for the person must not reset or escape the discovery timeout."""
+    import asyncio as real_asyncio
+
+    from nooa.mcp import tool as tool_module
+
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path))
     waited = []
+    deadlines: list[real_asyncio.Timeout] = []
+
+    class _Asyncio:
+        """``asyncio`` for ``nooa.mcp.tool`` that hands the test the discovery deadline."""
+
+        def __getattr__(self, name):
+            return getattr(real_asyncio, name)
+
+        @staticmethod
+        def timeout(delay):
+            scope = real_asyncio.timeout(delay)
+            deadlines.append(scope)
+            return scope
+
+    monkeypatch.setattr(tool_module, "asyncio", _Asyncio())
 
     def signing_in_client(**kwargs):
         signin = kwargs["signin"]
@@ -332,6 +351,9 @@ def test_oauth_flow_uses_the_shared_discovery_deadline(tmp_path, monkeypatch):
             """The provider's sign-in waits for the browser inside the opening."""
             await signin.redirect("https://as.example.test/authorize?state=s")
             waited.append(signin)
+            # The deadline expires only now, while the sign-in waits: setup time never counts.
+            [deadline] = deadlines
+            deadline.reschedule(real_asyncio.get_running_loop().time())
             await signin.callback()
             yield  # pragma: no cover
 
@@ -339,14 +361,14 @@ def test_oauth_flow_uses_the_shared_discovery_deadline(tmp_path, monkeypatch):
 
     with (
         patch("nooa.mcp.tool.create_mcp_client", side_effect=signing_in_client),
-        pytest.raises(RuntimeError, match="overall 0.02-second timeout"),
+        pytest.raises(RuntimeError, match="overall 60-second timeout"),
     ):
         MCPManager.create_from_server(
             "slow-oauth",
             url="https://mcp.example.test/mcp",
             transport="streamable-http",
             oauth_open_browser=False,
-            discovery_timeout=timedelta(milliseconds=20),
+            discovery_timeout=timedelta(seconds=60),
         )
 
     assert len(waited) == 1

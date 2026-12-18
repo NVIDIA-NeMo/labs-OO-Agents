@@ -268,9 +268,10 @@ class FileTokenStorage:
 
     @contextmanager
     def _transaction(self):
+        # The platform guard first: ``fcntl`` does not exist on native Windows.
+        require_posix("The MCP sign-in token cache")
         import fcntl
 
-        require_posix("The MCP sign-in token cache")
         fd = self._open_lock()
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -282,9 +283,9 @@ class FileTokenStorage:
     async def _async_transaction(self):
         # No blocking executor waiter survives cancellation. Locks cover only
         # local read/derive/replace, never network I/O or the human callback.
+        require_posix("The MCP sign-in token cache")
         import fcntl
 
-        require_posix("The MCP sign-in token cache")
         fd = self._open_lock()
         try:
             while True:
@@ -457,6 +458,10 @@ class FileTokenStorage:
             "expires_at": expires_at,
             "grant": self.grant,
         }
+        if self.grant == "client_credentials":
+            # A machine token belongs to the configured client that obtained it; a provider
+            # configured with another client ID must not reuse it (``_initialize``).
+            fields["client_id"] = self._client_id
         binding = self._token_write.get()
         if binding and binding.issuer is not None:
             fields["issuer"] = binding.issuer
@@ -724,7 +729,7 @@ class PastedSignIn:
         finally:
             self._waiting = False
             self.url_ready.clear()
-            self._close_listener()
+            self.close_listener()
             for budget, remaining in self._budgets.items():
                 if not budget.expired():
                     budget.reschedule(loop.time() + remaining)
@@ -747,9 +752,10 @@ class PastedSignIn:
         """Invalidate a callback belonging to a stopped or expired connection."""
         self._pasted.cancel()
         self.url = None
-        self._close_listener()
+        self.close_listener()
 
-    def _close_listener(self) -> None:
+    def close_listener(self) -> None:
+        """Stop this sign-in's loopback listener, if any (repeatable)."""
         if self.listener is not None:
             self.listener.close()
 
@@ -956,9 +962,14 @@ class BrowserSignIn(PastedSignIn):
         return parsed.hostname, parsed.port or 0, parsed.path or "/callback"
 
     def _paste_redirect(self) -> str:
-        """Where the browser goes when the person pastes: the configured fixed address."""
+        """Where the browser goes when the person pastes: the configured fixed address.
+
+        Only port 0 (any free port, for the loopback listener) is a placeholder; a
+        configured address without a port (``http://localhost/oauth-return``) is sent
+        unchanged, as a pre-registered client's redirect URI must match exactly.
+        """
         parsed = urlsplit(self._redirect_uri)
-        return self._redirect_uri if parsed.port not in (None, 0) else DEFAULT_REDIRECT_URI
+        return self._redirect_uri if parsed.port != 0 else DEFAULT_REDIRECT_URI
 
     async def prepare(self, provider: DiscoveringOAuthClientProvider) -> None:
         """Choose this sign-in's redirect address and tell ``provider``."""
@@ -1074,6 +1085,10 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
     # for more scope): the host may pick that sign-in's redirect address with
     # ``use_redirect_uri``. ``None``: the redirect address stays as it is.
     before_sign_in: Callable[[], Awaitable[None]] | None = None
+    # Called when a flow that awaited ``before_sign_in`` ends, however it ends (the callback
+    # came back, discovery failed, the connection was cancelled): the host releases what
+    # ``before_sign_in`` set up, such as a loopback listener. ``None``: nothing to release.
+    after_sign_in: Callable[[], None] | None = None
 
     def __init__(
         self,
@@ -1103,6 +1118,11 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         self._checked_metadata: Any = None
         # HTTP status of the last refresh that failed without refusing the credentials.
         self._refresh_failed_status: int | None = None
+        # An explicit ``scope`` (``oauth_scope``): the SDK's scope selection on a 401 replaces
+        # ``client_metadata.scope`` with the discovered one (or ``None``); a sign-in asks for
+        # the configured scope instead (a 403 step-up keeps the SDK's union, which holds it).
+        self._configured_scope: str | None = self.context.client_metadata.scope
+        self._step_up = False
 
     def _select_authorization_server(self, advertised: list[str]) -> str:
         """The pinned authorisation server if one is set (it must be advertised), else the
@@ -1182,6 +1202,10 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         self._credentials_entry = entry
         self._generation = _entry_generation(entry)
         tokens = storage._tokens_from_entry(entry)
+        if storage.grant == "client_credentials" and entry.get("client_id") != storage._client_id:
+            # A machine token is reused only by the configured client it was issued to; one
+            # with no recorded client (or another's) gets a new token for this client.
+            tokens = None
         client = entry.get("client_info")
         # A blank issuer is no binding (``_bound_issuer``), on the token and the registration.
         bound = _bound_issuer(entry.get("issuer")) is not None or (
@@ -1383,6 +1407,8 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                 f"MCP server {self.context.server_url!r} is not HTTPS; refusing OAuth for it."
             )
         self._check_metadata()
+        if self._configured_scope and not self._step_up:
+            self.context.client_metadata.scope = self._configured_scope
         if self.grant == "client_credentials":
             # The SDK's client_credentials token request: no browser, no registration. It is
             # built only from metadata for the configured secret's issuer.
@@ -1462,8 +1488,9 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                     issuer, client_id, generation=self._generation
                 ) as saved:
                     await super()._handle_token_response(response)
-            except TokenRegistrationChanged:
-                # Another sign-in won; reload its registration and tokens next time.
+            except BaseException:
+                # Another sign-in won (``TokenRegistrationChanged``), or the save failed after
+                # the SDK installed the token: drop the unsaved token, reload storage next time.
                 self.context.clear_tokens()
                 self._initialized = False
                 raise
@@ -1614,7 +1641,10 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                 self._validate_cached_issuer(expected, refresh=False)
                 asm_urls.clear()
             elif not asm_urls:
-                if any(self._cached_issuer_bindings()):
+                # A configured client secret is bound too (``FileTokenStorage``): never let the
+                # SDK fall back to the resource origin's /authorize and /token with it.
+                configured = _bound_issuer(getattr(self.context.client_info, "issuer", None))
+                if any(self._cached_issuer_bindings()) or configured:
                     raise OAuthFlowError("Cannot authorize bound credentials without AS metadata")
 
     async def _resume(
@@ -1640,12 +1670,14 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
         prm_urls: list[str] = []
         asm_urls: list[str] = []
         asm_probed = False  # this discovery's AS metadata candidates were probed
+        prepared = False  # ``before_sign_in`` ran in this flow: ``after_sign_in`` releases it
         try:
             pending = await anext(flow)  # SDK initialization and lock acquisition.
             started = True  # Only this flow may clean up state while owning the SDK lock.
             # The SDK's first non-resource request is a proactive refresh. Its
             # generator is suspended at the refresh-response yield, not resource.
             if pending is not request:
+                self._refresh_failed_status = None
                 discovery = self._discover_for_refresh(None)
                 absent = False
                 try:
@@ -1667,6 +1699,8 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                     # a failed refresh, then send its actual unauthenticated
                     # resource yield and feed back that resource's real response.
                     pending = await self._resume(flow, httpx2.Response(400, request=pending))
+                    # That synthetic answer is no token-endpoint outage: sign-in recovery stays.
+                    self._refresh_failed_status = None
                 else:
                     pending = await self._refresh_token()
 
@@ -1689,6 +1723,19 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                                 break
                 else:
                     response = yield pending
+                if (
+                    pending is request
+                    and response.status_code == 401
+                    and refresh_attempted
+                    and self._refresh_failed_status is not None
+                ):
+                    # The proactive refresh hit a token endpoint outage (the saved tokens stay
+                    # on disk for the next connection), so the resource saw no bearer: report
+                    # the outage rather than start a sign-in, as the on-demand refresh does.
+                    raise OAuthFlowError(
+                        f"The OAuth token refresh failed: HTTP {self._refresh_failed_status}; "
+                        "try again later."
+                    )
                 if (
                     pending is request
                     and response.status_code == 401
@@ -1786,7 +1833,11 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                     )
                 ):
                     # The SDK registers (if needed) and builds the link next.
+                    prepared = True
                     await self.before_sign_in()
+                if pending is request:
+                    # What the SDK's next sign-in (if any) answers: a step-up or a 401.
+                    self._step_up = response.status_code == 403
                 # Failed refresh or a repeated 401 goes to the SDK's manual flow.
                 pending = await self._resume(flow, response)
                 if pending is request and not self.context.current_tokens:
@@ -1803,6 +1854,8 @@ class DiscoveringOAuthClientProvider(OAuthClientProvider):
                 self._initialized = False  # Reload the unchanged cache on a later call.
                 request.headers.pop("Authorization", None)
             await flow.aclose()  # Release SDK lock on cancellation/error as well.
+            if prepared and self.after_sign_in is not None:
+                self.after_sign_in()
 
 
 def oauth_provider(

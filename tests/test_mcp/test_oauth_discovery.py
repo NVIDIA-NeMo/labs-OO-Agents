@@ -1304,3 +1304,192 @@ async def test_the_generation_changes_on_forget_and_on_a_new_registration(tmp_pa
     assert storage.get_generation() not in (None, first)
     storage.forget_auth()
     assert storage.get_generation() is None
+
+
+# --- #797 review round 4 (CodeRabbit on 79de4f0d7) -----------------------------------------------
+
+
+class BearerWorld(World):
+    """``World`` that records the bearer each MCP server request carried when it was sent
+    (the SDK adds the header to the same request object when it retries)."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.bearers: list[str | None] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        if str(request.url).split("?")[0] == self.server.split("?")[0]:
+            self.bearers.append(request.headers.get("authorization"))
+        return super().__call__(request)
+
+
+def test_the_token_cache_lock_reports_the_platform_before_importing_fcntl(tmp_path, monkeypatch):
+    """Native Windows gets the feature's unsupported-platform error, not ``ModuleNotFoundError``."""
+    import sys
+
+    from nooa import _platform
+    from nooa.mcp import auth as auth_module
+
+    def windows(feature: str) -> None:
+        raise _platform.PosixOnlyFeatureError(feature)
+
+    monkeypatch.setattr(auth_module, "require_posix", windows)
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # ``import fcntl`` fails, as on Windows
+    storage = _storage(tmp_path)
+
+    with pytest.raises(_platform.PosixOnlyFeatureError, match="token cache"):
+        storage.forget_auth()
+    with pytest.raises(_platform.PosixOnlyFeatureError, match="token cache"):
+        asyncio.run(storage.update(issuer=AS))
+
+
+async def test_a_manual_sign_in_keeps_a_configured_redirect_uri_without_a_port(tmp_path):
+    """Only port 0 is a placeholder: a pre-registered port-less redirect URI is sent unchanged."""
+    fixed = "http://localhost/oauth-return"
+
+    async def code_prompt(url: str) -> str:
+        return "the-code"
+
+    signin = BrowserSignIn(manual=True, code_prompt=code_prompt, redirect_uri=fixed)
+    provider = oauth_provider(signin, _storage(tmp_path, client_id="pre", redirect_uri=fixed))
+    provider.before_sign_in = lambda: signin.prepare(provider)
+    world = World()
+
+    assert (await _get(provider, world)).status_code == 200
+
+    assert parse_qs(urlsplit(signin.url or "").query).get("redirect_uri") in (None, [fixed])
+    token = dict(world.posts)[f"{AS}/token"]
+    assert token["redirect_uri"] == [fixed]
+    assert BrowserSignIn(redirect_uri="http://127.0.0.1:0/callback")._paste_redirect() == (
+        DEFAULT_REDIRECT_URI
+    )
+
+
+async def test_a_machine_token_is_not_reused_by_another_configured_client(tmp_path):
+    """A cached ``client_credentials`` token belongs to the client ID that obtained it."""
+    world = BearerWorld()
+    first = _machine_storage(tmp_path, authorization_server=AS)
+    provider = oauth_provider(AutoSignIn(), first, authorization_server=AS, interactive=False)
+    assert (await _get(provider, world)).status_code == 200
+    assert first._entry()["client_id"] == "machine"
+
+    world.bearers.clear()
+    world.posts.clear()
+    world.good = "second-access"
+    second = _storage(
+        tmp_path,
+        client_id="other-machine",
+        client_secret="other-secret",
+        grant="client_credentials",
+        authorization_server=AS,
+    )
+    provider = oauth_provider(AutoSignIn(), second, authorization_server=AS, interactive=False)
+    assert (await _get(provider, world)).status_code == 200
+
+    assert world.bearers == [None, "Bearer second-access"]  # never the first client's token
+    assert [(url, form["client_id"]) for url, form in world.posts] == [
+        (f"{AS}/token", ["other-machine"])
+    ]
+    assert second._entry()["client_id"] == "other-machine"
+
+
+async def test_a_token_that_could_not_be_saved_is_not_kept_in_memory(tmp_path):
+    """The SDK installs the exchanged token before saving it: a failed save drops it."""
+    storage = _storage(tmp_path, client_id="pre")
+    provider = oauth_provider(AutoSignIn(), storage)
+    original = storage.set_tokens
+
+    async def full_disk(tokens):
+        raise OSError("No space left on device")
+
+    storage.set_tokens = full_disk  # type: ignore[method-assign]
+    world = BearerWorld()
+    with pytest.raises(OSError, match="No space"):
+        await _get(provider, world)
+    assert provider.context.current_tokens is None and not provider._initialized
+
+    storage.set_tokens = original  # type: ignore[method-assign]
+    world.bearers.clear()
+    assert (await _get(provider, world)).status_code == 200
+    assert world.bearers == [None, f"Bearer {world.good}"]  # the unsaved token was not sent
+
+
+async def test_a_configured_secret_never_falls_back_to_the_resource_origin(tmp_path):
+    """The pinned AS publishes no metadata: stop before the browser or a token request."""
+    storage = _configured_storage(tmp_path)  # empty cache, secret bound to the pinned AS
+    world, signin = World(asm={}), AutoSignIn()
+
+    with pytest.raises(OAuthFlowError, match="without AS metadata"):
+        await _get(oauth_provider(signin, storage, authorization_server=AS), world)
+
+    assert world.posts == [] and signin.links == []
+    assert not any(_carries(request, "configured-secret") for request in world.seen)
+
+
+@pytest.mark.parametrize("interactive", [True, False])
+async def test_a_proactive_refresh_outage_is_reported_without_a_sign_in(tmp_path, interactive):
+    """An expired token, a token endpoint answering 503: report it, keep the cache, no sign-in."""
+    storage = _storage(tmp_path)
+    await _seed_tokens(storage, AS, expired=True)
+    world, signin = World(refresh_status=503), AutoSignIn()
+    provider = oauth_provider(signin, storage, interactive=interactive)
+
+    with pytest.raises(OAuthFlowError, match="HTTP 503") as raised:
+        await _get(provider, world)
+    assert not isinstance(raised.value, SignInRequired)
+    assert signin.links == [] and storage._entry()["tokens"]["refresh_token"] == "old-refresh"
+
+    world.refresh_status = 200  # the token endpoint is back
+    assert (await _get(provider, world)).status_code == 200
+    assert signin.links == []
+
+
+async def test_the_loopback_listener_closes_when_the_sign_in_ends_before_its_callback(tmp_path):
+    """Discovery fails after ``prepare`` bound the listener: ``after_sign_in`` closes it."""
+
+    async def browser_open(url: str) -> bool:  # pragma: no cover - never reached
+        raise AssertionError("no link before discovery succeeded")
+
+    signin = BrowserSignIn(browser_open=browser_open, open_browser=False)
+    provider = oauth_provider(signin, _storage(tmp_path))
+    provider.before_sign_in = lambda: signin.prepare(provider)
+    provider.after_sign_in = signin.close_listener
+    world = World()
+    world.extra["https://mcp.example/.well-known/oauth-protected-resource/mcp"] = httpx2.Response(
+        500
+    )
+
+    with pytest.raises(OAuthFlowError, match="HTTP 500"):
+        await _get(provider, world)
+
+    assert signin.listener is not None and signin.listener.closed
+
+
+def test_create_from_server_releases_the_sign_in_listener(monkeypatch):
+    from unittest.mock import patch
+
+    from nooa.mcp import MCPManager
+
+    with (
+        patch("nooa.mcp.tool.create_mcp_client", side_effect=RuntimeError("stop")) as create,
+        pytest.raises(RuntimeError, match="stop"),
+    ):
+        MCPManager.create_from_server("svc", url=SERVER, transport="streamable-http")
+
+    kwargs = create.call_args.kwargs
+    assert kwargs["auth"].after_sign_in == kwargs["signin"].close_listener
+
+
+@pytest.mark.parametrize("prm_scopes", [None, ["discovered"]])
+async def test_an_explicit_scope_is_requested_on_the_first_sign_in(tmp_path, prm_scopes):
+    """``oauth_scope`` survives the SDK's scope selection (which would drop or replace it)."""
+    prm = {"resource": SERVER, "authorization_servers": [AS]}
+    if prm_scopes is not None:
+        prm["scopes_supported"] = prm_scopes
+    world, signin = World(prm=prm), AutoSignIn()
+    provider = oauth_provider(signin, _storage(tmp_path), scope="read write")
+
+    assert (await _get(provider, world)).status_code == 200
+
+    assert parse_qs(urlsplit(signin.links[0]).query)["scope"] == ["read write"]
+    assert provider.context.client_metadata.scope == "read write"

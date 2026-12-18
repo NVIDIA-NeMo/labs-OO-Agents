@@ -857,6 +857,7 @@ class MCPServers:
         provider = oauth_provider(signin, storage, scope=config.get("oauth_scope"))
         if not config.get("oauth_client_id") and not config.get("oauth_redirect_uri"):
             provider.before_sign_in = lambda: self._choose_redirect(name, signin, provider)
+            provider.after_sign_in = signin.close_listener  # also when it ends before the callback
         client = AuthorizedHTTPClient(
             url,
             provider=provider,
