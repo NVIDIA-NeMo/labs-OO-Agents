@@ -20,11 +20,7 @@ from nooa.llm.adapters.google_genai import GoogleGenAIAdapter, GoogleGenAISettin
 from tests.llm.adapters.google_genai_test_helpers import MODEL, RECORDINGS, Replay
 from tests.llm.contract.suite import (
     HTTP_ERRORS,
-    LOOKUP,
     AdapterContract,
-    LookupArgs,
-    case_requests,
-    wire_has_schema,
 )
 
 KEY_ENV = "NOOA_TEST_GEMINI_KEY"
@@ -72,23 +68,10 @@ class TestGoogleGenAIContract(AdapterContract):
         return [value for value in native.values() if isinstance(value, str) and value]
 
     # Gemini has no tool_choice: "must_not" is toolConfig.functionCallingConfig.mode NONE.
+    must_not_tool_choice = {"functionCallingConfig": {"mode": "NONE"}}
 
-    async def test_tool_use_must_not_keeps_the_tools_and_forbids_a_call(self, mode: str) -> None:
-        adapter = self._adapter("text_reply")
-        plain = case_requests("text_reply")[0]
-        held = plain.model_copy(update={"tools": (LOOKUP,), "tool_use": "must_not"})
-        await self._send(adapter, held, mode)
-        [sent] = self.wire_requests()
-        assert wire_has_schema(sent, LookupArgs), "the tools were left out of the request"
-        assert _tool_configs(sent) == [{"functionCallingConfig": {"mode": "NONE"}}]
-
-    async def test_tool_use_sends_no_tool_choice_otherwise(self, mode: str) -> None:
-        await self._run("tool_call", mode)
-        assert _tool_configs(self.wire_requests()[0]) == [], "'may' sent a toolConfig"
-        adapter = self._adapter("text_reply")
-        plain = case_requests("text_reply")[0]
-        await self._send(adapter, plain.model_copy(update={"tool_use": "must_not"}), mode)
-        assert _tool_configs(self.wire_requests()[0]) == [], "'must_not' without tools sent one"
+    def wire_tool_choices(self, body: Any) -> list[Any]:
+        return _tool_configs(body)
 
 
 def test_recordings_are_json() -> None:
