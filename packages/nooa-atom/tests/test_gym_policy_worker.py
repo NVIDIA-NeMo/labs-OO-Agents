@@ -469,6 +469,71 @@ async def test_a_rule_broken_after_the_stop_takes_back_the_result_the_stop_saved
     assert episode.stop_reason == "error" and receipt["verdict"] == "fail"
 
 
+async def test_the_stop_does_not_save_a_clean_result_while_a_broken_rule_is_being_saved(
+    tmp_path, wire, monkeypatch
+):
+    """Model code can break a rule on a thread of its own, so the stop's save can run between
+    the removal of the earlier checkpoint and the save of the violation. It must not write a
+    result then: that result would know nothing of the rule."""
+    import signal
+    import threading
+    from pathlib import Path
+
+    import nooa_bench.gym_worker as worker
+
+    scripts, calls, clients = wire
+    callbacks = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.__setitem__(sig, fn))
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: callbacks.pop(sig, None))
+    monkeypatch.setattr(worker, "_DEADLINE_SAVE_WAIT_SECONDS", 0.05)
+    # The stop arrives from another thread here; only its save is under test, not the cancel.
+    monkeypatch.setattr(worker, "_checkpoint_then_cancel", lambda save, cancel: save())
+    scripts.extend(
+        [
+            "print('working')",
+            "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\n"
+            "await asyncio.sleep(1000)",
+        ]
+    )
+    _, inputs, output = payload(tmp_path)
+    written: list[str] = []
+    original_write, original_unlink = Path.write_text, Path.unlink
+    stopped = threading.Event()
+
+    def write_text(self, data, *args, **kwargs):
+        if self.parent == output.parent and self.name.startswith(f".{output.name}."):
+            written.append(GymEpisode.from_json(data).stop_reason)
+        return original_write(self, data, *args, **kwargs)
+
+    def unlink(self, *args, **kwargs):
+        result = original_unlink(self, *args, **kwargs)
+        guard = clients[0]._required_episode_policy if clients else None
+        if self == output and guard is not None and not guard.failed and not stopped.is_set():
+            # The earlier checkpoint is gone and the rule is not recorded yet: the stop lands.
+            stopped.set()
+            thread = threading.Thread(target=callbacks[signal.SIGTERM])
+            thread.start()
+            thread.join()
+        return result
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while scripts or clients[0]._required_episode_policy.counts["rename"] == 0:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+        assert stopped.is_set()
+        assert "timeout_exceeded" not in written
+        left = GymEpisode.from_json(output.read_text())
+        assert left.stop_reason == "error" and left.runtime["benchmark_policy_violations"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_a_model_that_only_replies_in_plain_text_ends_as_a_named_stop(tmp_path, wire):
     """The model's own failure to act is a stop Gym can grade, like an iteration limit: the worker
     names it, and the policy still passes. It used to be reported as a plain error, which Gym

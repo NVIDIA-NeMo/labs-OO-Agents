@@ -90,6 +90,7 @@ import shlex
 import signal
 import socket
 import sys
+import threading
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable
@@ -246,6 +247,11 @@ def _constructor_kwargs(
     params = inspect.signature(agent_cls).parameters
     supplied = {"run_command": run_command, "workdir": workdir, "working_dir": workdir}
     return {**{k: v for k, v in supplied.items() if k in params}, **agent_kwargs}
+
+
+# How long the save at the stop waits for a violation that is being saved on another thread.
+# An internal bound inside the supervisor's grace period, not a limit on text a model reads.
+_DEADLINE_SAVE_WAIT_SECONDS = 2.0
 
 
 def _checkpoint_then_cancel(checkpoint: Callable[[], None], cancel: Callable[[], object]) -> None:
@@ -570,9 +576,18 @@ async def run_payload(
         # write refreshes it in full when the run winds down in time.
         def deadline_save() -> None:
             nonlocal deadline_saved
-            if render:
+            if not render:
+                return
+            # Not while a broken rule is being recorded and saved on another thread: the
+            # result written here would not know of it. A wait that does not end leaves the
+            # file to that save, and the stop goes on.
+            if not saving.acquire(timeout=_DEADLINE_SAVE_WAIT_SECONDS):
+                return
+            try:
                 write(render[0]("timeout_exceeded"), lean=True)
                 deadline_saved = True
+            finally:
+                saving.release()
 
         _checkpoint_then_cancel(deadline_save, run.cancel)
 
@@ -623,8 +638,15 @@ async def run_payload(
 
     checkpointed = False
     deadline_saved = False  # the stop's own result reached the file
+    # Held while a result is written, and by the episode from before a broken rule is recorded
+    # until it is saved. Model code can break a rule on a thread of its own.
+    saving = threading.RLock()
 
     def checkpoint(episode) -> None:
+        with saving:
+            _checkpoint(episode)
+
+    def _checkpoint(episode) -> None:
         nonlocal checkpointed
         violated = policy_required and bool(episode.runtime.get("benchmark_policy_violations"))
         if stop["signal"] and not violated:
@@ -669,6 +691,7 @@ async def run_payload(
             # without warning still leaves the work so far in the result file.
             checkpoint=checkpoint,
             discard_checkpoint=lambda: output_path.unlink(missing_ok=True),
+            checkpoint_lock=saving,
             policy_required=policy_required,
             policy_path=policy_path,
         )
