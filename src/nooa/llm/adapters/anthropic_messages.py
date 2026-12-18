@@ -437,6 +437,11 @@ class AnthropicMessagesAdapter:
                 wire.output(turn)
             elif isinstance(turn, CacheBoundary):
                 wire.boundary()
+        if not wire.messages:  # checked before a schema instruction would become a message
+            raise BadRequest(
+                f"{ADAPTER_NAME}: the request has no input or output turn to send "
+                "(the API needs at least one message; instructions alone go to system)",
+            )
         output_format = None
         if request.output_type is not None:
             output_format = self._output_format(request.output_type)
@@ -446,11 +451,6 @@ class AnthropicMessagesAdapter:
         limit = _MAX_BREAKPOINTS - (1 if settings.automatic_cache else 0)
         cache_control = merge_fields({"type": "ephemeral"}, {"ttl": settings.cache_ttl})
         system, messages = wire.finish(cache_control, limit)
-        if not messages:
-            raise BadRequest(
-                f"{ADAPTER_NAME}: the request has no input or output turn to send "
-                "(the API needs at least one message; instructions alone go to system)",
-            )
         body: dict[str, Any] = {
             "model": settings.model,
             "messages": messages,
@@ -791,14 +791,24 @@ def _strict_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
 
+_NAME_MAPS = frozenset({"properties", "$defs", "definitions", "patternProperties"})
+"""Keywords whose value maps names to schemas: the names are not keywords."""
+
+
 def _has_open_object(node: Any) -> bool:
-    if isinstance(node, Mapping):
-        extra = node.get("additionalProperties")
-        if extra is not None and extra is not False:
-            return True
-        return any(_has_open_object(value) for value in node.values())
     if isinstance(node, list):
         return any(_has_open_object(value) for value in node)
+    if not isinstance(node, Mapping):
+        return False
+    extra = node.get("additionalProperties")
+    if extra is not None and extra is not False:
+        return True
+    for key, value in node.items():
+        if key in _NAME_MAPS and isinstance(value, Mapping):
+            if any(_has_open_object(sub) for sub in value.values()):
+                return True
+        elif _has_open_object(value):
+            return True
     return False
 
 

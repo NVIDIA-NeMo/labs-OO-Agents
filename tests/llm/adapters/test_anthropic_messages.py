@@ -12,7 +12,7 @@ from typing import Any
 
 import anthropic
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from nooa.llm import (
     LLM,
@@ -419,10 +419,19 @@ def test_a_turn_with_nothing_to_send_adds_no_message() -> None:
 
 
 def test_a_request_with_no_message_fails_before_sending() -> None:
+    class Open(BaseModel):  # no native schema: it is asked for in a last instruction
+        values: dict[str, int]
+
     adapter, replay = make()
-    for turns in ([Instructions(text="Be brief.")], [Input(parts=[""])]):
+    requests = [
+        LLMRequest(turns=[Instructions(text="Be brief.")]),
+        LLMRequest(turns=[Input(parts=[""])]),
+        LLMRequest(turns=[Instructions(text="Be brief.")], output_type=Open),
+        LLMRequest(turns=[Instructions(text="Be brief.")], output_type=Answer),
+    ]
+    for request in requests:
         with pytest.raises(ModelError) as caught:
-            adapter.send(LLMRequest(turns=turns))
+            adapter.send(request)
         assert type(caught.value) is BadRequest and "no input or output" in str(caught.value)
     assert replay.bodies == []
 
@@ -755,6 +764,21 @@ def test_tools_are_sent_without_a_tool_choice() -> None:
     )
     assert "strict" not in plain["tools"][0]
     assert plain["tools"][0]["input_schema"] == tool_schema(LOOKUP)
+
+
+def test_a_property_named_like_a_keyword_keeps_a_tool_strict() -> None:
+    class Named(BaseModel):
+        extra: str = Field(alias="additionalProperties")
+
+    class Open(BaseModel):
+        extra: dict[str, int] = Field(alias="additionalProperties")
+
+    named = Tool(name="named", description="x", parameters_model=Named)
+    open_ = Tool(name="open", description="x", parameters_model=Open)
+    assert "additionalProperties" in tool_schema(named)["properties"]
+    body = sent(LLMRequest(turns=[Input(parts=["Hi"])], tools=[named, open_]))
+    assert body["tools"][0]["strict"] is True
+    assert "strict" not in body["tools"][1]  # a real dict field is still an open object
 
 
 class Node(BaseModel):
