@@ -1360,7 +1360,9 @@ def _with_cell_outputs(history: list[dict], seen: list[dict]) -> list[dict]:
     A call id is the model's and can come up again, in a later turn of the same agent or within
     one. The reports of one id are kept in the order they were first shown, and the executions
     with that id take them in the same order, so a later execution never gets an earlier one's
-    output.
+    output. An execution without a report of its own keeps its acknowledgement: its result is not
+    known from these records. Two executions under one id that reported the very same text are
+    one report here, so the second keeps its acknowledgement too.
     """
     shown: dict[str, list[str]] = {}
     for item in seen:
@@ -1388,11 +1390,12 @@ def _with_cell_outputs(history: list[dict], seen: list[dict]) -> list[dict]:
             and item.get("call_id") in shown
         ):
             reports = shown[item["call_id"]]
-            # The n-th execution under this id takes the n-th report; one that has none of its own
-            # yet (its report was not shown before the run ended) keeps the last one there is.
+            # The n-th execution under this id takes the n-th report. One that has none (its report
+            # was not shown before the run ended) is left as it is, never given another's.
             position = taken.get(item["call_id"], 0)
             taken[item["call_id"]] = position + 1
-            item = {**item, "output": reports[min(position, len(reports) - 1)]}
+            if position < len(reports):
+                item = {**item, "output": reports[position]}
         result.append(item)
     return result
 

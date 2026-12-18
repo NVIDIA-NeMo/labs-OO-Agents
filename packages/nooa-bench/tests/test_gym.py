@@ -1321,6 +1321,57 @@ async def test_a_run_that_carried_on_after_a_failed_task_tool_is_an_error(
         assert "failed on the server's side" in episode.error
 
 
+async def test_a_failed_task_tool_is_saved_at_once(tmp_path, monkeypatch):
+    """The failure is in the result file when the tool call ends, not only at the next model call
+    or at the end: a worker killed right after it must not leave an earlier, clean checkpoint."""
+    from nooa_bench import gym_worker
+
+    async def post(self, url, json=None, headers=None):
+        return httpx.Response(503, json={}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    bound: list = []
+    failed = asyncio.Event()
+
+    class ToolUser(ShellAgent):
+        async def use_tool(self, task: str) -> str:
+            try:
+                await bound[0].callable()
+            except httpx.HTTPError:
+                failed.set()
+            await asyncio.Event().wait()  # the run goes on until it is cancelled
+
+    imports = {"tests:ToolUser": ToolUser, "tests:bind": lambda agent, tools: bound.extend(tools)}
+    original_import = gym_worker._import
+    monkeypatch.setattr(
+        gym_worker, "_import", lambda name: imports.get(name) or original_import(name)
+    )
+    result = tmp_path / "result.json"
+    run = asyncio.create_task(
+        gym_worker.run_payload(
+            {
+                "task": "use the tool",
+                "agent": "tests:ToolUser",
+                "turn_method": "use_tool",
+                "tool_binding": "tests:bind",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                "tools": [{"type": "function", "name": "wait", "description": "Wait."}],
+                "tool_access": {"base_url": "http://127.0.0.1:1", "headers": {}, "cookies": {}},
+            },
+            result,
+        )
+    )
+    try:
+        async with asyncio.timeout(30):
+            await failed.wait()
+        saved = GymEpisode.from_json(result.read_text())  # as after a SIGKILL at this moment
+    finally:
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+    assert saved.stop_reason == "error" and saved.runtime["tool_failures"] == "wait: HTTP 503"
+
+
 async def test_an_old_checkpoint_is_not_kept_when_the_stop_could_not_save(tmp_path, monkeypatch):
     """A stop keeps the result it wrote itself. When neither the deadline save nor the final write
     succeeds, the worker ends with no result: an earlier checkpoint is not the stop's result."""
@@ -1586,9 +1637,10 @@ def test_a_reused_call_id_keeps_each_executions_own_output():
     history = [output(), first, output(), second]
     shown = [item["output"] for item in _with_cell_outputs(history, seen) if "output" in item]
     assert shown == [first["content"], second["content"]]
-    # A second execution whose report was never shown keeps the only report there is.
+    # A second execution whose report was never shown keeps its acknowledgement: its result is
+    # not known, and it is never given the first one's.
     late = [item["output"] for item in _with_cell_outputs([output(), output()], [first])]
-    assert late == [first["content"], first["content"]]
+    assert late == [first["content"], "accepted"]
 
 
 def test_model_call_settings_come_from_the_payload():
