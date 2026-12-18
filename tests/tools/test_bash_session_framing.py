@@ -192,6 +192,15 @@ class TestInitCommandUsesTheSameFraming:
         finally:
             await s.close()
 
+    async def test_init_that_exits_bash_fails_start(self, tmp_path):
+        s = BashSession(cwd=tmp_path, init_command="exit 1")
+        try:
+            with pytest.raises(RuntimeError, match="stopped while starting"):
+                await asyncio.wait_for(s.start(), timeout=10.0)
+            assert s._ready is False
+        finally:
+            await s.close()
+
     async def test_failed_init_logs_a_warning(self, tmp_path, caplog):
         s = BashSession(cwd=tmp_path, init_command="false")
         try:
