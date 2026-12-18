@@ -10,9 +10,6 @@ import urllib.request
 
 import click
 
-JOURNAL_ENVELOPE_KEY = "nooaJournal"
-JOURNAL_FORMAT = "nooa.message_journal"
-JOURNAL_VERSION = 1
 RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
@@ -288,13 +285,15 @@ def post_annotations(endpoint: str, annotations: list[dict]) -> int:
 
 
 def get_journal_record(body: dict) -> dict | None:
-    """Return a validated NOOA journal envelope, or ``None`` for other lines."""
-    record = body.get(JOURNAL_ENVELOPE_KEY)
-    if not isinstance(record, dict):
-        return None
-    if record.get("format") != JOURNAL_FORMAT or record.get("version") != JOURNAL_VERSION:
-        return None
-    return record
+    """Return a validated NOOA journal envelope, or ``None`` for other lines.
+
+    Raises :class:`~nooa.tracing._journal_codec.JournalFormatError` (a
+    ``ValueError`` subclass) when *body* carries a ``nooaJournal`` envelope
+    with an unsupported format/version or malformed structure.
+    """
+    from nooa.tracing._journal_codec import parse_journal_envelope
+
+    return parse_journal_envelope(body)
 
 
 def post_journal_record(endpoint: str, record: dict, session_id: str) -> bool:

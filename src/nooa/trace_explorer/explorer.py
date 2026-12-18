@@ -497,40 +497,90 @@ def _normalize_otlp_span(span: dict[str, Any]) -> dict[str, Any]:
 
 
 def _load_spans(trace_path: str | Path) -> list[dict[str, Any]]:
-    """Load all spans from a .jsonl file and normalize to internal format.
+    """Load all spans from a .jsonl or .nooa.jsonl file and normalize to internal format.
 
-    Handles two formats:
+    Handles three formats:
     - OTLP TracesData envelope: ``{"resourceSpans": [...]}`` (one per line)
-    - Flat span objects: ``{"span_id": ..., "name": ..., ...}`` (one per line)
+    - Portable NOOA journal files: ``{"nooaJournal": {...}}`` interleaved with
+      OTLP ``{"resourceSpans": [...]}`` envelopes; LLM span messages are
+      reconstructed after EOF once all blocks and call records are collected.
+    - Legacy flat span objects: ``{"span_id": ..., "name": ..., ...}`` (one per line)
 
-    Parse errors are logged to stderr but don't stop loading.
+    JSON parse errors (such as a truncated final line) and non-fatal journal
+    diagnostics are logged to stderr unless quiet mode is enabled. Unsupported
+    journal versions raise :class:`~nooa.tracing._journal_codec.UnsupportedJournalVersionError`
+    (a ``ValueError`` subclass).
     """
-    spans = []
+    from nooa.tracing._journal_codec import (
+        JournalAccumulator,
+        MalformedJournalRecordError,
+        UnsupportedJournalVersionError,
+        is_journal_envelope,
+        parse_journal_envelope,
+    )
+
+    path = Path(trace_path)
+    ordered_spans: list[dict[str, Any]] = []
+    otlp_spans: list[dict[str, Any]] = []
+    journal = JournalAccumulator()
     parse_errors = 0
-    with open(trace_path, encoding="utf-8") as f:
+
+    with open(path, encoding="utf-8") as f:
         for line_num, line in enumerate(f, 1):
             line = line.strip()
-            if line:
+            if not line:
+                continue
+            try:
+                raw = json.loads(line)
+            except json.JSONDecodeError as e:
+                parse_errors += 1
+                if not _quiet_mode.get() and parse_errors <= 3:  # Limit noise
+                    print(f"Warning: Parse error at line {line_num}: {e}", file=sys.stderr)
+                continue
+
+            if is_journal_envelope(raw):
                 try:
-                    raw = json.loads(line)
-                    if "resourceSpans" in raw:
-                        # OTLP TracesData envelope — unwrap to individual spans
-                        for rs in raw.get("resourceSpans", []):
-                            resource = rs.get("resource", {})
-                            for ss in rs.get("scopeSpans", []):
-                                for span in ss.get("spans", []):
-                                    span["_resource"] = resource
-                                    spans.append(_normalize_otlp_span(span))
-                    else:
-                        # Legacy flat span format
-                        spans.append(_normalize_otlp_span(raw))
-                except json.JSONDecodeError as e:
-                    parse_errors += 1
-                    if not _quiet_mode.get() and parse_errors <= 3:  # Limit noise
-                        print(f"Warning: Parse error at line {line_num}: {e}", file=sys.stderr)
+                    record = parse_journal_envelope(raw)
+                except UnsupportedJournalVersionError as e:
+                    raise UnsupportedJournalVersionError(f"{path.name}:{line_num}: {e}") from e
+                except MalformedJournalRecordError as e:
+                    journal.add_malformed(f"{path.name}:{line_num}: {e}")
+                    continue
+                if record is not None:
+                    journal.add_record(record, source=f"{path.name}:{line_num}")
+                continue
+
+            if isinstance(raw, dict) and "resourceSpans" in raw:
+                # OTLP TracesData envelope — unwrap to individual spans
+                for rs in raw.get("resourceSpans", []):
+                    resource = rs.get("resource", {})
+                    for ss in rs.get("scopeSpans", []):
+                        for span in ss.get("spans", []):
+                            span["_resource"] = resource
+                            otlp_spans.append(span)
+                            ordered_spans.append(span)
+            elif isinstance(raw, dict):
+                # Legacy flat span format
+                ordered_spans.append(raw)
+            else:
+                parse_errors += 1
+                if not _quiet_mode.get() and parse_errors <= 3:
+                    print(
+                        f"Warning: Expected JSON object at line {line_num}, "
+                        f"got {type(raw).__name__}",
+                        file=sys.stderr,
+                    )
+
     if not _quiet_mode.get() and parse_errors > 3:
         print(f"Warning: {parse_errors} total JSON parse errors in trace file", file=sys.stderr)
-    return spans
+
+    if journal.has_records:
+        diagnostics = journal.reconstruct_otlp_spans(otlp_spans)
+        if not _quiet_mode.get():
+            for warning_msg in diagnostics.format_warnings():
+                print(warning_msg, file=sys.stderr)
+
+    return [_normalize_otlp_span(span) for span in ordered_spans]
 
 
 def _build_span_index(spans: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -2060,7 +2110,7 @@ class TraceExplorer:
         benchmark_context: str | None = None,
         root_generation_index: int | None = None,
     ) -> TraceExplorer:
-        """Load a trace from a .jsonl file.
+        """Load a trace from a .jsonl or portable .nooa.jsonl file.
 
         Reads the file once and builds a unified session tree with:
         - Parent-child relationships
@@ -2069,8 +2119,9 @@ class TraceExplorer:
         - Turns with messages and code executions
 
         Raises:
-            ValueError: If the file is an eval-results file (e.g. .noo-eval.jsonl)
-                or otherwise does not contain OTLP execution spans.
+            ValueError: If the file is an eval-results file (e.g. .noo-eval.jsonl),
+                uses an unsupported journal version, or otherwise does not contain
+                OTLP execution spans.
         """
         trace_path = Path(trace_path)
 
