@@ -1670,6 +1670,37 @@ def test_an_execution_without_a_report_is_never_given_anothers():
     ]
 
 
+def test_a_report_left_by_a_collapse_is_not_given_to_a_later_call_with_the_same_id():
+    """Through `_terminal`: the first call was collapsed out of the last request, the second call
+    used its id again and the run ended before its report was shown. The only report in the
+    records is the first call's; the second call's output must not carry it."""
+
+    def call(code):
+        return {
+            "type": "function_call",
+            "call_id": "c1",
+            "name": "python_cell",
+            "arguments": json.dumps({"code": code}),
+        }
+
+    task = {"role": "user", "content": "task"}
+    first_report = _cell_report("first")
+    final = [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}]
+    records = [
+        _record([task], [call("a")], response_id="r1"),
+        _record([task, call("a"), _cell_ack(), first_report], [call("b")], response_id="r2"),
+        # After the collapse: the summary, then the second call and its acknowledgement only.
+        _record(
+            [{"role": "user", "content": "summary"}, call("b"), _cell_ack()],
+            final,
+            response_id="r3",
+        ),
+    ]
+    output_items, _, terminal = _terminal(records)
+    assert terminal == "r3"
+    assert first_report["content"] not in _outputs(output_items)
+
+
 def test_reasoning_of_calls_that_share_an_id_stays_with_its_own_call():
     from nooa_bench.gym import _with_reasoning
 

@@ -31,6 +31,7 @@ import keyword
 import logging
 import re
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
@@ -1284,7 +1285,15 @@ def _terminal(
         for item in (record.request.get("input") or [])
         if isinstance(record.request.get("input"), list)
     ]
-    history = _with_cell_outputs([*collapsed, *history], seen)
+    # Call ids this agent used for more than one call. Across a collapse the records cannot say
+    # which of those executions a leftover report belongs to.
+    made: Counter[str] = Counter()
+    for record in done:
+        output = record.response.get("output") if isinstance(record.response, dict) else None
+        if record.invocation_id in same and isinstance(output, list):
+            made.update(item["call_id"] for item in output if _is_tool_call(item))
+    reused = frozenset(call_id for call_id, count in made.items() if count > 1)
+    history = _with_cell_outputs([*collapsed, *history], seen, reused)
     history = _with_reasoning(
         history, [r for r in done if r is not last and r.invocation_id in same]
     )
@@ -1358,7 +1367,9 @@ def _item_key(item: dict) -> str:
 _CELL_OUTPUT = re.compile(r"PythonOutput\(tool_call_id='([^']+)',")
 
 
-def _with_cell_outputs(history: list[dict], seen: list[dict]) -> list[dict]:
+def _with_cell_outputs(
+    history: list[dict], seen: list[dict], reused: frozenset[str] = frozenset()
+) -> list[dict]:
     """Give each code cell's tool output the result the model was shown.
 
     CodeAct acknowledges a cell at once (``status: accepted``) and reports its execution in a
@@ -1370,9 +1381,10 @@ def _with_cell_outputs(history: list[dict], seen: list[dict]) -> list[dict]:
     history a report follows the acknowledgement of its execution, so each report goes to the
     oldest execution with that id that has none yet. A collapse drops report messages; an
     execution left without one takes a report from ``seen`` (every request's input) only when
-    exactly one execution and exactly one unused report with that id remain. Otherwise it keeps
-    its acknowledgement: its result is not known from these records, and it is never given
-    another execution's.
+    exactly one execution and exactly one unused report with that id remain and the id is not
+    in ``reused``, the ids the agent used for more than one call. Otherwise it keeps its
+    acknowledgement: its result is not known from these records, and it is never given another
+    execution's.
     """
 
     def reports_in(item: Any) -> tuple[str, list[str]]:
@@ -1406,7 +1418,7 @@ def _with_cell_outputs(history: list[dict], seen: list[dict]) -> list[dict]:
             if text not in reports and text not in used.get(call_id, ()):
                 reports.append(text)
     for call_id, indexes in waiting.items():
-        if len(indexes) == 1 and len(unused.get(call_id, ())) == 1:
+        if call_id not in reused and len(indexes) == 1 and len(unused.get(call_id, ())) == 1:
             assigned[indexes[0]] = unused[call_id][0]
     if not assigned:
         return history
