@@ -469,6 +469,17 @@ checkpoint/cancellation behavior is retained. Tests against fake/local model ser
 are not a benchmark result, sealed dependency parity or raw-capture reconciliation.
 The separate HCB adapter is **not certified** by this native guard.
 
+For an unattended task that must produce files, pass `completion_artifacts_dir`
+in `AtomHarness` `agent_kwargs`. Choose a subdirectory of the task workspace
+that contains only the files to deliver. Atom asks the root agent to call
+`self.completion_artifacts.check()` after checking the content and finishing
+cleanup. A completed result needs a nonempty file and a current record of the
+directory's files. Atom asks the agent to recheck if the files change before
+completion. If a blocker prevents all delivery, the agent can explicitly
+return `self.completion_artifacts.blocked(reason)`. File state checks cover
+presence and changes. Task-specific content and correctness checks stay with
+the agent or caller.
+
 ## Skills and MCP servers
 
 The Atom agent reaches all its capabilities through one `SkillManager`,

@@ -67,6 +67,7 @@ with hidden:
     from nooa.tools.shell_tools import FileWrite, Match
     from nooa_atom.agent import work_shell
     from nooa_atom.agent.base import _ATOM_VIEW, AtomAgentBase, session_title_request  # noqa: F401
+    from nooa_atom.agent.completion_artifacts import CompletionArtifacts
     from nooa_atom.agent.conditions import PERSON_NAMES
     from nooa_atom.agent.done_reflection import (
         CurrentCallPredictView,
@@ -570,6 +571,9 @@ def require_role(agent: Any, result: Any, call: Any) -> None:
     _check_waiting(agent, result, fix=contract.waiting_fix)
     if contract.settle_work:
         require_settled_work(agent, result, call)
+    completion_artifacts = getattr(agent, "_completion_artifacts", None)
+    if completion_artifacts is not None and isinstance(result, TaskResult):
+        completion_artifacts.require_current(result)
 
 
 @hidden
@@ -732,6 +736,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
     jobs: Annotated[WorkManager, nosnapshot]
     files: Annotated[Files, nosnapshot]
     todo: TodoList
+    _completion_artifacts: Annotated[CompletionArtifacts | None, hidden, nosnapshot] = None
     # Small records of the running jobs, saved with the snapshot so a resumed
     # session reports the ones that did not survive (``after_restore``).
     _work_records: Annotated[list, hidden]
