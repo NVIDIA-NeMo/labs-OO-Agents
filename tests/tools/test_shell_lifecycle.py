@@ -100,7 +100,7 @@ async def test_scope_isolation_adoption_and_failure_cleanup(tmp_path):
 
 def _children(pid: int) -> list[int]:
     try:
-        children = Path(f"/proc/{pid}/task/{pid}/children").read_text()
+        children = Path(f"/proc/{pid}/task/{pid}/children").read_text(encoding="utf-8")
         return [int(child) for child in children.split()]
     except OSError:
         return []
@@ -115,7 +115,7 @@ def _command_line(pid: int) -> bytes:
 
 def _alive(pid: int) -> bool:
     try:
-        state = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1]
+        state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(") ", 1)[1]
         return not state.startswith("Z")  # a zombie has exited
     except OSError:
         return False
