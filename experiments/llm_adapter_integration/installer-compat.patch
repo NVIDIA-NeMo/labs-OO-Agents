@@ -13,10 +13,10 @@ index df434b8..d7c879a 100644
          os.chmod(shared / name, 0o600)
 diff --git a/scripts/model_config_compat.py b/scripts/model_config_compat.py
 new file mode 100644
-index 0000000..6dfd4c6
+index 0000000..2a396f7
 --- /dev/null
 +++ b/scripts/model_config_compat.py
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,43 @@
 +"""Convert the reviewed installer preset to explicit nooa.llm adapter entries."""
 +
 +
@@ -52,8 +52,10 @@ index 0000000..6dfd4c6
 +    if entry.get("context_window") is not None:
 +        capabilities["context_window"] = entry["context_window"]
 +    media = {mime: {"inline": True, "url": True} for kind in entry.get("media_inputs", ()) for mime in media_types[kind]}
-+    if "application/pdf" in media and style == "chat":
-+        media["application/pdf"]["url"] = False
++    if style == "chat":
++        for mime in ("application/pdf", "audio/wav", "audio/mpeg"):
++            if mime in media:
++                media[mime]["url"] = False
 +    if media:
 +        capabilities["media_input"] = media
 +    result["capabilities"] = capabilities
@@ -99,10 +101,10 @@ index 4a1724c..f394243 100644
      + "\nvalidate_secrets(create=True)\n"
 diff --git a/tests/test_model_config_compat.py b/tests/test_model_config_compat.py
 new file mode 100644
-index 0000000..1b60656
+index 0000000..9081450
 --- /dev/null
 +++ b/tests/test_model_config_compat.py
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,43 @@
 +"""Offline migration coverage for the reviewed installer preset."""
 +
 +import unittest
@@ -132,6 +134,15 @@ index 0000000..1b60656
 +                self.assertNotIn("max_completion_tokens", new)
 +                self.assertNotIn("transport", new)
 +                self.assertNotIn("client_type", new)
++
++    def test_chat_audio_is_inline_and_images_keep_links(self):
++        preset = yaml.safe_load((ROOT / "config/llm_config.yaml").read_text())["models"]
++        media = compat.adapter_entry(preset["gemini-4-neon"])["capabilities"]["media_input"]
++        for mime in ("audio/wav", "audio/mpeg", "application/pdf"):
++            with self.subTest(mime=mime):
++                self.assertTrue(media[mime]["inline"])
++                self.assertFalse(media[mime]["url"])
++        self.assertTrue(media["image/png"]["url"])
 +
 +    def test_native_entries_pass_through(self):
 +        entry = {"adapter": "openai-chat", "model": "example"}

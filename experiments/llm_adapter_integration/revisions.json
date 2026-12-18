@@ -48,7 +48,7 @@
     {
       "baseRefName": "feat/unifiedllm-4-loader",
       "headRefName": "feat/unifiedllm-4b-decisions",
-      "headRefOid": "8b6988931f3d2407605178b864e29389e5597250",
+      "headRefOid": "f6d5ba876846c23dcda82db9c4e62236b7230362",
       "number": 752,
       "state": "OPEN",
       "title": "feat(llm): decision models: adapters, client and loader",
@@ -82,7 +82,7 @@
     {
       "baseRefName": "feat/unifiedllm-2-llm-class",
       "headRefName": "feat/unifiedllm-4-loader",
-      "headRefOid": "48e252c388f9baaf1fab9b336cbbf5f035a6a78a",
+      "headRefOid": "30b3b040f3e262df95c55d4f4ca0d51387405e55",
       "number": 739,
       "state": "OPEN",
       "title": "feat(llm): loader, config entries and requirements",
@@ -93,7 +93,7 @@
     {
       "baseRefName": "feat/unifiedllm-2-llm-class",
       "headRefName": "feat/unifiedllm-3-litellm-responses",
-      "headRefOid": "a4b71b203a450aaa9d6f6697dcb5e444c7890c93",
+      "headRefOid": "92877752a321e9e076c5bc87cf66dad1ec6b668a",
       "number": 737,
       "state": "OPEN",
       "title": "feat(llm): litellm-responses adapter",
@@ -104,7 +104,7 @@
     {
       "baseRefName": "feat/unifiedllm-2-llm-class",
       "headRefName": "feat/unifiedllm-3-litellm-chat",
-      "headRefOid": "bb5f36e292621ad5911af015882d38531ce002d6",
+      "headRefOid": "b546a24b26858a82dda066ddaf82bf34173590a1",
       "number": 736,
       "state": "OPEN",
       "title": "feat(llm): litellm-chat adapter",
@@ -115,7 +115,7 @@
     {
       "baseRefName": "feat/unifiedllm-2-llm-class",
       "headRefName": "feat/unifiedllm-3-anthropic-messages",
-      "headRefOid": "60e5a86d78f0cbe967e0a87507940c555d5fbc84",
+      "headRefOid": "8011ce4c67546073351e54105f7e7bca931a0c8c",
       "number": 735,
       "state": "OPEN",
       "title": "feat(llm): anthropic-messages adapter",
@@ -126,7 +126,7 @@
     {
       "baseRefName": "feat/unifiedllm-2-llm-class",
       "headRefName": "feat/unifiedllm-3-openai-responses",
-      "headRefOid": "d941d9a37c14f75dbd3f04c603f8eba67f4d8839",
+      "headRefOid": "1d2992117334905aedbea436190afaa352c7c483",
       "number": 734,
       "state": "OPEN",
       "title": "feat(llm): openai-responses adapter",
@@ -137,7 +137,7 @@
     {
       "baseRefName": "feat/unifiedllm-2-llm-class",
       "headRefName": "feat/unifiedllm-3-openai-chat",
-      "headRefOid": "85c6ceb55c6a3709ef3c8a792b9e02eedbc9501d",
+      "headRefOid": "9d3f67a3d805e3dd90295104975ca9a151595e7f",
       "number": 733,
       "state": "OPEN",
       "title": "feat(llm): openai-chat adapter",
@@ -148,7 +148,7 @@
     {
       "baseRefName": "main",
       "headRefName": "feat/unifiedllm-2-llm-class",
-      "headRefOid": "763c22464b329c27fcf436da750e1bf571976bbf",
+      "headRefOid": "8fb3d72b18eee20bbd773d11671a9170cd9fbddf",
       "number": 732,
       "state": "OPEN",
       "title": "feat(llm): LLM class, adapter protocol, capabilities and contract suite",
@@ -173,7 +173,7 @@
   "initial_candidate": "807468e2eddb1452aafaf375444141b64fa6607f",
   "installer": {
     "base": "6d251ba5684dc114ca41d474dab9f82b49daa265",
-    "local_patch": "524ed88",
+    "local_patch": "4b51275bfd61e408b0aa015b103786638bd0e821",
     "published": false
   },
   "previous_pr_heads": {
@@ -193,6 +193,25 @@
     "732": "763c22464b329c27fcf436da750e1bf571976bbf",
     "731": "e6482cfb6942c48d8b7b0c849d1da688838ef917"
   },
-  "latest_candidate": "6327049dee60cbac198d71eb26981448e3a488e8",
-  "heads_checked_at_utc": "2026-12-18T09:25:34.304046+00:00"
+  "latest_candidate": "62686005d530b5654e89daa7405646875c2603a4",
+  "heads_checked_at_utc": "2026-12-18T09:25:34.304046+00:00",
+  "second_snapshot_pr_heads": {
+    "820": "807468e2eddb1452aafaf375444141b64fa6607f",
+    "776": "3b171e4fa602d4284cda22f1d040cd23294f8705",
+    "775": "ed6eafe5d62dcac29374e4d65e6383052541d170",
+    "753": "54211af44b916e3c135c27c2c306e4a68e1d01ed",
+    "752": "8b6988931f3d2407605178b864e29389e5597250",
+    "744": "2a43280ae5a8c0142642f07ad8f8e4ff6650da7f",
+    "743": "4031f08e8bf75f703132b734ce7e896341292900",
+    "739": "48e252c388f9baaf1fab9b336cbbf5f035a6a78a",
+    "737": "a4b71b203a450aaa9d6f6697dcb5e444c7890c93",
+    "736": "bb5f36e292621ad5911af015882d38531ce002d6",
+    "735": "60e5a86d78f0cbe967e0a87507940c555d5fbc84",
+    "734": "d941d9a37c14f75dbd3f04c603f8eba67f4d8839",
+    "733": "85c6ceb55c6a3709ef3c8a792b9e02eedbc9501d",
+    "732": "763c22464b329c27fcf436da750e1bf571976bbf",
+    "731": "e6482cfb6942c48d8b7b0c849d1da688838ef917"
+  },
+  "final_snapshot_pinned_at_utc": "2026-12-18T09:44:19.444735+00:00",
+  "installed_runtime_sha": "769de0886 (previous snapshot; final install pending)"
 }
