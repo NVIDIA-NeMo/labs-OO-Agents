@@ -65,7 +65,8 @@ ALL_MEDIA = Capabilities(
     media_input={
         "image/*": MediaSupport(url=True),
         "application/pdf": MediaSupport(),
-        "audio/*": MediaSupport(),
+        "audio/wav": MediaSupport(),
+        "audio/mpeg": MediaSupport(),
         "video/*": MediaSupport(url=True),
     },
 )
@@ -142,7 +143,8 @@ def test_api_key_from_env_and_keyless_servers() -> None:
 def test_capabilities_the_adapter_cannot_send_fail_at_construction() -> None:
     for capabilities in (
         Capabilities(media_input={"application/pdf": MediaSupport(url=True)}),
-        Capabilities(media_input={"audio/*": MediaSupport(url=True)}),
+        Capabilities(media_input={"audio/wav": MediaSupport(url=True)}),
+        Capabilities(media_input={"audio/*": MediaSupport()}),  # list audio/wav and audio/mpeg
         Capabilities(media_input={"audio/ogg": MediaSupport()}),
         Capabilities(media_input={"text/plain": MediaSupport()}),
         Capabilities(media_input={"application/*": MediaSupport()}),
@@ -252,11 +254,12 @@ def test_a_level_or_ceiling_the_model_does_not_have_fails_at_construction() -> N
             make(capabilities=caps, **settings)
 
 
-def test_extra_body_of_a_reasoning_level_cannot_set_a_field_the_adapter_sets() -> None:
-    with pytest.raises(ConfigError, match="model"):
+@pytest.mark.parametrize("field", ["model", "functions", "function_call"])
+def test_extra_body_of_a_reasoning_level_cannot_set_a_field_the_adapter_sets(field: str) -> None:
+    with pytest.raises(ConfigError, match=field):
         make(
             capabilities=Capabilities(reasoning_levels=("low",)),
-            reasoning_settings={"low": {"extra_body": {"model": "other"}}},
+            reasoning_settings={"low": {"extra_body": {field: "other"}}},
         )
 
 
@@ -961,17 +964,19 @@ def test_tool_call_without_an_id_gets_its_position() -> None:
 def test_a_generated_call_id_never_repeats_one_of_the_reply_or_the_history() -> None:
     recording = lookup_call()
     calls = recording["json"]["choices"][0]["message"]["tool_calls"]
-    # the server named the second call call_0; the history has call_1 and call_1_1
+    # the server named the second call call_0; the history has call_0_1 and call_2
     calls[:] = [{**calls[0], "id": ""}, {**calls[0], "id": "call_0"}, {**calls[0], "id": None}]
     history = [
         Input(parts=["Q"]),
-        Output(parts=(ToolCall(id="call_1", name="lookup", arguments="{}"),)),
-        Input(parts=[ToolResult(tool_call_id="call_1_1", content="done")]),
+        Output(parts=(ToolCall(id="call_0_1", name="lookup", arguments="{}"),)),
+        Input(parts=[ToolResult(tool_call_id="call_0_1", content="done")]),
+        Output(parts=(ToolCall(id="call_2", name="lookup", arguments="{}"),)),
+        Input(parts=[ToolResult(tool_call_id="call_2", content="done")]),
     ]
     adapter, _ = make(recording)
     response = adapter.send(LLMRequest(turns=history, tools=[LOOKUP]))
     ids = [p.id for p in response.output.parts if isinstance(p, ToolCall)]
-    assert ids == ["call_0_1", "call_0", "call_2"]
+    assert ids == ["call_0_2", "call_0", "call_2_1"]
 
 
 def test_a_bug_in_the_mapping_is_not_a_bad_request(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1397,7 +1402,9 @@ def test_an_output_of_only_reasoning_with_native_data_goes_back() -> None:
 # ---- request fields and headers the adapter owns ----
 
 
-@pytest.mark.parametrize("field", ["model", "messages", "tool_choice", "store", "stream"])
+@pytest.mark.parametrize(
+    "field", ["model", "messages", "tool_choice", "functions", "function_call", "store", "stream"]
+)
 def test_extra_body_cannot_set_a_field_the_adapter_sets(field: str) -> None:
     with pytest.raises(ConfigError, match=f"extra_body can't set {field}"):
         make(extra_body={field: "x", "top_k": 5})
@@ -1502,6 +1509,26 @@ def test_strict_schema_allof():
     strict = _strict_schema(wrapped(one))
     assert strict is not None
     assert strict["properties"]["f"] == {"type": "string", "description": "d", "maxLength": 5}
+
+
+def test_a_ref_whose_siblings_change_a_constraint_is_not_strict():
+    class Code(RootModel[str]):
+        root: Annotated[str, Field(max_length=2)]
+
+    class Wider(BaseModel):
+        a: Annotated[Code, Field(max_length=5)]
+
+    schema = Wider.model_json_schema()
+    assert schema["properties"]["a"] == {"$ref": "#/$defs/Code", "maxLength": 5}
+    assert _strict_schema(schema) is None  # merging would drop maxLength 2
+
+    class Described(BaseModel):
+        a: Annotated[Code, Field(description="the code", title="A")]
+
+    strict = _strict_schema(Described.model_json_schema())
+    assert strict is not None
+    assert strict["properties"]["a"]["maxLength"] == 2
+    assert strict["properties"]["a"]["description"] == "the code"
 
 
 def test_tool_schema_without_titles_stays_strict():

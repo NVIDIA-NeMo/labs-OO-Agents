@@ -271,6 +271,8 @@ _OWNED_FIELDS = frozenset(
         "messages",
         "tools",
         "tool_choice",
+        "functions",  # the old form of tools and tool_choice
+        "function_call",
         "parallel_tool_calls",
         "response_format",
         "prompt_cache_key",
@@ -558,8 +560,10 @@ def _check_capabilities(capabilities: Capabilities, settings: OpenAIChatSettings
         if kind == "audio":
             if support.url:
                 problems.append(f"{key} as links (the API takes audio inline only)")
-            if key != "audio/*" and audio_format_name(key) not in INPUT_AUDIO_FORMATS:
-                problems.append(f"{key} (the API takes WAV and MP3 audio only)")
+            if audio_format_name(key) not in INPUT_AUDIO_FORMATS:
+                problems.append(
+                    f"{key} (the API takes WAV and MP3 audio only; list audio/wav and audio/mpeg)"
+                )
         elif key == _PDF:
             if support.url:
                 problems.append(f"{key} as links (the API takes PDFs inline only)")
@@ -840,6 +844,9 @@ _UNWALKED_KEYWORDS = frozenset(
 )
 """Keywords that hold schemas the walk does not visit; a schema with one is not strict."""
 
+_ANNOTATION_KEYWORDS = frozenset({"title", "description", "default", "examples"})
+"""Keys beside a ``$ref`` that may replace the referenced schema's own; they constrain nothing."""
+
 
 def _strict_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
     """``schema`` made fit for strict mode, or ``None`` when it can't be.
@@ -853,8 +860,10 @@ def _strict_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
     keys beside it (a nested model with a description, or the root of a
     recursive model) with the schema it points to. Unlike the SDK it does not
     make optional fields required, which would change the type: a schema with
-    optional fields or open objects (such as ``dict`` fields), or a ``$ref``
-    with other keys inside the schema it points to, is sent as it is,
+    optional fields or open objects (such as ``dict`` fields), a ``$ref``
+    with other keys inside the schema it points to, or a ``$ref`` whose
+    sibling keys change a constraint of the schema it points to (other than
+    ``title``, ``description``, ``default`` and ``examples``), is sent as it is,
     without strict mode. So is a schema with a keyword the walk does not
     visit (``oneOf`` and ``discriminator`` of a discriminated union,
     ``prefixItems`` of a tuple, ``not``, ``if``/``then``/``else``,
@@ -891,6 +900,12 @@ def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) ->
             raise _NotStrict(f"{ref} expands into itself")
         target = json.loads(json.dumps(_resolve_ref(root, ref)))  # copied before node changes
         rest = {key: value for key, value in node.items() if key != "$ref"}
+        if any(
+            key in target and target[key] != value
+            for key, value in rest.items()
+            if key not in _ANNOTATION_KEYWORDS
+        ):
+            raise _NotStrict("a $ref whose siblings change a constraint")
         node.clear()
         node.update({**target, **rest})  # the node's own keys win
         return _strict_node(node, root, (*expanding, ref))
