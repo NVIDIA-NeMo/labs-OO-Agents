@@ -242,6 +242,18 @@ diagnostic span and do not spill observations into a parent capture. Such work
 has no capture coverage; a report does not certify these untraced scopes.
 Nonrecording scopes return their admission slots.
 
+A capture observes only the trace session in which it starts. Work under another
+`session_scope(...)` is outside that capture and does not change its counters;
+open a nested diagnostic scope in that session to observe it separately. Swapping
+an event manager's backend starts a new archive identity, so earlier reads are
+not linked to requests against the replacement archive. Constructing additional
+`EventsApi` adapters does not change the agent's diagnostic owner or limits.
+
+The harness `time_llm_call` timer excludes synchronous diagnostic collection and
+export work, including compaction diagnostics during context-window recovery.
+Archive mutation, request rebuilding and model work remain in that timer. This
+does not redefine the existing logical-call span's wall-clock round-trip latency.
+
 Threads participate only when the Python context is propagated (for example,
 `asyncio.to_thread`); those observations
 reserve metadata and update counters under the capture lock, but export spans

@@ -97,14 +97,6 @@ class EventsApi(Skill):
 
     def __init__(self, agent: "_EventOwner"):
         self._manager = agent.event_manager
-        # The manager can also emit collapse observations outside agent methods.
-        from weakref import ref
-
-        try:
-            self._manager._diagnostic_owner = ref(agent)
-        except TypeError:
-            # The event-owner protocol does not require weak-reference support.
-            self._manager._diagnostic_owner = None
 
     def query(
         self,

@@ -638,11 +638,16 @@ class HarnessMetrics(BaseModel):
             with hm.timer("time_prepare_context"):
                 await _prepare_context(...)
         """
+        from nooa.runtime._context_observation import _diagnostic_seconds
+
+        diagnostic_start = _diagnostic_seconds.get() if field == "time_llm_call" else 0.0
         t0 = time.perf_counter()
         try:
             yield
         finally:
             elapsed = time.perf_counter() - t0
+            if field == "time_llm_call":
+                elapsed = max(0.0, elapsed - (_diagnostic_seconds.get() - diagnostic_start))
             stat = getattr(self, field, None)
             if isinstance(stat, TimingStat):
                 stat.record(elapsed)

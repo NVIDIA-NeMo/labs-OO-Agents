@@ -27,6 +27,7 @@ from nooa.runtime._context_observation import (
     metadata_digest,
     reserve_context_scope,
 )
+from nooa.tracing._session import get_session
 
 _PREFIX = "nooa.context."
 # Protocol work/identity bounds, not previews of user values. Oversize identities
@@ -42,7 +43,8 @@ class _Capture:
         self.tracer = tracer
         self.span = span
         self.id = uuid4().hex
-        self.managers: WeakKeyDictionary[Any, str] = WeakKeyDictionary()
+        self.managers: WeakKeyDictionary[Any, tuple[Any, str]] = WeakKeyDictionary()
+        self.session_id = get_session()
         self.total = 0
         self.recorded = 0
         self.errors = 0
@@ -55,6 +57,8 @@ class _Capture:
         """Record metadata only; isolate every observation failure from execution."""
         # asyncio.to_thread and explicit copy_context also propagate observers.
         # Serialize identities/counters with close(), never storage or span I/O.
+        if get_session() != self.session_id:
+            return  # A capture's counters and records belong to one trace session.
         with self.lock:
             if self.closed:
                 return
@@ -67,9 +71,11 @@ class _Capture:
                 if self.total > config.trace_context_max_operations:
                     return
                 sequence = self.total
-                manager_id = self.managers.get(manager)
-                if manager_id is None:
-                    manager_id = self.managers[manager] = uuid4().hex
+                archive = getattr(manager, "_diagnostic_archive", None)
+                previous = self.managers.get(manager)
+                if previous is None or previous[0] is not archive:
+                    previous = self.managers[manager] = (archive, uuid4().hex)
+                manager_id = previous[1]
             except (Exception, asyncio.CancelledError):
                 self.errors += 1
                 return
@@ -221,6 +227,9 @@ def context_diagnostics() -> Iterator[None]:
     the current ``TruncationConfig`` at each operation. No-op without a recording
     tracer. Nested scopes are separate captures; a child task must be awaited
     within its scope to remain in that capture's observation window.
+    Only work in the scope's starting trace session is observed; open a nested
+    scope to capture work under another session. Backend replacements receive
+    a new archive identity within the capture.
     Reads queued by an outer Summary notification count as omitted if this
     scope closes before that notification finishes. Its span context detaches
     immediately; exporting the scope span is also deferred during notification.

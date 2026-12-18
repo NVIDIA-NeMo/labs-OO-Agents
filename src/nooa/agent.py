@@ -6,6 +6,7 @@ import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Any, cast
 from uuid import uuid4
+from weakref import ref
 
 from nooa.agentdoc import hidden
 from nooa.context_blocks import DynamicContext
@@ -260,6 +261,7 @@ class Agent(metaclass=AgentMeta):
         # Storage swaps repoint the manager via event_manager.set_backend().
         self._storage = storage or InMemoryStorageManager()
         self.event_manager = EventManager(backend=self._storage.event_backend)
+        self.event_manager._diagnostic_owner = ref(self)
 
         # Resolve LLM client with cascading resolution
         # A resolved decision model makes the chat LLM optional, so an agent

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -20,6 +21,37 @@ _observer: ContextVar[Callable[..., Callable[[], None] | None] | None] = Context
 _log = logging.getLogger(__name__)
 # Internal notification-work cap, not a user-content preview or display limit.
 _MAX_DEFERRED_SCOPES = 128
+_diagnostic_seconds: ContextVar[float] = ContextVar("nooa_context_observation_seconds", default=0.0)
+
+
+class _ObservationClock:
+    def __init__(self) -> None:
+        self.thread = threading.get_ident()
+        self.active = True
+
+
+_observation_clock: ContextVar[_ObservationClock | None] = ContextVar(
+    "nooa_context_observation_clock", default=None
+)
+
+
+@contextmanager
+def _measure_context_observation() -> Iterator[None]:
+    """Measure optional work once, including deferred synchronous exports."""
+    parent = _observation_clock.get()
+    if parent is not None and parent.active and parent.thread == threading.get_ident():
+        yield
+        return
+    clock = _ObservationClock()
+    token = _observation_clock.set(clock)
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        elapsed = max(0.0, time.perf_counter() - started)
+        _diagnostic_seconds.set(_diagnostic_seconds.get() + elapsed)
+        clock.active = False
+        _observation_clock.reset(token)
 
 
 class _DeferredExports:
@@ -77,7 +109,8 @@ class _DeferredExports:
             pending, self.pending = self.pending, None
         for finish in pending or ():
             try:
-                finish()
+                with _measure_context_observation():
+                    finish()
             except (Exception, asyncio.CancelledError) as exc:
                 _warn_failure(exc)
 
@@ -107,7 +140,8 @@ def complete_context_export(finish: Callable[[], None]) -> None:
     try:
         window = _deferred_exports.get()
         if window is None or not window.add(finish):
-            finish()
+            with _measure_context_observation():
+                finish()
     except (Exception, asyncio.CancelledError) as exc:
         _warn_failure(exc)
 
@@ -178,24 +212,26 @@ def observe_context(
         return
     try:
         window = _deferred_exports.get()
-        finish = observer(
-            manager=manager,
-            operation=operation,
-            events=events,
-            summary=summary,
-            action=action,
-            status=status,
-            requested_count=requested_count,
-            generation_id=generation_id,
-            turn_number=turn_number,
-            defer_export=defer_export or window is not None,
-        )
+        with _measure_context_observation():
+            finish = observer(
+                manager=manager,
+                operation=operation,
+                events=events,
+                summary=summary,
+                action=action,
+                status=status,
+                requested_count=requested_count,
+                generation_id=generation_id,
+                turn_number=turn_number,
+                defer_export=defer_export or window is not None,
+            )
         if finish is not None and (defer_export or window is not None):
 
             def finish_safely() -> None:
                 """Optional export cannot mask a subscriber's exception or result."""
                 try:
-                    finish()
+                    with _measure_context_observation():
+                        finish()
                 except (Exception, asyncio.CancelledError) as exc:
                     _warn_failure(exc)
 

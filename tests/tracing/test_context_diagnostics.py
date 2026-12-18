@@ -2060,3 +2060,195 @@ def test_nonrecording_nested_scope_does_not_capture_in_parent(traced, monkeypatc
         agent.events.get("2")
     assert _capture(exporter)["expected_operations"] == 1
     dropped.shutdown()
+
+
+@pytest.mark.parametrize("weak_owner", [False, True])
+def test_an_adapter_cannot_replace_the_agents_diagnostic_owner(traced, weak_owner):
+    from nooa.runtime.events import EventsApi
+
+    class Slotted:
+        __slots__ = ("event_manager",)
+
+    class WeakOwner:
+        pass
+
+    exporter = traced()
+    agent = Agent(llm=FakeLLMClient([]), truncation=TruncationConfig(trace_context_max_refs=1))
+    for _ in range(2):
+        agent.event_manager.add(Task(prompt=SECRET))
+    owner = WeakOwner() if weak_owner else Slotted()
+    owner.event_manager = agent.event_manager
+    wrapper = EventsApi(owner)
+    assert wrapper._manager is agent.event_manager
+    with context_diagnostics():
+        agent.events.get(["1", "2"])
+    assert _capture(exporter)["operations"][0]["omitted_refs"] == 1
+    assert agent.event_manager._diagnostic_owner() is agent
+
+
+def test_disappearing_exact_range_summary_does_not_poison_the_report(traced, monkeypatch):
+    exporter = traced()
+    agent = _seed()
+    agent.event_manager.collapse("1", "2", SECRET)
+    backend = agent.event_manager._backend
+    original_get, reads = backend.get, []
+
+    def get(tag):
+        if tag == "1..2":
+            reads.append(tag)
+            if len(reads) == 2:
+                backend.remove(tag)
+        return original_get(tag)
+
+    monkeypatch.setattr(backend, "get", get)
+    with context_diagnostics():
+        assert agent.event_manager.collapse("1", "2") == "1..2"
+    assert len(reads) == 2
+    assert _capture(exporter)["operations"] == []
+
+
+@pytest.mark.parametrize("refused_tag", ["1", "2"])
+def test_false_child_status_write_keeps_compaction_metadata_partial(
+    traced, monkeypatch, refused_tag
+):
+    exporter = traced()
+    agent = _seed()
+    backend = agent.event_manager._backend
+    original = backend.set_status
+
+    def set_status(tag, status):
+        return False if tag == refused_tag else original(tag, status)
+
+    monkeypatch.setattr(backend, "set_status", set_status)
+    with context_diagnostics():
+        assert agent.event_manager.collapse("1", "2", SECRET) == "1..2"
+    capture = _capture(exporter)
+    assert capture["operations"] == []
+    assert capture["expected_operations"] == 1
+    assert capture["omitted_operations"] == 1 and not capture["metadata_complete"]
+
+
+@pytest.mark.parametrize("success", [None, 0, "true"])
+def test_damaged_matching_calls_still_make_the_link_ambiguous(traced, success):
+    spans = _with_request(traced)
+    damaged = copy.deepcopy(next(s for s in spans if s["name"] == "llm_call"))
+    damaged["span_id"] = "f" * 16
+    if success is None:
+        damaged["attributes"].pop("nooa.llm.success")
+    else:
+        damaged["attributes"]["nooa.llm.success"] = success
+    report = build_context_diagnostics([*spans, damaged])
+    assert report["calls"] == []
+    assert all(row["next_call_span_id"] is None for row in report["captures"][0]["operations"])
+    only_damaged = [s for s in spans if s["name"] != "llm_call"] + [damaged]
+    assert build_context_diagnostics(only_damaged)["calls"] == []
+
+
+def test_text_report_displays_capture_and_compaction_omissions(traced):
+    exporter = traced()
+    agent = Agent(
+        llm=FakeLLMClient([]),
+        truncation=TruncationConfig(trace_context_max_refs=1, trace_context_max_operations=1),
+    )
+    for _ in range(3):
+        agent.event_manager.add(Task(prompt=SECRET))
+    with context_diagnostics():
+        agent.events.collapse("1", "3", SECRET)
+        agent.events.get("1")
+        agent.events.get("2")
+    report = build_context_diagnostics(_normalized(exporter))
+    text = format_context_diagnostics(report)
+    assert "omitted operations 2" in text
+    assert "observer errors 0" in text
+    assert "2 omitted refs" in text
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_backend_replacement_starts_a_new_archive_identity(traced, replace):
+    from nooa.runtime._context_observation import observe_context
+    from nooa.storage import InMemoryStorageManager
+
+    exporter = traced()
+    agent = _seed()
+    with context_diagnostics():
+        agent.events.get("1")
+        replacement = InMemoryStorageManager()
+        agent.event_manager.set_backend(
+            replacement.event_backend if replace else agent.event_manager._backend
+        )
+        if replace:
+            agent.event_manager.add(Task(prompt="a different archive"))
+        observe_context(agent.event_manager, "request", generation_id="generation", turn_number=1)
+    read, request = _capture(exporter)["operations"]
+    assert (read["manager_id"] != request["manager_id"]) is replace
+    assert read["next_request_sequence"] == (None if replace else 2)
+
+
+def test_capture_accounting_is_local_to_its_starting_session(traced):
+    from nooa.tracing._session import session_scope
+
+    exporter = traced()
+    agent = _seed()
+    with session_scope("capture-A"):
+        with context_diagnostics():
+            agent.events.get("1")
+            with session_scope("capture-B"):
+                agent.events.get("2")
+            agent.events.get("3")
+        capture = _capture(exporter)
+        assert capture["expected_operations"] == 2
+        assert [r["refs"][0]["tag"] for r in capture["operations"]] == ["1", "3"]
+
+
+@pytest.mark.parametrize("middleware", [False, True])
+async def test_recovery_diagnostic_cost_is_excluded_but_archive_work_is_timed(
+    traced, monkeypatch, middleware
+):
+    import time
+
+    from nooa.runtime.actor import ActorRuntime
+    from nooa.runtime.harness_metrics import HarnessMetrics
+
+    clock, durations, collections, exports = [0.0], [], [], []
+    real_record, real_timer = _Capture._record, HarnessMetrics.timer
+    real_archive = ActorRuntime._archive_on_context_error
+
+    def record(self, **kwargs):
+        clock[0] += 11.0
+        collections.append(kwargs["operation"])
+        return real_record(self, **kwargs)
+
+    def archive(self, *args, **kwargs):
+        clock[0] += 5.0
+        return real_archive(self, *args, **kwargs)
+
+    @contextmanager
+    def timer(metrics, name):
+        previous = metrics.time_llm_call.total_s
+        with real_timer(metrics, name):
+            yield
+        if name == "time_llm_call":
+            durations.append(metrics.time_llm_call.total_s - previous)
+
+    def timed_traced(**kwargs):
+        exporter = traced(**kwargs)
+        original = exporter.export
+
+        def export(spans):
+            if any(s.name == "context_operation" for s in spans):
+                clock[0] += 23.0
+                exports.append(True)
+            return original(spans)
+
+        monkeypatch.setattr(exporter, "export", export)
+        return exporter
+
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(_Capture, "_record", record)
+    monkeypatch.setattr(ActorRuntime, "_archive_on_context_error", archive)
+    monkeypatch.setattr(HarnessMetrics, "timer", timer)
+    await test_context_window_recovery_has_one_pre_middleware_logical_request(
+        timed_traced, middleware
+    )
+    assert collections == ["request", "collapse"] and len(exports) == 2
+    assert durations == pytest.approx([5.0], abs=1e-10)

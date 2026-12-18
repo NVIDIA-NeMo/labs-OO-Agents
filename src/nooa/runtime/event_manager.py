@@ -133,6 +133,7 @@ class EventManager:
         """
         self._backend: EventBackend = backend if backend is not None else InMemoryBackend()
         self._diagnostic_owner: ReferenceType[Any] | None = None
+        self._diagnostic_archive = object()
         self._handlers: dict[str, list[EventHandler]] = defaultdict(list)
         self._close_callbacks: list[Callable[[], Awaitable[None]]] = []
         self._close_task: asyncio.Task[None] | None = None
@@ -333,6 +334,8 @@ class EventManager:
 
     def set_backend(self, backend: EventBackend) -> None:
         """Swap the persistence backend; handlers and middleware are preserved."""
+        if backend is not self._backend:
+            self._diagnostic_archive = object()
         self._backend = backend
 
     def _emit(self, event: EventBase) -> None:
@@ -724,12 +727,10 @@ class EventManager:
                     # successful rewrite when storage refused the update.
                     return summary_tag
                 changed = True
-            observe_context(
-                self,
-                "collapse",
-                summary=existing if isinstance(existing, Summary) else None,
-                action="rewrite" if changed else "noop",
-            )
+            if isinstance(existing, Summary):
+                observe_context(
+                    self, "collapse", summary=existing, action="rewrite" if changed else "noop"
+                )
             return summary_tag
         if self._backend.get(summary_tag) is not None:
             raise ValueError(
@@ -761,9 +762,15 @@ class EventManager:
         )
 
         # Archive the events and remove from active list
+        all_archived = True
         for tag in tags_to_collapse:
-            self._backend.set_status(tag, EventStatus.ARCHIVED)
+            confirmed = self._backend.set_status(tag, EventStatus.ARCHIVED)
+            all_archived = all_archived and confirmed is True
             self._backend.remove_active_tag(tag)
+        if not all_archived:
+            # Keep the existing mutation/return contract, but leave the prepared
+            # observation omitted rather than claim unconfirmed archival.
+            finish = None
 
         # Find insertion point (where first collapsed tag was)
         first_collapsed_start = self._parse_tag_start(tags_to_collapse[0])

@@ -101,7 +101,9 @@ def _operation(span: dict[str, Any], config: TruncationConfig) -> dict[str, Any]
         _identity(tag)
         if type(is_archived) is not bool or type(is_summary) is not bool:
             raise ValueError("Invalid context diagnostic reference status")
-        if len(refs) < config.trace_context_max_refs:
+        if (
+            len(refs) < config.trace_context_max_refs
+        ):  # snapshot: allow semantic report reference pagination; omissions are counted
             refs.append(
                 {"id": event_id, "tag": tag, "archived": is_archived, "summary": is_summary}
             )
@@ -264,7 +266,9 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
         seen[key] = record
         capture_key = (trace_id, capture_id)
         if capture_key not in captures:
-            if len(captures) >= budget:
+            if (
+                len(captures) >= budget
+            ):  # snapshot: allow bounded capture selection; output_limited marks omitted captures
                 output_limited = True
                 continue
             captures[capture_key] = {
@@ -286,7 +290,9 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
                 "observer_errors",
             ):
                 capture[field] = _count(attrs.get(_PREFIX + field))
-        elif stored < budget:
+        elif (
+            stored < budget
+        ):  # snapshot: allow bounded operation selection; output_limited marks omitted rows
             row = _operation(span, config)
             capture["operations"].append(row)
             stored += 1
@@ -315,11 +321,7 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
             str(attrs["generation.id"]),
             int(attrs["nooa.llm.turn_index"]),
         )
-        if (
-            span.get("name") != "llm_call"
-            or type(attrs.get("nooa.llm.success")) is not bool
-            or key not in wanted
-        ):
+        if span.get("name") != "llm_call" or key not in wanted:
             continue
 
         call = {
@@ -327,7 +329,9 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
             "span_id": _identity(span.get("span_id"), hex_length=16),
             "generation_id": key[1],
             "turn_number": key[2],
-            "success": attrs["nooa.llm.success"],
+            "success": attrs.get("nooa.llm.success")
+            if type(attrs.get("nooa.llm.success")) is bool
+            else None,
             "usage_reported": attrs.get("nooa.llm.usage_reported")
             if type(attrs.get("nooa.llm.usage_reported")) is bool
             else None,
@@ -350,8 +354,9 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
         candidates = calls[(trace_id, request["generation_id"], request["turn_number"])]
         if len(candidates) == 1:
             call = next(iter(candidates.values()))
-            request["logical_call_span_id"] = call["span_id"]
-            selected_calls[(trace_id, call["span_id"])] = call
+            if type(call["success"]) is bool:
+                request["logical_call_span_id"] = call["span_id"]
+                selected_calls[(trace_id, call["span_id"])] = call
     for capture in captures.values():
         _relate(capture)
     return {
@@ -386,6 +391,7 @@ def format_context_diagnostics(report: dict[str, Any]) -> str:
         lines += [
             f"Capture {index}: {'complete metadata within its public-API window' if complete else 'partial or unverified metadata'}.",
             f"{len(capture['operations'])} retained operations; {capture['repeated_original_returns']} repeated original returns across operations.",
+            f"Capture counters: expected {_display(capture.get('expected_operations'))}; recorded {_display(capture.get('recorded_operations'))}; omitted operations {_display(capture.get('omitted_operations'))}; observer errors {_display(capture.get('observer_errors'))}.",
             "",
             "Step | Archive | Operation | Returned originals or summary | Next request / call",
             "--- | --- | --- | --- | ---",
@@ -395,7 +401,7 @@ def format_context_diagnostics(report: dict[str, Any]) -> str:
             manager = managers.setdefault(row["manager_id"], len(managers) + 1)
             if row["operation"] == "collapse":
                 tag = _tag(row["summary_tag"])
-                detail = f"summary {tag}; {row['later_original_read_operations']} linked later original read operations"
+                detail = f"summary {tag}; {row['later_original_read_operations']} linked later original read operations; {row['omitted_refs']} omitted refs"
             elif row["operation"] == "request":
                 detail = "logical request; metrics " + (
                     "linked" if row["logical_call_span_id"] else "unknown"
