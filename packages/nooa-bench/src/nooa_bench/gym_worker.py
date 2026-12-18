@@ -64,9 +64,19 @@ the process ended from its supervisor and decides what the result means. The fin
 replaces it, and a worker that ends by its own code without a final result removes it, so
 SIGINT, an internal cancellation or a crash still leave no result.
 
-A harness under a benchmark policy (Atom) has no verdict until its turn ends, so its
-``checkpoint`` result, and a stop that lands before its turn starts, are reported as an
-error: an incomplete receipt is never read as a pass.
+A harness under a benchmark policy (Atom) has no verdict until its turn ends. A result
+without a passing verdict is reported as an error, with one exception: the result a stop
+at the time budget writes before the turn has wound down. Its receipt is incomplete, because
+the policy's final check has not run, but every call up to the stop was checked as it was
+made. With no broken rule it stays ``timeout_exceeded`` and records the verdict
+``incomplete``, so Gym grades the work so far as it does for a harness without a policy; it
+is never read as a pass, and with a broken rule it is an error. A ``checkpoint``
+is not a result and carries no verdict, so it stays a ``checkpoint``; Gym grades it as an
+unfinished run only when its supervisor stopped the worker at the budget, and its record
+shows that a policy applied and that no verdict was written. A checkpoint of a run that
+already broke a rule names the rules and is an error. It is saved when the rule is broken,
+and the checkpoint before it is removed first, so a worker killed meanwhile leaves no
+result that reads as a clean run.
 """
 
 from __future__ import annotations
@@ -478,9 +488,26 @@ async def run_payload(
     assert run is not None
 
     def write(episode, *, lean: bool = False) -> None:
-        policy_failed = (
-            policy_required and episode.runtime.get("benchmark_policy_verdict") != "pass"
-        )
+        # A checkpoint is the work so far, not a result: it has no verdict yet, and Gym recognises
+        # it by its stop reason when the worker was killed (at its time budget that is a gradable
+        # stop). So it stays a checkpoint, unless a rule was already broken. Every other save is
+        # a result and needs the verdict, except the stop at the time budget (below).
+        if episode.stop_reason == "checkpoint":
+            policy_failed = policy_required and bool(
+                episode.runtime.get("benchmark_policy_violations")
+            )
+        elif episode.stop_reason == "timeout_exceeded" and stop["signal"]:
+            # The supervisor's stop at the time budget cut the turn before the policy's final
+            # check. The episode keeps the stop only when no rule was broken up to it; this
+            # repeats that test, so a result that names a broken rule is never graded.
+            policy_failed = policy_required and (
+                episode.runtime.get("benchmark_policy_verdict") not in ("pass", "incomplete")
+                or bool(episode.runtime.get("benchmark_policy_violations"))
+            )
+        else:
+            policy_failed = (
+                policy_required and episode.runtime.get("benchmark_policy_verdict") != "pass"
+            )
         if policy_failed:
             episode.stop_reason, episode.return_value = "error", None
             codes = episode.runtime.get("benchmark_policy_violations") or "none recorded"
@@ -603,6 +630,11 @@ async def run_payload(
             # The stop already wrote the deadline result, with the policy's verdict. A call that
             # ends while the run winds down must not replace it with a save that carries none.
             return
+        if policy_required and episode.runtime.get("benchmark_policy_violations"):
+            # An earlier checkpoint knows nothing of the broken rule. It is removed before the
+            # new one is written, so a save that fails, or a kill before it lands, leaves no
+            # result at all and never one that reads as a run that only ran out of time.
+            output_path.unlink(missing_ok=True)
         write(episode, lean=True)
         checkpointed = True
 
