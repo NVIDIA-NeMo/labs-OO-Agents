@@ -213,5 +213,6 @@
     "731": "e6482cfb6942c48d8b7b0c849d1da688838ef917"
   },
   "final_snapshot_pinned_at_utc": "2026-12-18T09:44:19.444735+00:00",
-  "installed_runtime_sha": "769de0886 (previous snapshot; final install pending)"
+  "installed_runtime_sha": "769de08860f6aca018f79ef12150286bf7b91ffa",
+  "latest_snapshot_installer_status": "blocked: sbx ls -q hangs with ordinary and isolated state"
 }

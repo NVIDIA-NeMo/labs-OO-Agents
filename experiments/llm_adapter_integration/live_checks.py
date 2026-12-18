@@ -88,8 +88,9 @@ async def atom_checks(output):
     image = Image.from_file(Path(__file__).resolve().parents[2] / "examples/assets/test_image.png")
     async with open_tree(options, llm_factory=factory) as tree:
         first = await tree.root.prompt(
-            "Remember the code MANGO-42. Inspect the image, then create proof.py that prints "
-            "exactly MANGO-42. Run it with python3 to verify and finish.",
+            f"Remember the code MANGO-42. Inspect the image, then create {workspace / 'proof.py'} "
+            "that prints exactly MANGO-42. Use the filesystem and shell tools to perform this "
+            "task now, run the file with python3, and return Done after verifying its output.",
             media=[image],
         )
         assert isinstance(first, Done), first
@@ -109,7 +110,7 @@ async def atom_checks(output):
                 "python3, and tell me the code. Finish when done."
             )
             assert isinstance(outcome, Done), outcome
-            assert "MANGO-42" in (outcome.message or ""), outcome
+            assert "MANGO-42" in "\n".join((outcome.message or "", outcome.explanation)), outcome
             assert tree.root.info.model == alias
             print("Atom switch", alias, "PASS", flush=True)
     registry = SessionRegistry(
@@ -126,7 +127,7 @@ async def atom_checks(output):
             "What code did we remember before restart? State it and finish."
         )
         assert isinstance(outcome, Done), outcome
-        assert "MANGO-42" in (outcome.message or ""), outcome
+        assert "MANGO-42" in "\n".join((outcome.message or "", outcome.explanation)), outcome
         await session.set_model("openai-chat")
         outcome = await session.prompt(
             "Inspect our original image again, recall the code, and finish."

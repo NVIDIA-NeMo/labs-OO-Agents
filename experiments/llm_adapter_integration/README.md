@@ -1,52 +1,57 @@
 # LLM integration refresh — 2026-12-18
 
-Research question: which December 17 findings still reproduce on the latest PR heads?
+Research question: which December 17 findings still reproduce on the refreshed PR stack?
 
-Design: start at main `0a8eaafea`, integrate the refreshed stack and new Gemini PR #820, then run the workspace suite before applying any previous fixes. PR #731 is squash-merged on main; #743 is included as its test-only cherry-pick because its parent was rewritten. Two more rounds of PR updates landed during testing. The final fetched snapshot is pinned in revisions.json; shared request validation and decision parsing changes are included. Their amended schema/media validation, retry classification and YAML parsing changes are included. Exact revisions are in [revisions.json](revisions.json).
+Design: compare main `0a8eaafea` with the integrated stack, test before carrying forward old fixes, then recheck quickstarts, real providers, persistent Atom sessions and the official installer. Two further batches landed during testing and were integrated and retested. The final snapshot was pinned at **09:44 UTC**; exact input SHAs, including Gemini #820, are in [revisions.json](revisions.json). PR #731 is squash-merged on main; #743 is included as a test-only cherry-pick because its parent was rewritten. Later removal of the old decision-wire parity tests is preserved when integrating amended lower PRs.
 
-Metrics: baseline/candidate pass, fail and skip counts; reproduced versus upstream-fixed findings; all 17 quickstart output contracts; real provider/tool/structured-output requests; persistent Atom continuation and unchanged media; installer compatibility and installed source revision.
+Metrics: baseline/candidate pass/fail/skip counts; reproduced versus upstream-fixed findings; all 17 quickstart output contracts; actual provider/tool/structured-output requests; persistent conversation/media preservation; installer compatibility and source identity.
 
-## Findings
+## What still needed changing
 
-| Previous finding | Latest pristine stack | Integration action |
+| Finding | Refreshed stack | Action in this integration |
 |---|---|---|
-| Relay accesses removed `LLMResponse.finish_reason` | Fixed upstream: derives `tool_calls`/`stop`; quickstart 15 passes live | Drop previous runtime fix |
+| Relay accesses removed `LLMResponse.finish_reason` | Fixed upstream; quickstart 15 passes live | Drop previous runtime fix |
 | Relay tests use old clients/context fields | Migrated upstream | Drop previous test migration |
 | Summarization recovery/import tests use old API | Migrated upstream | Drop previous test migration |
-| Context-view convention allow-list names removed modules | Fixed upstream | Drop previous allow-list fix |
-| MCP cleanup test globally intercepts unrelated finalizers | Fixed on main by #817 | Drop previous MCP fix |
-| Release alias-gate test omits `GH_TOKEN` | Still fails before the intended assertion | Add a fake token to this one test |
-| OfficeQA imports `nooa.unifiedllm` | Fails when run against the refactor; its standalone project intentionally pins 0.0.12 | Migrate callers/notebook with fallback for the pinned release; retain historical dependencies |
-| Quickstart 05 fabricates valuations | Reproduces on both current main and the new stack; the previous prompt improvement still misses the collectible adjustment | Strengthen the instruction to execute the valuation API and return its adjusted result; validate actual prices |
-| Quickstart 16 assumes System One protocol | NVIDIA's OpenAI decisions route returns HTTP 400 | Restore optional adapter/credential-variable selection; preserve the OpenRouter default |
-| Released Atom installer uses old registry | Still imports `nooa.unifiedllm.connect` and writes `llm_config.yaml` | Updated local compatibility patch; not an installer release |
+| Context-view allow-list names removed modules | Fixed upstream | Drop previous allow-list fix |
+| MCP cleanup test intercepts unrelated finalizers | Fixed on main by #817 | Drop previous MCP fix |
+| Release alias-gate test omits `GH_TOKEN` | Still fails before its intended assertion | Supply a fake token in this test |
+| OfficeQA imports removed modules | Fails against current source; its standalone project intentionally pins 0.0.12 | Migrate agent/Harbor/notebook with fallback for that historical runtime; retain its pinned dependencies |
+| Quickstart 05 fabricates valuations | Reproduces on current main too; previous prompt still misses condition adjustment | Require executing the object's valuation method and returning its adjusted result |
+| Quickstart 16 assumes System One protocol | NVIDIA's OpenAI decisions route returns HTTP 400 | Add optional adapter/credential-variable selection; retain the OpenRouter default |
+| Released Atom installer uses old registry | Still imports `nooa.unifiedllm.connect` and writes `llm_config.yaml` | Attach an updated, unreleased compatibility patch |
 
-The standardized adapter settings changed again: use `max_output_tokens` and `reasoning_level`, rather than native SDK budget/effort fields. Test configs and the installer patch were updated accordingly; this is an intentional API change.
-
-The publication check also requires explicitly fake labels on simulated credential values. Those fixture-only edits do not fix a runtime regression.
+The standardized settings changed again: configs and the installer patch now use `max_output_tokens` and `reasoning_level`. This is an intended API change. Publication checks also require explicitly fake labels on simulated credential values; those edits do not repair runtime behavior.
 
 ## Verification
 
-Final pinned-snapshot verification is running; the completed preceding-snapshot checks are recorded below.
+| Run | Passed | Failed/errors | Skipped | Xfailed |
+|---|---:|---:|---:|---:|
+| Current main | 19,716 | 0 | 25 | 4 |
+| Initial pristine integration | 17,113 | 1 | 69 | 4 |
+| Second verified snapshot | 17,132 | 0 | 69 | 4 |
+| Final pinned snapshot | **17,204** | **0** | 69 | 4 |
 
-- Current main: **19,716 passed, 25 skipped, 4 xfailed**, 17m28s.
-- Second verified integration snapshot: **17,132 passed, zero failures/errors, 69 skipped, 4 xfailed**, 8m17s. The lower count than main reflects removal of the legacy LLM test suite.
-- Pristine integration: **17,113 passed, 1 failed, 69 skipped, 4 xfailed**, 13m36s. The sole failure is the release-test fixture above. No old production fixes were applied for this run.
-- **17/17 quickstarts passed** result checks on the final amended stack, including all four correct valuations and a real NVIDIA decisions request.
-- Focused fixes and persistent model-switch tests: **107 passed**.
-- OfficeQA: **63 passed** on the new runtime in Python 3.12, and **63 passed** using its normal locked 0.0.12 environment. This checks its tools, notebook and Harbor runner; it is not a 90-question benchmark rerun.
-- Six adapters pass real tool-history and structured-output checks: OpenAI Chat, OpenAI Responses, Anthropic Messages, LiteLLM Chat, LiteLLM Responses and Google GenAI. NVIDIA Nemotron is also exercised through Chat Completions.
-- Gemini's opt-in live suite: **2 passed**, including thought-signature replay and a real provider-cache hit.
-- A real Atom conversation accepts an image, creates/runs `proof.py`, switches OpenAI vision → NVIDIA text-only → Anthropic → Gemini, reopens SQLite and switches back. Offline tests cover both Session and ACP configuration switching, unsupported-media notices, tool-call preservation, foreign-native filtering and restoration of original image/native data.
-- A fresh image session created by current unmodified main resumes, recalls `LEGACY-739` on NVIDIA and switches back to vision. An initial recall on the previously reused session failed because the model looked only in empty `self.v`; sanitized request inspection confirmed the earlier code reached the model, and explicitly requesting conversation evidence passed without a runtime fix.
-- Official bootstrap installs successfully in a clean container after configuring corporate CA trust. The released installer's actual model-setup program fails against the new runtime with `ModuleNotFoundError: nooa.unifiedllm`.
-- Updated installer patch against `6d251ba`: **33 tests plus 137 subtests passed**, and all **12 converted aliases** pass actual adapter-schema loading. Its two new GPT-6.2 presets also pass real low-reasoning/encrypted-history requests. Only `low` is declared for those routes: Hub metadata does not enumerate their effort levels. The existing GPT-6.1/Luna levels come from Hub metadata. The first sandbox run exposed audio URLs overdeclared by the converter for the newer Gemini preset; the patch now restricts audio/PDF to inline input on Chat Completions.
+The initial failure is the missing fake-token fixture above. The final full suite took **6m41s**. Removed legacy LLM tests explain the lower total than main. Full-repository Ruff checks and formatting pass. Quantitative evidence is in [results.json](results.json).
 
-With that local patch, PR #813 at **769de0886** builds its sandbox, starts ACP, and passes installed GPT-6.2 Sol → NVIDIA Nemotron → Claude Sonnet requests, image/tool execution, model switching and SQLite reopen/switch-back. Seven installed adapter/loader file hashes exactly match that published revision. The final branch adds evidence and installer-patch artifacts; the tested NOOA runtime code is unchanged.
+- **17/17 quickstarts passed** result assertions on the final pinned snapshot, including all four actual valuations and a real NVIDIA OpenAI-decisions request.
+- All **six adapters** pass real tool-history and structured-output checks: OpenAI Chat, OpenAI Responses, Anthropic Messages, LiteLLM Chat, LiteLLM Responses and Google GenAI. NVIDIA Nemotron is additionally exercised through Chat Completions. Routes use OpenAI `gpt-4.1-mini`, Claude Haiku 5.5 through the Hub's Messages interface, Nemotron 3.5 Super VL and Gemini 4 Neon through the Hub's Vertex interface.
+- Gemini's opt-in live suite: **2 passed**, including thought-signature replay and a real provider-cache hit; its adapter source is unchanged across the subsequent snapshots.
+- A real Atom conversation accepts an image, creates/runs `proof.py`, switches OpenAI vision → NVIDIA text-only → Anthropic → Gemini, reopens SQLite and switches back. Offline regressions cover Session and ACP config switching, unsupported-media notices, retained tool history, foreign-native filtering, unchanged stored images and native-state restoration. Focused regressions: **107 passed**.
+- A real image session created by current unmodified main resumes on the final snapshot, recalls `LEGACY-739` on NVIDIA and switches back to vision.
+- OfficeQA: **63 passed** on the final source in Python 3.12 and **63 passed** in its normal locked 0.0.12 environment. Its tools, notebook and Harbor runner are checked; the 90-question benchmark was not rerun.
 
-The normal image-pull path encountered an unavailable Docker Hub authentication service. Sandbox tests used the already cached exact base with `sbx create --pull never`; this does not change the runtime or installer model conversion. The fresh bootstrap container used the host corporate CA bundle while retaining TLS verification. The optional `nooa_usage_report` skill was omitted because its dependencies did not resolve; the requested model/session checks passed.
+The real model runs retained useful failed attempts: one returned the exact code in `Done.explanation` with no `Done.message`, which the original harness rejected; the check now accepts either valid field while requiring the exact code. Another model run acknowledged the file task without executing it, and the filesystem assertion caught that. An explicit execute-and-verify prompt then passed the complete switch/restart sequence. A reused legacy-session recall also initially looked only in empty `self.v`; request inspection confirmed the earlier code was present, and asking for conversation evidence passed. These attempts remain in the local logs.
 
-Quantitative evidence is in [results.json](results.json). The released installer still requires the separate patch to be integrated and released; no installer release was published.
+## Installer result and remaining blocker
+
+The official bootstrap installs in a clean container with corporate CA trust configured and TLS verification retained. Its released **0.1.0.dev220** model-setup program fails against the refactor. A real `--sbx --pr 813` build also reaches **Models**, then fails importing `nooa.unifiedllm`.
+
+[installer-compat.patch](installer-compat.patch), against installer `6d251ba5684dc114ca41d474dab9f82b49daa265`, is a separate **unreleased** change. It supports both registries, preserves media/budgets, and copies the new config into sandbox sessions. **33 tests plus 137 subtests pass**, and all **12 converted presets** load through the actual adapter schemas. The first sandbox run exposed overdeclared Gemini audio URLs; Chat Completions now gets inline-only audio/PDF capabilities. New GPT-6.2 presets pass capped low-reasoning/encrypted-history requests; only the verified `low` level is declared because Hub metadata does not enumerate their levels.
+
+With the patch, the preceding verified snapshot **769de0886** builds its sandbox and passes installed GPT-6.2 Sol, NVIDIA Nemotron 3.5 Super Text Preview and Claude Sonnet 5.5 requests. Atom accepts an image, creates/runs a file, switches providers, reopens SQLite and switches back. Seven installed adapter/loader hashes match that revision. The optional `nooa_usage_report` skill did not resolve and was omitted.
+
+**The newest pinned snapshot's sandbox/terminal rerun is blocked:** the shared sandbox service hangs on `sbx ls -q`, with both ordinary and isolated state. The initial image pull separately hit an unavailable Docker Hub authentication service; the successful preceding build used the cached exact base via `--pull never`. Test clients were stopped; shared services were left running. The newest local full suite, provider matrix, legacy sessions and Atom switching passed, but no latest-snapshot sandbox or terminal pass is claimed. The earlier installed results above are explicitly for **769de0886**. No installer release was published.
 
 ## Reproduce
 
@@ -58,14 +63,11 @@ NOOA_MODEL_CONFIG=/path/to/model_config.yaml \
 NOOA_MODEL_CONFIG=/path/to/live-models.yaml NOOA_INTEGRATION_GOOGLE=1 \
   NOOA_INTEGRATION_ENV_FILE=/path/to/.env \
   uv run python experiments/llm_adapter_integration/live_checks.py
-NOOA_LIVE_TESTS=1 uv run --env-file /path/to/.env python -m pytest \
-  -m live tests/llm/live/test_live_gemini_hub.py
+uv run python experiments/llm_adapter_integration/validate_installer_preset.py /path/to/patched-installer
 ```
 
-The live runner expects aliases `openai-chat`, `openai-responses`, `anthropic`, `litellm-chat`, `litellm-responses`, `nvidia-text` and optional `gemini`. The first and last accept images; `nvidia-text` deliberately declares no media. Provider credentials remain in the environment and are not recorded. Evidence logs are local under `/tmp/nooa-integration-evidence-2026-12-18`.
+The live runner expects aliases `openai-chat`, `openai-responses`, `anthropic`, `litellm-chat`, `litellm-responses`, `nvidia-text`, and optional `gemini`. The first and last accept images; `nvidia-text` deliberately declares no media. Quickstart 13 needs a `vision` alias. For 16 on the Hub, set `DECISION_ADAPTER=openai-decisions`, `DECISION_ENDPOINT=https://inference-api.nvidia.com/v1/decisions`, `DECISION_MODEL=nvidia/alexwortega/openjev-4b`, and `DECISION_API_KEY_ENV=NVIDIA_INFERENCE_API_KEY`.
 
-Quickstart 13 needs a `vision` alias. For 16 on the Hub, set `DECISION_ADAPTER=openai-decisions`, `DECISION_ENDPOINT=https://inference-api.nvidia.com/v1/decisions`, `DECISION_MODEL=nvidia/alexwortega/openjev-4b`, and `DECISION_API_KEY_ENV=NVIDIA_INFERENCE_API_KEY`.
+Copy `installed_checks.py` and the valid quickstart image into a disposable workspace, select `run --sbx --pr 813`, then run the check with the installed runtime-slot Python through `nooa-atom shell`. System `python3` in that shell does not contain NOOA. For Roy with the local installer patch, set `NOOA_ATOM_LAUNCHER` to that patched CLI too; otherwise it starts the normally installed host CLI.
 
-[installer-compat.patch](installer-compat.patch) is a separate, unreleased installer change. Copy `installed_checks.py` and the valid quickstart `test_image.png` into a disposable workspace, select `run --sbx --pr 813`, then run the check with the installed runtime-slot Python through `nooa-atom shell`. System `python3` in that shell does not contain NOOA.
-
-The native live routes use OpenAI `gpt-4.1-mini`, Claude Haiku 5.5 (Messages on the NVIDIA Hub), NVIDIA Nemotron 3.5 Super VL, and Gemini 4 Neon (Vertex route on the Hub). Installed curated aliases use GPT-6.2 Sol, Nemotron 3.5 Super Text Preview and Claude Sonnet 5.5. These are actual model requests, not mock-only checks.
+Credentials remain in environment/private installer storage. Local raw logs are under `/tmp/nooa-integration-evidence-2026-12-18`; the final pinned run is in its `final-snapshot` directory.

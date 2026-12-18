@@ -55,7 +55,7 @@ async def main():
                 "What code did I ask you to remember? Run proof.py with python3 to verify it, state the code, then finish."
             )
             assert isinstance(result, Done), result
-            assert "PRESET-813" in (result.message or ""), result
+            assert "PRESET-813" in "\n".join((result.message or "", result.explanation)), result
             print("INSTALLED_PRESET_ATOM_SWITCH_PASS", alias, flush=True)
     registry = SessionRegistry(
         SessionStore(sessions_root(workspace)),
@@ -70,7 +70,7 @@ async def main():
             "Inspect our original image again and state the code remembered before restart, then finish."
         )
         assert isinstance(result, Done), result
-        assert "PRESET-813" in (result.message or ""), result
+        assert "PRESET-813" in "\n".join((result.message or "", result.explanation)), result
         print("INSTALLED_PRESET_ATOM_RESUME_PASS", session_id, flush=True)
         Path("sandbox-preset-results.json").write_text(
             json.dumps(

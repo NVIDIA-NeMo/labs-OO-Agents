@@ -78,7 +78,9 @@ async def test_discover_falls_back_to_v1_for_a_root_and_uses_the_given_key(monke
         return httpx.Response(200, json={"data": [{"id": "model-b"}, {"id": "model-a"}]})
 
     mock_http(monkeypatch, handle)
-    found = await connect.discover("https://api.test", listing=listing, api_key="fake-temporary-secret")
+    found = await connect.discover(
+        "https://api.test", listing=listing, api_key="fake-temporary-secret"
+    )
     assert found.base_url == "https://api.test/v1"
     assert [model["id"] for model in found.models] == ["model-a", "model-b"]
     assert found.request_count == len(requests) == 2
@@ -557,14 +559,18 @@ async def test_server_details_reuses_the_listing_and_reads_the_litellm_group(mon
 )
 async def test_group_limits_only_tighten(monkeypatch, values, expected):
     calls = litellm_server(monkeypatch, group={**GROUP, **values})
-    details = await connect.server_details(BASE, LITELLM_MODEL, api_key="fake-work-key", litellm=True)
+    details = await connect.server_details(
+        BASE, LITELLM_MODEL, api_key="fake-work-key", litellm=True
+    )
     assert (details.model["max_input_tokens"], details.model["max_output_tokens"]) == expected
     assert len(calls) == details.requests == 3
 
 
 async def test_a_server_that_is_not_litellm_sends_no_key_to_the_group(monkeypatch):
     calls = litellm_server(monkeypatch, schema={"openapi": "3.1.0", "info": {"title": "Other"}})
-    details = await connect.server_details(BASE, LITELLM_MODEL, api_key="fake-work-key", litellm=True)
+    details = await connect.server_details(
+        BASE, LITELLM_MODEL, api_key="fake-work-key", litellm=True
+    )
     assert [request.url.path for request in calls] == ["/v1/models", "/openapi.json"]
     assert details.requests == 2
     assert "LiteLLM" in details.notices[0]
