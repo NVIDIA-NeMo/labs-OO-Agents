@@ -139,6 +139,10 @@ class CompactionRecord:
     # For a failed attempt: the SummaryFailed event's fields (reason, finish_reason, usage,
     # tool calls, retry, failure count, exception). None for an applied compaction.
     failure: dict[str, Any] | None = None
+    # The runtime fallback that made an applied compaction (``Summary.reason``): "context_guard"
+    # (archived before sending a request that would not fit the window) or "context_error" (archived
+    # after the provider rejected the request as too long). None otherwise.
+    reason: str | None = None
 
 
 @dataclass(slots=True)
@@ -180,7 +184,13 @@ class GymEpisode:
             source = replace(
                 self, model_calls=[replace(call, request={}) for call in self.model_calls]
             )
-        return json.dumps(asdict(source), default=default)
+        data = asdict(source)
+        for record in data["compactions"]:
+            # Older readers build CompactionRecord(**record) without a ``reason`` field:
+            # write it only when set, so episodes without runtime fallbacks stay readable.
+            if record.get("reason") is None:
+                record.pop("reason", None)
+        return json.dumps(data, default=default)
 
     @classmethod
     def from_json(cls, text: str) -> GymEpisode:
@@ -1146,6 +1156,7 @@ class _ToolHooks:
                 at=time.time(),
                 helper_response_id=helper,
                 helper_usage=_response_usage(call),
+                reason=getattr(summary, "reason", None),
             )
         )
 
