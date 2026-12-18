@@ -108,7 +108,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx2
 from google import genai
@@ -323,6 +323,18 @@ class GoogleGenAIAdapter:
     don't allow. ``http_client`` and ``sync_http_client`` replace the SDK's
     own ``httpx2`` clients (shared pools, tests); the adapter never closes them.
     """
+
+    connection_settings: ClassVar[tuple[str, ...]] = (
+        "api_key_env",
+        "access_token_env",
+        "vertexai",
+        "project",
+        "location",
+        "base_url",
+        "api_version",
+        "headers",
+    )
+    """Settings whose values give a load its own connections and limiter key."""
 
     def __init__(
         self,
