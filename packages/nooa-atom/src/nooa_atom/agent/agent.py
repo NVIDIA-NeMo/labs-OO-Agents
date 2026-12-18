@@ -64,6 +64,7 @@ with hidden:
     from nooa.strategies.codeact import current_cell_tag
     from nooa.strategy_validation import InvariantError
     from nooa.tools import TodoManager
+    from nooa.tools.shell_lifecycle import shell_service_scope
     from nooa.tools.shell_tools import FileWrite, Match
     from nooa_atom.agent import work_shell
     from nooa_atom.agent.base import _ATOM_VIEW, AtomAgentBase, session_title_request  # noqa: F401
@@ -492,7 +493,9 @@ def require_settled_work(agent: Any, result: Any, call: Any) -> None:
     """Unattended turns: ``Done`` leaves no running command, task or request behind.
 
     Idle resources (an open shell or kept subagent with nothing in flight)
-    may stay; the session closes them.
+    may stay; the session closes them. Under a host's
+    ``preserve_background_services()`` scope the refusal also says how to
+    leave a server running for after the turn.
     """
     if not isinstance(result, (Done, TaskResult)):
         return
@@ -500,10 +503,18 @@ def require_settled_work(agent: Any, result: Any, call: Any) -> None:
     if live:
         names = ", ".join(repr(name) for name in live)
         finished = type(result).__name__
+        # Refused under a service scope too: closing the session cancels a job, which stops
+        # its command; only a Shell's background processes are left for the host.
+        services = (
+            " Jobs stop when you finish; a Shell's background processes stay up. Run a server "
+            "that must still answer after you finish with `await sh.run('cmd > cmd.log 2>&1 &')`."
+            if shell_service_scope.get() is not None
+            else ""
+        )
         raise InvariantError(
             f"{finished} while work still runs: {names}. Await it, cancel it "
             "(await self.jobs.get(name).cancel()), or return Waiting(on=[...]) until it "
-            "delivers. Idle shells and subagents may stay open."
+            "delivers. Idle shells and subagents may stay open." + services
         )
 
 
