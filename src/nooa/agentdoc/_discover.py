@@ -259,13 +259,16 @@ def _extract_types_from_field(
     # e.g., WorkerAgent = WorkerAgent where the value IS a class
     if field_name in cls.__dict__:
         value = cls.__dict__[field_name]
-        if isinstance(value, type) and _is_custom_type(value):
-            discovered.add(value)
-        elif not isinstance(value, type) and not callable(value):
-            # Instance attribute - check its type
-            value_type = type(value)
-            if _is_custom_type(value_type):
-                discovered.add(value_type)
+        try:
+            if isinstance(value, type) and _is_custom_type(value):
+                discovered.add(value)
+            elif not isinstance(value, type) and not callable(value):
+                # Instance attribute - check its type
+                value_type = type(value)
+                if _is_custom_type(value_type):
+                    discovered.add(value_type)
+        except Exception:  # noqa: BLE001 - a missing-dependency placeholder raises on inspection
+            pass
 
     # 3. Check __init__ for instance attribute annotations
     # This is handled by looking at the type_info fields which already include __init__ fields
