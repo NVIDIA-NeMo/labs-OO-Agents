@@ -1486,6 +1486,65 @@ async def test_an_exception_during_cleanup_keeps_the_timeout_classification(tmp_
     assert episode.runtime["teardown"].startswith("error: RuntimeError: teardown failed")
 
 
+def test_model_call_settings_come_from_the_payload():
+    from nooa_bench.gym_worker import _model_call_settings
+
+    assert _model_call_settings({}) == (None, None)
+    http_config, retry_config = _model_call_settings(
+        {"model_call": {"read_timeout_seconds": 7200, "retries": 0}}
+    )
+    # The request is not streamed, so the read timeout is the whole generation's limit, and no
+    # other ceiling cuts it short.
+    assert http_config.read_timeout == 7200.0 and http_config.request_timeout is None
+    # 0 stops re-sends after timeouts and server errors; a rate limit is still waited out.
+    assert retry_config.max_retries == 0 and retry_config.rate_limit_extra_retries > 0
+    assert _model_call_settings({"model_call": {"retries": 2}})[0] is None
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"read_timeout_seconds": 0},
+        {"read_timeout_seconds": "600"},
+        {"read_timeout_seconds": True},
+        {"retries": -1},
+        {"retries": 1.5},
+        {"timeout": 5},
+        [600],
+    ],
+)
+def test_model_call_settings_that_cannot_be_applied_are_refused(settings):
+    from nooa_bench.gym_worker import _model_call_settings
+
+    with pytest.raises(ValueError, match="model_call"):
+        _model_call_settings({"model_call": settings})
+
+
+async def test_the_episode_client_gets_the_callers_retry_and_timeout_settings():
+    from nooa.unifiedllm import HttpConfig, RetryConfig
+
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    clients = []
+    try:
+        episode = await run_gym_episode(
+            lambda llm: (
+                clients.append(llm)
+                or ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok"))
+            ),
+            lambda agent: agent.solve("say hi"),
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            http_config=HttpConfig(read_timeout=7200, request_timeout=None),
+            retry_config=RetryConfig(max_retries=0),
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "completed", episode.error
+    assert clients[0].retry_config.max_retries == 0
+    assert clients[0]._http_config.read_timeout == 7200
+
+
 def test_checkpoint_then_cancel_cancels_even_when_the_write_fails(capsys):
     from nooa_bench.gym_worker import _checkpoint_then_cancel
 

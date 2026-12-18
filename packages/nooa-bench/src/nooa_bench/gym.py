@@ -58,7 +58,7 @@ from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
 from nooa.skill import Skill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import HttpConfig, ResponsesClient, Tool
+from nooa.unifiedllm import HttpConfig, ResponsesClient, RetryConfig, Tool
 
 __all__ = [
     "GymEpisode",
@@ -1417,6 +1417,7 @@ async def run_gym_episode(
     model_name: str = "gym-policy",
     max_policy_calls: int | None = None,
     http_config: HttpConfig | None = None,
+    retry_config: RetryConfig | None = None,
     extra_headers: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
     resource_cookies: dict[str, str] | None = None,
@@ -1466,6 +1467,7 @@ async def run_gym_episode(
         api_key="nemo-gym",
         extra_headers=dict(extra_headers or {}),
         http_config=http_config or HttpConfig(read_timeout=600, request_timeout=None),
+        retry_config=retry_config,
         max_policy_calls=max_policy_calls,
         records=model_calls,
         context_window=context_window,

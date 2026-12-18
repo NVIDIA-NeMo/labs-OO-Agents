@@ -37,6 +37,12 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   ``context_window``, ``replay_reasoning``, ``media_inputs``, ``sampling``: the model seam.
   ``sampling`` holds the request fields sent on every policy call (``temperature``, ``top_p``,
   ``max_output_tokens``, ``reasoning``).
+* ``model_call``: how the worker's own client treats one model request, ``{"read_timeout_seconds":
+  ..., "retries": ...}``, both optional. The request is not streamed, so the read timeout bounds
+  the whole generation; without it the worker gives up on a request after 600 s. ``retries`` is
+  how often the client sends a request again after a failure that is not a rate limit (a
+  timeout, a lost connection, a 5xx); without it NOOA's default applies. A caller whose model
+  server already sends requests again sets it to 0, so a request is not repeated on both sides.
 
 When the sandbox supervisor stops the worker at the agent's time budget it sends
 SIGTERM and waits a short grace period before SIGKILL. The worker uses that window
@@ -75,6 +81,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from nooa.unifiedllm import HttpConfig, RetryConfig
 from nooa_bench.gym import (
     GymEpisode,
     accepts_attachments,
@@ -294,6 +301,27 @@ def _enable_artifacts(payload: dict[str, Any]) -> dict[str, str]:
 PAYLOAD_VERSION = 1
 
 
+def _model_call_settings(payload: dict[str, Any]) -> tuple[HttpConfig | None, RetryConfig | None]:
+    """The client settings the payload's ``model_call`` asks for; ``None`` leaves the default."""
+    settings = payload.get("model_call")
+    if settings is None:
+        return None, None
+    if not isinstance(settings, dict) or set(settings) - {"read_timeout_seconds", "retries"}:
+        raise ValueError("model_call takes 'read_timeout_seconds' and 'retries' only")
+    http_config = retry_config = None
+    timeout = settings.get("read_timeout_seconds")
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
+            raise ValueError("model_call.read_timeout_seconds must be a positive number")
+        http_config = HttpConfig(read_timeout=float(timeout), request_timeout=None)
+    retries = settings.get("retries")
+    if retries is not None:
+        if type(retries) is not int or retries < 0:
+            raise ValueError("model_call.retries must be a whole number, 0 or more")
+        retry_config = RetryConfig(max_retries=retries)
+    return http_config, retry_config
+
+
 async def run_payload(
     payload: dict[str, Any],
     output_path: Path,
@@ -432,6 +460,7 @@ async def run_payload(
     # Only the supervisor's SIGTERM (sent at the agent's time budget) makes a cancelled run a
     # `timeout_exceeded` episode. Any other cancellation, and SIGINT, propagate and leave no result,
     # so they stay failures on the Gym side instead of becoming a gradable timeout.
+    http_config, retry_config = _model_call_settings(payload)
     stop: dict[str, str | None] = {"signal": None}
     render: list = []  # filled by run_gym_episode once the run starts
     run = asyncio.current_task()
@@ -554,6 +583,8 @@ async def run_payload(
             model_url=payload["model_url"],
             model_name=payload.get("model_name", "gym-policy"),
             max_policy_calls=payload.get("max_policy_calls"),
+            http_config=http_config,
+            retry_config=retry_config,
             extra_headers=payload.get("headers") or {},
             # A copy: the episode writes the model server's cookies back into its mapping, and
             # a caller that reuses one payload for several episodes must not carry them over.
