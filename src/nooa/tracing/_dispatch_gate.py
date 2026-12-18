@@ -77,7 +77,27 @@ class DispatchGate:
             self._idle.wait_for(lambda: not self._switching)
             self._active += 1
         try:
-            self._dispatch(span)
+            if isinstance(self._multi, ConcurrentMultiSpanProcessor):
+                # The SDK may raise from one future before awaiting its
+                # siblings. Keep this admission until every submitted callback
+                # completes, including callbacks still about to enqueue a span.
+                futures = []
+                failure = None
+                try:
+                    for processor in self._multi._span_processors:
+                        futures.append(self._multi._executor.submit(processor.on_end, span))
+                except BaseException as exc:
+                    failure = exc
+                for future in futures:
+                    try:
+                        future.result()
+                    except BaseException as exc:
+                        if failure is None:
+                            failure = exc
+                if failure is not None:
+                    raise failure
+            else:
+                self._dispatch(span)
         finally:
             with self._idle:
                 self._active -= 1
@@ -184,6 +204,16 @@ class DispatchGate:
             inner = getattr(processor, "inner", processor)
             exporter = getattr(inner, "span_exporter", None)
             try:
+                if _terminal_batch(processor) is not None and not _stopped_and_drained_batch(
+                    processor
+                ):
+                    # An adopted SDK shutdown can be a no-op while its worker
+                    # still owns queued spans. Retain cleanup instead of closing
+                    # a foreign exporter too early or assuming it already closed.
+                    raise TimeoutError(
+                        "Terminal batch is still draining; tracing reconfiguration "
+                        "was not completed. Exporter cleanup remains pending"
+                    )
                 # SDK BatchSpanProcessor.shutdown returns immediately after
                 # its first attempt, even if the exporter shutdown raised.
                 target = (

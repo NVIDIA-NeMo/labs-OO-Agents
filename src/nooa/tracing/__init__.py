@@ -60,6 +60,7 @@ from nooa.tracing._hooks_impl import (
     set_agent_trace_name,
 )
 from nooa.tracing._journal_api import journal_llm_call
+from nooa.tracing._journal_file_exporter import JournalFileExporter
 from nooa.tracing._metadata import get_all_metadata
 from nooa.tracing._otlp_file_exporter import OtlpJsonFileExporter
 from nooa.tracing._otlp_http_exporter import OtlpJsonHttpExporter
@@ -348,14 +349,14 @@ def enable_tracing(
 
     # --- Already enabled: replace exporters on existing provider -----------
     if _enabled and _provider is not None:
-        _replace_exporters(_provider, exporters)
-        _print_trace_target(exporters, experiment or os.getenv("TRACE_EXPERIMENT"))
         # Re-register hooks in the current async context.
         # Hooks are stored in a ContextVar; loop.run_until_complete() creates a fresh
         # Task context from the calling thread each time, so hooks set in a previous
         # Task are invisible here.  Without this, task 2+ in a persistent subprocess
         # worker have no hooks → no AGENT/GENERATION spans.
         register_hooks_in_current_context()
+        _replace_exporters(_provider, exporters)
+        _print_trace_target(exporters, experiment or os.getenv("TRACE_EXPERIMENT"))
         return
 
     # --- First-time setup --------------------------------------------------
@@ -634,6 +635,13 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
                                 "Span processors changed during tracing reconfiguration; "
                                 "retry with fresh exporters"
                             )
+                        # Model-message callbacks use a separate writer registry.
+                        # Revoke old journal authority before publishing spans to
+                        # the replacement; previously admitted appends may finish.
+                        for processor in retiring:
+                            exporter = _span_exporter(processor)
+                            if isinstance(exporter, JournalFileExporter):
+                                exporter._writer._revoke_admission()
                         multi._span_processors = keep + tuple(prepared)
                     committed = True
 

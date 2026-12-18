@@ -74,6 +74,11 @@ class JournalFileWriter:
             ):
                 raise TimeoutError("Timed out draining retired journal writes")
 
+    def _revoke_admission(self) -> None:
+        """Stop later callback writes without waiting for already admitted appends."""
+        with self._idle:
+            self._closed = True
+
     def append(self, session_id: str | None, record: dict[str, Any]) -> bool:
         """Append one complete record without serializing unrelated session files."""
         with self._idle:

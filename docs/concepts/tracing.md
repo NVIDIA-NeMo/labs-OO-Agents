@@ -288,6 +288,9 @@ spans retain the same dispatcher. When first attaching NOOA to an externally
 configured provider, finish externally running processor callbacks before
 attachment; the gate cannot account for dispatches already in progress before
 it was installed. Direct calls to individual SDK processors bypass this gate.
+For a concurrent SDK dispatcher, admission stays active until every submitted
+span-end callback completes, even when an earlier callback raises; the original
+failure is then reported after its siblings finish.
 Retries share an unfinished batch flush, but require another flush if span
 dispatch reopened since that flush started. A previous drain cannot acknowledge
 spans admitted after a refused switch.
@@ -304,6 +307,9 @@ shutdown; cleanup success is not a prerequisite for a later replacement. Provide
 shutdown also tracks failed live processors. Cleanup retries the processor unless
 an SDK batch is known terminal and can only retry cleanup at the exporter.
 Concurrent SDK dispatchers retain parallel shutdown and track each failure.
+An adopted terminal batch with an active worker or queued spans remains tracked
+as unfinished cleanup until it has stopped and drained, including foreign
+exporters without a shutdown-status property.
 A successful
 switch closes the retired JSONL exporters before announcing the replacement
 destination. Pass fresh exporter instances when retrying.
@@ -315,8 +321,18 @@ deadline upward. `False` means callers should retry before relying on complete
 trace files. With no tracing provider, there is no pending work and it returns
 `True`.
 
+On an already enabled provider, `enable_tracing()` registers hooks in the calling
+context before attempting a replacement. A reported retirement failure therefore
+keeps that context instrumented while the committed replacement remains usable.
+
 Rejected-candidate cleanup attempts to release worker threads and journal
 subscriptions.
+Successful reconfiguration revokes each retiring journal writer's admission
+before publishing the replacement processor tuple. Later model-message callbacks,
+including those with captured writer references, cannot write to the old journal
+while earlier retirement work is delayed. A refused preflight leaves old journal
+admission open. Appends admitted before commit can finish normally.
+
 Journal shutdown revokes writer references already captured by callbacks and
 waits up to 30 seconds for admitted writes; a timeout keeps the writer revoked
 and direct shutdown reports the unfinished drain. Rejected-candidate cleanup

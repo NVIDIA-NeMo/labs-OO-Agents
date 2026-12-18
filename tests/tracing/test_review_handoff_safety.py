@@ -104,16 +104,44 @@ def test_positive_fractional_flush_budget_reaches_the_sdk(monkeypatch, remaining
     assert calls == [0]  # Preserve the positive remainder as a nonblocking SDK attempt.
 
 
-def test_empty_sdk_dispatcher_can_flush_with_one_millisecond():
+def test_empty_sdk_dispatcher_can_flush_with_one_millisecond(monkeypatch):
+    import nooa.tracing._dispatch_gate as gate_module
+
+    monkeypatch.setattr(gate_module, "monotonic_ns", lambda: 0)
     multi = SynchronousMultiSpanProcessor()
     DispatchGate(multi, threading.RLock())
     assert multi.force_flush(1) is True
 
 
 @pytest.mark.parametrize("fresh_result", [True, False, "error"])
-def test_reused_pending_flush_requires_a_fresh_ack_after_dispatch_reopens(fresh_result):
+def test_reused_pending_flush_requires_a_fresh_ack_after_dispatch_reopens(
+    monkeypatch, fresh_result
+):
+    import nooa.tracing._dispatch_gate as gate_module
+
     entered, release = threading.Event(), threading.Event()
     queue, calls = ["initial"], []
+    original_pending, created = gate_module._PendingFlush, []
+
+    class FirstWaitTimesOut:
+        def __init__(self, done):
+            self.done = done
+
+        def wait(self, timeout):
+            assert entered.wait(timeout=5), "worker never reached the controlled drain"
+            return False
+
+        def set(self):
+            self.done.set()
+
+    def pending_for_epoch(epoch):
+        pending = original_pending(epoch)
+        if not created:
+            pending.done = FirstWaitTimesOut(pending.done)
+        created.append(pending)
+        return pending
+
+    monkeypatch.setattr(gate_module, "_PendingFlush", pending_for_epoch)
 
     class Processor:
         def force_flush(self, timeout_millis):
@@ -135,11 +163,11 @@ def test_reused_pending_flush_requires_a_fresh_ack_after_dispatch_reopens(fresh_
     try:
         with pytest.raises(TimeoutError, match="reconfiguration was not completed"):
             with gate.quiesce(1):
-                gate.flush_before_handoff(processor, 25)
+                gate.flush_before_handoff(processor, 5_000)
         assert entered.is_set()
         gate.on_end("after-refusal")
         pending = gate._pending_flushes[processor]
-        done = pending.done
+        done = pending.done.done
 
         class ReleaseWhenJoined:
             def wait(self, timeout):
