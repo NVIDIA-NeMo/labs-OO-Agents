@@ -8,7 +8,7 @@ unless ``NOOA_LIVE_TESTS=1`` and ``OPEN_ROUTER_API_KEY`` are set. Run them
 with::
 
     NOOA_LIVE_TESTS=1 OPEN_ROUTER_API_KEY=... \
-        .venv/bin/python -m pytest -m live tests/llm/live -q
+        .venv/bin/python -m pytest -m live tests/llm/live -q --capture=tee-sys
 
 Each entry pins OpenRouter's upstream provider through the adapter's
 ``extra_body`` setting (``provider: {only: [...], allow_fallbacks: false}``),
@@ -30,12 +30,15 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
+from uuid import uuid4
 
 import httpx
 import pytest
-import yaml
 from pydantic import BaseModel
 
+from nooa import PredictStrategy, strategy
+from nooa.interactive import Done, InteractiveAgent
 from nooa.llm import (
     LLM,
     AuthError,
@@ -392,6 +395,9 @@ async def test_tool_loop_and_replay(adapter: str, name: str) -> None:
         if not calls:
             break
         called = True
+        for tool_call in calls:
+            assert tool_call.name == SECRET_TOOL.name
+            assert SecretArgs.model_validate_json(tool_call.arguments).name == "alpha"
         turns.append(
             Input(
                 parts=[
@@ -516,6 +522,9 @@ async def test_model_switch_keeps_history(
         calls = tool_calls(response)
         if not calls:
             break
+        for tool_call in calls:
+            assert tool_call.name == SECRET_TOOL.name
+            assert SecretArgs.model_validate_json(tool_call.arguments).name == "beta"
         turns.append(
             Input(
                 parts=[
@@ -597,6 +606,22 @@ PUZZLE = (
 )
 
 
+def _reasoning_sender(llm: LLM, adapter: str) -> tuple[Any, str, tuple[str, ...]]:
+    """Find the SDK call and reasoning field at the adapter's send boundary."""
+    if adapter == "litellm-chat":
+        import litellm
+
+        return litellm, "acompletion", ("reasoning_effort",)
+
+    client = llm._adapter._client
+    if adapter == "openai-chat":
+        return client.chat.completions, "create", ("reasoning_effort",)
+    if adapter == "openai-responses":
+        return client.responses, "create", ("reasoning", "effort")
+    assert adapter == "anthropic-messages"
+    return client.messages, "create", ("output_config", "effort")
+
+
 @pytest.mark.parametrize(
     ("adapter", "name", "low", "high", "settings"),
     [pytest.param(*lv, id=f"{lv[0]}-{lv[1]}") for lv in LEVELS],
@@ -604,15 +629,21 @@ PUZZLE = (
 async def test_reasoning_level_changes_the_request(
     adapter: str, name: str, low: str, high: str, settings: dict[str, Any]
 ) -> None:
-    tokens = {}
     for level in (low, high):
         capabilities = {"tools": True, "reasoning_levels": [low, high]}
         config = {"live": entry(adapter, MODELS[name], capabilities=capabilities, **settings)}
         llm = load_llm("live", config=config, reasoning_level=level, max_output_tokens=8192)
-        response = await call(llm, LLMRequest(turns=[Input(parts=[PUZZLE])]))
+        target, method, field = _reasoning_sender(llm, adapter)
+        with patch.object(target, method, wraps=getattr(target, method)) as send:
+            response = await call(llm, LLMRequest(turns=[Input(parts=[PUZZLE])]))
+        assert send.await_args_list
+        for attempt in send.await_args_list:
+            value = attempt.kwargs
+            for key in field:
+                value = value[key]
+            assert value == level
         assert response.usage is not None
-        tokens[level] = response.usage.reasoning_tokens
-    assert tokens[high] > tokens[low], tokens
+        print(f"\n{adapter}/{name} ({level}): {response.usage.reasoning_tokens} reasoning tokens")
 
 
 # ---- end to end: Connect, then Atom ----
@@ -682,57 +713,58 @@ ATOM_MODELS = {
 }
 
 
-def _atom_workspace(path: Path) -> Path:
-    config = path / ".nooa" / "model_config.yaml"
-    config.parent.mkdir(parents=True)
-    config.write_text(yaml.safe_dump({"models": ATOM_MODELS}, sort_keys=False))
-    return path
+class LiveSessionAgent(InteractiveAgent):
+    """Answer in text so a live model cannot execute commands on the test runner."""
+
+    @strategy(PredictStrategy())
+    async def handle(self, notification: dict[str, list]) -> Done:
+        """Answer the latest user message. Use prior turns when asked to recall something."""
+        ...
+
+
+def _atom_llm(alias: str, _workspace: Path, **settings: Any) -> LLM:
+    return load_llm(alias, config=ATOM_MODELS, **settings)
 
 
 @pytest.mark.timeout(1800)
 async def test_atom_session_switches_model_and_restores(tmp_path: Path) -> None:
     from nooa_atom import SessionOptions, SessionStore, open_tree
-    from nooa_atom.agent.factory import create_session_agent, default_llm_factory
-    from nooa_atom.session.loader import ATOM_AGENT
+    from nooa_atom.agent.factory import create_session_agent
     from nooa_atom.session.registry import SessionRegistry
-    from nooa_atom.session.store import sessions_root
 
-    from nooa.interactive import Done
-
-    workspace = _atom_workspace(tmp_path / "ws")
-    options = SessionOptions(workspace=workspace, agent_spec=ATOM_AGENT, model="live-a")
-    factory = default_llm_factory()
-    async with open_tree(options, llm_factory=factory) as tree:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    sessions_dir = tmp_path / "sessions"
+    options = SessionOptions(
+        workspace=workspace,
+        agent_spec=f"{LiveSessionAgent.__module__}:LiveSessionAgent",
+        model="live-a",
+        sessions_dir=sessions_dir,
+    )
+    first_code = uuid4().hex[:8]
+    second_code = uuid4().hex[:8]
+    async with open_tree(options, llm_factory=_atom_llm) as tree:
         root = tree.root
-        first = await root.prompt(
-            "Create hello.py that prints exactly: hi from live. Run it with python3 "
-            "and finish with its output."
-        )
+        first = await root.prompt(f"The first code is {first_code}. Reply with that code.")
         assert isinstance(first, Done), first
-        assert (workspace / "hello.py").exists()
+        assert first_code in (first.message or "").lower()
 
         await root.set_model("live-b")  # what /model does
-        second = await root.prompt(
-            "Change hello.py so it prints exactly: bye from live. Run it and finish "
-            "with its output."
-        )
+        second = await root.prompt(f"The second code is {second_code}. Reply with that code.")
         assert isinstance(second, Done), second
-        assert "bye from live" in (workspace / "hello.py").read_text()
+        assert second_code in (second.message or "").lower()
         assert root.info.model == "live-b"
         assert root.info.usage.input_tokens > 0
         print(f"\nAtom usage after the switch: {root.info.usage}")
         session_id = root.id
 
-    store = SessionStore(sessions_root(workspace))
-    registry = SessionRegistry(store, agent_factory=create_session_agent, llm_factory=factory)
+    store = SessionStore(sessions_dir)
+    registry = SessionRegistry(store, agent_factory=create_session_agent, llm_factory=_atom_llm)
     try:
         restored = await registry.load(session_id)
         assert restored.info.model == "live-b"
-        third = await restored.prompt(
-            "Without running anything: what did hello.py print first, before the change? "
-            "Finish with only that text."
-        )
+        third = await restored.prompt("What was the first code? Reply with that code.")
         assert isinstance(third, Done), third
-        assert "hi from live" in (third.message or "").lower()
+        assert first_code in (third.message or "").lower()
     finally:
         await registry.close_all()

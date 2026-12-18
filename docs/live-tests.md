@@ -10,7 +10,7 @@ default pytest options deselect that marker, and every test is skipped unless
 
 ```sh
 export OPEN_ROUTER_API_KEY=...   # your key; never write it into a file in the repo
-NOOA_LIVE_TESTS=1 .venv/bin/python -m pytest -m live tests/llm/live -q
+NOOA_LIVE_TESTS=1 .venv/bin/python -m pytest -m live tests/llm/live -q --capture=tee-sys
 ```
 
 Pick a subset with `-k`, for example `-k "plain_text and openai-chat"` or
@@ -42,11 +42,11 @@ Each case runs for every adapter (`openai-chat`, `openai-responses`,
 Other tests switch models mid-conversation (also across adapters) and check
 that the new model gets no reasoning data of the old one and the old one gets
 it back after switching back; check that a wrong key raises `AuthError` and
-an unknown model `BadRequest`; check that a higher reasoning level makes the
-model reason more; run `nooa connect` stage by stage (`find`, `check`,
-`save`) and call the saved entry; and run an Atom session that writes and
-runs a small script, switches its model as `/model` does, and is restored
-from disk.
+an unknown model `BadRequest`; check that the adapter sends the configured
+reasoning level and report the reasoning tokens it used; run `nooa connect`
+stage by stage (`find`, `check`, `save`) and call the saved entry; and run a
+headless Atom session with a text-only agent that switches its model as
+`/model` does and recalls an earlier turn after being restored from disk.
 
 ## Entries
 
