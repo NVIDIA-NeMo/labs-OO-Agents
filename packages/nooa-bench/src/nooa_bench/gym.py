@@ -1017,12 +1017,31 @@ class _ToolHooks:
         self.compactions = compactions if compactions is not None else []
         self._model_calls = model_calls if model_calls is not None else []
         self._open: dict[str, tuple[ToolCallRecord, str]] = {}
+        # The agent of every agent call, by the call's invocation id. The agents are kept so that
+        # the identity of one cannot pass to another while the episode runs.
+        self._agent_of: dict[str, Any] = {}
         self._watched: dict[int, Callable[[], None]] = {}
         self._execution_tokens: dict[int, Any] = {}
 
     def before_agent_call(self, *, call_id: str, agent: Any = None, **_: Any) -> Any:
         self._watch(agent)
+        if agent is not None:
+            self._agent_of[call_id] = agent
         return _current_invocation.set(call_id)
+
+    def root_invocations(self) -> frozenset[str]:
+        """The invocation ids of the root agent: the agent that made the first model call.
+
+        An agent call has an id of its own, so a root that takes several turns (Atom ends a turn
+        waiting and is called again) runs under several ids. They are one agent.
+        """
+        if not self._model_calls:
+            return frozenset()
+        first = self._model_calls[0].invocation_id
+        root = self._agent_of.get(first)
+        if root is None:
+            return frozenset({first})
+        return frozenset(i for i, agent in self._agent_of.items() if agent is root) | {first}
 
     def _watch(self, agent: Any) -> None:
         """Record every collapse on this agent's history, once per event manager."""
@@ -1199,12 +1218,17 @@ def _classify(exc: BaseException) -> tuple[str, str]:
 
 def _terminal(
     records: list[ModelCallRecord],
+    root_invocations: frozenset[str] = frozenset(),
 ) -> tuple[list[dict], list[dict], str | None]:
     """The root agent's last completed call: its conversation, the output items, and its response id.
 
     The root agent is the one that made the first model call. A sub-agent spawned later
     runs under its own invocation id and may finish after the root; its calls are
     captured like any other but never define the rollout's terminal response.
+
+    ``root_invocations`` names every invocation id of the root agent. A root that takes more than
+    one turn has one id per turn; without the others its first turn would be read as the whole
+    rollout. Empty means the first call's id alone.
     """
     # A summarizer's helper call is never the rollout's answer.
     done = [
@@ -1214,8 +1238,11 @@ def _terminal(
     ]
     if not done:
         return [], [], None
-    root = records[0].invocation_id
-    last = next((r for r in reversed(done) if r.invocation_id == root), done[-1])
+    roots = root_invocations | {records[0].invocation_id}
+    last = next((r for r in reversed(done) if r.invocation_id in roots), done[-1])
+    # The calls that belong to the same agent as ``last``: the root across its turns, or the one
+    # invocation of another agent when the root completed no call.
+    same = roots if last.invocation_id in roots else frozenset({last.invocation_id})
     history = last.request.get("input") or []
     if isinstance(history, str):
         history = [{"role": "user", "content": history}]
@@ -1226,7 +1253,7 @@ def _terminal(
     }
     collapsed: list[dict] = []
     for record in done:
-        if record is last or record.invocation_id != last.invocation_id:
+        if record is last or record.invocation_id not in same:
             continue
         earlier = record.request.get("input") or []
         for item in earlier if isinstance(earlier, list) else []:
@@ -1240,13 +1267,13 @@ def _terminal(
     seen = [
         item
         for record in done
-        if record.invocation_id == last.invocation_id
+        if record.invocation_id in same
         for item in (record.request.get("input") or [])
         if isinstance(record.request.get("input"), list)
     ]
     history = _with_cell_outputs([*collapsed, *history], seen)
     history = _with_reasoning(
-        history, [r for r in done if r is not last and r.invocation_id == last.invocation_id]
+        history, [r for r in done if r is not last and r.invocation_id in same]
     )
     output = list(last.response.get("output") or [])
     # Response output holds typed items only: policy-authored items and tool
@@ -1451,13 +1478,16 @@ async def run_gym_episode(
     stop_reason, error, return_value = "completed", None, None
     interrupted = "the agent was stopped before it finished"
     agent: Any = None
+    hooks: _ToolHooks | None = None
     required = policy_required
     gap_receipt: dict[str, Any] | None = None
 
     def render(
         stop: str, *, error: str | None = None, return_value: Any = None, verdict: bool = True
     ) -> GymEpisode:
-        output_items, conversation, terminal_response_id = _terminal(model_calls)
+        output_items, conversation, terminal_response_id = _terminal(
+            model_calls, hooks.root_invocations() if hooks is not None else frozenset()
+        )
         # A finished run's last tool calls ran, but no later request carried their outputs.
         answered = {
             item.get("call_id")

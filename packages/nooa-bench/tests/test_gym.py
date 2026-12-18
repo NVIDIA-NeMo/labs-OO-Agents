@@ -217,6 +217,52 @@ def test_terminal_falls_back_to_the_last_completed_call_when_the_root_never_fini
     assert _terminal(records)[2] == "c1"
 
 
+def test_terminal_follows_a_root_that_takes_more_than_one_turn():
+    """Each agent call has its own invocation id, so a root that is called again runs under a new
+    one. With only the first id, the first turn's last call would be read as the rollout's answer."""
+    final = [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}]
+    waiting = [{"type": "message", "content": [{"type": "output_text", "text": "waiting"}]}]
+    records = [
+        _record(
+            [{"role": "user", "content": "task"}], waiting, invocation="turn-1", response_id="r1"
+        ),
+        _record(
+            [{"role": "user", "content": "sub"}], waiting, invocation="child", response_id="c1"
+        ),
+        _record(
+            [{"role": "user", "content": "go on"}], final, invocation="turn-2", response_id="r2"
+        ),
+    ]
+    assert _terminal(records)[2] == "r1"  # what the first id alone gives
+    output, conversation, terminal = _terminal(records, frozenset({"turn-1", "turn-2"}))
+    assert terminal == "r2" and output == final
+    # The conversation is the root's own, across its turns, and never the child's.
+    texts = [item.get("content") for item in conversation if item.get("role") == "user"]
+    assert "go on" in texts and "sub" not in texts
+
+
+async def test_an_agent_called_twice_ends_at_its_second_turn():
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+
+    async def two_turns(agent):
+        await agent.solve("say hi")
+        return await agent.solve("say hi again")
+
+    try:
+        episode = await run_gym_episode(
+            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            two_turns,
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "completed", episode.error
+    assert len({call.invocation_id for call in episode.model_calls}) == 2  # one id per turn
+    assert episode.terminal_response_id == episode.model_calls[-1].response["id"]
+
+
 def test_episode_items_keep_typed_items_and_full_conversation():
     history = [
         {"role": "user", "content": "task"},
