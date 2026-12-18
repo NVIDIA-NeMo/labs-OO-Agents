@@ -14,6 +14,8 @@ from nooa_atom.benchmark_policy import POLICY
 from nooa_bench.gym import GymEpisode, _RecordingClient
 from nooa_bench.gym_worker import main
 
+from nooa.llm.testing import fake_llm
+
 DONE = "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='accepted'))"
 
 
@@ -102,7 +104,7 @@ async def wire(monkeypatch):
     def init(client, *args, **kwargs):
         original(client, *args, **kwargs)
         clients.append(client)
-        http = client._http.httpx_async
+        http = client._http
         transports.extend([http._transport, *[t for t in http._mounts.values() if t is not None]])
         mock = httpx.MockTransport(respond)
         http._transport = mock
@@ -689,10 +691,9 @@ async def test_worker_rejects_removed_namespace_selector_before_model_call(
 
 async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path, wire):
     from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
     from pydantic import BaseModel, Field
-
-    from nooa.unifiedllm import Tool
 
     class MessageArgs(BaseModel):
         text: str = Field(description="What to say to the user")
@@ -750,9 +751,8 @@ async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_th
     tmp_path, wire, monkeypatch, presentation
 ):
     from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
-
-    from nooa.unifiedllm import Tool
 
     monkeypatch.chdir(tmp_path)
 
@@ -820,9 +820,8 @@ async def test_an_orchestrating_root_is_told_that_the_tasks_tools_are_its_alone(
 ):
     """A worker the root delegates to has no ``self.task_tools``: the root has to know."""
     from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
-
-    from nooa.unifiedllm import Tool
 
     monkeypatch.chdir(tmp_path)
 
@@ -856,9 +855,8 @@ async def test_a_delegated_worker_is_told_that_it_does_not_have_the_tasks_tools(
     tmp_path, wire, monkeypatch
 ):
     from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
-
-    from nooa.unifiedllm import Tool
 
     monkeypatch.chdir(tmp_path)
 
@@ -953,9 +951,8 @@ async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
     tmp_path, wire, monkeypatch
 ):
     from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
-
-    from nooa.unifiedllm import Tool
 
     monkeypatch.chdir(tmp_path)
 
@@ -1014,7 +1011,7 @@ async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
 def test_a_harness_whose_turn_never_starts_leaves_no_directory_behind(tmp_path):
     from nooa_atom.gym import AtomHarness
 
-    harness = AtomHarness(object(), workdir=str(tmp_path))
+    harness = AtomHarness(fake_llm(), workdir=str(tmp_path))
     owned = harness._owned_root
     assert owned is not None and owned.exists()
     harness.discard()
@@ -1022,7 +1019,7 @@ def test_a_harness_whose_turn_never_starts_leaves_no_directory_behind(tmp_path):
     # A directory the caller supplied is the caller's.
     supplied = tmp_path / "sessions"
     supplied.mkdir()
-    AtomHarness(object(), workdir=str(tmp_path), sessions_dir=str(supplied)).discard()
+    AtomHarness(fake_llm(), workdir=str(tmp_path), sessions_dir=str(supplied)).discard()
     assert supplied.exists()
 
 
@@ -1031,7 +1028,7 @@ async def test_a_failed_receipt_update_for_task_images_leaves_no_directory_behin
 
     from nooa_atom.gym import AtomHarness
 
-    harness = AtomHarness(object(), workdir=str(tmp_path))
+    harness = AtomHarness(fake_llm(), workdir=str(tmp_path))
     owned = harness._owned_root
     assert owned is not None and owned.exists()
 
@@ -1049,7 +1046,7 @@ def test_an_unknown_presentation_is_refused():
     from nooa_atom.gym import AtomHarness
 
     with pytest.raises(ValueError, match="one of: prefix, index, skill, deferred"):
-        AtomHarness(object(), task_tools_presentation="banner")
+        AtomHarness(fake_llm(), task_tools_presentation="banner")
 
 
 _PNG = bytes.fromhex(

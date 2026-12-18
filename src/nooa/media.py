@@ -119,6 +119,16 @@ class Media:
             return self._data_url.split(",", 1)[1]
         return self._data_url
 
+    def base64_data(self) -> str:
+        """The base64 payload of inline content (a ``data:...;base64,`` URL).
+
+        Raises ``ValueError`` for a link or a data URL that is not base64.
+        """
+        header, comma, data = self._data_url.partition(",")
+        if not (comma and header[:5].lower() == "data:" and header.lower().endswith(";base64")):
+            raise ValueError(f"{type(self).__name__} content is not an inline base64 data URL")
+        return data
+
     @property
     def content_hash(self) -> str:
         """Short SHA-256 hash (8 hex chars) identifying this media's content."""
@@ -288,6 +298,11 @@ def _cell_names() -> dict[str, object]:
 
 
 def _register_cell_names() -> None:
+    """Register the media provider; :mod:`nooa.runtime.namespace_providers` calls this.
+
+    Not called at import: ``nooa.llm.types`` imports this module, and the
+    runtime package it would load here imports ``nooa.llm.types`` back.
+    """
     from nooa.runtime.namespace_providers import _register_builtin_provider
 
     _register_builtin_provider(
@@ -298,6 +313,3 @@ def _register_cell_names() -> None:
             "here `Image` is nooa.media.Image (e.g. Image.from_file(path)), not PIL.Image.",
         ),
     )
-
-
-_register_cell_names()

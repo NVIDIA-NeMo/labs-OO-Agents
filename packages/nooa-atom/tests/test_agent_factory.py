@@ -13,8 +13,8 @@ from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore
 
 from nooa.interactive import Done
+from nooa.llm.testing import fake_llm
 from nooa.storage import InMemoryStorageManager
-from nooa.unifiedllm import FakeLLMClient
 
 TIMEOUT = 30
 
@@ -71,7 +71,7 @@ async def _close(agent):
 
 
 async def test_the_registry_builds_a_workspace_atom_agent_by_default(workspace, sessions_dir):
-    llm = FakeLLMClient()
+    llm = fake_llm()
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
     try:
         root = await registry.create(
@@ -93,7 +93,7 @@ async def test_the_mcp_and_skills_controls_are_installed_without_a_host(workspac
     """/mcp approve is what MCPApprovalRequired tells the user to run: it must exist."""
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
     try:
-        root = await registry.create(_options(workspace, sessions_dir, llm=FakeLLMClient()))
+        root = await registry.create(_options(workspace, sessions_dir, llm=fake_llm()))
         names = {command.name for command in root.commands()}
         assert {"mcp", "skills"} <= names
         result = await root._agent.slash_commands.invoke("mcp", "status")
@@ -103,7 +103,7 @@ async def test_the_mcp_and_skills_controls_are_installed_without_a_host(workspac
 
 
 async def test_the_factory_installs_the_skills_and_mcp_controls(workspace):
-    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=FakeLLMClient())
+    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=fake_llm())
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
         assert {"mcp", "skills"} <= {c.name for c in agent.slash_commands.commands()}
@@ -131,7 +131,7 @@ async def test_a_mistyped_setting_does_not_abort_session_creation(workspace, ses
     try:
         with caplog.at_level("WARNING"):
             root = await registry.create(
-                _options(workspace, sessions_dir, llm=FakeLLMClient(), agent_spec=PUBLIC_ATOM_SPEC)
+                _options(workspace, sessions_dir, llm=fake_llm(), agent_spec=PUBLIC_ATOM_SPEC)
             )
         assert type(root._agent) is AtomAgent
         assert root._agent.cwd == workspace.resolve()
@@ -146,7 +146,7 @@ async def test_workspace_settings_reach_the_agent(workspace):
     (workspace / ".nooa" / "settings.yaml").write_text(
         "atom:\n  summarization:\n    policy: none\n"
     )
-    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=FakeLLMClient())
+    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=fake_llm())
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
         assert agent.get_summarization_status()["policy"] == "none"
@@ -162,7 +162,7 @@ async def test_a_kwargs_forwarding_subclass_gets_the_real_workspace(workspace):
     """
     (workspace / "forwarding.py").write_text(_FORWARDING_AGENT)
     options = SessionOptions(
-        workspace=workspace, agent_spec="./forwarding.py:ForwardingAgent", llm=FakeLLMClient()
+        workspace=workspace, agent_spec="./forwarding.py:ForwardingAgent", llm=fake_llm()
     )
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
@@ -201,7 +201,7 @@ class OwnCwd(InteractiveAgent):
 async def test_a_narrow_subclass_keeps_the_workspace_wiring_and_is_warned(workspace, caplog):
     (workspace / "narrow.py").write_text(_NARROW_AGENT)
     options = SessionOptions(
-        workspace=workspace, agent_spec="./narrow.py:NarrowAgent", llm=FakeLLMClient()
+        workspace=workspace, agent_spec="./narrow.py:NarrowAgent", llm=fake_llm()
     )
     with caplog.at_level("WARNING", logger="nooa_atom.agent.factory"):
         agent = create_session_agent(options, InMemoryStorageManager())
@@ -226,14 +226,14 @@ async def test_a_narrow_subclass_keeps_the_workspace_wiring_and_is_warned(worksp
 
 def test_an_unrelated_agent_keeps_its_own_cwd_and_summarization(workspace):
     (workspace / "own.py").write_text(_OWN_CWD_AGENT)
-    options = SessionOptions(workspace=workspace, agent_spec="./own.py:OwnCwd", llm=FakeLLMClient())
+    options = SessionOptions(workspace=workspace, agent_spec="./own.py:OwnCwd", llm=fake_llm())
     agent = create_session_agent(options, InMemoryStorageManager())
     assert agent.my_cwd == "/opt/mydata"
 
 
 def test_kwargs_are_not_forced_on_an_unrelated_agent(workspace):
     (workspace / "unrelated.py").write_text(_UNRELATED_AGENT)
-    llm = FakeLLMClient()
+    llm = fake_llm()
     options = SessionOptions(workspace=workspace, agent_spec="./unrelated.py:Unrelated", llm=llm)
     agent = create_session_agent(options, InMemoryStorageManager())
     assert type(agent).__name__ == "Unrelated"
@@ -254,7 +254,7 @@ def test_legacy_agent_specs_load_the_moved_class(spec):
     assert load_agent_class(spec) is AtomAgent
 
 
-async def test_a_child_with_another_model_gets_its_own_client(workspace, sessions_dir):
+async def test_a_child_with_another_model_loads_its_own(workspace, sessions_dir):
     models = ModelFactory({"other": [[cell(CHILD_RESULT)]]})
     registry = SessionRegistry(
         SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=models
@@ -274,14 +274,6 @@ async def test_a_child_with_another_model_gets_its_own_client(workspace, session
         assert [alias for alias, _ in models.calls] == ["other"]
         [child] = registry.children(root.id)
         assert child.model == "other"
-
-        # The child's session created that client, so it closes it; the
-        # throwaway child is closed in the background after its result.
-        async def closed():
-            while not models.made[0].closed:
-                await asyncio.sleep(0.01)
-
-        await asyncio.wait_for(closed(), TIMEOUT)
     finally:
         await registry.close_all()
 
@@ -290,14 +282,14 @@ async def test_stale_memory_context_is_dropped_after_a_reload(workspace, session
     """Keys an older snapshot carries are gone after load (restore is additive)."""
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
     try:
-        root = await registry.create(_options(workspace, sessions_dir, llm=FakeLLMClient()))
+        root = await registry.create(_options(workspace, sessions_dir, llm=fake_llm()))
         session_id = root.id
         root._agent.context["memory_system"] = "stale memory prompt"
         root._agent.context["recalled_memories"] = "stale recall"
         root._checkpoint()
         await root.wait_for_checkpoint()
         await registry.close(session_id)
-        loaded = await registry.load(session_id, llm=FakeLLMClient())
+        loaded = await registry.load(session_id, llm=fake_llm())
         assert "memory_system" not in loaded._agent.context
         assert "recalled_memories" not in loaded._agent.context
     finally:
@@ -333,7 +325,7 @@ async def test_skills_are_configured_before_and_stale_context_dropped_after_a_re
 
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
     try:
-        root = await registry.create(_options(workspace, sessions_dir, llm=FakeLLMClient()))
+        root = await registry.create(_options(workspace, sessions_dir, llm=fake_llm()))
         session_id = root.id
         root._checkpoint()
         await root.wait_for_checkpoint()
@@ -341,7 +333,7 @@ async def test_skills_are_configured_before_and_stale_context_dropped_after_a_re
         monkeypatch.setattr(factory, "configure_session_skills", spy_configure)
         monkeypatch.setattr(SQLiteStorageManager, "restore_snapshot", spy_restore)
         monkeypatch.setattr(atom_options, "drop_stale_memory_context", spy_cleanup)
-        await registry.load(session_id, llm=FakeLLMClient())
+        await registry.load(session_id, llm=fake_llm())
         assert order == ["configure", "restore", "cleanup"]
     finally:
         await registry.close_all()
@@ -361,13 +353,13 @@ async def test_a_restore_that_skips_a_context_block_leaves_a_note(
 
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
     try:
-        root = await registry.create(_options(workspace, sessions_dir, llm=FakeLLMClient()))
+        root = await registry.create(_options(workspace, sessions_dir, llm=fake_llm()))
         session_id = root.id
         root._checkpoint()
         await root.wait_for_checkpoint()
         await registry.close(session_id)
         monkeypatch.setattr(SQLiteStorageManager, "restore_snapshot", partial_restore)
-        await registry.load(session_id, llm=FakeLLMClient())
+        await registry.load(session_id, llm=fake_llm())
         expected = "context:note (DeserializationError: not restorable)"
         [note] = [
             e.content for e in registry.store.load_transcript(session_id) if expected in e.content
@@ -378,20 +370,56 @@ async def test_a_restore_that_skips_a_context_block_leaves_a_note(
         await registry.close_all()
 
 
-def test_the_default_llm_factory_uses_the_workspace_default_model(workspace, monkeypatch):
+def test_the_default_llm_factory_chooses_the_default_model_as_acp_does(workspace, monkeypatch):
     import nooa_atom.agent.factory as factory
 
+    monkeypatch.delenv("NOOA_MODEL", raising=False)
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(workspace / "package-project"))
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(workspace / "user"))
+    monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
     (workspace / ".nooa").mkdir()
-    (workspace / ".nooa" / "settings.yaml").write_text("atom:\n  default_model: ws-model\n")
-    built: list[str] = []
-    monkeypatch.setattr(
-        factory, "workspace_llm_client", lambda alias, workspace: built.append(alias) or alias
+    (workspace / ".nooa" / "model_config.yaml").write_text(
+        "models:\n"
+        "  first:\n    adapter: openai-chat\n    model: first-model\n"
+        "  second:\n    adapter: openai-chat\n    model: second-model\n"
     )
+    built: list[tuple[str, dict]] = []
+
+    def fake_load(alias, workspace, **settings):
+        built.append((alias, settings))
+        return alias
+
+    monkeypatch.setattr(factory, "load_workspace_llm", fake_load)
     make = default_llm_factory()
-    assert make(None, workspace) == "ws-model"
-    assert make("named", workspace) == "named"
-    assert default_llm_factory(workspace_default="fixed")(None, workspace) == "fixed"
-    assert built == ["ws-model", "named", "fixed"]
+    assert make(None, workspace) == "first", "the workspace's first alias"
+    assert make("named", workspace, reasoning_level="high") == "named"
+    (workspace / ".nooa" / "settings.yaml").write_text("atom:\n  default_model: second\n")
+    assert make(None, workspace) == "second", "the saved atom.default_model"
+    monkeypatch.setenv("NOOA_MODEL", "third")
+    assert default_llm_factory()(None, workspace) == "third", "NOOA_MODEL wins"
+    assert [alias for alias, _ in built] == ["first", "named", "second", "third"]
+    assert built[1][1] == {"reasoning_level": "high", "max_output_tokens": None}
+
+
+def test_the_default_llm_factory_has_no_built_in_model(workspace, monkeypatch):
+    from nooa.llm import ConfigError
+
+    monkeypatch.delenv("NOOA_MODEL", raising=False)
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(workspace / "package-project"))
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(workspace / "user"))
+    monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
+    with pytest.raises(ConfigError, match="no model configured"):
+        default_llm_factory()(None, workspace)
+
+
+def test_without_any_default_the_factory_refuses_to_guess(workspace, monkeypatch):
+    import nooa_atom.agent.factory as factory
+
+    from nooa.llm import ConfigError
+
+    make = factory.WorkspaceLLMFactory()
+    with pytest.raises(ConfigError, match="no model configured"):
+        make(None, workspace)
 
 
 async def test_a_host_registry_builds_the_workspace_default_model(
@@ -399,35 +427,35 @@ async def test_a_host_registry_builds_the_workspace_default_model(
 ):
     """default_llm_factory() as the registry's llm_factory, for a session without a model."""
     import nooa_atom.agent.factory as factory
-    from atom_test_agents import TrackedLLM
 
+    from nooa.llm.testing import fake_llm
+
+    monkeypatch.delenv("NOOA_MODEL", raising=False)
+    monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(workspace / "package-project"))
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(workspace / "user"))
     (workspace / ".nooa").mkdir()
-    (workspace / ".nooa" / "settings.yaml").write_text("atom:\n  default_model: ws-model\n")
-    built: list[TrackedLLM] = []
+    (workspace / ".nooa" / "model_config.yaml").write_text(
+        "models:\n  ws-model:\n    adapter: openai-chat\n    model: ws-model\n"
+    )
+    built: list[tuple[str, object]] = []
 
-    def fake_client(alias, workspace):
-        built.append(TrackedLLM(alias, []))
-        return built[-1]
+    def fake_load(alias, workspace, **settings):
+        built.append((alias, fake_llm(model=f"provider/{alias}", strict=False)))
+        return built[-1][1]
 
-    monkeypatch.setattr(factory, "workspace_llm_client", fake_client)
-    make = default_llm_factory()
-    aliases: list[str | None] = []
-
-    def spy(alias, path):
-        aliases.append(alias)
-        return make(alias, path)
-
+    monkeypatch.setattr(factory, "load_workspace_llm", fake_load)
     registry = SessionRegistry(
-        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=spy
+        SessionStore(sessions_dir),
+        agent_factory=create_session_agent,
+        llm_factory=default_llm_factory(),
     )
     try:
         root = await registry.create(_options(workspace, sessions_dir))
-        assert aliases == [None]
-        [client] = built
-        assert client.alias == "ws-model"
-        assert root._agent.llm is client
-        assert root.info.model == "ws-model"
-        await registry.close(root.id)
-        assert client.closed is True
+        [(alias, llm)] = built
+        assert alias == "ws-model"
+        assert root._agent.llm is llm
+        assert root.info.model == "ws-model"  # the session keeps the alias
+        assert root._agent.llm.model == "provider/ws-model"  # the LLM, the provider id
     finally:
         await registry.close_all()

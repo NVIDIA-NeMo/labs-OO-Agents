@@ -12,14 +12,14 @@ Tests the interactions between truncation layers:
   ``spec(max_string=None)`` so they pass through verbatim (no re-truncation).
 - **L4.1** — Context block eviction: ``render_context()`` marks over-budget
   non-static blocks EVICTED.
-- **L4.2** — Event archival on context-window error: ``_archive_on_context_error``
-  collapses oldest events when the API rejects the payload.
+- **L4.2** — Context-window error: the summarizer compacts the history and the
+  request is sent once more (see ``tests/runtime/test_context_overflow_compaction.py``).
 
 The critical invariant: **each layer trusts that earlier layers already bounded
 the data**.  L3 must not re-truncate L2 output.  L4 operates on already-rendered
 content from L3.
 
-Inline tests use FakeLLMClient (no API calls).
+Inline tests use fake_llm (no API calls).
 """
 
 import pytest
@@ -33,21 +33,31 @@ from nooa.context_blocks.formatter import XMLBlockFormatter
 from nooa.context_blocks.renderer import render_context
 from nooa.context_view import Block, apply_context_budget
 from nooa.events import PythonOutput
+from nooa.llm.testing import FAKE_CAPABILITIES, FakeAdapter, FakeLLM
 from nooa.runtime.actor import _current_llm_var
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import FakeLLMClient
 
 # ── Helpers ──────────────────────────────────────────────────────────────
 
 
-class _FakeLLM(FakeLLMClient):
+class _FakeLLM(FakeLLM):
     """FakeLLM with a settable context_window for tests."""
 
-    _cw = 4096
-
-    @property
-    def context_window(self):  # type: ignore[override]
-        return self._cw
+    def __init__(
+        self,
+        context_window: int = 4096,
+        *,
+        model: str = "fake-model",
+        max_output_tokens: int | None = None,
+    ) -> None:
+        capabilities = FAKE_CAPABILITIES.model_copy(update={"context_window": context_window})
+        adapter = FakeAdapter(
+            strict=False,
+            capabilities=capabilities,
+            model=model,
+            max_output_tokens=max_output_tokens,
+        )
+        super().__init__(adapter)
 
     def count_tokens(self, text: str) -> int:
         # ~4 chars per token approximation (fast, no external dependency)
@@ -64,10 +74,7 @@ def _mk_agent(
 ) -> Agent:
     """Create a test agent with configurable truncation settings."""
 
-    class _LLM(_FakeLLM):
-        _cw = context_window
-
-    llm = _LLM()
+    llm = _FakeLLM(context_window)
 
     tc_kwargs: dict = {}
     tc_kwargs["capture"] = CaptureConfig(max_stdout=max_stdout, max_stderr=max_stderr)
@@ -499,51 +506,7 @@ class TestL4ContextBlockEviction:
 
 
 class TestL4EventArchival:
-    """When the LLM API rejects the context as too large, the runtime
-    archives (collapses) the oldest events to reduce utilization."""
-
-    @pytest.mark.asyncio
-    async def test_archive_collapses_oldest_events(self):
-        """_archive_on_context_error collapses oldest events."""
-        agent = _mk_agent(context_window=4096)
-
-        # Fill with many events
-        for i in range(20):
-            tc_id = f"tc_{i}"
-            agent.event_manager.add(
-                PythonOutput(
-                    tool_call_id=tc_id,
-                    execution_status=ResultStatus.COMPLETE,
-                    execution_count=i,
-                    stdout="output " * 50,
-                )
-            )
-
-        active_before = len(list(agent.event_manager.keys()))
-        assert active_before == 20
-
-        # Simulate what happens on context overflow
-        # Manually set context stats so _archive_on_context_error has data
-        from nooa.context_blocks.models import ContextWindowStats
-
-        agent.runtime._last_context_stats = ContextWindowStats(
-            context_blocks_count=1,
-            events_count=20,
-            context_blocks_chars=500,
-            events_chars=5000,
-            prompt_tokens=5500,
-            max_context_tokens=None,
-            model_context_window=4096,
-            context_blocks_dropped=0,
-            events_dropped=0,
-        )
-
-        agent.runtime._archive_on_context_error(ctx_window=4096)
-
-        active_after = len(list(agent.event_manager.keys()))
-        assert active_after < active_before, (
-            f"Expected events to be archived: {active_before} → {active_after}"
-        )
+    """Collapsed (archived) events leave the context."""
 
     @pytest.mark.asyncio
     async def test_archived_events_not_in_context(self):
@@ -735,9 +698,8 @@ class TestCrossLayerPipeline:
         assert "str(len=" not in rendered
 
     @pytest.mark.asyncio
-    async def test_context_eviction_and_event_archival_coexist(self):
-        """Both L4.1 (block eviction) and L4.2 (event archival) can fire
-        in the same session without interfering with each other."""
+    async def test_context_eviction_keeps_events(self):
+        """Building the request under a small context budget leaves the events stored."""
         agent = _mk_agent(context_window=4096, max_context_tokens=100)
 
         # Add a large context block (will be evicted by L4.1)
@@ -754,7 +716,8 @@ class TestCrossLayerPipeline:
                 )
             )
 
-        # Build messages — L4.1 eviction should fire for the context block
+        stored = list(agent.event_manager.keys())
+        # Build messages — L4.1 eviction applies to context blocks only
         method = type(agent).respond
         token = _current_llm_var.set(agent._llm)
         try:
@@ -767,28 +730,7 @@ class TestCrossLayerPipeline:
         assert messages is not None
         stats = agent.runtime._last_context_stats
         assert stats is not None
-
-        # Now simulate L4.2 — archive events
-        from nooa.context_blocks.models import ContextWindowStats
-
-        agent.runtime._last_context_stats = ContextWindowStats(
-            context_blocks_count=1,
-            events_count=15,
-            context_blocks_chars=100,
-            events_chars=3000,
-            prompt_tokens=3100,
-            max_context_tokens=100,
-            model_context_window=4096,
-            context_blocks_dropped=1,
-            events_dropped=0,
-        )
-
-        active_before = len(list(agent.event_manager.keys()))
-        agent.runtime._archive_on_context_error(ctx_window=4096)
-        active_after = len(list(agent.event_manager.keys()))
-
-        # Some events should have been archived
-        assert active_after < active_before
+        assert list(agent.event_manager.keys())[: len(stored)] == stored
 
 
 # ── Helper for provider formatter ────────────────────────────────────────

@@ -26,12 +26,12 @@ LATER_SESSION = textwrap.dedent(
     import asyncio, sys
     from pathlib import Path
     from nooa_atom.agent.agent import AtomAgent
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
     async def main():
         root = Path(sys.argv[1])
         agent = AtomAgent(
-            llm=FakeLLMClient([]), cwd=root, libs_dir=root / ".nooa" / "skills", skills_dirs=[]
+            llm=fake_llm([]), cwd=root, libs_dir=root / ".nooa" / "skills", skills_dirs=[]
         )
         try:
             print("LIST", await agent.skill_writing.list())
@@ -68,11 +68,9 @@ def _later_session(root, *exprs: str) -> str:
 def _agent(root):
     from nooa_atom.agent.agent import AtomAgent
 
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    return AtomAgent(
-        llm=FakeLLMClient([]), cwd=root, libs_dir=root / ".nooa" / "skills", skills_dirs=[]
-    )
+    return AtomAgent(llm=fake_llm(), cwd=root, libs_dir=root / ".nooa" / "skills", skills_dirs=[])
 
 
 async def test_a_code_skill_is_saved_in_nooa_skills_and_active_in_a_new_session(tmp_path):

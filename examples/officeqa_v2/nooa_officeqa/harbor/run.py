@@ -23,8 +23,15 @@ from typing import Any, Literal
 
 import yaml
 
+# Keep the standalone benchmark's pinned 0.0.12 environment usable too.
+try:
+    from nooa.llm import LLM, close_llm_connections, load_llm
+except ImportError:
+    from nooa.unifiedllm import UnifiedLLM as LLM
+    from nooa.unifiedllm import get_llm_client
+
+    load_llm = None
 from nooa.tracing import enable_tracing, exporters
-from nooa.unifiedllm import UnifiedLLM, get_llm_client
 from nooa_officeqa.agent import (
     REQUEST_MISSES,
     Corpus,
@@ -64,18 +71,28 @@ def load_config(path: Path) -> Config:
     return Config(**yaml.safe_load(text))
 
 
-def llm_client(config: Config) -> UnifiedLLM:
-    """Create the LLM client. LiteLLM reads API keys from the environment (e.g. OPENAI_API_KEY) rather than client
-    settings, so model-generated code cannot inspect the key on the client."""
-    if config.client_type == "responses":
-        extra: dict[str, Any] = {"max_output_tokens": config.max_tokens}
+def llm_client(config: Config) -> LLM:
+    """Build an explicit LiteLLM entry from the evaluation's existing settings."""
+    responses = config.client_type == "responses"
+    if load_llm is None:
+        extra: dict[str, Any] = {"max_output_tokens" if responses else "max_tokens": config.max_tokens}
         if config.reasoning_effort:
-            extra["reasoning"] = {"effort": config.reasoning_effort}
-    else:
-        extra = {"max_tokens": config.max_tokens}
-        if config.reasoning_effort:
-            extra["reasoning_effort"] = config.reasoning_effort
-    return get_llm_client(config.model, client_type=config.client_type, api_base=config.api_base, **extra)
+            extra["reasoning" if responses else "reasoning_effort"] = (
+                {"effort": config.reasoning_effort} if responses else config.reasoning_effort
+            )
+        return get_llm_client(config.model, client_type=config.client_type, api_base=config.api_base, **extra)
+    entry: dict[str, Any] = {
+        "adapter": "litellm-responses" if responses else "litellm-chat",
+        "model": config.model,
+        "api_base": config.api_base,
+        "api_key_env": "OPENAI_API_KEY",
+        "capabilities": {"tools": True},
+        "max_output_tokens": config.max_tokens,
+    }
+    if config.reasoning_effort:
+        entry["reasoning_level"] = config.reasoning_effort
+        entry["capabilities"]["reasoning_levels"] = [config.reasoning_effort]
+    return load_llm("officeqa", config={"officeqa": entry})
 
 
 class Misses(logging.Handler):
@@ -94,7 +111,10 @@ async def answer(config: Config, instruction: str) -> OfficeQAResult:
         agent = AGENTS[config.agent](llm=llm, corpus=corpus, index=SemanticIndex(INDEX, corpus))
         return await agent.answer(instruction)
     finally:
-        await llm.aclose()
+        if load_llm is None:
+            await llm.aclose()
+        else:
+            await close_llm_connections()
 
 
 def main() -> None:

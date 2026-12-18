@@ -47,7 +47,7 @@ def test_models_validate():
     with pytest.raises(ValidationError):
         TranscriptEntry(role="system", content="x", item_id=None, timestamp=1.0)  # type: ignore[arg-type]
     info = SessionInfo(id="s")
-    assert info.usage == Usage() and info.status == "on_disk"
+    assert info.usage == Usage.zero() and info.status == "on_disk"
 
 
 def test_child_question_from_need_input_carries_question_and_reason():

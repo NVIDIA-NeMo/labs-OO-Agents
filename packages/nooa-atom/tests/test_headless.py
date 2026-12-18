@@ -11,7 +11,7 @@ from nooa_atom import SessionOptions, SessionStore, TaskResult, open_tree
 from nooa_atom.session.store import sessions_root
 
 from nooa.interactive import Done
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 _RESULT = (
     "return_result(Done(explanation='solved', result=TaskResult("
@@ -24,7 +24,7 @@ async def test_open_tree_runs_a_batch_prompt_to_a_task_result(tmp_path):
         workspace=tmp_path,
         agent_spec="atom_test_agents:BatchAgent",
         turn_method="handle_batch",
-        llm=FakeLLMClient([cell(_RESULT)], strict_exhaustion=True),
+        llm=fake_llm(cell(_RESULT)),
     )
     async with open_tree(options) as tree:
         outcome = await asyncio.wait_for(tree.root.prompt("fix the bug"), 20)
@@ -42,7 +42,7 @@ async def test_an_exception_in_the_block_leaves_no_live_claim(tmp_path, sessions
     options = SessionOptions(
         workspace=tmp_path,
         agent_spec="atom_test_agents:EchoAgent",
-        llm=FakeLLMClient([], strict_exhaustion=True),
+        llm=fake_llm(),
     )
     with pytest.raises(RuntimeError, match="benchmark crashed"):
         async with open_tree(options) as tree:
@@ -58,7 +58,7 @@ def _echo_options(workspace, **values):
     return SessionOptions(
         workspace=workspace,
         agent_spec="atom_test_agents:EchoAgent",
-        llm=FakeLLMClient([], strict_exhaustion=True),
+        llm=fake_llm(),
         **values,
     )
 

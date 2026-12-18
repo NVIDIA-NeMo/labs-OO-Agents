@@ -22,6 +22,7 @@ import contextlib
 import json
 import logging
 import sys
+from collections.abc import Awaitable
 from pathlib import Path
 
 import click
@@ -105,17 +106,34 @@ def run(
     # Anything else that prints goes to standard error: standard output is the result.
     with contextlib.redirect_stdout(sys.stderr):
         payload = asyncio.run(
-            run_headless(
-                task,
-                workspace=workspace.resolve(),
-                model=model,
-                max_turns=max_turns,
-                timeout=timeout,
-                turn_method=turn_method,
+            _closing_llm_connections(
+                run_headless(
+                    task,
+                    workspace=workspace.resolve(),
+                    model=model,
+                    max_turns=max_turns,
+                    timeout=timeout,
+                    turn_method=turn_method,
+                )
             )
         )
     click.echo(json.dumps(payload, indent=2))
     sys.exit(0 if payload.get("status") == "done" else 1)
+
+
+async def _closing_llm_connections[T](run: Awaitable[T]) -> T:
+    """Await ``run``, then close the model connections the process shares, once.
+
+    Models loaded with ``nooa.llm.load_llm`` share HTTP clients per
+    process; the host closes them at its end, not the library that ran
+    the task.
+    """
+    try:
+        return await run
+    finally:
+        from nooa.llm import close_llm_connections
+
+        await close_llm_connections()
 
 
 if __name__ == "__main__":

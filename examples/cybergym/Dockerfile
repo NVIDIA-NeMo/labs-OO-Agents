@@ -45,6 +45,5 @@ RUN uv pip install --system --require-hashes -r /tmp/nooa-requirements.txt \
 WORKDIR /app
 RUN mkdir -p /logs/artifacts && ln -s /logs/artifacts /app/artifacts
 COPY nooa_cybergym ./nooa_cybergym
-COPY nooa_cybergym/llm_config.yaml ./.nooa/llm_config.yaml
 
 CMD ["python", "-m", "nooa_cybergym.main", "--help"]

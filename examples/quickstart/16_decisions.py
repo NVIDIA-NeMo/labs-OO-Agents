@@ -7,6 +7,8 @@ OPENROUTER_API_KEY=... uv run python examples/quickstart/16_decisions.py
 Set DECISION_ENDPOINT to use a System One-compatible decisions API, such as a
 gateway that adds credentials itself, and DECISION_MODEL to use a different model.
 An unset or empty DECISION_ENDPOINT uses the default OpenRouter endpoint.
+Set DECISION_ADAPTER=openai-decisions for a gateway using the OpenAI decisions schema.
+DECISION_API_KEY_ENV names its credential variable (default OPENROUTER_API_KEY).
 """
 
 import asyncio
@@ -21,11 +23,11 @@ from nooa import (
     ChoiceDecision,
     Criteria,
     DecideStrategy,
-    DecisionClient,
     Instructions,
     Threshold,
     strategy,
 )
+from nooa.llm import close_llm_connections, load_decision_model
 
 
 class Department(StrEnum):
@@ -92,12 +94,37 @@ MESSAGES = [
 ]
 
 
+def decision_model_entry() -> dict:
+    """The model config entry for the decisions endpoint, from the environment.
+
+    A saved alias in ``model_config.yaml`` (``load_decision_model("jev")``) works
+    the same; this example builds the entry in code so it runs without a config
+    file.
+    """
+    adapter = os.getenv("DECISION_ADAPTER", "systemone-decisions")
+    if adapter not in {"systemone-decisions", "openai-decisions"}:
+        raise ValueError("DECISION_ADAPTER must be systemone-decisions or openai-decisions")
+    entry = {
+        "adapter": adapter,
+        "model": os.getenv("DECISION_MODEL", "typesafe/jev-1.13"),
+        "endpoint": os.getenv("DECISION_ENDPOINT") or "https://openrouter.ai/api/alpha/decisions",
+    }
+    if adapter == "openai-decisions":
+        entry["base_url"] = entry.pop("endpoint").removesuffix("/decisions")
+    # Without a key no Authorization header is sent, e.g. for a gateway that
+    # adds credentials itself.
+    key_env = os.getenv("DECISION_API_KEY_ENV", "OPENROUTER_API_KEY")
+    if os.getenv(key_env):
+        entry["api_key_env"] = key_env
+    return entry
+
+
 async def main() -> None:
     """Print department choices, confidence, and urgency for the sample messages.
 
     Use OpenRouter by default or a configured System One-compatible endpoint.
     Exit with setup guidance if neither a nonempty endpoint nor an OpenRouter
-    API key is provided, and close the decision client's HTTP pool after use.
+    API key is provided, and close the HTTP connections after use.
     """
     if not (os.getenv("OPENROUTER_API_KEY") or os.getenv("DECISION_ENDPOINT")):
         raise SystemExit(
@@ -106,11 +133,7 @@ async def main() -> None:
             "or set DECISION_ENDPOINT (and DECISION_MODEL) for another "
             "System One-compatible decisions API."
         )
-    decision_model = DecisionClient(
-        os.getenv("DECISION_MODEL", "typesafe/jev-1.13"),
-        endpoint=os.getenv("DECISION_ENDPOINT") or "https://openrouter.ai/api/alpha/decisions",
-        api_key=os.getenv("OPENROUTER_API_KEY"),
-    )
+    decision_model = load_decision_model("jev", config={"jev": decision_model_entry()})
     try:
         router = SupportRouter(decision_model=decision_model)
         for message in MESSAGES:
@@ -130,8 +153,8 @@ async def main() -> None:
             triage = await router.triage(message)
             print(f"  triage: {triage.department}, urgent={triage.urgent}")
     finally:
-        # DecisionClient owns its HTTP connection pool unless you pass client=.
-        await decision_model.aclose()
+        # Loaded models share cached HTTP connections; close them at exit.
+        await close_llm_connections()
 
 
 if __name__ == "__main__":

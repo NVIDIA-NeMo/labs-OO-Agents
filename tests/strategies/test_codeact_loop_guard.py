@@ -11,10 +11,12 @@ from nooa.config import CodeActConfig, LoopGuardConfig
 from nooa.context_blocks import ToolCallEvent
 from nooa.errors import GenerationError, LoopDetectedError
 from nooa.events import LoopGuardTriggered
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.codeact_v2 import CodeActV2
 from nooa.strategies.loop_guard import action_fingerprint, normalize_code
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 
 def _call(name: str, arguments: str, call_id: str) -> LLMResponse:
@@ -32,7 +34,7 @@ _SHORT_GUARD = LoopGuardConfig(repeat_threshold=3, window=8)
 
 
 def _agent(responses, *, guard=_SHORT_GUARD, strategy_type=CodeActV2):
-    llm = FakeLLMClient(scripted_responses=responses)
+    llm = fake_llm(*responses)
     config = CodeActConfig(prefill=None, max_retries=20, loop_guard=guard)
 
     class LoopAgent(Agent, llm=llm):

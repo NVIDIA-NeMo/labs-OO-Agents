@@ -74,9 +74,9 @@ def test_save_snapshot_json_rejects_a_non_json_blob(tmp_path):
 def test_save_snapshot_does_not_reparse_its_own_json(tmp_path):
     """``save_snapshot`` serializes the snapshot itself, so it skips the JSON check."""
     from nooa import Agent
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    class Snap(Agent, llm=FakeLLMClient()):
+    class Snap(Agent, llm=fake_llm()):
         pass
 
     agent = Snap()

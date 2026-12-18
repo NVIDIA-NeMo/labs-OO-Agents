@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Answer decision questions with a chat model; used by ``DecisionModel.from_llm``.
+"""Answer decision questions with a chat model: ``decisions_from_llm``.
 
 The chat model is asked for one structured reply that picks an answer for
 every question. Because a chat model gives a single answer and no
@@ -16,22 +16,25 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field, ValidationError, create_model
 
-from nooa.decisions.client import (
+from nooa.decisions.requests import (
     BooleanAnswer,
     BooleanQuestion,
     ChoiceAnswer,
     ChoiceQuestion,
     DecisionAnswer,
-    DecisionModel,
     DecisionRequest,
     DecisionResponse,
-    InvalidDecisionResponseError,
     ScoreAnswer,
 )
-from nooa.errors import ProviderRefusalError
+from nooa.llm.capabilities import Capabilities
+from nooa.llm.decision_model import DecisionModel
+from nooa.llm.errors import BadRequest
+from nooa.llm.llm import RetrySettings
+from nooa.llm.types import Input, LLMRequest, LLMResponse
+from nooa.llm.types import Instructions as ChatInstructions
 
 if TYPE_CHECKING:
-    from nooa.unifiedllm.unifiedllm import UnifiedLLM
+    from nooa.llm.llm import LLM
 
 _SYSTEM_PROMPT = """You answer typed decision questions about a state.
 
@@ -45,105 +48,169 @@ using only the state and the question's instructions and criteria:
 Return only the JSON object requested by the response schema."""
 
 
+def decisions_from_llm(llm: LLM | str, *, max_attempts: int = 2) -> LLMDecisionModel:
+    """Answer decision questions with a chat model.
+
+    The chat model selects one option, boolean, or score level per
+    question; it provides no probabilities. Methods returning detailed
+    decision objects or using ``Threshold`` therefore raise
+    ``DecisionModelRequiredError`` with this model, and requests with
+    images fail with ``BadRequest``.
+
+    Args:
+        llm: A loaded ``nooa.llm.LLM``, or a model alias loaded with
+            ``nooa.llm.load_llm``.
+        max_attempts: Calls allowed per request when the reply does not
+            match the answer schema.
+
+    Returns:
+        A decision model whose calls are recorded with
+        ``decision_source="llm"``.
+    """
+    if isinstance(llm, str):
+        from nooa.llm.loader import load_llm
+
+        llm = load_llm(llm)
+    return LLMDecisionModel(llm, max_attempts=max_attempts)
+
+
 class LLMDecisionModel(DecisionModel):
-    """Answer decision requests with structured output from a chat model.
+    """A ``DecisionModel`` that asks a chat model for one structured reply.
 
     Each answer is a single selection, so it carries no probability evidence.
     It is returned as a one-hot distribution, with confidence 1.0, so that
     primitive results can be reconstructed. Records identify these calls with
-    ``decision_source="llm"``.
+    ``decision_source="llm"``. The chat model's own ``LLM`` retries transient
+    failures, so this model doesn't retry them again; a reply that doesn't
+    match the answer schema is asked again, up to ``max_attempts`` calls.
     """
 
+    #: Whether answers carry real probability evidence.
     provides_probabilities: ClassVar[bool] = False
+    #: Recorded as ``DecisionRecord.decision_source`` for this model's calls.
     decision_source: ClassVar[Literal["native", "llm"]] = "llm"
 
-    def __init__(self, llm: UnifiedLLM, *, max_attempts: int = 2) -> None:
-        """Wrap a chat model.
+    def __init__(self, llm: LLM, *, max_attempts: int = 2) -> None:
+        from nooa.llm.llm import LLM
 
-        Args:
-            llm: Chat client used for every decision request.
-            max_attempts: Calls allowed per request when the reply does not
-                match the response schema.
-        """
+        if not isinstance(llm, LLM):
+            raise TypeError(f"decisions_from_llm needs a nooa.llm.LLM, got {type(llm).__name__}")
+        super().__init__(
+            _LLMDecisionAdapter(llm, max_attempts=max_attempts),
+            model=llm.model,
+            retry=RetrySettings(max_retries=0, rate_limit_extra_retries=0),
+        )
+        self.llm = llm
+
+
+class _LLMDecisionAdapter:
+    """The decision adapter behind ``LLMDecisionModel``: decisions as one chat call.
+
+    Its capabilities list no media: images are not sent, whatever the chat
+    model takes.
+    """
+
+    connection_settings: ClassVar[tuple[str, ...]] = ()  # it calls a loaded LLM
+    capabilities = Capabilities()
+
+    def __init__(self, llm: LLM, *, max_attempts: int) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
-        self.media_inputs = ()  # Images are not supported, whatever the chat model allows.
-        self.llm = llm
-        self.model = getattr(llm, "model", "") or ""
-        self.max_attempts = max_attempts
+        self._llm = llm
+        self._max_attempts = max_attempts
 
-    async def adecide(self, request: DecisionRequest) -> DecisionResponse:
-        """Ask the chat model to answer every question in one structured reply.
-
-        A reply that does not match the response schema is retried, up to
-        ``max_attempts`` calls in total.
-
-        Raises:
-            ValueError: If the request has image attachments.
-            InvalidDecisionResponseError: If no reply matches the response schema.
-            ProviderRefusalError: If the provider refuses the request; it is
-                not retried.
-        """
-        if request.attachments:
-            raise ValueError(
-                "DecisionModel.from_llm does not support decision image attachments; use a native decision client"
-            )
-        output_model = _answer_model(request)
-        messages: list[Any] = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {
-                        "state": request.state,
-                        "questions": {
-                            name: asdict(question) for name, question in request.questions.items()
-                        },
-                    },
-                    ensure_ascii=False,
-                ),
-            },
-        ]
+    async def asend(self, request: DecisionRequest) -> DecisionResponse:
+        chat = _chat_request(request)
         error: Exception | None = None
-        for _ in range(self.max_attempts):
+        for _ in range(self._max_attempts):
             try:
-                response = await self.llm.acall(messages, output_model=output_model)
-            except ValidationError as exc:
-                # Chat clients may validate structured output themselves; count
-                # that as an invalid reply. Other client errors propagate.
+                response = await self._llm.acall(chat)
+            except BadRequest as exc:
+                if not _invalid_answer(exc):
+                    raise
                 error = exc
                 continue
-            if getattr(response, "refused", False) is True:
-                # Retrying is refused again, and text sent with a refusal is
-                # not an answer even when it matches the schema.
-                reason = response.provider_finish_reason
-                raise ProviderRefusalError(
-                    f"Chat model {self.model!r} refused the decision request "
-                    f"(finish reason {reason!r}).",
-                    provider_finish_reason=reason,
-                )
             try:
-                parsed = _parse_reply(response, output_model)
+                return _decision_response(request, chat, response, self._llm.model)
             except (ValidationError, ValueError) as exc:
                 error = exc
+        raise _no_valid_answer(self._llm.model, self._max_attempts, error)
+
+    def send(self, request: DecisionRequest) -> DecisionResponse:
+        chat = _chat_request(request)
+        error: Exception | None = None
+        for _ in range(self._max_attempts):
+            try:
+                response = self._llm.call(chat)
+            except BadRequest as exc:
+                if not _invalid_answer(exc):
+                    raise
+                error = exc
                 continue
-            usage = response.usage.model_dump() if response.usage is not None else {}
-            return DecisionResponse(
-                answers={
-                    name: _answer(question, getattr(parsed, name))
-                    for name, question in request.questions.items()
-                },
-                model=getattr(response, "model", None) or self.model,
-                usage=usage,
-            )
-        raise InvalidDecisionResponseError(
-            f"Chat model {self.model!r} did not return valid decision answers "
-            f"after {self.max_attempts} attempts: {error}"
-        )
+            try:
+                return _decision_response(request, chat, response, self._llm.model)
+            except (ValidationError, ValueError) as exc:
+                error = exc
+        raise _no_valid_answer(self._llm.model, self._max_attempts, error)
+
+
+def _chat_request(request: DecisionRequest) -> LLMRequest:
+    """The chat request that asks for every answer of ``request`` in one reply."""
+    payload = json.dumps(
+        {
+            "state": request.state,
+            "questions": {name: asdict(question) for name, question in request.questions.items()},
+        },
+        ensure_ascii=False,
+    )
+    return LLMRequest(
+        turns=(ChatInstructions(text=_SYSTEM_PROMPT), Input(parts=(payload,))),
+        output_type=_answer_model(request),
+    )
+
+
+def _invalid_answer(exc: BadRequest) -> bool:
+    """Whether ``exc`` says the reply didn't fit the answer schema.
+
+    The adapters raise ``BadRequest`` from the ``ValidationError`` of the
+    answer; any other ``BadRequest`` is not about the reply and is not
+    asked again.
+    """
+    return isinstance(exc.__cause__, ValidationError)
+
+
+def _no_valid_answer(model: str, attempts: int, error: Exception | None) -> BadRequest:
+    return BadRequest(
+        f"chat model {model!r} did not return valid decision answers "
+        f"after {attempts} attempts: {error}"
+    )
+
+
+def _decision_response(
+    request: DecisionRequest, chat: LLMRequest, response: LLMResponse, model: str
+) -> DecisionResponse:
+    """The decision answers in ``response``; ``ValueError`` or ``ValidationError`` if none."""
+    output_type = chat.output_type
+    assert output_type is not None
+    parsed = response.parsed
+    if not isinstance(parsed, output_type):
+        if isinstance(parsed, BaseModel):
+            parsed = output_type.model_validate(parsed.model_dump())
+        else:
+            raise ValueError("the chat model's reply is not an answer")
+    usage = response.usage.model_dump() if response.usage is not None else {}
+    return DecisionResponse(
+        answers={
+            name: _answer(question, getattr(parsed, name))
+            for name, question in request.questions.items()
+        },
+        model=response.model_name or model,
+        usage=usage,
+    )
 
 
 def _answer_model(request: DecisionRequest) -> type[BaseModel]:
-    """Build a Pydantic model with one field per question, used as ``output_model``.
+    """Build a Pydantic model with one field per question, used as ``output_type``.
 
     Boolean questions become ``bool`` fields, choice questions a ``Literal`` of
     the option IDs, and score questions an ``int`` level index.
@@ -158,21 +225,6 @@ def _answer_model(request: DecisionRequest) -> type[BaseModel]:
             annotation = Annotated[int, Field(ge=0, le=len(question.criteria) - 1)]
         fields[name] = (annotation, ...)
     return create_model("DecisionAnswers", **fields)
-
-
-def _parse_reply(response: Any, output_model: type[BaseModel]) -> BaseModel:
-    """Validate a chat reply against the answer model, from parsed output or text.
-
-    Raises:
-        ValidationError, ValueError: If the reply is empty or does not match.
-    """
-    if isinstance(response.parsed, output_model):
-        return response.parsed
-    if isinstance(response.parsed, BaseModel):
-        return output_model.model_validate(response.parsed.model_dump())
-    if not response.content:
-        raise ValueError("the chat model returned no content")
-    return output_model.model_validate_json(response.content)
 
 
 def _answer(question: Any, value: Any) -> DecisionAnswer:
@@ -194,4 +246,4 @@ def _answer(question: Any, value: Any) -> DecisionAnswer:
     )
 
 
-__all__ = ["LLMDecisionModel"]
+__all__ = ["LLMDecisionModel", "decisions_from_llm"]

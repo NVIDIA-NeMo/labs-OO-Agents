@@ -29,6 +29,30 @@ def _default_prefill() -> Any:
     return InspectInputsPrefill()
 
 
+_REMOVED_SAMPLING_KEYS = frozenset({"max_tokens", "temperature", "top_p"})
+
+
+def _reject_sampling_keys(config: str, value: Any) -> Any:
+    """Fail loudly on the removed per-strategy sampling keys.
+
+    Model settings belong to the loaded LLM: a strategy that needs other
+    settings loads its own, for example
+    ``@strategy(llm=lambda self: load_llm("alias", max_output_tokens=4096, temperature=0))``.
+    """
+    if not isinstance(value, Mapping):
+        return value
+    removed = sorted(_REMOVED_SAMPLING_KEYS.intersection(value))
+    if removed:
+        fields = ", ".join(repr(field) for field in removed)
+        raise ValueError(
+            f"{config} field(s) {fields} were removed: model settings are fixed when the "
+            "LLM is loaded. Load an LLM with them and give it to the method, e.g. "
+            '@strategy(llm=lambda self: load_llm("alias", max_output_tokens=4096, '
+            "temperature=0))."
+        )
+    return value
+
+
 class LoopGuardConfig(BaseModel):
     """Deterministic detection of a CodeAct loop that repeats one tool call.
 
@@ -87,6 +111,7 @@ class CodeActConfig(BaseModel):
         """Fail loudly when configuration uses the superseded recovery API."""
         if not isinstance(value, Mapping):
             return value
+        _reject_sampling_keys("CodeActConfig", value)
 
         removed = sorted(
             {
@@ -128,9 +153,6 @@ class CodeActConfig(BaseModel):
     execution_backend: Literal["inprocess"] = "inprocess"
     # Cooperative timeout; cannot terminate synchronous blocking code.
     cell_timeout: float | None = None
-    max_tokens: int | None = None
-    temperature: float | None = None
-    top_p: float | None = None
     max_tool_calls: int | None = None
     translate_tool_calls: bool = False
     # Opt-in detection of repeated identical tool calls; ``None`` disables it.
@@ -197,6 +219,11 @@ class PredictConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_sampling(cls, value: Any) -> Any:
+        return _reject_sampling_keys("PredictConfig", value)
+
     # Method-local deterministic validators (see nooa.strategy_validation);
     # currently consumed by the CodeAct strategy (Predict wiring lands with the
     # full validator MR, !444).
@@ -209,9 +236,6 @@ class PredictConfig(BaseModel):
         return normalize_conditions(info.field_name, value)
 
     max_retries: int = 10
-    max_tokens: int | None = None
-    temperature: float | None = None
-    top_p: float | None = None
     max_error_chars: int = 1000
     # ``None`` = unconstrained (parameter-size guard disabled).
     max_param_chars: int | None = 200_000
@@ -243,9 +267,11 @@ class ReflexionConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     max_iterations: int = 3
-    max_tokens: int | None = None
-    temperature: float | None = None
-    top_p: float | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_sampling(cls, value: Any) -> Any:
+        return _reject_sampling_keys("ReflexionConfig", value)
 
     def merge_with(self, other: "ReflexionConfig") -> "ReflexionConfig":
         if not other.model_fields_set:

@@ -274,7 +274,7 @@ class BenchmarkPolicyGuard(InstrumentationHooks):
             self.check_session(session, require_ready=True)
             if ctx.client is not self._client:
                 self.refuse("policy_client_drift", session_id=sid)
-            self.check_model(None, ctx.params.get("output_model"))
+            self.check_model(None, ctx.request.output_type)
             return await nxt(ctx)
 
         entry["observers"] = [

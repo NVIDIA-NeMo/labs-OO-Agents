@@ -7,11 +7,11 @@ import asyncio
 import pytest
 
 from nooa import Agent
+from nooa.llm.testing import fake_llm
 from nooa.runtime.execution_namespace import RUNTIME_NAMES, ExecutionNamespace
-from nooa.unifiedllm import FakeLLMClient
 
 
-class CellAgent(Agent, llm=FakeLLMClient()):
+class CellAgent(Agent, llm=fake_llm()):
     pass
 
 

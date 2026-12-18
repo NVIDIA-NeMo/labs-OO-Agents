@@ -1,0 +1,176 @@
+{
+  "recorded_at_utc": "2026-12-18T09:56:39.128592+00:00",
+  "baseline": {
+    "passed": 19716,
+    "failed": 0,
+    "errors": 0,
+    "skipped": 25,
+    "xfailed": 4,
+    "seconds": 1048.23,
+    "log": "main-baseline.log"
+  },
+  "pristine_integration": {
+    "passed": 17113,
+    "failed": 1,
+    "errors": 0,
+    "skipped": 69,
+    "xfailed": 4,
+    "seconds": 816.332,
+    "log": "stack-before-fixes.log"
+  },
+  "first_verified_integration": {
+    "passed": 17118,
+    "failed": 0,
+    "errors": 0,
+    "skipped": 69,
+    "xfailed": 4,
+    "seconds": 422.31,
+    "log": "stack-after-fixes.log"
+  },
+  "latest_production_sha": "62686005d530b5654e89daa7405646875c2603a4",
+  "installed_runtime_sha": "769de08860f6aca018f79ef12150286bf7b91ffa",
+  "quickstarts": [
+    {
+      "example": "01_first_generation_method.py",
+      "returncode": 0
+    },
+    {
+      "example": "02_structured_outputs.py",
+      "returncode": 0
+    },
+    {
+      "example": "03_codeact_tools.py",
+      "returncode": 0
+    },
+    {
+      "example": "04_strategies.py",
+      "returncode": 0
+    },
+    {
+      "example": "05_progressive_disclosure.py",
+      "returncode": 0
+    },
+    {
+      "example": "06_tracing.py",
+      "returncode": 0
+    },
+    {
+      "example": "07_dynamic_prompts.py",
+      "returncode": 0
+    },
+    {
+      "example": "08_context_blocks.py",
+      "returncode": 0
+    },
+    {
+      "example": "09_summarization.py",
+      "returncode": 0
+    },
+    {
+      "example": "10_skills.py",
+      "returncode": 0
+    },
+    {
+      "example": "11_mcp.py",
+      "returncode": 0
+    },
+    {
+      "example": "12_memory.py",
+      "returncode": 0
+    },
+    {
+      "example": "13_multimodal.py",
+      "returncode": 0
+    },
+    {
+      "example": "14_atif_trajectory.py",
+      "returncode": 0
+    },
+    {
+      "example": "15_nemo_relay.py",
+      "returncode": 0
+    },
+    {
+      "example": "16_decisions.py",
+      "returncode": 0
+    },
+    {
+      "example": "17_custom_context.py",
+      "returncode": 0
+    }
+  ],
+  "live_aliases": [
+    "openai-chat",
+    "openai-responses",
+    "anthropic",
+    "litellm-chat",
+    "litellm-responses",
+    "nvidia-text",
+    "gemini"
+  ],
+  "live_failures": [],
+  "gemini_live_cache_and_signature_tests": 2,
+  "focused_regressions_passed": 107,
+  "officeqa_new_runtime_passed": 63,
+  "officeqa_locked_release_passed": 63,
+  "legacy_main_session_resumed": true,
+  "installer": {
+    "official_version": "0.1.0.dev220",
+    "base": "6d251ba5684dc114ca41d474dab9f82b49daa265",
+    "patch": "4b51275bfd61e408b0aa015b103786638bd0e821",
+    "patch_released": false,
+    "unmodified": "fails at Models importing nooa.unifiedllm",
+    "patched_unit_tests": 33,
+    "patched_subtests": 137,
+    "real_adapter_schema_aliases": 12,
+    "installed_aliases": [
+      "gpt-6.2-sol",
+      "nemotron-super-3.5",
+      "sonnet-5.5"
+    ],
+    "installed_atom_switch_and_resume": true,
+    "installed_adapter_loader_hashes_match": 7,
+    "environment_workaround": "Docker Hub auth unavailable; cached base template selected with sbx --pull never",
+    "roy_terminal": "latest snapshot blocked by sandbox service listing timeout",
+    "latest_snapshot_status": "blocked: sbx ls -q hangs with ordinary and isolated state",
+    "preceding_installed_runtime_sha": "769de08860f6aca018f79ef12150286bf7b91ffa"
+  },
+  "previous_verified_integration": {
+    "passed": 17132,
+    "failed": 0,
+    "errors": 0,
+    "skipped": 69,
+    "xfailed": 4,
+    "seconds": 497.184,
+    "log": "stack-latest-final.log"
+  },
+  "latest_integration": {
+    "passed": 17204,
+    "failed": 0,
+    "errors": 0,
+    "skipped": 69,
+    "xfailed": 4,
+    "seconds": 401.406,
+    "log": "final-snapshot/workspace.log"
+  },
+  "published_snapshot_sha": "470e1bb53e6450b9ad57a3139196dba0e25719be",
+  "snapshot_pinned_at_utc": "2026-12-18T09:44:19.444735+00:00",
+  "live_adapter_log": "final-snapshot/live-verified.log",
+  "live_atom_log": "final-snapshot/atom-verified.log",
+  "legacy_session_log": "final-snapshot/legacy-session.log",
+  "live_attempt_findings": [
+    {
+      "kind": "harness assertion",
+      "detail": "Exact code present in Done.explanation while Done.message was None; accept either valid field while still requiring the exact code."
+    },
+    {
+      "kind": "model task noncompletion",
+      "detail": "A run acknowledged the file task without executing it; the filesystem assertion failed. An explicit execute-and-verify prompt then passed all switches and restart."
+    }
+  ],
+  "lint": {
+    "ruff_check": "passed repository-wide",
+    "ruff_format": "1511 files formatted"
+  },
+  "metadata_fixture_checks_passed": 74
+}

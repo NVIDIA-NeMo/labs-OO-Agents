@@ -5,10 +5,10 @@
 import asyncio
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
-class AgentWithImportAsyncio(Agent, llm=FakeLLMClient()):
+class AgentWithImportAsyncio(Agent, llm=fake_llm()):
     """Agent with explicit import asyncio."""
 
     async def run(self):

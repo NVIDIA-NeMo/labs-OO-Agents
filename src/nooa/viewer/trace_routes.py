@@ -15,14 +15,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    import litellm
+    from nooa.llm import LLMResponse, Tool
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
-
-from nooa.unifiedllm.registry import resolve_api_key_from_config
 
 from . import otlp_store, sources
 from .trace_models import TraceGroup
@@ -714,100 +712,196 @@ def normalize_messages_for_api(messages: list[dict[str, Any]]) -> list[dict[str,
     return normalized
 
 
-async def _collect(
-    response: "litellm.ModelResponse | litellm.CustomStreamWrapper",
-) -> "litellm.ModelResponse":
-    """Consume a streaming or non-streaming litellm response, always returning ModelResponse."""
-    import litellm
+def _sandbox_tool(spec: Mapping[str, Any]) -> "Tool":
+    """A ``nooa.llm.Tool`` for one of the string-argument tools above."""
+    from pydantic import Field, create_model
 
-    if isinstance(response, litellm.CustomStreamWrapper):
-        chunks = [chunk async for chunk in response]  # type: ignore
-        result = litellm.stream_chunk_builder(chunks)
-        if result is None:
-            raise ValueError("stream_chunk_builder returned None for empty stream")
-        if not isinstance(result, litellm.ModelResponse):
-            raise TypeError(f"Expected ModelResponse, got {type(result)}")
-        return result
-    return response
+    from nooa.llm import Tool
+
+    function = spec["function"]
+    properties = function["parameters"]["properties"]
+    fields: dict[str, Any] = {
+        name: (str, Field(description=prop.get("description", "")))
+        for name, prop in properties.items()
+    }
+    return Tool(
+        name=function["name"],
+        description=function["description"],
+        parameters_model=create_model(f"{function['name']}_args", **fields),
+    )
+
+
+def _text_of(content: Any) -> str:
+    """The text of a chat message's content: a string or a list of text parts."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    texts = []
+    for part in content:
+        if not isinstance(part, Mapping) or part.get("type") != "text":
+            raise HTTPException(status_code=400, detail="The playground replays text only")
+        texts.append(str(part.get("text", "")))
+    return "".join(texts)
+
+
+def messages_to_turns(messages: list[dict[str, Any]]) -> tuple[Any, ...]:
+    """Turn chat messages (as ``normalize_messages_for_api`` returns them) into request turns."""
+    from nooa.llm import Instructions, Output, Reasoning, Text, ToolCall, ToolResult
+
+    turns: list[Any] = []
+    for message in messages:
+        role = message.get("role")
+        if role in {"system", "developer"}:
+            turns.append(Instructions(text=_text_of(message.get("content"))))
+        elif role == "assistant":
+            parts: list[Any] = []
+            if message.get("reasoning_content"):
+                parts.append(Reasoning(text=str(message["reasoning_content"])))
+            if text := _text_of(message.get("content")):
+                parts.append(Text(text=text))
+            for call in message.get("tool_calls") or []:
+                function = call["function"]
+                parts.append(
+                    ToolCall(id=call["id"], name=function["name"], arguments=function["arguments"])
+                )
+            turns.append(Output(parts=tuple(parts) or (Text(text=""),)))
+        elif role == "tool":
+            result = ToolResult(
+                tool_call_id=message["tool_call_id"], content=_text_of(message.get("content"))
+            )
+            _add_input(turns, result)
+        else:
+            _add_input(turns, _text_of(message.get("content")))
+    return tuple(turns)
+
+
+def _add_input(turns: list[Any], part: Any) -> None:
+    """Append ``part`` as input: consecutive tool and user messages form one ``Input``.
+
+    That is what they are in a chat request: the results of an assistant
+    turn's calls and the user message after them all go back together.
+    """
+    from nooa.llm import Input
+
+    if turns and isinstance(turns[-1], Input):
+        turns[-1] = Input(parts=(*turns[-1].parts, part))
+    else:
+        turns.append(Input(parts=(part,)))
+
+
+def _playground_entry(request: InferenceRequest) -> dict[str, Any]:
+    """The ``litellm-chat`` model entry the playground calls ``request.model`` with.
+
+    A model configured for the viewer (or added as a custom model) brings
+    its endpoint, sent as an OpenAI-compatible one, and its key variable.
+    Custom models are partly untrusted: only a key variable the viewer's own
+    config names may be read.
+    """
+    entry: dict[str, Any] = {
+        "adapter": "litellm-chat",
+        "model": request.model,
+        "temperature": request.temperature,
+        "capabilities": {"tools": True},
+    }
+    model_config = get_model_config(request.model)
+    if not model_config:
+        return entry
+    if endpoint := model_config.get("endpoint"):
+        entry["api_base"] = endpoint
+        if not request.model.startswith("openai/"):
+            entry["model"] = f"openai/{request.model}"
+    api_key_env = model_config.get("api_key_env")
+    if api_key_env:
+        if api_key_env in get_known_api_key_patterns():
+            entry["api_key_env"] = api_key_env
+        else:
+            log.warning(
+                "Model %r requested api_key_env %r, which is not a key the viewer config names.",
+                request.model,
+                api_key_env,
+            )
+    return entry
+
+
+def response_to_message(response: "LLMResponse") -> dict[str, Any]:
+    """The assistant chat message the playground shows for ``response``."""
+    from nooa.llm import Reasoning, Text, ToolCall
+
+    parts = response.output.parts
+    texts = [part.text for part in parts if isinstance(part, Text)]
+    reasoning = [part.text for part in parts if isinstance(part, Reasoning) and part.text]
+    calls = [
+        {
+            "id": part.id,
+            "type": "function",
+            "function": {"name": part.name, "arguments": part.arguments},
+        }
+        for part in parts
+        if isinstance(part, ToolCall)
+    ]
+    return {
+        "role": "assistant",
+        "content": "".join(texts) or None,
+        "tool_calls": calls or None,
+        "reasoning_content": "".join(reasoning) or None,
+    }
 
 
 @router.post("/api/playground/inference")
 async def run_inference(request: InferenceRequest):
     """Run LLM inference with the specified model and messages."""
-    try:
-        import litellm
+    from nooa.llm import LLMRequest, load_llm
 
-        model_config = get_model_config(request.model)
+    try:
         normalized_messages = normalize_messages_for_api(request.messages)
 
-        kwargs = {
-            "model": request.model,
-            "messages": normalized_messages,
-            "temperature": request.temperature,
-            "max_tokens": request.max_tokens,
-        }
-
+        tools: list[Any] = []
         has_tool_calls = any(
             msg.get("tool_calls") for msg in normalized_messages if isinstance(msg, dict)
         )
         if has_tool_calls:
-            kwargs["tools"] = list(DEFAULT_SANDBOX_TOOLS)
+            specs = list(DEFAULT_SANDBOX_TOOLS)
             if any(
                 call["function"]["name"] == "python_cell"
                 for message in normalized_messages
                 for call in message.get("tool_calls", [])
             ):
-                kwargs["tools"].append(
+                specs.append(
                     {
                         "type": "function",
                         "function": {**DEFAULT_SANDBOX_TOOLS[0]["function"], "name": "python_cell"},
                     }
                 )
+            tools = [_sandbox_tool(spec) for spec in specs]
 
-        if model_config and model_config.get("endpoint"):
-            kwargs["api_base"] = model_config["endpoint"]
-            kwargs["custom_llm_provider"] = "openai"
-
-        if model_config:
-            api_key = resolve_api_key_from_config(
-                request.model,
-                model_config,
-                allowed_env_vars=get_known_api_key_patterns(),
-            )
-            if api_key:
-                kwargs["api_key"] = api_key
-
-        response = await litellm.acompletion(**kwargs)
-        raw_response = await _collect(response)  # type: ignore[arg-type]
-
-        choice = raw_response.choices[0]
-        if not isinstance(choice, litellm.Choices):
-            raise TypeError(f"Expected Choices, got {type(choice)}")
-        message = choice.message
-        reasoning_content = getattr(message, "reasoning_content", None)
-        usage = getattr(raw_response, "usage", None)
+        llm = load_llm(
+            request.model,
+            config={request.model: _playground_entry(request)},
+            max_output_tokens=request.max_tokens,
+        )
+        response = await llm.acall(
+            LLMRequest(turns=messages_to_turns(normalized_messages), tools=tuple(tools))
+        )
+        usage = response.usage
         return {
             "status": "success",
-            "response": {
-                "role": message.role,
-                "content": message.content,
-                "tool_calls": (
-                    [tc.model_dump() for tc in message.tool_calls] if message.tool_calls else None
-                ),
-                "reasoning_content": reasoning_content,
-            },
+            "response": response_to_message(response),
             "usage": {
-                "prompt_tokens": usage.prompt_tokens if usage is not None else None,
-                "completion_tokens": usage.completion_tokens if usage is not None else None,
-                "total_tokens": usage.total_tokens if usage is not None else None,
+                "prompt_tokens": usage.input_tokens if usage is not None else None,
+                "completion_tokens": usage.output_tokens if usage is not None else None,
+                # Unknown (None) unless the provider reported both counts.
+                "total_tokens": (
+                    usage.input_tokens + usage.output_tokens
+                    if usage is not None
+                    and usage.input_tokens is not None
+                    and usage.output_tokens is not None
+                    else None
+                ),
             },
-            "model": raw_response.model,
+            "model": response.model_name,
         }
-    except ImportError as e:
-        raise HTTPException(
-            status_code=500,
-            detail="litellm not installed. "
-            "Install it in the environment running NOOA with: uv pip install litellm",
-        ) from e
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Inference error: {str(e)}") from e

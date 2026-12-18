@@ -19,9 +19,10 @@ from nooa_atom.agent.conditions import (
 )
 
 from nooa.interactive import Waiting
+from nooa.llm.testing import FakeLLM, fake_llm
+from nooa.runtime.request_view import request_messages
 from nooa.skill import Skill
 from nooa.strategy_validation import InvariantError
-from nooa.unifiedllm import FakeLLMClient
 
 
 class RobotSkill(Skill):
@@ -46,7 +47,7 @@ def _wait(*on: str) -> Waiting:
 @pytest.fixture(params=["AtomAgent", "AtomAgentBase"])
 async def agent(request, tmp_path):
     cls = AtomAgent if request.param == "AtomAgent" else AtomAgentBase
-    agent = cls(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = cls(llm=fake_llm(), cwd=tmp_path)
     agent.skills.register("tools.robot", RobotSkill())
     yield agent
     await agent.aclose()
@@ -102,22 +103,19 @@ async def test_the_status_block_lists_the_source_and_guides_unread_items(agent):
     ) in status
 
 
-def _done_llm() -> FakeLLMClient:
-    return FakeLLMClient(
-        [
-            python_cell(
-                "return_result(Done(explanation='finished', result=TaskResult("
-                "solution_description='a', evidence='b', how_to_verify='c')))",
-                "done",
-            )
-        ],
-        strict_exhaustion=True,
+def _done_llm() -> FakeLLM:
+    return fake_llm(
+        python_cell(
+            "return_result(Done(explanation='finished', result=TaskResult("
+            "solution_description='a', evidence='b', how_to_verify='c')))",
+            "done",
+        )
     )
 
 
-def _first_cell(llm: FakeLLMClient) -> tuple[str, str]:
+def _first_cell(llm: FakeLLM) -> tuple[str, str]:
     """The first prefill cell's code and printed output, as the model received them."""
-    messages = llm.calls[0].messages
+    messages = request_messages(llm.requests[0].turns)
     code = next(str(m) for m in messages if m["role"] == "assistant" and "pprint(" in str(m))
     output = next(
         str(m["content"])

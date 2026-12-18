@@ -7,8 +7,13 @@ Harbor invokes this as a CLI process::
 
     nemo-harbor \\
         --instruction '...' \\
-        --model 'anthropic/claude-opus-4-6' \\
+        --model claude-opus \\
         --agent-type bench
+
+``--model`` is a model alias from the model config (``nooa.llm.load_llm``);
+in a container without one, point ``NOOA_MODEL_CONFIG`` at a file with the
+alias's entry (``examples/benchmarks/harbor_adapter.py`` writes one).
+``--api-base`` replaces the endpoint address of that entry.
 
 The runner is benchmark-agnostic. Its only jobs are:
 
@@ -258,25 +263,24 @@ async def _run(
     enable_atif: bool = False,
 ) -> int:
     """Async main: instantiate, wire, run.  Returns exit code (0 = success)."""
-    from nooa.unifiedllm import get_llm_client
+    from nooa.llm import load_llm
 
-    # Build LLM client — honour env-var overrides for local vLLM deployments.
-    llm_overrides: dict[str, str] = {}
-    if api_base:
-        llm_overrides["api_base"] = api_base
-    elif base_url := os.environ.get("OPENAI_BASE_URL"):
-        llm_overrides["api_base"] = base_url
-    if api_key := os.environ.get("OPENAI_API_KEY"):
-        llm_overrides["api_key"] = api_key
+    # An --api-base (or OPENAI_BASE_URL, for local vLLM deployments) replaces
+    # the endpoint of the model's config entry.
+    settings: dict[str, Any] = {}
+    if base_url := api_base or os.environ.get("OPENAI_BASE_URL"):
+        settings[_endpoint_setting(model)] = base_url
 
-    llm_client = get_llm_client(model, **llm_overrides)
+    # The bench runs inside its own task workspace: its project model config is
+    # meant to be read.
+    llm = load_llm(model, include_project=True, **settings)
 
     agent: Any = None
     try:
         # Instantiate inside the lifecycle guard so a constructor failure still
-        # closes the already-created model client.
+        # closes the model connections.
         AgentClass = _import_agent_class(agent_type)
-        agent = AgentClass(llm=llm_client)
+        agent = AgentClass(llm=llm)
 
         if enable_atif:
             from nooa.atif import atif_scope
@@ -333,22 +337,36 @@ async def _run(
                     await close_result
         except Exception:
             # Cleanup must not replace the benchmark result or its original error.
-            # Cancellation still propagates, with client cleanup guaranteed below.
+            # Cancellation still propagates, with connection cleanup guaranteed below.
             logger.warning("Agent cleanup failed", exc_info=True)
         finally:
+            from nooa.llm import close_llm_connections
+
             try:
-                aclose = getattr(llm_client, "aclose", None)
-                if callable(aclose):
-                    close_result = aclose()
-                    if inspect.isawaitable(close_result):
-                        await close_result
+                await close_llm_connections()
             except Exception:
-                logger.warning("Model client cleanup failed", exc_info=True)
+                logger.warning("Closing the model connections failed", exc_info=True)
+
+
+def _endpoint_setting(model: str) -> str:
+    """The settings field of ``model``'s adapter that holds its endpoint address."""
+    from nooa.llm import ConfigError
+    from nooa.llm.loader import read_llm_config
+    from nooa.llm.registry import adapter_spec
+
+    entry = read_llm_config(include_project=True).get(model)  # as load_llm above reads it
+    adapter = entry.get("adapter") if isinstance(entry, dict) else None
+    if not isinstance(adapter, str):
+        raise ConfigError(f"no model config entry named {model!r} with an adapter: key")
+    field = adapter_spec(adapter).endpoint
+    if field is None:
+        raise ConfigError(f"model {model!r}: the {adapter} adapter has no endpoint address")
+    return field
 
 
 @click.command()
 @click.option("--instruction", required=True, help="Task instruction / problem statement")
-@click.option("--model", required=True, help="Model name in litellm format")
+@click.option("--model", required=True, help="Model alias from the model config")
 @click.option("--agent-type", default="bench", show_default=True, help="Agent variant to run")
 @click.option("--enable-atif", is_flag=True, help="Also write an ATIF trajectory")
 @click.option("--working-dir", default=None, help="Working directory for the agent shell session")

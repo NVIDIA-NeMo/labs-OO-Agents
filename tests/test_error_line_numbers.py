@@ -13,11 +13,11 @@ import pytest
 from nooa import Agent
 from nooa.config import CodeActConfig
 from nooa.errors.formatting import format_error_for_llm
+from nooa.llm.testing import fake_llm
 from nooa.runtime.execution_namespace import RUNTIME_NAMES, ExecutionNamespace
-from nooa.unifiedllm import FakeLLMClient
 
 # Module-level test LLM
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 def _namespace():
@@ -721,7 +721,7 @@ class TestModelVisibleCellNames:
                 """Return a number."""
                 ...
 
-        llm = FakeLLMClient.with_code_responses(["x = 1\ny = x.missing", "return 3"])
+        llm = fake_llm("x = 1\ny = x.missing", "return 3")
         agent = PPAgent(llm=llm)
         assert await agent.go() == 3
         error = next(

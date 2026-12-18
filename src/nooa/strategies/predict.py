@@ -28,14 +28,13 @@ from nooa.agentdoc.visibility import is_hidden_field
 from nooa.config import TruncationConfig, effective
 from nooa.context_blocks import ResultStatus, ToolCallEvent, ToolResult
 from nooa.decorators import strategy
-from nooa.errors import GenerationError, ProviderRefusalError
+from nooa.errors import GenerationError
 from nooa.events import AfterTurn, BeforeTurn, Error, Task
 from nooa.runtime.harness_metrics import get_harness_metrics
 from nooa.snapshot import cut, render_output
 from nooa.strategies.base import (
     GenerationStrategy,
     RuntimeServices,
-    build_sampling_kwargs,
 )
 from nooa.strategies.template import TemplateStrategy
 
@@ -78,10 +77,6 @@ class PredictStrategy(GenerationStrategy):
         from nooa.config.strategy_config import PredictConfig as _PC
 
         self.config = config or _PC()
-
-    def _build_sampling_kwargs(self) -> dict[str, Any]:
-        """Build sampling kwargs for llm calls, excluding None values."""
-        return build_sampling_kwargs(self.config)
 
     @property
     def name(self) -> str:
@@ -281,14 +276,6 @@ class PredictStrategy(GenerationStrategy):
             try:
                 # Step 1: Call LLM (this doesn't parse, so it won't throw parse errors)
                 llm_response, _event_id = await self._call_llm_raw(runtime, response_model)
-                if getattr(llm_response, "refused", False) is True:
-                    # Retrying the same prompt is refused again, so fail now
-                    # instead of feeding the refusal back as a parse error.
-                    reason = llm_response.provider_finish_reason
-                    raise ProviderRefusalError(
-                        f"The model provider refused this request (finish reason {reason!r}).",
-                        provider_finish_reason=reason,
-                    )
 
                 # Step 2: Extract raw content BEFORE any parsing (for error reporting)
                 raw_response_content = self._extract_raw_from_llm_response(llm_response)
@@ -645,7 +632,6 @@ class PredictStrategy(GenerationStrategy):
         response, event_id = await runtime.generate(
             tools=None,
             output_model=response_model,
-            **self._build_sampling_kwargs(),
         )
 
         logger.debug(
@@ -679,7 +665,7 @@ class PredictStrategy(GenerationStrategy):
             json.JSONDecodeError: If string content cannot be parsed as JSON
             GenerationError: If response type is unexpected
         """
-        # UnifiedLLM keeps the validated object in ``parsed`` while ``content``
+        # The model keeps the validated object in ``parsed`` while ``content``
         # remains the durable provider text. Plain reasoning is only a fallback
         # for providers that place their requested JSON there.
         if llm_response.parsed is not None:
@@ -699,7 +685,7 @@ class PredictStrategy(GenerationStrategy):
 
         logger.debug(f"[PREDICT] Parsing: using={source}, type={type(content_to_parse).__name__}")
 
-        # Convert UnifiedLLM's validated Pydantic value to the validation layer's dict.
+        # Convert the model's validated Pydantic value to the validation layer's dict.
         if isinstance(content_to_parse, BaseModel):
             return content_to_parse.model_dump()
 
@@ -707,7 +693,7 @@ class PredictStrategy(GenerationStrategy):
         if isinstance(content_to_parse, dict):
             return content_to_parse.copy()
 
-        # For test mocking and string responses (FakeLLMClient or reasoning models)
+        # For test mocking and string responses (scripted fake models or reasoning models)
         if isinstance(content_to_parse, str):
             logger.debug(
                 f"[PREDICT] Parsing string content for {method_name}: "

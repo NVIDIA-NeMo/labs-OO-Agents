@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """End-to-end ATIF scenarios, asserted by structure (not byte-pinned).
 
-Each scenario runs a representative agent (real runtime via FakeLLMClient,
+Each scenario runs a representative agent (real runtime via fake_llm,
 or synthetic events for crash/multimodal/compaction) and asserts the
 *structural* facts that define the exporter's contract: step sources and
 ordering, tool_call/observation joinability, subagent embedding, copied-
@@ -38,8 +38,10 @@ from nooa.events import (
     SystemPrompt,
     Task,
 )
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies import CodeActStrategy, PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 from tests.atif.normative import assert_atif_normative
 
 # ---------------------------------------------------------------------------
@@ -67,7 +69,7 @@ def _resp(
     )
 
 
-_TEST_LLM_DEFAULT = FakeLLMClient()
+_TEST_LLM_DEFAULT = fake_llm()
 
 
 def _loaded(path: Path) -> Trajectory:
@@ -158,7 +160,7 @@ class _StandaloneCaller(Agent, llm=_TEST_LLM_DEFAULT):
 
 
 # ---------------------------------------------------------------------------
-# End-to-end scenarios — real agent runtime via FakeLLMClient
+# End-to-end scenarios — real agent runtime via fake_llm
 # ---------------------------------------------------------------------------
 
 
@@ -166,9 +168,7 @@ class _StandaloneCaller(Agent, llm=_TEST_LLM_DEFAULT):
 async def test_codeact_single_turn(tmp_path: Path) -> None:
     """One CodeAct turn: system + user + agent; the return_result tool_call
     and its observation are present and joinable; metrics aggregate."""
-    fake = FakeLLMClient(
-        scripted_responses=[_resp(tool_calls=[_ret_tool_call(2, call_id="call_ret")])]
-    )
+    fake = fake_llm(_resp(tool_calls=[_ret_tool_call(2, call_id="call_ret")]))
     agent = _CodeActAgent(llm=fake)
     out = tmp_path / "t.json"
     async with atif_scope(
@@ -193,20 +193,18 @@ async def test_codeact_single_turn(tmp_path: Path) -> None:
 async def test_codeact_multi_turn_with_error(tmp_path: Path) -> None:
     """Two CodeAct turns (first errors, second recovers): two agent steps,
     an execute_python and a return_result both appear."""
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                tool_calls=[
-                    _exec_tool_call("raise RuntimeError('first attempt fails')", call_id="call_e1")
-                ]
-            ),
-            _resp(
-                tool_calls=[
-                    _exec_tool_call("x = 7", call_id="call_e2"),
-                    _ret_tool_call(7, call_id="call_ret"),
-                ]
-            ),
-        ]
+    fake = fake_llm(
+        _resp(
+            tool_calls=[
+                _exec_tool_call("raise RuntimeError('first attempt fails')", call_id="call_e1")
+            ]
+        ),
+        _resp(
+            tool_calls=[
+                _exec_tool_call("x = 7", call_id="call_e2"),
+                _ret_tool_call(7, call_id="call_ret"),
+            ]
+        ),
     )
     agent = _CodeActAgent(llm=fake)
     out = tmp_path / "t.json"
@@ -227,7 +225,7 @@ async def test_codeact_multi_turn_with_error(tmp_path: Path) -> None:
 async def test_predict_strategy_isolated(tmp_path: Path) -> None:
     """PredictStrategy alone: a single agent step, no tool_calls, the
     structured return value lands in the step message."""
-    fake = FakeLLMClient(scripted_responses=[_resp(content='{"value": "pos"}')])
+    fake = fake_llm(_resp(content='{"value": "pos"}'))
     agent = _ClassifierAgent(llm=fake)
     out = tmp_path / "t.json"
     async with atif_scope(
@@ -248,16 +246,14 @@ async def test_codeact_calls_predict_flattened(tmp_path: Path) -> None:
     """Case B: same-agent nested generation is flattened into the parent
     trajectory (no subagent_trajectories); the inner step carries
     parent_generation_id in extra."""
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                tool_calls=[
-                    _exec_tool_call("r = await self.inner_classify('hi')", call_id="call_e1"),
-                    _ret_tool_call("a", call_id="call_ret1"),
-                ]
-            ),
-            _resp(content='{"value": "a"}'),
-        ]
+    fake = fake_llm(
+        _resp(
+            tool_calls=[
+                _exec_tool_call("r = await self.inner_classify('hi')", call_id="call_e1"),
+                _ret_tool_call("a", call_id="call_ret1"),
+            ]
+        ),
+        _resp(content='{"value": "a"}'),
     )
     agent = _NestedAgent(llm=fake)
     out = tmp_path / "t.json"
@@ -279,16 +275,14 @@ async def test_standalone_generation_subagent(tmp_path: Path) -> None:
     """Case C: a standalone @strategy function called from CodeAct is
     embedded under subagent_trajectories[], with a resolvable ref on the
     parent step's observation."""
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                tool_calls=[
-                    _exec_tool_call("r = await _standalone_classify('great')", call_id="call_s"),
-                    _ret_tool_call("pos", call_id="call_ret_s"),
-                ]
-            ),
-            _resp(content='{"value": "pos"}'),
-        ]
+    fake = fake_llm(
+        _resp(
+            tool_calls=[
+                _exec_tool_call("r = await _standalone_classify('great')", call_id="call_s"),
+                _ret_tool_call("pos", call_id="call_ret_s"),
+            ]
+        ),
+        _resp(content='{"value": "pos"}'),
     )
     agent = _StandaloneCaller(llm=fake)
     out = tmp_path / "t.json"
@@ -313,22 +307,20 @@ async def test_standalone_generation_subagent(tmp_path: Path) -> None:
 async def test_async_gather_standalones(tmp_path: Path) -> None:
     """Case D.2: asyncio.gather over a standalone fans out to N embedded
     child trajectories, all referenced from the parent observation."""
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                tool_calls=[
-                    _exec_tool_call(
-                        "rs = await asyncio.gather("
-                        "*(_standalone_gather_one(t) for t in ['x','y','z']))",
-                        call_id="call_g",
-                    ),
-                    _ret_tool_call(["pos", "neg", "neu"], call_id="call_ret_g"),
-                ]
-            ),
-            _resp(content='{"value": "pos"}'),
-            _resp(content='{"value": "neg"}'),
-            _resp(content='{"value": "neu"}'),
-        ]
+    fake = fake_llm(
+        _resp(
+            tool_calls=[
+                _exec_tool_call(
+                    "rs = await asyncio.gather("
+                    "*(_standalone_gather_one(t) for t in ['x','y','z']))",
+                    call_id="call_g",
+                ),
+                _ret_tool_call(["pos", "neg", "neu"], call_id="call_ret_g"),
+            ]
+        ),
+        _resp(content='{"value": "pos"}'),
+        _resp(content='{"value": "neg"}'),
+        _resp(content='{"value": "neu"}'),
     )
 
     class _GatherCaller(Agent, llm=fake):
@@ -358,16 +350,12 @@ async def test_codeact_inline_return_result(tmp_path: Path) -> None:
     """Inline return_result(...) from generated Python surfaces as a
     synthetic tool_call (extra.synthetic=True) with a paired observation —
     the inline-return visibility fix."""
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                tool_calls=[
-                    _exec_tool_call(
-                        "total = 0.75 + 0.50\nreturn_result(total)", call_id="call_inline"
-                    )
-                ]
-            )
-        ]
+    fake = fake_llm(
+        _resp(
+            tool_calls=[
+                _exec_tool_call("total = 0.75 + 0.50\nreturn_result(total)", call_id="call_inline")
+            ]
+        ),
     )
 
     class _InlineAgent(Agent, llm=_TEST_LLM_DEFAULT):
@@ -399,16 +387,14 @@ async def test_codeact_inline_return_result(tmp_path: Path) -> None:
 async def test_nested_subagent(tmp_path: Path) -> None:
     """Closest in-repo 'agent-as-tool' analog: a standalone @strategy
     function embeds as a subagent (Case C)."""
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                tool_calls=[
-                    _exec_tool_call("r = await _standalone_classify('great')", call_id="call_n"),
-                    _ret_tool_call("pos", call_id="call_n_ret"),
-                ]
-            ),
-            _resp(content='{"value": "pos"}'),
-        ]
+    fake = fake_llm(
+        _resp(
+            tool_calls=[
+                _exec_tool_call("r = await _standalone_classify('great')", call_id="call_n"),
+                _ret_tool_call("pos", call_id="call_n_ret"),
+            ]
+        ),
+        _resp(content='{"value": "pos"}'),
     )
     agent = _StandaloneCaller(llm=fake)
     out = tmp_path / "t.json"

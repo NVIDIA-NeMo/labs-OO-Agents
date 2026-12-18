@@ -12,26 +12,20 @@ Two flavours live here, both as typed objects:
   :func:`effective` (``effective(TruncationConfig)``; method override >
   agent instance > agent class > the model's defaults).
 - **File-based configs** resolved from the layered YAML files
-  (``settings.yaml`` / ``secrets.yaml`` / ``llm_config.yaml``): ``ModelConfig``,
-  ``Secrets``, and :func:`resolved_config` (the programmatic ``config show``),
+  (``settings.yaml`` / ``secrets.yaml`` / ``model_config.yaml``): ``Secrets``
+  and :func:`resolved_config` (the programmatic ``config show``),
   plus the loader helpers ``load_layered_yaml`` / ``layered_paths`` /
   ``load_secrets_into_env``.
 
-The unifiedllm registry is touched only lazily inside ``resolved_config()`` /
-``get_model_config()`` (to avoid an import cycle and module-load cost here);
+The model config loader is touched only lazily inside ``resolved_config()``
+(to avoid an import cycle and module-load cost here);
 note that importing the ``nooa`` package itself already loads
 litellm via ``strategies``.
 """
 
 from nooa.config.effective import effective, merge_config
 from nooa.config.execution_config import ExecutionConfig
-from nooa.config.model_config import ModelConfig
-from nooa.config.resolved import (
-    ResolvedConfig,
-    Secrets,
-    get_model_config,
-    resolved_config,
-)
+from nooa.config.resolved import ResolvedConfig, Secrets, resolved_config
 from nooa.config.strategy_config import (
     CodeActConfig,
     LoopGuardConfig,
@@ -64,11 +58,9 @@ __all__ = [
     "effective",
     "merge_config",
     # File-based configs (typed) + loaders
-    "ModelConfig",
     "Secrets",
     "ResolvedConfig",
     "resolved_config",
-    "get_model_config",
     "load_layered_yaml",
     "layered_paths",
     "load_secrets_into_env",
