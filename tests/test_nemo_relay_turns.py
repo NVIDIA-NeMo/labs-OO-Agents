@@ -20,7 +20,7 @@ from nooa.llm import (
 )
 from nooa.nemo_relay_middleware import _project, _reconcile_turns
 
-SECRET = "opaque-provider-state"
+SECRET = "fake-opaque-provider-state"
 
 
 def _turns():
