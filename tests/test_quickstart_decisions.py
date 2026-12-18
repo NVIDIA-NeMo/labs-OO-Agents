@@ -19,6 +19,7 @@ def example(monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("DECISION_ENDPOINT", raising=False)
     monkeypatch.delenv("DECISION_MODEL", raising=False)
+    monkeypatch.delenv("DECISION_ADAPTER", raising=False)
     monkeypatch.setattr("nooa.agent._try_auto_enable_tracing", lambda: None)
     path = Path(__file__).resolve().parents[1] / "examples/quickstart/16_decisions.py"
     spec = importlib.util.spec_from_file_location("quickstart_decisions_test", path)
@@ -99,3 +100,14 @@ async def test_custom_model_is_preserved(example, monkeypatch):
     model = example.SupportRouter.call_args.kwargs["decision_model"]
     assert model.model == "custom/model"
     close.assert_awaited_once()
+
+
+def test_openai_gateway_configuration(example, monkeypatch):
+    monkeypatch.setenv("DECISION_ADAPTER", "openai-decisions")
+    monkeypatch.setenv("DECISION_ENDPOINT", "https://gateway.example/v1/decisions")
+    monkeypatch.setenv("DECISION_MODEL", "openjev")
+    assert example.decision_model_entry() == {
+        "adapter": "openai-decisions",
+        "model": "openjev",
+        "base_url": "https://gateway.example/v1",
+    }

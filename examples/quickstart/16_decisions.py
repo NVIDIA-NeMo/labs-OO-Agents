@@ -7,6 +7,8 @@ OPENROUTER_API_KEY=... uv run python examples/quickstart/16_decisions.py
 Set DECISION_ENDPOINT to use a System One-compatible decisions API, such as a
 gateway that adds credentials itself, and DECISION_MODEL to use a different model.
 An unset or empty DECISION_ENDPOINT uses the default OpenRouter endpoint.
+Set DECISION_ADAPTER=openai-decisions for a gateway using the OpenAI decisions schema.
+DECISION_API_KEY_ENV names its credential variable (default OPENROUTER_API_KEY).
 """
 
 import asyncio
@@ -99,15 +101,21 @@ def decision_model_entry() -> dict:
     the same; this example builds the entry in code so it runs without a config
     file.
     """
+    adapter = os.getenv("DECISION_ADAPTER", "systemone-decisions")
+    if adapter not in {"systemone-decisions", "openai-decisions"}:
+        raise ValueError("DECISION_ADAPTER must be systemone-decisions or openai-decisions")
     entry = {
-        "adapter": "systemone-decisions",
+        "adapter": adapter,
         "model": os.getenv("DECISION_MODEL", "typesafe/jev-1.13"),
         "endpoint": os.getenv("DECISION_ENDPOINT") or "https://openrouter.ai/api/alpha/decisions",
     }
+    if adapter == "openai-decisions":
+        entry["base_url"] = entry.pop("endpoint").removesuffix("/decisions")
     # Without a key no Authorization header is sent, e.g. for a gateway that
     # adds credentials itself.
-    if os.getenv("OPENROUTER_API_KEY"):
-        entry["api_key_env"] = "OPENROUTER_API_KEY"
+    key_env = os.getenv("DECISION_API_KEY_ENV", "OPENROUTER_API_KEY")
+    if os.getenv(key_env):
+        entry["api_key_env"] = key_env
     return entry
 
 

@@ -28,7 +28,11 @@ class WarehouseAppraiser(Agent, llm=llm):
         return _WAREHOUSE.get(item_id)
 
     async def appraise_item(self, item_id: str) -> float:
-        """Get the monetary value of an item."""
+        """Retrieve the item with self.get_item(item_id), inspect its API with doc(item),
+        and execute its public valuation method to get the monetary value.
+        Return that method's numeric result, including any adjustments it applies.
+        Reading a base price or inventing a valuation does not complete the task.
+        """
         ...
 
 

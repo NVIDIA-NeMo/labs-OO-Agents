@@ -363,7 +363,7 @@ async def test_pinned_provider_served_the_call(name: str) -> None:
 
 # ---- b. tool loop and replay ----
 
-SECRET = "4711-ZEBRA"
+SECRET = "FAKE-4711-ZEBRA"
 
 
 class SecretArgs(BaseModel):

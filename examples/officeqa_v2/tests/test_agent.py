@@ -13,7 +13,16 @@ import pytest
 
 import nooa
 from nooa.agentdoc.visibility import filter_module_globals, is_hidden_field
-from nooa.unifiedllm import get_llm_client
+
+try:
+    from nooa.llm.testing import fake_llm
+except ImportError:
+    from nooa.unifiedllm import get_llm_client
+
+    def fake_llm():
+        return get_llm_client("test/model")
+
+
 from nooa_officeqa import agent
 from nooa_officeqa.agent import (
     BenchmarkSourceBlocked,
@@ -225,7 +234,7 @@ def test_web_search_transport_or_timeout_error_is_not_a_request_miss(monkeypatch
 
 
 def test_the_model_gets_the_instruction_once_and_whole(corpus, index) -> None:
-    llm = get_llm_client("openai/test", client_type="responses", api_base="http://llm.test/v1")
+    llm = fake_llm()
     for agent_class in (OfficeQAAgent, OfficeQAAgentWithRules):
         prompt = asyncio.run(
             nooa.build_prompt_data(agent_class(llm=llm, corpus=corpus, index=index).answer, "INSTRUCTION-7F3A")

@@ -1,0 +1,139 @@
+diff --git a/scripts/acp_sbx.py b/scripts/acp_sbx.py
+index df434b8..d7c879a 100644
+--- a/scripts/acp_sbx.py
++++ b/scripts/acp_sbx.py
+@@ -1158,7 +1158,7 @@ if json.dumps(data, sort_keys=True) != before or not (shared / "settings.yaml").
+     write(shared / "settings.yaml", yaml.safe_dump(data, sort_keys=False))
+ write(record_path, json.dumps({"schema": 1, "skills_dirs": installed,
+                                "seeded": sorted(seeded)}, indent=1) + "\n")
+-for name in ("llm_config.yaml",):
++for name in ("llm_config.yaml", "model_config.yaml"):
+     if not (shared / name).exists() and (own / name).is_file():
+         shutil.copyfile(own / name, shared / name)
+         os.chmod(shared / name, 0o600)
+diff --git a/scripts/model_config_compat.py b/scripts/model_config_compat.py
+new file mode 100644
+index 0000000..6dfd4c6
+--- /dev/null
++++ b/scripts/model_config_compat.py
+@@ -0,0 +1,41 @@
++"""Convert the reviewed installer preset to explicit nooa.llm adapter entries."""
++
++
++def adapter_entry(entry):
++    """Preserve the preset's endpoint, budgets and media permissions in the new schema."""
++    if "adapter" in entry:
++        return dict(entry)
++    style = entry["api_style"]
++    adapter = {"chat": "openai-chat", "responses": "openai-responses", "anthropic": "anthropic-messages"}[style]
++    result = {key: value for key, value in entry.items() if key not in {
++        "api_style", "client_type", "transport", "model_name", "api_base",
++        "context_window", "media_inputs", "max_tokens", "include",
++    }}
++    result.update(adapter=adapter, model=entry["model_name"].removeprefix("openai/"), base_url=entry["api_base"])
++    if "max_tokens" in entry:
++        result["max_output_tokens"] = entry["max_tokens"]
++    media_types = {
++        "image": ("image/png", "image/jpeg", "image/webp", "image/gif"),
++        "pdf": ("application/pdf",), "audio": ("audio/wav", "audio/mpeg"),
++        "video": ("video/mp4",),
++    }
++    capabilities = {"tools": True}
++    if "reasoning.encrypted_content" in entry.get("include", ()):
++        # Hub metadata for 6.1/luna; capped live low-effort requests for 6.2 (2026-12-18).
++        levels = {
++            "openai/openai/gpt-6.2-sol": ["low"],
++            "openai/openai/gpt-6.2-astra": ["low"],
++            "azure/openai/gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max"],
++            "azure/openai/gpt-6-luna": ["none", "low", "medium", "high", "xhigh", "max"],
++        }
++        capabilities["reasoning_levels"] = levels[result["model"]]
++
++    if entry.get("context_window") is not None:
++        capabilities["context_window"] = entry["context_window"]
++    media = {mime: {"inline": True, "url": True} for kind in entry.get("media_inputs", ()) for mime in media_types[kind]}
++    if "application/pdf" in media and style == "chat":
++        media["application/pdf"]["url"] = False
++    if media:
++        capabilities["media_input"] = media
++    result["capabilities"] = capabilities
++    return result
+diff --git a/scripts/models.py b/scripts/models.py
+index 4a1724c..f394243 100644
+--- a/scripts/models.py
++++ b/scripts/models.py
+@@ -128,16 +128,30 @@ SAVED_KEY = _guarded(
+     "load_secrets_into_env()\n"
+ ) + "sys.exit(0 if os.environ.get(sys.argv[1], '').strip() else 1)\n"
+ INSTALL = _guarded(
+-    "import sys, yaml\n"
++    Path(__file__).with_name("model_config_compat.py").read_text(encoding="utf-8")
++    + "\nimport sys, yaml, asyncio\n"
+     "from nooa import paths\n"
+-    "from nooa.unifiedllm import connect\n"
+     "models = yaml.safe_load(open(sys.argv[1]))['models']\n"
+-    "path = paths.get_user_dir('llm_config.yaml')\n"
++    "try:\n"
++    "    from nooa.llm import connect\n"
++    "except ModuleNotFoundError as error:\n"
++    "    if error.name != 'nooa.llm': raise\n"
++    "    from nooa.unifiedllm import connect\n"
++    "    path = paths.get_user_dir('llm_config.yaml')\n"
++    "    for alias, entry in models.items():\n"
++    "        connect.write(entry, path, alias=alias)\n"
++    "else:\n"
++    "    path = paths.get_user_dir('model_config.yaml')\n"
++    "    async def save():\n"
++    "        current = yaml.safe_load(path.read_text())['models'] if path.exists() else {}\n"
++    "        for alias, entry in models.items():\n"
++    "            await connect.write_entry(path, alias, adapter_entry(entry), expected=connect.alias_target(current, alias))\n"
++    "    asyncio.run(save())\n"
+     "for alias, entry in models.items():\n"
+-    "    connect.write(entry, path, alias=alias)\n"
+     "    print(alias, entry['model_name'], entry['api_style'], sep='\\t')\n",
+     status=1,
+ )
++
+ SAVE_KEY = _guarded(
+     PRIVATE_SECRETS
+     + "\nvalidate_secrets(create=True)\n"
+diff --git a/tests/test_model_config_compat.py b/tests/test_model_config_compat.py
+new file mode 100644
+index 0000000..1b60656
+--- /dev/null
++++ b/tests/test_model_config_compat.py
+@@ -0,0 +1,34 @@
++"""Offline migration coverage for the reviewed installer preset."""
++
++import unittest
++
++import yaml
++
++from test_helpers import ROOT, load
++
++compat = load("model_config_compat")
++
++
++class ModelConfigCompatTests(unittest.TestCase):
++    def test_reviewed_routes_keep_identity_permissions_and_budgets(self):
++        entries = yaml.safe_load((ROOT / "config/llm_config.yaml").read_text())["models"]
++        for alias, old in entries.items():
++            with self.subTest(alias=alias):
++                new = compat.adapter_entry(old)
++                self.assertEqual(new["model"], old["model_name"].removeprefix("openai/"))
++                self.assertEqual(new["base_url"], old["api_base"])
++                self.assertEqual(new["api_key_env"], old["api_key_env"])
++                self.assertTrue(new["capabilities"]["tools"])
++                self.assertEqual(new["capabilities"]["context_window"], old["context_window"])
++                self.assertEqual("application/pdf" in new["capabilities"].get("media_input", {}), "pdf" in old["media_inputs"])
++                self.assertEqual("image/png" in new["capabilities"].get("media_input", {}), "image" in old["media_inputs"])
++                self.assertEqual(new["max_output_tokens"], old["max_tokens"])
++                self.assertNotIn("max_tokens", new)
++                self.assertNotIn("max_completion_tokens", new)
++                self.assertNotIn("transport", new)
++                self.assertNotIn("client_type", new)
++
++    def test_native_entries_pass_through(self):
++        entry = {"adapter": "openai-chat", "model": "example"}
++        self.assertEqual(compat.adapter_entry(entry), entry)
++        self.assertIsNot(compat.adapter_entry(entry), entry)

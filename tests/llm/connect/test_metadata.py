@@ -74,15 +74,15 @@ async def test_discover_falls_back_to_v1_for_a_root_and_uses_the_given_key(monke
             return httpx.Response(404)
         assert request.url.path == "/v1/models"
         header = "x-api-key" if listing == "anthropic" else "authorization"
-        assert request.headers[header].endswith("temporary-secret")
+        assert request.headers[header].endswith("fake-temporary-secret")
         return httpx.Response(200, json={"data": [{"id": "model-b"}, {"id": "model-a"}]})
 
     mock_http(monkeypatch, handle)
-    found = await connect.discover("https://api.test", listing=listing, api_key="temporary-secret")
+    found = await connect.discover("https://api.test", listing=listing, api_key="fake-temporary-secret")
     assert found.base_url == "https://api.test/v1"
     assert [model["id"] for model in found.models] == ["model-a", "model-b"]
     assert found.request_count == len(requests) == 2
-    assert "temporary-secret" not in repr(found)
+    assert "fake-temporary-secret" not in repr(found)
 
 
 async def test_discovery_auth_failure_is_structured_and_does_not_retry(monkeypatch):
@@ -90,13 +90,13 @@ async def test_discovery_auth_failure_is_structured_and_does_not_retry(monkeypat
 
     def handle(request):
         calls.append(request)
-        return httpx.Response(401, text="echo-secret")
+        return httpx.Response(401, text="fake-echo-secret")
 
     mock_http(monkeypatch, handle)
     with pytest.raises(connect.DiscoveryError) as error:
-        await connect.discover("https://api.test", api_key="echo-secret")
+        await connect.discover("https://api.test", api_key="fake-echo-secret")
     assert error.value.status_code == 401
-    assert "echo-secret" not in str(error.value)
+    assert "fake-echo-secret" not in str(error.value)
     assert len(calls) == 1
 
 
@@ -497,7 +497,7 @@ def litellm_server(monkeypatch, *, group=None, schema=None, listing=None):
         calls.append(request)
         assert request.method == "GET"
         if request.url.path == "/v1/models":
-            assert request.headers["authorization"] == "Bearer work-key"
+            assert request.headers["authorization"] == "Bearer fake-work-key"
             return httpx.Response(
                 200,
                 json={
@@ -516,7 +516,7 @@ def litellm_server(monkeypatch, *, group=None, schema=None, listing=None):
             return httpx.Response(200, json=SCHEMA if schema is None else schema)
         assert request.url.path == "/model_group/info"
         assert request.url.params["model_group"] == LITELLM_MODEL
-        assert request.headers["authorization"] == "Bearer work-key"
+        assert request.headers["authorization"] == "Bearer fake-work-key"
         return httpx.Response(200, json={"data": [GROUP if group is None else group]})
 
     mock_http(monkeypatch, handle)
@@ -525,10 +525,10 @@ def litellm_server(monkeypatch, *, group=None, schema=None, listing=None):
 
 async def test_server_details_reuses_the_listing_and_reads_the_litellm_group(monkeypatch):
     calls = litellm_server(monkeypatch)
-    listing = await connect.discover(BASE, api_key="work-key")
+    listing = await connect.discover(BASE, api_key="fake-work-key")
     before = copy.deepcopy(listing)
     details = await connect.server_details(
-        BASE, LITELLM_MODEL, listing=listing, api_key="work-key", litellm=True
+        BASE, LITELLM_MODEL, listing=listing, api_key="fake-work-key", litellm=True
     )
     assert listing == before
     assert details.requests == 2 and len(calls) == 3
@@ -557,22 +557,22 @@ async def test_server_details_reuses_the_listing_and_reads_the_litellm_group(mon
 )
 async def test_group_limits_only_tighten(monkeypatch, values, expected):
     calls = litellm_server(monkeypatch, group={**GROUP, **values})
-    details = await connect.server_details(BASE, LITELLM_MODEL, api_key="work-key", litellm=True)
+    details = await connect.server_details(BASE, LITELLM_MODEL, api_key="fake-work-key", litellm=True)
     assert (details.model["max_input_tokens"], details.model["max_output_tokens"]) == expected
     assert len(calls) == details.requests == 3
 
 
 async def test_a_server_that_is_not_litellm_sends_no_key_to_the_group(monkeypatch):
     calls = litellm_server(monkeypatch, schema={"openapi": "3.1.0", "info": {"title": "Other"}})
-    details = await connect.server_details(BASE, LITELLM_MODEL, api_key="work-key", litellm=True)
+    details = await connect.server_details(BASE, LITELLM_MODEL, api_key="fake-work-key", litellm=True)
     assert [request.url.path for request in calls] == ["/v1/models", "/openapi.json"]
     assert details.requests == 2
     assert "LiteLLM" in details.notices[0]
 
 
 async def test_a_refused_listing_is_a_notice_and_echoes_no_key(monkeypatch):
-    mock_http(monkeypatch, lambda request: httpx.Response(403, text="work-key"))
-    details = await connect.server_details(BASE, "model", api_key="work-key")
+    mock_http(monkeypatch, lambda request: httpx.Response(403, text="fake-work-key"))
+    details = await connect.server_details(BASE, "model", api_key="fake-work-key")
     assert details.model == {"id": "model"}
     assert details.notices == ("Model discovery returned HTTP 403",)
     assert details.requests == 1
@@ -588,7 +588,7 @@ async def test_a_listing_from_another_connection_is_refused():
 
 async def test_a_listing_url_on_another_origin_needs_an_explicit_listing_key():
     with pytest.raises(ValueError, match="explicit listing key"):
-        await connect.server_details(BASE, "m", api_key="work-key", models_url=SOURCE)
+        await connect.server_details(BASE, "m", api_key="fake-work-key", models_url=SOURCE)
 
 
 async def test_openrouter_details_come_from_the_public_catalogue(monkeypatch):
@@ -599,7 +599,7 @@ async def test_openrouter_details_come_from_the_public_catalogue(monkeypatch):
 
     mock_http(monkeypatch, handle)
     details = await connect.server_details(
-        "https://openrouter.ai/api/v1", MODEL, api_key="router-key"
+        "https://openrouter.ai/api/v1", MODEL, api_key="fake-router-key"
     )
     assert details.requests == 1
     assert details.model["context_window"] == 202800

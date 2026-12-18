@@ -766,6 +766,7 @@ def _ci_args(mr, tmp_path):
 
 
 def test_ci_fails_before_any_step_when_a_gate_alias_is_missing(mr, tmp_path, monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "fake-github-token")
     args = _ci_args(mr, tmp_path)
     args.model_config.write_text("models:\n  claude-haiku: {adapter: openai-chat, model: m}\n")
     monkeypatch.setenv("NVIDIA_INTERNAL_API_KEY", "test-key")
