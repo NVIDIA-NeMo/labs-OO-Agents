@@ -54,9 +54,15 @@ the process ended from its supervisor and decides what the result means. The fin
 replaces it, and a worker that ends by its own code without a final result removes it, so
 SIGINT, an internal cancellation or a crash still leave no result.
 
-A harness under a benchmark policy (Atom) has no verdict until its turn ends, so its
-``checkpoint`` result, and a stop that lands before its turn starts, are reported as an
-error: an incomplete receipt is never read as a pass.
+A harness under a benchmark policy (Atom) has no verdict until its turn ends. A result
+without a passing verdict is reported as an error, including the one a stop writes before
+the turn has wound down: an incomplete receipt is never read as a pass. A ``checkpoint``
+is not a result and carries no verdict, so it stays a ``checkpoint``; Gym grades it as an
+unfinished run only when its supervisor stopped the worker at the budget, and its record
+shows that a policy applied and that no verdict was written. A checkpoint of a run that
+already broke a rule names the rules and is an error. It is saved when the rule is broken,
+and the checkpoint before it is removed first, so a worker killed meanwhile leaves no
+result that reads as a clean run.
 """
 
 from __future__ import annotations
