@@ -130,7 +130,7 @@ _LEGACY_TOOL_HINT: Annotated[str, hidden] = (
     "If `self` exposes delegation, inspect its documentation with `print(doc(self.delegate))`."
 )
 _TOOL_HINT: Annotated[str, hidden] = (
-    "Run commands with `sh = Shell()`: `r = await sh.run(cmd)` waits for the result; "
+    "Run commands with the ready Shell `sh`: `r = await sh.run(cmd)` waits for the result; "
     '`self.jobs.launch(sh.run(cmd), name="build")` runs it in the background. Child agents '
     "also go on `self.jobs`, documented in the python_cell_tools block. python_cell runs in Atom's own Python (your thinking "
     "environment). The task's code, packages and tests live in the task environment: run them "
@@ -200,8 +200,6 @@ def _name_error_hint(agent: Any, error: BaseException, formatted: str) -> str | 
         "Live names are listed in the python_cell_state block; python_cell_state() lists up to "
         "20 (both may omit some). Check both and your context before recreating a name."
     )
-    if name == "sh":
-        hint += " Create it first, e.g. `sh = Shell()`."
     atom_metrics().name_error_hint(name)
     return hint
 
@@ -315,6 +313,9 @@ class AtomCodeAct(CodeActV2):
             # agent's own module names win.
             for name, value in _preloaded_names(agent).items():
                 context.setdefault(name, value)
+            sh = getattr(agent, "_sh", None)
+            if sh is not None:
+                context.setdefault("sh", sh)
             self._import_dynamic_classes(agent, agent_module, context)
         return context
 
@@ -649,7 +650,7 @@ def _progress_parts(job: Job) -> list[str]:
 # The one place the work workflows are shown (the tools block, before the work types).
 _WORK_EXAMPLES: Annotated[str, hidden] = """\
 # Work: self.jobs is for background work.
-sh = Shell()  # make one; bash starts on first use
+# sh is a ready Shell (bash starts on first use); Shell() makes another.
 r = await sh.run("cd src && make")  # wait for it
 job = self.jobs.launch(sh.run("make"), name="build", progress=Throttle(seconds=5))  # background
 job.set_progress(None)  # quiet again
@@ -697,7 +698,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
     item you work on, append findings and checks to its ``comments``, complete
     it), and ``self.v`` keeps
     durable facts across restarts (handle locals last this live session). Run a
-    command with ``sh = Shell()``: ``r = await sh.run(cmd)`` waits for the
+    command with the ready Shell ``sh``: ``r = await sh.run(cmd)`` waits for the
     result; ``self.jobs.launch(sh.run(cmd), name="build")`` runs it in the
     background while you do other things (builds, servers; subagents too, see
     the python_cell_tools block). Search inside the
@@ -737,6 +738,8 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
     _work_records: Annotated[list, hidden]
     # The Shells this session's cells and jobs started: closed with the session.
     _shells: Annotated[work_shell.ShellOwner, hidden, nosnapshot]
+    # The ``sh`` every cell starts with; bash starts on its first command.
+    _sh: Annotated[Shell, hidden, nosnapshot]
 
     # The role the host gave this agent (``nooa_atom.agent.roles``): the policy its
     # handle() turns enforce and the instructions of the ``role`` block.
@@ -828,6 +831,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
         # The owner reads it at each capture (``effective(TruncationConfig, self)``),
         # so a method-level ``@strategy(truncation=...)`` override applies too.
         self._shells = work_shell.ShellOwner(agent=self)
+        self._sh = Shell()
         self.files = Files(self._workspace_shell)
         # Atom's own to-do list: membership on the list, content on each item.
         self._install_todo_list()
@@ -1208,7 +1212,7 @@ for _name in ("delegates", "producers", "system_messages", "cwd"):
     spec(AtomAgent, _name, hidden=True)
 # The fix hint of a blocked subprocess/os.system/network import or call.
 _hints.register_hint(
-    _hints.RUN_COMMAND, "use a Shell: `sh = Shell()` then `r = await sh.run(cmd)`", owner=AtomAgent
+    _hints.RUN_COMMAND, "use the ready Shell: `r = await sh.run(cmd)`", owner=AtomAgent
 )
 spec(AtomAgent, "jobs", description="Run and track work: see WorkManager")
 spec(

@@ -45,7 +45,9 @@ proof of activation or delivery.
 
 `nooa atom` with no `--agent` serves `nooa_atom.agent:AtomAgent` (also
 spelled `nooa_atom.agent.agent:AtomAgent`). Commands and child agents are
-its `self.jobs` work (`Shell`, `Subagent`), and files are `self.files`. It
+its `self.jobs` work (`Shell`, `Subagent`), and files are `self.files`.
+Each session's cells start with `sh`, a `Shell()` of its own whose bash
+starts on its first command and ends with the session. It
 builds on a private base, `nooa_atom.agent.base.AtomAgentBase`, which holds
 the session plumbing and is not offered as an agent. `--agent` picks the
 class for *new* sessions only; a loaded session uses the agent spec it
@@ -293,7 +295,6 @@ alike: no output previews or early `item` notifications, whether awaited,
 iterated, or left running with `Waiting`.
 
 ```python
-sh = Shell()
 result = await self.jobs.launch(sh.run("pwd"), name="pwd")
 print(result.stdout)
 job = self.jobs.launch(sh.run("make"), name="build", progress=Throttle(seconds=5))

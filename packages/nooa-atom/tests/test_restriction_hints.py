@@ -12,7 +12,7 @@ from nooa_atom.session.registry import SessionRegistry
 from nooa.errors.hints import RUN_COMMAND, lookup_hint
 from nooa.runtime.code_validator import _module_fix_hint
 
-SHELL = "use a Shell: `sh = Shell()` then `r = await sh.run(cmd)`"
+SHELL = "use the ready Shell: `r = await sh.run(cmd)`"
 
 
 def test_each_blocked_module_or_call_names_its_alternative():

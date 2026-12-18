@@ -125,9 +125,9 @@ async def test_one_shot_subagent_returns_its_task_result_and_notes_are_job_items
         assert tool.description.count("Blocked calls by module") == 1
         assert "`subprocess`" in tool.description and "literal dunder names" in tool.description
         assert (
-            "Run commands with `sh = Shell()`: `r = await sh.run(cmd)` waits for the result; "
-            '`self.jobs.launch(sh.run(cmd), name="build")` runs it in the background. Child '
-            "agents also go on `self.jobs`, documented in the python_cell_tools block."
+            "Run commands with the ready Shell `sh`: `r = await sh.run(cmd)` waits for the "
+            'result; `self.jobs.launch(sh.run(cmd), name="build")` runs it in the background. '
+            "Child agents also go on `self.jobs`, documented in the python_cell_tools block."
         ) in tool.description
         assert "timeout=600" not in tool.description
         assert ENVIRONMENT_LINE in tool.description
@@ -410,6 +410,41 @@ async def test_session_close_ends_shells_its_cells_started(registry, options, mo
                 await asyncio.sleep(0.05)
 
 
+async def test_root_and_child_cells_start_with_their_own_sh(registry, options, models):
+    """``sh`` is bound in every session; its bash starts on first use and ends with the session."""
+    import os
+
+    report = (
+        "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', "
+        "report=r.stdout))"
+    )
+    models.scripts[None] = [
+        cell("return_result(Done(explanation='idle'))"),
+        cell(
+            "assert repr(sh).endswith('not started)')\n"
+            "self.v.bash = int((await sh.run('echo $$')).stdout)\n"
+            "self.v.child = int((await Subagent().run('report your bash')).report)\n"
+            "return_result(Done(explanation='ok'))"
+        ),
+    ]
+    models.scripts["subagent"] = [
+        cell("assert repr(sh).endswith('not started)')\nr = await sh.run('echo $$')\n" + report)
+    ]
+    root = await registry.create(options)
+    agent = root._agent
+    assert await asyncio.wait_for(root.prompt("go"), TIMEOUT) == Done(explanation="idle")
+    assert len(agent._shells) == 0  # a turn that runs no command starts no bash
+    assert await asyncio.wait_for(root.prompt("go"), TIMEOUT) == Done(explanation="ok")
+    assert agent.v.bash != agent.v.child
+    os.kill(agent.v.bash, 0)
+    await registry.close(root.id)
+    for pid in (agent.v.bash, agent.v.child):
+        with pytest.raises(ProcessLookupError):
+            for _ in range(100):
+                os.kill(pid, 0)
+                await asyncio.sleep(0.05)
+
+
 async def test_unattended_done_waits_for_running_work(registry, options, models):
     options = options.model_copy(update={"turn_method": "handle_batch"})
     result = WORK_RESULT.format(e="ok", r="R")
@@ -489,7 +524,8 @@ async def test_first_call_offers_one_work_vocabulary(
     call = models.llms[None].calls[0]
     tools = "\n".join(str(getattr(tool, "description", tool)) for tool in call.tools or ())
     assert (
-        "Run commands with `sh = Shell()`: `r = await sh.run(cmd)` waits for the result;" in tools
+        "Run commands with the ready Shell `sh`: `r = await sh.run(cmd)` waits for the result;"
+        in tools
     )
     assert ENVIRONMENT_LINE in tools
     messages = "\n".join(str(m.get("content", "")) for m in call.messages)
@@ -538,9 +574,10 @@ async def test_first_call_offers_one_work_vocabulary(
     # One Shell snippet, both forms (#517): wait for the result, or launch it.
     flat = " ".join(prefix.split())
     assert (
-        "Run a command with ``sh = Shell()``: ``r = await sh.run(cmd)`` waits for the result; "
-        '``self.jobs.launch(sh.run(cmd), name="build")`` runs it in the background while you '
-        "do other things (builds, servers; subagents too, see the python_cell_tools block)."
+        "Run a command with the ready Shell ``sh``: ``r = await sh.run(cmd)`` waits for the "
+        'result; ``self.jobs.launch(sh.run(cmd), name="build")`` runs it in the background '
+        "while you do other things (builds, servers; subagents too, see the python_cell_tools "
+        "block)."
     ) in flat
     assert "sh.run(cmd, timeout=600)" not in rendered and "timeout=600)  # wait" not in rendered
     # Task Python goes on stdin (#517 A), right after the triple-quote rule.
@@ -1289,7 +1326,7 @@ async def test_the_cell_state_block_is_one_line(tmp_path):
 async def test_a_name_error_points_at_python_cell_state_and_is_counted(
     registry, options, models, monkeypatch
 ):
-    """A child's ``sh`` is not its parent's: the error says where live names are."""
+    """A name no cell bound: the error says where live names are."""
     from nooa.runtime.harness_metrics import HarnessMetrics
 
     flushed: list[dict] = []
@@ -1301,7 +1338,7 @@ async def test_a_name_error_points_at_python_cell_state_and_is_counted(
 
     monkeypatch.setattr(HarnessMetrics, "flush_to_span", flush)
     models.scripts[None] = [
-        cell("r = await sh.run('true')"),
+        cell("print(rows)"),
         cell("print(results)"),
         cell("return_result(Done(explanation='ok'))"),
     ]
@@ -1312,19 +1349,16 @@ async def test_a_name_error_points_at_python_cell_state_and_is_counted(
         messages = models.llms[None].calls[call].messages
         return "\n".join(str(m.get("content", "")) for m in messages)
 
-    after_sh = seen(1)
-    assert "name 'sh' is not defined" in after_sh
+    after_rows = seen(1)
+    assert "name 'rows' is not defined" in after_rows
     assert (
         "Live names are listed in the python_cell_state block; python_cell_state() lists up to "
-        "20 (both may omit some). Check both and your context before recreating a name. "
-        "Create it first, e.g. `sh = Shell()`."
-    ) in after_sh
-    after_results = seen(2)
-    assert "name 'results' is not defined" in after_results
-    assert after_results.count("Create it first") == after_sh.count("Create it first")
+        "20 (both may omit some). Check both and your context before recreating a name."
+    ) in after_rows
+    assert "name 'results' is not defined" in seen(2)
     [attrs] = [a for a in flushed if "harness.atom.name_error_hint.count" in a]
     assert attrs["harness.atom.name_error_hint.count"] == 2
-    assert attrs["harness.atom.name_error_hint.names"] == ["sh", "results"]
+    assert attrs["harness.atom.name_error_hint.names"] == ["rows", "results"]
 
 
 async def test_a_module_not_found_error_points_at_the_task_python_and_is_counted(
