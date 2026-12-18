@@ -353,6 +353,10 @@ Shell has its own folder, removed when the Shell closes (`aclose`, `async with`
 exit). Files are otherwise deleted only at interpreter exit, never by garbage
 collection. This does not provide a PTY or live-input API.
 
+A Shell's bash finds the `rg` that nooa-atom installs (`ripgrep-bin`) even in an
+image without ripgrep: a folder holding only `rg` goes at the end of its `PATH`,
+so the image's own `rg`, `python` and other tools still come first.
+
 ## Python session namespace and optional Done reflection
 
 Atom always retains coherent Python globals across its live session's `handle`
@@ -540,7 +544,10 @@ ordinary message. `/mcp auth NAME ADDRESS` still works. The agent is told
 when the server connects.
 Tokens are kept in `~/.config/nooa/mcp_oauth.json`, readable only by the
 user, so later connections need no sign-in. The `oauth_open_browser` and
-`oauth_manual` server settings are accepted but no longer used.
+`oauth_manual` server settings are accepted but no longer used. The core
+library's `oauth_grant`, `oauth_client_secret` and `oauth_authorization_server`
+settings (see `skills/nooa-tools-and-skills/SKILL.md`) are not supported here: a
+server definition with them is rejected as having unsupported fields.
 
 When the ACP client advertises URL elicitation (`clientCapabilities.elicitation.url`),
 nothing usually needs pasting: NOOA opens a one-off listener on `127.0.0.1:<ephemeral port>/callback`, uses it as that

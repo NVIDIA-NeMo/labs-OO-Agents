@@ -687,14 +687,15 @@ async def test_owner_http_failure_survives_cancelled_pending_rpc(monkeypatch, st
         )
 
     monkeypatch.setattr(mcp_auth.httpx2, "AsyncClient", mock_client)
-    tool = MCPTool(client, "synthetic", refresh_ctx={"synthetic": True})
+    tool = MCPTool(client, "synthetic")
 
     async def refresh():
         nonlocal refreshes
         refreshes += 1
         return False  # Recognition only: never attempt real or synthetic OAuth here.
 
-    monkeypatch.setattr(tool, "_refresh_access_token", refresh)
+    # The owner's refresh hook (no tool supplies one any more): a 401 must not reach it.
+    tool._session_owner._refresh = refresh
     try:
         # The SDK answers the call ("Server returned an error response"); with an httpx2.Auth a
         # 401 is that flow's to handle. The call's outcome is unknown, it is not sent again, and
@@ -970,14 +971,16 @@ async def test_a_paste_completes_the_flow_that_passed_its_check(monkeypatch):
     signin = PastedSignIn()
     await signin.redirect("https://issuer.example/authorize?flow=a")
     first = signin._pasted
-    parse = mcp_auth.parse_qs
+    from nooa.mcp import auth as core_auth
+
+    parse = core_auth.parse_qs
 
     def parse_while_a_new_flow_starts(query):
         signin.cancel()  # the owner stops flow A ...
         signin._pasted = concurrent.futures.Future()  # ... and flow B starts (``redirect``)
         return parse(query)
 
-    monkeypatch.setattr(mcp_auth, "parse_qs", parse_while_a_new_flow_starts)
+    monkeypatch.setattr(core_auth, "parse_qs", parse_while_a_new_flow_starts)
     with pytest.raises(ValueError, match="no longer waiting"):
         signin.complete("http://localhost/callback?code=a-code&state=s")
     assert first.cancelled() and not signin._pasted.done()

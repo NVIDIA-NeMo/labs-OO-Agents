@@ -633,7 +633,7 @@ async def test_callers_waiting_on_one_opening_refused_with_401_share_one_refresh
     refused.gate = _Gate()
     rebuilt: list[_Client] = []
     release = _Gate()
-    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(refused)
 
     async def refresh():
         await asyncio.sleep(0.01 * (len(rebuilt) + 1))  # network round trips
@@ -642,7 +642,7 @@ async def test_callers_waiting_on_one_opening_refused_with_401_share_one_refresh
         rebuilt.append(client)
         return client
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     calls = [asyncio.create_task(tool._call_tool("bump")) for _ in range(3)]
     await asyncio.sleep(0.01)
     refused.gate.set()
@@ -673,7 +673,7 @@ async def test_a_call_that_starts_while_a_refresh_runs_waits_for_it_and_uses_the
     refused.gate.set()
     rebuilt: list[_Client] = []
     refreshing, finish = _Gate(), _Gate()
-    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(refused)
 
     async def refresh():
         refreshing.set()
@@ -682,7 +682,7 @@ async def test_a_call_that_starts_while_a_refresh_runs_waits_for_it_and_uses_the
         rebuilt.append(client)
         return client
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     first = asyncio.create_task(tool._call_tool("bump"))
     await asyncio.wait_for(refreshing.wait(), 2)
     late = asyncio.create_task(tool._call_tool("bump"))
@@ -700,14 +700,14 @@ async def test_an_opening_refused_after_the_client_was_replaced_opens_on_the_new
     refused = _RefusedAfterGate()
     refused.gate = _Gate()
     refreshes = 0
-    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(refused)
 
     async def refresh():
         nonlocal refreshes
         refreshes += 1
         return None
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     call = asyncio.create_task(tool._call_tool("bump"))
     await _until(lambda: refused.opened == 1)
     new = _Client()
@@ -766,7 +766,7 @@ async def test_a_call_that_waited_for_a_refresh_that_failed_fails_at_once_as_the
     refused.gate.set()
     refreshes = 0
     refreshing, finish = _Gate(), _Gate()
-    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(refused)
 
     async def refresh():
         nonlocal refreshes
@@ -775,7 +775,7 @@ async def test_a_call_that_waited_for_a_refresh_that_failed_fails_at_once_as_the
         await finish.wait()
         return None
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     first = asyncio.create_task(tool._call_tool("bump"))
     await asyncio.wait_for(refreshing.wait(), 2)
     late = asyncio.create_task(tool._call_tool("bump"))
@@ -893,14 +893,14 @@ async def test_a_transport_failure_fails_the_call_in_flight_at_once_with_its_cau
 @pytest.mark.asyncio
 async def test_a_401_under_a_held_session_fails_the_call_and_does_not_send_it_again():
     client = _Client()
-    tool = _tool(client, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(client)
     refreshed = []
 
     async def refresh() -> bool:
         refreshed.append(True)
         return tool._client
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     assert await tool._call_tool("bump") == "bump:1"
     client.script.append("hang")
     call = asyncio.create_task(tool._call_tool("bump"))
@@ -920,14 +920,14 @@ async def test_a_401_with_several_calls_in_flight_sends_none_of_them_again():
     # server. Which is which cannot be told, so no call is repeated, none refreshes the token, and
     # none is "refused": each may have run.
     client = _Client()
-    tool = _tool(client, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(client)
     refreshed = []
 
     async def refresh() -> bool:
         refreshed.append(True)
         return tool._client
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     assert await tool._call_tool("bump") == "bump:1"
     client.script.extend(["hang", "hang"])
     first = asyncio.create_task(tool._call_tool("bump"))
@@ -1471,7 +1471,7 @@ async def test_a_call_to_an_http_server_that_restarted_fails_and_the_next_reconn
 async def test_an_http_401_in_the_middle_of_a_session_fails_and_the_next_opening_refreshes(
     http_server,
 ):
-    tool = _http_tool(http_server["url"], refresh_ctx={"server_url": http_server["url"]})
+    tool = _http_tool(http_server["url"])
     refreshed = []
 
     async def refresh() -> bool:
@@ -1479,7 +1479,7 @@ async def test_an_http_401_in_the_middle_of_a_session_fails_and_the_next_opening
         http_server["flag"].unlink()  # the new token is accepted
         return tool._client
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     try:
         assert _number(await tool._call_tool("bump")) == 1
         http_server["flag"].write_text("")  # the token has expired
@@ -1937,7 +1937,7 @@ def test_a_refresh_outlives_the_caller_that_started_it_and_serves_the_next(ends)
     # closes, or shuts down as ``asyncio.run`` does) neither strands nor cuts it off. The next
     # caller waits for the same refresh: one refresh, not two.
     good = _Client()
-    tool = _tool(_Refused401(), refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(_Refused401())
     started, finish = _Gate(), _Gate()
     refreshes = []
 
@@ -1947,7 +1947,7 @@ def test_a_refresh_outlives_the_caller_that_started_it_and_serves_the_next(ends)
         await finish.wait()
         return good
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
 
     async def gives_up() -> None:
         with pytest.raises(TimeoutError):
@@ -2177,12 +2177,13 @@ def test_event_loops_refused_together_share_one_token_refresh():
     class _Tool(MCPTool):
         refreshes = 0
 
-        async def _refresh_access_token(self):
-            type(self).refreshes += 1
-            await asyncio.sleep(0.5)
-            return good
+    async def refresh():
+        _Tool.refreshes += 1
+        await asyncio.sleep(0.5)
+        return good
 
-    tool = _Tool(_Refused(), "server", refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _Tool(_Refused(), "server")
+    tool._session_owner._refresh = refresh  # the owner's refresh hook
     start = threading.Barrier(2)
     # Close once both loops have their answers, or a slow loop's calls fail "closed while it
     # waited" (the close fails the calls still queued for the opening).
@@ -2397,7 +2398,7 @@ async def test_closing_the_tool_fails_the_calls_waiting_on_an_openings_refresh()
     refused.gate.set()
     rebuilt: list[_Client] = []
     refreshing, finish = _Gate(), _Gate()
-    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(refused)
 
     async def refresh():
         refreshing.set()
@@ -2406,7 +2407,7 @@ async def test_closing_the_tool_fails_the_calls_waiting_on_an_openings_refresh()
         rebuilt.append(client)
         return client
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     first = asyncio.create_task(tool._call_tool("bump"))  # its opening got the 401
     await asyncio.wait_for(refreshing.wait(), 2)
     late = asyncio.create_task(tool._call_tool("bump"))  # waits for that refresh
@@ -2540,29 +2541,6 @@ async def test_a_close_waits_for_the_cleanup_of_a_cancelled_call():
         await calling
 
 
-@pytest.mark.asyncio
-async def test_a_shallow_copy_that_outlived_the_original_still_refreshes_the_token():
-    # The owner refreshed through the original alone: once it was collected, the copy's opening
-    # refused with 401 got the refusal instead of a refresh.
-    refused = _RefusedAfterGate()
-    refused.gate = _Gate()
-    refused.gate.set()
-    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
-    shallow = copy.copy(tool)
-    rebuilt: list[_Client] = []
-
-    async def refresh():
-        rebuilt.append(_Client())
-        return rebuilt[-1]
-
-    shallow._refresh_access_token = refresh
-    del tool
-    gc.collect()
-    assert await asyncio.wait_for(shallow._call_tool("bump"), 5) == "bump:1"
-    assert len(rebuilt) == 1
-    await close_tool(shallow)
-
-
 def test_a_read_only_call_answered_by_a_close_is_not_queued_again():
     # Its attempt ended with the session lost just before the close answered it: the retry was
     # queued for a call already answered, and the record kept the owner's thread alive.
@@ -2586,22 +2564,13 @@ async def test_a_tool_subclass_without_a_hash_is_tracked_by_identity():
             return isinstance(other, _Equal)
 
     assert _Equal.__hash__ is None
-    refused = _RefusedAfterGate()
-    refused.gate = _Gate()
-    refused.gate.set()
-    tool = _Equal(refused, "server", refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _Equal(_Client(), "server")
     shallow = copy.copy(tool)
     assert len(_owner(tool)._tools) == 2  # equal, still two users
-    rebuilt: list[_Client] = []
-
-    async def refresh():
-        rebuilt.append(_Client())
-        return rebuilt[-1]
-
-    shallow._refresh_access_token = refresh
-    tool._refresh_access_token = refresh
     assert await asyncio.wait_for(shallow._call_tool("bump"), 5) == "bump:1"
-    assert len(rebuilt) == 1
+    del tool
+    gc.collect()
+    assert len(_owner(shallow)._tools) == 1  # the collected one by identity, not by equality
     await close_tool(shallow)
 
 

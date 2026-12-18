@@ -31,6 +31,7 @@ import keyword
 import logging
 import re
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
@@ -48,14 +49,17 @@ from nooa.errors import (
     GenerationError,
     IterationLimitExceeded,
     LoopDetectedError,
+    OutputTokensExhausted,
+    ResultValidationLimitExceeded,
     RetryLimitExceeded,
+    TextOnlyLimitExceeded,
 )
 from nooa.events import BeforeTurn, Task
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
 from nooa.skill import Skill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import HttpConfig, ResponsesClient, Tool
+from nooa.unifiedllm import HttpConfig, ResponsesClient, RetryConfig, Tool
 
 __all__ = [
     "GymEpisode",
@@ -142,7 +146,7 @@ class GymEpisode:
     model_calls: list[ModelCallRecord]
     tool_calls: list[ToolCallRecord]
     return_value: Any
-    stop_reason: str  # completed | policy_budget_exceeded | max_output_tokens_exceeded | max_iterations_exceeded | loop_detected | retry_limit_exceeded | timeout_exceeded | error
+    stop_reason: str  # completed | policy_budget_exceeded | max_output_tokens_exceeded | max_iterations_exceeded | loop_detected | retry_limit_exceeded | text_only_limit_exceeded | result_validation_limit_exceeded | timeout_exceeded | error
     error: str | None = None
     # The served ``response.id`` of the root agent's last completed model call. Gym attributes
     # the rollout's main chain to it; sub-agent chains end elsewhere and never claim it.
@@ -441,12 +445,18 @@ def resource_tools(
     headers: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
     timeout: float = 300.0,
+    failures: list[str] | None = None,
 ) -> list[Tool]:
     """Gym Resources tools (OpenAI function schemas, POST ``<base_url>/<name>``) as NOOA tools.
 
-    Server failures (5xx) raise and end the rollout; other HTTP errors and invalid
+    Server failures (5xx) and failures to reach the server raise; other HTTP errors and invalid
     arguments are returned to the model as tool output. ``cookies`` is updated in
     place with the Resources server's session cookies.
+
+    A raise ends a tool-calling agent's run. An agent that calls the tool from its own code (Atom)
+    sees it as an exception in that code and may carry on, so each such failure is also added to
+    ``failures``, as ``"<tool>: <what failed>"``. The caller decides what a run with one means:
+    the Resources server did not do what the task needed, whatever the agent did next.
     """
     from jsonschema import Draft202012Validator, ValidationError
     from pydantic import Field, create_model
@@ -481,12 +491,19 @@ def resource_tools(
                 __validator.validate(arguments)
             except ValidationError as error:
                 return {"error": f"Invalid arguments for {__name}: {error.message}"}
-            async with httpx.AsyncClient(timeout=timeout, cookies=cookie_jar) as http:
-                response = await http.post(
-                    f"{base_url.rstrip('/')}/{__name}", json=arguments, headers=headers or {}
-                )
+            try:
+                async with httpx.AsyncClient(timeout=timeout, cookies=cookie_jar) as http:
+                    response = await http.post(
+                        f"{base_url.rstrip('/')}/{__name}", json=arguments, headers=headers or {}
+                    )
+            except httpx.TransportError as error:
+                if failures is not None:
+                    failures.append(f"{__name}: {type(error).__name__}")
+                raise
             cookie_jar.update({c.name: c.value for c in http.cookies.jar})
             if response.status_code >= 500:
+                if failures is not None:
+                    failures.append(f"{__name}: HTTP {response.status_code}")
                 response.raise_for_status()
             try:
                 return response.json()
@@ -1014,12 +1031,31 @@ class _ToolHooks:
         self.compactions = compactions if compactions is not None else []
         self._model_calls = model_calls if model_calls is not None else []
         self._open: dict[str, tuple[ToolCallRecord, str]] = {}
+        # The agent of every agent call, by the call's invocation id. The agents are kept so that
+        # the identity of one cannot pass to another while the episode runs.
+        self._agent_of: dict[str, Any] = {}
         self._watched: dict[int, Callable[[], None]] = {}
         self._execution_tokens: dict[int, Any] = {}
 
     def before_agent_call(self, *, call_id: str, agent: Any = None, **_: Any) -> Any:
         self._watch(agent)
+        if agent is not None:
+            self._agent_of[call_id] = agent
         return _current_invocation.set(call_id)
+
+    def root_invocations(self) -> frozenset[str]:
+        """The invocation ids of the root agent: the agent that made the first model call.
+
+        An agent call has an id of its own, so a root that takes several turns (Atom ends a turn
+        waiting and is called again) runs under several ids. They are one agent.
+        """
+        if not self._model_calls:
+            return frozenset()
+        first = self._model_calls[0].invocation_id
+        root = self._agent_of.get(first)
+        if root is None:
+            return frozenset({first})
+        return frozenset(i for i, agent in self._agent_of.items() if agent is root) | {first}
 
     def _watch(self, agent: Any) -> None:
         """Record every collapse on this agent's history, once per event manager."""
@@ -1173,6 +1209,11 @@ _STOP_REASONS: tuple[tuple[type[BaseException], str], ...] = (
     (IterationLimitExceeded, "max_iterations_exceeded"),
     (LoopDetectedError, "loop_detected"),
     (RetryLimitExceeded, "retry_limit_exceeded"),
+    # Three endings the model itself causes. NOOA gives up on the turn; what the sandbox holds is
+    # still the agent's work on the task.
+    (OutputTokensExhausted, "max_output_tokens_exceeded"),
+    (TextOnlyLimitExceeded, "text_only_limit_exceeded"),
+    (ResultValidationLimitExceeded, "result_validation_limit_exceeded"),
 )
 
 
@@ -1191,12 +1232,17 @@ def _classify(exc: BaseException) -> tuple[str, str]:
 
 def _terminal(
     records: list[ModelCallRecord],
+    root_invocations: frozenset[str] = frozenset(),
 ) -> tuple[list[dict], list[dict], str | None]:
     """The root agent's last completed call: its conversation, the output items, and its response id.
 
     The root agent is the one that made the first model call. A sub-agent spawned later
     runs under its own invocation id and may finish after the root; its calls are
     captured like any other but never define the rollout's terminal response.
+
+    ``root_invocations`` names every invocation id of the root agent. A root that takes more than
+    one turn has one id per turn; without the others its first turn would be read as the whole
+    rollout. Empty means the first call's id alone.
     """
     # A summarizer's helper call is never the rollout's answer.
     done = [
@@ -1206,8 +1252,11 @@ def _terminal(
     ]
     if not done:
         return [], [], None
-    root = records[0].invocation_id
-    last = next((r for r in reversed(done) if r.invocation_id == root), done[-1])
+    roots = root_invocations | {records[0].invocation_id}
+    last = next((r for r in reversed(done) if r.invocation_id in roots), done[-1])
+    # The calls that belong to the same agent as ``last``: the root across its turns, or the one
+    # invocation of another agent when the root completed no call.
+    same = roots if last.invocation_id in roots else frozenset({last.invocation_id})
     history = last.request.get("input") or []
     if isinstance(history, str):
         history = [{"role": "user", "content": history}]
@@ -1218,7 +1267,7 @@ def _terminal(
     }
     collapsed: list[dict] = []
     for record in done:
-        if record is last or record.invocation_id != last.invocation_id:
+        if record is last or record.invocation_id not in same:
             continue
         earlier = record.request.get("input") or []
         for item in earlier if isinstance(earlier, list) else []:
@@ -1232,13 +1281,21 @@ def _terminal(
     seen = [
         item
         for record in done
-        if record.invocation_id == last.invocation_id
+        if record.invocation_id in same
         for item in (record.request.get("input") or [])
         if isinstance(record.request.get("input"), list)
     ]
-    history = _with_cell_outputs([*collapsed, *history], seen)
+    # Call ids this agent used for more than one call. Across a collapse the records cannot say
+    # which of those executions a leftover report belongs to.
+    made: Counter[str] = Counter()
+    for record in done:
+        output = record.response.get("output") if isinstance(record.response, dict) else None
+        if record.invocation_id in same and isinstance(output, list):
+            made.update(item["call_id"] for item in output if _is_tool_call(item))
+    reused = frozenset(call_id for call_id, count in made.items() if count > 1)
+    history = _with_cell_outputs([*collapsed, *history], seen, reused)
     history = _with_reasoning(
-        history, [r for r in done if r is not last and r.invocation_id == last.invocation_id]
+        history, [r for r in done if r is not last and r.invocation_id in same]
     )
     output = list(last.response.get("output") or [])
     # Response output holds typed items only: policy-authored items and tool
@@ -1265,10 +1322,14 @@ def _with_reasoning(history: list[dict], earlier: list[ModelCallRecord]) -> list
     earlier call's response still holds it: place every reasoning item right before the tool
     call it preceded in that response, matched on ``call_id``. Reasoning the history already
     holds (replayed, or carried by an earlier request) is not added twice, and reasoning whose
-    tool call the history no longer holds, or that no tool call followed, is left out.
+    tool call the history no longer holds, or that no tool call followed, is left out. Calls
+    that share a call id are matched in the order they were made.
     """
     held = {_item_key(item) for item in history if _is_reasoning(item)}
-    before: dict[str, list[dict]] = {}
+    # One group of reasoning items for each earlier tool call, in the order the calls were made.
+    # A call id can come up again, so the groups of one id are kept apart.
+    before: dict[str, list[list[dict]]] = {}
+    found = False
     for record in earlier:
         pending: list[dict] = []
         response = record.response
@@ -1278,14 +1339,18 @@ def _with_reasoning(history: list[dict], earlier: list[ModelCallRecord]) -> list
                 pending.append(item)
             elif _is_tool_call(item):
                 fresh = [r for r in pending if _item_key(r) not in held]
-                before.setdefault(item["call_id"], []).extend(fresh)
+                before.setdefault(item["call_id"], []).append(fresh)
+                found = found or bool(fresh)
                 pending = []
-    if not before:
+    if not found:
         return history
     merged: list[dict] = []
     for item in history:
         if _is_tool_call(item):
-            merged.extend(before.pop(item["call_id"], []))
+            # The n-th call with this id in the history takes the n-th call's reasoning.
+            groups = before.get(item["call_id"])
+            if groups:
+                merged.extend(groups.pop(0))
         merged.append(item)
     return merged
 
@@ -1302,34 +1367,64 @@ def _item_key(item: dict) -> str:
 _CELL_OUTPUT = re.compile(r"PythonOutput\(tool_call_id='([^']+)',")
 
 
-def _with_cell_outputs(history: list[dict], seen: list[dict]) -> list[dict]:
+def _with_cell_outputs(
+    history: list[dict], seen: list[dict], reused: frozenset[str] = frozenset()
+) -> list[dict]:
     """Give each code cell's tool output the result the model was shown.
 
     CodeAct acknowledges a cell at once (``status: accepted``) and reports its execution in a
     later user-side ``PythonOutput`` message. A reader that joins a tool call to its output by
     call id would keep only the acknowledgement, so the output item carries the reported text.
+
+    A call id is the model's and can come up again, in a later turn of the same agent or within
+    one, so the id alone does not say which execution a report belongs to. Position does: in the
+    history a report follows the acknowledgement of its execution, so each report goes to the
+    oldest execution with that id that has none yet. A collapse drops report messages; an
+    execution left without one takes a report from ``seen`` (every request's input) only when
+    exactly one execution and exactly one unused report with that id remain and the id is not
+    in ``reused``, the ids the agent used for more than one call. Otherwise it keeps its
+    acknowledgement: its result is not known from these records, and it is never given another
+    execution's.
     """
-    shown: dict[str, str] = {}
-    for item in seen:
+
+    def reports_in(item: Any) -> tuple[str, list[str]]:
         if not (isinstance(item, dict) and item.get("role") == "user"):
-            continue
+            return "", []
         content = item.get("content")
         text = (
             content
             if isinstance(content, str)
             else "".join(str(p.get("text", "")) for p in content or [] if isinstance(p, dict))
         )
-        for call_id in _CELL_OUTPUT.findall(text):
-            shown.setdefault(call_id, text)
-    if not shown:
+        return text, _CELL_OUTPUT.findall(text)
+
+    waiting: dict[str, list[int]] = {}  # executions without a report yet, oldest first
+    assigned: dict[int, str] = {}
+    used: dict[str, set[str]] = {}
+    for index, item in enumerate(history):
+        if isinstance(item, dict) and item.get("type") == "function_call_output":
+            waiting.setdefault(str(item.get("call_id")), []).append(index)
+            continue
+        text, call_ids = reports_in(item)
+        for call_id in call_ids:
+            if waiting.get(call_id):
+                assigned[waiting[call_id].pop(0)] = text
+                used.setdefault(call_id, set()).add(text)
+    unused: dict[str, list[str]] = {}
+    for item in seen:
+        text, call_ids = reports_in(item)
+        for call_id in call_ids:
+            reports = unused.setdefault(call_id, [])
+            if text not in reports and text not in used.get(call_id, ()):
+                reports.append(text)
+    for call_id, indexes in waiting.items():
+        if call_id not in reused and len(indexes) == 1 and len(unused.get(call_id, ())) == 1:
+            assigned[indexes[0]] = unused[call_id][0]
+    if not assigned:
         return history
     return [
-        {**item, "output": shown[item["call_id"]]}
-        if isinstance(item, dict)
-        and item.get("type") == "function_call_output"
-        and item.get("call_id") in shown
-        else item
-        for item in history
+        {**item, "output": assigned[index]} if index in assigned else item
+        for index, item in enumerate(history)
     ]
 
 
@@ -1382,6 +1477,7 @@ async def run_gym_episode(
     model_name: str = "gym-policy",
     max_policy_calls: int | None = None,
     http_config: HttpConfig | None = None,
+    retry_config: RetryConfig | None = None,
     extra_headers: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
     resource_cookies: dict[str, str] | None = None,
@@ -1431,6 +1527,7 @@ async def run_gym_episode(
         api_key="nemo-gym",
         extra_headers=dict(extra_headers or {}),
         http_config=http_config or HttpConfig(read_timeout=600, request_timeout=None),
+        retry_config=retry_config,
         max_policy_calls=max_policy_calls,
         records=model_calls,
         context_window=context_window,
@@ -1443,13 +1540,16 @@ async def run_gym_episode(
     stop_reason, error, return_value = "completed", None, None
     interrupted = "the agent was stopped before it finished"
     agent: Any = None
+    hooks: _ToolHooks | None = None
     required = policy_required
     gap_receipt: dict[str, Any] | None = None
 
     def render(
         stop: str, *, error: str | None = None, return_value: Any = None, verdict: bool = True
     ) -> GymEpisode:
-        output_items, conversation, terminal_response_id = _terminal(model_calls)
+        output_items, conversation, terminal_response_id = _terminal(
+            model_calls, hooks.root_invocations() if hooks is not None else frozenset()
+        )
         # A finished run's last tool calls ran, but no later request carried their outputs.
         answered = {
             item.get("call_id")

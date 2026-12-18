@@ -347,3 +347,44 @@ def test_a_guarded_harness_trusts_its_workspace_by_default_and_records_it(tmp_pa
     receipt = json.loads(path.read_text())
     assert receipt["inputs"] == {"trust_workspace": True, "mcp_servers": ["tools"]}
     assert "mcp.example.com" not in path.read_text() and '"k"' not in path.read_text()
+
+
+async def test_guarded_harness_episode_hook_keeps_one_session_and_a_passing_verdict(
+    tmp_path, monkeypatch
+):
+    """Under the benchmark policy, two messages into one root session keep the verdict ``pass``."""
+    monkeypatch.chdir(tmp_path)
+    first = (
+        "kept = 41\n"
+        "return_result(TaskResult(solution_description='first', evidence='e', "
+        "how_to_verify='v', report='first'))"
+    )
+    second = (
+        "return_result(TaskResult(solution_description='second', evidence=str(kept + 1), "
+        "how_to_verify='v', report='second'))"
+    )
+    llm = CellLLM([python_cell(first, "call-1"), python_cell(second, "call-2")])
+    seen: list[str] = []
+
+    class TwoMessages(AtomHarness):
+        async def episode(self, root, task):
+            seen.append((await root.prompt(task)).result.report)
+            return await root.prompt("the next input")
+
+    harness = TwoMessages(
+        llm,
+        benchmark_policy=POLICY,
+        experimental_done_reflection=False,
+        benchmark_allow_session_titles=False,
+        benchmark_policy_path=tmp_path / f"{uuid4().hex}.atom-policy.json",
+        turn_method="handle_batch",
+        workdir=tmp_path,
+        sessions_dir=tmp_path / "sessions",
+    )
+    result = await _solve(harness, "start")
+    assert seen == ["first"]
+    assert isinstance(result, TaskResult) and result.report == "second"
+    assert result.evidence == "42"  # the second turn saw the first turn's Python state
+    receipt = harness.benchmark_policy_receipt()
+    assert receipt is not None and receipt["verdict"] == "pass", receipt
+    assert llm._response_queue == type(llm._response_queue)()  # exactly the scripted calls

@@ -576,6 +576,20 @@ class AtomHarness(Agent):
             return await self._solve(task)
 
     @hidden
+    async def episode(self, root: Any, task: str) -> Any:
+        """Run the rollout's turns in the root session and return the outcome of the last one.
+
+        The default sends the task once, with its attachments, and returns that turn's
+        outcome. A subclass can override this to send further messages into the same live
+        session, for example inputs that a benchmark delivers one at a time: each
+        ``await root.prompt(text)`` admits the text on ``user_messages`` and waits for the
+        turn that takes it. The session, its Python state, the task's tools and the policy
+        guard stay the same for every message. ``solve`` requires the returned outcome to
+        be a ``TaskResult``, or ``Done`` carrying one.
+        """
+        return await root.prompt(task, media=self._attachments or None)
+
+    @hidden
     async def _solve(self, task: str) -> TaskResult:
         guard = self.benchmark_guard
         if guard is None:
@@ -636,8 +650,8 @@ class AtomHarness(Agent):
             ):
                 guard.refuse("client_policy_guard_missing")
             root = await registry.create(self.options, prepare=self._prepare_root)
-            # The task's images go with its text, as one message (session.prompt).
-            outcome = await root.prompt(task, media=self._attachments or None)
+            # The task's images go with its text, as one message (episode -> session.prompt).
+            outcome = await self.episode(root, task)
             await self._settle_children(registry, root)
         except BaseException as exc:
             error = exc
@@ -732,8 +746,8 @@ class AtomHarness(Agent):
         )
         try:
             root = await registry.create(self.options, prepare=self._prepare_root)
-            # The task's images go with its text, as one message (session.prompt).
-            outcome = await root.prompt(task, media=self._attachments or None)
+            # The task's images go with its text, as one message (episode -> session.prompt).
+            outcome = await self.episode(root, task)
             await self._settle_children(registry, root)
         finally:
             # Own teardown to completion even if the caller cancels again.
