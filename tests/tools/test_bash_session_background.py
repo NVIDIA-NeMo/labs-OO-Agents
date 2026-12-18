@@ -114,6 +114,24 @@ async def test_timeout_spares_earlier_background_jobs(tmp_path, reap):
         await session.close()
 
 
+async def test_bash_exiting_while_a_job_runs_returns_at_once(tmp_path, reap):
+    """A job holding the control fd kept its EOF away: the call waited out its timeout."""
+    session = BashSession(cwd=tmp_path)
+    try:
+        pid = await _start_job(session, "sleep 60")
+        reap.append(pid)
+
+        started = time.monotonic()
+        _, _, code, timed_out = await session.run_with_timeout_flag("exit 3", timeout=10)
+
+        assert time.monotonic() - started < 5
+        assert (code, timed_out) == (-1, False)
+        stdout, _, code = await session.run("echo still-usable")
+        assert (stdout, code) == ("still-usable", 0)
+    finally:
+        await session.close()
+
+
 @pytest.mark.parametrize("pipeline", [False, True])
 async def test_timeout_kills_nested_command_but_spares_earlier_job(
     tmp_path, reap, pipeline, monkeypatch
