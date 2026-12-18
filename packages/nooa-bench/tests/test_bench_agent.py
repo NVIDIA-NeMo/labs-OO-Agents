@@ -39,17 +39,10 @@ class _FakeShell:
         self.closed = True
 
 
-class _FakeRepo:
-    def __init__(self, root: str, session: object | None = None) -> None:
-        self.root = root
-        self.session = session
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("agent_type", [BenchAgent, RLMBenchAgent])
 async def test_working_directory_context_is_untraced(agent_type, monkeypatch, tmp_path):
     monkeypatch.setattr(bench_agent_module, "ShellTools", _FakeShell)
-    monkeypatch.setattr(bench_agent_module, "RepoTools", _FakeRepo)
     agent = agent_type(llm=FakeLLMClient(), working_dir=str(tmp_path))
     try:
         assert getattr(agent_type._working_directory_context, "_no_trace", False)
@@ -87,7 +80,6 @@ def test_trajectory_excludes_opaque_provider_state(monkeypatch, tmp_path):
 @pytest.mark.parametrize("agent_type", [BenchAgent, RLMBenchAgent])
 async def test_delegate_uses_framework_value_formatting(agent_type, monkeypatch, tmp_path):
     monkeypatch.setattr(bench_agent_module, "ShellTools", _FakeShell)
-    monkeypatch.setattr(bench_agent_module, "RepoTools", _FakeRepo)
     code = (
         "return_result(TaskResult(solution_description=description, "
         "evidence=supplied_context['password'], how_to_verify='check'))"
@@ -260,7 +252,6 @@ def test_bench_agent_hides_manual_context_maintenance_apis():
 @pytest.mark.parametrize("value", ["plain answer", None, 42])
 async def test_run_evaluation_handles_non_task_result(monkeypatch, tmp_path, value):
     monkeypatch.setattr(bench_agent_module, "ShellTools", _FakeShell)
-    monkeypatch.setattr(bench_agent_module, "RepoTools", _FakeRepo)
     agent = BenchAgent(llm=FakeLLMClient(), working_dir=str(tmp_path))
 
     async def solve(_description):
@@ -301,7 +292,6 @@ async def test_run_evaluation_returns_structured_task_result(monkeypatch, tmp_pa
         )
 
     monkeypatch.setattr(bench_agent_module, "ShellTools", fake_make_shell)
-    monkeypatch.setattr(bench_agent_module, "RepoTools", _FakeRepo)
     agent = BenchAgent(llm=FakeLLMClient())
     monkeypatch.setattr(agent, "_solve_task", fake_solve_task)
 
@@ -337,7 +327,6 @@ async def test_run_evaluation_returns_exact_value_as_answer(monkeypatch, tmp_pat
         )
 
     monkeypatch.setattr(bench_agent_module, "ShellTools", lambda cwd, **kwargs: _FakeShell(cwd))
-    monkeypatch.setattr(bench_agent_module, "RepoTools", _FakeRepo)
     agent = BenchAgent(llm=FakeLLMClient())
     monkeypatch.setattr(agent, "_solve_task", fake_solve_task)
 
@@ -371,7 +360,6 @@ async def test_run_evaluation_returns_failure_on_exception(monkeypatch, tmp_path
         raise RuntimeError("boom")
 
     monkeypatch.setattr(bench_agent_module, "ShellTools", fake_make_shell)
-    monkeypatch.setattr(bench_agent_module, "RepoTools", _FakeRepo)
     agent = BenchAgent(llm=FakeLLMClient())
     monkeypatch.setattr(agent, "_solve_task", fake_solve_task)
 
@@ -395,7 +383,6 @@ async def test_run_evaluation_clears_optional_context_between_tasks(monkeypatch,
         )
 
     monkeypatch.setattr(bench_agent_module, "ShellTools", fake_make_shell)
-    monkeypatch.setattr(bench_agent_module, "RepoTools", _FakeRepo)
     agent = BenchAgent(llm=FakeLLMClient())
     monkeypatch.setattr(agent, "_solve_task", fake_solve_task)
 
@@ -421,7 +408,6 @@ async def test_run_evaluation_requires_problem_statement(monkeypatch, tmp_path):
         return _FakeShell(cwd)
 
     monkeypatch.setattr(bench_agent_module, "ShellTools", fake_make_shell)
-    monkeypatch.setattr(bench_agent_module, "RepoTools", _FakeRepo)
     agent = BenchAgent(llm=FakeLLMClient())
 
     with pytest.raises(ValueError, match="user_message, problem_statement, or task_description"):
@@ -429,7 +415,7 @@ async def test_run_evaluation_requires_problem_statement(monkeypatch, tmp_path):
 
 
 def test_bench_agent_python_tools_follow_agent_attribute_order():
-    """Python tool docs follow the model-facing shell, repo, method-writing order."""
+    """Python tool docs follow the model-facing shell, method-writing order."""
     agent = BenchAgent(llm=FakeLLMClient())
 
     keys = list(agent.context_manager.keys())
@@ -438,23 +424,22 @@ def test_bench_agent_python_tools_follow_agent_attribute_order():
     python_tools_doc = agent.context_manager["python_cell_tools"]
     assert "class ShellTools" in python_tools_doc
     assert "def run(" in python_tools_doc
-    assert "class RepoTools" in python_tools_doc
-    assert "def symbols(" in python_tools_doc
+    assert "class RepoTools" not in python_tools_doc
     assert "class MethodWriting" in python_tools_doc
     assert "@strategy(PredictStrategy())" in python_tools_doc
     assert "asyncio.gather" in python_tools_doc
     assert agent.methodwriting._agent is agent
-    assert python_tools_doc.index("class ShellTools") < python_tools_doc.index("class RepoTools")
-    assert python_tools_doc.index("class RepoTools") < python_tools_doc.index("class MethodWriting")
+    assert python_tools_doc.index("class ShellTools") < python_tools_doc.index(
+        "class MethodWriting"
+    )
 
 
-def test_bench_agent_wires_repo_to_shell_session():
-    """BenchAgent gives RepoTools the same root/session as ShellTools."""
+def test_bench_agent_has_no_repo_tools():
+    """BenchAgent searches with the shell; it has no ``self.repo``."""
 
     agent = BenchAgent(llm=FakeLLMClient())
 
-    assert agent.repo.root == agent.shell.cwd
-    assert agent.repo.session is agent.shell.session
+    assert not hasattr(agent, "repo")
 
 
 def test_bench_agent_shell_keeps_background_jobs_on_close():
@@ -472,9 +457,6 @@ def test_tool_repr_shows_state():
 
     assert repr(agent.shell) == (
         f"ShellTools(cwd={agent.shell.cwd!s}, default_timeout={agent.shell.default_timeout!r})"
-    )
-    assert repr(agent.repo) == (
-        f"RepoTools(root={str(agent.repo.root)!r}, session=shared, has_rg=None)"
     )
 
 
@@ -532,7 +514,6 @@ async def test_delegate_input_failure_closes_worker(agent_type, monkeypatch, tmp
         raise ValueError("invalid supplied context")
 
     monkeypatch.setattr(bench_agent_module, "ShellTools", CountingShell)
-    monkeypatch.setattr(bench_agent_module, "RepoTools", _FakeRepo)
     monkeypatch.setattr(agent_type, "_solve_task", fail_solve)
     agent = agent_type(llm=FakeLLMClient(), working_dir=str(tmp_path))
     try:
@@ -571,7 +552,6 @@ async def test_delegate_launches_isolated_subagent_of_same_type(agent_type, monk
         observed["closed"] = True
 
     monkeypatch.setattr(bench_agent_module, "ShellTools", _FakeShell)
-    monkeypatch.setattr(bench_agent_module, "RepoTools", _FakeRepo)
     monkeypatch.setattr(agent_type, "_solve_task", fake_solve)
     monkeypatch.setattr(_FakeShell, "close", fake_close, raising=False)
     llm = FakeLLMClient()
@@ -604,7 +584,6 @@ async def test_delegate_rejects_unbounded_recursion(
     agent_type, monkeypatch, tmp_path, depth, limit
 ):
     monkeypatch.setattr(bench_agent_module, "ShellTools", _FakeShell)
-    monkeypatch.setattr(bench_agent_module, "RepoTools", _FakeRepo)
     agent = agent_type(
         llm=FakeLLMClient(),
         working_dir=str(tmp_path),
@@ -761,8 +740,7 @@ async def test_original_task_remains_after_prefill_compaction(agent_type, tmp_pa
         scripted_responses=[
             response("pass", "one"),
             response(
-                "assert ShellTools is not None and RepoTools is not None "
-                "and MethodWriting is not None\n"
+                "assert ShellTools is not None and MethodWriting is not None\n"
                 "return_result(TaskResult(solution_description='done', evidence='ok', how_to_verify='true'))",
                 "two",
             ),

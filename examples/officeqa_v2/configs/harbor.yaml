@@ -1,0 +1,60 @@
+# OfficeQA Pro v2 with Harbor, each question in a container of its own. scripts/write_harbor_tasks.py writes the tasks,
+# and this file as jobs/harbor.yaml, with the example's directory, the agent's config and its concurrency; then:
+#
+#   uv run --env-file .env harbor run -c jobs/harbor.yaml
+#
+# Harbor fills in each ${NAME} of the agents' env from the environment, which .env sets.
+jobs_dir: "$example/jobs"
+n_attempts: 1
+n_concurrent_trials: $concurrency
+# A trial without a verdict runs again, up to three times, as in our published runs: one whose agent failed or got no
+# response to a request (nooa_officeqa/harbor/run.py), or whose container failed. Harbor's default exceptions keep
+# trials that ran out of time, which score 0. Harbor deletes the failed attempt's directory.
+retry:
+  max_retries: 3
+
+environment:
+  type: docker
+  delete: true
+  # Only what the agent reads, read-only: not data/ as a whole, datasets/, which holds the tasks' reference answers, or
+  # .env, whose HF_TOKEN can read the dataset with its answers.
+  mounts:
+    - type: bind
+      source: "$example/nooa_officeqa"
+      target: /opt/officeqa/nooa_officeqa
+      read_only: true
+    - type: bind
+      source: "$example/configs"
+      target: /opt/officeqa/configs
+      read_only: true
+    - type: bind
+      source: "$example/data/corpus"
+      target: /workspace/corpus
+      read_only: true
+    - type: bind
+      source: "$example/data/index"
+      target: /workspace/index
+      read_only: true
+
+agents:
+  - import_path: nooa_officeqa.harbor.agent:OfficeQAHarborAgent
+    kwargs:
+      agent_config: $config
+    env:
+      LLM_MODEL: ${LLM_MODEL}
+      LLM_BASE_URL: ${LLM_BASE_URL}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL}
+      EMBEDDING_SERVED_MODEL: ${EMBEDDING_SERVED_MODEL:-}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL_PROVIDER_PREFIX: ${EMBEDDING_MODEL_PROVIDER_PREFIX:-}
+      EMBEDDING_MODEL_REVISION: ${EMBEDDING_MODEL_REVISION:-}
+      # Many trials share the host: one agent's numerical code must not claim every core.
+      OPENBLAS_NUM_THREADS: "4"
+      OMP_NUM_THREADS: "4"
+
+datasets:
+  - path: "$example/datasets/officeqa-pro-v2"
+    task_names: $task_names  # only the tasks written by this run

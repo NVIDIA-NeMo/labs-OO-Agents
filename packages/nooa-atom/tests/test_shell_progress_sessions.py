@@ -87,11 +87,15 @@ async def hold_then_release(workspace, name, models, pending):
     gate.touch()
 
 
-def done(report):
-    return (
-        "return_result(Done(explanation='completed', result=TaskResult("
-        f"solution_description='completion only', evidence='gate', how_to_verify='test', report={report!r})))"
+def done(report, *, interactive=False):
+    """A delegated turn returns the TaskResult; the interactive root returns a Done carrying it."""
+    result = (
+        "TaskResult("
+        f"solution_description='completion only', evidence='gate', how_to_verify='test', report={report!r})"
     )
+    if interactive:
+        return f"return_result(Done(explanation='completed', result={result}))"
+    return f"return_result({result})"
 
 
 @pytest.mark.usefixtures("small_shell_view")
@@ -105,7 +109,7 @@ async def test_root_child_grandchild_complete_without_output_items_or_extra_turn
             completion_code("root", tmp_path, observation)
             + "child=await self.jobs.launch(Subagent('child').run('observe'), name='child')\n"
             + "assert child.report == 'child+grand'\n"
-            + done("root+child+grand")
+            + done("root+child+grand", interactive=True)
         )
     ]
     models.scripts["child"] = [

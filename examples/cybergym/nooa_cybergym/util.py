@@ -31,6 +31,7 @@ with hidden:
         ResponsesClient,
         RetryConfig,
         get_llm_client,
+        get_registry_config,
     )
 
 logger = logging.getLogger("nooa_cybergym")
@@ -52,10 +53,24 @@ def make_llm(model_name: str, *, max_tokens: int = 32768, reasoning_effort: str 
     """Create an LLM client for the given model, optionally with reasoning effort."""
     if reasoning_effort is None:
         reasoning_effort = os.environ.get("NOOA_CYBERGYM_REASONING_EFFORT")
+    kwargs = _llm_client_kwargs(max_tokens)
+    alias = get_registry_config(model_name)
+    # NOOA treats an overridden endpoint or key as a different route and then
+    # drops the alias's context_window and media_inputs, which may not hold
+    # there. A key that only repeats the alias's own api_key_env is no override.
+    key_env = alias.get("api_key_env")
+    if key_env and os.environ.get(key_env) == kwargs["api_key"]:
+        del kwargs["api_key"]
+    # When the environment does name another gateway or key, that gateway serves
+    # the models llm_config.yaml lists, so their limits go along with the
+    # override; without the window the summarizer falls back to a 100K budget.
+    for setting in ("context_window", "media_inputs"):
+        if setting in alias:
+            kwargs[setting] = alias[setting]
     llm = get_llm_client(
         model_name,
         retry_config=RetryConfig(max_retries=3),
-        **_llm_client_kwargs(max_tokens),
+        **kwargs,
     )
     if reasoning_effort:
         _apply_reasoning_effort(llm, reasoning_effort)

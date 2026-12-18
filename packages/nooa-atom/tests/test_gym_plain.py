@@ -19,9 +19,9 @@ from nooa.runtime.hooks import hooks_scope
 
 FINISH = (
     "open('hello.txt', 'w').write('hello gym')\n"
-    "return_result(Done(explanation='wrote the file', result=TaskResult("
+    "return_result(TaskResult("
     "solution_description='created hello.txt', evidence='file exists', "
-    "how_to_verify='cat hello.txt', report='done')))"
+    "how_to_verify='cat hello.txt', report='done'))"
 )
 
 
@@ -224,8 +224,8 @@ def _files_mentioning(root, *needles):
 
 def _done(report):
     return (
-        "return_result(Done(explanation='ok', result=TaskResult(solution_description='s', "
-        f"evidence='e', how_to_verify='h', report={report!r})))"
+        "return_result(TaskResult(solution_description='s', "
+        f"evidence='e', how_to_verify='h', report={report!r}))"
     )
 
 

@@ -50,8 +50,11 @@ from nooa.errors import (
     GenerationError,
     IterationLimitExceeded,
     LoopDetectedError,
+    OutputTokensExhausted,
     ProviderRefusalError,
+    ResultValidationLimitExceeded,
     RetryLimitExceeded,
+    TextOnlyLimitExceeded,
 )
 from nooa.events import (
     AfterTurn,
@@ -134,7 +137,7 @@ OUTPUT_TOKENS_EXHAUSTED_MESSAGE = (
     "The model used all available output tokens before completing a tool call. "
     "Increase `max_tokens` (16384 or more is often needed for reasoning models)."
 )
-"""The ``GenerationError`` message when a response stops at its output-token limit."""
+"""The message of the ``OutputTokensExhausted`` raised when a response stops at its output-token limit."""
 
 PROVIDER_REFUSAL_MESSAGE = (
     "The model provider refused this request (finish reason {reason!r}). "
@@ -1311,7 +1314,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         runtime.event_manager.add(Feedback(content=nudge))
                         continue
                     turn_state.is_final = True
-                    raise GenerationError(OUTPUT_TOKENS_EXHAUSTED_MESSAGE)
+                    raise OutputTokensExhausted(OUTPUT_TOKENS_EXHAUSTED_MESSAGE)
 
                 # A provider-declared error is incomplete even if it includes
                 # partial text. Preserve that output for diagnostics, but do
@@ -1452,7 +1455,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         get_harness_metrics().text_only_loop_abort()
                         preview = _text if _has_text else "(empty)"
                         turn_state.is_final = True
-                        raise GenerationError(
+                        raise TextOnlyLimitExceeded(
                             f"CodeAct aborted: LLM returned plain text without a tool call "
                             f"{session.consecutive_text_only} times in a row "
                             f"(max_consecutive_text_only={max_text_only}) for "
@@ -2708,7 +2711,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 # max_retries counts errors (N of them end the run): N-1 retries.
                 budget = max(session.max_retries - 1, 0)
             if attempts > budget:
-                raise GenerationError(
+                raise ResultValidationLimitExceeded(
                     f"return_result validation failed after {attempts} attempts "
                     f"({budget} retries allowed).\n"
                     f"Last error:\n{error_msg}"

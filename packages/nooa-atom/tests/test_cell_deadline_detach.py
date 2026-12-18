@@ -10,7 +10,7 @@ the child still works.
 import asyncio
 
 import pytest
-from atom_test_agents import AtomModels, cell, work_done
+from atom_test_agents import AtomModels, cell, task_done
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.port import current_port
 from nooa_atom.session.registry import SessionRegistry
@@ -105,7 +105,7 @@ async def test_a_child_awaited_at_the_deadline_runs_on_as_a_job_and_wakes_waitin
     ]
     models.scripts["subagent"] = [
         cell(_SLOW_CHILD.format(s=1.5) + "self.message('NOTE: late')"),
-        work_done(report="LATE"),
+        task_done(report="LATE"),
     ]
     root = await registry.create(options)
     outcome = await asyncio.wait_for(root.prompt("go"), TIMEOUT)
@@ -213,7 +213,7 @@ async def test_an_awaited_request_job_survives_the_deadline_and_is_named(
             "return_result(Done(explanation=event.value.report))"
         ),
     ]
-    models.scripts["review"] = [cell(_SLOW_CHILD.format(s=1.5)), work_done(report="KEPT")]
+    models.scripts["review"] = [cell(_SLOW_CHILD.format(s=1.5)), task_done(report="KEPT")]
     root = await registry.create(options)
     outcome = await asyncio.wait_for(root.prompt("go"), TIMEOUT)
     assert outcome == Done(explanation="KEPT")

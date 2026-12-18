@@ -14,7 +14,7 @@ from nooa_atom.benchmark_policy import POLICY
 from nooa_bench.gym import GymEpisode, _RecordingClient
 from nooa_bench.gym_worker import main
 
-DONE = "return_result(Done(explanation='done', result=TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='accepted')))"
+DONE = "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='accepted'))"
 
 
 class IgnoringHarness:
@@ -334,6 +334,21 @@ async def test_worker_sigterm_checkpoint_is_incomplete_until_final_coverage_and_
     assert episode.stop_reason == ("error" if violation else "timeout_exceeded")
     assert receipt["verdict"] == ("fail" if violation else "pass")
     assert not callbacks
+
+
+async def test_a_model_that_only_replies_in_plain_text_ends_as_a_named_stop(tmp_path, wire):
+    """The model's own failure to act is a stop Gym can grade, like an iteration limit: the worker
+    names it, and the policy still passes. It used to be reported as a plain error, which Gym
+    treats as a broken run and runs again."""
+    scripts, calls, _ = wire
+    scripts.extend([{"note": "I am done"}] * 6)  # replies with text and no tool call
+    _, inputs, output = payload(tmp_path)
+    await main(inputs, output)
+    episode, receipt = read(output)
+    assert episode.stop_reason == "text_only_limit_exceeded", episode.error
+    assert "plain text without a tool call" in episode.error
+    assert receipt["verdict"] == "pass" and receipt["phase"] == "final"
+    assert episode.return_value is None
 
 
 async def test_worker_missing_final_verdict_interface_cannot_be_replaced_by_done(

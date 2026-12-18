@@ -5,6 +5,7 @@
 import asyncio
 import concurrent.futures
 import copy
+import gc
 import json
 import os
 import socket
@@ -610,11 +611,11 @@ def test_share_from_takes_the_parents_new_tool_once_the_borrowed_one_was_closed(
     assert child.share_from(parent) == [] and child.tool("probe") is new
 
 
-def _recording(released):
-    """A ``_SessionOwner.submit`` that records the owner and answers at once (no thread)."""
+def _recording(owner, released):
+    """Record submissions for one owner and answer at once (no thread)."""
     from nooa.mcp import tool as mcp_tool
 
-    def submit(owner, message):
+    def submit(message):
         released.append(owner)
         if isinstance(message, mcp_tool._Close):
             owner._shut = True
@@ -632,19 +633,27 @@ def test_disconnect_closes_the_session_of_a_server_this_view_opened_not_a_shared
 
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
     released = []
-    monkeypatch.setattr(mcp_tool._SessionOwner, "submit", _recording(released))
 
     class _Tool:
         def __init__(self):
             self._session_owner = mcp_tool._SessionOwner("probe", object())
+            monkeypatch.setattr(
+                self._session_owner, "submit", _recording(self._session_owner, released)
+            )
 
     parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
     tool = _Tool()
+    unrelated = mcp_tool.MCPTool(object(), "unrelated")
+    unrelated_owner = unrelated._session_owner
     parent._attach("probe", tool)
     child = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
     assert child.share_from(parent) == [] and child.tool("probe") is tool
     # The child gives the server back; the parent still uses the session.
     child._detach("probe")
+    # A different test's tool can be finalized while this mock is installed.
+    del unrelated
+    gc.collect()
+    assert unrelated_owner.retired
     assert released == []
     # The view that opened the server closes its session (for a stdio server, the process).
     parent._detach("probe")
@@ -660,11 +669,13 @@ def test_a_tool_this_view_connects_while_the_parents_is_shared_is_its_own_to_clo
 
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
     released = []
-    monkeypatch.setattr(mcp_tool._SessionOwner, "submit", _recording(released))
 
     class _Tool:
         def __init__(self):
             self._session_owner = mcp_tool._SessionOwner("probe", object())
+            monkeypatch.setattr(
+                self._session_owner, "submit", _recording(self._session_owner, released)
+            )
 
     parent = _servers_at(tmp_path, tmp_path / ".nooa", {"probe": {"command": "probe-a"}})
     shared = _Tool()

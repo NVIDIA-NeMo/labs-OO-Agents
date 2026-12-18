@@ -24,11 +24,11 @@ TIMEOUT = 60
 HINT = (
     "If you need input, return NeedInput(question=...): your parent answers with send "
     "(a one-shot task cannot ask: decide and say so in the report). If you are done, "
-    "return Done(explanation=..., result=TaskResult(...))."
+    "return TaskResult(...)."
 )
 WORK_RESULT = (
-    "return_result(Done(explanation='e', result=TaskResult(solution_description='s', "
-    "evidence='e', how_to_verify='v', report={r!r})))"
+    "return_result(TaskResult(solution_description='s', "
+    "evidence='e', how_to_verify='v', report={r!r}))"
 )
 
 

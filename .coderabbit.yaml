@@ -75,3 +75,29 @@ reviews:
         (expand, hover, copy, a detail view).
         Only flag code the pull request adds or changes.
         Comment only; do not request changes for this rule alone.
+    - path: "{src,packages/*/src}/**/*.py"
+      instructions: |
+        The model layer (`src/nooa/llm/`) has agreed design boundaries. Check
+        changes against them:
+        1. The interface stays stable. Any change to what code outside
+           `nooa.llm` uses (names, signatures, fields, behavior) is an API
+           change: flag it, ask for a careful review, and ask that the PR
+           description says so.
+        2. Adapters stay small and simple. Each adapter covers one API. Flag
+           anything that makes an adapter cope with several kinds of endpoint,
+           in whatever form: special cases, alternative ways to read the same
+           value, or extra logic for how different servers behave. Such
+           differences become a separate adapter or a plain setting that
+           Connect detects. Code shared between adapters stays plain and knows
+           no provider.
+        3. The interface is generic. Code outside the adapters never depends on
+           a provider, an API or an SDK.
+        4. Requirements are checked once, when an LLM is loaded, never where it
+           is called.
+        5. Configuration belongs to the loader, not to the request or the call.
+        6. Connect uses the same adapters and does not reimplement what they do.
+        7. No backward compatibility: no compatibility code for old keys, names
+           or loading paths.
+        8. The stored history never changes for a model; turns a model can't
+           take are masked only in the request.
+        Only flag code the pull request adds or changes.

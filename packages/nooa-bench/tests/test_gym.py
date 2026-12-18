@@ -39,7 +39,14 @@ from nooa_bench.gym import (
 )
 
 from nooa import Agent, strategy
-from nooa.errors import IterationLimitExceeded, LoopDetectedError, RetryLimitExceeded
+from nooa.errors import (
+    IterationLimitExceeded,
+    LoopDetectedError,
+    OutputTokensExhausted,
+    ResultValidationLimitExceeded,
+    RetryLimitExceeded,
+    TextOnlyLimitExceeded,
+)
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 from nooa.unifiedllm.cache_policy import CacheBoundary
 
@@ -126,6 +133,9 @@ async def test_unknown_tool_is_reported_to_the_model_not_raised():
         (IterationLimitExceeded("x"), "max_iterations_exceeded"),
         (LoopDetectedError("x"), "loop_detected"),
         (RetryLimitExceeded("x"), "retry_limit_exceeded"),
+        (OutputTokensExhausted("x"), "max_output_tokens_exceeded"),
+        (TextOnlyLimitExceeded("x"), "text_only_limit_exceeded"),
+        (ResultValidationLimitExceeded("x"), "result_validation_limit_exceeded"),
         (ValueError("x"), "error"),
     ],
 )
@@ -206,6 +216,52 @@ def test_terminal_falls_back_to_the_last_completed_call_when_the_root_never_fini
         ),
     ]
     assert _terminal(records)[2] == "c1"
+
+
+def test_terminal_follows_a_root_that_takes_more_than_one_turn():
+    """Each agent call has its own invocation id, so a root that is called again runs under a new
+    one. With only the first id, the first turn's last call would be read as the rollout's answer."""
+    final = [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}]
+    waiting = [{"type": "message", "content": [{"type": "output_text", "text": "waiting"}]}]
+    records = [
+        _record(
+            [{"role": "user", "content": "task"}], waiting, invocation="turn-1", response_id="r1"
+        ),
+        _record(
+            [{"role": "user", "content": "sub"}], waiting, invocation="child", response_id="c1"
+        ),
+        _record(
+            [{"role": "user", "content": "go on"}], final, invocation="turn-2", response_id="r2"
+        ),
+    ]
+    assert _terminal(records)[2] == "r1"  # what the first id alone gives
+    output, conversation, terminal = _terminal(records, frozenset({"turn-1", "turn-2"}))
+    assert terminal == "r2" and output == final
+    # The conversation is the root's own, across its turns, and never the child's.
+    texts = [item.get("content") for item in conversation if item.get("role") == "user"]
+    assert "go on" in texts and "sub" not in texts
+
+
+async def test_an_agent_called_twice_ends_at_its_second_turn():
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+
+    async def two_turns(agent):
+        await agent.solve("say hi")
+        return await agent.solve("say hi again")
+
+    try:
+        episode = await run_gym_episode(
+            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            two_turns,
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "completed", episode.error
+    assert len({call.invocation_id for call in episode.model_calls}) == 2  # one id per turn
+    assert episode.terminal_response_id == episode.model_calls[-1].response["id"]
 
 
 def test_episode_items_keep_typed_items_and_full_conversation():
@@ -1204,6 +1260,140 @@ async def test_a_call_that_ends_after_the_stop_does_not_replace_the_deadline_res
     assert GymEpisode.from_json(result.read_text()).stop_reason == "timeout_exceeded"
 
 
+@pytest.mark.parametrize(
+    ("reply", "recorded"),
+    [
+        (503, ["wait: HTTP 503"]),
+        (httpx.ConnectError("refused"), ["wait: ConnectError"]),
+        (404, []),  # the model's mistake: returned to it as tool output, not a server failure
+    ],
+)
+async def test_resource_tools_record_failures_on_the_servers_side(monkeypatch, reply, recorded):
+    async def post(self, url, json=None, headers=None):
+        if isinstance(reply, Exception):
+            raise reply
+        return httpx.Response(reply, json={"detail": "x"}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    failures: list[str] = []
+    [tool] = resource_tools(
+        [{"type": "function", "name": "wait", "description": "Wait."}],
+        base_url="http://resources",
+        failures=failures,
+    )
+    if recorded:
+        with pytest.raises(httpx.HTTPError):
+            await tool.callable()
+    else:
+        assert await tool.callable() == {"detail": "x"}
+    assert failures == recorded
+
+
+@pytest.mark.parametrize("status", [503, 200])
+async def test_a_run_that_carried_on_after_a_failed_task_tool_is_an_error(
+    tmp_path, monkeypatch, status
+):
+    """A tool-calling agent ends on a failed tool call. An agent that calls the tool from its own
+    code can catch the failure and finish; the worker must not hand Gym that run as completed."""
+    from nooa_bench import gym_worker
+
+    async def post(self, url, json=None, headers=None):
+        return httpx.Response(status, json={"ok": True}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    bound: list = []
+
+    class ToolUser(ShellAgent):
+        async def use_tool(self, task: str) -> str:
+            try:
+                await bound[0].callable()
+            except httpx.HTTPError:
+                pass  # what a model's own code can do with the exception
+            return "finished anyway"
+
+    imports = {"tests:ToolUser": ToolUser, "tests:bind": lambda agent, tools: bound.extend(tools)}
+    original_import = gym_worker._import
+    monkeypatch.setattr(
+        gym_worker, "_import", lambda name: imports.get(name) or original_import(name)
+    )
+    result = tmp_path / "result.json"
+    await gym_worker.run_payload(
+        {
+            "task": "use the tool",
+            "agent": "tests:ToolUser",
+            "turn_method": "use_tool",
+            "tool_binding": "tests:bind",
+            "model_url": "http://127.0.0.1:1/v1",
+            "workdir": str(tmp_path),
+            "tools": [{"type": "function", "name": "wait", "description": "Wait."}],
+            "tool_access": {"base_url": "http://127.0.0.1:1", "headers": {}, "cookies": {}},
+            "model_call": {"read_timeout_seconds": 900, "retries": 0},
+        },
+        result,
+    )
+    episode = GymEpisode.from_json(result.read_text())
+    # The result names the model call settings the worker applied; an earlier worker names none.
+    assert episode.runtime["model_call"] == "read_timeout_seconds=900,retries=0"
+    if status == 200:
+        assert episode.stop_reason == "completed" and episode.return_value == "finished anyway"
+        assert "tool_failures" not in episode.runtime
+    else:
+        assert episode.stop_reason == "error" and episode.return_value is None
+        assert episode.runtime["tool_failures"] == "wait: HTTP 503"
+        assert "failed on the server's side" in episode.error
+
+
+async def test_a_failed_task_tool_is_saved_at_once(tmp_path, monkeypatch):
+    """The failure is in the result file when the tool call ends, not only at the next model call
+    or at the end: a worker killed right after it must not leave an earlier, clean checkpoint."""
+    from nooa_bench import gym_worker
+
+    async def post(self, url, json=None, headers=None):
+        return httpx.Response(503, json={}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    bound: list = []
+    failed = asyncio.Event()
+
+    class ToolUser(ShellAgent):
+        async def use_tool(self, task: str) -> str:
+            try:
+                await bound[0].callable()
+            except httpx.HTTPError:
+                failed.set()
+            await asyncio.Event().wait()  # the run goes on until it is cancelled
+
+    imports = {"tests:ToolUser": ToolUser, "tests:bind": lambda agent, tools: bound.extend(tools)}
+    original_import = gym_worker._import
+    monkeypatch.setattr(
+        gym_worker, "_import", lambda name: imports.get(name) or original_import(name)
+    )
+    result = tmp_path / "result.json"
+    run = asyncio.create_task(
+        gym_worker.run_payload(
+            {
+                "task": "use the tool",
+                "agent": "tests:ToolUser",
+                "turn_method": "use_tool",
+                "tool_binding": "tests:bind",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                "tools": [{"type": "function", "name": "wait", "description": "Wait."}],
+                "tool_access": {"base_url": "http://127.0.0.1:1", "headers": {}, "cookies": {}},
+            },
+            result,
+        )
+    )
+    try:
+        async with asyncio.timeout(30):
+            await failed.wait()
+        saved = GymEpisode.from_json(result.read_text())  # as after a SIGKILL at this moment
+    finally:
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+    assert saved.stop_reason == "error" and saved.runtime["tool_failures"] == "wait: HTTP 503"
+
+
 async def test_an_old_checkpoint_is_not_kept_when_the_stop_could_not_save(tmp_path, monkeypatch):
     """A stop keeps the result it wrote itself. When neither the deadline save nor the final write
     succeeds, the worker ends with no result: an earlier checkpoint is not the stop's result."""
@@ -1450,6 +1640,171 @@ async def test_an_exception_during_cleanup_keeps_the_timeout_classification(tmp_
     episode = await _sigterm_result(tmp_path, "test_gym:RaisingCleanupAgent")
     assert episode.stop_reason == "timeout_exceeded" and episode.runtime["stop_signal"] == "SIGTERM"
     assert episode.runtime["teardown"].startswith("error: RuntimeError: teardown failed")
+
+
+def _cell_report(text, call_id="c1"):
+    return {"role": "user", "content": f"PythonOutput(tool_call_id='{call_id}', stdout='{text}')"}
+
+
+def _cell_ack(call_id="c1"):
+    return {"type": "function_call_output", "call_id": call_id, "output": "accepted"}
+
+
+def _outputs(items):
+    return [item["output"] for item in items if item.get("type") == "function_call_output"]
+
+
+def test_a_reused_call_id_keeps_each_executions_own_output():
+    """A call id is the model's, and a later turn can use one again. Each execution's output item
+    carries the report that follows it, and never another execution's."""
+    from nooa_bench.gym import _with_cell_outputs
+
+    first, second = _cell_report("first"), _cell_report("second")
+    seen = [first, first, second]  # every later request repeats the earlier messages
+    history = [_cell_ack(), first, _cell_ack(), second]
+    assert _outputs(_with_cell_outputs(history, seen)) == [first["content"], second["content"]]
+
+
+def test_executions_that_report_the_same_text_are_still_told_apart():
+    from nooa_bench.gym import _with_cell_outputs
+
+    a, b = _cell_report("A"), _cell_report("B")
+    history = [_cell_ack(), a, _cell_ack(), dict(a), _cell_ack(), b]
+    shown = _outputs(_with_cell_outputs(history, [a, a, a, b]))
+    assert shown == [a["content"], a["content"], b["content"]]
+
+
+def test_an_execution_without_a_report_is_never_given_anothers():
+    from nooa_bench.gym import _with_cell_outputs
+
+    first = _cell_report("first")
+    # The second execution's report was never shown: the run ended first.
+    assert _outputs(_with_cell_outputs([_cell_ack(), first, _cell_ack()], [first])) == [
+        first["content"],
+        "accepted",
+    ]
+    # A collapse dropped the report messages. One execution and one report: they belong together.
+    assert _outputs(_with_cell_outputs([_cell_ack()], [first])) == [first["content"]]
+    # Two executions and one report left: which one it belongs to is not known.
+    assert _outputs(_with_cell_outputs([_cell_ack(), _cell_ack()], [first])) == [
+        "accepted",
+        "accepted",
+    ]
+
+
+def test_a_report_left_by_a_collapse_is_not_given_to_a_later_call_with_the_same_id():
+    """Through `_terminal`: the first call was collapsed out of the last request, the second call
+    used its id again and the run ended before its report was shown. The only report in the
+    records is the first call's; the second call's output must not carry it."""
+
+    def call(code):
+        return {
+            "type": "function_call",
+            "call_id": "c1",
+            "name": "python_cell",
+            "arguments": json.dumps({"code": code}),
+        }
+
+    task = {"role": "user", "content": "task"}
+    first_report = _cell_report("first")
+    final = [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}]
+    records = [
+        _record([task], [call("a")], response_id="r1"),
+        _record([task, call("a"), _cell_ack(), first_report], [call("b")], response_id="r2"),
+        # After the collapse: the summary, then the second call and its acknowledgement only.
+        _record(
+            [{"role": "user", "content": "summary"}, call("b"), _cell_ack()],
+            final,
+            response_id="r3",
+        ),
+    ]
+    output_items, _, terminal = _terminal(records)
+    assert terminal == "r3"
+    assert first_report["content"] not in _outputs(output_items)
+
+
+def test_reasoning_of_calls_that_share_an_id_stays_with_its_own_call():
+    from nooa_bench.gym import _with_reasoning
+
+    def call(text):
+        return [
+            {"type": "reasoning", "id": f"rs_{text}", "summary": [{"text": text}]},
+            {"type": "function_call", "call_id": "c1", "name": "python_cell", "arguments": "{}"},
+        ]
+
+    earlier = [
+        _record([{"role": "user", "content": "t"}], call("one"), response_id="r1"),
+        _record([{"role": "user", "content": "t"}], call("two"), response_id="r2"),
+    ]
+    history = [call("one")[1], _cell_ack(), call("two")[1], _cell_ack()]
+    merged = _with_reasoning(history, earlier)
+    assert [item.get("id") or item["type"] for item in merged] == [
+        "rs_one",
+        "function_call",
+        "function_call_output",
+        "rs_two",
+        "function_call",
+        "function_call_output",
+    ]
+
+
+def test_model_call_settings_come_from_the_payload():
+    from nooa_bench.gym_worker import _model_call_settings
+
+    assert _model_call_settings({}) == (None, None)
+    http_config, retry_config = _model_call_settings(
+        {"model_call": {"read_timeout_seconds": 7200, "retries": 0}}
+    )
+    # The request is not streamed, so the read timeout is the whole generation's limit, and no
+    # other ceiling cuts it short.
+    assert http_config.read_timeout == 7200.0 and http_config.request_timeout is None
+    # 0 stops re-sends after timeouts and server errors; a rate limit is still waited out.
+    assert retry_config.max_retries == 0 and retry_config.rate_limit_extra_retries > 0
+    assert _model_call_settings({"model_call": {"retries": 2}})[0] is None
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"read_timeout_seconds": 0},
+        {"read_timeout_seconds": "600"},
+        {"read_timeout_seconds": True},
+        {"retries": -1},
+        {"retries": 1.5},
+        {"timeout": 5},
+        [600],
+    ],
+)
+def test_model_call_settings_that_cannot_be_applied_are_refused(settings):
+    from nooa_bench.gym_worker import _model_call_settings
+
+    with pytest.raises(ValueError, match="model_call"):
+        _model_call_settings({"model_call": settings})
+
+
+async def test_the_episode_client_gets_the_callers_retry_and_timeout_settings():
+    from nooa.unifiedllm import HttpConfig, RetryConfig
+
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    clients = []
+    try:
+        episode = await run_gym_episode(
+            lambda llm: (
+                clients.append(llm)
+                or ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok"))
+            ),
+            lambda agent: agent.solve("say hi"),
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            http_config=HttpConfig(read_timeout=7200, request_timeout=None),
+            retry_config=RetryConfig(max_retries=0),
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "completed", episode.error
+    assert clients[0].retry_config.max_retries == 0
+    assert clients[0]._http_config.read_timeout == 7200
 
 
 def test_checkpoint_then_cancel_cancels_even_when_the_write_fails(capsys):
