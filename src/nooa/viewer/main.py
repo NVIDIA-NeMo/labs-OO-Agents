@@ -62,6 +62,20 @@ async def _read_limited_json(request: Request) -> object:
     return json.loads(await _read_limited_body(request))
 
 
+def _require_json_content_type(request: Request) -> None:
+    """Refuse an ingest body that does not declare a JSON media type.
+
+    Every NOOA producer sends ``application/json``. A browser can send a
+    cross-origin ``text/plain``, form or untyped body without a CORS
+    preflight, so parsing those as JSON would let any web page write traces.
+    """
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type != "application/json" and not (
+        media_type.startswith("application/") and media_type.endswith("+json")
+    ):
+        raise HTTPException(status_code=415, detail="ingest body must be application/json")
+
+
 # ---------------------------------------------------------------------------
 # Write queue — decouple HTTP ingest latency from SQLite write latency.
 #
@@ -285,6 +299,7 @@ _cors_origins = [
     if origin.strip()
 ]
 _protected = [Depends(_require_viewer_authorization)]
+_json_ingest = [*_protected, Depends(_require_json_content_type)]
 
 
 # Headers no non-browser client sends. Chrome 76+/Firefox 90+/Safari 16.4+ set
@@ -366,6 +381,58 @@ async def _enforce_host_header(request: Request, call_next):
     return await call_next(request)
 
 
+_UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _origin_matches_host(origin: str, request: Request) -> bool:
+    host = request.headers.get("host", "").strip().lower()
+    return bool(host) and origin.lower() in {f"http://{host}", f"https://{host}"}
+
+
+def _is_cross_site_write(request: Request) -> bool:
+    """Whether a browser on another origin sent this state-changing request.
+
+    Loopback authorization trusts the operator's own browser, so without this
+    any page it visits could write to the viewer. Browsers send a cross-origin
+    ``text/plain`` or form POST without a CORS preflight, and the write happens
+    even though the page cannot read the response. ``Sec-Fetch-Site`` and
+    ``Origin`` are set by the browser and cannot be forged by page script;
+    clients without them (exporters, journal clients, curl) are not browsers.
+    """
+    if request.method not in _UNSAFE_METHODS:
+        return False
+    site = request.headers.get("sec-fetch-site", "").strip().lower()
+    if site in {"same-origin", "none"}:
+        return False
+    origin = request.headers.get("origin")
+    if origin is None:
+        # Sec-Fetch-Site of same-site or cross-site without Origin does not
+        # come from a real browser fetch, but refuse it rather than guess.
+        return bool(site)
+    origin = origin.strip()
+    if origin in _cors_origins:
+        return False
+    # Browsers without Sec-Fetch-* still send Origin. An opaque "null" origin
+    # (sandboxed frames, some redirects) matches nothing and is refused.
+    return bool(site) or not _origin_matches_host(origin, request)
+
+
+@app.middleware("http")
+async def _refuse_cross_site_writes(request: Request, call_next):
+    """Reject state-changing requests that a browser sent from another origin."""
+    if _is_cross_site_write(request):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": (
+                    "cross-origin write refused. To allow a browser origin, add it to "
+                    "NOOA_VIEWER_CORS_ORIGINS."
+                )
+            },
+        )
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
@@ -387,7 +454,7 @@ app.include_router(source_router, dependencies=_protected)
 # ============================================================================
 
 
-@app.post("/v1/traces", dependencies=_protected)
+@app.post("/v1/traces", dependencies=_json_ingest)
 async def otlp_ingest(request: Request):
     """Accept OTLP JSON ExportTraceServiceRequest and queue for async SQLite write.
 
@@ -445,7 +512,7 @@ async def sync_ingest():
 # ============================================================================
 
 
-@app.post("/v1/journal/messages", dependencies=_protected)
+@app.post("/v1/journal/messages", dependencies=_json_ingest)
 async def journal_messages_ingest(request: Request):
     """Accept a batch of content-addressed message records.
 
@@ -487,7 +554,7 @@ async def journal_messages_ingest(request: Request):
     return JSONResponse(content=result)
 
 
-@app.post("/v1/journal/calls", dependencies=_protected)
+@app.post("/v1/journal/calls", dependencies=_json_ingest)
 async def journal_call_ingest(request: Request):
     """Accept a single LLM call record with input/output hash lists.
 
@@ -528,7 +595,7 @@ async def journal_call_ingest(request: Request):
     return JSONResponse(content=result)
 
 
-@app.post("/v1/journal/blocks", dependencies=_protected)
+@app.post("/v1/journal/blocks", dependencies=_json_ingest)
 async def journal_blocks_ingest(request: Request):
     """Accept a batch of content-addressed message blocks for a session.
 

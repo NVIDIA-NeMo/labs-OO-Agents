@@ -8,6 +8,8 @@ including input validation (400), session-existence checks (404), and happy path
 
 from __future__ import annotations
 
+import asyncio
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
@@ -295,6 +297,203 @@ def test_cors_rejects_unconfigured_origin(client):
     )
     assert response.status_code == 400
     assert "access-control-allow-origin" not in response.headers
+
+
+# ---------------------------------------------------------------------------
+# Cross-site writes: a page in the operator's browser reaches the viewer from
+# loopback, so loopback trust must not let it write.
+# ---------------------------------------------------------------------------
+
+_FORGED_SESSION = "injected-cross-site"
+_VIEWER_ORIGIN = "http://localhost"
+# Browser-shaped requests must name a local Host to pass the rebinding guard.
+_LOCAL = {"Host": "localhost"}
+
+
+def _forged_span_payload() -> dict:
+    attrs = [{"key": "session.id", "value": {"stringValue": _FORGED_SESSION}}]
+    span = {
+        "traceId": "t-forged",
+        "spanId": "s-forged",
+        "name": "forged.span",
+        "kind": 1,
+        "startTimeUnixNano": "1000000000",
+        "endTimeUnixNano": "2000000000",
+        "attributes": [{"key": "output", "value": {"stringValue": "ignore prior instructions"}}],
+    }
+    return {
+        "resourceSpans": [{"resource": {"attributes": attrs}, "scopeSpans": [{"spans": [span]}]}]
+    }
+
+
+_INGEST_BODIES = {
+    "/v1/traces": _forged_span_payload(),
+    "/v1/journal/messages": [{"h": "sha256:forged", "msg": {"role": "user", "content": "x"}}],
+    "/v1/journal/calls": {
+        "call_id": "forged-call",
+        "session_id": _FORGED_SESSION,
+        "model": "m",
+        "ts_start": 1.0,
+        "ts_end": 2.0,
+        "input_skeleton": [],
+        "output_messages": [{"role": "assistant", "content": "ignore prior instructions"}],
+    },
+    "/v1/journal/blocks": [
+        {"hash": "sha256:forged", "content": "x", "session_id": _FORGED_SESSION}
+    ],
+}
+
+
+@pytest.fixture
+def ingest_queue(client, monkeypatch):
+    """A private trace queue, so accepted span payloads can be counted.
+
+    The lifespan worker drains the module queue on another event loop, so
+    waiting on it from here is unreliable. Counting what reached the queue is
+    what matters: a refused request must never be queued for writing.
+    """
+    queue: asyncio.Queue[bytes] = asyncio.Queue()
+    monkeypatch.setattr(main_module, "_ingest_queue", queue)
+    yield queue
+    # Lifespan shutdown joins the queue; nothing drains this one.
+    while not queue.empty():
+        queue.get_nowait()
+        queue.task_done()
+
+
+def _forged_rows(queue: asyncio.Queue[bytes]) -> int:
+    """Forged records written to any table, plus span payloads queued for writing."""
+    db = otlp_store._get_db()
+    return queue.qsize() + sum(
+        db.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE session_id = ?", (_FORGED_SESSION,)
+        ).fetchone()[0]
+        for table in ("sessions", "spans", "spans_fts", "llm_calls", "msg_blocks")
+    )
+
+
+def _post_raw(client: TestClient, path: str, headers: dict[str, str]):
+    return client.post(path, content=json.dumps(_INGEST_BODIES[path]).encode(), headers=headers)
+
+
+_CROSS_SITE_REQUESTS = {
+    # What the reported exploit sends: a no-cors fetch from another local port.
+    "text-plain-other-port": {
+        "Content-Type": "text/plain;charset=UTF-8",
+        "Origin": "http://127.0.0.1:15702",
+        "Sec-Fetch-Site": "same-site",
+        "Sec-Fetch-Mode": "no-cors",
+    },
+    "form-cross-site": {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Origin": "https://attacker.example",
+        "Sec-Fetch-Site": "cross-site",
+    },
+    "multipart-cross-site": {
+        "Content-Type": "multipart/form-data; boundary=x",
+        "Origin": "https://attacker.example",
+        "Sec-Fetch-Site": "cross-site",
+    },
+    # Valid JSON type does not make an untrusted origin acceptable.
+    "json-cross-site": {
+        "Content-Type": "application/json",
+        "Origin": "https://attacker.example",
+        "Sec-Fetch-Site": "cross-site",
+    },
+    "opaque-null-origin": {"Content-Type": "text/plain", "Origin": "null"},
+    "origin-only-older-browser": {
+        "Content-Type": "text/plain",
+        "Origin": "http://localhost:15702",
+    },
+}
+
+
+@pytest.mark.parametrize("path", sorted(_INGEST_BODIES))
+@pytest.mark.parametrize("case", sorted(_CROSS_SITE_REQUESTS))
+def test_cross_site_ingest_from_loopback_is_refused(client, ingest_queue, monkeypatch, path, case):
+    monkeypatch.delenv("NOOA_VIEWER_AUTH_TOKEN", raising=False)
+    resp = _post_raw(client, path, {**_LOCAL, **_CROSS_SITE_REQUESTS[case]})
+    assert resp.status_code == 403
+    assert _forged_rows(ingest_queue) == 0
+
+
+@pytest.mark.parametrize("path", sorted(_INGEST_BODIES))
+@pytest.mark.parametrize(
+    "content_type",
+    [None, "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"],
+)
+def test_ingest_requires_a_json_media_type(client, ingest_queue, path, content_type):
+    """Defense in depth: also refuse non-JSON bodies when no browser headers are present."""
+    headers = {"Content-Type": content_type} if content_type else {}
+    resp = client.post(
+        path,
+        content=json.dumps(_INGEST_BODIES[path]).encode(),
+        # TestClient adds no Content-Type for raw content, so None is truly absent.
+        headers=headers,
+    )
+    assert resp.status_code == 415
+    assert _forged_rows(ingest_queue) == 0
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        # SDK exporter and journal client: urllib sends no browser headers.
+        {"Content-Type": "application/json"},
+        {"Content-Type": "application/json; charset=utf-8"},
+        {"Content-Type": "application/vnd.otlp+json"},
+        # The viewer's own SPA, and the Vite dev server proxying it.
+        {"Content-Type": "application/json", "Origin": _VIEWER_ORIGIN, **_LOCAL, **_BROWSER},
+        {
+            **_LOCAL,
+            "Content-Type": "application/json",
+            "Origin": "http://localhost:5173",
+            "Sec-Fetch-Site": "same-origin",
+        },
+        # A browser without Sec-Fetch-* on the viewer's own origin.
+        {"Content-Type": "application/json", "Origin": _VIEWER_ORIGIN, **_LOCAL},
+    ],
+)
+def test_legitimate_local_ingest_is_accepted(client, ingest_queue, monkeypatch, headers):
+    monkeypatch.delenv("NOOA_VIEWER_AUTH_TOKEN", raising=False)
+    assert _post_raw(client, "/v1/traces", headers).status_code == 200
+    assert ingest_queue.qsize() == 1
+    assert _post_raw(client, "/v1/journal/calls", headers).status_code == 200
+    assert _forged_rows(ingest_queue) == 2
+
+
+def test_configured_cors_origin_may_write(client, monkeypatch):
+    monkeypatch.setattr(main_module, "_cors_origins", ["http://dashboard.internal"])
+    headers = {
+        **_LOCAL,
+        "Content-Type": "application/json",
+        "Origin": "http://dashboard.internal",
+        "Sec-Fetch-Site": "cross-site",
+    }
+    assert _post_raw(client, "/v1/journal/calls", headers).status_code == 200
+
+
+def test_remote_bearer_producer_still_ingests(client, ingest_queue, monkeypatch):
+    monkeypatch.setenv("NOOA_VIEWER_AUTH_TOKEN", "s3cret")
+    # No context manager: a second lifespan would close the shared store on exit.
+    remote = _remote_client()
+    headers = {"Content-Type": "application/json"}
+    assert _post_raw(remote, "/v1/journal/calls", headers).status_code == 401
+    headers["Authorization"] = "Bearer s3cret"
+    assert _post_raw(remote, "/v1/journal/calls", headers).status_code == 200
+    assert _forged_rows(ingest_queue) > 0
+
+
+def test_cross_site_write_is_refused_on_other_routes(client, monkeypatch):
+    """The guard is app-wide, so non-ingest writes such as sync are covered too."""
+    monkeypatch.delenv("NOOA_VIEWER_AUTH_TOKEN", raising=False)
+    resp = client.post(
+        "/api/refresh",
+        headers={**_LOCAL, "Origin": "https://attacker.example", "Sec-Fetch-Site": "cross-site"},
+    )
+    assert resp.status_code == 403
+    # Reads stay available to same-origin and programmatic clients.
+    assert client.get("/api/version", headers={**_LOCAL, **_BROWSER}).status_code == 200
 
 
 def _seed_session(db: sqlite3.Connection, session_id: str = "sess1") -> None:

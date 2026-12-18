@@ -62,6 +62,9 @@ async def http_client(mock_store, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+_JSON = {"Content-Type": "application/json"}
+
+
 class TestOtlpIngestEndpoint:
     async def test_returns_200_queued_true(self, http_client):
         resp = await http_client.post("/v1/traces", json={"resourceSpans": []})
@@ -78,7 +81,7 @@ class TestOtlpIngestEndpoint:
         from nooa.viewer import main
 
         with patch.object(main, "_INGEST_MAX_BODY_BYTES", 32):
-            response = await http_client.post("/v1/traces", content=b"x" * 33)
+            response = await http_client.post("/v1/traces", content=b"x" * 33, headers=_JSON)
 
         assert response.status_code == 413
         assert main._ingest_queue.empty()
@@ -91,7 +94,7 @@ class TestOtlpIngestEndpoint:
             yield b"x" * 20
 
         with patch.object(main, "_INGEST_MAX_BODY_BYTES", 32):
-            response = await http_client.post("/v1/traces", content=chunks())
+            response = await http_client.post("/v1/traces", content=chunks(), headers=_JSON)
 
         assert response.status_code == 413
         assert main._ingest_queue.empty()
@@ -102,7 +105,7 @@ class TestOtlpIngestEndpoint:
         full_queue: asyncio.Queue = asyncio.Queue(maxsize=1)
         full_queue.put_nowait(b"existing")
         with patch.object(main, "_ingest_queue", full_queue):
-            response = await http_client.post("/v1/traces", content=b"{}")
+            response = await http_client.post("/v1/traces", content=b"{}", headers=_JSON)
 
         assert response.status_code == 503
 
