@@ -597,9 +597,6 @@ class MessageJournalCallback(CustomLogger):
         output_messages = [
             _skeleton_dict_message(_safe_msg_to_dict(m), output_blocks) for m in raw_output
         ]
-        if output_blocks:
-            self._send_new_blocks(session_id, output_blocks)
-
         usage = getattr(response_obj, "usage", None)
         tokens: dict[str, int] | None = None
         if usage:
@@ -625,9 +622,10 @@ class MessageJournalCallback(CustomLogger):
         }
         if span_id:
             record["span_id"] = span_id
-        # A file writer may have joined after the pre-call hook. Replay input
-        # blocks through per-destination deduplication before their references.
-        self._send_new_blocks(session_id, input_blocks)
+        self._send_completion(session_id, record, {**input_blocks, **output_blocks})
+
+    def _send_completion(self, session_id: str, record: dict, blocks: dict[str, str]) -> None:
+        self._send_new_blocks(session_id, blocks)
         self._send_call(session_id, record)
 
     def _send_call(self, session_id: str, record: dict) -> None:
@@ -671,8 +669,7 @@ class MessageJournalCallback(CustomLogger):
         }
         if span_id:
             record["span_id"] = span_id
-        self._send_new_blocks(session_id, input_blocks)
-        self._send_call(session_id, record)
+        self._send_completion(session_id, record, input_blocks)
 
     # ------------------------------------------------------------------
     # Async hooks — delegate to sync; ContextVar propagates correctly
@@ -726,24 +723,46 @@ class FileMessageJournalCallback(MessageJournalCallback):
         with self._lock:
             return bool(self._writers)
 
+    def _writer_snapshot(self) -> list[tuple[Any, dict[str, set[str]]]]:
+        with self._lock:
+            return [(writer, self._sent_hashes[writer]) for writer in self._writers]
+
+    def _send_writer_blocks(
+        self,
+        writer: Any,
+        sessions: dict[str, set[str]],
+        session_id: str,
+        blocks: dict[str, str],
+    ) -> None:
+        with self._lock:
+            sent = sessions.setdefault(session_id, set())
+            new_entries = [
+                {"hash": h, "content": content} for h, content in blocks.items() if h not in sent
+            ]
+            # Update only after a successful append, leaving failures retryable.
+            writer.append_blocks(session_id, new_entries)
+            sent.update(entry["hash"] for entry in new_entries)
+
     def _send_new_blocks(self, session_id: str, blocks: dict[str, str]) -> None:
         if not blocks:
             return
-        with self._lock:
-            for writer in self._writers:
-                sent = self._sent_hashes.setdefault(writer, {}).setdefault(session_id, set())
-                new_entries = [
-                    {"hash": h, "content": content}
-                    for h, content in blocks.items()
-                    if h not in sent
-                ]
-                # Mark hashes only after the append succeeds.  A disk-full or
-                # serialization failure must remain retryable on the next call.
-                writer.append_blocks(session_id, new_entries)
-                sent.update(entry["hash"] for entry in new_entries)
+        for writer, sessions in self._writer_snapshot():
+            try:
+                self._send_writer_blocks(writer, sessions, session_id, blocks)
+            except Exception:
+                log.warning("Error writing journal input blocks", exc_info=True)
+
+    def _send_completion(self, session_id: str, record: dict, blocks: dict[str, str]) -> None:
+        # One eligible set for prerequisites and completion. A later writer
+        # starts with the next call; a removed writer can finish this snapshot.
+        for writer, sessions in self._writer_snapshot():
+            try:
+                self._send_writer_blocks(writer, sessions, session_id, blocks)
+                writer.append_call(session_id, record)
+            except Exception:
+                # A failed prerequisite must not create an unresolved call or
+                # prevent healthy destinations from recording their completion.
+                log.warning("Error writing journal completion", exc_info=True)
 
     def _send_call(self, session_id: str, record: dict) -> None:
-        with self._lock:
-            writers = list(self._writers)
-        for writer in writers:
-            writer.append_call(session_id, record)
+        self._send_completion(session_id, record, {})

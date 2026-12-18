@@ -95,16 +95,22 @@ candidates. Pass distinct fresh exporter instances; reusing an active instance
 is rejected before cleanup. A concurrent processor-list change during preparation
 also rejects the switch, preserving that registration.
 
-After successful preparation, the replacement processor tuple is published before
-retiring the old processors. SDK dispatch and shutdown behavior still applies;
-this is not a new guarantee of live-reconfiguration drain or file durability.
-Finish or join trace-producing work before flushing or inspecting files. The SDK
+After successful preparation, public provider hooks register the new processors
+one at a time while the old destinations remain active. Only after registration
+finishes are the old processors removed and retired. A registration error rolls
+back the new processors, keeping the old destinations. Other processor
+registrations are preserved. This retains normal SDK registration-hook behavior;
+it is not an atomic live cutover or a new drain or durability guarantee. Finish
+or join trace-producing work before reconfiguring, flushing or inspecting files. The SDK
 can acknowledge a flush while another thread is still in a synchronous export.
 
-Portable-journal completion hooks replay each call's input blocks through the
-existing per-writer deduplication before writing its completion record. A writer
-that joins during the call can therefore resolve that record's input references
-in its own file. Construction of a journal-file exporter already registers its
+Portable-journal completion hooks select one writer snapshot and replay each
+call's input and output blocks through per-writer deduplication before writing
+its completion. A later writer starts with the next completion; it cannot receive
+a call without the corresponding prerequisites. A failed writer is logged and
+skipped independently, so healthy writers still receive their completions.
+Failed writes remain best-effort and do not promise later recovery of that call.
+Construction of a journal-file exporter already registers its
 message writer; it can receive records before a later tracing configuration call.
 Cleanup unregisters a rejected candidate but does not retract records already
 written.

@@ -185,8 +185,9 @@ def test_never_raises(monkeypatch, caplog):
     journal_llm_call(model="m", messages=[{"role": "user", "content": "x"}], session_id="s")
     journal_llm_call(model="m", messages=[object(), 42], response=object(), extra={"o": object()})
     journal_llm_call(model="m", messages=None, response=_assistant("x"))  # type: ignore[arg-type]
-    # A failing sink drops its own record; the call itself never raises.
-    assert ok.calls == []
+    # A failing sink drops its own record; healthy sinks still receive theirs.
+    assert len(ok.calls) == 3
+    assert _resolved(ok, ok.calls[0][1], "input_skeleton") == [{"role": "user", "content": "x"}]
     monkeypatch.setattr(litellm, "callbacks", [FileMessageJournalCallback(ok)])
     journal_llm_call(model="m", messages=[object()], response=object(), session_id="s")
     assert ok.calls[-1][1]["input_skeleton"] == [{"unsupported_type": "object"}]

@@ -119,7 +119,8 @@ def test_registration_during_preparation_is_preserved_on_refusal(tmp_path):
         provider.shutdown()
 
 
-def test_addition_preserves_the_provider_registration_hook():
+@pytest.mark.parametrize("replace", [False, True])
+def test_configuration_preserves_the_provider_registration_hook(replace):
     class RecordingProvider(TracerProvider):
         def add_span_processor(self, processor):
             registrations.append(processor)
@@ -132,7 +133,12 @@ def test_addition_preserves_the_provider_registration_hook():
     provider = RecordingProvider(shutdown_on_exit=False)
     first, second = Memory(), Memory()
     try:
-        tracing._add_exporters(provider, [first, second])
+        if replace:
+            tracing._add_exporters(provider, [Memory()])
+            registrations.clear()
+            tracing._replace_exporters(provider, [first, second])
+        else:
+            tracing._add_exporters(provider, [first, second])
         assert len(registrations) == 2
         with provider.get_tracer(__name__).start_as_current_span("public-registration"):
             pass
@@ -226,4 +232,103 @@ def test_synchronous_getter_can_wait_for_shutdown_on_another_thread(tmp_path, op
         for worker in workers:
             worker.join(timeout=5)
             assert not worker.is_alive()
+        provider.shutdown()
+
+
+def test_failed_provider_registration_rolls_back_new_processors():
+    class Memory(InMemorySpanExporter):
+        synchronous = True
+        shutdown_calls = 0
+
+        def shutdown(self):
+            self.shutdown_calls += 1
+            super().shutdown()
+
+    class Provider(TracerProvider):
+        registrations = 0
+        fail = False
+
+        def add_span_processor(self, processor):
+            self.registrations += 1
+            if self.fail and self.registrations == 3:
+                raise RuntimeError("registration refused")
+            super().add_span_processor(processor)
+
+    provider = Provider(shutdown_on_exit=False)
+    old, first, second = Memory(), Memory(), Memory()
+    tracing._add_exporters(provider, [old])
+    provider.fail = True
+    try:
+        with pytest.raises(RuntimeError, match="registration refused"):
+            tracing._replace_exporters(provider, [first, second])
+        with provider.get_tracer(__name__).start_as_current_span("old-survives-registration-error"):
+            pass
+        assert [s.name for s in old.get_finished_spans()] == ["old-survives-registration-error"]
+        assert old.shutdown_calls == 0
+        assert first.shutdown_calls == second.shutdown_calls == 1
+        assert not first.get_finished_spans() and not second.get_finished_spans()
+    finally:
+        provider.shutdown()
+
+
+def test_replacement_keeps_the_old_destination_during_registration_hooks():
+    class Memory(InMemorySpanExporter):
+        synchronous = True
+
+    class Provider(TracerProvider):
+        in_replacement = False
+
+        def add_span_processor(self, processor):
+            if self.in_replacement:
+                with self.get_tracer(__name__).start_as_current_span("registration-hook"):
+                    pass
+            super().add_span_processor(processor)
+
+    provider = Provider(shutdown_on_exit=False)
+    old, first, second = Memory(), Memory(), Memory()
+    tracing._add_exporters(provider, [old])
+    provider.in_replacement = True
+    try:
+        tracing._replace_exporters(provider, [first, second])
+        assert [s.name for s in old.get_finished_spans()] == [
+            "registration-hook",
+            "registration-hook",
+        ]
+        with provider.get_tracer(__name__).start_as_current_span("after-registration"):
+            pass
+        assert [s.name for s in first.get_finished_spans()] == [
+            "registration-hook",
+            "after-registration",
+        ]
+        assert [s.name for s in second.get_finished_spans()] == ["after-registration"]
+    finally:
+        provider.shutdown()
+
+
+def test_processor_added_by_a_registration_hook_survives_replacement():
+    class Memory(InMemorySpanExporter):
+        synchronous = True
+
+    extra = Memory()
+
+    class Provider(TracerProvider):
+        add_extra = False
+
+        def add_span_processor(self, processor):
+            if self.add_extra:
+                self.add_extra = False
+                super().add_span_processor(SimpleSpanProcessor(extra))
+            super().add_span_processor(processor)
+
+    provider = Provider(shutdown_on_exit=False)
+    tracing._add_exporters(provider, [Memory()])
+    provider.add_extra = True
+    replacement = Memory()
+    try:
+        tracing._replace_exporters(provider, [replacement])
+        with provider.get_tracer(__name__).start_as_current_span("hook-registration-preserved"):
+            pass
+        assert [s.name for s in extra.get_finished_spans()] == ["hook-registration-preserved"]
+        assert [s.name for s in replacement.get_finished_spans()] == ["hook-registration-preserved"]
+    finally:
         provider.shutdown()

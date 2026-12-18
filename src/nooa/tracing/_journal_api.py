@@ -199,8 +199,7 @@ def _record(
     blocks = {**input_blocks, **output_blocks}
     for sink in sinks:
         try:
-            sink._send_new_blocks(session, blocks)
-            sink._send_call(session, record)
+            sink._send_completion(session, record, blocks)
         except Exception as exc:
             log.debug("journal_llm_call: sink %r failed: %s", sink, exc, exc_info=True)
 
