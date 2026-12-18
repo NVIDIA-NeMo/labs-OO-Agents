@@ -318,15 +318,19 @@ def flatten_message_to_attrs(msg: dict[str, Any], prefix: str) -> list[dict[str,
     if tool_call_id:
         attrs.append(_str(f"{prefix}.tool_call_id", tool_call_id))
 
-    for j, tc in enumerate(msg.get("tool_calls") or []):
-        if not isinstance(tc, dict):
-            continue
-        tcp = f"{prefix}.tool_calls.{j}.tool_call"
-        attrs.append(_str(f"{tcp}.id", str(tc.get("id") or "")))
-        fn_raw = tc.get("function")
-        fn = fn_raw if isinstance(fn_raw, dict) else {}
-        attrs.append(_str(f"{tcp}.function.name", str(fn.get("name") or "")))
-        attrs.append(_str(f"{tcp}.function.arguments", str(fn.get("arguments") or "")))
+    tool_calls = msg.get("tool_calls")
+    if isinstance(tool_calls, list):
+        tc_idx = 0
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            tcp = f"{prefix}.tool_calls.{tc_idx}.tool_call"
+            attrs.append(_str(f"{tcp}.id", str(tc.get("id") or "")))
+            fn_raw = tc.get("function")
+            fn = fn_raw if isinstance(fn_raw, dict) else {}
+            attrs.append(_str(f"{tcp}.function.name", str(fn.get("name") or "")))
+            attrs.append(_str(f"{tcp}.function.arguments", str(fn.get("arguments") or "")))
+            tc_idx += 1
 
     return attrs
 

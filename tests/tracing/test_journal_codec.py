@@ -20,6 +20,7 @@ from nooa.tracing._journal_codec import (
     build_blocks_envelope,
     build_call_envelope,
     build_manifest_envelope,
+    flatten_message_to_attrs,
     is_journal_envelope,
     parse_journal_envelope,
     resolve_message,
@@ -208,6 +209,33 @@ class TestResolveMessageMissingBlocks:
         }
         resolved = resolve_message(msg, {})
         assert resolved["tool_calls"][0]["function"] == {}
+
+    @pytest.mark.parametrize("bad_tool_calls", [123, "not-a-list", {"a": 1}, True])
+    def test_flatten_ignores_non_list_tool_calls_container(self, bad_tool_calls):
+        msg = {"role": "assistant", "content": "hi", "tool_calls": bad_tool_calls}
+        resolved = resolve_message(msg, {})
+        attrs = flatten_message_to_attrs(resolved, "llm.output_messages.0.message")
+        assert _attr_map({"attributes": attrs}) == {
+            "llm.output_messages.0.message.role": "assistant",
+            "llm.output_messages.0.message.content": "hi",
+        }
+
+    def test_flatten_densely_indexes_valid_tool_calls_after_non_dict_entry(self):
+        msg = {
+            "role": "assistant",
+            "tool_calls": [
+                "bad-entry",
+                {"id": "tc1", "function": {"name": "search", "arguments": "{}"}},
+            ],
+        }
+        attrs = flatten_message_to_attrs(msg, "llm.output_messages.0.message")
+        attr_map = _attr_map({"attributes": attrs})
+        assert attr_map["llm.output_messages.0.message.tool_calls.0.tool_call.id"] == "tc1"
+        assert (
+            attr_map["llm.output_messages.0.message.tool_calls.0.tool_call.function.name"]
+            == "search"
+        )
+        assert not any("tool_calls.1" in k for k in attr_map)
 
 
 class TestJournalAccumulator:
