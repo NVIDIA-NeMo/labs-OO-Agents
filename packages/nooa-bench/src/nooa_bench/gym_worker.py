@@ -438,9 +438,18 @@ async def run_payload(
     assert run is not None
 
     def write(episode, *, lean: bool = False) -> None:
-        policy_failed = (
-            policy_required and episode.runtime.get("benchmark_policy_verdict") != "pass"
-        )
+        # A checkpoint is the work so far, not a result: it has no verdict yet, and Gym recognises
+        # it by its stop reason when the worker was killed (at its time budget that is a gradable
+        # stop). So it stays a checkpoint, unless a rule was already broken. Every other save is
+        # a result and needs the verdict.
+        if episode.stop_reason == "checkpoint":
+            policy_failed = policy_required and bool(
+                episode.runtime.get("benchmark_policy_violations")
+            )
+        else:
+            policy_failed = (
+                policy_required and episode.runtime.get("benchmark_policy_verdict") != "pass"
+            )
         if policy_failed:
             episode.stop_reason, episode.return_value = "error", None
             codes = episode.runtime.get("benchmark_policy_violations") or "none recorded"

@@ -336,6 +336,49 @@ async def test_worker_sigterm_checkpoint_is_incomplete_until_final_coverage_and_
     assert not callbacks
 
 
+@pytest.mark.parametrize("violation", [False, True])
+async def test_a_checkpoint_under_a_policy_stays_a_checkpoint_unless_a_rule_was_broken(
+    tmp_path, wire, violation
+):
+    """A worker that is killed without warning leaves its last checkpoint as the result. Gym
+    recognises it by the stop reason `checkpoint` and, when it stopped the worker at its time
+    budget, grades the rollout as unfinished. Under a policy the checkpoint was saved as an
+    error, so such a rollout failed and was run again. The checkpoint of a run that broke a rule
+    is still an error, and it is saved when the rule is broken: a kill must not hide it."""
+    scripts, calls, clients = wire
+    if violation:
+        # The cell breaks a rule and runs on; no model call follows that could save anything.
+        scripts.append(
+            "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\nawait asyncio.sleep(1000)"
+        )
+    else:
+        scripts.extend(["print('working')", asyncio.Event()])
+    _, inputs, output = payload(tmp_path)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while scripts or (
+                violation and clients[0]._required_episode_policy.counts["rename"] == 0
+            ):
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+        saved = GymEpisode.from_json(output.read_text())
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    # What the result file held while the worker was still running, as after a SIGKILL.
+    assert saved.runtime["benchmark_policy_required"] == "true"
+    assert "benchmark_policy_verdict" not in saved.runtime
+    assert "stop_signal" not in saved.runtime
+    if violation:
+        assert saved.stop_reason == "error"
+        assert saved.runtime["benchmark_policy_violations"]
+        assert "benchmark policy verdict missing" in saved.error
+    else:
+        assert saved.stop_reason == "checkpoint", saved.error
+        assert "benchmark_policy_violations" not in saved.runtime
+
+
 async def test_worker_missing_final_verdict_interface_cannot_be_replaced_by_done(
     tmp_path, wire, monkeypatch
 ):

@@ -1491,6 +1491,13 @@ async def run_gym_episode(
             # judged for it, so a checkpoint can never change the rollout's verdict. The episode
             # only says that a policy applies and that it carries no verdict.
             episode.runtime.update(benchmark_policy_required="true")
+            # The rules broken so far, from the guard's memory and not from its receipt. A worker
+            # that is killed leaves this checkpoint as its only result, and a run that broke a
+            # rule must not be read as one that only ran out of time.
+            guard = client._required_episode_policy
+            broken = sorted({str(v.get("code")) for v in getattr(guard, "violations", None) or []})
+            if broken:
+                episode.runtime.update(benchmark_policy_violations=",".join(broken))
         elif policy:
             guard = client._required_episode_policy
             if guard is None:
@@ -1560,6 +1567,24 @@ async def run_gym_episode(
                     )
                 if client._required_episode_policy is not guard:
                     guard.refuse("client_policy_not_bound_by_harness")
+                if checkpoint is not None and callable(getattr(guard, "violate", None)):
+                    # A broken rule is saved at once. The code that broke it may run on for a
+                    # long time, and a worker killed meanwhile would otherwise leave an earlier
+                    # checkpoint that knows nothing of the violation.
+                    record, save = guard.violate, client._after_call
+
+                    def violate_then_checkpoint(*args: Any, **kwargs: Any) -> Any:
+                        try:
+                            return record(*args, **kwargs)
+                        finally:
+                            try:
+                                save()
+                            except Exception:  # a failed save must not replace the violation
+                                logger.warning(
+                                    "The episode checkpoint could not be written", exc_info=True
+                                )
+
+                    guard.violate = violate_then_checkpoint
             if tools:
                 bind_tools(agent, list(tools))
         except BaseException:
