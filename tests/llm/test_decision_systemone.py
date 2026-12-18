@@ -309,3 +309,45 @@ def test_choice_question_without_criteria_key_in_body():
     assert seen[0]["questions"]["team"]["criteria"] == {"a": None}
     assert response.answers["team"].selected == "a"
     assert response.model == "" and response.id is None
+
+
+NOT_REAL_NUMBERS = [True, "0.9", float("nan"), float("inf"), None]
+
+
+@pytest.mark.parametrize("value", NOT_REAL_NUMBERS)
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("urgent", "noul"),
+        ("team", "confidence"),
+        ("team", "probabilities", "billing"),
+        ("frustration", "score"),
+        ("frustration", "confidence"),
+        ("frustration", "probabilities", "1"),
+    ],
+)
+def test_reply_numbers_must_be_real_numbers(path, value):
+    data = answers_body()
+    target = data["answers"]
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    # nan and inf are not JSON: send the body as Python's json module writes them
+    content = json.dumps(data).encode()
+    handler = lambda request: httpx.Response(  # noqa: E731
+        200, content=content, headers={"content-type": "application/json"}
+    )
+    with pytest.raises(BadRequest, match="must be a real number"):
+        adapter(handler).send(standard_request())
+
+
+@pytest.mark.parametrize("value", [1, 0, 0.25, 1.0])
+def test_reply_numbers_may_be_ints_or_floats(value):
+    data = answers_body()
+    data["answers"]["urgent"]["noul"] = value
+    data["answers"]["team"]["confidence"] = value
+    data["answers"]["frustration"]["score"] = value
+    response = adapter(ok(data)).send(standard_request())
+    assert response.answers["urgent"].probability_true == float(value)
+    assert response.answers["team"].confidence == float(value)
+    assert response.answers["frustration"].score == float(value)

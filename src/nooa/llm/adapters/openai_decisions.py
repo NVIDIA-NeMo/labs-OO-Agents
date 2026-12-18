@@ -45,19 +45,18 @@ from nooa.decisions.requests import (
     ScoreAnswer,
 )
 from nooa.decisions.types import Criterion
-from nooa.llm.adapters._shared import read_api_key, retry_after, should_not_retry
+from nooa.llm.adapters._shared import (
+    http_transport_failure,
+    json_body,
+    raise_for_http_status,
+    read_api_key,
+    real_number,
+)
 from nooa.llm.capabilities import Capabilities
 from nooa.llm.errors import (
-    AuthError,
     BadRequest,
-    CallTimeout,
     ConfigError,
     DecisionRefused,
-    MediaLimit,
-    MediaRejected,
-    ModelError,
-    RateLimited,
-    Transient,
 )
 
 __all__ = ["OpenAIDecisionsAdapter", "OpenAIDecisionsSettings", "connection_options"]
@@ -65,7 +64,6 @@ __all__ = ["OpenAIDecisionsAdapter", "OpenAIDecisionsSettings", "connection_opti
 _NAME = "openai-decisions"
 _IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
 
-_DETAIL_CHARS = 300
 _HTTP_FAILURES = (httpx.HTTPError, httpx.InvalidURL)
 """The ``httpx`` exceptions a request can raise without a response."""
 
@@ -134,7 +132,7 @@ class OpenAIDecisionsAdapter:
         try:
             response = self._sync_http_client.post(self.url, **call)
         except _HTTP_FAILURES as exc:
-            raise _transport_failure(exc) from exc
+            raise http_transport_failure(_NAME, exc) from exc
         return self._read(response, request)
 
     async def asend(self, request: DecisionRequest) -> DecisionResponse:
@@ -145,7 +143,7 @@ class OpenAIDecisionsAdapter:
         try:
             response = await self._http_client.post(self.url, **call)
         except _HTTP_FAILURES as exc:
-            raise _transport_failure(exc) from exc
+            raise http_transport_failure(_NAME, exc) from exc
         return self._read(response, request)
 
     def _build(self, request: DecisionRequest) -> dict[str, Any]:
@@ -157,8 +155,8 @@ class OpenAIDecisionsAdapter:
         }
 
     def _read(self, response: httpx.Response, request: DecisionRequest) -> DecisionResponse:
-        _raise_for_status(response, has_media=bool(request.attachments))
-        data = _json_body(response)
+        raise_for_http_status(_NAME, response, has_media=bool(request.attachments))
+        data = json_body(_NAME, response, what="decision response")
         try:
             return _parse_response(data, request, request_id=response.headers.get("x-request-id"))
         except (AttributeError, ValueError, TypeError, KeyError, OverflowError) as exc:
@@ -242,25 +240,31 @@ def _parse_response(
         if answer.get("type") == "refusal":
             refused.append(name)
         elif isinstance(question, BooleanQuestion):
-            answers[name] = BooleanAnswer(probability_true=float(answer["probability"]))
+            answers[name] = BooleanAnswer(
+                probability_true=real_number(_NAME, answer["probability"], f"{name}.probability")
+            )
         elif isinstance(question, ChoiceQuestion):
             answers[name] = ChoiceAnswer(
                 selected=str(answer["choice"]),
                 probabilities={
-                    str(item["value"]): float(item["probability"])
+                    str(item["value"]): real_number(
+                        _NAME, item["probability"], f"{name}.probabilities"
+                    )
                     for item in answer["probabilities"]
                 },
-                confidence=float(answer["confidence"]),
+                confidence=real_number(_NAME, answer["confidence"], f"{name}.confidence"),
             )
         else:
             answers[name] = ScoreAnswer(
-                score=float(answer["score"]),
+                score=real_number(_NAME, answer["score"], f"{name}.score"),
                 probabilities={
-                    int(item["value"]): float(item["probability"])
+                    int(item["value"]): real_number(
+                        _NAME, item["probability"], f"{name}.probabilities"
+                    )
                     for item in answer["probabilities"]
                 },
                 legend=dict(enumerate(question.criteria)),
-                confidence=float(answer["confidence"]),
+                confidence=real_number(_NAME, answer["confidence"], f"{name}.confidence"),
             )
     if refused:
         names = ", ".join(repr(name) for name in refused)
@@ -325,87 +329,3 @@ def _check_capabilities(capabilities: Capabilities) -> None:
             f"{_NAME} can't send {', '.join(unknown)} images; list the types it can "
             f"send: {', '.join(sorted(_IMAGE_TYPES))}",
         )
-
-
-# ---- HTTP ----
-
-
-def _detail(response: httpx.Response) -> str:
-    """A short text of what the error body says, or ``""``."""
-    try:
-        data = response.json()
-    except ValueError:
-        text = response.text.strip()
-    else:
-        error = data.get("error") if isinstance(data, Mapping) else None
-        if isinstance(error, Mapping) and isinstance(error.get("message"), str):
-            text = error["message"]
-        elif isinstance(error, str):
-            text = error
-        elif isinstance(data, Mapping) and isinstance(data.get("message"), str):
-            text = data["message"]
-        else:
-            text = json.dumps(data, ensure_ascii=False)
-    text = " ".join(text.split())
-    if len(text) > _DETAIL_CHARS:
-        text = text[:_DETAIL_CHARS] + "..."
-    return f": {text}" if text else ""
-
-
-def _raise_for_status(response: httpx.Response, *, has_media: bool) -> None:
-    """Raise the ``ModelError`` for a failed HTTP status; return on 2xx.
-
-    401 and 403 are ``AuthError``; 429 ``RateLimited`` and 408, 409 and 5xx
-    ``Transient`` (both with the Retry-After the server sent), unless the
-    server says ``x-should-retry: false``, which makes 408, 409 and 5xx
-    ``BadRequest``; 413 is ``MediaLimit`` when the request has images,
-    else ``BadRequest``; 415 is ``MediaRejected`` when the request has
-    images; any other status is ``BadRequest``.
-    """
-    status = response.status_code
-    if 200 <= status < 300:
-        return
-    headers = response.headers
-    message = f"{_NAME}: HTTP {status}{_detail(response)}"
-    wait = retry_after(headers)
-    failure: ModelError
-    if status in (401, 403):
-        failure = AuthError(message)
-    elif status == 429:
-        failure = RateLimited(message, retry_after=wait)
-    elif (status in (408, 409) or status >= 500) and not should_not_retry(headers):
-        failure = Transient(message, retry_after=wait)
-    elif status == 413 and has_media:
-        failure = MediaLimit(message)
-    elif status == 415 and has_media:
-        failure = MediaRejected(message)
-    else:
-        failure = BadRequest(message)
-    raise failure
-
-
-def _transport_failure(exc: httpx.HTTPError | httpx.InvalidURL) -> ModelError:
-    """The ``ModelError`` for an ``httpx`` failure without a response.
-
-    Timeouts are ``CallTimeout``; an address httpx can't use is
-    ``ConfigError``; other transport failures (a dropped or refused
-    connection) are ``Transient``; anything else is ``BadRequest``.
-    """
-    text = f"{_NAME}: {type(exc).__name__}: {exc}"
-    if isinstance(exc, httpx.TimeoutException):
-        return CallTimeout(text)
-    if isinstance(exc, (httpx.UnsupportedProtocol, httpx.InvalidURL)):
-        return ConfigError(text)
-    if isinstance(exc, httpx.TransportError):
-        return Transient(text)
-    return BadRequest(text)
-
-
-def _json_body(response: httpx.Response) -> Any:
-    """The response's JSON body; a body that is not JSON is ``BadRequest``."""
-    try:
-        return response.json()
-    except ValueError as exc:
-        raise BadRequest(
-            f"{_NAME}: the decision response (HTTP {response.status_code}) is not JSON: {exc}",
-        ) from exc

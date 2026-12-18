@@ -21,6 +21,7 @@ from nooa.decisions.requests import (
     ScoreQuestion,
 )
 from nooa.llm import (
+    BadRequest,
     Capabilities,
     ConfigError,
     DecisionRefused,
@@ -34,6 +35,7 @@ from tests.llm.contract.decision_suite import (
     DecisionAdapterContract,
     body_of,
     image_request,
+    standard_request,
 )
 
 NOTHING = Capabilities()
@@ -340,3 +342,45 @@ def test_image_capabilities_take_the_four_types_and_urls():
 def test_settings_schema_rejects(values):
     with pytest.raises(ValidationError):
         OpenAIDecisionsSettings(**{"model": "m", **values})
+
+
+NOT_REAL_NUMBERS = [True, "0.9", float("nan"), float("inf"), None]
+
+
+@pytest.mark.parametrize("value", NOT_REAL_NUMBERS)
+@pytest.mark.parametrize(
+    ("index", "path"),
+    [
+        (0, ("probability",)),
+        (1, ("confidence",)),
+        (1, ("probabilities", 0, "probability")),
+        (2, ("score",)),
+        (2, ("confidence",)),
+        (2, ("probabilities", 1, "probability")),
+    ],
+)
+def test_reply_numbers_must_be_real_numbers(index, path, value):
+    answers = standard_answers()
+    target = answers[index]
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    # nan and inf are not JSON: send the body as Python's json module writes them
+    content = json.dumps(body(answers)).encode()
+    handler = lambda request: httpx.Response(  # noqa: E731
+        200, content=content, headers={"content-type": "application/json"}
+    )
+    with pytest.raises(BadRequest, match="invalid"):
+        adapter(handler).send(standard_request())
+
+
+@pytest.mark.parametrize("value", [1, 0, 0.25, 1.0])
+def test_reply_numbers_may_be_ints_or_floats(value):
+    answers = standard_answers()
+    answers[0]["probability"] = value
+    answers[1]["confidence"] = value
+    answers[2]["score"] = value
+    response = adapter(recorder(answers)).send(standard_request())
+    assert response.answers["urgent"].probability_true == float(value)
+    assert response.answers["team"].confidence == float(value)
+    assert response.answers["frustration"].score == float(value)

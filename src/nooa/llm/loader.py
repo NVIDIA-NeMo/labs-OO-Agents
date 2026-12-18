@@ -676,6 +676,9 @@ def load_decision_model(
     for ``load_llm``. The ``capabilities:`` block says which images a
     request may carry; ``require`` may ask for ``Need.IMAGES``. Every problem
     is a ``ConfigError`` naming the model; the endpoint is not contacted.
+    Overriding entry values (including the endpoint or model) is the
+    caller's responsibility: the capabilities are not adjusted, and a mismatch
+    shows up as the provider's error at call time.
 
     Connections are shared, and ``retry`` and ``limiter`` work as for
     ``load_llm``. The default ``RetrySettings()`` retries transient failures
