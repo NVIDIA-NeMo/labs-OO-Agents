@@ -444,12 +444,18 @@ def resource_tools(
     headers: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
     timeout: float = 300.0,
+    failures: list[str] | None = None,
 ) -> list[Tool]:
     """Gym Resources tools (OpenAI function schemas, POST ``<base_url>/<name>``) as NOOA tools.
 
-    Server failures (5xx) raise and end the rollout; other HTTP errors and invalid
+    Server failures (5xx) and failures to reach the server raise; other HTTP errors and invalid
     arguments are returned to the model as tool output. ``cookies`` is updated in
     place with the Resources server's session cookies.
+
+    A raise ends a tool-calling agent's run. An agent that calls the tool from its own code (Atom)
+    sees it as an exception in that code and may carry on, so each such failure is also added to
+    ``failures``, as ``"<tool>: <what failed>"``. The caller decides what a run with one means:
+    the Resources server did not do what the task needed, whatever the agent did next.
     """
     from jsonschema import Draft202012Validator, ValidationError
     from pydantic import Field, create_model
@@ -484,12 +490,19 @@ def resource_tools(
                 __validator.validate(arguments)
             except ValidationError as error:
                 return {"error": f"Invalid arguments for {__name}: {error.message}"}
-            async with httpx.AsyncClient(timeout=timeout, cookies=cookie_jar) as http:
-                response = await http.post(
-                    f"{base_url.rstrip('/')}/{__name}", json=arguments, headers=headers or {}
-                )
+            try:
+                async with httpx.AsyncClient(timeout=timeout, cookies=cookie_jar) as http:
+                    response = await http.post(
+                        f"{base_url.rstrip('/')}/{__name}", json=arguments, headers=headers or {}
+                    )
+            except httpx.TransportError as error:
+                if failures is not None:
+                    failures.append(f"{__name}: {type(error).__name__}")
+                raise
             cookie_jar.update({c.name: c.value for c in http.cookies.jar})
             if response.status_code >= 500:
+                if failures is not None:
+                    failures.append(f"{__name}: HTTP {response.status_code}")
                 response.raise_for_status()
             try:
                 return response.json()

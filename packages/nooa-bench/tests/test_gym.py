@@ -1238,6 +1238,86 @@ async def test_a_call_that_ends_after_the_stop_does_not_replace_the_deadline_res
     assert GymEpisode.from_json(result.read_text()).stop_reason == "timeout_exceeded"
 
 
+@pytest.mark.parametrize(
+    ("reply", "recorded"),
+    [
+        (503, ["wait: HTTP 503"]),
+        (httpx.ConnectError("refused"), ["wait: ConnectError"]),
+        (404, []),  # the model's mistake: returned to it as tool output, not a server failure
+    ],
+)
+async def test_resource_tools_record_failures_on_the_servers_side(monkeypatch, reply, recorded):
+    async def post(self, url, json=None, headers=None):
+        if isinstance(reply, Exception):
+            raise reply
+        return httpx.Response(reply, json={"detail": "x"}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    failures: list[str] = []
+    [tool] = resource_tools(
+        [{"type": "function", "name": "wait", "description": "Wait."}],
+        base_url="http://resources",
+        failures=failures,
+    )
+    if recorded:
+        with pytest.raises(httpx.HTTPError):
+            await tool.callable()
+    else:
+        assert await tool.callable() == {"detail": "x"}
+    assert failures == recorded
+
+
+@pytest.mark.parametrize("status", [503, 200])
+async def test_a_run_that_carried_on_after_a_failed_task_tool_is_an_error(
+    tmp_path, monkeypatch, status
+):
+    """A tool-calling agent ends on a failed tool call. An agent that calls the tool from its own
+    code can catch the failure and finish; the worker must not hand Gym that run as completed."""
+    from nooa_bench import gym_worker
+
+    async def post(self, url, json=None, headers=None):
+        return httpx.Response(status, json={"ok": True}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    bound: list = []
+
+    class ToolUser(ShellAgent):
+        async def use_tool(self, task: str) -> str:
+            try:
+                await bound[0].callable()
+            except httpx.HTTPError:
+                pass  # what a model's own code can do with the exception
+            return "finished anyway"
+
+    imports = {"tests:ToolUser": ToolUser, "tests:bind": lambda agent, tools: bound.extend(tools)}
+    original_import = gym_worker._import
+    monkeypatch.setattr(
+        gym_worker, "_import", lambda name: imports.get(name) or original_import(name)
+    )
+    result = tmp_path / "result.json"
+    await gym_worker.run_payload(
+        {
+            "task": "use the tool",
+            "agent": "tests:ToolUser",
+            "turn_method": "use_tool",
+            "tool_binding": "tests:bind",
+            "model_url": "http://127.0.0.1:1/v1",
+            "workdir": str(tmp_path),
+            "tools": [{"type": "function", "name": "wait", "description": "Wait."}],
+            "tool_access": {"base_url": "http://127.0.0.1:1", "headers": {}, "cookies": {}},
+        },
+        result,
+    )
+    episode = GymEpisode.from_json(result.read_text())
+    if status == 200:
+        assert episode.stop_reason == "completed" and episode.return_value == "finished anyway"
+        assert "tool_failures" not in episode.runtime
+    else:
+        assert episode.stop_reason == "error" and episode.return_value is None
+        assert episode.runtime["tool_failures"] == "wait: HTTP 503"
+        assert "failed on the server's side" in episode.error
+
+
 async def test_an_old_checkpoint_is_not_kept_when_the_stop_could_not_save(tmp_path, monkeypatch):
     """A stop keeps the result it wrote itself. When neither the deadline save nor the final write
     succeeds, the worker ends with no result: an earlier checkpoint is not the stop's result."""

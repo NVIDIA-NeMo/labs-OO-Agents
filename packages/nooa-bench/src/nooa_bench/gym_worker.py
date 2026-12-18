@@ -407,6 +407,8 @@ async def run_payload(
 
     # Gym Resources tools, granted over direct HTTP for this episode only.
     resource_cookies: dict[str, str] = dict((payload.get("tool_access") or {}).get("cookies") or {})
+    # Calls to them that failed on the Resources server's side or never reached it.
+    tool_failures: list[str] = []
     tools = []
     if payload.get("tools") and payload.get("tool_access"):
         access = payload["tool_access"]
@@ -415,6 +417,7 @@ async def run_payload(
             base_url=access["base_url"],
             headers=access.get("headers") or {},
             cookies=resource_cookies,
+            failures=tool_failures,
         )
     supplied = payload.get("agent_kwargs") or {}
     # MCP servers granted to the rollout, known to the agent by the server's own name.
@@ -474,7 +477,24 @@ async def run_payload(
             episode.stop_reason, episode.return_value = "error", None
             codes = episode.runtime.get("benchmark_policy_violations") or "none recorded"
             episode.error = f"benchmark policy verdict missing, failed, or incomplete ({codes})"
-        if stop["signal"] and episode.stop_reason != "timeout_exceeded" and not policy_failed:
+        # A Gym tool that failed on the server's side: the task's state is not what the agent's
+        # calls should have made it, so the run is not one to grade, however it went on. An agent
+        # that calls the tool from its own code can catch the failure and finish.
+        tool_failed = bool(tool_failures)
+        if tool_failed:
+            episode.runtime["tool_failures"] = "; ".join(tool_failures[:10])
+            if not policy_failed:
+                episode.stop_reason, episode.return_value = "error", None
+                episode.error = (
+                    f"{len(tool_failures)} call(s) to the task's tools failed on the server's "
+                    f"side: {episode.runtime['tool_failures']}"
+                )
+        if (
+            stop["signal"]
+            and episode.stop_reason != "timeout_exceeded"
+            and not policy_failed
+            and not tool_failed
+        ):
             # The run wound down after the stop as something else (the agent swallowed the
             # cancellation, or its teardown raised). The stop still classifies the episode; what
             # the teardown reported is kept as a diagnostic.
