@@ -33,12 +33,24 @@ _DRAIN_SCRIPT = (
 )
 
 
+def _program(pid: object) -> str | None:
+    """The executable ``pid`` runs now; None where that cannot be read (no ``/proc``)."""
+    try:
+        return os.readlink(f"/proc/{int(pid)}/exe")  # type: ignore[call-overload]
+    except (OSError, TypeError, ValueError):
+        return None
+
+
 class _BashProcess:
     """Owns the bash of one session, across its restarts, and how it ends.
 
     ``keep_background`` is the one policy: True ends bash only and leaves its
     background jobs running; False ends the whole process group. It is read when
     bash is ended, so it can change while bash runs.
+
+    Under ``keep_background`` a process that is no longer bash is left running too. A command
+    such as ``exec python3 server.py`` replaces bash with the server under the same process
+    id; ending "bash" would then end the very process that was to be kept.
 
     Holds no reference to the session: the finalizer holds this object, so with one
     the session could never be collected.
@@ -49,6 +61,7 @@ class _BashProcess:
         self.process: asyncio.subprocess.Process | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._finalizer: weakref.finalize[..., object] | None = None
+        self._program: str | None = None  # what the owned process ran when it was started
 
     def attach(self, session: object, process: asyncio.subprocess.Process) -> None:
         """Own a bash just started on the running loop; it ends if ``session`` is dropped."""
@@ -56,6 +69,7 @@ class _BashProcess:
             # A bash started without close() first: only the newest one is owned.
             self._finalizer.detach()
         self.process = process
+        self._program = _program(process.pid)
         self._loop = asyncio.get_running_loop()
         self._finalizer = weakref.finalize(session, self.kill_now, process)
 
@@ -65,12 +79,19 @@ class _BashProcess:
             return
         if self.keep_background:
             _spawn_output_drainer(process)
+            if self._replaced(process):
+                return
         else:
             with contextlib.suppress(OSError):
                 os.killpg(os.getpgid(process.pid), signal.SIGKILL)
                 return
         with contextlib.suppress(Exception):
             process.kill()
+
+    def _replaced(self, process: asyncio.subprocess.Process) -> bool:
+        """Whether ``process`` is no longer the bash that was started (it ran ``exec``)."""
+        now = _program(process.pid)
+        return self._program is not None and now is not None and now != self._program
 
     async def close(self) -> None:
         """End bash, gracefully if it was started on the running loop."""
@@ -115,6 +136,10 @@ class _BashProcess:
                 return
             except (TimeoutError, OSError):
                 pass
+        if self._replaced(process):
+            # Not bash any more: a command replaced it with `exec`, and that program is what the
+            # caller asked to keep. It is left running; nothing here waits for it.
+            return
         with contextlib.suppress(OSError):
             os.kill(process.pid, signal.SIGKILL)
         with contextlib.suppress(TimeoutError):
