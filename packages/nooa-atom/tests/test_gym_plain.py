@@ -551,3 +551,31 @@ async def test_the_home_folder_is_never_trusted(tmp_path, monkeypatch, untrusted
         result = await harness.solve("check")
     assert result.report == "no"
     assert "Not trusting the workspace" in caplog.text
+
+
+async def test_plain_harness_episode_hook_sends_several_messages_into_one_session(tmp_path):
+    """A subclass's ``episode`` sends further messages into the same live root session."""
+    first = (
+        "kept = 41\n"
+        "return_result(TaskResult(solution_description='first', evidence='e', "
+        "how_to_verify='v', report='first'))"
+    )
+    second = (
+        "return_result(TaskResult(solution_description='second', evidence=str(kept + 1), "
+        "how_to_verify='v', report='second'))"
+    )
+    llm = CellLLM([cell(first), cell(second)])
+    seen: list[str] = []
+
+    class TwoMessages(AtomHarness):
+        async def episode(self, root, task):
+            seen.append((await root.prompt(task)).result.report)
+            return await root.prompt("the next input")
+
+    harness = TwoMessages(llm, workdir=tmp_path)
+    result = await harness.solve("start")
+    assert seen == ["first"]
+    assert result.report == "second"
+    # The second turn saw the first turn's Python state: one live session.
+    assert result.evidence == "42"
+    assert len(llm.calls) == 2
