@@ -19,12 +19,13 @@ import os
 import tempfile
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
 from nooa.layered_config import load_layered_yaml
-from nooa.workspace_trust import is_trusted, untrusted_notice
+from nooa.workspace_trust import can_trust, is_trusted, untrusted_notice
 
 SETTINGS_FILENAME = "settings.yaml"
 SETTINGS_ENV_VAR = "NEMO_OO_SETTINGS"
@@ -101,20 +102,90 @@ def untrusted_workspace_notice(workspace: str | Path) -> str | None:
     ``.nooa/llm_config.yaml``.
     """
     root = Path(workspace).expanduser().resolve()
+    subject = untrusted_workspace_subject(root)
+    return untrusted_notice(root, subject) if subject else None
+
+
+def untrusted_workspace_subject(workspace: str | Path) -> str | None:
+    """What is off in the untrusted ``workspace``: "skills", "model settings" or both joined with "and".
+
+    None when ``untrusted_workspace_notice`` is: the workspace is trusted, or
+    trusting it would turn nothing on.
+    """
+    root = Path(workspace).expanduser().resolve()
     if is_trusted(root):
         return None
+    off, has_saved, has_llm = _untrusted_off(root)
+    return _off_subject(off or has_saved, has_llm) or None
+
+
+@dataclass(frozen=True)
+class UntrustedAgentNotice:
+    """What the agent of an untrusted workspace is told (``untrusted_agent_notice``).
+
+    ``status_line``: one line for its skills status. ``missing_skill``: one
+    sentence appended where a skill name is not found; "" when no skills are
+    off (only model settings).
+    """
+
+    status_line: str
+    missing_skill: str
+
+
+def untrusted_agent_notice(workspace: str | Path) -> UntrustedAgentNotice | None:
+    """What to tell the agent when ``workspace`` is untrusted; None when ``untrusted_workspace_notice`` is.
+
+    The same check as the user's notice, worded for the agent: only the user
+    can trust the folder. Counts the skill directories that are off; no paths.
+    """
+    root = Path(workspace).expanduser().resolve()
+    if is_trusted(root):
+        return None
+    off, has_saved, has_llm = _untrusted_off(root)
+    skills_off = bool(off or has_saved)
+    subject = _off_subject(skills_off, has_llm)
+    if not subject:
+        return None
+    details = []
+    if off:
+        details.append(f"{len(off)} director{'y' if len(off) == 1 else 'ies'}")
+    if has_saved:
+        details.append(".nooa/skills")
+    line = f"This folder isn't trusted, so its {subject} are off"
+    line += f" ({', '.join(details)})." if details else "."
+    if can_trust(root):
+        line += " Only the user can turn them on: ask them to type /trust."
+        fix = "the user can type /trust"
+    else:
+        line += (
+            " Only the user can change that, and this folder can't be trusted (it is the "
+            "home folder or a filesystem root): ask them to open a project folder instead."
+        )
+        fix = "the user can open a project folder instead"
+    missing = (
+        f" It may be in a skill directory that is off because this folder isn't trusted; {fix}."
+        if skills_off
+        else ""
+    )
+    return UntrustedAgentNotice(status_line=line, missing_skill=missing)
+
+
+def _untrusted_off(root: Path) -> tuple[set[Path], bool, bool]:
+    """For the untrusted ``root``: the skill directories left out, whether ``.nooa/skills`` has
+    skills, and whether it has ``.nooa/llm_config.yaml``."""
     off = set(load_skills_dirs(root, trusted=True)) - set(load_skills_dirs(root, trusted=False))
     saved = root / ".nooa" / "skills"
     try:
         has_saved = saved.is_dir() and any(saved.iterdir())
     except OSError:
         has_saved = True  # unreadable: say skills are off rather than fail the session
-    parts = []
-    if off or has_saved:
-        parts.append("skills")
-    if (root / _LLM_CONFIG).is_file():
-        parts.append("model settings")
-    return untrusted_notice(root, " and ".join(parts)) if parts else None
+    return off, has_saved, (root / _LLM_CONFIG).is_file()
+
+
+def _off_subject(skills: bool, model_settings: bool) -> str:
+    """ "skills", "model settings", both joined with "and", or "" for neither."""
+    parts = (["skills"] if skills else []) + (["model settings"] if model_settings else [])
+    return " and ".join(parts)
 
 
 def load_settings_layers(

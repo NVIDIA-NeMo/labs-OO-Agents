@@ -307,7 +307,9 @@ class SkillsControl(BehaviorControl):
 
         entry = manager.entry(subargs[0])
         if entry is None:
-            return ControlResult.err(f"Skill `{subargs[0]}` not found. Use /skills list.")
+            return ControlResult.err(
+                f"Skill `{subargs[0]}` not found. Use /skills list." + manager.missing_hint()
+            )
         # Settings keep the registered name, which older settings files use too.
         skill_id = entry.key
         if subcmd == "activate":
