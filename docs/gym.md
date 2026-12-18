@@ -142,8 +142,11 @@ agent_sources:                          # only when the agent is in another repo
   into each sandbox. The sandbox needs no network and no Python. The host must
   be able to fetch the repositories.
 - **The NOOA commit must contain the worker** and read the payload version Gym
-  writes. A mismatch fails at the start of the rollout with a message that
-  names both versions; it is never scored as 0.
+  writes. Gym's agent writes `payload_version` into every payload, and a
+  worker that does not read that version refuses the payload at the start of
+  the rollout with a message that names it; the rollout fails and is not
+  scored as 0. A payload without the key, such as one written by hand, is not
+  checked: the worker reads it as its own current version.
 
 Several benchmarks ship a configuration for NOOA next to their own files. A
 `nooa.yaml` runs the default agent; an `atom.yaml` loads the `nooa.yaml`
