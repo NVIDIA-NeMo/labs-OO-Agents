@@ -411,6 +411,30 @@ def test_bad_files_are_config_failures(tmp_path):
     assert "models: in model config" in failure(read_llm_config, models).message
     assert read_llm_config(write(tmp_path / "empty.yaml", "")) == {}
     assert "can't read model config" in failure(read_llm_config, tmp_path / "missing.yaml").message
+    not_utf8 = tmp_path / "latin1.yaml"
+    not_utf8.write_bytes(b"models:\n  a: \xff\n")
+    message = failure(read_llm_config, not_utf8).message
+    assert "is not valid UTF-8" in message and str(not_utf8) in message
+
+
+def test_a_repeated_key_in_a_file_is_a_config_failure(tmp_path):
+    aliases = write(
+        tmp_path / "aliases.yaml",
+        "models:\n  a:\n    adapter: fake\n  a:\n    adapter: other\n",
+    )
+    message = failure(read_llm_config, aliases).message
+    assert "duplicate key 'a'" in message and str(aliases) in message
+    fields = write(
+        tmp_path / "fields.yaml",
+        "models:\n  a:\n    adapter: fake\n    base_url: x\n    base_url: y\n",
+    )
+    message = failure(read_llm_config, fields).message
+    assert "duplicate key 'base_url'" in message and str(fields) in message
+    merged = write(
+        tmp_path / "merged.yaml",
+        "base: &base\n  adapter: fake\nmodels:\n  a:\n    <<: *base\n    adapter: other\n",
+    )
+    assert read_llm_config(merged) == {"a": {"adapter": "other"}}
 
 
 def test_standard_files_are_found_like_the_other_config_files(tmp_path, monkeypatch):

@@ -157,7 +157,29 @@ def _fail(alias: str, message: str) -> ModelError:
 
 
 class _ConfigLoader(yaml.SafeLoader):
-    """YAML with only ``true`` and ``false`` as booleans (as in YAML 1.2), so ``off``/``on`` are names."""
+    """YAML with only ``true`` and ``false`` as booleans (as in YAML 1.2), so ``off``/``on`` are names.
+
+    A key repeated in one mapping is an error rather than the last one winning.
+    """
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        seen: set[Any] = set()
+        for key_node, _ in node.value:
+            if not isinstance(key_node, yaml.ScalarNode) or key_node.tag == _MERGE_TAG:
+                continue
+            key = self.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    "while reading a mapping",
+                    node.start_mark,
+                    f"found a duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            seen.add(key)
+        return super().construct_mapping(node, deep)
+
+
+_MERGE_TAG = "tag:yaml.org,2002:merge"
 
 
 _ConfigLoader.yaml_implicit_resolvers = {
@@ -190,6 +212,8 @@ def _read_file(path: Path) -> dict[str, Any]:
         data = parse_config_text(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise ConfigError(f"can't read model config {path}: {exc}") from exc
+    except UnicodeError as exc:
+        raise ConfigError(f"model config {path} is not valid UTF-8: {exc}") from exc
     except yaml.YAMLError as exc:
         raise ConfigError(f"model config {path} is not valid YAML: {exc}") from exc
     if data is None:
