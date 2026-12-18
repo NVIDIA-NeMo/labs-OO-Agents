@@ -651,3 +651,10 @@ async def test_connection_options_are_httpx2_clients() -> None:
     finally:
         await options["http_client"].aclose()
         options["sync_http_client"].close()
+
+
+def test_connection_settings_are_settings_and_include_the_credentials() -> None:
+    """Each declared connection setting is a real setting, and the key and token variables are among them."""
+    declared = GoogleGenAIAdapter.connection_settings
+    assert set(declared) <= set(GoogleGenAISettings.model_fields)
+    assert {"api_key_env", "access_token_env", "project", "location", "base_url"} <= set(declared)
